@@ -105,11 +105,16 @@ impl Repository {
 /// - `Some(None)` — `HEAD` is detached or points outside `refs/heads/`.
 #[must_use]
 pub fn fast_head_branch(path: &Path) -> Option<Option<String>> {
-    let git_dir = locate_git_dir(path)?;
-    let head_path = git_dir.join("HEAD");
+    let head_path = head_path(path)?;
     let raw = std::fs::read_to_string(head_path).ok()?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     Some(trimmed.strip_prefix("ref: refs/heads/").map(str::to_owned))
+}
+
+/// Path to a checkout's HEAD, including linked Git worktrees.
+#[must_use]
+pub fn head_path(path: &Path) -> Option<PathBuf> {
+    locate_git_dir(path).map(|dir| dir.join("HEAD"))
 }
 
 fn locate_git_dir(start: &Path) -> Option<PathBuf> {

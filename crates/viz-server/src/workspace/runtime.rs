@@ -153,7 +153,6 @@ impl Workspace {
         }
         let publications = publisher.finish();
         let unresolved = turn.unresolved.clone();
-        let updates = Arc::clone(&self.updates);
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
@@ -176,7 +175,7 @@ impl Workspace {
                             snapshot,
                             natural: settlement,
                             natural_end: &natural_end,
-                            watched: updates.is_watched(thread),
+                            watched: tx.is_watched(thread),
                         },
                     )?
                 } else {
@@ -187,9 +186,8 @@ impl Workspace {
                 } else {
                     Vec::new()
                 };
-                tx.after(move || {
-                    drop((publications, extracted, natural_end));
-                    let _ = updates.live(thread, None);
+                tx.after_views(move |views| {
+                    views.live(thread, None);
                     if current {
                         if relist {
                             ws.relist(thread);
@@ -212,13 +210,12 @@ impl Workspace {
     /// bare update.
     pub(super) async fn abandon(self: &Arc<Self>, thread: ThreadId, run: RunId, error: &Error) {
         let message = format!("settling the run failed: {}", viz_rpc::report(error));
-        let watched = self.updates.is_watched(thread);
         // Each write publishes its own settlement once it commits, so a
         // cancelled caller cannot leave a settled run unannounced.
         let ws = Arc::clone(self);
         let announce = move |tx: &mut Tx<'_>, waiters: Vec<ThreadId>| {
-            tx.after(move || {
-                let _ = ws.updates.live(thread, None);
+            tx.after_views(move |views| {
+                views.live(thread, None);
                 ws.settled(thread);
                 for waiter in waiters {
                     ws.wake(waiter);
@@ -232,7 +229,13 @@ impl Workspace {
                 if runs::status(tx, thread, run)? != Some(RunStatus::Running) {
                     return Ok(());
                 }
-                runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched)?;
+                runs::settle_simple(
+                    tx,
+                    thread,
+                    run,
+                    Settlement::orphaned(),
+                    tx.is_watched(thread),
+                )?;
                 announce(tx, admission::released(tx, run)?);
                 Ok(())
             })
@@ -344,9 +347,8 @@ impl Workspace {
                 for entry in &prepared {
                     entry.publish(tx, thread, &session)?;
                 }
-                tx.after(move || {
-                    drop((prepared, extracted));
-                    let delta = ws.updates.live(thread, live);
+                tx.after_views(move |views| {
+                    let delta = views.live(thread, live);
                     if relist {
                         ws.relist(thread);
                     } else if persisted {

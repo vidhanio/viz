@@ -71,8 +71,6 @@ pub(crate) enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error(transparent)]
-    Sweep(#[from] crate::workspace::SweepError),
     /// The workspace's own files (blobs, uploads, attachments) could not be
     /// read or written.
     #[error("{0}")]
@@ -220,7 +218,6 @@ impl Error {
             | Self::Corrupt(_)
             | Self::Json(_)
             | Self::Io(_)
-            | Self::Sweep(_)
             | Self::Harness(_) => Kind::Internal,
         }
     }

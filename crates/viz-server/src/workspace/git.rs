@@ -1,9 +1,15 @@
 //! Resolve Git requests against thread checkouts and coordinate mutations with
 //! runs.
 
-use std::path::Path;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use notify::{Event, EventKind, RecursiveMode, Watcher as _, event::RemoveKind};
 use rusqlite::{Connection, params};
+use tokio::sync::Notify;
 use viz_git::Repository;
 use viz_protocol::{
     GitChanges, GitChangesFile, GitDiff, GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind,
@@ -12,6 +18,123 @@ use viz_protocol::{
 
 use super::{Workspace, store, worktree};
 use crate::{error::Error, workspace::decisions::placement::Checkout};
+
+/// Seeds new checkout rows before their project and thread changes are
+/// projected.
+pub(super) fn sync_checkout_paths(db: &Connection) -> Result<(), Error> {
+    db.execute(
+        "DELETE FROM checkouts WHERE path NOT IN (SELECT path FROM checkout_paths)",
+        [],
+    )?;
+    let paths = db
+        .prepare_cached(
+            "SELECT path FROM checkout_paths WHERE path NOT IN (SELECT path FROM checkouts)",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    observe(db, &paths)
+}
+
+fn observe(db: &Connection, paths: &[String]) -> Result<(), Error> {
+    let mut save = db.prepare_cached(
+        "INSERT INTO checkouts (path, is_git, branch) VALUES (?1, ?2, ?3)
+         ON CONFLICT(path) DO UPDATE SET is_git = excluded.is_git, branch = excluded.branch
+         WHERE checkouts.is_git IS NOT excluded.is_git OR checkouts.branch IS NOT excluded.branch",
+    )?;
+    for path in paths {
+        let head = viz_git::fast_head_branch(Path::new(path));
+        save.execute(params![path, head.is_some(), head.flatten()])?;
+    }
+    Ok(())
+}
+
+pub(super) fn refresh_checkouts(db: &Connection) -> Result<(), Error> {
+    sync_checkout_paths(db)?;
+    let paths = checkout_paths(db)?;
+    observe(db, &paths)
+}
+
+fn checkout_paths(db: &Connection) -> Result<Vec<String>, Error> {
+    Ok(db
+        .prepare_cached("SELECT path FROM checkout_paths")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn head_event(event: &Event) -> bool {
+    event.need_rescan()
+        || matches!(
+            event.kind,
+            EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
+        )
+        || event.paths.iter().any(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "HEAD" || name == ".git")
+        }) && !matches!(event.kind, EventKind::Access(_))
+}
+
+impl Workspace {
+    /// Watches HEAD's parent because Git replaces HEAD with a rename.
+    /// Project bindings and linked worktrees share watches on the same path.
+    pub(super) async fn watch_branches(self: Arc<Self>) {
+        let dirty = Arc::new(Notify::new());
+        let event = Arc::clone(&dirty);
+        let watcher =
+            notify::recommended_watcher(move |result: notify::Result<Event>| match result {
+                Ok(change) if head_event(&change) => event.notify_one(),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "checkout branch watch");
+                    event.notify_one();
+                }
+            });
+        let mut watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                tracing::warn!(%error, "starting checkout branch watch");
+                return;
+            }
+        };
+        let mut registered = HashSet::<PathBuf>::new();
+        loop {
+            let result = async {
+                let paths = self.db.read(checkout_paths).await?;
+                let desired = tokio::task::spawn_blocking(move || {
+                    paths.iter().flat_map(|path| {
+                        let checkout = Path::new(path);
+                        let metadata = viz_git::head_path(checkout)
+                            .and_then(|head| head.parent().map(Path::to_owned));
+                        [Some(checkout.to_owned()), metadata].into_iter().flatten()
+                    }).collect::<HashSet<_>>()
+                }).await.map_err(Error::worker("finding checkout HEAD paths"))?;
+                for dir in registered.difference(&desired) {
+                    if let Err(error) = watcher.unwatch(dir)
+                        && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+                    {
+                        tracing::warn!(path = %dir.display(), %error, "removing checkout branch watch");
+                    }
+                }
+                registered.retain(|dir| desired.contains(dir));
+                let added = desired.difference(&registered).cloned().collect::<Vec<_>>();
+                for dir in added {
+                    match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                        Ok(()) => { registered.insert(dir); }
+                        Err(error) => tracing::warn!(path = %dir.display(), %error, "watching checkout branches"),
+                    }
+                }
+                self.db.write(|tx| refresh_checkouts(tx)).await
+            }.await;
+            if let Err(error) = result {
+                tracing::warn!(error = %viz_rpc::Report(&error), "recording checkout branches");
+            }
+            tokio::select! {
+                () = self.closing.cancelled() => return,
+                () = self.journal.checkout_paths.notified() => {},
+                () = dirty.notified() => {},
+            }
+        }
+    }
+}
 
 impl Workspace {
     pub(super) async fn git_diff(&self, thread: ThreadId) -> Result<GitDiff, Error> {

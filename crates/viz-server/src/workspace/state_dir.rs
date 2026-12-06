@@ -6,7 +6,7 @@
 //!
 //! - One process owns a state directory: [`StateDir::claim`] takes a
 //!   non-blocking exclusive lock on `.lock` and fails if another server holds
-//!   it, since a second process cannot see the first one's staged blobs.
+//!   it, since a second process could run workspace effects independently.
 //! - A database is only created in a directory with no managed files. A missing
 //!   `workspace.sqlite3` next to blobs, attachments, or scratch folders is a
 //!   restore gone wrong or an unmounted volume, and is refused rather than

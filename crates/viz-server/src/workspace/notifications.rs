@@ -5,15 +5,9 @@
 //! that must agree with persisted rows run on the SQLite writer thread
 //! immediately after commit.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{collections::HashMap, sync::Arc};
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot, watch};
 use viz_protocol::LiveDelta;
 
 use super::{Workspace, store};
@@ -39,7 +33,7 @@ pub(crate) enum Change {
     Harnesses,
 }
 
-/// Captures the live delta and its source versions under the view lock.
+/// Captures the live delta and its source versions in writer order.
 #[derive(Debug)]
 pub(crate) struct LiveUpdate {
     pub base: u64,
@@ -51,76 +45,107 @@ pub(crate) struct LiveUpdate {
 
 /// A counted app watch, including while it is in flight from the SQLite writer.
 pub(crate) struct WatchLease {
-    updates: Arc<Updates>,
+    workspace: Arc<Workspace>,
     thread: ThreadId,
 }
 
 impl Drop for WatchLease {
     fn drop(&mut self) {
-        let mut views = self.updates.views.lock().expect("workspace lock poisoned");
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            views.watches.entry(self.thread)
-        {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
-                entry.remove();
-                tracing::trace!(thread = %self.thread, "last app watch released");
-            }
-        }
+        self.workspace.db.close_watch(self.thread);
     }
 }
 
-#[derive(Default)]
-struct Views {
-    /// Trimmed live snapshot per thread (computed once at publish time instead
-    /// of re-trimming per watcher).
-    preview_live: HashMap<ThreadId, (u64, u64, LiveTurn)>,
+/// A published view of the latest live previews and their journal watermark.
+#[derive(Clone)]
+pub(super) struct LiveViews {
+    previews: HashMap<ThreadId, LivePreview>,
     live_revision: u64,
-    watches: HashMap<ThreadId, usize>,
+    pub(super) committed: u64,
 }
 
-pub(super) struct Updates {
-    changes: broadcast::Sender<Change>,
-    views: Mutex<Views>,
-    committed: Arc<AtomicU64>,
+#[derive(Clone)]
+struct LivePreview {
+    version: u64,
+    committed: u64,
+    turn: Arc<LiveTurn>,
 }
 
-impl Updates {
-    pub(super) fn new(changes: broadcast::Sender<Change>, committed: Arc<AtomicU64>) -> Self {
+impl LiveViews {
+    pub(super) fn new(committed: u64) -> Self {
         Self {
-            changes,
-            views: Mutex::default(),
+            previews: HashMap::new(),
+            live_revision: 0,
             committed,
         }
     }
+
+    pub(super) fn snapshot(&self, thread: ThreadId) -> (u64, u64, u64, Option<LiveTurn>) {
+        let (version, committed, live) = self.previews.get(&thread).map_or_else(
+            || (0, self.committed, None),
+            |preview| {
+                (
+                    preview.version,
+                    preview.committed,
+                    Some((*preview.turn).clone()),
+                )
+            },
+        );
+        (self.live_revision, version, committed, live)
+    }
 }
 
-impl Updates {
-    /// Updates the in-memory live snapshot for `thread` and computes the
-    /// trimmed [`LiveDelta`] once for all watchers without cloning raw turns.
+/// The writer owns watch counts and publishes preview snapshots in commit
+/// order. Readers take an Arc and release the watch borrow before using it.
+pub(super) struct Views {
+    live: watch::Sender<Arc<LiveViews>>,
+    watches: HashMap<ThreadId, usize>,
+}
+
+impl Views {
+    pub(super) fn new(live: watch::Sender<Arc<LiveViews>>) -> Self {
+        Self {
+            live,
+            watches: HashMap::new(),
+        }
+    }
+
+    pub(super) fn commit(&self, revision: u64) {
+        self.live
+            .send_modify(|live| Arc::make_mut(live).committed = revision);
+    }
+
+    /// Trims and diffs each live turn once, outside the watch borrow.
     pub(super) fn live(&self, thread: ThreadId, live: Option<LiveTurn>) -> Option<Arc<LiveUpdate>> {
         let preview = live.map(store::live_preview);
-        let mut views = self.views.lock().expect("workspace lock poisoned");
-        let prior = views.preview_live.get(&thread);
-        let base = prior.map_or(0, |(version, _, _)| *version);
-        let prior = prior.map(|(_, _, live)| live);
+        let current = Arc::clone(&self.live.borrow());
+        let prior = current.previews.get(&thread);
+        let base = prior.map_or(0, |prior| prior.version);
+        let prior = prior.map(|prior| prior.turn.as_ref());
         if prior == preview.as_ref() {
             return None;
         }
+        let committed = current.committed;
+        let revision = current.live_revision + 1;
         let delta = LiveDelta::between(prior, preview.as_ref());
-        let committed = self.committed.load(Ordering::Acquire);
-        views.live_revision += 1;
-        let revision = views.live_revision;
-        let next = if let Some(preview) = preview {
-            views
-                .preview_live
-                .insert(thread, (revision, committed, preview));
-            revision
-        } else {
-            views.preview_live.remove(&thread);
-            0
-        };
-        drop(views);
+        drop(current);
+
+        let next = preview.as_ref().map_or(0, |_| revision);
+        self.live.send_modify(|live| {
+            let live = Arc::make_mut(live);
+            live.live_revision = revision;
+            if let Some(turn) = preview {
+                live.previews.insert(
+                    thread,
+                    LivePreview {
+                        version: revision,
+                        committed,
+                        turn: Arc::new(turn),
+                    },
+                );
+            } else {
+                live.previews.remove(&thread);
+            }
+        });
         Some(Arc::new(LiveUpdate {
             base,
             revision,
@@ -130,47 +155,26 @@ impl Updates {
         }))
     }
 
-    pub(super) fn latest(&self, thread: ThreadId) -> Option<LiveTurn> {
-        self.live_snapshot(thread).3
-    }
-
-    /// Reads the source watermark, baseline identity, and live value
-    /// atomically.
-    pub(super) fn live_snapshot(&self, thread: ThreadId) -> (u64, u64, u64, Option<LiveTurn>) {
-        let views = self.views.lock().expect("thread views poisoned");
-        let (version, committed, live) = views.preview_live.get(&thread).map_or_else(
-            || (0, self.committed.load(Ordering::Acquire), None),
-            |(version, committed, live)| (*version, *committed, Some(live.clone())),
-        );
-        (views.live_revision, version, committed, live)
-    }
-
     pub(super) fn remove(&self, thread: ThreadId) {
-        let mut views = self.views.lock().expect("workspace lock poisoned");
-        views.preview_live.remove(&thread);
-        views.watches.remove(&thread);
+        self.live.send_modify(|live| {
+            Arc::make_mut(live).previews.remove(&thread);
+        });
     }
 
-    fn open_watch(self: Arc<Self>, thread: ThreadId) -> WatchLease {
-        *self
-            .views
-            .lock()
-            .expect("workspace lock poisoned")
-            .watches
-            .entry(thread)
-            .or_default() += 1;
-        WatchLease {
-            updates: self,
-            thread,
+    fn open_watch(&mut self, thread: ThreadId) {
+        *self.watches.entry(thread).or_default() += 1;
+    }
+
+    pub(super) fn close_watch(&mut self, thread: ThreadId) {
+        let entry = self.watches.get_mut(&thread).expect("registered watch");
+        *entry -= 1;
+        if *entry == 0 {
+            self.watches.remove(&thread);
         }
     }
 
     pub(super) fn is_watched(&self, thread: ThreadId) -> bool {
-        self.views
-            .lock()
-            .expect("workspace lock poisoned")
-            .watches
-            .contains_key(&thread)
+        self.watches.contains_key(&thread)
     }
 }
 
@@ -179,25 +183,25 @@ impl Workspace {
     /// it after its commit, from the writer thread, so a revision read after a
     /// write returns covers that write.
     pub(crate) fn revision(&self) -> u64 {
-        self.journal.revision()
+        self.db.revision()
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Change> {
-        self.updates.changes.subscribe()
+        self.journal.updates.subscribe()
     }
 
     pub(super) fn live_delta(&self, thread: ThreadId, update: Arc<LiveUpdate>) {
-        let _ = self.updates.changes.send(Change::Live { thread, update });
+        let _ = self.journal.updates.send(Change::Live { thread, update });
     }
 
     pub(super) fn changed(&self, thread: Option<ThreadId>) {
         if let Some(thread) = thread {
-            let _ = self.updates.changes.send(Change::Thread(thread));
+            let _ = self.journal.updates.send(Change::Thread(thread));
         }
     }
 
     pub(super) fn harnesses_changed(&self) {
-        let _ = self.updates.changes.send(Change::Harnesses);
+        let _ = self.journal.updates.send(Change::Harnesses);
     }
 
     pub(super) fn relist(&self, thread: ThreadId) {
@@ -205,7 +209,7 @@ impl Workspace {
     }
 
     pub(super) fn settled(&self, thread: ThreadId) {
-        let _ = self.updates.changes.send(Change::Settled(thread));
+        let _ = self.journal.updates.send(Change::Settled(thread));
     }
 
     /// Counts an app watching `thread`, which also reads it.
@@ -214,15 +218,23 @@ impl Workspace {
         thread: ThreadId,
     ) -> Result<WatchLease, Error> {
         let ws = Arc::clone(self);
-        let lease = Arc::clone(&self.updates).open_watch(thread);
+        let (opened, lease) = oneshot::channel();
         self.db
             .write(move |tx| {
-                if store::mark_read(tx, thread)? {
-                    tx.after(move || ws.relist(thread));
-                }
+                let changed = store::mark_read(tx, thread)?;
+                tx.after_views(move |views| {
+                    if changed {
+                        ws.relist(thread);
+                    }
+                    views.open_watch(thread);
+                    let _ = opened.send(WatchLease {
+                        workspace: ws,
+                        thread,
+                    });
+                });
                 Ok(())
             })
             .await?;
-        Ok(lease)
+        lease.await.map_err(|_| Error::WriterStopped)
     }
 }

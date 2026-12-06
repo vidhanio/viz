@@ -12,213 +12,80 @@
 //! Managed worktrees are removed only for explicit deletion intents recorded
 //! in `worktree_removals`.
 //!
-//! [`ResourceLeases`] protects in-flight creations (blobs being written or
-//! staged, and scratch directories prepared outside the database) so
-//! reconciliation never races an operation that has yet to commit.
-
+//! Stages protect files until a transaction adopts them or their TTL expires.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
-use rusqlite::Connection;
-use tokio::sync::{RwLock, RwLockReadGuard};
-use viz_protocol::ThreadId;
+use rusqlite::{Connection, params};
+use viz_protocol::{BlobDigest, ThreadId};
 
-use super::{Workspace, db::Database, store};
+use super::{Workspace, blobs::blob_path, db::Database, store};
 use crate::error::Error;
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
-const CLIENT_STAGE_TTL: Duration = Duration::from_secs(600);
+const STAGE_TTL_MS: i64 = 10 * 60 * 1000;
+
+pub(super) fn stage_cutoff() -> i64 {
+    store::now() - STAGE_TTL_MS
+}
 /// File previews are memoized by a revision that stops being requested once
 /// the file changes, so age bounds them. Attachment previews go with their
 /// source blob through the foreign key instead.
 const FILE_PREVIEW_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// Deletes blob rows nothing references and no lease holds, then returns the
-/// blobs that remain. A preview goes once the blob it previews has.
-fn collect_blob_rows(db: &Connection, active: &HashSet<String>) -> Result<HashSet<String>, Error> {
+/// Plans deletion of unreferenced digests, including files that never acquired
+/// a blob row. Removing a source cascades to its previews and can release
+/// further blobs in the same transaction.
+fn plan_collection(db: &Connection, on_disk: &[String]) -> Result<Vec<String>, Error> {
+    let cutoff = stage_cutoff();
+    db.execute("DELETE FROM blob_stages WHERE created_at < ?1", [cutoff])?;
+    db.execute("DELETE FROM scratch_stages WHERE created_at < ?1", [cutoff])?;
     db.execute(
-        "DELETE FROM previews
-         WHERE source_file IS NOT NULL AND created_at < ?1",
+        "DELETE FROM previews WHERE source_file IS NOT NULL AND created_at < ?1",
         [store::now() - FILE_PREVIEW_TTL_MS],
     )?;
+    let mut unreferenced = db.prepare_cached(
+        "DELETE FROM blobs
+         WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
+           AND NOT EXISTS (SELECT 1 FROM previews WHERE previews.blob = blobs.id)
+           AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
+           AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = blobs.id)
+         RETURNING id",
+    )?;
+    let mut intent = db.prepare_cached("INSERT INTO blob_collections (id) VALUES (?1)")?;
     loop {
-        let orphans = db
-            .prepare_cached(
-                "SELECT id FROM blobs
-                 WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-                   AND NOT EXISTS (SELECT 1 FROM previews WHERE previews.blob = blobs.id)
-                   AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)",
-            )?
+        let ids = unreferenced
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut deleted = 0;
-        for id in orphans.iter().filter(|id| !active.contains(*id)) {
-            deleted += db.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
-        }
-        if deleted == 0 {
+        if ids.is_empty() {
             break;
         }
+        for id in ids {
+            intent.execute([id])?;
+        }
     }
-    known_blobs(db)
-}
-
-fn known_blobs(db: &Connection) -> Result<HashSet<String>, Error> {
+    db.execute(
+        "INSERT OR IGNORE INTO blob_collections (id)
+         SELECT value FROM json_each(?1) AS disk
+         WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id = disk.value)
+           AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = disk.value)",
+        [store::json(on_disk)?],
+    )?;
     Ok(db
-        .prepare_cached("SELECT id FROM blobs")?
+        .prepare_cached("SELECT id FROM blob_collections")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
-}
-
-/// In-memory lease registry preventing background reconciliation from removing
-/// external resources whose owning SQLite rows have not committed yet.
-#[derive(Debug, Default)]
-pub(crate) struct ResourceLeases {
-    state: Mutex<LeaseState>,
-    blob_files: Arc<RwLock<()>>,
-}
-
-#[derive(Debug, Default)]
-struct LeaseState {
-    blobs: HashMap<String, usize>,
-    client_staged_blobs: HashMap<(String, String), Instant>,
-    scratch_dirs: HashMap<PathBuf, usize>,
-}
-
-impl LeaseState {
-    fn expire_stages(&mut self) {
-        self.client_staged_blobs
-            .retain(|_, when| when.elapsed() < CLIENT_STAGE_TTL);
-    }
-
-    fn active_blobs(&self) -> HashSet<&str> {
-        self.blobs
-            .keys()
-            .chain(self.client_staged_blobs.keys().map(|(_, blob)| blob))
-            .map(String::as_str)
-            .collect()
-    }
-}
-
-/// RAII lease keeping a staged blob immune from garbage collection until its
-/// referencing SQLite transaction commits or rolls back.
-#[derive(Debug)]
-pub(crate) struct BlobPermit {
-    blob: String,
-    leases: Arc<ResourceLeases>,
-}
-
-impl Drop for BlobPermit {
-    fn drop(&mut self) {
-        let mut state = self.leases.lock();
-        let map = &mut state.blobs;
-        if let Some(count) = map.get_mut(&self.blob) {
-            if *count <= 1 {
-                map.remove(&self.blob);
-            } else {
-                *count -= 1;
-            }
-        }
-        drop(state);
-    }
-}
-
-/// RAII lease keeping a newly created scratch directory immune from background
-/// orphan sweeping until its thread commits to SQLite or is discarded.
-#[derive(Debug)]
-pub(crate) struct ScratchPermit {
-    path: PathBuf,
-    leases: Arc<ResourceLeases>,
-}
-
-impl Drop for ScratchPermit {
-    fn drop(&mut self) {
-        let mut state = self.leases.lock();
-        let map = &mut state.scratch_dirs;
-        if let Some(count) = map.get_mut(&self.path) {
-            if *count <= 1 {
-                map.remove(&self.path);
-            } else {
-                *count -= 1;
-            }
-        }
-        drop(state);
-    }
-}
-
-impl ResourceLeases {
-    fn lock(&self) -> MutexGuard<'_, LeaseState> {
-        self.state.lock().expect("workspace lock poisoned")
-    }
-
-    /// Keeps files reachable from a transcript snapshot openable until the
-    /// snapshot's reader has finished using them.
-    pub(super) async fn read_blob_files(&self) -> RwLockReadGuard<'_, ()> {
-        self.blob_files.read().await
-    }
-
-    /// Acquires a permit before checking for or publishing the digest on disk.
-    pub(crate) async fn lease_blob(self: &Arc<Self>, blob_id: &str) -> BlobPermit {
-        let _files = self.blob_files.read().await;
-        *self.lock().blobs.entry(blob_id.to_owned()).or_insert(0) += 1;
-        BlobPermit {
-            blob: blob_id.to_owned(),
-            leases: Arc::clone(self),
-        }
-    }
-
-    /// Keeps a content-plane stage alive for the authenticated principal.
-    pub(crate) fn mark_client_staged(&self, principal_key: &str, blob_id: &str) {
-        let mut state = self.lock();
-        state.expire_stages();
-        state.client_staged_blobs.insert(
-            (principal_key.to_owned(), blob_id.to_owned()),
-            Instant::now(),
-        );
-    }
-
-    /// Returns whether the principal holds an unexpired stage lease.
-    pub(crate) fn has_client_stage(&self, principal_key: &str, blob_id: &str) -> bool {
-        let mut state = self.lock();
-        state.expire_stages();
-        state
-            .client_staged_blobs
-            .contains_key(&(principal_key.to_owned(), blob_id.to_owned()))
-    }
-
-    /// Acquires an orphan-sweep lease before creating a scratch directory.
-    pub(crate) fn lease_scratch(self: &Arc<Self>, path: PathBuf) -> ScratchPermit {
-        *self.lock().scratch_dirs.entry(path.clone()).or_insert(0) += 1;
-        ScratchPermit {
-            path,
-            leases: Arc::clone(self),
-        }
-    }
-
-    /// Blobs a lease protects: being written, or staged by a client.
-    fn active_blobs(&self) -> HashSet<String> {
-        let mut state = self.lock();
-        state.expire_stages();
-        state
-            .active_blobs()
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-    }
-
-    fn is_scratch_leased(&self, path: &Path) -> bool {
-        self.lock().scratch_dirs.contains_key(path)
-    }
 }
 
 fn live_workspace_paths(db: &Connection) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
     let mut live_threads = HashSet::new();
     let mut live_paths: HashSet<PathBuf> = db
-        .prepare_cached("SELECT path FROM projects")?
+        .prepare_cached("SELECT path FROM projects UNION SELECT path FROM scratch_stages")?
         .query_map([], |row| row.get::<_, String>(0))?
         .map(|path| path.map(PathBuf::from))
         .collect::<rusqlite::Result<_>>()?;
@@ -233,52 +100,22 @@ fn live_workspace_paths(db: &Connection) -> Result<(HashSet<String>, HashSet<Pat
     Ok((live_threads, live_paths))
 }
 
-/// A blob directory that could not be read while sweeping.
-#[derive(Debug, thiserror::Error)]
-#[error("reading {path}")]
-pub struct SweepError {
-    pub path: PathBuf,
-    #[source]
-    pub source: io::Error,
-}
-
 /// Why startup reconciliation stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum ReconcileError {
-    #[error("reading what the database references")]
+    #[error("collecting unreferenced files")]
     Read(#[source] Error),
-    #[error(transparent)]
-    Sweep(#[from] SweepError),
-    #[error("the startup sweep panicked")]
-    Panicked(#[source] tokio::task::JoinError),
 }
 
-/// Startup reconciliation, before serving traffic: removes leftover temp
-/// files, blob files with no row, materialized attachment directories of
-/// deleted threads, and scratch directories no thread or project uses.
+/// Uses the same rows and collection rules before and after restart.
 pub(super) async fn reconcile_startup(
     dir: &Path,
     blobs_root: &Path,
     db: &Database,
 ) -> Result<(), ReconcileError> {
-    let (known, live_threads, live_paths) = db
-        .read(|db| {
-            let (live_threads, live_paths) = live_workspace_paths(db)?;
-            Ok((known_blobs(db)?, live_threads, live_paths))
-        })
+    collect(dir, blobs_root, db)
         .await
-        .map_err(ReconcileError::Read)?;
-    let dir = dir.to_owned();
-    let blobs_root = blobs_root.to_owned();
-    tokio::task::spawn_blocking(move || {
-        reconcile_blob_dir(&blobs_root.join("sha256"), &known, None)?;
-        sweep_upload_temps(&blobs_root.join("uploads"));
-        sweep_attachment_dirs(&dir.join("attachments"), &live_threads);
-        sweep_scratch_dirs(&dir.join("scratch"), &live_paths);
-        Ok(())
-    })
-    .await
-    .map_err(ReconcileError::Panicked)?
+        .map_err(ReconcileError::Read)
 }
 
 impl Workspace {
@@ -303,189 +140,158 @@ impl Workspace {
             );
             return;
         }
-        if let Err(error) = self.gc_blobs().await {
-            tracing::warn!(
-                error = &error as &dyn std::error::Error,
-                "collecting unreferenced attachment blobs"
-            );
+        if let Err(error) = collect(&self.dir, self.blobs.root(), &self.db).await {
+            tracing::warn!(error = %viz_rpc::Report(&error), "collecting workspace files");
         }
-        if let Err(error) = self.sweep_orphan_directories().await {
-            tracing::warn!(
-                error = &error as &dyn std::error::Error,
-                "sweeping orphaned workspace directories"
-            );
-        }
-    }
-
-    /// Deletes blobs nothing references, rows first and then their files.
-    ///
-    /// Readers hold the file gate while they open blobs, and may record a new
-    /// preview meanwhile, so collection takes the gate only when it is free and
-    /// otherwise waits for the next pass. A file written under a lease is
-    /// spared until the lease ends, whether or not its reference committed.
-    async fn gc_blobs(&self) -> Result<(), Error> {
-        let Ok(files) = Arc::clone(&self.leases.blob_files).try_write_owned() else {
-            return Ok(());
-        };
-        // The gate keeps new leases out, so leases can only end from here on:
-        // one taken before collection also spares a blob whose row commits
-        // after collection read the rest.
-        let active = Arc::new(self.leases.active_blobs());
-        let rows = Arc::clone(&active);
-        let known = self
-            .db
-            .write(move |tx| collect_blob_rows(tx, &rows))
-            .await?;
-        let root = self.blobs.root().join("sha256");
-        tokio::task::spawn_blocking(move || {
-            let _files = files;
-            reconcile_blob_dir(&root, &known, Some(&active))
-        })
-        .await
-        .map_err(Error::worker("blob collector"))?
-        .map_err(Error::from)
-    }
-
-    /// Reconciles `attachments/<thread>` and `scratch/<dir>` against SQLite.
-    ///
-    /// Disk is listed first and leases checked before SQLite is read, so a
-    /// directory created concurrently is either leased or already committed
-    /// when the database is read.
-    async fn sweep_orphan_directories(&self) -> Result<(), Error> {
-        let attachments_root = self.dir.join("attachments");
-        let scratch_root = self.dir.join("scratch");
-        let leases = Arc::clone(&self.leases);
-        let (attachment_candidates, scratch_candidates) = tokio::task::spawn_blocking(move || {
-            let attachments = list_child_entries(&attachments_root);
-            let scratch: Vec<PathBuf> = list_child_entries(&scratch_root)
-                .into_iter()
-                .map(|(_, path)| path)
-                .filter(|path| {
-                    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                    !leases.is_scratch_leased(&canonical)
-                })
-                .collect();
-            (attachments, scratch)
-        })
-        .await
-        .map_err(Error::worker("orphan scan"))?;
-        if attachment_candidates.is_empty() && scratch_candidates.is_empty() {
-            return Ok(());
-        }
-        let (live_threads, live_paths) = self.db.read(live_workspace_paths).await?;
-        let leases = Arc::clone(&self.leases);
-        tokio::task::spawn_blocking(move || {
-            for (name, path) in attachment_candidates {
-                if !live_threads.contains(&name) {
-                    remove_path(&path, "orphaned attachment directory");
-                }
-            }
-            for path in scratch_candidates {
-                let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if !live_paths
-                    .iter()
-                    .any(|live| live.starts_with(&path) || live.starts_with(&canonical))
-                    && !leases.is_scratch_leased(&canonical)
-                {
-                    remove_path(&path, "orphaned scratch directory");
-                }
-            }
-        })
-        .await
-        .map_err(Error::worker("orphan sweep"))?;
-        Ok(())
     }
 }
 
-/// Unlinks blob files with no row, and temporary files, except what `active`
-/// leases protect. At startup (`active` absent) nothing is in flight.
-fn reconcile_blob_dir(
-    sha_dir: &Path,
-    known: &HashSet<String>,
-    active: Option<&HashSet<String>>,
-) -> Result<(), SweepError> {
-    let failed = |path: &Path| {
-        let path = path.to_owned();
-        move |source| SweepError { path, source }
-    };
-    let entries = match fs::read_dir(sha_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => return Err(failed(sha_dir)(source)),
-    };
-    for shard in entries {
-        let shard = shard.map_err(failed(sha_dir))?;
-        let shard_path = shard.path();
-        if !shard.file_type().map_err(failed(&shard_path))?.is_dir() {
-            continue;
+/// Reused digest paths need an intent to exclude a new publisher while the
+/// unlink runs. Unique paths are listed before taking their reference snapshot.
+async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
+    let attachments = dir.join("attachments");
+    let scratch = dir.join("scratch");
+    let sha = blobs.join("sha256");
+    let uploads = blobs.join("uploads");
+    let (digests, orphans, uploads, attachments, scratch) =
+        tokio::task::spawn_blocking(move || {
+            let mut digests = Vec::new();
+            let mut orphans = Vec::new();
+            for (prefix, shard) in list_child_entries(&sha)? {
+                if shard.is_dir() {
+                    for (id, path) in list_child_entries(&shard)? {
+                        if BlobDigest::is_valid(&id) && prefix == id[..2] {
+                            digests.push(id);
+                        } else {
+                            orphans.push(path);
+                        }
+                    }
+                }
+            }
+            let scratch = list_child_entries(&scratch)?
+                .into_iter()
+                .map(|(_, path)| {
+                    let canonical = match fs::canonicalize(&path) {
+                        Ok(canonical) => canonical,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => path.clone(),
+                        Err(error) => return Err(error),
+                    };
+                    Ok((path, canonical))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok::<_, io::Error>((
+                digests,
+                orphans,
+                list_child_entries(&uploads)?,
+                list_child_entries(&attachments)?,
+                scratch,
+            ))
+        })
+        .await
+        .map_err(Error::worker("orphan scan"))?
+        .map_err(Error::storage("listing files for collection"))?;
+
+    let intents = db.write(move |tx| plan_collection(tx, &digests)).await?;
+    finish_collection(blobs, db, intents).await?;
+
+    let (stages, live_threads, live_paths) = db
+        .read(|db| {
+            let stages = db
+                .prepare_cached("SELECT id FROM blob_stages")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            let (threads, paths) = live_workspace_paths(db)?;
+            Ok((stages, threads, paths))
+        })
+        .await?;
+    tokio::task::spawn_blocking(move || {
+        for path in orphans {
+            sweep(&path, "orphaned blob temporary");
         }
-        for entry in fs::read_dir(&shard_path).map_err(failed(&shard_path))? {
-            let entry = entry.map_err(failed(&shard_path))?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let removable = if name.starts_with(".viz-tmp-") {
-                active.is_none()
-            } else {
-                !known.contains(name) && active.is_none_or(|active| !active.contains(name))
-            };
-            if removable {
-                remove_path(&entry.path(), "unreferenced blob");
+        for (name, path) in uploads {
+            if !stages.contains(&name) {
+                sweep(&path, "unreferenced upload");
             }
         }
+        for (name, path) in attachments {
+            if !live_threads.contains(&name) {
+                sweep(&path, "orphaned attachment directory");
+            }
+        }
+        for (path, canonical) in scratch {
+            if !live_paths
+                .iter()
+                .any(|live| live.starts_with(&path) || live.starts_with(&canonical))
+            {
+                sweep(&path, "orphaned scratch directory");
+            }
+        }
+    })
+    .await
+    .map_err(Error::worker("orphan sweep"))
+}
+
+async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> Result<(), Error> {
+    if intents.is_empty() {
+        return Ok(());
+    }
+    let root = root.to_owned();
+    let completed = tokio::task::spawn_blocking(move || {
+        let mut completed = Vec::new();
+        for id in intents {
+            let path = blob_path(&root, &id)?;
+            match remove_path(&path) {
+                Ok(()) => completed.push(id),
+                Err(error) => tracing::warn!(%id, %error, "collecting blob"),
+            }
+        }
+        Ok::<_, Error>(completed)
+    })
+    .await
+    .map_err(Error::worker("blob collection"))??;
+    if !completed.is_empty() {
+        db.write(move |tx| {
+            tx.execute(
+                "DELETE FROM blob_collections WHERE id IN (SELECT value FROM json_each(?1))",
+                params![store::json(&completed)?],
+            )?;
+            Ok(())
+        })
+        .await?;
     }
     Ok(())
 }
 
-fn sweep_upload_temps(root: &Path) {
-    for (_, path) in list_child_entries(root) {
-        remove_path(&path, "orphaned startup upload temporary file");
-    }
-}
-
-fn sweep_attachment_dirs(root: &Path, live_threads: &HashSet<String>) {
-    for (name, path) in list_child_entries(root) {
-        if !live_threads.contains(&name) {
-            remove_path(&path, "orphaned startup attachment directory");
-        }
-    }
-}
-
-fn sweep_scratch_dirs(root: &Path, live_paths: &HashSet<PathBuf>) {
-    for (_, path) in list_child_entries(root) {
-        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !live_paths
-            .iter()
-            .any(|live| live.starts_with(&path) || live.starts_with(&canonical))
-        {
-            remove_path(&path, "orphaned startup scratch directory");
-        }
-    }
-}
-
-fn list_child_entries(root: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
+fn list_child_entries(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         if let Ok(name) = entry.file_name().into_string() {
             out.push((name, entry.path()));
         }
     }
-    out
+    Ok(out)
 }
 
-fn remove_path(path: &Path, label: &str) {
+fn remove_path(path: &Path) -> io::Result<()> {
     let result = if path.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
     };
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = &error as &dyn std::error::Error, "removing {label}");
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn sweep(path: &Path, label: &str) {
+    if let Err(error) = remove_path(path) {
+        tracing::warn!(path = %path.display(), %error, "removing {label}");
     }
 }

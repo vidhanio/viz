@@ -11,13 +11,16 @@ use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits, starts_
 
 use super::{
     entry_wire::{preview, project_data},
-    from_json, now, require_thread,
+    from_json, require_thread,
 };
 use crate::{
     acp::Output,
     error::Error,
     wire::{Entry, EntryId, EntryPage, NewEntry, SearchHit, ThreadId},
-    workspace::{Workspace, attachments, blobs::BlobStore, reconcile::BlobPermit},
+    workspace::{
+        Workspace,
+        blobs::{BlobFile, BlobStore, StagedBlob},
+    },
 };
 
 /// The `entries.kind` an entry is stored under.
@@ -34,10 +37,10 @@ const fn kind(data: &NewEntry) -> &'static str {
 }
 
 /// An entry's stored form, with its payload blob already written. The blob's
-/// lease lasts until this is dropped, after the row referencing it commits.
+/// stage is adopted in the transaction that records the reference.
 pub(in crate::workspace) struct PreparedEntry {
     data: String,
-    blob: Option<(String, u64, BlobPermit)>,
+    blob: Option<StagedBlob>,
 }
 
 impl PreparedEntry {
@@ -69,13 +72,13 @@ impl PreparedEntry {
 
     /// Records the payload blob, returning its id and size for the row.
     fn record_blob(&self, db: &Connection) -> Result<(Option<&str>, Option<i64>), Error> {
-        let Some((blob, size, _lease)) = &self.blob else {
+        let Some(blob) = &self.blob else {
             return Ok((None, None));
         };
-        attachments::record_blob(db, blob, *size, "application/json", now())?;
+        blob.adopt(db, "application/json")?;
         Ok((
-            Some(blob),
-            Some(i64::try_from(*size).map_err(Error::corrupt)?),
+            Some(&blob.id),
+            Some(i64::try_from(blob.size).map_err(Error::corrupt)?),
         ))
     }
 }
@@ -147,12 +150,20 @@ impl EntryPayload {
         })
     }
 
-    /// The full entry, from its blob when it spilled.
-    async fn read(self, blobs: &BlobStore) -> Result<NewEntry, Error> {
-        match (self.blob, self.size) {
-            (Some(blob), Some(size)) => {
-                let bytes = blobs
-                    .read(&blob, size)
+    pub(super) fn open(&self, blobs: &BlobStore) -> Result<Option<BlobFile>, Error> {
+        self.blob
+            .as_deref()
+            .map(|id| blobs.open_file(id))
+            .transpose()
+            .map_err(|error| Error::EntryPayload(Box::new(error)))
+    }
+
+    /// The full entry, from its blob descriptor when it spilled.
+    async fn read(self, file: Option<BlobFile>) -> Result<NewEntry, Error> {
+        match (file, self.size) {
+            (Some(file), Some(size)) => {
+                let bytes = file
+                    .read(size)
                     .await
                     .map_err(|error| Error::EntryPayload(Box::new(error)))?;
                 serde_json::from_slice(&bytes).map_err(Error::corrupt)
@@ -317,33 +328,40 @@ async fn stored_tool(
     call: &str,
 ) -> Result<Option<Target>, Error> {
     let (session, call) = (session.to_owned(), call.to_owned());
+    let blobs = workspace.blobs.clone();
     let previous = workspace
         .db
         .read(move |db| {
-            db.prepare_cached(
-                "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
+            let prior = db
+                .prepare_cached(
+                    "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
                  WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
                  ORDER BY id DESC LIMIT 1",
-            )?
-            .query_row(params![thread, session, call], |row| {
-                Ok((
-                    row.get::<_, EntryId>(0)?,
-                    EntryPayload {
-                        data: row.get(1)?,
-                        blob: row.get(2)?,
-                        size: row.get::<_, Option<i64>>(3)?.map(i64::cast_unsigned),
-                        rev: row.get::<_, i64>(4)?.cast_unsigned(),
-                    },
-                ))
-            })
-            .optional()
-            .map_err(Error::from)
+                )?
+                .query_row(params![thread, session, call], |row| {
+                    Ok((
+                        row.get::<_, EntryId>(0)?,
+                        EntryPayload {
+                            data: row.get(1)?,
+                            blob: row.get(2)?,
+                            size: row.get::<_, Option<i64>>(3)?.map(i64::cast_unsigned),
+                            rev: row.get::<_, i64>(4)?.cast_unsigned(),
+                        },
+                    ))
+                })
+                .optional()?;
+            prior
+                .map(|(entry, payload)| {
+                    let file = payload.open(&blobs)?;
+                    Ok((entry, payload, file))
+                })
+                .transpose()
         })
         .await?;
-    let Some((previous, payload)) = previous else {
+    let Some((previous, payload, file)) = previous else {
         return Ok(None);
     };
-    Ok(match payload.read(&workspace.blobs).await? {
+    Ok(match payload.read(file).await? {
         NewEntry::Transcript(entry) if matches!(entry.body, Body::Tool(_)) => {
             Some(Target::Stored(previous, entry))
         }

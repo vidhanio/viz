@@ -598,7 +598,6 @@ impl Workspace {
                     ws.wake_quota(tx, group)?;
                 }
                 tx.after(move || {
-                    drop(staged);
                     ws.changed(Some(thread));
                 });
                 Ok(Some(claim))

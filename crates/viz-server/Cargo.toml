@@ -20,6 +20,7 @@ image.workspace = true
 infer.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
+notify.workspace = true
 parking_lot.workspace = true
 schemars.workspace = true
 sd-notify.workspace = true

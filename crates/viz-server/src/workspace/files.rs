@@ -1,5 +1,5 @@
 //! Nonblocking regular-file I/O, bounded line-window reads, MIME sniffing, and
-//! private atomic writes for `viz-server`.
+//! private directory creation for `viz-server`.
 //!
 //! Files opened for preview or streaming use `O_NONBLOCK | O_NOCTTY` on Unix
 //! and verify `fstat` reports a regular file before reading, preventing FIFOs,
@@ -8,7 +8,7 @@
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
+    io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom},
     path::{Component, Path, PathBuf},
 };
 
@@ -180,6 +180,22 @@ impl RegularFile {
         Ok((bytes, total))
     }
 
+    /// Reads from an immutable blob descriptor. Unlink changes ctime, but
+    /// the opened inode and its contents remain available until close.
+    pub(super) fn read_immutable_range(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<(Vec<u8>, u64)> {
+        use std::os::unix::fs::FileExt as _;
+        let count = usize::try_from(self.size.saturating_sub(offset))
+            .unwrap_or(len)
+            .min(len);
+        let mut bytes = vec![0; count];
+        self.file.read_exact_at(&mut bytes, offset)?;
+        Ok((bytes, self.size))
+    }
+
     fn verify_revision(&self) -> Result<(), FileError> {
         if file_revision(&self.file.metadata()?) != self.revision {
             return Err(io::Error::other("file changed during read").into());
@@ -309,25 +325,6 @@ pub(crate) fn sniff_mime(path: &Path, prefix: &[u8]) -> &'static str {
         .unwrap_or("application/octet-stream")
 }
 
-/// Atomically writes `bytes` to `path` with owner-only (`0600`) permissions on
-/// Unix, creating missing parent directories with `0700`.
-pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
-        })?;
-    ensure_private_dir(parent)?;
-    let (mut file, temp) = PrivateTemp::create(parent)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temp.path, path)?;
-    temp.disarm();
-    sync_dir(parent)
-}
-
 /// Flushes `dir`'s entries so a rename into it survives a crash.
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -350,47 +347,6 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(path)
-}
-
-struct PrivateTemp {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl PrivateTemp {
-    fn create(dir: &Path) -> io::Result<(File, Self)> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        for _ in 0..16 {
-            let path = dir.join(format!(".viz-tmp-{}", uuid::Uuid::new_v4()));
-            match options.open(&path) {
-                Ok(file) => return Ok((file, Self { path, armed: true })),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "temporary file name collision",
-        ))
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PrivateTemp {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
 }
 
 /// Decodes `bytes` as UTF-8, tolerating an incomplete trailing multi-byte
@@ -599,7 +555,7 @@ mod tests {
         ));
 
         let file_path = dir.path().join("sample.txt");
-        write_atomic_private(&file_path, b"one\ntwo\nthree\nfour\n").unwrap();
+        fs::write(&file_path, b"one\ntwo\nthree\nfour\n").unwrap();
 
         let file = RegularFile::open(&file_path).unwrap();
         let window = file
@@ -625,7 +581,7 @@ mod tests {
     fn regular_file_detects_binary_and_enforces_size_limit() {
         let dir = tempfile::tempdir().unwrap();
         let bin_path = dir.path().join("blob.bin");
-        write_atomic_private(&bin_path, &[0x00, 0xff, 0x01, 0x02]).unwrap();
+        fs::write(&bin_path, [0x00, 0xff, 0x01, 0x02]).unwrap();
 
         let file = RegularFile::open(&bin_path).unwrap();
         assert!(matches!(

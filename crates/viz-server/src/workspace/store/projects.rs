@@ -8,11 +8,8 @@ use std::{
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use viz_protocol::{ProjectId, ProjectSettings};
 
-use super::{super::worktree, from_json, json};
-use crate::{
-    error::Error,
-    wire::{Project, ThreadWorktree},
-};
+use super::{from_json, json};
+use crate::{error::Error, wire::Project};
 
 pub(in crate::workspace) async fn directory(path: &Path) -> Result<PathBuf, Error> {
     let path = if let Ok(rest) = path.strip_prefix("~") {
@@ -47,9 +44,13 @@ pub(in crate::workspace) struct StoredProject {
     pub(in crate::workspace) settings: ProjectSettings,
     id: ProjectId,
     created_at: i64,
+    git: bool,
+    branch: Option<String>,
 }
 
-const COLUMNS: &str = "id, path, name, created_at, settings";
+const COLUMNS: &str = "id, path, name, created_at, settings,
+    coalesce((SELECT is_git FROM checkouts WHERE path = projects.path), 0),
+    (SELECT branch FROM checkouts WHERE path = projects.path)";
 
 impl StoredProject {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<(Self, String)> {
@@ -60,6 +61,8 @@ impl StoredProject {
                 name: row.get(2)?,
                 created_at: row.get(3)?,
                 settings: ProjectSettings::default(),
+                git: row.get(5)?,
+                branch: row.get(6)?,
             },
             row.get(4)?,
         ))
@@ -94,6 +97,8 @@ impl StoredProject {
             name: name.to_owned(),
             created_at: super::now(),
             settings: ProjectSettings::default(),
+            git: false,
+            branch: None,
         };
         db.execute(
             "INSERT INTO projects (id, path, name, created_at, settings) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -123,58 +128,25 @@ impl StoredProject {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(in crate::workspace) fn into_project_row(self) -> ProjectRow {
-        ProjectRow {
+    pub(in crate::workspace) fn into_project(self) -> Project {
+        Project {
             id: self.id,
             path: self.path,
             name: self.name,
             created_at: self.created_at,
             settings: self.settings,
+            git: self.git,
+            branch: self.branch,
+            partial: false,
         }
     }
 }
 
-/// Persisted project row fetched synchronously from SQLite before async Git
-/// enrichment runs outside any database lock.
-#[derive(Debug)]
-pub(in crate::workspace) struct ProjectRow {
-    pub(in crate::workspace) id: ProjectId,
-    pub(in crate::workspace) path: String,
-    pub(in crate::workspace) name: String,
-    pub(in crate::workspace) created_at: i64,
-    pub(in crate::workspace) settings: ProjectSettings,
-}
-
-/// A project with its checkout's Git state (runs outside any SQLite closure).
-pub(in crate::workspace) async fn project_at(row: ProjectRow) -> Project {
-    let checkout = worktree::head(Path::new(&row.path)).await;
-    Project {
-        id: row.id,
-        settings: row.settings,
-        git: checkout.is_some(),
-        branch: checkout.flatten(),
-        path: row.path,
-        name: row.name,
-        created_at: row.created_at,
-        partial: false,
-    }
-}
-
-/// A thread's worktree, with its branch read from disk (runs outside any
-/// SQLite closure).
-pub(in crate::workspace) async fn thread_worktree(path: Option<String>) -> Option<ThreadWorktree> {
-    let path = path?;
-    Some(ThreadWorktree {
-        branch: worktree::head(Path::new(&path)).await.flatten(),
-        path,
-    })
-}
-
-pub(in crate::workspace) fn project_rows(db: &Connection) -> Result<Vec<ProjectRow>, Error> {
+pub(in crate::workspace) fn project_rows(db: &Connection) -> Result<Vec<Project>, Error> {
     db.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM projects ORDER BY name, path"
     ))?
     .query_map([], StoredProject::from_row)?
-    .map(|row| Ok(StoredProject::decode(row?)?.into_project_row()))
+    .map(|row| Ok(StoredProject::decode(row?)?.into_project()))
     .collect()
 }

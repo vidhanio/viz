@@ -99,7 +99,6 @@ impl Workspace {
         run: RunId,
         body: RequestBody,
     ) -> Result<Option<HarnessRequestId>, Error> {
-        let updates = Arc::clone(&self.updates);
         self.db
             .write(move |tx| {
                 if runs::status(tx, thread, run)? != Some(RunStatus::Running)
@@ -108,7 +107,7 @@ impl Workspace {
                 {
                     return Ok(None);
                 }
-                let watched = updates.is_watched(thread);
+                let watched = tx.is_watched(thread);
                 let request = store::insert_request(tx, thread, run, body)?;
                 store::touch(tx, thread, |current| {
                     lifecycle::on_request(current, watched)

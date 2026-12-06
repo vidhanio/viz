@@ -14,13 +14,6 @@ use crate::{
 const RELEASE_MARKER: &str = "viz-worktree-release";
 const OWNER_MARKER: &str = "viz-managed-checkout";
 
-pub(super) async fn head(path: &Path) -> Option<Option<String>> {
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || viz_git::fast_head_branch(&path))
-        .await
-        .ok()?
-}
-
 pub(super) async fn repository(path: &str) -> Option<PathBuf> {
     let repo = Repository::discover(Path::new(path), &CancellationToken::new())
         .await

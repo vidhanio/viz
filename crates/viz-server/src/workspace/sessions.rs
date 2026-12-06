@@ -289,13 +289,12 @@ impl Workspace {
         thread: ThreadId,
         failure: SetupFailure,
     ) -> Result<(), Error> {
-        let updates = Arc::clone(&self.updates);
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
                 store::record_setup_failure(tx, thread, &failure)?;
                 let (current, _) = store::lifecycle(tx, thread)?;
-                let next = on_run_end(&current, updates.is_watched(thread));
+                let next = on_run_end(&current, tx.is_watched(thread));
                 store::save_lifecycle(tx, thread, &next)?;
                 tx.after(move || ws.relist(thread));
                 Ok(())
@@ -389,7 +388,11 @@ pub(super) fn load_catalog(db: &Connection, name: &str) -> Result<Option<Catalog
         .prepare_cached("SELECT data FROM harness_catalogs WHERE name = ?1")?
         .query_row([name], |row| row.get::<_, String>(0))
         .optional()?
-        .and_then(|data| serde_json::from_str(&data).ok()))
+        .and_then(|data| {
+            serde_json::from_str::<Option<Catalog>>(&data)
+                .ok()
+                .flatten()
+        }))
 }
 
 pub(super) fn save_catalog(db: &Connection, name: &str, data: &Catalog) -> Result<(), Error> {

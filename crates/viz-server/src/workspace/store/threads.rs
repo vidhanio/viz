@@ -10,7 +10,7 @@ use crate::{
     error::Error,
     wire::{
         AttachmentCapabilities, CapacityWait, Command, ConfigOption, SetupFailure, ThreadId,
-        ThreadState, ThreadSummary, Usage,
+        ThreadState, ThreadSummary, ThreadWorktree, Usage,
     },
     workspace::decisions::{
         lifecycle as triage,
@@ -138,7 +138,7 @@ pub(in crate::workspace) struct StoredThread {
     pub(in crate::workspace) title: String,
     pub(in crate::workspace) user_title: bool,
     harness: String,
-    cwd: String,
+    pub(in crate::workspace) cwd: String,
     pub(in crate::workspace) project: Option<String>,
     pub(in crate::workspace) worktree: Option<String>,
     parent: Option<ThreadId>,
@@ -154,11 +154,12 @@ pub(in crate::workspace) struct StoredThread {
     /// The quota group this thread is waiting on, if it has asked for a slot
     /// and not yet started.
     capacity_group: Option<String>,
+    branch: Option<String>,
 }
 
 const COLUMNS: &str = "id, title, user_title, harness, cwd, project, worktree, parent, \
      parent_environment, archived, unread, updated_at, session, model, thinking, settled_at, \
-     last_input_at, setup_failure, capacity_group";
+     last_input_at, setup_failure, capacity_group, (SELECT branch FROM checkouts WHERE path = threads.worktree)";
 
 impl StoredThread {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -186,6 +187,7 @@ impl StoredThread {
             last_input_at: row.get(16)?,
             setup_failure: row.get(17)?,
             capacity_group: row.get(18)?,
+            branch: row.get(19)?,
         })
     }
 
@@ -232,6 +234,13 @@ impl StoredThread {
         decode_session(self.id, &self.session)
     }
 
+    pub(in crate::workspace) fn worktree(&self) -> Option<ThreadWorktree> {
+        self.worktree.as_ref().map(|path| ThreadWorktree {
+            path: path.clone(),
+            branch: self.branch.clone(),
+        })
+    }
+
     pub(in crate::workspace) fn into_binding(self) -> Binding {
         Binding {
             session: decode_session(self.id, &self.session),
@@ -256,7 +265,10 @@ impl StoredThread {
                 parent: self.parent,
                 parent_environment: self.parent_environment,
                 project: self.project,
-                worktree: None,
+                worktree: self.worktree.map(|path| ThreadWorktree {
+                    path,
+                    branch: self.branch,
+                }),
                 harness_name: String::new(),
                 harness: self.harness,
                 status,
@@ -270,7 +282,6 @@ impl StoredThread {
                 lifecycle,
             },
             activity,
-            worktree_path: self.worktree,
         }
     }
 }
@@ -430,12 +441,10 @@ pub(in crate::workspace) fn create_thread_record(
     Ok(id)
 }
 
-/// Raw persisted thread record ready to be enriched with harness labels and
-/// worktree Git branches outside any database lock.
+/// Persisted summary and the activity used to sort it.
 pub(in crate::workspace) struct ThreadRecord {
     pub(in crate::workspace) summary: ThreadSummary,
     pub(in crate::workspace) activity: triage::Activity,
-    pub(in crate::workspace) worktree_path: Option<String>,
 }
 
 pub(in crate::workspace) fn thread_rows(
@@ -470,12 +479,11 @@ pub(in crate::workspace) fn thread_row(
     Ok(Some(record.into_summary(lifecycle::activity(db, thread)?)))
 }
 
-/// Reads persisted thread state within the caller's snapshot. The caller
-/// resolves its worktree branch after releasing the snapshot.
+/// Reads persisted thread state within the caller's snapshot.
 pub(in crate::workspace) fn state_row(
     db: &Connection,
     thread: ThreadId,
-) -> Result<(ThreadState, Option<String>), Error> {
+) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread)?;
     let session = record.saved_session();
     let status = super::super::runs::read_status(db, thread, record.setup_failed())?;
@@ -483,28 +491,28 @@ pub(in crate::workspace) fn state_row(
     let queue = super::super::runs::read_queue(db, thread)?;
     let held = !queue.is_empty() && super::super::runs::is_held(db, thread)?;
     let setup_failure = record.setup_failure()?;
-    Ok((
-        ThreadState {
-            harness: record.harness,
-            project: record.project,
-            worktree: None,
-            cwd: record.cwd,
-            status,
-            options: session.options,
-            commands: session.commands,
-            attachments: AttachmentCapabilities {
-                images: session.images,
-            },
-            usage: session.usage,
-            live: None,
-            requests,
-            requests_next: None,
-            queue: queue.into_iter().map(Into::into).collect(),
-            queue_next: None,
-            held,
-            setup_failure,
-            capacity: record.capacity_group.map(|group| CapacityWait { group }),
+    Ok(ThreadState {
+        harness: record.harness,
+        project: record.project,
+        worktree: record.worktree.map(|path| ThreadWorktree {
+            path,
+            branch: record.branch,
+        }),
+        cwd: record.cwd,
+        status,
+        options: session.options,
+        commands: session.commands,
+        attachments: AttachmentCapabilities {
+            images: session.images,
         },
-        record.worktree,
-    ))
+        usage: session.usage,
+        live: None,
+        requests,
+        requests_next: None,
+        queue: queue.into_iter().map(Into::into).collect(),
+        queue_next: None,
+        held,
+        setup_failure,
+        capacity: record.capacity_group.map(|group| CapacityWait { group }),
+    })
 }

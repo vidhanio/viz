@@ -53,11 +53,8 @@ pub(crate) use self::{
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
     notifications::{Change, WatchLease},
-    reconcile::SweepError,
 };
-use self::{
-    db::Database, notifications::Updates, reconcile::ResourceLeases, worker::SupervisorMsg,
-};
+use self::{db::Database, worker::SupervisorMsg};
 use crate::{
     config::{Config, HarnessConfig},
     error::Error,
@@ -68,7 +65,7 @@ use crate::{
 pub(crate) struct Workspace {
     /// Concurrent WAL reader pool paired with a serialized synchronous SQLite
     /// writer thread.
-    pub(crate) db: Database,
+    pub(crate) db: Arc<Database>,
     pub(crate) journal: Arc<journal::Journal>,
     /// The lock on the state directory, held for the server's lifetime.
     state: state_dir::StateDir,
@@ -80,17 +77,15 @@ pub(crate) struct Workspace {
     dir: PathBuf,
     /// Where projectless threads get their private folders.
     scratch: PathBuf,
-    leases: Arc<ResourceLeases>,
     blobs: blobs::BlobStore,
     /// Canonical parent of the worktrees viz creates. A checkout below it
     /// also needs a matching ownership marker before viz can remove it.
     worktrees: PathBuf,
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
-    updates: Arc<Updates>,
     quota_groups: BTreeMap<String, i64>,
     supervisor: tokio::sync::mpsc::UnboundedSender<SupervisorMsg>,
-    checks: harnesses::Checks,
+    checks: tokio::sync::mpsc::UnboundedSender<String>,
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
     pub(crate) delegations: Arc<Notify>,
@@ -184,8 +179,6 @@ impl Workspace {
         let cwd = tokio::fs::canonicalize(&config.cwd)
             .await
             .unwrap_or_else(|_| config.cwd.clone());
-        let leases = Arc::new(ResourceLeases::default());
-        let blobs = blobs::BlobStore::open(&dir, Arc::clone(&leases))?;
         let path = state.database().to_owned();
         let journal = Arc::new(journal::Journal::new(
             config.environment.clone(),
@@ -202,6 +195,8 @@ impl Workspace {
             Ok::<_, OpenError>((db, identity))
         })
         .await??;
+        let db = Arc::new(db);
+        let blobs = blobs::BlobStore::open(&dir, Arc::clone(&db))?;
         let closing = CancellationToken::new();
         let scratch = scratch::root(&dir, &closing).await?;
         if !state.is_fresh() {
@@ -210,14 +205,14 @@ impl Workspace {
         // Settlement, and removal of waits without queued work, run before any
         // worker can admit queued work, so attempts and dead waits left by a
         // previous process cannot consume capacity.
-        db.write(|tx| runs::recover(tx))
-            .await
-            .map_err(OpenError::Recover)?;
-        let updates = Arc::new(Updates::new(
-            journal.updates.clone(),
-            Arc::clone(&journal.seq),
-        ));
+        db.write(|tx| {
+            git::refresh_checkouts(tx)?;
+            runs::recover(tx)
+        })
+        .await
+        .map_err(OpenError::Recover)?;
         let (supervisor, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (checks, catalogue) = tokio::sync::mpsc::unbounded_channel();
         let workspace = Arc::new(Self {
             db,
             journal,
@@ -227,22 +222,24 @@ impl Workspace {
             cwd,
             dir,
             scratch,
-            leases,
             blobs,
             worktrees,
             default_harness: config.default_harness.clone(),
             harnesses: config.harnesses.clone(),
-            updates,
             quota_groups: config.quota_groups.clone(),
             supervisor,
-            checks: harnesses::Checks::default(),
+            checks,
             delegations: Arc::new(Notify::new()),
             agent: agent::AgentContext::new(&config.environment, &config.socket),
             closing,
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
-        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox);
+        let worker = Self::supervise(Arc::downgrade(&workspace), inbox);
+        let catalogue = Arc::clone(&workspace).catalogue(catalogue);
+        let supervisor = async move {
+            tokio::join!(worker, catalogue);
+        };
         Ok((workspace, supervisor))
     }
 
@@ -257,19 +254,18 @@ impl Workspace {
             self.wake(thread);
         }
         self.jobs.spawn(Arc::clone(self).reconcile_forever());
+        self.jobs.spawn(Arc::clone(self).watch_branches());
         Ok(())
     }
 
     pub(crate) async fn list_projects(&self) -> Result<viz_protocol::ProjectList, Error> {
         let journal = Arc::clone(&self.journal);
-        let (rev, rows) = self
+        let (rev, mut projects) = self
             .db
             .read(move |db| Ok((journal.cursor(db)?.seq, store::project_rows(db)?)))
             .await?;
-        Ok(viz_protocol::ProjectList {
-            rev,
-            projects: projects(rows).await,
-        })
+        projects.sort_by_key(|project| project.settings.order.unwrap_or(i64::MAX));
+        Ok(viz_protocol::ProjectList { rev, projects })
     }
 
     /// The frozen directory and its cursor are read in the same WAL snapshot.
@@ -290,11 +286,9 @@ impl Workspace {
 
     pub(crate) async fn read_project(&self, path: &str) -> Result<crate::wire::Project, Error> {
         let path = path.to_owned();
-        let row = self
-            .db
-            .read(move |db| Ok(store::StoredProject::require(db, &path)?.into_project_row()))
-            .await?;
-        Ok(store::project_at(row).await)
+        self.db
+            .read(move |db| Ok(store::StoredProject::require(db, &path)?.into_project()))
+            .await
     }
 
     pub(crate) async fn list_threads(
@@ -315,39 +309,17 @@ impl Workspace {
             .await?;
         Ok(viz_protocol::ThreadList {
             rev,
-            threads: self.summaries(records).await,
+            threads: self.summaries(records),
         })
     }
 
     /// Summaries for thread records, with their harness names and worktree
     /// branches, in list order.
-    async fn summaries(
-        &self,
-        records: Vec<store::ThreadRecord>,
-    ) -> Vec<crate::wire::ThreadSummary> {
-        let mut unique_worktrees: Vec<String> = records
-            .iter()
-            .filter_map(|record| record.worktree_path.clone())
-            .collect();
-        unique_worktrees.sort_unstable();
-        unique_worktrees.dedup();
-        let resolved: std::collections::HashMap<String, crate::wire::ThreadWorktree> =
-            futures_util::future::join_all(unique_worktrees.into_iter().map(|path| async move {
-                store::thread_worktree(Some(path.clone()))
-                    .await
-                    .map(|wt| (path, wt))
-            }))
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+    fn summaries(&self, records: Vec<store::ThreadRecord>) -> Vec<crate::wire::ThreadSummary> {
         let mut threads: Vec<_> = records
             .into_iter()
             .map(|mut record| {
                 record.summary.harness_name = self.harness_name(&record.summary.harness).to_owned();
-                if let Some(path) = record.worktree_path.as_deref() {
-                    record.summary.worktree = resolved.get(path).cloned();
-                }
                 (record.summary, record.activity)
             })
             .collect();
@@ -363,16 +335,15 @@ impl Workspace {
     }
 
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
-        let updates = Arc::clone(&self.updates);
-        let (mut state, worktree_path) = self
+        let views = Arc::clone(&self.db);
+        let mut state = self
             .db
             .read(move |db| {
-                let (mut state, worktree_path) = store::state_row(db, thread)?;
-                state.live = updates.latest(thread);
-                Ok((state, worktree_path))
+                let mut state = store::state_row(db, thread)?;
+                state.live = views.live().snapshot(thread).3;
+                Ok(state)
             })
             .await?;
-        state.worktree = store::thread_worktree(worktree_path).await;
         state_wire::project(&mut state);
         Ok(state)
     }
@@ -447,7 +418,7 @@ impl Workspace {
         &self,
         thread: ThreadId,
     ) -> (u64, u64, u64, Option<viz_protocol::LiveTurn>) {
-        self.updates.live_snapshot(thread)
+        self.db.live().snapshot(thread)
     }
 
     /// Waits for run `requested` to end, or without one for the thread to go
@@ -515,19 +486,18 @@ impl Workspace {
 
     pub(crate) async fn read_blob(&self, blob_id: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
         self.blobs
-            .read(
-                blob_id,
-                max_bytes.min(viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64),
-            )
+            .open_blob(blob_id)
+            .await?
+            .read(max_bytes.min(viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64))
             .await
     }
 
     /// Begins a disk-streamed upload into `$STATE/<env>/blobs/uploads/`.
-    pub(crate) async fn begin_upload(&self) -> Result<StagedUpload, Error> {
-        self.blobs.begin_upload().await
+    pub(crate) async fn begin_upload(&self, principal: &str) -> Result<StagedUpload, Error> {
+        self.blobs.begin_upload(principal.to_owned()).await
     }
 
-    /// Commits a disk-streamed upload under a principal-scoped stage lease.
+    /// Commits a disk-streamed upload under a principal-scoped stage.
     pub(crate) async fn stage_committed_blob(
         &self,
         principal_key: &str,
@@ -537,12 +507,23 @@ impl Workspace {
         expected_size: u64,
     ) -> Result<viz_protocol::BlobInfo, Error> {
         attachments::validate_name(&name)?;
-        let (blob_id, size, permit) = match upload {
-            Some(upload) => upload.finish(expected_size).await?,
-            None if expected_size == 0 => self.blobs.put(Vec::new()).await?,
-            None => return Err(Error::invalid("upload handle is missing")),
-        };
-        attachments::stage_committed(self, principal_key, name, mime, blob_id, size, permit).await
+        let blob = self
+            .blobs
+            .stage_upload(
+                upload,
+                expected_size,
+                principal_key.to_owned(),
+                mime.clone(),
+            )
+            .await?;
+        Ok(viz_protocol::BlobInfo {
+            reference: viz_protocol::BlobRef {
+                blob: viz_protocol::BlobDigest::try_from(blob.id)?,
+                name,
+                mime,
+            },
+            size: blob.size,
+        })
     }
 
     /// Reads one content-plane chunk for a thread-owned attachment, serving a
@@ -555,39 +536,38 @@ impl Workspace {
         offset: u64,
         len: usize,
     ) -> Result<(Vec<u8>, u64, String), Error> {
-        let _files = self.leases.read_blob_files().await;
-        let info = self.stat_blob(thread, attachment).await?;
-        match variant {
-            viz_protocol::ContentVariant::Original => {
-                let (bytes, total) = self
-                    .blobs
-                    .read_range(info.reference.blob.as_str(), offset, len)
-                    .await?;
-                Ok((bytes, total, info.reference.mime))
-            }
-            viz_protocol::ContentVariant::Preview { max_px } => {
-                if let Some(chunk) = self
-                    .preview_chunk(
-                        previews::Source::Blob {
-                            id: info.reference.blob.as_str(),
-                            size: info.size,
-                            mime: &info.reference.mime,
-                        },
-                        max_px,
-                        offset,
-                        len,
-                    )
-                    .await?
-                {
-                    return Ok(chunk);
-                }
-                let (bytes, total) = self
-                    .blobs
-                    .read_range(info.reference.blob.as_str(), offset, len)
-                    .await?;
-                Ok((bytes, total, info.reference.mime))
+        if let viz_protocol::ContentVariant::Preview { max_px } = variant {
+            let info = self.stat_blob(thread, attachment).await?;
+            if let Some(chunk) = self
+                .preview_chunk(
+                    previews::Source::Blob {
+                        id: info.reference.blob.as_str(),
+                        size: info.size,
+                        mime: &info.reference.mime,
+                    },
+                    max_px,
+                    offset,
+                    len,
+                )
+                .await?
+            {
+                return Ok(chunk);
             }
         }
+        let attachment = attachment.to_owned();
+        let blobs = self.blobs.clone();
+        let (file, mime) = self
+            .db
+            .read(move |db| {
+                let info = attachments::stat(db, thread, &attachment)?;
+                Ok((
+                    blobs.open_file(info.reference.blob.as_str())?,
+                    info.reference.mime,
+                ))
+            })
+            .await?;
+        let (bytes, total) = file.range(offset, len).await?;
+        Ok((bytes, total, mime))
     }
 
     /// Resolves a client file path against an optional thread or project root.
@@ -643,7 +623,6 @@ impl Workspace {
         let Some(clamped) = preview_px else {
             return Ok((bytes, total, mime, revision));
         };
-        let _files = self.leases.read_blob_files().await;
         if let Some((bytes, total, mime)) = self
             .preview_chunk(
                 previews::Source::File {
@@ -719,14 +698,6 @@ impl Workspace {
     fn default_cwd(&self) -> &Path {
         &self.cwd
     }
-}
-
-/// Projects with their checkouts' Git state, in the user's order.
-async fn projects(rows: Vec<store::ProjectRow>) -> Vec<crate::wire::Project> {
-    let mut projects: Vec<_> =
-        futures_util::future::join_all(rows.into_iter().map(store::project_at)).await;
-    projects.sort_by_key(|project| project.settings.order.unwrap_or(i64::MAX));
-    projects
 }
 
 /// Reads one chunk of a regular file, requesting a server-side render when

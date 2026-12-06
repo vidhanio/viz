@@ -3,13 +3,13 @@
 //! Each delivery has an idempotency key. The child identity exists before
 //! dispatch, and the origin follows the acknowledged run after reconnect.
 
-use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use tokio::{sync::watch, task::JoinHandle, time};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
+    time,
+};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelChild, CancelDelivery,
@@ -33,12 +33,20 @@ const WAIT: Duration = Duration::from_secs(25);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
+pub(crate) struct DispatchRequest {
+    parent: ThreadId,
+    environment: String,
+    request_id: Option<String>,
+    title: String,
+    delegation: Delegation,
+    reply: oneshot::Sender<Result<ChildThread, Error>>,
+}
+
 pub(crate) struct Delegations {
     workspace: Arc<Workspace>,
     peers: Arc<Peers>,
     shutdown: CancellationToken,
-    /// Delegations with a driver running.
-    driving: Mutex<HashSet<RunId>>,
+    dispatch: mpsc::UnboundedSender<DispatchRequest>,
     /// Wakes drivers waiting on a child, so a cancelled task stops its child
     /// now instead of after the current wait.
     cancelled: watch::Sender<()>,
@@ -51,21 +59,38 @@ impl std::fmt::Debug for Delegations {
 }
 
 impl Delegations {
-    pub(crate) fn new(workspace: Arc<Workspace>, peers: Arc<Peers>) -> Arc<Self> {
-        Arc::new(Self {
-            workspace,
-            peers,
-            shutdown: CancellationToken::new(),
-            driving: Mutex::default(),
-            cancelled: watch::Sender::new(()),
-        })
+    pub(crate) fn new(
+        workspace: Arc<Workspace>,
+        peers: Arc<Peers>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<DispatchRequest>) {
+        let (dispatch, inbox) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                workspace,
+                peers,
+                shutdown: CancellationToken::new(),
+                dispatch,
+                cancelled: watch::Sender::new(()),
+            }),
+            inbox,
+        )
     }
 
-    pub(crate) fn resume(self: &Arc<Self>) -> JoinHandle<()> {
-        for (environment, link) in self.peers.links() {
-            tokio::spawn(Arc::clone(self).follow_link(environment.to_owned(), link));
-        }
-        tokio::spawn(Arc::clone(self).supervise())
+    pub(crate) fn resume(
+        self: &Arc<Self>,
+        inbox: mpsc::UnboundedReceiver<DispatchRequest>,
+    ) -> JoinHandle<()> {
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut links = JoinSet::new();
+            for (environment, link) in service.peers.links() {
+                links.spawn(Arc::clone(&service).follow_link(environment.to_owned(), link));
+            }
+            service.supervise(inbox).await;
+            while let Some(result) = links.join_next().await {
+                result.expect("delegation link task panicked");
+            }
+        })
     }
 
     /// Republishes an environment's delegations whenever its link comes up or
@@ -140,17 +165,20 @@ impl Delegations {
             attachments: input.attachments,
         };
         let request_id = input.request_id.map(|key| key.as_str().to_owned());
-        let (task, created) = self
-            .workspace
-            .record_delegation(parent, environment, request_id, title, delegation)
-            .await?;
-        if !created || !self.claim(task.id) {
-            return Ok(self.wire(&task));
-        }
-        let service = Arc::clone(self);
-        tokio::spawn(async move { service.begin(task).await })
+        let (reply, result) = oneshot::channel();
+        self.dispatch
+            .send(DispatchRequest {
+                parent,
+                environment,
+                request_id,
+                title,
+                delegation,
+                reply,
+            })
+            .map_err(|_| Error::unavailable("delegation supervisor stopped"))?;
+        result
             .await
-            .map_err(Error::worker("dispatch delegated run"))?
+            .map_err(|_| Error::unavailable("delegation supervisor stopped"))?
     }
 
     async fn begin(self: &Arc<Self>, delivery: DelegatedRun) -> Result<ChildThread, Error> {
@@ -159,7 +187,6 @@ impl Delegations {
             Ok(Some(launched)) => self.workspace.delegation_started(id, launched).await,
             Ok(None) => Ok(()),
             Err(error) if error.rejected() => {
-                self.release(id);
                 self.workspace.forget_delegation(id).await?;
                 return Err(error);
             }
@@ -168,7 +195,6 @@ impl Delegations {
                 Ok(())
             }
         };
-        self.spawn_driver(id);
         started?;
         let saved = self
             .workspace
@@ -189,50 +215,64 @@ impl Delegations {
         Ok(self.wire(&task))
     }
 
-    async fn supervise(self: Arc<Self>) {
+    async fn supervise(self: Arc<Self>, mut inbox: mpsc::UnboundedReceiver<DispatchRequest>) {
+        let mut active = HashSet::new();
+        let mut drivers = JoinSet::new();
+        let mut scan = time::interval(SCAN);
+        scan.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
-            match self.workspace.unfinished_delegations().await {
-                Ok(delegations) => {
-                    for task in delegations {
-                        if self.claim(task.id) {
-                            self.spawn_driver(task.id);
+            tokio::select! {
+                () = self.shutdown.cancelled() => break,
+                Some(request) = inbox.recv() => {
+                    let DispatchRequest { parent, environment, request_id, title, delegation, reply } = request;
+                    match self.workspace.record_delegation(parent, environment, request_id, title, delegation).await {
+                        Ok((task, true)) => {
+                            let id = task.id;
+                            active.insert(id);
+                            let service = Arc::clone(&self);
+                            drivers.spawn(async move {
+                                let started = service.begin(task).await;
+                                let _ = reply.send(started);
+                                service.drive(id).await;
+                                id
+                            });
                         }
+                        Ok((task, false)) => { let _ = reply.send(Ok(self.wire(&task))); }
+                        Err(error) => { let _ = reply.send(Err(error)); }
                     }
                 }
-                Err(error) => tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    "reading delegated delegations"
-                ),
-            }
-            tokio::select! {
-                () = self.shutdown.cancelled() => return,
-                () = self.workspace.delegations.notified() => {},
-                () = time::sleep(SCAN) => {},
+                Some(done) = drivers.join_next() => {
+                    active.remove(&done.expect("delegation driver panicked"));
+                }
+                () = self.workspace.delegations.notified() => self.resume_drivers(&mut active, &mut drivers).await,
+                _ = scan.tick() => self.resume_drivers(&mut active, &mut drivers).await,
             }
         }
+        drivers.shutdown().await;
     }
 
-    /// Marks `id` as driven, returning whether it was not already.
-    fn claim(&self, id: RunId) -> bool {
-        self.driving
-            .lock()
-            .expect("delegations lock poisoned")
-            .insert(id)
-    }
-
-    fn release(&self, id: RunId) {
-        self.driving
-            .lock()
-            .expect("delegations lock poisoned")
-            .remove(&id);
-    }
-
-    fn spawn_driver(self: &Arc<Self>, id: RunId) {
-        let delegations = Arc::clone(self);
-        tokio::spawn(async move {
-            delegations.drive(id).await;
-            delegations.release(id);
-        });
+    async fn resume_drivers(
+        self: &Arc<Self>,
+        active: &mut HashSet<RunId>,
+        drivers: &mut JoinSet<RunId>,
+    ) {
+        match self.workspace.unfinished_delegations().await {
+            Ok(delegations) => {
+                for task in delegations {
+                    if active.insert(task.id) {
+                        let service = Arc::clone(self);
+                        drivers.spawn(async move {
+                            service.drive(task.id).await;
+                            task.id
+                        });
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = %viz_rpc::Report(&error),
+                "reading unfinished delegations"
+            ),
+        }
     }
 
     /// Steps a task until its parent has its outcome, retrying failed steps

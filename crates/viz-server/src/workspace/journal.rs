@@ -2,20 +2,16 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use viz_protocol::{
-    DraftSummary, JournalCursor, JournalEpoch, Project, ThreadChange, ThreadId, ThreadState,
-    ThreadSummary, ThreadWorktree, WorkspaceChange, limits,
+    DraftSummary, JournalCursor, JournalEpoch, ThreadChange, ThreadId, ThreadState, ThreadSummary,
+    WorkspaceChange, limits,
 };
 
 use super::{Change, delegations, drafts, store};
@@ -50,7 +46,7 @@ type Scoped = (Option<ThreadId>, Payload);
 
 pub(crate) struct Journal {
     epoch: JournalEpoch,
-    pub(super) seq: Arc<AtomicU64>,
+    pub(super) checkout_paths: Notify,
     pub(super) updates: broadcast::Sender<Change>,
     environment: String,
     names: HashMap<String, String>,
@@ -60,7 +56,7 @@ impl Journal {
     pub(super) fn new(environment: String, harnesses: &BTreeMap<String, HarnessConfig>) -> Self {
         Self {
             epoch: JournalEpoch::new(),
-            seq: Arc::new(AtomicU64::new(0)),
+            checkout_paths: Notify::new(),
             updates: broadcast::channel(256).0,
             environment,
             names: harnesses
@@ -70,19 +66,13 @@ impl Journal {
         }
     }
 
-    pub(super) fn initialize(&self, db: &Connection) -> rusqlite::Result<()> {
+    pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         db.execute("DELETE FROM change_links", [])?;
-        self.seq.store(head(db)?, Ordering::Release);
         Ok(())
-    }
-
-    pub(crate) fn revision(&self) -> u64 {
-        self.seq.load(Ordering::Acquire)
     }
 
     pub(super) fn publish(&self, records: Vec<Arc<Record>>) {
         if let Some(last) = records.last().map(|last| last.seq) {
-            self.seq.store(last, Ordering::Release);
             for record in records {
                 let _ = self.updates.send(Change::Committed(record));
             }
@@ -225,7 +215,7 @@ impl Journal {
                 Some(store::StoredProject::find(db, &path)?.map_or(
                     WorkspaceChange::ProjectRemoved { project: path },
                     |project| WorkspaceChange::ProjectUpsert {
-                        project: Box::new(Self::project(project.into_project_row())),
+                        project: Box::new(super::project_wire::preview(project.into_project())),
                     },
                 ))
             }
@@ -281,39 +271,15 @@ impl Journal {
         ])
     }
 
-    fn worktree(path: Option<String>) -> Option<ThreadWorktree> {
-        let path = path?;
-        Some(ThreadWorktree {
-            branch: viz_git::fast_head_branch(Path::new(&path)).flatten(),
-            path,
-        })
-    }
-
-    fn project(row: store::ProjectRow) -> Project {
-        let head = viz_git::fast_head_branch(Path::new(&row.path));
-        super::project_wire::preview(Project {
-            id: row.id,
-            settings: row.settings,
-            git: head.is_some(),
-            branch: head.flatten(),
-            path: row.path,
-            name: row.name,
-            created_at: row.created_at,
-            partial: false,
-        })
-    }
-
     fn summary(&self, mut record: store::ThreadRecord) -> ThreadSummary {
         if let Some(name) = self.names.get(&record.summary.harness) {
             record.summary.harness_name.clone_from(name);
         }
-        record.summary.worktree = Self::worktree(record.worktree_path);
         record.summary
     }
 
     pub(super) fn state(db: &Connection, thread: ThreadId) -> Result<ThreadState, Error> {
-        let (mut state, path) = store::state_row(db, thread)?;
-        state.worktree = Self::worktree(path);
+        let mut state = store::state_row(db, thread)?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         super::state_wire::project(&mut state);
@@ -343,7 +309,7 @@ impl Journal {
             store::project_rows(db)?
                 .into_iter()
                 .map(|row| WorkspaceChange::ProjectUpsert {
-                    project: Box::new(Self::project(row)),
+                    project: Box::new(super::project_wire::preview(row)),
                 });
         let threads = store::thread_rows(db, None, None)?.into_iter().map(|row| {
             WorkspaceChange::ThreadUpsert {

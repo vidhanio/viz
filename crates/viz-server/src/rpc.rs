@@ -22,7 +22,7 @@ pub(crate) enum Principal {
 }
 
 impl Principal {
-    /// Stable principal key scoping staged content-plane blob leases.
+    /// Stable principal key scoping staged content-plane blobs.
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Local => "local".to_owned(),

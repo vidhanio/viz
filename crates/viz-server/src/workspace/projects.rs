@@ -42,10 +42,10 @@ impl Workspace {
                 } else {
                     StoredProject::insert(tx, &path, &name)?
                 };
-                Ok(project.into_project_row())
+                Ok(project.path)
             })
             .await?;
-        Ok(store::project_at(project).await)
+        self.read_project(&project).await
     }
 
     pub(super) async fn update_project(

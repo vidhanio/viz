@@ -7212,6 +7212,7 @@ dependencies = [
  "jiff 1.0.2",
  "listenfd",
  "mime_guess",
+ "notify",
  "parking_lot 0.12.5",
  "rusqlite",
  "rusqlite_migration",

@@ -6,7 +6,7 @@ use std::path::Path;
 use rusqlite::{OptionalExtension as _, params};
 use viz_protocol::limits;
 
-use super::{Workspace, attachments, files, store, thumbs};
+use super::{Workspace, blobs::BlobFile, files, store, thumbs};
 use crate::error::Error;
 
 /// A source whose preview chunks are served from the preview store.
@@ -59,37 +59,32 @@ impl Workspace {
             )
             .await?
         {
-            let (bytes, total) = self.blobs.read_range(&preview, offset, len).await?;
+            let (bytes, total) = preview.range(offset, len).await?;
             return Ok(Some((bytes, total, preview_mime)));
         }
-        let header = self.source_header(&source).await?;
+        let file = if let Source::Blob { id, .. } = source {
+            Some(self.blobs.open_blob(id).await?)
+        } else {
+            None
+        };
+        let header = Self::source_header(&source, file.as_ref()).await?;
         if fits(&header, clamped) {
             return Ok(None);
         }
-        let raw = self.source_raw(&source).await?;
+        let raw = Self::source_raw(&source, file.as_ref()).await?;
         let Some(rendered) = render(mime, raw, clamped).await? else {
             return Ok(None);
         };
-        self.persist(
-            source_blob.as_deref(),
-            source_file.as_deref(),
-            revision,
-            clamped,
-            rendered,
-        )
-        .await?;
-        let Some((preview, preview_mime)) = self
-            .stored_preview(
+        let (preview, preview_mime) = self
+            .persist(
                 source_blob.as_deref(),
                 source_file.as_deref(),
                 revision,
                 clamped,
+                rendered,
             )
-            .await?
-        else {
-            return Err(Error::corrupt("a written preview row vanished"));
-        };
-        let (bytes, total) = self.blobs.read_range(&preview, offset, len).await?;
+            .await?;
+        let (bytes, total) = preview.range(offset, len).await?;
         Ok(Some((bytes, total, preview_mime)))
     }
 
@@ -99,29 +94,33 @@ impl Workspace {
         source_file: Option<&str>,
         revision: i64,
         max_px: u32,
-    ) -> Result<Option<(String, String)>, Error> {
+    ) -> Result<Option<(BlobFile, String)>, Error> {
         let source_blob = source_blob.map(str::to_owned);
         let source_file = source_file.map(str::to_owned);
+        let blobs = self.blobs.clone();
         self.db
             .read(move |db| {
-                Ok(db
+                let found: Option<(String, String)> = db
                     .query_row(
                         "SELECT blob, mime FROM previews
-                         WHERE source_blob IS ?1 AND source_file IS ?2
-                           AND revision = ?3 AND max_px = ?4",
+                 WHERE source_blob IS ?1 AND source_file IS ?2
+                   AND revision = ?3 AND max_px = ?4",
                         params![source_blob, source_file, revision, i64::from(max_px)],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .optional()?)
+                    .optional()?;
+                found
+                    .map(|(id, mime)| Ok((blobs.open_file(&id)?, mime)))
+                    .transpose()
             })
             .await
     }
 
-    async fn source_header(&self, source: &Source<'_>) -> Result<Vec<u8>, Error> {
+    async fn source_header(source: &Source<'_>, file: Option<&BlobFile>) -> Result<Vec<u8>, Error> {
         match source {
-            Source::Blob { id, .. } => Ok(self
-                .blobs
-                .read_range(id, 0, thumbs::HEADER_PROBE_BYTES)
+            Source::Blob { .. } => Ok(file
+                .expect("opened blob source")
+                .range(0, thumbs::HEADER_PROBE_BYTES)
                 .await?
                 .0),
             Source::File { path, revision, .. } => {
@@ -140,11 +139,11 @@ impl Workspace {
         }
     }
 
-    async fn source_raw(&self, source: &Source<'_>) -> Result<Vec<u8>, Error> {
+    async fn source_raw(source: &Source<'_>, file: Option<&BlobFile>) -> Result<Vec<u8>, Error> {
         match source {
-            Source::Blob { id, size, .. } => {
-                self.blobs
-                    .read(id, (*size).min(limits::ATTACHMENT_TOTAL_BYTES as u64))
+            Source::Blob { size, .. } => {
+                file.expect("opened blob source")
+                    .read((*size).min(limits::ATTACHMENT_TOTAL_BYTES as u64))
                     .await
             }
             Source::File { path, revision, .. } => {
@@ -168,35 +167,37 @@ impl Workspace {
         revision: i64,
         max_px: u32,
         rendered: thumbs::RenderedPreview,
-    ) -> Result<(), Error> {
-        let (preview_id, preview_size, permit) = self.blobs.put(rendered.bytes).await?;
+    ) -> Result<(BlobFile, String), Error> {
+        let staged = self.blobs.put(rendered.bytes).await?;
         let preview_mime = rendered.mime;
         let now = store::now();
-        let (blob, kind) = (preview_id, preview_mime.clone());
+        let kind = preview_mime;
+        let file = self.blobs.open_blob(&staged.id).await?;
         let insert_blob = source_blob.map(str::to_owned);
         let insert_file = source_file.map(str::to_owned);
-        self.db
+        let mime = self
+            .db
             .write(move |tx| {
-                attachments::record_blob(tx, &blob, preview_size, &kind, now)?;
+                staged.adopt(tx, &kind)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO previews
                      (source_blob, source_file, revision, max_px, blob, mime, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                     WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM blobs WHERE id = ?1)",
                     params![
                         insert_blob,
                         insert_file,
                         revision,
                         i64::from(max_px),
-                        blob,
+                        staged.id,
                         kind,
                         now
                     ],
                 )?;
-                Ok(())
+                Ok(kind)
             })
             .await?;
-        drop(permit);
-        Ok(())
+        Ok((file, mime))
     }
 }
 
@@ -283,16 +284,15 @@ mod tests {
         original
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .expect("encode png");
-        let (id, size, permit) = ws.blobs.put(png).await.expect("source blob");
-        let recorded = id.clone();
+        let blob = ws.blobs.put(png).await.expect("source blob");
+        let (id, size) = (blob.id.clone(), blob.size);
         ws.db
             .write(move |tx| {
-                attachments::record_blob(tx, &recorded, size, "image/png", store::now())?;
+                blob.adopt(tx, "image/png")?;
                 Ok(())
             })
             .await
             .expect("source row");
-        drop(permit);
         let source = || Source::Blob {
             id: &id,
             size,

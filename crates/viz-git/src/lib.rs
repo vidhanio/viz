@@ -26,7 +26,7 @@ pub use changes::{
     LineStats,
 };
 pub use files::{FileMatch, PathKind, find_files};
-pub use repository::{Identity, Repository, fast_head_branch};
+pub use repository::{Identity, Repository, fast_head_branch, head_path};
 use tokio_util::sync::CancellationToken;
 pub use watch::StatusWatch;
 

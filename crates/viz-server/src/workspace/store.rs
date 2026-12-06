@@ -14,9 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 pub(super) use self::{
     entry_wire::{live_preview, read_entry_chunk, serialized_len, truncate_owned},
     lifecycle::lifecycle,
-    projects::{
-        ProjectRow, StoredProject, directory, path_text, project_at, project_rows, thread_worktree,
-    },
+    projects::{StoredProject, directory, path_text, project_rows},
     requests::{
         insert_request, pending_requests_after, read_request, read_request_body, request_state,
         save_request_state, withdraw_gone, withdraw_pending,

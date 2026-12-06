@@ -603,21 +603,23 @@ pub(in crate::workspace) async fn read_entry_chunk(
     offset: u64,
     len: usize,
 ) -> Result<(Vec<u8>, u64, u64), Error> {
-    let _files = workspace.leases.read_blob_files().await;
-    let stored = workspace
+    let blobs = workspace.blobs.clone();
+    let (stored, file) = workspace
         .db
-        .read(move |db| entry_payload(db, thread, entry))
+        .read(move |db| {
+            let stored = entry_payload(db, thread, entry)?;
+            if expected_rev.is_some_and(|wanted| wanted != stored.rev) {
+                return Err(Error::unavailable(
+                    "entry changed between reads; restart at offset zero",
+                ));
+            }
+            let file = stored.open(&blobs)?;
+            Ok((stored, file))
+        })
         .await?;
     let rev = stored.rev;
-    if expected_rev.is_some_and(|wanted| wanted != rev) {
-        return Err(Error::unavailable(
-            "entry changed between reads; restart at offset zero",
-        ));
-    }
-    let (chunk, total_size) = if let Some(blob) = stored.blob {
-        workspace
-            .blobs
-            .read_range(&blob, offset, len)
+    let (chunk, total_size) = if let Some(file) = file {
+        file.range(offset, len)
             .await
             .map_err(|error| Error::EntryPayload(Box::new(error)))?
     } else {

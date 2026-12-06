@@ -242,14 +242,14 @@ impl Workspace {
                     .place(&project, Path::new(&source), Some(&args.worktree), &title)
                     .await?;
                 if placement.checkout == binding.checkout {
-                    return Ok(moved(placement.checkout).await);
+                    return workspace.moved(thread).await;
                 }
                 let result = workspace.rebind(thread, binding, placement.clone()).await;
                 if result.is_err() {
                     worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
                 }
                 result?;
-                Ok(moved(placement.checkout).await)
+                workspace.moved(thread).await
             })
             .await
             .map_err(viz_git::Error::from)?
@@ -332,12 +332,16 @@ impl Workspace {
             })
             .await
     }
-}
 
-async fn moved(checkout: Checkout) -> Moved {
-    let worktree = store::thread_worktree(checkout.worktree).await;
-    Moved {
-        worktree,
-        cwd: checkout.cwd,
+    async fn moved(&self, thread: ThreadId) -> Result<Moved, Error> {
+        self.db
+            .read(move |db| {
+                let thread = StoredThread::require(db, thread)?;
+                Ok(Moved {
+                    worktree: thread.worktree(),
+                    cwd: thread.cwd,
+                })
+            })
+            .await
     }
 }

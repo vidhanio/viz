@@ -304,7 +304,7 @@ async fn run_upload(
             }) => {
                 let result = async {
                     if staged.is_none() {
-                        staged = Some(server.workspace.begin_upload().await?);
+                        staged = Some(server.workspace.begin_upload(principal).await?);
                     }
                     staged
                         .as_mut()

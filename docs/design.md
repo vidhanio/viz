@@ -75,6 +75,11 @@ works the same after a reboot, which process continuity never could.
 | The set of thread tasks | the supervisor task, which spawns a thread's task when its rows show work and drops it when it exits | `Wake`, `Prepare`, `Configure`, `Rebind`, `Title`, `Housekeep`, `Close`, and `Exited` messages |
 | A peer link | its link task | its channel |
 | A client connection | its session task | its channel |
+| Thread watches and live ACP previews | the SQLite writer | writer jobs and post-commit hooks |
+| Harness catalogue refreshes | the catalogue task | refresh requests |
+| Delegation drivers | the delegation supervisor | dispatch requests and wakes |
+| Checkout branch observation | the branch watcher | filesystem events and committed checkout binding changes |
+| Blob collection | the reconciliation task | committed collection intents |
 
 What a thread task acts on is a row, never a flag set in memory: the queue head and admission
 (runs, thread capacity wait), a stop (`runs.stop_requested_at`), a steer (a queued steering input),
@@ -84,17 +89,5 @@ other code wants from a thread is "commit the row, then wake the thread". An ans
 acknowledges the commit. If the harness has stopped waiting, the task records the withdrawal in
 the journal.
 
-## Where the code is not there yet
-
-These are the known gaps, roughly in the order they should close.
-
-- **Leases for files whose rows are not committed yet.** `ResourceLeases` keeps staged blobs and
-  scratch directories from garbage collection with counted in-memory permits. A staged row
-  committed before the file is written (and collected after a TTL when nothing adopted it) makes
-  them facts.
-- **Smaller shared sets.** Harness catalogue checks in flight (`harnesses::Checks`), watched
-  threads (`notifications::Views`), and delegated runs being driven (`Delegations::driving`) each
-  belong to one task (or a row: a failed check's time).
-- **Branch changes are not journaled.** Projections read a checkout's branch from Git, so
-  snapshots are right, but a `git switch` alone does not notify clients until another change
-  touches the thread. The git watcher should commit the branch it observes (rule 5).
+A blob stage excludes collection of its digest. Collection commits its intent before unlinking
+and closes it after unlinking. Startup and periodic reconciliation finish the same intents.

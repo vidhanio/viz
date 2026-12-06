@@ -19,7 +19,7 @@ use std::{
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -27,21 +27,30 @@ use std::{
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use rusqlite_migration::{M, Migrations};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
-use super::journal::Journal;
+use super::{
+    journal::Journal,
+    notifications::{LiveViews, Views},
+};
 use crate::error::Error;
 
 /// Concurrent readers; WAL lets them share the file with the writer.
 const READERS: usize = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-type Job = Box<dyn FnOnce(&mut Connection, &Journal) + Send>;
+type Job = Box<dyn FnOnce(&mut Connection, &Journal, &mut Views) + Send>;
+type Hook = Box<dyn FnOnce(&mut Views) + Send>;
+
+enum WriterMessage {
+    Job(Job),
+    Close(oneshot::Sender<()>),
+}
 type Panic = Box<dyn Any + Send>;
 
 pub(crate) struct Database {
-    writer: Mutex<Option<mpsc::Sender<Job>>>,
-    thread: Mutex<Option<thread::JoinHandle<()>>>,
+    writer: mpsc::UnboundedSender<WriterMessage>,
+    live: watch::Receiver<Arc<LiveViews>>,
     readers: Arc<Readers>,
 }
 
@@ -54,15 +63,16 @@ struct Readers {
 /// A write transaction. It derefs to the connection for queries; work that
 /// must happen only once it commits goes in [`Tx::after`].
 pub(crate) struct Tx<'c> {
-    tx: Transaction<'c>,
-    after: Vec<Box<dyn FnOnce() + Send>>,
+    transaction: Transaction<'c>,
+    after: Vec<Hook>,
+    views: &'c mut Views,
 }
 
 impl Deref for Tx<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        &self.tx
+        &self.transaction
     }
 }
 
@@ -70,7 +80,15 @@ impl Tx<'_> {
     /// Runs `hook` on the writer thread once this transaction commits, before
     /// any later write begins. Nothing runs if it rolls back.
     pub(crate) fn after(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.after_views(move |_| hook());
+    }
+
+    pub(super) fn after_views(&mut self, hook: impl FnOnce(&mut Views) + Send + 'static) {
         self.after.push(Box::new(hook));
+    }
+
+    pub(super) fn is_watched(&self, thread: viz_protocol::ThreadId) -> bool {
+        self.views.is_watched(thread)
     }
 }
 
@@ -130,19 +148,29 @@ impl Database {
         writer
             .pragma_update(None, "foreign_keys", true)
             .map_err(opening)?;
-        journal.initialize(&writer).map_err(opening)?;
-        let (jobs, inbox) = mpsc::channel::<Job>();
-        let thread = thread::Builder::new()
+        Journal::initialize(&writer).map_err(opening)?;
+        let initial = journal.cursor(&writer).map_err(opening)?.seq;
+        let (views, live) = watch::channel(Arc::new(LiveViews::new(initial)));
+        let (jobs, mut inbox) = mpsc::unbounded_channel();
+        thread::Builder::new()
             .name("viz-sqlite".into())
             .spawn(move || {
-                for job in inbox {
-                    job(&mut writer, &journal);
+                let mut views = Views::new(views);
+                while let Some(message) = inbox.blocking_recv() {
+                    match message {
+                        WriterMessage::Job(job) => job(&mut writer, &journal, &mut views),
+                        WriterMessage::Close(reply) => {
+                            drop(writer);
+                            let _ = reply.send(());
+                            break;
+                        }
+                    }
                 }
             })
             .map_err(DatabaseError::Writer)?;
         Ok(Self {
-            writer: Mutex::new(Some(jobs)),
-            thread: Mutex::new(Some(thread)),
+            writer: jobs,
+            live,
             readers: Arc::new(Readers {
                 path: path.to_owned(),
                 idle: Mutex::new(Vec::new()),
@@ -191,16 +219,31 @@ impl Database {
         &self,
         write: impl FnOnce(&mut Tx<'_>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
+        self.run(move |connection, journal, views| transact(connection, journal, views, write))
+            .await
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.live.borrow().committed
+    }
+
+    pub(super) fn live(&self) -> Arc<LiveViews> {
+        Arc::clone(&self.live.borrow())
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Connection, &Journal, &mut Views) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
         let (reply, result) = oneshot::channel::<Result<Result<T, Error>, Panic>>();
-        let job: Job = Box::new(move |connection, journal| {
-            let outcome = catch_unwind(AssertUnwindSafe(|| transact(connection, journal, write)));
-            let _ = reply.send(outcome);
-        });
+        let job = Box::new(
+            move |db: &mut Connection, journal: &Journal, views: &mut Views| {
+                let outcome = catch_unwind(AssertUnwindSafe(|| run(db, journal, views)));
+                let _ = reply.send(outcome);
+            },
+        );
         self.writer
-            .lock()
-            .as_ref()
-            .ok_or(Error::WriterStopped)?
-            .send(job)
+            .send(WriterMessage::Job(job))
             .map_err(|_| Error::WriterStopped)?;
         match result.await.map_err(|_| Error::WriterStopped)? {
             Ok(result) => result,
@@ -208,34 +251,58 @@ impl Database {
         }
     }
 
-    /// Lets queued writes finish, then stops the writer.
+    pub(super) fn close_watch(&self, thread: viz_protocol::ThreadId) {
+        let _ = self
+            .writer
+            .send(WriterMessage::Job(Box::new(move |_, _, views| {
+                views.close_watch(thread);
+            })));
+    }
+
+    /// Lets earlier jobs finish and waits for the writer to drop its
+    /// connection.
     pub(crate) async fn shutdown(&self) {
-        self.writer.lock().take();
-        let thread = self.thread.lock().take();
-        if let Some(thread) = thread {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        let (reply, done) = oneshot::channel();
+        if self.writer.send(WriterMessage::Close(reply)).is_ok() {
+            let _ = done.await;
         }
-        self.readers.idle.lock().clear();
     }
 }
 
 fn transact<T>(
     connection: &mut Connection,
     journal: &Journal,
+    views: &mut Views,
     write: impl FnOnce(&mut Tx<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut tx = Tx {
-        tx,
+        transaction: tx,
         after: Vec::new(),
+        views,
     };
     let value = write(&mut tx)?;
+    let paths_changed =
+        tx.execute("DELETE FROM change_keys WHERE kind = 'checkout_paths'", [])? != 0;
+    if paths_changed {
+        super::git::sync_checkout_paths(&tx)?;
+    }
     let changes = journal.record(&tx)?;
-    let Tx { tx, after } = tx;
-    tx.commit()?;
+    let Tx {
+        transaction,
+        after,
+        views,
+    } = tx;
+    transaction.commit()?;
+    if let Some(last) = changes.last() {
+        views.commit(last.seq);
+    }
     journal.publish(changes);
+    if paths_changed {
+        journal.checkout_paths.notify_one();
+    }
     for hook in after {
-        hook();
+        hook(views);
     }
     Ok(value)
 }
@@ -295,6 +362,10 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0019_image_previews.sql")),
         M::up(include_str!("../../migrations/0020_receipts.sql")).foreign_key_check(),
         M::up(include_str!("../../migrations/0021_thread_effects.sql")),
+        M::up(include_str!(
+            "../../migrations/0022_owned_workspace_state.sql"
+        )),
+        M::up(include_str!("../../migrations/0023_blob_collections.sql")),
     ])
 }
 
@@ -370,7 +441,7 @@ mod tests {
 
         migrate(&mut connection).unwrap();
         let journal = Journal::new("test".into(), &std::collections::BTreeMap::new());
-        journal.initialize(&connection).unwrap();
+        Journal::initialize(&connection).unwrap();
         let baseline = journal.cursor(&connection).unwrap();
         let original = super::super::drafts::read_draft(&connection, id)
             .unwrap()
@@ -378,14 +449,15 @@ mod tests {
         assert_eq!(original.prompt.text, "existing draft");
         assert_eq!(original.revision, 1);
 
-        let aborted = transact(&mut connection, &journal, |tx| {
+        let mut views = Views::new(watch::channel(Arc::new(LiveViews::new(baseline.seq))).0);
+        let aborted = transact(&mut connection, &journal, &mut views, |tx| {
             tx.execute("UPDATE drafts SET updated_at = 2 WHERE id = ?1", [id])?;
             Err::<(), _>(Error::invalid("abort this edit"))
         });
         assert!(aborted.is_err());
         assert_eq!(journal.cursor(&connection).unwrap(), baseline);
 
-        transact(&mut connection, &journal, |tx| {
+        transact(&mut connection, &journal, &mut views, |tx| {
             tx.execute_batch(
                 r#"WITH RECURSIVE n(i) AS (
                      SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8300
@@ -404,7 +476,7 @@ mod tests {
                 .is_none()
         );
         let recent = journal.cursor(&connection).unwrap();
-        transact(&mut connection, &journal, |tx| {
+        transact(&mut connection, &journal, &mut views, |tx| {
             tx.execute("DELETE FROM drafts WHERE id = ?1", [id])?;
             Ok(())
         })

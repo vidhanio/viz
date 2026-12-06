@@ -705,6 +705,98 @@ async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(20), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let driver = connect(&mut server, &mut reconnect).await?;
+        let bytes = b"staged before restart";
+        let blob = driver
+            .requests()
+            .stage_blob("note.txt", "text/plain", bytes)
+            .await?;
+        drop(driver);
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+
+        let driver = connect(&mut server, &mut reconnect).await?;
+        let id = blob.reference.blob.to_string();
+        let mut prompt = Prompt::new("read this");
+        prompt.append_reference(
+            "note.txt",
+            PromptRef::Attachment {
+                id: id.clone(),
+                name: blob.reference.name,
+                mime: blob.reference.mime,
+            },
+        );
+        let launched = driver
+            .request(&LaunchThread {
+                prompt: Some(prompt),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let download = driver
+            .requests()
+            .get_attachment(launched.thread, &id, ContentVariant::Original, bytes.len())
+            .await?;
+        ensure!(download.bytes == bytes);
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("attachment was not claimed after restart")?
+}
+
+#[tokio::test]
+async fn startup_finishes_blob_collection_before_accepting_the_digest_again() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(20), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let driver = connect(&mut server, &mut reconnect).await?;
+        let bytes = b"collect and upload again";
+        let blob = driver
+            .requests()
+            .stage_blob("note.txt", "text/plain", bytes)
+            .await?;
+        let id = blob.reference.blob.as_str();
+        let path = daemon
+            .database
+            .with_file_name("blobs")
+            .join("sha256")
+            .join(&id[..2])
+            .join(id);
+        drop(driver);
+        stop(&mut server).await?;
+
+        // Simulate a daemon stopped after committing collection and before
+        // unlink.
+        {
+            let mut db = rusqlite::Connection::open(&daemon.database)?;
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM blob_stages WHERE blob = ?1", [id])?;
+            tx.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
+            tx.execute("INSERT INTO blob_collections (id) VALUES (?1)", [id])?;
+            tx.commit()?;
+        }
+        server = daemon.spawn()?;
+        let driver = connect(&mut server, &mut reconnect).await?;
+        ensure!(!path.exists(), "the committed unlink was left pending");
+        let staged = driver
+            .requests()
+            .stage_blob("note.txt", "text/plain", bytes)
+            .await?;
+        ensure!(staged == blob, "the same digest could not be staged again");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("interrupted blob collection did not settle")?
+}
+
 /// Editors show a pill's sigil; the wire and the harness see only its name.
 /// A file arrives as a link labeled by its name and a skill as `$name`.
 async fn pills_reach_the_harness_by_name(client: &Driver, thread: ThreadId) -> Result<()> {
@@ -2169,26 +2261,81 @@ async fn a_chosen_model_overrides_the_project_default() -> Result<()> {
     result.context("chosen model test timed out")?
 }
 
-/// A launch that leaves the checkout to inherit follows the project's default,
-/// and an explicit `Local` overrides a new-worktree default.
-#[tokio::test]
-async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let repo = daemon.root.path().join("repo");
-    fs::create_dir(&repo)?;
+fn git(repo: &Path, args: &[&str]) -> Result<()> {
+    let result = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+fn init_repo(repo: &Path) -> Result<()> {
+    fs::create_dir(repo)?;
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["config", "user.name", "viz"],
         &["config", "user.email", "viz@example.invalid"],
         &["commit", "-q", "--allow-empty", "-m", "initial"],
     ] {
-        let status = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .context("running git")?;
-        ensure!(status.success(), "git {} failed", args.join(" "));
+        git(repo, args)?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_a_branch_notifies_directory_watchers() -> Result<()> {
+    use viz_client::protocol::WorkspaceChange;
+
+    let daemon = Daemon::new()?;
+    let repo = daemon.root.path().join("repo");
+    init_repo(&repo)?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(20), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut driver = connect(&mut server, &mut reconnect).await?;
+        let project = driver
+            .request(&CreateProject {
+                path: repo.to_str().context("UTF-8 path")?.to_owned(),
+                name: None,
+            })
+            .await?
+            .project;
+        ensure!(project.branch.as_deref() == Some("main"));
+        ensure!(matches!(
+            driver.watch_workspace().await?,
+            Some(Change::WorkspaceSnapshot(_))
+        ));
+        git(&repo, &["switch", "-c", "observed"])?;
+        loop {
+            let incoming = driver.recv().await.context("closed directory watch")?;
+            if let Some(Change::Workspace { changes, .. }) = driver.accept(incoming).await?
+                && changes.iter().any(|change| matches!(change,
+                    WorkspaceChange::ProjectUpsert { project: updated }
+                        if updated.id == project.id && updated.branch.as_deref() == Some("observed")
+                ))
+            {
+                return Ok(());
+            }
+        }
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("git switch did not reach the directory watch")?
+}
+
+/// A launch that leaves the checkout to inherit follows the project's default,
+/// and an explicit `Local` overrides a new-worktree default.
+#[tokio::test]
+async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let repo = daemon.root.path().join("repo");
+    init_repo(&repo)?;
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {

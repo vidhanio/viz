@@ -192,10 +192,9 @@ impl Workspace {
         scratch: Option<scratch::PreparedScratch>,
     ) -> Result<(Launched, bool), Error> {
         let placement_checkout = placement.map(|p| p.checkout.clone());
-        let scratch_cwd = scratch.as_ref().map(|s| s.cwd.clone());
+
         let ws = Arc::clone(self);
-        let result = self
-            .db
+        self.db
             .write(move |tx| {
                 if let Some(submission) = &submission
                     && let Some(found) = submission.replay_delivery(tx, args.child)?
@@ -204,10 +203,10 @@ impl Workspace {
                 }
                 threads::validate_title(args.title.as_deref())?;
                 let (harness, _) = ws.harness(args.placement.harness.as_deref())?;
-                let checkout = match (placement_checkout, scratch_cwd) {
+                let checkout = match (placement_checkout, scratch) {
                     (Some(checkout), _) => checkout,
-                    (None, Some(cwd)) => placement::Checkout {
-                        cwd,
+                    (None, Some(scratch)) => placement::Checkout {
+                        cwd: scratch.adopt(tx)?,
                         worktree: None,
                     },
                     (None, None) => {
@@ -256,13 +255,7 @@ impl Workspace {
                         let ids: Vec<String> = prompt.attachments().map(|item| item.id).collect();
                         attachments::share_attachments(tx, parent, thread, &ids)?;
                     }
-                    attachments::claim_prompt(
-                        tx,
-                        &ws.leases,
-                        &ctx.principal.key(),
-                        thread,
-                        prompt,
-                    )?;
+                    attachments::claim_prompt(tx, &ctx.principal.key(), thread, prompt)?;
                     Some(runs::enqueue(tx, thread, NewRun::new(prompt))?)
                 } else {
                     None
@@ -281,9 +274,7 @@ impl Workspace {
                 });
                 Ok((launched, true))
             })
-            .await;
-        scratch::discard_unused(scratch, matches!(result, Ok((_, true)))).await;
-        result
+            .await
     }
 
     /// Queues an input, steering a running turn. Without a prompt, asks the
@@ -307,7 +298,7 @@ impl Workspace {
                 }
                 let steer = runs::active_run_from(tx, thread)?;
                 if let Some(prompt) = &args.prompt {
-                    attachments::claim_prompt(tx, &ws.leases, &principal.key(), thread, prompt)?;
+                    attachments::claim_prompt(tx, &principal.key(), thread, prompt)?;
                 }
                 let held = runs::take_held(tx, thread)?;
                 let (prompt, origin) = merge_held(&held, args.prompt);
@@ -680,12 +671,12 @@ impl Workspace {
                 if let Some(group) = waiting {
                     ws.wake_quota(tx, &group)?;
                 }
-                tx.after(move || {
+                tx.after_views(move |views| {
                     for waiter in waiters {
                         ws.wake(waiter);
                     }
                     ws.post(thread, ThreadMsg::Close(reply));
-                    ws.updates.remove(thread);
+                    views.remove(thread);
                     ws.settled(thread);
                     ws.delegations.notify_one();
                 });

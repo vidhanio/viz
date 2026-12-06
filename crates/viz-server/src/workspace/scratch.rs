@@ -2,33 +2,21 @@
 
 use std::path::{Path, PathBuf};
 
+use rusqlite::{Connection, params};
 use tokio_util::sync::CancellationToken;
 
-use super::{OpenError, Workspace, canonical, reconcile::ScratchPermit, store};
+use super::{OpenError, Workspace, canonical, store};
 use crate::{error::Error, workspace::decisions::placement};
 
-/// A private scratch directory provisioned before inserting a projectless
-/// thread, holding a [`ScratchPermit`] so periodic orphan reconciliation cannot
-/// sweep it before the thread commits.
-pub(super) struct PreparedScratch {
-    path: PathBuf,
-    pub(super) cwd: String,
-    _permit: ScratchPermit,
-}
+/// A directory awaiting a thread row. Dropped attempts expire through GC.
+pub(super) struct PreparedScratch(String);
 
 impl PreparedScratch {
-    /// Removes the empty scratch folder when the thread creation failed or
-    /// replayed an earlier request.
-    pub(super) async fn discard(self) {
-        if let Err(error) = tokio::fs::remove_dir(&self.path).await {
-            tracing::warn!(error = &error as &dyn std::error::Error, path = %self.path.display(), "could not remove unused scratch folder");
+    pub(super) fn adopt(self, db: &Connection) -> Result<String, Error> {
+        if db.execute("DELETE FROM scratch_stages WHERE path = ?1", [&self.0])? == 0 {
+            return Err(Error::unavailable("scratch stage expired"));
         }
-    }
-}
-
-pub(super) async fn discard_unused(scratch: Option<PreparedScratch>, used: bool) {
-    if !used && let Some(scratch) = scratch {
-        scratch.discard().await;
+        Ok(self.0)
     }
 }
 
@@ -68,12 +56,17 @@ impl Workspace {
             .scratch
             .join(placement::scratch_name(&date, title, &suffix[..8]));
         let cwd = store::path_text(&path)?.to_owned();
-        let permit = self.leases.lease_scratch(path.clone());
-        tokio::fs::create_dir(&path).await?;
-        Ok(PreparedScratch {
-            path,
-            cwd,
-            _permit: permit,
-        })
+        let cwd = self
+            .db
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO scratch_stages (path, created_at) VALUES (?1, ?2)",
+                    params![cwd, store::now()],
+                )?;
+                Ok(cwd)
+            })
+            .await?;
+        tokio::fs::create_dir(path).await?;
+        Ok(PreparedScratch(cwd))
     }
 }

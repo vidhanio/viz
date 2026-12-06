@@ -11,11 +11,7 @@ use viz_protocol::{
     BlobInfo, BlobRef, Body, ContentKind, LiveTurn, Media, MediaBlob, RunId, ThreadId,
 };
 
-use super::{
-    Workspace,
-    reconcile::{BlobPermit, ResourceLeases},
-    store,
-};
+use super::{Workspace, blobs::StagedBlob, store};
 use crate::{
     acp::Output,
     error::Error,
@@ -40,58 +36,16 @@ pub(super) fn record_blob(
 
 const TOTAL_LIMIT: usize = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
 
-/// Agent-emitted binary media already persisted in [`super::blobs::BlobStore`]
-/// outside SQLite, holding GC-blocking permits until its `blobs` and
-/// `thread_attachments` rows commit.
-#[derive(Debug)]
+/// Agent media with a staged file ready to be linked to its thread.
 pub(super) struct ExtractedMedia {
-    blob: MediaBlob,
-    _permit: BlobPermit,
-}
-
-/// Records a disk-streamed upload from `ContentRequest::UploadStage` in
-/// `blobs` and grants `principal_key` a temporary stage lease so a subsequent
-/// `thread.launch`, `thread.send`, or `thread.delegate` can claim the blob
-/// without re-sending bytes.
-pub(super) async fn stage_committed(
-    workspace: &Workspace,
-    principal_key: &str,
-    name: String,
+    blob: StagedBlob,
     mime: String,
-    blob_id: String,
-    size: u64,
-    permit: BlobPermit,
-) -> Result<BlobInfo, Error> {
-    let now = store::now();
-    let leases = std::sync::Arc::clone(&workspace.leases);
-    let principal_key = principal_key.to_owned();
-    let (id, kind) = (blob_id.clone(), mime.clone());
-    workspace
-        .db
-        .write(move |tx| {
-            record_blob(tx, &id, size, &kind, now)?;
-            tx.after(move || {
-                leases.mark_client_staged(&principal_key, &id);
-                drop(permit);
-            });
-            Ok(())
-        })
-        .await?;
-    Ok(BlobInfo {
-        reference: BlobRef {
-            blob: digest(blob_id)?,
-            name,
-            mime,
-        },
-        size,
-    })
 }
 
 /// Links each referenced blob and charges it against the prompt attachment
 /// budget.
 pub(super) fn claim_prompt(
     db: &Connection,
-    leases: &ResourceLeases,
     principal_key: &str,
     thread: ThreadId,
     prompt: &viz_protocol::Prompt,
@@ -118,7 +72,7 @@ pub(super) fn claim_prompt(
     if seen.len() != prompt.attachments().count() {
         return Err(Error::invalid("each attachment needs an inline reference"));
     }
-    claim_staged(db, leases, principal_key, thread, &staged, &stored)?;
+    claim_staged(db, principal_key, thread, &staged, &stored)?;
     Ok(())
 }
 
@@ -127,7 +81,6 @@ pub(super) fn claim_prompt(
 /// prompt byte budget.
 fn claim_staged(
     db: &Connection,
-    leases: &ResourceLeases,
     principal_key: &str,
     thread: ThreadId,
     staged: &[BlobRef],
@@ -137,7 +90,15 @@ fn claim_staged(
     let mut attachments = Vec::with_capacity(staged.len() + stored_ids.len());
     for item in staged {
         validate_name(&item.name)?;
-        let authorized = leases.has_client_stage(principal_key, item.blob.as_str())
+        let authorized = db.execute(
+            "DELETE FROM blob_stages WHERE blob = ?1 AND principal = ?2 AND ready = 1
+               AND created_at >= ?3",
+            params![
+                item.blob.as_str(),
+                principal_key,
+                super::reconcile::stage_cutoff()
+            ],
+        )? != 0
             || lookup(db, thread, item.blob.as_str())?.is_some();
         if !authorized {
             return Err(Error::invalid(format!(
@@ -182,42 +143,27 @@ pub(super) async fn extract_media_blobs(
     for output in entries {
         if let Output::Entry(entry) = output
             && let Body::Media(media) = &mut entry.body
-            && let Some(permit) = extract_media(workspace, media).await?
-            && let Some(blob) = media_blob(&entry.body)
+            && let Some(item) = extract_media(workspace, media).await?
         {
-            extracted.push(ExtractedMedia {
-                blob: blob.clone(),
-                _permit: permit,
-            });
+            extracted.push(item);
         }
     }
     if let Some(live) = live {
         for entry in &mut live.entries {
             if let Body::Media(media) = &mut entry.body
-                && let Some(permit) = extract_media(workspace, media).await?
-                && let Some(blob) = media_blob(&entry.body)
+                && let Some(item) = extract_media(workspace, media).await?
             {
-                extracted.push(ExtractedMedia {
-                    blob: blob.clone(),
-                    _permit: permit,
-                });
+                extracted.push(item);
             }
         }
     }
     Ok(extracted)
 }
 
-pub(super) fn media_blob(body: &Body) -> Option<&MediaBlob> {
-    match body {
-        Body::Media(media) => media.blob.as_ref(),
-        _ => None,
-    }
-}
-
 async fn extract_media(
     workspace: &Workspace,
     media: &mut Media,
-) -> Result<Option<BlobPermit>, Error> {
+) -> Result<Option<ExtractedMedia>, Error> {
     if media.blob.is_some() {
         return Ok(None);
     }
@@ -277,14 +223,14 @@ async fn extract_media(
         strip_inline_media_data(media);
         return Ok(None);
     }
-    let (blob_id, size, permit) = workspace.blobs.put(bytes).await?;
+    let blob = workspace.blobs.put(bytes).await?;
     strip_inline_media_data(media);
     media.blob = Some(MediaBlob {
-        id: blob_id,
-        mime,
-        size,
+        id: blob.id.clone(),
+        mime: mime.clone(),
+        size: blob.size,
     });
-    Ok(Some(permit))
+    Ok(Some(ExtractedMedia { blob, mime }))
 }
 
 fn strip_inline_media_data(media: &mut Media) {
@@ -315,18 +261,12 @@ pub(super) fn link_media_blobs(
     thread: ThreadId,
     items: &[ExtractedMedia],
 ) -> Result<(), Error> {
-    let now = store::now();
-    for ExtractedMedia { blob, .. } in items {
-        record_blob(db, &blob.id, blob.size, &blob.mime, now)?;
+    for ExtractedMedia { blob, mime } in items {
+        blob.adopt(db, mime)?;
         db.execute(
             "INSERT OR IGNORE INTO thread_attachments (thread, id, blob, name, mime)
              VALUES (?1, ?2, ?2, ?3, ?4)",
-            params![
-                thread,
-                blob.id,
-                format!("media-{}", &blob.id[..8]),
-                blob.mime
-            ],
+            params![thread, blob.id, format!("media-{}", &blob.id[..8]), mime],
         )?;
     }
     Ok(())
@@ -416,14 +356,18 @@ pub(super) async fn materialize(
     if refs.is_empty() {
         return Ok(Vec::new());
     }
-    let _files = workspace.leases.read_blob_files().await;
+    let blobs = workspace.blobs.clone();
     let resolved = workspace
         .db
         .read(move |db| {
             refs.into_iter()
                 .map(|item| {
                     let info = owned(db, thread, &item.id)?;
-                    Ok((item, info.reference.blob, info.size))
+                    Ok((
+                        item,
+                        blobs.open_file(info.reference.blob.as_str())?,
+                        info.size,
+                    ))
                 })
                 .collect::<Result<Vec<_>, Error>>()
         })
@@ -435,14 +379,7 @@ pub(super) async fn materialize(
         validate_name(&name)?;
         let directory = parent.join(&id);
         let path = if written.insert((id.clone(), name.clone())) {
-            workspace
-                .blobs
-                .materialize_copy(
-                    blob.as_str(),
-                    &directory,
-                    &name,
-                    size.min(TOTAL_LIMIT as u64),
-                )
+            blob.materialize_copy(&directory, &name, size.min(TOTAL_LIMIT as u64))
                 .await?
         } else {
             directory.join(&name)
