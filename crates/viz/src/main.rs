@@ -1,6 +1,7 @@
 //! `viz`: the server, the desktop app, the terminal client, and one-shot
 //! commands, behind one binary.
 
+mod autostart;
 mod cli;
 mod complete;
 mod error;
@@ -244,7 +245,11 @@ fn run() -> Result<()> {
                 logging("viz_server=info");
                 Ok(viz_server::serve(config)?)
             }
-            ServerCommand::Stdio => Ok(viz_server::stdio(config)?),
+            ServerCommand::Stdio => {
+                let path = viz_server::socket(config)?;
+                autostart::ensure(config, &Endpoint::Unix { path })?;
+                Ok(viz_server::stdio(config)?)
+            }
             ServerCommand::Schema { output } => {
                 let schema = viz_server::schema()?;
                 if let Some(output) = output {
@@ -261,6 +266,7 @@ fn run() -> Result<()> {
         #[cfg(feature = "desktop")]
         Command::Desktop { args } => {
             logging("viz_desktop=warn,viz_client=warn");
+            autostart::ensure(config, &endpoint(config)?)?;
             viz_desktop::run(config, args);
             Ok(())
         }
@@ -304,6 +310,7 @@ fn client(
 ) -> Result<()> {
     logging("viz_client=warn");
     let endpoint = endpoint(config)?;
+    autostart::ensure(config, &endpoint)?;
     client_runtime()?.block_on(async {
         let client = viz_client::Driver::connect(&endpoint, None).await?;
         command(&client).await
@@ -326,8 +333,10 @@ fn tui(config: Option<&Path>, args: TuiArgs) -> Result<()> {
     }
     let prompt = args.prompt.join(" ");
     let (settings, thread, resume_latest) = args.thread.split();
+    let endpoint = endpoint(config)?;
+    autostart::ensure(config, &endpoint)?;
     let start = viz_tui::Start {
-        endpoint: endpoint(config)?,
+        endpoint,
         settings,
         thread,
         resume_latest,
@@ -356,6 +365,7 @@ fn send(config: Option<&Path>, args: SendArgs) -> Result<()> {
         return Err(Error::NothingToSend);
     }
     let endpoint = endpoint(config)?;
+    autostart::ensure(config, &endpoint)?;
     let (settings, thread, resume_latest) = args.thread.split();
     let target = oneshot::Target {
         settings,

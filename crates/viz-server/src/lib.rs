@@ -18,7 +18,10 @@ mod stdio;
 mod wire;
 mod workspace;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -93,6 +96,14 @@ pub fn stdio(config: Option<&Path>) -> Result<(), ServeError> {
     let result = runtime.block_on(stdio::bridge(&path));
     runtime.shutdown_background();
     Ok(result?)
+}
+
+/// The socket the server configured by `config` listens on.
+///
+/// # Errors
+/// Returns configuration errors.
+pub fn socket(config: Option<&Path>) -> Result<PathBuf, ServeError> {
+    Ok(config::load_socket(config).map_err(Failure::from)?)
 }
 
 /// JSON Schema for the shared wire types, as written to

@@ -679,8 +679,9 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
     result.context("delegation test timed out")?
 }
 
-/// The child ID returned before the peer is up is the ID the peer eventually
-/// stores. A follow-up reuses it while the earlier run remains readable.
+/// The child ID returned while the peer host is unreachable is the ID the
+/// peer eventually stores. A follow-up reuses it while the earlier run remains
+/// readable.
 #[tokio::test]
 async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
     let origin = Daemon::new()?;
@@ -690,9 +691,12 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
     let ssh = bin.join("ssh");
     fs::write(
         &ssh,
-        "#!/bin/sh\nexec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
+        // The peer host is unreachable until `up` exists, as ssh reports it.
+        "#!/bin/sh\n[ -e \"$VIZ_TEST_PEER_UP\" ] || exit 255\n\
+         exec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
     )?;
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let up = peer.root.path().join("up");
     let mut config = fs::read_to_string(&origin.config)?;
     config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
     fs::write(&origin.config, config)?;
@@ -705,6 +709,7 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
         .env("PATH", env::join_paths(paths)?)
         .env("VIZ_TEST_BINARY", env!("CARGO_BIN_EXE_viz"))
         .env("VIZ_TEST_PEER", &peer.config)
+        .env("VIZ_TEST_PEER_UP", &up)
         .spawn()?;
 
     time::timeout(Duration::from_secs(70), async {
@@ -729,6 +734,7 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
 
         let mut owner = peer.spawn()?;
         let peer_client = connect(&mut owner, &mut Reconnect::new(peer.endpoint())).await?;
+        fs::write(&up, "")?;
         let id = pending.id;
         let waited = origin
             .cli(&["agent", "wait", "--json", &id.to_string()])
@@ -2716,6 +2722,56 @@ async fn daemon_restart_restores_selection() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("daemon restart test timed out")?
+}
+
+/// A client that finds no server on this machine starts one, so opening viz
+/// is all it takes after a reboot; the started server outlives the client.
+#[tokio::test]
+async fn a_client_starts_the_server() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut config = fs::read_to_string(&daemon.config)?;
+    let _ = write!(
+        config,
+        "[client.server]\nsocket = {}\n",
+        toml_string(&daemon.socket)?
+    );
+    fs::write(&daemon.config, config)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_viz"))
+        .arg("--config")
+        .arg(&daemon.config)
+        .args(["thread", "list"])
+        .env_clear()
+        .env(
+            "PATH",
+            env::var_os("PATH").context("Python 3 must be on PATH")?,
+        )
+        .env("HOME", daemon.root.path())
+        .env("XDG_CONFIG_HOME", daemon.root.path())
+        .env("XDG_STATE_HOME", daemon.root.path())
+        .env("XDG_RUNTIME_DIR", daemon.root.path())
+        .env("TMPDIR", daemon.root.path())
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "the client did not start a server: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let server = tokio::net::UnixStream::connect(&daemon.socket)
+        .await
+        .context("the started server stopped with its client")?;
+    let pid = server
+        .peer_cred()?
+        .pid()
+        .context("the server's pid is unknown")?;
+    drop(server);
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await?;
+    ensure!(status.success(), "kill -TERM failed: {status}");
+    Ok(())
 }
 
 /// Sends SIGTERM and waits for the connection to close.

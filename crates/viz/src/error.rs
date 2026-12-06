@@ -47,6 +47,10 @@ pub enum Error {
     NotATerminal,
     #[error("nothing to send")]
     NothingToSend,
+    #[error("starting the viz server")]
+    Spawn(#[source] io::Error),
+    #[error("the viz server did not start; its log is {}", log.display())]
+    ServerStart { log: PathBuf },
     #[error("no earlier thread here")]
     NoEarlierThread,
     #[error("the thread started without a run")]
