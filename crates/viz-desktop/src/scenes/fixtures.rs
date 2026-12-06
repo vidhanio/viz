@@ -4,13 +4,13 @@ use viz_client::{
     SessionEvent,
     protocol::{
         AttachmentCapabilities, Attention, Body, ConfigOption, Entry, EntryData, EntryId,
-        EntryPage, Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, Harness,
-        HarnessIcon, Hello, Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue,
-        PROTOCOL_VERSION, Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project,
-        ProjectId, ProjectSettings, Prompt, RunEnd, Segment, Shelf, Snapshot, StopReason, StreamId,
-        ThreadId, ThreadSnapshot, ThreadState, ThreadStatus, ThreadSummary, ThreadWorktree,
-        ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry,
-        WorkspaceSnapshot,
+        EntryPage, Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, GitChanges,
+        GitChangesFile, GitFileKind, GitLineStats, GitStatus, Harness, HarnessIcon, Hello,
+        Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION,
+        Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId,
+        ProjectSettings, Prompt, RunEnd, Segment, Shelf, Snapshot, StopReason, StreamId, ThreadId,
+        ThreadSnapshot, ThreadState, ThreadStatus, ThreadSummary, ThreadWorktree, ToolCall,
+        ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry, WorkspaceSnapshot,
     },
 };
 
@@ -404,16 +404,22 @@ pub(super) fn harness(
     }
 }
 
-/// A model select option for the picker.
-pub(super) fn model_option(current: &str, models: &[(&str, &str)]) -> ConfigOption {
+/// A select option for harness or model pickers.
+pub(super) fn select_option(
+    id: &str,
+    name: &str,
+    category: &str,
+    current: &str,
+    choices: &[(&str, &str)],
+) -> ConfigOption {
     ConfigOption {
-        id: "model".into(),
-        name: "Model".into(),
+        id: id.into(),
+        name: name.into(),
         description: None,
-        category: Some("model".into()),
+        category: Some(category.into()),
         kind: OptionKind::Select,
         value: OptionValue::Select(current.into()),
-        choices: models
+        choices: choices
             .iter()
             .map(|(value, name)| OptionChoice {
                 value: (*value).into(),
@@ -423,6 +429,58 @@ pub(super) fn model_option(current: &str, models: &[(&str, &str)]) -> ConfigOpti
                 thinking: None,
             })
             .collect(),
+    }
+}
+
+/// A model select option for the picker.
+pub(super) fn model_option(current: &str, models: &[(&str, &str)]) -> ConfigOption {
+    select_option("model", "Model", "model", current, models)
+}
+
+/// A representative dirty checkout for the source-control inspector.
+pub(super) fn git_status() -> GitStatus {
+    GitStatus {
+        checkout: PROJECT.into(),
+        branch: Some("viz/trim-export-whitespace".into()),
+        changes: GitChanges {
+            stats: GitLineStats {
+                added: 18,
+                removed: 6,
+            },
+            incomplete: false,
+            staged: vec![GitChangesFile {
+                old_path: Some("src/export.rs".into()),
+                new_path: Some("src/export/report.rs".into()),
+                kind: GitFileKind::Renamed,
+                incomplete: false,
+                stats: Some(GitLineStats {
+                    added: 12,
+                    removed: 4,
+                }),
+            }],
+            unstaged: vec![
+                GitChangesFile {
+                    old_path: Some("src/export/report.rs".into()),
+                    new_path: Some("src/export/report.rs".into()),
+                    kind: GitFileKind::Modified,
+                    incomplete: false,
+                    stats: Some(GitLineStats {
+                        added: 6,
+                        removed: 2,
+                    }),
+                },
+                GitChangesFile {
+                    old_path: None,
+                    new_path: Some("docs/export-notes.md".into()),
+                    kind: GitFileKind::Untracked,
+                    incomplete: false,
+                    stats: Some(GitLineStats {
+                        added: 0,
+                        removed: 0,
+                    }),
+                },
+            ],
+        },
     }
 }
 

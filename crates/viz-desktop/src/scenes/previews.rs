@@ -3,16 +3,17 @@
 
 use serde_json::json;
 use viz_client::protocol::{
-    ConfigOption, EntryId, FileSearchKind, FileSearchMatch, Harness, HarnessIcon, HarnessRequestId,
-    OptionChoice, OptionKind, OptionValue, PlanStatus, RequestBody, RequestBodyView, RequestState,
-    RunId, RunRequest, SearchHit, Shelf, ThreadId, ThreadStatus,
+    ContextUsage, EntryId, FileSearchKind, FileSearchMatch, Harness, HarnessIcon, HarnessRequestId,
+    PlanStatus, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, SearchHit, Shelf,
+    ThreadId, ThreadStatus,
 };
 
 use super::{
     finish_scene,
     fixtures::{
-        NOW, THREAD, command_tool, diff_tool, harness, live_turn, model_option, plan, prompt,
-        read_tool, response, run_end, seed_empty, seed_workspace, tool_entry, transcript,
+        NOW, THREAD, command_tool, diff_tool, git_status, harness, live_turn, model_option, plan,
+        prompt, read_tool, response, run_end, seed_empty, seed_workspace, select_option,
+        tool_entry, transcript,
     },
 };
 use crate::{
@@ -104,6 +105,14 @@ pub(super) fn timeline(s: &mut Desktop) {
     s.model
         .set_fold(Some(THREAD), format!("acp-{turn}-edit-1"), true);
     finish_scene(s);
+    s.model.git.status = Some(git_status());
+    if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
+        state.usage = Some(ContextUsage {
+            used: 34_817,
+            size: 200_000,
+        });
+    }
+    s.widgets.inspector_pane.set_open(true);
 }
 
 /// A live turn with a running command and streamed prose.
@@ -163,33 +172,6 @@ pub(super) fn composer(s: &mut Desktop) {
     s.widgets.draft.focused = true;
 }
 
-fn select(
-    id: &str,
-    name: &str,
-    category: &str,
-    current: &str,
-    choices: &[(&str, &str)],
-) -> ConfigOption {
-    ConfigOption {
-        id: id.into(),
-        name: name.into(),
-        description: None,
-        category: Some(category.into()),
-        kind: OptionKind::Select,
-        value: OptionValue::Select(current.into()),
-        choices: choices
-            .iter()
-            .map(|(value, name)| OptionChoice {
-                value: (*value).into(),
-                name: (*name).into(),
-                description: None,
-                group: None,
-                thinking: None,
-            })
-            .collect(),
-    }
-}
-
 /// Unified model picker over two harnesses with an open options column.
 pub(super) fn model_picker(s: &mut Desktop) {
     seed_workspace(s);
@@ -202,7 +184,7 @@ pub(super) fn model_picker(s: &mut Desktop) {
                 ("haiku", "Haiku 5.5"),
             ],
         ),
-        select(
+        select_option(
             "thinking",
             "Thinking",
             "thought_level",
@@ -291,7 +273,6 @@ pub(super) fn question(s: &mut Desktop) {
             }
         }
     });
-    s.model.requests.environment = s.model.active_env_key().to_owned();
     let state = s
         .model
         .cache_mut()
@@ -311,5 +292,4 @@ pub(super) fn question(s: &mut Desktop) {
         state: RequestState::Pending,
     });
     finish_scene(s);
-    crate::requests::sync(s);
 }
