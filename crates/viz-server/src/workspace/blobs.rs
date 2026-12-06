@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::{
-    files::{FileError, RegularFile, ensure_private_dir, write_atomic_private},
+    files::{FileError, RegularFile, ensure_private_dir, sync_dir, write_atomic_private},
     reconcile::{BlobPermit, ResourceLeases},
 };
 use crate::error::Error;
@@ -88,6 +88,9 @@ impl StagedUpload {
         file.flush()
             .await
             .map_err(Error::storage("flushing an upload"))?;
+        file.sync_all()
+            .await
+            .map_err(Error::storage("syncing an upload"))?;
         drop(file);
         let blob_id = hex::encode(self.hasher.finalize_reset());
         let permit = self.leases.lease_blob(&blob_id).await;
@@ -100,6 +103,7 @@ impl StagedUpload {
                 let temp_path = self.temp_path.as_ref().expect("upload temp path");
                 fs::rename(temp_path, &target).map_err(Error::storage("committing a blob"))?;
                 self.temp_path = None;
+                sync_dir(&shard_dir).map_err(Error::storage("syncing a blob directory"))?;
             }
             Ok((blob_id, self.written, permit))
         })

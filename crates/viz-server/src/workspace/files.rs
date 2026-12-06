@@ -325,6 +325,17 @@ pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> 
     drop(file);
     fs::rename(&temp.path, path)?;
     temp.disarm();
+    sync_dir(parent)
+}
+
+/// Flushes `dir`'s entries so a rename into it survives a crash.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
