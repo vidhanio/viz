@@ -10,7 +10,7 @@ use std::{
 
 use agent_client_protocol::{
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, RawJsonRpcId,
-    RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcResponse,
+    RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcResponse,
 };
 use serde_json::Value;
 use tokio::{
@@ -46,7 +46,6 @@ pub enum UpdateSink {
         updates: Vec<ObservedUpdate>,
         completed: oneshot::Sender<Vec<ObservedUpdate>>,
     },
-    Session(Box<SessionSink>),
 }
 
 impl UpdateSink {
@@ -82,20 +81,6 @@ impl UpdateSink {
                 }
                 true
             }
-            Self::Session(sink) => sink.deliver(notification, observed_at, frame_bytes),
-        }
-    }
-
-    fn prompt_boundary(&mut self) {
-        if let Self::Session(sink) = self {
-            sink.prompt_boundary();
-        }
-    }
-
-    fn can_read(&self) -> bool {
-        match self {
-            Self::Session(sink) => sink.can_read(),
-            _ => true,
         }
     }
 }
@@ -165,7 +150,7 @@ impl Closed {
 pub struct Connection {
     commands: mpsc::UnboundedSender<Command>,
     next_id: AtomicI64,
-    pub closed: Closed,
+    closed: Closed,
 }
 
 impl Connection {
@@ -174,6 +159,7 @@ impl Connection {
         incoming: Incoming,
         host: Host,
         updates: UpdateSink,
+        session: Option<Box<SessionSink>>,
     ) -> (Self, Actor) {
         let (commands, mailbox) = mpsc::unbounded_channel();
         let (status, closed) = watch::channel(None);
@@ -190,9 +176,14 @@ impl Connection {
                 incoming,
                 host,
                 updates,
+                session,
                 pending: HashMap::new(),
             },
         )
+    }
+
+    pub const fn closed(&self) -> &Closed {
+        &self.closed
     }
 
     pub async fn session<T>(
@@ -200,7 +191,13 @@ impl Connection {
         command: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
     ) -> T {
         let (reply, result) = oneshot::channel();
-        let _ = self.commands.send(Command::Session(command(reply)));
+        if self
+            .commands
+            .send(Command::Session(command(reply)))
+            .is_err()
+        {
+            tracing::trace!("connection actor stopped before a session command");
+        }
         result
             .await
             .expect("session task replies while its handle lives")
@@ -213,15 +210,21 @@ impl Connection {
                 session: session.to_owned(),
                 reply: Some(reply),
             })
-            .map_err(|_| self.closed.error())?;
-        result.await.map_err(|_| self.closed.error())?
+            .map_err(|_error| self.closed.error())?;
+        result.await.map_err(|_error| self.closed.error())?
     }
 
     pub fn try_cancel(&self, session: &str) {
-        let _ = self.commands.send(Command::CancelTurn {
-            session: session.to_owned(),
-            reply: None,
-        });
+        if self
+            .commands
+            .send(Command::CancelTurn {
+                session: session.to_owned(),
+                reply: None,
+            })
+            .is_err()
+        {
+            tracing::trace!("connection actor stopped before a cancel");
+        }
     }
 
     pub async fn request<R: JsonRpcRequest>(&self, request: R) -> Result<R::Response> {
@@ -283,7 +286,7 @@ impl Connection {
                     queued,
                 },
             })
-            .map_err(|_| self.closed.error())?;
+            .map_err(|_error| self.closed.error())?;
         let mut pending = Pending {
             connection: self,
             request: Some(id),
@@ -292,11 +295,17 @@ impl Connection {
             biased;
             value = result => {
                 pending.request = None;
-                value.map_err(|_| self.closed.error())??
+                value.map_err(|_error| self.closed.error())??
             }
             () = replay_idle(activity) => {
                 pending.request = None;
-                let _ = self.commands.send(Command::Abandon { id, cancel: false });
+                if self
+                    .commands
+                    .send(Command::Abandon { id, cancel: false })
+                    .is_err()
+                {
+                    tracing::trace!("connection actor stopped before abandoning a request");
+                }
                 Value::Object(serde_json::Map::new())
             }
         };
@@ -311,11 +320,14 @@ struct Pending<'a> {
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        if let Some(id) = self.request {
-            let _ = self
+        if let Some(id) = self.request
+            && self
                 .connection
                 .commands
-                .send(Command::Abandon { id, cancel: true });
+                .send(Command::Abandon { id, cancel: true })
+                .is_err()
+        {
+            tracing::trace!("connection actor stopped before abandoning a request");
         }
     }
 }
@@ -349,6 +361,7 @@ pub struct Actor {
     incoming: Incoming,
     host: Host,
     updates: UpdateSink,
+    session: Option<Box<SessionSink>>,
     pending: HashMap<i64, Waiter>,
 }
 
@@ -364,7 +377,7 @@ impl Actor {
                 }
                 () = self.host.update() => Ok(()),
                 reply = self.incoming.answer() => Self::reply(&self.outgoing, reply).await,
-                line = read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES), if self.updates.can_read() => {
+                line = read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES), if self.can_read() => {
                     match line {
                         Ok(Some(line)) => self.dispatch(&line).await,
                         Ok(None) => break Ok("the harness closed its output".to_owned()),
@@ -378,7 +391,24 @@ impl Actor {
         };
         result.unwrap_or_else(|error| match error {
             Error::Closed(reason) => reason,
-            other => other.to_string(),
+            error @ (Error::Spawn { .. }
+            | Error::MissingPipe(_)
+            | Error::Protocol { .. }
+            | Error::FrameTooLarge
+            | Error::Json(_)
+            | Error::Version(_)
+            | Error::Unsupported(_)
+            | Error::Path(_)
+            | Error::Io { .. }
+            | Error::Environment(_)
+            | Error::Unavailable(_)
+            | Error::Selection(_)
+            | Error::InvalidOption(_)
+            | Error::Timeout(_)
+            | Error::Cancelled
+            | Error::Turn(_)
+            | Error::CancelTimeout
+            | Error::Publish(_)) => error.to_string(),
         })
     }
 
@@ -389,17 +419,19 @@ impl Actor {
     /// Publishes why the transport closed and fails every pending request.
     pub fn close(&mut self, reason: String) {
         for (_, waiter) in self.pending.drain() {
-            let _ = waiter.response.send(Err(Error::Closed(reason.clone())));
+            reply_to(waiter.response, Err(Error::Closed(reason.clone())));
         }
         self.status.send_replace(Some(reason));
         self.incoming.close();
-        self.updates.prompt_boundary();
+        if let Some(session) = &mut self.session {
+            session.prompt_boundary();
+        }
         if matches!(self.updates, UpdateSink::Replay { .. })
             && let UpdateSink::Replay {
                 updates, completed, ..
             } = std::mem::replace(&mut self.updates, UpdateSink::Ignore)
         {
-            let _ = completed.send(updates);
+            reply_to(completed, updates);
         }
     }
 
@@ -417,14 +449,14 @@ impl Actor {
             match command {
                 Command::Session(command) => self.session(command),
                 Command::Request { waiter, .. } => {
-                    let _ = waiter.response.send(Err(self.error()));
+                    reply_to(waiter.response, Err(self.error()));
                 }
                 Command::CancelTurn {
                     reply: Some(reply), ..
                 } => {
-                    let _ = reply.send(Err(self.error()));
+                    reply_to(reply, Err(self.error()));
                 }
-                _ => {}
+                Command::Abandon { .. } | Command::CancelTurn { reply: None, .. } => {}
             }
         }
     }
@@ -440,11 +472,11 @@ impl Actor {
                     if let Err(reason) =
                         Self::send(&self.outgoing, line, OUTGOING_WRITE_TIMEOUT).await
                     {
-                        let _ = waiter.response.send(Err(Error::Closed(reason.to_owned())));
+                        reply_to(waiter.response, Err(Error::Closed(reason.to_owned())));
                         return Err(Error::Closed(reason.to_owned()));
                     }
                     if let Some(queued) = waiter.queued.take() {
-                        let _ = queued.send(());
+                        reply_to(queued, ());
                     }
                     self.pending.insert(id, waiter);
                 }
@@ -452,7 +484,7 @@ impl Actor {
             Command::Abandon { id, cancel } => {
                 if let Some(waiter) = self.pending.remove(&id) {
                     if matches!(waiter.kind, RequestKind::Prompt) {
-                        self.updates.prompt_boundary();
+                        self.prompt_boundary();
                     }
                     if cancel {
                         self.try_notify(&CancelRequestNotification::new(RequestId::Number(id)));
@@ -467,19 +499,19 @@ impl Actor {
                     let line = match notification_line(&notification) {
                         Ok(line) => line,
                         Err(error) => {
-                            let _ = reply.send(Err(error));
+                            reply_to(reply, Err(error));
                             return Ok(());
                         }
                     };
                     if let Err(reason) =
                         Self::send(&self.outgoing, line, CANCEL_WRITE_TIMEOUT).await
                     {
-                        let _ = reply.send(Err(Error::Closed(reason.to_owned())));
+                        reply_to(reply, Err(Error::Closed(reason.to_owned())));
                         return Err(Error::Closed(reason.to_owned()));
                     }
-                    let _ = reply.send(Ok(()));
+                    reply_to(reply, Ok(()));
                 } else {
-                    self.updates.prompt_boundary();
+                    self.prompt_boundary();
                     self.try_notify(&notification);
                 }
             }
@@ -489,81 +521,111 @@ impl Actor {
     }
 
     fn session(&mut self, command: SessionCommand) {
-        let UpdateSink::Session(session) = &mut self.updates else {
-            unreachable!("only a bound session issues session commands");
-        };
+        let session = self
+            .session
+            .as_mut()
+            .expect("a session command implies a bound session");
         if matches!(command, SessionCommand::Prepare(..)) {
             self.host.flush();
         }
         session.command(command, &self.host);
     }
 
+    fn can_read(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|session| session.can_read())
+    }
+
+    fn prompt_boundary(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.prompt_boundary();
+        }
+    }
+
+    fn deliver(
+        &mut self,
+        notification: SessionNotification,
+        observed_at: i64,
+        frame_bytes: usize,
+    ) -> bool {
+        if let Some(session) = &mut self.session {
+            return session.deliver(notification, observed_at, frame_bytes);
+        }
+        self.updates.deliver(notification, observed_at, frame_bytes)
+    }
+
     async fn dispatch(&mut self, line: &str) -> Result<()> {
         match serde_json::from_str::<RawJsonRpcMessage>(line) {
             Ok(RawJsonRpcMessage::Notification(notification)) => {
-                let params = notification
-                    .params
-                    .map_or(Value::Null, RawJsonRpcParams::into_value);
-                let method = &notification.method;
-                if CancelRequestNotification::matches_method(method) {
-                    if let Ok(cancel) = CancelRequestNotification::parse_message(method, &params) {
-                        self.incoming
-                            .cancel_request(&RawJsonRpcId::from(cancel.request_id));
-                    }
-                } else if AgentNotification::matches_method(method) {
-                    match AgentNotification::parse_message(method, &params) {
-                        Ok(AgentNotification::SessionNotification(update)) => {
-                            self.observe_load_replay(&update);
-                            let elapsed = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default();
-                            let observed_at =
-                                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
-                            if !self.updates.deliver(update, observed_at, line.len()) {
-                                return Err(Error::Closed(
-                                    "ACP session update buffer overflow".to_owned(),
-                                ));
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => tracing::warn!(
-                            error = &error as &dyn std::error::Error,
-                            "invalid ACP notification"
-                        ),
-                    }
-                }
+                self.notification(notification, line.len())?;
             }
             Ok(RawJsonRpcMessage::Request(request)) => {
-                if let Some(reply) = self
-                    .incoming
-                    .dispatch(&mut self.host, request)
-                    .await
-                {
+                if let Some(reply) = self.incoming.dispatch(&mut self.host, request).await {
                     Self::reply(&self.outgoing, reply).await?;
                 }
             }
-            Ok(RawJsonRpcMessage::Response(response)) => {
-                let (id, result) = match response {
-                    RawJsonRpcResponse::Result { id, result } => (id, Ok(result)),
-                    RawJsonRpcResponse::Error { id, error } => (id, Err(error.into_acp_error())),
-                };
-                if let RawJsonRpcId::Number(id) = id
-                    && let Some(waiter) = self.pending.remove(&id)
-                {
-                    if matches!(waiter.kind, RequestKind::Prompt) {
-                        self.updates.prompt_boundary();
-                    }
-                    let _ = waiter
-                        .response
-                        .send(result.map_err(|source| Error::protocol(&waiter.method, source)));
-                }
-            }
+            Ok(RawJsonRpcMessage::Response(response)) => self.response(response),
             Err(error) => tracing::warn!(
                 error = &error as &dyn std::error::Error,
                 "invalid ACP JSON-RPC frame"
             ),
         }
         Ok(())
+    }
+
+    fn notification(
+        &mut self,
+        notification: RawJsonRpcNotification,
+        frame_bytes: usize,
+    ) -> Result<()> {
+        let params = notification
+            .params
+            .map_or(Value::Null, RawJsonRpcParams::into_value);
+        let method = &notification.method;
+        if CancelRequestNotification::matches_method(method) {
+            if let Ok(cancel) = CancelRequestNotification::parse_message(method, &params) {
+                self.incoming
+                    .cancel_request(&RawJsonRpcId::from(cancel.request_id));
+            }
+        } else if AgentNotification::matches_method(method) {
+            match AgentNotification::parse_message(method, &params) {
+                Ok(AgentNotification::SessionNotification(update)) => {
+                    self.observe_load_replay(&update);
+                    if !self.deliver(update, observed_at(), frame_bytes) {
+                        return Err(Error::Closed(
+                            "ACP session update buffer overflow".to_owned(),
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "invalid ACP notification"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn response(&mut self, response: RawJsonRpcResponse) {
+        let (id, result) = match response {
+            RawJsonRpcResponse::Result { id, result } => (id, Ok(result)),
+            RawJsonRpcResponse::Error { id, error } => (id, Err(error.into_acp_error())),
+        };
+        if let RawJsonRpcId::Number(id) = id
+            && let Some(waiter) = self.pending.remove(&id)
+        {
+            if matches!(waiter.kind, RequestKind::Prompt)
+                && let Some(session) = &mut self.session
+            {
+                session.prompt_boundary();
+            }
+            reply_to(
+                waiter.response,
+                result.map_err(|source| Error::protocol(&waiter.method, source)),
+            );
+        }
     }
 
     fn observe_load_replay(&self, notification: &SessionNotification) {
@@ -593,16 +655,11 @@ impl Actor {
         }
     }
 
-    async fn reply(outgoing: &mpsc::Sender<String>, reply: RawJsonRpcMessage) -> Result<()> {
-        let line = match encode(&reply) {
+    async fn reply(outgoing: &mpsc::Sender<String>, reply: RawJsonRpcResponse) -> Result<()> {
+        let id = reply.id().clone();
+        let line = match encode(&RawJsonRpcMessage::Response(reply)) {
             Ok(line) => line,
             Err(Error::FrameTooLarge) => {
-                let RawJsonRpcMessage::Response(
-                    RawJsonRpcResponse::Result { id, .. } | RawJsonRpcResponse::Error { id, .. },
-                ) = reply
-                else {
-                    unreachable!("incoming ACP requests yield responses")
-                };
                 let error = agent_client_protocol::Error::internal_error()
                     .data("outgoing ACP frame exceeded maximum line length");
                 encode(&RawJsonRpcMessage::response(id, Err(error)))?
@@ -624,6 +681,19 @@ impl Actor {
             Ok(Err(_)) => Err("the harness closed its input"),
             Err(_) => Err("writing to the harness timed out"),
         }
+    }
+}
+
+fn observed_at() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn reply_to<T>(reply: oneshot::Sender<T>, value: T) {
+    if reply.send(value).is_err() {
+        tracing::trace!("connection caller dropped its reply");
     }
 }
 
@@ -686,7 +756,9 @@ async fn read_bounded_line(
     }
     String::from_utf8(std::mem::take(buf))
         .map(Some)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "ACP frame is not UTF-8"))
+        .map_err(|_error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "ACP frame is not UTF-8")
+        })
 }
 
 pub async fn write(mut stdin: ChildStdin, mut lines: mpsc::Receiver<String>) -> String {

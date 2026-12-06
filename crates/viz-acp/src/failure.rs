@@ -127,12 +127,10 @@ pub fn run_failure(error: &Error) -> RunFailure {
         Error::Protocol { source, .. } => {
             protocol_failure(source, "", RunFailureCertainty::PossiblyExecuted).failure()
         }
-        Error::Closed(_) => RunFailure {
-            reason: RunFailureReason::HarnessLost,
-            certainty: RunFailureCertainty::PossiblyExecuted,
-            retry_at: None,
-        },
-        Error::FrameTooLarge | Error::Json(_) | Error::Version(_) | Error::Unsupported(_)
+        Error::FrameTooLarge
+        | Error::Json(_)
+        | Error::Version(_)
+        | Error::Unsupported(_)
         | Error::Spawn { .. }
         | Error::MissingPipe(_)
         | Error::Path(_)
@@ -150,11 +148,13 @@ pub fn run_failure(error: &Error) -> RunFailure {
             certainty: RunFailureCertainty::NotDelivered,
             retry_at: None,
         },
-        Error::CancelTimeout | Error::Publish(_) | Error::Timeout(_) => RunFailure {
-            reason: RunFailureReason::HarnessLost,
-            certainty: RunFailureCertainty::PossiblyExecuted,
-            retry_at: None,
-        },
+        Error::Closed(_) | Error::CancelTimeout | Error::Publish(_) | Error::Timeout(_) => {
+            RunFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+            }
+        }
     }
 }
 

@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     Error, HarnessConfig, Harnesses, ObservedUpdate, Output, SessionSetup, Transcript, UpdateSink,
-    client::with_agent,
+    client::{Disposable, with_agent},
     error::Result,
     schema::{ContentBlock, ListSessionsRequest, SessionUpdate},
 };
@@ -39,11 +39,13 @@ pub async fn housekeep(
     command: Housekeeping,
 ) -> Result<bool> {
     with_agent(
-        harnesses,
-        config,
-        cwd,
-        TIMEOUT,
-        UpdateSink::Ignore,
+        Disposable {
+            harnesses,
+            config,
+            cwd,
+            timeout: TIMEOUT,
+            updates: UpdateSink::Ignore,
+        },
         async |agent| {
             let capabilities = agent.capabilities();
             match command {
@@ -88,11 +90,13 @@ pub async fn saved_sessions(
     cursor: Option<String>,
 ) -> Result<Option<(Vec<SavedSession>, Option<String>)>> {
     with_agent(
-        harnesses,
-        config,
-        cwd,
-        TIMEOUT,
-        UpdateSink::Ignore,
+        Disposable {
+            harnesses,
+            config,
+            cwd,
+            timeout: TIMEOUT,
+            updates: UpdateSink::Ignore,
+        },
         async |agent| {
             if !agent.capabilities().list {
                 return Ok(None);
@@ -159,17 +163,26 @@ pub async fn load_history(
         updates: Vec::new(),
         completed,
     };
-    let loaded = with_agent(harnesses, config, cwd, TIMEOUT, sink, async |agent| {
-        if !agent.capabilities().load {
-            return Ok(false);
-        }
-        agent.load_session(id, &SessionSetup::new(cwd)).await?;
-        Ok(true)
-    })
+    let loaded = with_agent(
+        Disposable {
+            harnesses,
+            config,
+            cwd,
+            timeout: TIMEOUT,
+            updates: sink,
+        },
+        async |agent| {
+            if !agent.capabilities().load {
+                return Ok(false);
+            }
+            agent.load_session(id, &SessionSetup::new(cwd)).await?;
+            Ok(true)
+        },
+    )
     .await?;
     let updates = replay
         .await
-        .map_err(|_| Error::Closed("the ACP history replay stopped".to_owned()))?;
+        .map_err(|_error| Error::Closed("the ACP history replay stopped".to_owned()))?;
     Ok(loaded.then(|| fold_history(updates, turn_key)))
 }
 

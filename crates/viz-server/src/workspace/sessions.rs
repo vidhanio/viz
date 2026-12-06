@@ -161,7 +161,14 @@ impl Workspace {
         let running = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
-            result = Session::open(&self.harness_processes, config, setup, operation, &env, slot.events.clone()) => result?,
+            result = Session::open(viz_acp::SessionLaunch {
+                harnesses: &self.harness_processes,
+                config,
+                setup,
+                operation,
+                env: &env,
+                events: slot.events.clone(),
+            }) => result?,
         };
         let setup = async {
             let fell_back = running.fell_back();
@@ -444,34 +451,12 @@ fn update_catalog(db: &Connection, name: &str, snapshot: &SessionSnapshot) -> Re
         save_catalog(db, name, &updated)?;
     }
     if !snapshot.commands.is_empty() {
-        let commands: Vec<_> = snapshot
-            .commands
-            .iter()
-            .cloned()
-            .map(slash_command)
-            .collect();
         db.execute(
             "UPDATE harness_catalogs SET commands = ?2 WHERE name = ?1",
-            params![name, store::json(&commands)?],
+            params![name, store::json(&snapshot.commands)?],
         )?;
     }
     Ok(())
-}
-
-fn slash_command(command: viz_acp::Command) -> viz_protocol::SlashCommand {
-    let source = if command.skill.is_some() {
-        viz_protocol::CommandSource::Skill
-    } else if command.name.starts_with("mcp:") {
-        viz_protocol::CommandSource::Mcp
-    } else {
-        viz_protocol::CommandSource::Command
-    };
-    viz_protocol::SlashCommand {
-        name: command.name,
-        description: command.description,
-        hint: command.hint,
-        source,
-    }
 }
 
 /// Validates all changes against the options available at their position in
@@ -607,7 +592,7 @@ fn save_snapshot(
         snapshot.title.as_deref(),
     );
     session.options = snapshot.options;
-    session.commands = snapshot.commands.into_iter().map(slash_command).collect();
+    session.commands = snapshot.commands;
     session.images = snapshot.images;
     session.usage = snapshot.usage.map(|usage| viz_protocol::ContextUsage {
         used: usage.used,

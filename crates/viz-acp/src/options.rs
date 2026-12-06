@@ -1,19 +1,108 @@
 //! ACP session config options as viz shows them, and the per-harness catalog
 //! new threads start from.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigSelectOption, SessionConfigSelectOptions,
-    SessionModeState,
+    InitializeResponse, SessionConfigKind, SessionConfigOption, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionModeState,
 };
 use serde::{Deserialize, Serialize};
+use viz_config::Secret;
 use viz_protocol::{
     ConfigOption, DependentChoice, DependentOption, OptionChoice, OptionKind, OptionRole,
     OptionValue,
 };
 
-use crate::config::HarnessConfig;
+use crate::{
+    Client, Error, Harnesses, SessionSetup, UpdateSink,
+    client::{Disposable, method_missing, with_agent},
+    error::Result,
+};
+
+/// Harness launch configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessConfig {
+    pub name: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, Secret>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Static admission group for this harness's runs. The server validates
+    /// that the group exists.
+    pub quota_group: Option<String>,
+    /// Per-model admission groups, overriding [`Self::quota_group`]. Keys are
+    /// model ids as reported by the harness.
+    #[serde(default)]
+    pub quota_models: BTreeMap<String, String>,
+}
+
+/// Optional operations and content advertised by a harness.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each ACP capability is independently advertised"
+)]
+pub struct Capabilities {
+    pub load: bool,
+    pub resume: bool,
+    pub list: bool,
+    pub close: bool,
+    pub delete: bool,
+    pub options: bool,
+    pub title: bool,
+    pub archive: bool,
+
+    pub additional_directories: bool,
+    pub system_prompt: bool,
+    pub system_prompt_override: bool,
+    pub image: bool,
+    pub audio: bool,
+}
+
+impl From<&InitializeResponse> for Capabilities {
+    fn from(initialized: &InitializeResponse) -> Self {
+        let agent = &initialized.agent_capabilities;
+        let session = &agent.session_capabilities;
+        let prompt = &agent.prompt_capabilities;
+        Self {
+            load: agent.load_session,
+            resume: session.resume.is_some(),
+            list: session.list.is_some(),
+            close: session.close.is_some(),
+            delete: session.delete.is_some(),
+            options: session.options.is_some(),
+            title: session.title.is_some(),
+            archive: session.archive.is_some(),
+
+            additional_directories: session.additional_directories.is_some(),
+            system_prompt: session.system_prompt.is_some(),
+            system_prompt_override: session
+                .system_prompt
+                .as_ref()
+                .and_then(|prompt| prompt.mode.as_ref())
+                .is_some_and(|modes| modes.override_.is_some()),
+            image: prompt.image,
+            audio: prompt.audio,
+        }
+    }
+}
+
+impl Capabilities {
+    /// Whether the same session identity can reopen in a new process.
+    #[must_use]
+    pub const fn can_restore(&self) -> bool {
+        self.resume || self.load
+    }
+}
+
+/// Bounds each disposable catalog probe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Option values by option id: what the user or config chose for a thread.
 pub type Desired = BTreeMap<String, OptionValue>;
@@ -497,4 +586,157 @@ pub fn with_legacy_modes(
             .collect(),
     });
     options
+}
+
+/// Gets the options for new sessions and returns any catalog change to persist.
+///
+/// A disposable process fills a missing catalog or model profile. If a model
+/// probe fails after discovering the base catalog, the base catalog is
+/// returned.
+///
+/// # Errors
+///
+/// When `model` is not offered, or probing fails or times out.
+pub async fn catalog(
+    harnesses: &Harnesses,
+    config: &HarnessConfig,
+    cwd: &Path,
+    stored: Option<&Catalog>,
+    model: Option<&str>,
+) -> Result<(Vec<ConfigOption>, Option<Catalog>)> {
+    let mut catalog = stored.cloned();
+    let mut changed = false;
+    if catalog.is_none() {
+        changed |= probe(harnesses, config, cwd, None, &mut catalog).await?;
+    }
+    let Some(current) = &catalog else {
+        return Ok((Vec::new(), None));
+    };
+    let requested = model.or(config.model.as_deref());
+    let offered = requested.filter(|requested| current.offers(requested));
+    match offered {
+        Some(requested) if !current.has_profile(requested) => {
+            match probe(harnesses, config, cwd, Some(requested), &mut catalog).await {
+                Ok(probed) => changed |= probed,
+                Err(error) if changed => {
+                    tracing::warn!(
+                        model = requested,
+                        error = &error as &dyn std::error::Error,
+                        "ACP model probe failed"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        None if model.is_some() => return Err(Error::Unavailable("model".to_owned())),
+        Some(_) | None => {}
+    }
+    let catalog = catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))?;
+    let options = catalog.options(config, model);
+    Ok((options, changed.then_some(catalog)))
+}
+
+/// Checks the harness with a disposable process and returns its catalog
+/// with the base options as reported now, keeping known model profiles.
+///
+/// # Errors
+/// When the harness fails to start, open a session, or answer in time.
+pub async fn refresh(
+    harnesses: &Harnesses,
+    config: &HarnessConfig,
+    cwd: &Path,
+    stored: Option<&Catalog>,
+) -> Result<Catalog> {
+    let mut catalog = stored.cloned();
+    probe(harnesses, config, cwd, None, &mut catalog).await?;
+    catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))
+}
+
+/// Learns `catalog` from a disposable process. Without a `model`, an agent
+/// with `session/options` reports the defaults without creating a session.
+/// Otherwise, since ACP cannot fetch settings for an inactive model, this asks
+/// a prompt-free session after selecting `model`, then deletes it. Returns
+/// whether `catalog` changed.
+async fn probe(
+    harnesses: &Harnesses,
+    config: &HarnessConfig,
+    cwd: &Path,
+    model: Option<&str>,
+    catalog: &mut Option<Catalog>,
+) -> Result<bool> {
+    let (send, reported) = tokio::sync::watch::channel(None);
+    let sink = UpdateSink::Options(send);
+    with_agent(
+        Disposable {
+            harnesses,
+            config,
+            cwd,
+            timeout: PROBE_TIMEOUT,
+            updates: sink,
+        },
+        async |agent| {
+            if model.is_none()
+                && let Some(options) = agent.session_options(cwd).await?
+            {
+                return Ok(merge(
+                    catalog,
+                    &with_legacy_modes(
+                        normalize(options.config_options.unwrap_or_default()),
+                        options.modes.as_ref(),
+                    ),
+                ));
+            }
+            let response = agent.new_session(&SessionSetup::new(cwd)).await?;
+            let session = response.session_id.0.to_string();
+            let options = response.config_options.map_or_else(
+                || reported.borrow().clone().map_or_else(Vec::new, normalize),
+                normalize,
+            );
+            let options = with_legacy_modes(options, response.modes.as_ref());
+            let result = select_model(agent, &session, options, model, catalog).await;
+            if agent.capabilities().delete
+                && let Err(error) = agent.delete_session(&session).await
+                && !method_missing(&error)
+            {
+                tracing::warn!("ACP {} catalog cleanup: {error:#}", agent.label());
+            }
+            result
+        },
+    )
+    .await
+}
+
+/// Merges the probe session's `options` into `catalog`, then those after
+/// selecting `model`, if given.
+async fn select_model(
+    agent: &Client,
+    session: &str,
+    options: Vec<ConfigOption>,
+    model: Option<&str>,
+    catalog: &mut Option<Catalog>,
+) -> Result<bool> {
+    let mut changed = merge(catalog, &options);
+    let Some(model) = model else {
+        return Ok(changed);
+    };
+    let wanted = OptionValue::Select(model.to_owned());
+    let setting = model_option(&options);
+    if setting.is_some_and(|setting| setting.value == wanted) {
+        return Ok(changed);
+    }
+    let id = setting
+        .filter(|setting| setting.accepts(&wanted))
+        .map(|setting| setting.id.clone())
+        .ok_or_else(|| Error::Unavailable("model".to_owned()))?;
+    let selected = agent.set_option(session, &id, &wanted).await?;
+    changed |= merge(catalog, &normalize(selected.config_options));
+    Ok(changed)
+}
+
+fn merge(catalog: &mut Option<Catalog>, options: &[ConfigOption]) -> bool {
+    let Some(next) = Catalog::merge(catalog.as_ref(), options, &Desired::new()) else {
+        return false;
+    };
+    *catalog = Some(next);
+    true
 }

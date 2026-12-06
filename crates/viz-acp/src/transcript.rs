@@ -8,10 +8,11 @@ use crate::{
     Body, Compaction, CompactionStatus, Entry, LiveTurn, Media, ObservedUpdate, Plan, PlanContent,
     PlanEntry, PlanPriority, PlanStatus, Segment, TextKind, ToolCall, ToolPatch,
     schema::{
-        CompactionStatus as AcpCompaction, ContentBlock, PlanEntryPriority, PlanEntryStatus,
-        PlanUpdateContent, SessionUpdate, ToolCallStatus as AcpStatus,
+        CompactionStatus as AcpCompaction, CompactionSummaryChunk, CompactionUpdate, ContentBlock,
+        PlanEntryPriority, PlanEntryStatus, PlanUpdate, PlanUpdateContent, SessionUpdate,
+        ToolCallStatus as AcpStatus, ToolCallUpdate,
     },
-    tool::{ToolFields, ToolReport, block},
+    tool::{ToolFields, block, report},
 };
 
 /// Commit streamed text at a chunk boundary once this many bytes accumulate.
@@ -100,178 +101,175 @@ impl Transcript {
             observed_at,
         } in updates
         {
-            match update {
-                SessionUpdate::AgentMessageChunk(chunk) => {
-                    self.chunk(TextKind::Text, chunk.content, observed_at, &mut output);
-                }
-                SessionUpdate::AgentThoughtChunk(chunk) => {
-                    self.chunk(TextKind::Thought, chunk.content, observed_at, &mut output);
-                }
-                SessionUpdate::ToolCall(call) => {
-                    let id = call.tool_call_id.0.to_string();
-                    self.patched_tools.remove(&id);
-                    self.tool_boundary(&mut output);
-                    self.report_tool(id, call.into(), observed_at, &mut output);
-                }
-                SessionUpdate::ToolCallUpdate(update) => {
-                    let id = update.tool_call_id.0.to_string();
-                    let fields: ToolFields = update.into();
-                    if self.tools.iter().any(|entry| tool(entry).id == id) {
-                        self.report_tool(id, fields, observed_at, &mut output);
-                    } else {
-                        match fields.status() {
-                            Some(AcpStatus::Pending | AcpStatus::InProgress) => {
-                                if self.patched_tools.insert(id.clone()) {
-                                    self.tool_boundary(&mut output);
-                                }
-                            }
-                            Some(AcpStatus::Completed | AcpStatus::Failed) => {
-                                self.patched_tools.remove(&id);
-                            }
-                            _ => {}
-                        }
-                        let order = self.next_order;
-                        self.next_order += 1;
-                        output.push(Output::ToolPatch(Box::new(ToolPatch {
-                            id,
-                            key: format!("{}:{order}", self.turn),
-                            order,
-                            fields,
-                            observed_at,
-                        })));
-                    }
-                }
-                SessionUpdate::Plan(plan) => {
-                    self.plan(
-                        Plan {
-                            id: None,
-                            at: Some(observed_at),
-                            content: plan_items(plan.entries),
-                        },
-                        &mut output,
-                    );
-                }
-                SessionUpdate::PlanUpdate(update) => {
-                    let (id, content) = match update.plan {
-                        PlanUpdateContent::Items(plan) => (plan.plan_id, plan_items(plan.entries)),
-                        PlanUpdateContent::Markdown(plan) => (
-                            plan.plan_id,
-                            PlanContent::Markdown {
-                                text: plan.content,
-                                path: plan.path.map(|path| path.to_string_lossy().into_owned()),
-                            },
-                        ),
-                        _ => continue,
-                    };
-                    self.plan(
-                        Plan {
-                            id: Some(id.0.to_string()),
-                            at: Some(observed_at),
-                            content,
-                        },
-                        &mut output,
-                    );
-                }
-                SessionUpdate::UsageUpdate(usage) => {
-                    self.latest_usage = Some(usage.used);
-                }
-                SessionUpdate::CompactionUpdate(update) => {
-                    self.compaction_update(update, observed_at, &mut output);
-                }
-                SessionUpdate::CompactionSummaryChunk(chunk)
-                    if !self
-                        .finished_compactions
-                        .contains(chunk.compaction_id.0.as_ref()) =>
-                {
-                    let compaction =
-                        self.compaction(chunk.compaction_id.0.to_string(), observed_at);
-                    compaction.summary.push_str(&text_of(vec![chunk.content]));
-                }
-                _ => {}
-            }
+            self.observe(update, observed_at, &mut output);
         }
         output
     }
 
+    fn observe(&mut self, update: SessionUpdate, observed_at: i64, output: &mut Vec<Output>) {
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                self.chunk(TextKind::Text, chunk.content, observed_at, output);
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.chunk(TextKind::Thought, chunk.content, observed_at, output);
+            }
+            SessionUpdate::ToolCall(call) => {
+                let id = call.tool_call_id.0.to_string();
+                self.patched_tools.remove(&id);
+                self.tool_boundary(output);
+                self.report_tool(id, call.into(), observed_at, output);
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                self.tool_update(update, observed_at, output);
+            }
+            SessionUpdate::Plan(plan) => {
+                self.plan(
+                    Plan {
+                        id: None,
+                        at: Some(observed_at),
+                        content: plan_items(plan.entries),
+                    },
+                    output,
+                );
+            }
+            SessionUpdate::PlanUpdate(update) => {
+                self.plan_update(update, observed_at, output);
+            }
+            SessionUpdate::UsageUpdate(usage) => {
+                self.latest_usage = Some(usage.used);
+            }
+            SessionUpdate::CompactionUpdate(update) => {
+                self.compaction_update(update, observed_at, output);
+            }
+            SessionUpdate::CompactionSummaryChunk(chunk) => {
+                self.summary_chunk(chunk, observed_at);
+            }
+            SessionUpdate::UserMessageChunk(_)
+            | SessionUpdate::PlanRemoved(_)
+            | SessionUpdate::AvailableCommandsUpdate(_)
+            | SessionUpdate::CurrentModeUpdate(_)
+            | SessionUpdate::ConfigOptionUpdate(_)
+            | SessionUpdate::SessionInfoUpdate(_)
+            | SessionUpdate::Notice(_)
+            | SessionUpdate::PromptSuggestionsUpdate(_)
+            | SessionUpdate::CursorUpdate(_)
+            | SessionUpdate::SubagentUpdate(_)
+            | SessionUpdate::SessionMessage(_)
+            | SessionUpdate::SessionMessageChunk(_)
+            | _ => {}
+        }
+    }
+
+    /// Applies a report for an unrecognized call, or stores it as a patch when
+    /// the call is not part of this turn.
+    fn tool_update(&mut self, update: ToolCallUpdate, observed_at: i64, output: &mut Vec<Output>) {
+        let id = update.tool_call_id.0.to_string();
+        let fields: ToolFields = update.into();
+        if self
+            .tools
+            .iter()
+            .any(|entry| matches!(&entry.body, Body::Tool(call) if call.id == id))
+        {
+            self.report_tool(id, fields, observed_at, output);
+            return;
+        }
+        self.track_patch(&id, fields.status(), output);
+        let order = self.next_order;
+        self.next_order += 1;
+        let patch = ToolPatch {
+            id,
+            key: format!("{}:{order}", self.turn),
+            order,
+            fields,
+            observed_at,
+        };
+        output.push(Output::ToolPatch(Box::new(patch)));
+    }
+
+    fn track_patch(&mut self, id: &str, status: Option<AcpStatus>, output: &mut Vec<Output>) {
+        if matches!(status, Some(AcpStatus::Pending | AcpStatus::InProgress)) {
+            if self.patched_tools.insert(id.to_owned()) {
+                self.tool_boundary(output);
+            }
+            return;
+        }
+        if matches!(status, Some(AcpStatus::Completed | AcpStatus::Failed)) {
+            self.patched_tools.remove(id);
+        }
+    }
+
+    fn plan_update(&mut self, update: PlanUpdate, observed_at: i64, output: &mut Vec<Output>) {
+        let (id, content) = match update.plan {
+            PlanUpdateContent::Items(plan) => (plan.plan_id, plan_items(plan.entries)),
+            PlanUpdateContent::Markdown(plan) => (
+                plan.plan_id,
+                PlanContent::Markdown {
+                    text: plan.content,
+                    path: plan.path.map(|path| path.to_string_lossy().into_owned()),
+                },
+            ),
+            _ => return,
+        };
+        self.plan(
+            Plan {
+                id: Some(id.0.to_string()),
+                at: Some(observed_at),
+                content,
+            },
+            output,
+        );
+    }
+
+    fn summary_chunk(&mut self, chunk: CompactionSummaryChunk, observed_at: i64) {
+        let id = chunk.compaction_id.0.to_string();
+        if self.finished_compactions.contains(&id) {
+            return;
+        }
+        let index = self.compaction_index(id, observed_at);
+        if let Some(compaction) = compaction_mut(&mut self.compactions[index]) {
+            compaction.summary.push_str(&text_of(vec![chunk.content]));
+        }
+    }
+
     fn compaction_update(
         &mut self,
-        update: crate::schema::CompactionUpdate,
+        update: CompactionUpdate,
         observed_at: i64,
         output: &mut Vec<Output>,
     ) {
-        let status = match update.status {
-            AcpCompaction::InProgress => CompactionStatus::InProgress,
-            AcpCompaction::Completed => CompactionStatus::Completed,
-            AcpCompaction::Failed => CompactionStatus::Failed,
-            AcpCompaction::Cancelled => CompactionStatus::Cancelled,
-            _ => return,
+        let Some(status) = compaction_status(&update.status) else {
+            return;
         };
         let id = update.compaction_id.0.to_string();
         if self.finished_compactions.contains(&id) {
             return;
         }
-        let meta = match update.meta {
-            MaybeUndefined::Value(meta) => Some(meta),
-            MaybeUndefined::Null | MaybeUndefined::Undefined => None,
-        };
-        let meta_before = meta.as_ref().and_then(|m| {
-            meta_u64(
-                m,
-                &["tokensBefore", "tokens_before", "preTokens", "pre_tokens"],
-            )
-        });
-        let meta_after = meta.as_ref().and_then(|m| {
-            meta_u64(
-                m,
-                &["tokensAfter", "tokens_after", "postTokens", "post_tokens"],
-            )
-        });
+        let (meta_before, meta_after) = compaction_meta(update.meta);
         let latest_usage = self.latest_usage;
-        let compaction = self.compaction(id.clone(), observed_at);
+        let index = self.compaction_index(id.clone(), observed_at);
+        let Some(compaction) = compaction_mut(&mut self.compactions[index]) else {
+            return;
+        };
         compaction.status = status;
-        if let Some(before) = meta_before {
-            compaction.tokens_before = Some(before);
-        }
-        if let Some(after) = meta_after {
-            compaction.tokens_after = Some(after);
-        } else if status == CompactionStatus::Completed
-            && compaction.tokens_after.is_none()
-            && let (Some(before), Some(now)) = (compaction.tokens_before, latest_usage)
-            && now < before
-        {
-            compaction.tokens_after = Some(now);
-        }
-        match update.summary {
-            MaybeUndefined::Value(blocks) => compaction.summary = text_of(blocks),
-            MaybeUndefined::Null => compaction.summary.clear(),
-            MaybeUndefined::Undefined => {}
-        }
-        match update.error {
-            MaybeUndefined::Value(error) => compaction.error = Some(error),
-            MaybeUndefined::Null => compaction.error = None,
-            MaybeUndefined::Undefined => {}
-        }
-        if status != CompactionStatus::InProgress
-            && let Some(index) = self
-                .compactions
-                .iter()
-                .position(|entry| matches!(&entry.body, Body::Compaction(it) if it.id == id))
-        {
-            self.commit_text(output);
-            output.push(self.compactions.remove(index).into());
-            self.finished_compactions.insert(id);
+        apply_compaction_tokens(compaction, meta_before, meta_after, latest_usage);
+        apply_compaction_text(compaction, update.summary, update.error);
+        if status != CompactionStatus::InProgress {
+            self.commit_compaction(&id, output);
         }
     }
 
-    /// The compaction under way with this id, started when first seen.
-    fn compaction(&mut self, id: String, observed_at: i64) -> &mut Compaction {
+    /// The index of the compaction with this id, started when first seen.
+    fn compaction_index(&mut self, id: String, observed_at: i64) -> usize {
         let latest_usage = self.latest_usage;
         let index = self
             .compactions
             .iter()
-            .position(|entry| matches!(&entry.body, Body::Compaction(it) if it.id == id))
+            .position(
+                |entry| matches!(&entry.body, Body::Compaction(compaction) if compaction.id == id),
+            )
             .unwrap_or_else(|| {
-                let entry = self.allocate(Body::Compaction(Compaction {
+                let entry = self.next_entry(Body::Compaction(Compaction {
                     id,
                     status: CompactionStatus::InProgress,
                     summary: String::new(),
@@ -284,11 +282,22 @@ impl Transcript {
                 self.compactions.push(entry);
                 self.compactions.len() - 1
             });
-        let Body::Compaction(compaction) = &mut self.compactions[index].body else {
-            unreachable!("compaction entries hold compactions")
+        if let Some(compaction) = compaction_mut(&mut self.compactions[index]) {
+            compaction.ended_at = observed_at;
+        }
+        index
+    }
+
+    fn commit_compaction(&mut self, id: &str, output: &mut Vec<Output>) {
+        let index = self.compactions.iter().position(
+            |entry| matches!(&entry.body, Body::Compaction(compaction) if compaction.id == id),
+        );
+        let Some(index) = index else {
+            return;
         };
-        compaction.ended_at = observed_at;
-        compaction
+        self.commit_text(output);
+        output.push(Output::from(self.compactions.remove(index)));
+        self.finished_compactions.insert(id.to_owned());
     }
 
     /// The uncommitted entries in start order.
@@ -297,7 +306,7 @@ impl Transcript {
         let mut entries: Vec<_> = self
             .tools
             .iter()
-            .chain(&self.compactions)
+            .chain(self.compactions.iter())
             .chain(self.text.iter())
             .cloned()
             .collect();
@@ -324,7 +333,7 @@ impl Transcript {
         output
     }
 
-    fn allocate(&mut self, body: Body) -> Entry {
+    fn next_entry(&mut self, body: Body) -> Entry {
         let order = self.next_order;
         self.next_order += 1;
         Entry {
@@ -352,7 +361,7 @@ impl Transcript {
         let ContentBlock::Text(content) = content else {
             self.commit_text(output);
             output.push(
-                self.allocate(Body::Media(Box::new(Media {
+                self.next_entry(Body::Media(Box::new(Media {
                     block: block(content),
                     blob: None,
                     source: kind,
@@ -368,53 +377,56 @@ impl Transcript {
             }
             self.answer.push_str(&content.text);
         }
-        let mut remaining = content.text.as_str();
+        self.append_text(kind, &content.text, observed_at, output);
+    }
+
+    fn append_text(
+        &mut self,
+        kind: TextKind,
+        text: &str,
+        observed_at: i64,
+        output: &mut Vec<Output>,
+    ) {
+        let mut current = self.text.take();
+        let mut remaining = text;
         while !remaining.is_empty() {
-            if self.text.is_none() {
-                let segment = Segment {
-                    text: String::new(),
-                    message: String::new(),
-                    started_at: Some(observed_at),
-                    ended_at: Some(observed_at),
-                };
-                let mut entry = self.allocate(match kind {
-                    TextKind::Text => Body::Text(segment),
-                    TextKind::Thought => Body::Thought(segment),
-                });
-                let (_, message) = self
-                    .message
-                    .get_or_insert_with(|| (kind, entry.key.clone()));
-                if let Body::Text(segment) | Body::Thought(segment) = &mut entry.body {
-                    segment.message.clone_from(message);
-                }
-                self.text = Some(entry);
-            }
-            if let Some(entry) = &mut self.text
-                && let Body::Text(segment) | Body::Thought(segment) = &mut entry.body
-            {
-                let room = TEXT_RUN.saturating_sub(segment.text.len()).max(1);
-                let split = if remaining.len() <= room {
-                    remaining.len()
-                } else {
-                    let boundary = remaining.floor_char_boundary(room);
-                    if boundary == 0 {
-                        remaining
-                            .chars()
-                            .next()
-                            .map_or(remaining.len(), char::len_utf8)
-                    } else {
-                        boundary
-                    }
-                };
-                let (head, tail) = remaining.split_at(split);
-                segment.text.push_str(head);
-                segment.ended_at = Some(observed_at);
-                remaining = tail;
-                if segment.text.len() >= TEXT_RUN {
-                    self.commit_text(output);
-                }
+            let entry = current.get_or_insert_with(|| self.new_segment(kind, observed_at));
+            let Some(segment) = segment_mut(entry) else {
+                return;
+            };
+            let room = TEXT_RUN.saturating_sub(segment.text.len()).max(1);
+            let split = text_split(remaining, room);
+            let (head, tail) = remaining.split_at(split);
+            segment.text.push_str(head);
+            segment.ended_at = Some(observed_at);
+            remaining = tail;
+            let full = segment.text.len() >= TEXT_RUN;
+            if full && let Some(committed) = current.take() {
+                output.push(Output::from(committed));
             }
         }
+        self.text = current;
+    }
+
+    fn new_segment(&mut self, kind: TextKind, observed_at: i64) -> Entry {
+        let segment = Segment {
+            text: String::new(),
+            message: String::new(),
+            started_at: Some(observed_at),
+            ended_at: Some(observed_at),
+        };
+        let body = match kind {
+            TextKind::Text => Body::Text(segment),
+            TextKind::Thought => Body::Thought(segment),
+        };
+        let mut entry = self.next_entry(body);
+        let message = self
+            .message
+            .get_or_insert_with(|| (kind, entry.key.clone()));
+        if let Some(segment) = segment_mut(&mut entry) {
+            segment.message.clone_from(&message.1);
+        }
+        entry
     }
 
     fn tool_boundary(&mut self, output: &mut Vec<Output>) {
@@ -435,26 +447,27 @@ impl Transcript {
         let index = self
             .tools
             .iter()
-            .position(|entry| tool(entry).id == id)
+            .position(|entry| matches!(&entry.body, Body::Tool(call) if call.id == id))
             .unwrap_or_else(|| {
-                let entry = self.allocate(Body::Tool(Box::new(ToolCall::new(id))));
+                let entry = self.next_entry(Body::Tool(Box::new(ToolCall::new(id))));
                 self.tools.push(entry);
                 self.tools.len() - 1
             });
-        let entry = &mut self.tools[index];
-        let Body::Tool(call) = &mut entry.body else {
-            unreachable!("tool entries contain calls")
+        let settled = if let Some(call) = tool_mut(&mut self.tools[index]) {
+            report(call, fields, observed_at);
+            call.status.is_settled()
+        } else {
+            false
         };
-        call.report(fields, observed_at);
-        if call.status.is_settled() {
+        if settled {
             self.commit_text(output);
-            output.push(self.tools.remove(index).into());
+            output.push(Output::from(self.tools.remove(index)));
         }
     }
 
     fn plan(&mut self, plan: Plan, output: &mut Vec<Output>) {
         self.commit_text(output);
-        output.push(self.allocate(Body::Plan(plan)).into());
+        output.push(self.next_entry(Body::Plan(plan)).into());
     }
 
     fn commit_text(&mut self, output: &mut Vec<Output>) {
@@ -462,10 +475,106 @@ impl Transcript {
     }
 }
 
-fn tool(entry: &Entry) -> &ToolCall {
-    match &entry.body {
-        Body::Tool(call) => call,
-        _ => unreachable!("tool entries contain calls"),
+fn tool_mut(entry: &mut Entry) -> Option<&mut ToolCall> {
+    match &mut entry.body {
+        Body::Tool(call) => Some(call),
+        Body::Text(_) | Body::Thought(_) | Body::Media(_) | Body::Plan(_) | Body::Compaction(_) => {
+            None
+        }
+    }
+}
+
+const fn compaction_mut(entry: &mut Entry) -> Option<&mut Compaction> {
+    match &mut entry.body {
+        Body::Compaction(compaction) => Some(compaction),
+        Body::Text(_) | Body::Thought(_) | Body::Media(_) | Body::Plan(_) | Body::Tool(_) => None,
+    }
+}
+
+const fn segment_mut(entry: &mut Entry) -> Option<&mut Segment> {
+    match &mut entry.body {
+        Body::Text(segment) | Body::Thought(segment) => Some(segment),
+        Body::Media(_) | Body::Tool(_) | Body::Plan(_) | Body::Compaction(_) => None,
+    }
+}
+
+fn text_split(remaining: &str, room: usize) -> usize {
+    if remaining.len() <= room {
+        return remaining.len();
+    }
+    let boundary = remaining.floor_char_boundary(room);
+    if boundary == 0 {
+        remaining
+            .chars()
+            .next()
+            .map_or(remaining.len(), char::len_utf8)
+    } else {
+        boundary
+    }
+}
+
+const fn compaction_status(status: &AcpCompaction) -> Option<CompactionStatus> {
+    match status {
+        AcpCompaction::InProgress => Some(CompactionStatus::InProgress),
+        AcpCompaction::Completed => Some(CompactionStatus::Completed),
+        AcpCompaction::Failed => Some(CompactionStatus::Failed),
+        AcpCompaction::Cancelled => Some(CompactionStatus::Cancelled),
+        AcpCompaction::Other(_) | _ => None,
+    }
+}
+
+fn compaction_meta(meta: MaybeUndefined<crate::schema::Meta>) -> (Option<u64>, Option<u64>) {
+    let MaybeUndefined::Value(meta) = meta else {
+        return (None, None);
+    };
+    (
+        meta_u64(
+            &meta,
+            &["tokensBefore", "tokens_before", "preTokens", "pre_tokens"],
+        ),
+        meta_u64(
+            &meta,
+            &["tokensAfter", "tokens_after", "postTokens", "post_tokens"],
+        ),
+    )
+}
+
+fn apply_compaction_tokens(
+    compaction: &mut Compaction,
+    before: Option<u64>,
+    after: Option<u64>,
+    latest_usage: Option<u64>,
+) {
+    if let Some(before) = before {
+        compaction.tokens_before = Some(before);
+    }
+    if let Some(after) = after {
+        compaction.tokens_after = Some(after);
+        return;
+    }
+    if compaction.status == CompactionStatus::Completed
+        && compaction.tokens_after.is_none()
+        && let (Some(before), Some(now)) = (compaction.tokens_before, latest_usage)
+        && now < before
+    {
+        compaction.tokens_after = Some(now);
+    }
+}
+
+fn apply_compaction_text(
+    compaction: &mut Compaction,
+    summary: MaybeUndefined<Vec<ContentBlock>>,
+    error: MaybeUndefined<String>,
+) {
+    match summary {
+        MaybeUndefined::Value(blocks) => compaction.summary = text_of(blocks),
+        MaybeUndefined::Null => compaction.summary.clear(),
+        MaybeUndefined::Undefined => {}
+    }
+    match error {
+        MaybeUndefined::Value(error) => compaction.error = Some(error),
+        MaybeUndefined::Null => compaction.error = None,
+        MaybeUndefined::Undefined => {}
     }
 }
 
@@ -474,7 +583,11 @@ fn text_of(blocks: Vec<ContentBlock>) -> String {
         .into_iter()
         .filter_map(|block| match block {
             ContentBlock::Text(text) => Some(text.text),
-            _ => None,
+            ContentBlock::Image(_)
+            | ContentBlock::Audio(_)
+            | ContentBlock::ResourceLink(_)
+            | ContentBlock::Resource(_)
+            | _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -488,12 +601,12 @@ fn plan_items(entries: Vec<crate::schema::PlanEntry>) -> PlanContent {
             priority: match entry.priority {
                 PlanEntryPriority::High => PlanPriority::High,
                 PlanEntryPriority::Low => PlanPriority::Low,
-                _ => PlanPriority::Medium,
+                PlanEntryPriority::Medium | _ => PlanPriority::Medium,
             },
             status: match entry.status {
                 PlanEntryStatus::InProgress => PlanStatus::InProgress,
                 PlanEntryStatus::Completed => PlanStatus::Completed,
-                _ => PlanStatus::Pending,
+                PlanEntryStatus::Pending | _ => PlanStatus::Pending,
             },
         })
         .collect();

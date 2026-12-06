@@ -1,23 +1,27 @@
 //! Opt-in ACP terminal operations on the client's host.
-
-mod terminals;
+//!
+//! [`Host`] routes terminal requests and bounds retained output;
+//! [`run_terminal`] owns each terminal child, captures its pipes, and reports
+//! its one exit event.
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
+    os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 
 use agent_client_protocol::{Error, JsonRpcResponse as _};
 use serde_json::Value;
 use tokio::{
-    process::Command,
+    io::{AsyncRead, AsyncReadExt as _},
+    process::{Child, Command},
     sync::{mpsc, watch},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use self::terminals::{Event, Output, run_terminal};
 use crate::{
     process::{ExitWatcher, ProcessGroup, runtime_env},
     schema::{
@@ -30,6 +34,7 @@ use crate::{
 const TERMINAL_HISTORY: usize = 16;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const OUTPUT_DEFAULT: u64 = 64 * 1024;
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Whether to execute agent-supplied commands on the client's host.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +163,15 @@ impl Host {
                 }
                 ReleaseTerminalResponse::new().into_json(method)
             }
-            _ => Err(Error::method_not_found()),
+            AgentRequest::WriteTextFileRequest(_)
+            | AgentRequest::ReadTextFileRequest(_)
+            | AgentRequest::RequestPermissionRequest(_)
+            | AgentRequest::CreateTerminalRequest(_)
+            | AgentRequest::WaitForTerminalExitRequest(_)
+            | AgentRequest::CreateElicitationRequest(_)
+            | AgentRequest::MessageMcpRequest(_)
+            | AgentRequest::ExtMethodRequest(_)
+            | _ => Err(Error::method_not_found()),
         }
     }
 
@@ -313,10 +326,15 @@ impl Host {
             Event::Exit(exit) => {
                 let TerminalState::Running {
                     released, status, ..
-                } = std::mem::replace(&mut terminal.state, TerminalState::Exited(exit.clone()))
+                } = &terminal.state
                 else {
-                    unreachable!("each terminal sends one exit event");
+                    // A repeated exit is idempotent: the terminal is already
+                    // settled.
+                    return;
                 };
+                let released = *released;
+                let status = status.clone();
+                terminal.state = TerminalState::Exited(exit.clone());
                 if let Some(exit) = exit {
                     let output = terminal.output.snapshot(Some(exit.clone()));
                     self.recent
@@ -354,6 +372,126 @@ impl Host {
                 terminal.cancel();
             }
         }
+    }
+}
+
+enum Event {
+    Output(Vec<u8>),
+    Exit(Option<TerminalExitStatus>),
+}
+
+struct Output {
+    bytes: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl Output {
+    const fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        let excess = self.bytes.len().saturating_sub(self.limit);
+        if excess > 0 {
+            let remove = self.bytes[excess..]
+                .iter()
+                .position(|byte| byte & 0xc0 != 0x80)
+                .map_or(self.bytes.len(), |offset| excess + offset);
+            self.bytes.drain(..remove);
+            self.truncated = true;
+        }
+    }
+
+    fn snapshot(&self, status: Option<TerminalExitStatus>) -> TerminalOutputResponse {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let start = text.ceil_char_boundary(text.len().saturating_sub(self.limit));
+        TerminalOutputResponse::new(&text[start..], self.truncated || start != 0)
+            .exit_status(status)
+    }
+}
+
+async fn capture(
+    mut stream: impl AsyncRead + Unpin,
+    send: &mpsc::Sender<(TerminalId, Event)>,
+    id: &TerminalId,
+) {
+    let mut buf = [0; 8192];
+    while let Ok(count @ 1..) = stream.read(&mut buf).await {
+        if send
+            .send((id.clone(), Event::Output(buf[..count].to_vec())))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn run_terminal(
+    mut child: Child,
+    mut group: ProcessGroup,
+    send: mpsc::Sender<(TerminalId, Event)>,
+    id: TerminalId,
+    cancel: CancellationToken,
+) {
+    let stdout = child.stdout.take().expect("piped terminal stdout");
+    let stderr = child.stderr.take().expect("piped terminal stderr");
+    let streams = async {
+        tokio::join!(capture(stdout, &send, &id), capture(stderr, &send, &id));
+    };
+    let stop = async {
+        let exited = tokio::select! {
+            result = group.wait_for_exit() => Some(result),
+            () = cancel.cancelled() => None,
+        };
+        match exited {
+            Some(Ok(())) | None => {
+                group.kill();
+                child.wait().await
+            }
+            Some(Err(error)) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "falling back to direct terminal wait"
+                );
+                tokio::select! {
+                    status = child.wait() => {
+                        group.disarm();
+                        status
+                    }
+                    () = cancel.cancelled() => {
+                        group.kill();
+                        child.wait().await
+                    }
+                }
+            }
+        }
+    };
+    let exited = {
+        tokio::pin!(streams, stop);
+        tokio::select! {
+            result = &mut stop => {
+                if tokio::time::timeout(DRAIN_GRACE, &mut streams).await.is_err() {
+                    tracing::debug!("terminal output did not drain within the grace period");
+                }
+                result
+            }
+            () = &mut streams => stop.await,
+        }
+    };
+    let status = exited.ok().map(|exited| {
+        let code = exited.code().and_then(|code| u32::try_from(code).ok());
+        let signal = exited.signal().map(|signal| signal.to_string());
+        TerminalExitStatus::new().exit_code(code).signal(signal)
+    });
+    if send.send((id, Event::Exit(status))).await.is_err() {
+        tracing::debug!("terminal host closed before the exit event");
     }
 }
 

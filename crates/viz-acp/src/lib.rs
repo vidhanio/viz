@@ -27,30 +27,23 @@
 //! Rich reports remain on the library boundary until a caller maps them into
 //! its own storage or UI.
 
-mod capabilities;
 mod client;
-mod config;
 mod connection;
 mod error;
 mod failure;
 mod housekeeping;
 mod interaction;
-mod lifecycle;
 mod local_io;
 mod options;
-mod probe;
 mod process;
 mod prompt;
 mod session;
-mod settings;
 mod tool;
 mod transcript;
-mod turn;
 
 pub use agent_client_protocol::v1::schema::{self, StopReason};
-pub use capabilities::Capabilities;
 use client::Client;
-pub use config::HarnessConfig;
+pub use client::{OpenSession, SessionSetup};
 use connection::UpdateSink;
 pub use error::Error;
 pub use failure::{TurnFailure, run_failure};
@@ -58,16 +51,14 @@ pub use housekeeping::{
     Housekeeping, LoadedTurn, SavedSession, housekeep, load_history, saved_sessions,
 };
 pub use interaction::{ClientEvents, ClientRequest};
-pub use lifecycle::{OpenSession, SessionSetup};
 pub use local_io::TerminalAccess;
-pub use options::{Catalog, Desired, Selection};
-pub use probe::{catalog, refresh};
+pub use options::{Capabilities, Catalog, Desired, HarnessConfig, Selection, catalog, refresh};
 pub use process::Harnesses;
 pub use prompt::{StoredAttachment, build_prompt};
 pub use session::{
-    FinalOutput, Finished, Follow, Outcome, Prompt, Session, SessionSnapshot, stop_reason_name,
+    FinalOutput, Finished, Follow, Outcome, Prompt, Session, SessionLaunch, SessionSnapshot,
+    stop_reason_name,
 };
-pub use settings::{Command, Skill};
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};
 pub use viz_protocol::{

@@ -7,8 +7,8 @@ use std::{
 };
 
 use agent_client_protocol::{
-    Error, JsonRpcMessage, JsonRpcResponse, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams,
-    RawJsonRpcRequest,
+    Error, JsonRpcMessage, JsonRpcResponse, RawJsonRpcId, RawJsonRpcParams, RawJsonRpcRequest,
+    RawJsonRpcResponse,
 };
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde_json::Value;
@@ -99,36 +99,31 @@ impl Incoming {
         &mut self,
         host: &mut Host,
         request: RawJsonRpcRequest,
-    ) -> Option<RawJsonRpcMessage> {
-        let RawJsonRpcRequest {
-            id,
-            method,
-            params,
-        } = request;
+    ) -> Option<RawJsonRpcResponse> {
+        let RawJsonRpcRequest { id, method, params } = request;
         if self.pending.len() == MAX_INCOMING_REQUESTS {
             tracing::warn!(%method, "ACP incoming request concurrency limit reached");
-            return Some(RawJsonRpcMessage::response(
+            return Some(response(
                 id,
                 Err(Error::internal_error().data("too many concurrent ACP requests")),
             ));
         }
         if self.pending.contains_key(&id) {
-            return Some(RawJsonRpcMessage::response(
-                id,
-                Err(Error::invalid_request()),
-            ));
+            return Some(response(id, Err(Error::invalid_request())));
         }
         let params = params.map_or(Value::Null, RawJsonRpcParams::into_value);
         let request = match AgentRequest::parse_message(&method, &params) {
             Ok(request) => request,
-            Err(error) => return Some(RawJsonRpcMessage::response(id, Err(error))),
+            Err(error) => return Some(response(id, Err(error))),
         };
         match request {
             AgentRequest::RequestPermissionRequest(request) => {
                 let result = permission_response(auto_approve_option(&request)).into_json(&method);
-                Some(RawJsonRpcMessage::response(id, result))
+                Some(response(id, result))
             }
-            AgentRequest::CreateElicitationRequest(request) => self.elicit(id, method.to_string(), request),
+            AgentRequest::CreateElicitationRequest(request) => {
+                self.elicit(id, method.to_string(), request)
+            }
             AgentRequest::WaitForTerminalExitRequest(request) => {
                 self.wait_for_terminal(host, id, method.to_string(), request)
             }
@@ -137,29 +132,23 @@ impl Incoming {
             | AgentRequest::KillTerminalRequest(_)
             | AgentRequest::ReleaseTerminalRequest(_)) => {
                 host.flush();
-                Some(RawJsonRpcMessage::response(
-                    id,
-                    host.handle(&request, &method).await,
-                ))
+                Some(response(id, host.handle(&request, &method).await))
             }
             AgentRequest::WriteTextFileRequest(_)
             | AgentRequest::ReadTextFileRequest(_)
             | AgentRequest::MessageMcpRequest(_)
             | AgentRequest::ExtMethodRequest(_)
-            | _ => Some(RawJsonRpcMessage::response(
-                id,
-                Err(Error::method_not_found()),
-            )),
+            | _ => Some(response(id, Err(Error::method_not_found()))),
         }
     }
 
-    pub async fn answer(&mut self) -> RawJsonRpcMessage {
+    pub async fn answer(&mut self) -> RawJsonRpcResponse {
         if self.replies.is_empty() {
             return std::future::pending().await;
         }
         let (id, result) = self.replies.next().await.expect("pending incoming replies");
         self.pending.remove(&id);
-        RawJsonRpcMessage::response(id, result)
+        response(id, result)
     }
 
     pub fn cancel_session(&self, session: &str) {
@@ -193,9 +182,9 @@ impl Incoming {
         cancel: CancellationToken,
         reply: impl Future<Output = Result<Value, Error>> + Send + 'static,
     ) {
-        self.pending
-            .insert(id.clone(), Pending { session, cancel });
-        self.replies.push(Box::pin(async move { (id, reply.await) }));
+        self.pending.insert(id.clone(), Pending { session, cancel });
+        self.replies
+            .push(Box::pin(async move { (id, reply.await) }));
     }
 
     fn wait_for_terminal(
@@ -204,7 +193,7 @@ impl Incoming {
         id: RawJsonRpcId,
         method: String,
         request: WaitForTerminalExitRequest,
-    ) -> Option<RawJsonRpcMessage> {
+    ) -> Option<RawJsonRpcResponse> {
         host.flush();
         let wait = host.wait_for_exit(&request.session_id, &request.terminal_id);
         let cancel = CancellationToken::new();
@@ -229,12 +218,9 @@ impl Incoming {
         id: RawJsonRpcId,
         method: String,
         request: CreateElicitationRequest,
-    ) -> Option<RawJsonRpcMessage> {
+    ) -> Option<RawJsonRpcResponse> {
         let ElicitationMode::Form(form) = request.mode else {
-            return Some(RawJsonRpcMessage::response(
-                id,
-                Err(Error::method_not_found()),
-            ));
+            return Some(response(id, Err(Error::method_not_found())));
         };
         let session = match form.scope {
             ElicitationScope::Session(scope) => Some(scope.session_id),
@@ -243,10 +229,7 @@ impl Incoming {
         let schema = match serde_json::to_value(&form.requested_schema) {
             Ok(schema) => schema,
             Err(error) => {
-                return Some(RawJsonRpcMessage::response(
-                    id,
-                    Err(Error::into_internal_error(error)),
-                ));
+                return Some(response(id, Err(Error::into_internal_error(error))));
             }
         };
         let body = RequestBody::Question {
@@ -338,4 +321,9 @@ fn permission_response(choice: Option<PermissionOptionId>) -> RequestPermissionR
     RequestPermissionResponse::new(choice.map_or(RequestPermissionOutcome::Cancelled, |id| {
         RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id))
     }))
+}
+
+/// Builds a raw JSON-RPC response from an ACP result.
+fn response(id: impl Into<RawJsonRpcId>, result: Result<Value, Error>) -> RawJsonRpcResponse {
+    RawJsonRpcResponse::new(id, result.map_err(|error| Box::new(error.into())))
 }
