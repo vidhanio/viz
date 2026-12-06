@@ -6,36 +6,28 @@ pub const KIB: usize = 1024;
 /// One mebibyte in bytes.
 pub const MIB: usize = 1024 * 1024;
 
-/// Maximum single WebSocket frame or message size (`2 MiB`).
+/// Maximum bytes in one ordinary JSON-RPC message (`2 MiB`).
 ///
-/// Bulk attachments, previews, and full entries travel as 256 KiB binary
-/// chunks on the dedicated content WebSocket.
-pub const MAX_WS_FRAME: usize = 2 * MIB;
+/// Bulk attachments, previews, and full entries travel as base64 in ordinary
+/// replies, so they use [`MAX_LINE_BYTES`] instead.
+pub const MAX_MESSAGE_BYTES: usize = 2 * MIB;
+
+/// Maximum bytes in one newline-delimited JSON-RPC line (`48 MiB`).
+///
+/// A `20 MiB` attachment encodes to roughly `27 MiB` of base64 plus envelope
+/// and JSON escaping, so this leaves generous headroom while still bounding a
+/// hostile peer.
+pub const MAX_LINE_BYTES: usize = 48 * MIB;
 
 /// Maximum decoded byte total for attachments on a single prompt (`20 MiB`).
 pub const ATTACHMENT_TOTAL_BYTES: usize = 20 * MIB;
 
-/// Maximum raw bytes returned in one streamed content chunk (`256 KiB`).
-pub const CONTENT_CHUNK_BYTES: usize = 256 * KIB;
-
-/// Fixed binary prefix length for one content-plane frame (`[u8 version][u32 BE
-/// header_len]`).
-pub const CONTENT_FRAME_PREFIX_BYTES: usize = 5;
-
-/// Maximum JSON header bytes permitted in one binary content-plane envelope
-/// (`8 KiB`).
-pub const MAX_CONTENT_HEADER_BYTES: usize = 8 * KIB;
-
-/// Maximum total binary content-plane frame size (`5 + 8 KiB + 256 KiB`).
-pub const MAX_CONTENT_FRAME_BYTES: usize =
-    CONTENT_FRAME_PREFIX_BYTES + MAX_CONTENT_HEADER_BYTES + CONTENT_CHUNK_BYTES;
-
 /// Maximum serialized entry bytes returned in one transcript page
-/// (`MAX_WS_FRAME - 128 KiB`).
+/// (`MAX_MESSAGE_BYTES - 128 KiB`).
 ///
 /// Leaves headroom for JSON-RPC framing and array separators so a full page
-/// never exceeds [`MAX_WS_FRAME`].
-pub const PAGE_WIRE_BYTES: usize = MAX_WS_FRAME - 128 * KIB;
+/// never exceeds [`MAX_MESSAGE_BYTES`].
+pub const PAGE_WIRE_BYTES: usize = MAX_MESSAGE_BYTES - 128 * KIB;
 
 /// Target byte budget for the initial transcript page sent when opening or
 /// watching a thread (`256 KiB`), keeping thread switches fast while history
@@ -51,11 +43,11 @@ pub const ENTRY_WIRE_BUDGET: usize = 64 * KIB;
 pub const TOOL_TEXT_WIRE_BYTES: usize = 16 * KIB;
 
 /// Stored entry size threshold (`1 MiB`) below which clients hydrate trimmed
-/// entries automatically over the content plane without asking.
+/// entries automatically over `entry.read` without asking.
 pub const AUTO_HYDRATE_ENTRY_BYTES: u64 = MIB as u64;
 
-/// Maximum client-side bytes for one harness question body read over the
-/// content plane. Forms are read only when opened, but this bounds the memory
+/// Maximum client-side bytes for one harness question body read through
+/// `request.body`. Forms are read only when opened, but this bounds the memory
 /// a hostile or broken harness can make a client hold.
 pub const REQUEST_BODY_BYTES: usize = 16 * MIB;
 

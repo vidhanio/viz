@@ -4,14 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ThreadId;
 
-/// Subscribe to checkout status on the current WebSocket.
+/// Subscribe to checkout status on the current connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchGit {
     pub stream: crate::StreamId,
     pub thread: ThreadId,
 }
 
-/// Release a checkout status subscription on the current WebSocket.
+/// Release a checkout status subscription on the current connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnwatchGit {
     pub thread: ThreadId,

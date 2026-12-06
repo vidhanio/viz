@@ -1,4 +1,4 @@
-//! OpenSSH stdio streams and bounded upgrade diagnostics.
+//! OpenSSH stdio streams and bounded handshake diagnostics.
 
 use std::{
     io,
@@ -14,7 +14,6 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
-use tokio_tungstenite::tungstenite::{Error as WebSocketError, error::ProtocolError};
 
 use crate::{Error, Result};
 
@@ -102,7 +101,9 @@ impl SshStream {
 }
 
 impl SshProcess {
-    pub async fn upgrade_error(self, destination: &str, error: WebSocketError) -> Error {
+    /// Explains a failed handshake with the SSH process's exit status and
+    /// stderr tail.
+    pub async fn failure(self, destination: &str, detail: &str) -> Error {
         let (reply, result) = oneshot::channel();
         self.diagnostics
             .send(reply)
@@ -110,17 +111,10 @@ impl SshProcess {
             .expect("the SSH task lives while its handle is held");
         let Diagnostics { status, stderr } =
             result.await.expect("the SSH task returns diagnostics");
-        let stderr = String::from_utf8_lossy(&stderr);
-        let diagnostic = stderr.trim();
+        let diagnostic = String::from_utf8_lossy(&stderr);
+        let diagnostic = diagnostic.trim();
         let lower = diagnostic.to_ascii_lowercase();
-        let unexpected = matches!(
-            error,
-            WebSocketError::Protocol(
-                ProtocolError::HttparseError(_) | ProtocolError::WrongHttpVersion
-            )
-        );
-        let permanent = unexpected
-            || status.is_some_and(|status| status.code() == Some(127))
+        let permanent = status.is_some_and(|status| status.code() == Some(127))
             || [
                 "host key verification failed",
                 "permission denied",
@@ -133,11 +127,6 @@ impl SshProcess {
             || lower
                 .lines()
                 .any(|line| line.contains("command ") && line.contains(" not found"));
-        let detail = if unexpected {
-            "unexpected non-HTTP output before the WebSocket upgrade".to_owned()
-        } else {
-            crate::report(&error)
-        };
         let message = if diagnostic.is_empty() {
             status.map_or_else(
                 || format!("{destination}: {detail}"),

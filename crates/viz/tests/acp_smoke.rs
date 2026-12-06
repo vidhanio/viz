@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     process::{Child, Command},
     time,
 };
@@ -29,12 +29,12 @@ use viz_client::{
         IdempotencyKey, ImportSession, JournalCursor, LaunchThread, Launched, ListChildren,
         ListEntries, ListHarnessSessions, ListHarnesses, ListQueue, ListRequests, ListThreads,
         LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch, Placement,
-        ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild, ReadThreadState,
-        ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
-        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        ProjectSettingsPatch, Prompt, PromptRef, ReadChild, ReadThreadState, ReleaseQueue,
+        RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
+        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
         SetupFailureReason, StopReason, StopScope, StopThread, StreamId, ThreadChange, ThreadId,
         ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateProject, UpdateThread,
-        WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode, upgrade,
+        WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
     },
 };
 
@@ -607,11 +607,12 @@ async fn latest_run_end(client: &Driver, thread: ThreadId) -> Result<RunEnd> {
         .context("the thread has no run end entry")
 }
 
-/// The WebSocket upgrade is the whole handshake: the server describes itself
-/// on the `101`, and refuses before any session a client that speaks another
-/// protocol, names an unknown environment, or is a peer asking to be proxied.
+/// The first newline-delimited hello is the whole handshake: the server
+/// describes itself, and refuses before any session a client that speaks
+/// another protocol, names an unknown environment, or is a peer asking to be
+/// proxied.
 #[tokio::test]
-async fn the_upgrade_is_the_handshake() -> Result<()> {
+async fn the_hello_is_the_handshake() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
@@ -625,7 +626,11 @@ async fn the_upgrade_is_the_handshake() -> Result<()> {
 
         let unknown = Driver::connect(&endpoint, Some("nowhere")).await;
         ensure!(
-            matches!(&unknown, Err(error @ Error::Rejected { status: 404, .. }) if error.is_permanent()),
+            matches!(
+                &unknown,
+                Err(error @ Error::Environment { expected, actual })
+                    if expected == "nowhere" && actual == "smoke" && error.is_permanent()
+            ),
             "an unknown environment was not refused: {unknown:?}"
         );
 
@@ -639,29 +644,22 @@ async fn the_upgrade_is_the_handshake() -> Result<()> {
             "a peer was proxied: {proxied:?}"
         );
 
-        // Reject both older and newer wire versions at the upgrade.
+        // Reject both older and newer wire versions before any session.
         for version in [PROTOCOL_VERSION + 1, PROTOCOL_VERSION - 1] {
             let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
             let request = format!(
-                "GET {RPC_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
-                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}: {version}\r\n\r\n",
-                upgrade::PROTOCOL,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"hello","params":{{"protocol":{version}}}}}"#
             );
             stream.write_all(request.as_bytes()).await?;
-            // The connection stays open after the refusal; its headers suffice.
-            let mut response = Vec::new();
-            let mut chunk = [0; 1024];
-            while !response.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut chunk).await?;
-                ensure!(read > 0, "the server closed before answering the upgrade");
-                response.extend_from_slice(&chunk[..read]);
-            }
-            let response = String::from_utf8_lossy(&response).to_ascii_lowercase();
+            stream.write_all(b"\n").await?;
+            let mut reader = BufReader::new(stream);
+            let mut response = String::new();
+            reader.read_line(&mut response).await?;
             ensure!(
-                response.starts_with("http/1.1 400")
-                    && response.contains(&format!("{}: {PROTOCOL_VERSION}", upgrade::PROTOCOL)),
-                "protocol {version} was not refused at the upgrade: {response}"
+                response.contains(r#""code":-32602"#)
+                    && response.contains(r#""reason":"protocol""#)
+                    && response.contains(&format!(r#""server":{PROTOCOL_VERSION}"#)),
+                "protocol {version} was not refused at the hello: {response}"
             );
         }
         Ok(())
@@ -671,7 +669,7 @@ async fn the_upgrade_is_the_handshake() -> Result<()> {
     result.context("handshake test timed out")?
 }
 
-/// A multi-chunk upload and download can overlap ordinary RPCs.
+/// A whole blob upload and a download can overlap ordinary RPCs.
 async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
     let client = driver.requests();
     let list = ListThreads::default();
@@ -1634,7 +1632,7 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
             .get_request_body(thread, request.id)
             .await?;
         ensure!(
-            serde_json::to_vec(&body)?.len() > limits::MAX_WS_FRAME,
+            serde_json::to_vec(&body)?.len() > limits::MAX_MESSAGE_BYTES,
             "the fixture form fits a control frame and does not test the boundary"
         );
         let RequestBody::Question { schema, .. } = &body;

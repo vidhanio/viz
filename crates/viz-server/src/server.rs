@@ -1,38 +1,53 @@
-//! Peer calls and incremental WebSocket sessions over private Unix sockets.
+//! The Unix-socket server: hello handshake, local sessions, and peer proxying.
 
-mod content;
-mod session;
 mod socket;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use axum::{
-    Extension, Router,
-    extract::{Request as HttpRequest, State, WebSocketUpgrade},
-    http::{HeaderMap, HeaderValue, StatusCode, header::ORIGIN},
-    middleware::{self, Next},
-    response::{IntoResponse, Response as HttpResponse},
-    routing::get,
-};
-use futures_util::future::BoxFuture;
+use serde::Serialize;
 use serde_json::value::RawValue;
+use tokio::{net::UnixStream, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    EnvironmentList, Hello, HostId, ListEnvironments, Method, PROTOCOL_VERSION, RPC_PATH, upgrade,
+    AttachmentContent, Base64Bytes, EntryContent, FileBytes, HELLO, Hello, HelloError,
+    HelloRequest, HostId, ListEnvironments, Method, PROTOCOL_VERSION, PeerHello, ReadAttachment,
+    ReadEntry, ReadFileBytes, ReadRequestBody, RequestBody, StageBlob, limits,
+    rpc::{ErrorCode, Id, IncomingRequest, Response as JsonResponse, RpcError},
 };
 
 use crate::{
-    config::Config,
+    config::{self, Config},
     daemon::BoundListener,
     delegations::Delegations,
     environments::Peers,
     error::{Error, RequestError},
     rpc::{self, CallCtx, Handler, Principal, handlers},
-    wire::{Id, Request, encode},
+    wire::{Response as WireResponse, encode, raw_params},
     workspace::Workspace,
 };
 
+type Result<T, E = SessionError> = std::result::Result<T, E>;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Why one client connection ended.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SessionError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Workspace(#[from] Error),
+    #[error("the session writer stopped")]
+    Closed,
+}
+
+impl<T> From<mpsc::error::SendError<T>> for SessionError {
+    fn from(_: mpsc::error::SendError<T>) -> Self {
+        Self::Closed
+    }
+}
 
 pub(crate) struct Server {
     workspace: Arc<Workspace>,
@@ -42,36 +57,6 @@ pub(crate) struct Server {
     host: HostId,
     stop: CancellationToken,
 }
-
-async fn guard(
-    State(server): State<Arc<Server>>,
-    mut request: HttpRequest,
-    next: Next,
-) -> HttpResponse {
-    let headers = request.headers();
-    if headers.contains_key(ORIGIN) {
-        return (StatusCode::FORBIDDEN, "browser origin rejected").into_response();
-    }
-    let principal = match headers.get(upgrade::PEER) {
-        Some(value) => match value.to_str() {
-            Ok(id) if crate::config::valid_name(id) && id != server.environment => {
-                Principal::Peer(Arc::from(id))
-            }
-            _ => return (StatusCode::BAD_REQUEST, "invalid peer identity").into_response(),
-        },
-        None => Principal::Local,
-    };
-    let delegation = headers.contains_key(upgrade::PEER_RPC);
-    if delegation && !matches!(principal, Principal::Peer(_)) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    request.extensions_mut().insert(PeerRpc(delegation));
-    request.extensions_mut().insert(principal);
-    next.run(request).await
-}
-
-#[derive(Clone, Copy)]
-struct PeerRpc(bool);
 
 impl Server {
     pub(crate) fn new(
@@ -98,21 +83,185 @@ impl Server {
         self: &Arc<Self>,
         config: &Config,
         unix: BoundListener,
-    ) -> Result<(), crate::Failure> {
-        let router = Router::new()
-            .route(RPC_PATH, get(upgrade))
-            .layer(middleware::from_fn_with_state(Arc::clone(self), guard))
-            .with_state(Arc::clone(self));
+    ) -> std::result::Result<(), crate::Failure> {
         tracing::info!(
             environment = %self.environment,
             socket = %config.socket.display(),
             "viz listening"
         );
         crate::daemon::ready(&format!("Listening on unix://{}", config.socket.display()))?;
-        axum::serve(unix, router)
-            .with_graceful_shutdown(self.stop.clone().cancelled_owned())
-            .await
-            .map_err(crate::Failure::Serve)
+        loop {
+            let stream = tokio::select! {
+                () = self.stop.cancelled() => return Ok(()),
+                accepted = unix.accept() => accepted.map_err(crate::Failure::Serve)?,
+            };
+            let server = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(error) = server.connection(stream).await {
+                    tracing::debug!(
+                        error = &error as &dyn std::error::Error,
+                        "client disconnected"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Reads one hello line, answers it, and hands the connection to either a
+    /// local session or a peer proxy.
+    async fn connection(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
+        let mut lines = viz_rpc::Lines::new(stream);
+        let Some(line) = lines.next().await? else {
+            return Ok(());
+        };
+        let request = match parse_request(line.as_bytes()) {
+            Ok(request) => request,
+            Err(error) => {
+                let error = Error::from(error);
+                reply::<Hello>(&mut lines, Id::Null, Err(error)).await?;
+                return Ok(());
+            }
+        };
+        let id = request.id.clone().into_owned();
+        if request.method != HELLO {
+            let error = Error::invalid("expected a hello request");
+            reply::<Hello>(&mut lines, id, Err(error)).await?;
+            return Ok(());
+        }
+        let hello = match rpc::parse::<HelloRequest>(raw_params(&request)) {
+            Ok(hello) => hello,
+            Err(error) => {
+                reply::<Hello>(&mut lines, id, Err(error)).await?;
+                return Ok(());
+            }
+        };
+        if hello.protocol != PROTOCOL_VERSION {
+            refuse(
+                &mut lines,
+                id,
+                ErrorCode::INVALID_PARAMS,
+                format!("this server speaks protocol {PROTOCOL_VERSION}"),
+                Some(HelloError::Protocol {
+                    server: PROTOCOL_VERSION,
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
+        match hello
+            .environment
+            .as_deref()
+            .filter(|environment| *environment != self.environment)
+        {
+            None => self.local(lines, hello.peer, id).await,
+            Some(target) => {
+                if hello.peer.is_some() {
+                    refuse(
+                        &mut lines,
+                        id,
+                        ErrorCode::NOT_FOUND,
+                        format!("this is environment {}, not {target}", self.environment),
+                        Some(HelloError::UnknownEnvironment {
+                            expected: target.to_owned(),
+                            actual: self.environment.clone(),
+                        }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                self.proxy(lines, target.to_owned(), line, id).await
+            }
+        }
+    }
+
+    async fn local(
+        self: &Arc<Self>,
+        mut lines: viz_rpc::Lines<UnixStream>,
+        peer: Option<PeerHello>,
+        id: Id<'static>,
+    ) -> Result<()> {
+        let ctx = match peer {
+            None => CallCtx::operator(Principal::Local),
+            Some(PeerHello { source, delegation })
+                if config::valid_name(&source) && source != self.environment =>
+            {
+                let principal = Principal::Peer(Arc::from(source));
+                if delegation {
+                    CallCtx::peer(principal)
+                } else {
+                    CallCtx::operator(principal)
+                }
+            }
+            Some(_) => {
+                let error = Error::invalid("invalid peer identity");
+                reply::<Hello>(&mut lines, id, Err(error)).await?;
+                return Ok(());
+            }
+        };
+        reply::<Hello>(&mut lines, id.clone(), Ok(self.hello())).await?;
+        let stream = lines.into_inner().into_inner();
+        socket::local_session(stream, Arc::clone(self), ctx).await
+    }
+
+    async fn proxy(
+        self: &Arc<Self>,
+        mut lines: viz_rpc::Lines<UnixStream>,
+        target: String,
+        hello: String,
+        id: Id<'static>,
+    ) -> Result<()> {
+        let Some(peer) = self.peers.get(&target) else {
+            refuse(
+                &mut lines,
+                id,
+                ErrorCode::NOT_FOUND,
+                format!("unknown environment {target}"),
+                Some(HelloError::UnknownEnvironment {
+                    expected: target,
+                    actual: self.environment.clone(),
+                }),
+            )
+            .await?;
+            return Ok(());
+        };
+        let endpoint = peer.endpoint.clone();
+        let mut peer = match tokio::select! {
+            () = self.stop.cancelled() => {
+                let error = Error::unavailable("the server is stopping");
+                reply::<Hello>(&mut lines, id, Err(error)).await?;
+                return Ok(());
+            }
+            result = viz_rpc::dial(&endpoint) => result,
+        } {
+            Ok(peer) => viz_rpc::Lines::new(peer),
+            Err(error) => {
+                let (code, message, data) = dial_failure(&error, &target);
+                refuse(&mut lines, id, code, message, data).await?;
+                return Ok(());
+            }
+        };
+        peer.write(&hello).await?;
+        let Some(reply_line) = peer.next().await? else {
+            let error = Error::unavailable(format!("environment {target} closed the handshake"));
+            reply::<Hello>(&mut lines, id, Err(error)).await?;
+            return Ok(());
+        };
+        let response: JsonResponse<'_, Hello> = serde_json::from_str(&reply_line)?;
+        if response.payload.into_result().is_err() {
+            lines.write(&reply_line).await?;
+            return Ok(());
+        }
+        lines.write(&reply_line).await?;
+        if !self.peers.reachable(&target) {
+            self.peers.wake(&target);
+        }
+        let mut client = lines.into_inner().into_inner();
+        let mut peer = peer.into_inner().into_inner();
+        tokio::select! {
+            () = self.stop.cancelled() => {}
+            result = tokio::io::copy_bidirectional(&mut client, &mut peer) => { result?; }
+        }
+        Ok(())
     }
 
     async fn call(
@@ -121,16 +270,13 @@ impl Server {
         method: &str,
         raw: &str,
         selected: Option<Route>,
-    ) -> Result<Box<RawValue>, Error> {
+    ) -> std::result::Result<Box<RawValue>, Error> {
         match selected {
             Some(Route::Service(call)) => call(self, ctx, raw).await,
             _ => Err(rpc::unknown(method)),
         }
     }
-}
 
-impl Server {
-    /// This environment, as a `101` describes it.
     fn hello(&self) -> Hello {
         Hello {
             protocol: PROTOCOL_VERSION,
@@ -141,15 +287,161 @@ impl Server {
     }
 }
 
+fn dial_failure(error: &viz_rpc::Error, target: &str) -> (ErrorCode, String, Option<HelloError>) {
+    match error {
+        viz_rpc::Error::Protocol { server } => (
+            ErrorCode::INVALID_PARAMS,
+            format!("environment {target} speaks protocol {server}"),
+            Some(HelloError::Protocol { server: *server }),
+        ),
+        viz_rpc::Error::Environment { actual, .. } => (
+            ErrorCode::NOT_FOUND,
+            format!("this is environment {actual}, not {target}"),
+            Some(HelloError::UnknownEnvironment {
+                expected: target.to_owned(),
+                actual: actual.clone(),
+            }),
+        ),
+        error => (ErrorCode::UNAVAILABLE, viz_rpc::report(error), None),
+    }
+}
+
+async fn reply<T: Serialize>(
+    lines: &mut viz_rpc::Lines<UnixStream>,
+    id: Id<'_>,
+    result: std::result::Result<T, Error>,
+) -> Result<()> {
+    let line = serde_json::to_string(&WireResponse::new(id, result))?;
+    lines.write(&line).await?;
+    Ok(())
+}
+
+async fn refuse(
+    lines: &mut viz_rpc::Lines<UnixStream>,
+    id: Id<'_>,
+    code: ErrorCode,
+    message: String,
+    data: Option<HelloError>,
+) -> Result<()> {
+    let error = RpcError {
+        code,
+        message,
+        data: data.and_then(|reason| serde_json::to_value(reason).ok()),
+    };
+    let line = serde_json::to_string(&JsonResponse::<Hello>::new(id, Err(error)))?;
+    lines.write(&line).await?;
+    Ok(())
+}
+
+fn parse_request(data: &[u8]) -> std::result::Result<IncomingRequest<'_>, RequestError> {
+    let request: IncomingRequest<'_> = serde_json::from_slice(data).map_err(|error| {
+        if error.is_syntax() || error.is_eof() {
+            RequestError::Malformed(error)
+        } else {
+            RequestError::NotARequest(error)
+        }
+    })?;
+    if request.id == Id::Null {
+        return Err(RequestError::NoId);
+    }
+    Ok(request)
+}
+
 handlers! {
     Server {
         ListEnvironments, sync |server, _| {
-            Ok(EnvironmentList { environments: server.peers.list() })
+            Ok(viz_protocol::EnvironmentList { environments: server.peers.list() })
+        }
+        ReadAttachment, |server, _ctx, ReadAttachment { thread, attachment, variant }| {
+            let limit = limits::ATTACHMENT_TOTAL_BYTES;
+            let (bytes, total, mime) = server
+                .workspace
+                .read_attachment_chunk(thread, &attachment, variant, 0, limit)
+                .await?;
+            whole("attachment", total, limit)?;
+            Ok(AttachmentContent { mime, data: Base64Bytes(bytes) })
+        }
+        ReadFileBytes, |server, _ctx, ReadFileBytes { root, path, variant }| {
+            let limit = limits::ATTACHMENT_TOTAL_BYTES;
+            let (bytes, total, mime, _) = server
+                .workspace
+                .read_file_chunk(root, &path, variant, 0, limit)
+                .await?;
+            whole("file", total, limit)?;
+            Ok(FileBytes { mime, data: Base64Bytes(bytes) })
+        }
+        ReadEntry, |server, _ctx, ReadEntry { thread, entry }| {
+            let limit = limits::ATTACHMENT_TOTAL_BYTES;
+            let (bytes, total, revision) = server
+                .workspace
+                .read_entry_chunk(thread, entry, None, 0, limit)
+                .await?;
+            whole("entry", total, limit)?;
+            Ok(EntryContent { revision, data: Base64Bytes(bytes) })
+        }
+        ReadRequestBody, |server, _ctx, ReadRequestBody { thread, request }| {
+            server.read_request_body(thread, request).await
+        }
+        StageBlob, |server, ctx, StageBlob { name, mime, data }| {
+            let principal = ctx.principal.key();
+            let mut upload = server.workspace.begin_upload(&principal).await?;
+            let size = upload.append(0, bytes::Bytes::from(data.0)).await?;
+            server
+                .workspace
+                .stage_committed_blob(&principal, name, mime, Some(upload), size)
+                .await
         }
     }
 }
 
-type RpcResult<'a> = BoxFuture<'a, Result<Box<RawValue>, Error>>;
+fn whole(what: &str, total: u64, limit: usize) -> std::result::Result<(), Error> {
+    if total > limit as u64 {
+        return Err(Error::invalid(format!(
+            "{what} exceeds the {}-MiB limit",
+            limit / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+impl Server {
+    async fn read_request_body(
+        &self,
+        thread: viz_protocol::ThreadId,
+        request: viz_protocol::HarnessRequestId,
+    ) -> std::result::Result<RequestBody, Error> {
+        let limit = limits::REQUEST_BODY_BYTES;
+        if let Some((bytes, total)) = self
+            .workspace
+            .read_request_chunk_optional(thread, request, 0, limit)
+            .await?
+        {
+            whole("request body", total, limit)?;
+            return serde_json::from_slice(&bytes).map_err(Error::corrupt);
+        }
+        let environment = self
+            .workspace
+            .child_environment(thread)
+            .await?
+            .ok_or_else(|| Error::not_found(format!("no request {request} in thread {thread}")))?;
+        if environment == self.environment {
+            return Err(Error::not_found(format!(
+                "no request {request} in thread {thread}"
+            )));
+        }
+        self.peers
+            .call(
+                &environment,
+                &ReadRequestBody { thread, request },
+                Duration::ZERO,
+            )
+            .await
+    }
+}
+
+type RpcResult<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<Box<RawValue>, Error>> + Send + 'a>,
+>;
 type ServiceCall<C> = for<'a> fn(&'a C, &'a CallCtx, &'a str) -> RpcResult<'a>;
 type SessionCall<C> = for<'a> fn(&'a mut C, &'a CallCtx, &'a str) -> RpcResult<'a>;
 
@@ -163,7 +455,7 @@ async fn call_service<M: Method>(
     service: &impl Handler<M>,
     ctx: &CallCtx,
     raw: &str,
-) -> Result<Box<RawValue>, Error> {
+) -> std::result::Result<Box<RawValue>, Error> {
     encode(rpc::invoke::<M>(service, ctx, || rpc::parse(raw)).await?)
 }
 
@@ -205,103 +497,3 @@ macro_rules! routes {
 }
 
 viz_protocol::with_methods!(routes);
-
-/// The upgrade is the whole handshake: it checks the protocol, picks this
-/// environment or a peer to proxy to, and answers with the serving
-/// environment's identity, so the socket carries only RPC traffic.
-async fn upgrade(
-    State(server): State<Arc<Server>>,
-    Extension(principal): Extension<Principal>,
-    Extension(PeerRpc(delegation)): Extension<PeerRpc>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> HttpResponse {
-    let ws = ws
-        .max_message_size(viz_protocol::limits::MAX_WS_FRAME)
-        .max_frame_size(viz_protocol::limits::MAX_WS_FRAME);
-    let protocol = headers
-        .get(upgrade::PROTOCOL)
-        .and_then(|value| value.to_str().ok()?.parse::<u32>().ok());
-    if protocol != Some(PROTOCOL_VERSION) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            &[(upgrade::PROTOCOL, PROTOCOL_VERSION.to_string())],
-            format!("this server speaks protocol {PROTOCOL_VERSION}"),
-        );
-    }
-    let target = match headers.get(upgrade::ENVIRONMENT).map(HeaderValue::to_str) {
-        None => None,
-        Some(Ok(id)) if id == server.environment => None,
-        Some(Ok(id)) => Some(id.to_owned()),
-        Some(Err(_)) => {
-            return refuse(StatusCode::BAD_REQUEST, &[], "invalid environment".into());
-        }
-    };
-    if let Some(target) = target {
-        // A peer reaches only this environment; only a user is proxied.
-        if matches!(principal, Principal::Peer(_)) {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                &[(upgrade::ENVIRONMENT, server.environment.clone())],
-                format!("this is environment {}, not {target}", server.environment),
-            );
-        }
-        return socket::proxy(server, ws, target, principal).await;
-    }
-    let hello = server.hello();
-    let ctx = if delegation {
-        CallCtx::peer(principal)
-    } else {
-        CallCtx::operator(principal)
-    };
-    let response = ws.on_upgrade(move |socket| async move {
-        if let Err(error) = socket::local_session(socket, server, ctx).await {
-            tracing::debug!(
-                error = &error as &dyn std::error::Error,
-                "client disconnected"
-            );
-        }
-    });
-    with_hello(response, &hello)
-}
-
-/// Describes the serving environment on a `101`.
-fn with_hello(mut response: HttpResponse, hello: &Hello) -> HttpResponse {
-    let headers = response.headers_mut();
-    for (name, value) in [
-        (upgrade::PROTOCOL, hello.protocol.to_string()),
-        (upgrade::VERSION, hello.version.clone()),
-        (upgrade::ENVIRONMENT, hello.environment.clone()),
-        (upgrade::HOST, hello.host.to_string()),
-    ] {
-        if let Ok(value) = HeaderValue::from_str(&value) {
-            headers.insert(name, value);
-        }
-    }
-    response
-}
-
-/// Refuses an upgrade: `4xx` when retrying cannot help, `5xx` when it may.
-fn refuse(status: StatusCode, headers: &[(&'static str, String)], reason: String) -> HttpResponse {
-    let mut response = (status, reason).into_response();
-    for (name, value) in headers {
-        if let Ok(value) = HeaderValue::from_str(value) {
-            response.headers_mut().insert(*name, value);
-        }
-    }
-    response
-}
-
-fn parse_request(data: &[u8]) -> Result<Request<'_>, RequestError> {
-    let request: Request<'_> = serde_json::from_slice(data).map_err(|error| {
-        if error.is_syntax() || error.is_eof() {
-            RequestError::Malformed(error)
-        } else {
-            RequestError::NotARequest(error)
-        }
-    })?;
-    if request.id == Id::Null {
-        return Err(RequestError::NoId);
-    }
-    Ok(request)
-}

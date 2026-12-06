@@ -19,7 +19,7 @@ use crate::{config::HarnessConfig, error::Error};
 
 const MAX_ROWS: u64 = 8192;
 const MAX_BYTES: i64 = 64 * 1024 * 1024;
-pub(crate) const PAGE_BYTES: usize = limits::MAX_WS_FRAME - 16 * limits::KIB;
+pub(crate) const PAGE_BYTES: usize = limits::MAX_MESSAGE_BYTES - 16 * limits::KIB;
 
 #[derive(Debug)]
 pub(crate) enum Payload {

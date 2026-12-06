@@ -114,8 +114,6 @@ pub(crate) enum Error {
     #[error(transparent)]
     Key(#[from] viz_protocol::InvalidKey),
     #[error(transparent)]
-    Frame(#[from] viz_protocol::ContentFrameError),
-    #[error(transparent)]
     Git(#[from] viz_git::Error),
     /// A harness operation failed.
     #[error(transparent)]
@@ -203,7 +201,6 @@ impl Error {
             | Self::Image(..)
             | Self::Params(_)
             | Self::Key(_)
-            | Self::Frame(_)
             | Self::Harness(viz_acp::Error::InvalidOption(_)) => Kind::Invalid,
             Self::Unavailable(_)
             | Self::PeerTransport { .. }

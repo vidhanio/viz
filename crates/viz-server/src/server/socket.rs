@@ -1,4 +1,4 @@
-//! WebSocket sessions, peer proxying, and incremental watches.
+//! Client sessions, incremental watches, and their writer.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -7,38 +7,24 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    extract::{
-        WebSocketUpgrade,
-        ws::{Message, WebSocket},
-    },
-    http::StatusCode,
-    response::Response as HttpResponse,
-};
-use futures_util::StreamExt;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::{
+    io::{AsyncWriteExt as _, ReadHalf, WriteHalf},
+    net::UnixStream,
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
 };
-use tokio_tungstenite::tungstenite::Message as PeerMessage;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, Empty, JournalCursor, ListEnvironments, Method, Snapshot, StreamId, ThreadChange,
-    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace,
-    WorkspaceChange, limits, upgrade,
+    Delta, Empty, JournalCursor, Snapshot, StreamId, ThreadChange, ThreadSnapshot, Unwatch,
+    UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, limits,
 };
 
-use super::{
-    Route, Server, parse_request, route,
-    session::{self, SessionError},
-};
-
-type Result<T, E = SessionError> = std::result::Result<T, E>;
+use super::{Route, Server, SessionError, parse_request, route};
 use crate::{
     error::Error,
-    rpc::{CallCtx, Principal, SessionHandler},
+    rpc::{CallCtx, SessionHandler},
     wire::{Id, Notification, Response, ThreadId, raw_params},
     workspace::{
         Change, WatchLease,
@@ -46,8 +32,12 @@ use crate::{
     },
 };
 
-const MAX_CONTROL_REQUESTS: usize = 32;
+type Result<T, E = SessionError> = std::result::Result<T, E>;
+
+const MAX_SERVICE_REQUESTS: usize = 32;
+const MAX_THREAD_WATCHES: usize = 32;
 const MAX_CHECKOUT_WATCHES: usize = 32;
+const WRITE_QUEUE: usize = 64;
 
 #[derive(Serialize)]
 struct NotificationFrame<'a, T> {
@@ -56,18 +46,18 @@ struct NotificationFrame<'a, T> {
     params: Delta<&'a T>,
 }
 
-fn json_message(value: &impl Serialize) -> serde_json::Result<Message> {
-    serde_json::to_string(value).map(|text| Message::Text(text.into()))
+fn json_line(value: &impl Serialize) -> serde_json::Result<String> {
+    serde_json::to_string(value)
 }
 
-fn delta_frame<T: Serialize>(
+fn delta_line<T: Serialize>(
     method: &'static str,
     stream: StreamId,
     base: u64,
     seq: u64,
     change: &T,
-) -> serde_json::Result<Message> {
-    json_message(&NotificationFrame {
+) -> serde_json::Result<String> {
+    json_line(&NotificationFrame {
         jsonrpc: "2.0",
         method,
         params: Delta {
@@ -79,7 +69,7 @@ fn delta_frame<T: Serialize>(
     })
 }
 
-async fn send_note(outgoing: &mpsc::Sender<Message>, value: Notification) -> Result<()> {
+async fn send_note(outgoing: &mpsc::Sender<String>, value: Notification) -> Result<()> {
     #[derive(Serialize)]
     struct Note {
         jsonrpc: &'static str,
@@ -87,7 +77,7 @@ async fn send_note(outgoing: &mpsc::Sender<Message>, value: Notification) -> Res
         notification: Notification,
     }
     outgoing
-        .send(json_message(&Note {
+        .send(json_line(&Note {
             jsonrpc: "2.0",
             notification: value,
         })?)
@@ -131,30 +121,183 @@ impl DirectoryPages {
     }
 }
 
+/// Serves one local client until it disconnects, writes fail, or the server
+/// stops.
 pub(super) async fn local_session(
-    socket: WebSocket,
+    stream: UnixStream,
     server: Arc<Server>,
     ctx: CallCtx,
 ) -> Result<()> {
-    let mut calls = JoinSet::new();
-    let result = session::run(socket, &server.stop, async |read, outgoing, notes, content| {
-        let (watch_commands, commands) = mpsc::channel(MAX_CONTROL_REQUESTS);
-        let (checkout_commands, checkout) = mpsc::channel(MAX_CONTROL_REQUESTS);
-        tokio::select! {
-            result = control_requests(read.control, &server, &ctx, &outgoing, watch_commands, checkout_commands, &mut calls) => result,
-            result = checkout_requests(&server, &ctx, &outgoing, &notes, checkout) => result,
-            result = notify_workspace(&server, &ctx, &outgoing, &notes, commands) => result,
-            result = super::content::requests(read.content, content, &server, &ctx) => result,
-        }
-    }).await;
-    calls.shutdown().await;
+    let (read, write) = tokio::io::split(stream);
+    let (outgoing, lines) = mpsc::channel(WRITE_QUEUE);
+    let mut writer = tokio::spawn(write_lines(write, lines));
+    let result = session(read, &server, &ctx, outgoing.clone(), &mut writer).await;
+    writer.abort();
     result
 }
 
-struct WatchCommand<T> {
-    id: Id<'static>,
-    call: super::SessionCall<T>,
-    raw: String,
+async fn write_lines(
+    mut write: WriteHalf<UnixStream>,
+    mut lines: mpsc::Receiver<String>,
+) -> std::io::Result<()> {
+    while let Some(line) = lines.recv().await {
+        write.write_all(line.as_bytes()).await?;
+        write.write_all(b"\n").await?;
+    }
+    Ok(())
+}
+
+async fn session(
+    read: ReadHalf<UnixStream>,
+    server: &Arc<Server>,
+    ctx: &CallCtx,
+    outgoing: mpsc::Sender<String>,
+    writer: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+) -> Result<()> {
+    let mut lines = viz_rpc::Lines::new(read);
+    let mut events = server.workspace.subscribe();
+    let mut subscriptions = Subscriptions::new(Arc::clone(server));
+    let mut checkout = CheckoutWatches::new(Arc::clone(server));
+    let mut jobs = JoinSet::new();
+    let mut git_jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            () = server.stop.cancelled() => return Ok(()),
+            result = &mut *writer => {
+                return match result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(error) => Err(SessionError::Io(std::io::Error::other(error))),
+                };
+            }
+            result = jobs.join_next(), if !jobs.is_empty() => reap(result),
+            result = git_jobs.join_next_with_id(), if !git_jobs.is_empty() => {
+                if let Some(result) = result {
+                    let id = result.map_or_else(
+                        |error: tokio::task::JoinError| error.id(),
+                        |(id, ())| id,
+                    );
+                    checkout.watches.retain(|_, handle| handle.id() != id);
+                }
+            }
+            event = events.recv() => match event {
+                Ok(change) => subscriptions.publish(change, &outgoing).await?,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    subscriptions.invalidate(&outgoing).await?;
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            line = lines.next() => {
+                let Some(line) = line? else { return Ok(()) };
+                let request = match parse_request(line.as_bytes()) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        send_response(&outgoing, Id::Null, Err(error.into())).await?;
+                        continue;
+                    }
+                };
+                match route(request.method_name()) {
+                    Some(Route::Subscription(call)) => {
+                        let raw = raw_params(&request).to_owned();
+                        let result = call(&mut subscriptions, ctx, &raw).await;
+                        send_response(&outgoing, request.id.into_owned(), result).await?;
+                        subscriptions.refresh_previews(&outgoing).await?;
+                    }
+                    Some(Route::Checkout(call)) => {
+                        let raw = raw_params(&request).to_owned();
+                        let result = call(&mut checkout, ctx, &raw).await;
+                        send_response(&outgoing, request.id.into_owned(), result).await?;
+                        if let Some(job) = checkout.pending.take() {
+                            let thread = job.thread;
+                            let handle = git_jobs.spawn(watch_checkout(
+                                Arc::clone(server),
+                                outgoing.clone(),
+                                job,
+                            ));
+                            checkout.watches.insert(thread, handle);
+                        }
+                    }
+                    _selected if jobs.len() >= MAX_SERVICE_REQUESTS => {
+                        send_response(
+                            &outgoing,
+                            request.id.into_owned(),
+                            Err(Error::unavailable("too many requests in flight")),
+                        )
+                        .await?;
+                    }
+                    selected => {
+                        let args = raw_params(&request).to_owned();
+                        let method = request.method.into_owned();
+                        let id = request.id.into_owned();
+                        let server = Arc::clone(server);
+                        let outgoing = outgoing.clone();
+                        let ctx = ctx.clone();
+                        jobs.spawn(async move {
+                            if let Err(error) = client_call(
+                                &server, &ctx, id, &method, &args, selected, &outgoing,
+                            )
+                            .await
+                            {
+                                tracing::debug!(
+                                    error = &error as &dyn std::error::Error,
+                                    %method,
+                                    "client request ended"
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reap(result: Option<std::result::Result<(), tokio::task::JoinError>>) {
+    if let Some(Err(error)) = result {
+        tracing::warn!(
+            error = &error as &dyn std::error::Error,
+            "client request task failed"
+        );
+    }
+}
+
+async fn send_response(
+    outgoing: &mpsc::Sender<String>,
+    id: Id<'_>,
+    result: std::result::Result<Box<RawValue>, Error>,
+) -> Result<()> {
+    let line = serde_json::to_string(&Response::new(id.clone(), result))?;
+    let line = if line.len() > limits::MAX_LINE_BYTES {
+        serde_json::to_string(&Response::<serde_json::Value>::new(
+            id,
+            Err(Error::unavailable("response exceeds the wire budget")),
+        ))?
+    } else {
+        line
+    };
+    outgoing.send(line).await?;
+    Ok(())
+}
+
+async fn client_call(
+    server: &Server,
+    ctx: &CallCtx,
+    id: Id<'_>,
+    method: &str,
+    raw: &str,
+    selected: Option<Route>,
+    outgoing: &mpsc::Sender<String>,
+) -> Result<()> {
+    let call = server.call(ctx, method, raw, selected);
+    let result = if viz_protocol::publishes_revision(method) {
+        call.await.and_then(|value| {
+            let rev = server.workspace.revision();
+            crate::wire::encode(viz_protocol::Revisioned { rev, value })
+        })
+    } else {
+        call.await
+    };
+    send_response(outgoing, id, result).await
 }
 
 pub(super) struct Subscriptions {
@@ -163,6 +306,18 @@ pub(super) struct Subscriptions {
     workspace: Option<WatchCursor>,
     directory: Option<DirectoryPages>,
     observed: u64,
+}
+
+impl Subscriptions {
+    fn new(server: Arc<Server>) -> Self {
+        Self {
+            server,
+            watches: HashMap::new(),
+            workspace: None,
+            directory: None,
+            observed: 0,
+        }
+    }
 }
 
 impl SessionHandler<Watch> for Subscriptions {
@@ -175,7 +330,7 @@ impl SessionHandler<Watch> for Subscriptions {
             since,
         }: Watch,
     ) -> Result<WatchPage<ThreadSnapshot, ThreadChange>, Error> {
-        if self.watches.len() >= MAX_CONTROL_REQUESTS && !self.watches.contains_key(&thread) {
+        if self.watches.len() >= MAX_THREAD_WATCHES && !self.watches.contains_key(&thread) {
             return Err(Error::unavailable("too many thread subscriptions"));
         }
         if let Some(since) = since {
@@ -315,8 +470,6 @@ impl SessionHandler<WatchWorkspace> for Subscriptions {
         let more = !pages.remaining.is_empty();
         if !more {
             self.directory = None;
-            // Rows committed between pages may already have passed through
-            // the notifier, so the client finishes by replaying from here.
         }
         Ok(WatchPage::Baseline {
             cursor,
@@ -326,162 +479,8 @@ impl SessionHandler<WatchWorkspace> for Subscriptions {
     }
 }
 
-async fn notify_workspace(
-    server: &Arc<Server>,
-    ctx: &CallCtx,
-    outgoing: &mpsc::Sender<Message>,
-    notes: &mpsc::Sender<Message>,
-    mut commands: mpsc::Receiver<WatchCommand<Subscriptions>>,
-) -> Result<()> {
-    let mut workspace_events = server.workspace.subscribe();
-    let mut subscriptions = Subscriptions {
-        server: Arc::clone(server),
-        watches: HashMap::new(),
-        workspace: None,
-        directory: None,
-        observed: 0,
-    };
-    loop {
-        tokio::select! {
-            event = workspace_events.recv() => {
-                match event {
-                    Ok(change) => subscriptions.publish(change, notes).await?,
-                    Err(broadcast::error::RecvError::Lagged(_)) => subscriptions.invalidate(notes).await?,
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                }
-            }
-            command = commands.recv() => {
-                let Some(command) = command else { return Ok(()); };
-                let result = (command.call)(&mut subscriptions, ctx, &command.raw).await;
-                let reply = json_message(&Response::new(command.id.clone(), result))?;
-                let reply = if matches!(&reply, Message::Text(text) if text.len() > limits::MAX_WS_FRAME) {
-                    json_message(&Response::<Value>::new(command.id, Err(Error::unavailable("subscription response exceeds the wire budget"))))?
-                } else {
-                    reply
-                };
-                outgoing.send(reply).await?;
-                subscriptions.refresh_previews(notes).await?;
-            }
-        }
-    }
-}
-
-async fn control_requests(
-    mut read: mpsc::Receiver<axum::extract::ws::Utf8Bytes>,
-    server: &Arc<Server>,
-    ctx: &CallCtx,
-    outgoing: &mpsc::Sender<Message>,
-    watch_commands: mpsc::Sender<WatchCommand<Subscriptions>>,
-    checkout_commands: mpsc::Sender<WatchCommand<CheckoutWatches>>,
-    calls: &mut JoinSet<()>,
-) -> Result<()> {
-    loop {
-        tokio::select! {
-            _ = calls.join_next(), if !calls.is_empty() => {},
-            frame = read.recv() => {
-                let Some(frame) = frame else { break; };
-                let request = match parse_request(frame.as_bytes()) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        outgoing.send(json_message(&Response::<Value>::new(Id::Null, Err(error.into())))?).await?;
-                        continue;
-                    }
-                };
-                match route(request.method_name()) {
-                    Some(Route::Subscription(call)) => {
-                        queue_watch(&watch_commands, outgoing, request, call).await?;
-                    }
-                    Some(Route::Checkout(call)) => {
-                        queue_watch(&checkout_commands, outgoing, request, call).await?;
-                    }
-                    _ if calls.len() >= MAX_CONTROL_REQUESTS => {
-                        outgoing.send(json_message(&Response::<Value>::new(request.id, Err(Error::unavailable("too many requests in flight"))))?).await?;
-                    }
-                    selected => {
-                        let args = raw_params(&request).to_owned();
-                        let server = Arc::clone(server);
-                        let outgoing = outgoing.clone();
-                        let ctx = ctx.clone();
-                        let method = request.method.into_owned();
-                        let id = request.id.into_owned();
-                        calls.spawn(async move {
-                            if let Err(error) = client_call(&server, &ctx, id, &method, &args, &outgoing, selected).await {
-                                tracing::debug!(error = &error as &dyn std::error::Error, %method, "client request ended");
-                            }
-                        });
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn queue_watch<T>(
-    commands: &mpsc::Sender<WatchCommand<T>>,
-    outgoing: &mpsc::Sender<Message>,
-    request: crate::wire::Request<'_>,
-    call: super::SessionCall<T>,
-) -> Result<()> {
-    let raw = raw_params(&request).to_owned();
-    let id = request.id.into_owned();
-    if commands
-        .try_send(WatchCommand {
-            id: id.clone(),
-            call,
-            raw,
-        })
-        .is_err()
-    {
-        outgoing
-            .send(json_message(&Response::<Value>::new(
-                id,
-                Err(Error::unavailable(
-                    "too many subscription requests in flight",
-                )),
-            ))?)
-            .await?;
-    }
-    Ok(())
-}
-
-async fn checkout_requests(
-    server: &Arc<Server>,
-    ctx: &CallCtx,
-    outgoing: &mpsc::Sender<Message>,
-    notes: &mpsc::Sender<Message>,
-    mut commands: mpsc::Receiver<WatchCommand<CheckoutWatches>>,
-) -> Result<()> {
-    let mut jobs = JoinSet::new();
-    let mut checkout = CheckoutWatches {
-        server: Arc::clone(server),
-        watches: HashMap::new(),
-        pending: None,
-    };
-    loop {
-        tokio::select! {
-            result = jobs.join_next_with_id(), if !jobs.is_empty() => {
-                if let Some(result) = result {
-                    let id = result.map_or_else(|error: tokio::task::JoinError| error.id(), |(id, ())| id);
-                    checkout.watches.retain(|_, handle| handle.id() != id);
-                }
-            }
-            command = commands.recv() => {
-                let Some(command) = command else { return Ok(()); };
-                let result = (command.call)(&mut checkout, ctx, &command.raw).await;
-                outgoing.send(json_message(&Response::new(command.id, result))?).await?;
-                if let Some(job) = checkout.pending.take() {
-                    let thread = job.thread;
-                    let handle = jobs.spawn(watch_checkout(Arc::clone(server), notes.clone(), job));
-                    checkout.watches.insert(thread, handle);
-                }
-            }
-        }
-    }
-}
-
 impl Subscriptions {
-    async fn publish(&mut self, change: Change, notes: &mpsc::Sender<Message>) -> Result<()> {
+    async fn publish(&mut self, change: Change, notes: &mpsc::Sender<String>) -> Result<()> {
         match change {
             Change::Committed(record) => match record.thread {
                 None => {
@@ -489,7 +488,7 @@ impl Subscriptions {
                         && record.seq > watch.seq
                     {
                         notes
-                            .send(delta_frame(
+                            .send(delta_line(
                                 "workspace.delta",
                                 watch.stream,
                                 watch.seq,
@@ -506,7 +505,7 @@ impl Subscriptions {
                     {
                         let cursor = &mut watch.cursor;
                         notes
-                            .send(delta_frame(
+                            .send(delta_line(
                                 "thread.delta",
                                 cursor.stream,
                                 cursor.seq,
@@ -516,10 +515,6 @@ impl Subscriptions {
                             .await?;
                         cursor.seq = record.seq;
                     }
-                    // A committed deletion is final for this watch. Keep the
-                    // reset enqueued for the client but release the lease;
-                    // otherwise deleted threads exhaust the control-request
-                    // slots and later watches fail unavailable.
                     if matches!(record.binding, BindingChange::Removed) {
                         self.watches.remove(&thread);
                     }
@@ -531,7 +526,7 @@ impl Subscriptions {
                     && seq > watch.seq
                 {
                     notes
-                        .send(delta_frame(
+                        .send(delta_line(
                             "workspace.delta",
                             watch.stream,
                             watch.seq,
@@ -541,14 +536,10 @@ impl Subscriptions {
                         .await?;
                     watch.seq = seq;
                 }
-                // Records published before this watermark have already been
-                // sent to each watch. Advance idle thread cursors now so a
-                // reconnect can resume even when their journal rows have been
-                // pruned by later unrelated activity.
                 for watch in self.watches.values_mut() {
                     if seq > watch.cursor.seq {
                         notes
-                            .send(delta_frame(
+                            .send(delta_line(
                                 "thread.delta",
                                 watch.cursor.stream,
                                 watch.cursor.seq,
@@ -588,7 +579,7 @@ impl Subscriptions {
         Ok(())
     }
 
-    async fn refresh_previews(&mut self, notes: &mpsc::Sender<Message>) -> Result<()> {
+    async fn refresh_previews(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
         for (&thread, watch) in &mut self.watches {
             refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
         }
@@ -598,7 +589,7 @@ impl Subscriptions {
     async fn refresh_preview(
         &mut self,
         thread: ThreadId,
-        notes: &mpsc::Sender<Message>,
+        notes: &mpsc::Sender<String>,
     ) -> Result<()> {
         if let Some(watch) = self.watches.get_mut(&thread) {
             refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
@@ -606,10 +597,10 @@ impl Subscriptions {
         Ok(())
     }
 
-    async fn invalidate_directory(&mut self, notes: &mpsc::Sender<Message>) -> Result<()> {
+    async fn invalidate_directory(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
         if let Some(watch) = self.workspace.take() {
             notes
-                .send(delta_frame(
+                .send(delta_line(
                     "workspace.delta",
                     watch.stream,
                     watch.seq,
@@ -621,12 +612,12 @@ impl Subscriptions {
         Ok(())
     }
 
-    async fn invalidate(&mut self, notes: &mpsc::Sender<Message>) -> Result<()> {
+    async fn invalidate(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
         self.invalidate_directory(notes).await?;
         for (_, watch) in self.watches.drain() {
             let cursor = watch.cursor;
             notes
-                .send(delta_frame(
+                .send(delta_line(
                     "thread.delta",
                     cursor.stream,
                     cursor.seq,
@@ -644,7 +635,7 @@ async fn refresh_preview(
     observed: u64,
     thread: ThreadId,
     watch: &mut ThreadWatch,
-    notes: &mpsc::Sender<Message>,
+    notes: &mpsc::Sender<String>,
 ) -> Result<()> {
     let (revision, version, committed, live) = workspace.live_snapshot(thread);
     if committed > observed.max(watch.cursor.seq) {
@@ -661,12 +652,12 @@ async fn refresh_preview(
 }
 
 async fn send_preview(
-    notes: &mpsc::Sender<Message>,
+    notes: &mpsc::Sender<String>,
     cursor: &WatchCursor,
     delta: viz_protocol::LiveDelta,
 ) -> Result<()> {
     notes
-        .send(delta_frame(
+        .send(delta_line(
             "thread.delta",
             cursor.stream,
             cursor.seq,
@@ -685,12 +676,20 @@ struct CheckoutWatch {
     changes: broadcast::Receiver<Change>,
 }
 
-/// The WebSocket owns the jobs, so closing it releases every checkout watch.
 pub(super) struct CheckoutWatches {
     server: Arc<Server>,
     watches: HashMap<ThreadId, AbortHandle>,
-    /// Start the job after sending its snapshot so deltas cannot overtake it.
     pending: Option<CheckoutWatch>,
+}
+
+impl CheckoutWatches {
+    fn new(server: Arc<Server>) -> Self {
+        Self {
+            server,
+            watches: HashMap::new(),
+            pending: None,
+        }
+    }
 }
 
 impl SessionHandler<WatchGit> for CheckoutWatches {
@@ -739,7 +738,7 @@ impl SessionHandler<UnwatchGit> for CheckoutWatches {
 
 async fn watch_checkout(
     server: Arc<Server>,
-    outgoing: mpsc::Sender<Message>,
+    outgoing: mpsc::Sender<String>,
     CheckoutWatch {
         thread,
         mut repo,
@@ -820,7 +819,7 @@ async fn open_checkout_watch(
 
 async fn push_git_status(
     server: &Server,
-    outgoing: &mpsc::Sender<Message>,
+    outgoing: &mpsc::Sender<String>,
     repo: &viz_git::Repository,
     previous: &mut viz_protocol::GitSnapshot,
 ) -> bool {
@@ -846,156 +845,4 @@ fn git_delta(
         seq: previous.seq,
         change: status,
     })
-}
-
-async fn client_call(
-    server: &Server,
-    ctx: &CallCtx,
-    id: Id<'_>,
-    method: &str,
-    raw: &str,
-    outgoing: &mpsc::Sender<Message>,
-    selected: Option<Route>,
-) -> Result<()> {
-    let call = server.call(ctx, method, raw, selected);
-    let result = if viz_protocol::publishes_revision(method) {
-        // The revision after the call covers the call's own writes; the
-        // client waits for its replica to reach it.
-        call.await.and_then(|value| {
-            let rev = server.workspace.revision();
-            crate::wire::encode(viz_protocol::Revisioned { rev, value })
-        })
-    } else {
-        call.await
-    };
-    outgoing
-        .send(json_message(&Response::new(id, result))?)
-        .await?;
-    Ok(())
-}
-
-/// Proxies a user to peer `environment`: dials it before answering the
-/// upgrade, so a failure is the upgrade's error, then forwards frames both
-/// ways. The `101` describes the peer, as a direct connection would.
-pub(super) async fn proxy(
-    server: Arc<Server>,
-    ws: WebSocketUpgrade,
-    environment: String,
-    principal: Principal,
-) -> HttpResponse {
-    let Some(peer) = server.peers.get(&environment) else {
-        return super::refuse(
-            StatusCode::NOT_FOUND,
-            &[],
-            format!("unknown environment {environment}"),
-        );
-    };
-    let identity = viz_rpc::PeerIdentity {
-        source: &server.peers.local,
-        delegation: false,
-    };
-    let dialed = tokio::select! {
-        () = server.stop.cancelled() => {
-            return super::refuse(StatusCode::SERVICE_UNAVAILABLE, &[], "the server is stopping".into());
-        }
-        dialed = viz_rpc::dial(&peer.endpoint, Some(&environment), Some(identity)) => dialed,
-    };
-    let (link, hello) = match dialed {
-        Ok(pair) => pair,
-        Err(error) => {
-            // Relay what the caller needs to classify the failure as if it
-            // had dialed the peer itself.
-            let headers = match &error {
-                viz_rpc::Error::Protocol { server } => {
-                    vec![(upgrade::PROTOCOL, server.to_string())]
-                }
-                viz_rpc::Error::Environment { actual, .. } => {
-                    vec![(upgrade::ENVIRONMENT, actual.clone())]
-                }
-                _ => Vec::new(),
-            };
-            let status = if error.is_permanent() {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            return super::refuse(status, &headers, viz_rpc::report(&error));
-        }
-    };
-    if !server.peers.reachable(&environment) {
-        server.peers.wake(&environment);
-    }
-    let response = ws.on_upgrade(move |socket| async move {
-        if let Err(error) = forward_peer(socket, link, &server, principal).await {
-            tracing::debug!(
-                error = &error as &dyn std::error::Error,
-                "proxied client disconnected"
-            );
-        }
-    });
-    super::with_hello(response, &hello)
-}
-
-async fn forward_peer(
-    socket: WebSocket,
-    link: viz_rpc::Socket,
-    server: &Server,
-    principal: Principal,
-) -> Result<()> {
-    let ctx = CallCtx::operator(principal);
-    let (peer_write, peer_read) = link.split();
-    session::run(socket, &server.stop, async |mut from_client, to_client, _notes_to_client, content_to_client| {
-        session::run_split(
-            peer_write,
-            peer_read,
-            || PeerMessage::Ping(bytes::Bytes::new()),
-            &server.stop,
-            async |from_peer, to_peer, _notes_to_peer, content_to_peer| {
-                let upstream = async {
-                    while let Some(text) = from_client.control.recv().await {
-                        if let Ok(request) = parse_request(text.as_bytes())
-                            && request.method == ListEnvironments::NAME
-                        {
-                            let result = server
-                                .call(
-                                    &ctx,
-                                    request.method_name(),
-                                    raw_params(&request),
-                                    route(request.method_name()),
-                                )
-                                .await;
-                            to_client
-                                .send(json_message(&Response::new(request.id, result))?)
-                                .await?;
-                        } else {
-                            to_peer.send(PeerMessage::Text(text.as_str().into())).await?;
-                        }
-                    }
-                    Ok::<(), SessionError>(())
-                };
-                tokio::select! {
-                    result = upstream => result,
-                    result = forward(from_client.content, content_to_peer, PeerMessage::Binary) => result,
-                    result = forward(from_peer.control, to_client.clone(), Message::Text) => result,
-                    result = forward(from_peer.content, content_to_client, Message::Binary) => result,
-                }
-            },
-        )
-        .await
-    })
-    .await
-}
-
-async fn forward<T, M>(
-    mut incoming: mpsc::Receiver<T>,
-    outgoing: mpsc::Sender<M>,
-    message: impl Fn(T) -> M,
-) -> Result<()> {
-    while let Some(frame) = incoming.recv().await {
-        outgoing
-            .send(message(frame))
-            .await
-            .map_err(|_| SessionError::Disconnected)?;
-    }
-    Ok(())
 }

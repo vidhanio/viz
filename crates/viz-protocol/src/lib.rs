@@ -9,7 +9,6 @@
 
 mod catalog;
 mod connections;
-mod content;
 mod drafts;
 mod fold;
 mod folders;
@@ -40,10 +39,6 @@ pub use connections::{
     ListEnvironments, Notification, ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind,
     RunState, RunStatus, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch,
     WorkspaceChange,
-};
-pub use content::{
-    CONTENT_PROTOCOL_VERSION, ContentFrameError, ContentRequest, ContentResponse, ContentVariant,
-    decode_content_frame_offset, encode_content_frame,
 };
 pub use drafts::{
     DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSaved, DraftSummary, DraftTarget, ReadDraft,
@@ -78,13 +73,15 @@ pub use project_settings::{
 };
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
-    BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread, Empty, FileBody,
-    FileContent, FileList, FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList,
-    HarnessOptions, HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects,
-    ListQueue, ListRequests, ListWorktrees, MoveThread, Moved, OptionChange, Patch, ProjectList,
-    ProjectResult, QueuePage, QueuedInput, ReadFile, ReleaseQueue, RemoveProject,
-    RemoveQueuedInput, RemoveWorktree, RequestPage, RetrySetup, SearchFiles, SendInput, Sent,
-    StopScope, StopThread, Stopped, UpdateProject, UpdateThread, Worktree, WorktreeList,
+    AttachmentContent, Base64Bytes, BlobInfo, BranchList, ConfigureThread, ContentVariant,
+    CreateProject, DeleteThread, Empty, EntryContent, FileBody, FileBytes, FileContent, FileList,
+    FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList, HarnessOptions,
+    HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects, ListQueue,
+    ListRequests, ListWorktrees, MoveThread, Moved, OptionChange, Patch, ProjectList,
+    ProjectResult, QueuePage, QueuedInput, ReadAttachment, ReadEntry, ReadFile, ReadFileBytes,
+    ReadRequestBody, ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RequestPage,
+    RetrySetup, SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread, Stopped,
+    UpdateProject, UpdateThread, Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -108,35 +105,10 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
-/// WebSocket upgrade path on the Unix socket.
-pub const RPC_PATH: &str = "/v2/rpc";
-
-/// Headers of the WebSocket upgrade, which is the whole handshake: once it
-/// succeeds the socket carries only RPC traffic.
-///
-/// A request names the protocol it speaks and, optionally, the environment
-/// it wants; a peer adds its own identity. A `101` answers with the serving
-/// environment's [`Hello`]. A rejection is an HTTP error whose body explains
-/// it: `4xx` when retrying cannot help, `5xx` when it may. A protocol
-/// mismatch carries the server's [`PROTOCOL`](upgrade::PROTOCOL) header.
-pub mod upgrade {
-    /// Request: the client's protocol version. Response: the server's.
-    pub const PROTOCOL: &str = "x-viz-protocol";
-    /// Request: the environment to reach; this server when absent, or a
-    /// peer the server proxies to. Response: the environment reached.
-    pub const ENVIRONMENT: &str = "x-viz-environment";
-    /// Request: the calling peer environment.
-    pub const PEER: &str = "x-viz-peer";
-    /// Request: the calling peer delegates (peer scope), rather than proxying
-    /// its user (operator scope).
-    pub const PEER_RPC: &str = "x-viz-peer-rpc";
-    /// Response: the server's version.
-    pub const VERSION: &str = "x-viz-version";
-    /// Response: identity of the machine serving workspace paths.
-    pub const HOST: &str = "x-viz-host";
-}
+/// The first request on every connection: the client's handshake.
+pub const HELLO: &str = "hello";
 
 /// Which authenticated callers may invoke a protocol method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +214,11 @@ macro_rules! with_methods {
     ($callback:ident) => {
         $callback! {
             server $crate::ListEnvironments => "environments.list", EnvironmentList, OP;
+            server $crate::ReadAttachment => "attachment.read", AttachmentContent, OP;
+            server $crate::ReadFileBytes => "file.read", FileBytes, OP;
+            server $crate::ReadEntry => "entry.read", EntryContent, OP_PEER;
+            server $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER;
+            server $crate::StageBlob => "blob.stage", BlobInfo, OP_PEER;
             delegations $crate::CancelChild => "thread.cancelChild", ChildThread, OP;
             delegations $crate::DelegateThread => "thread.delegate", ChildThread, OP;
             delegations $crate::ListChildren => "threads.children", ChildThreads, OP;
@@ -297,8 +274,51 @@ macro_rules! with_methods {
 
 with_methods!(methods);
 
-/// The serving environment, as the upgrade response describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The first line a client sends: the connection's handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloRequest {
+    /// The protocol version the client speaks.
+    pub protocol: u32,
+    /// The environment to reach: this server when absent or equal to it, or a
+    /// configured peer the server proxies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// The calling environment when the caller is another viz server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerHello>,
+}
+
+/// A peer's identity on [`HelloRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerHello {
+    /// The calling environment.
+    pub source: String,
+    /// Whether the peer delegates (peer scope) rather than proxying its user
+    /// (operator scope).
+    #[serde(default)]
+    pub delegation: bool,
+}
+
+/// Data on the error that refuses a [`HelloRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum HelloError {
+    /// The server speaks another protocol version.
+    Protocol {
+        /// The version the server speaks.
+        server: u32,
+    },
+    /// The requested environment does not exist.
+    UnknownEnvironment {
+        /// The environment the client requested.
+        expected: String,
+        /// The environment that answered.
+        actual: String,
+    },
+}
+
+/// The serving environment, as the handshake's success reply describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// Protocol version spoken by the server.
     pub protocol: u32,

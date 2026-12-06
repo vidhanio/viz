@@ -312,7 +312,7 @@ impl ToolCall {
         self.render_output(Some(OUTPUT_LIMIT))
     }
 
-    /// Renders a complete output downloaded over the content plane.
+    /// Renders a complete output downloaded over the connection.
     #[must_use]
     pub fn full_output_text(&self) -> Option<String> {
         self.render_output(None)

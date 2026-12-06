@@ -11,9 +11,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use axum::serve::Listener;
 use sd_notify::NotifyState;
-use tokio::{net::UnixListener, signal::unix::SignalKind};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    signal::unix::SignalKind,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Why the server cannot take its listening socket or talk to the service
@@ -92,16 +94,10 @@ pub(crate) struct BoundListener {
     entry: Option<(PathBuf, u64, u64)>,
 }
 
-impl Listener for BoundListener {
-    type Addr = tokio::net::unix::SocketAddr;
-    type Io = tokio::net::UnixStream;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        Listener::accept(&mut self.listener).await
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.listener.local_addr()
+impl BoundListener {
+    /// Accepts the next client connection.
+    pub(crate) async fn accept(&self) -> std::io::Result<UnixStream> {
+        self.listener.accept().await.map(|(stream, _)| stream)
     }
 }
 

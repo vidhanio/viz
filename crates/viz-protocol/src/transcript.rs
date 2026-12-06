@@ -86,7 +86,7 @@ pub struct Segment {
 #[serde(rename_all = "camelCase")]
 pub struct MediaBlob {
     /// Thread-scoped attachment identifier (canonical SHA-256 hex digest)
-    /// readable via the content WebSocket (`GetAttachment`).
+    /// readable via `attachment.read`.
     pub id: String,
     /// Media MIME type.
     pub mime: String,

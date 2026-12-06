@@ -16,7 +16,7 @@ pub enum Error {
     /// OpenSSH could not establish the remote transport.
     #[error("SSH: {message}")]
     Ssh {
-        /// OpenSSH diagnostic or upgrade failure.
+        /// OpenSSH diagnostic or handshake failure.
         message: String,
         /// Whether manual intervention is needed before reconnecting.
         permanent: bool,
@@ -49,9 +49,6 @@ pub enum Error {
         /// The underlying error.
         source: serde_json::Error,
     },
-    /// The content request exceeded its deadline.
-    #[error("{0}: content request timed out")]
-    ContentTimeout(&'static str),
     /// A local content destination could not be written.
     #[error("writing downloaded content")]
     WriteContent(#[source] std::io::Error),
@@ -67,17 +64,6 @@ pub enum Error {
         /// Environment reported by the server.
         actual: String,
     },
-    /// The server refused the WebSocket upgrade.
-    #[error("the server refused the connection ({status}): {message}")]
-    Rejected {
-        /// HTTP status: `4xx` when retrying cannot help, `5xx` when it may.
-        status: u16,
-        /// The server's reason.
-        message: String,
-    },
-    /// The upgrade response lacks a header every viz server sends.
-    #[error("the server did not send {0}; it may run an older viz")]
-    Upgrade(&'static str),
     /// The server speaks another protocol version.
     #[error("server supports protocol {server}, this client supports {PROTOCOL_VERSION}")]
     Protocol {
@@ -89,11 +75,18 @@ pub enum Error {
 impl Error {
     /// Whether retrying requires user intervention.
     #[must_use]
-    pub fn is_permanent(&self) -> bool {
+    pub const fn is_permanent(&self) -> bool {
         match self {
             Self::Ssh { permanent, .. } => *permanent,
-            Self::Protocol { .. } | Self::Environment { .. } | Self::Upgrade(_) => true,
-            Self::Rejected { status, .. } => (400..500).contains(status),
+            Self::Protocol { .. } | Self::Environment { .. } => true,
+            Self::Rpc { code, .. } => matches!(
+                code,
+                &viz_protocol::rpc::ErrorCode::UNAUTHORIZED
+                    | &viz_protocol::rpc::ErrorCode::NOT_FOUND
+                    | &viz_protocol::rpc::ErrorCode::INVALID_PARAMS
+                    | &viz_protocol::rpc::ErrorCode::INVALID_REQUEST
+                    | &viz_protocol::rpc::ErrorCode::METHOD_NOT_FOUND
+            ),
             _ => false,
         }
     }

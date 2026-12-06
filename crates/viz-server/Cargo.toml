@@ -12,10 +12,9 @@ viz-rpc.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }
 rusqlite_migration.workspace = true
 jiff.workspace = true
-axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 bytes.workspace = true
-futures-util = { workspace = true, features = ["sink"] }
+futures-util = { workspace = true, features = ["std"] }
 image.workspace = true
 infer.workspace = true
 listenfd.workspace = true
@@ -40,8 +39,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
-tokio-tungstenite.workspace = true
-tokio-util = { workspace = true, features = ["compat", "rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "serde"] }
 viz-acp.workspace = true

@@ -106,7 +106,7 @@ pub struct Entry {
     /// Revision of this row, incremented when a tool record is replaced.
     pub rev: u64,
     /// Full stored JSON byte size when this entry was trimmed for wire
-    /// projection; retrieve the complete stored row over the content plane via
+    /// projection; retrieve the complete stored row via
     /// `ContentRequest::GetEntry`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full: Option<u64>,

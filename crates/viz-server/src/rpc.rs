@@ -12,7 +12,7 @@ use viz_protocol::{Method, MethodScope};
 
 use crate::error::{Error, RequestError};
 
-/// Authenticated transport principal injected by the Unix socket upgrade guard.
+/// Authenticated transport principal established by the connection handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Principal {
     /// Local user connected over the `0600` Unix domain socket.

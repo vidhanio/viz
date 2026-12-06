@@ -59,7 +59,7 @@ pub enum WorkspaceChange {
         thread: ThreadId,
     },
     /// Broadcast lagged or a bulk change occurred; resync snapshots without
-    /// closing the WebSocket.
+    /// closing the connection.
     Resync,
 }
 

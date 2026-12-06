@@ -1,10 +1,11 @@
 //! Requests for updating threads, projects, and worktrees.
 
+use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    Harness, HarnessRequestId, OptionValue, Project, QueuedInputSummary, RunId, RunRequest,
-    RunState, ThreadId, ThreadWorktree, WorktreeTarget,
+    EntryId, Harness, HarnessRequestId, OptionValue, Project, QueuedInputSummary, RunId,
+    RunRequest, RunState, ThreadId, ThreadWorktree, WorktreeTarget,
 };
 
 /// A tri-state field patch: omit to keep, `null` to clear, or a value to set.
@@ -448,8 +449,7 @@ pub enum FileBody {
         #[serde(default)]
         has_more: bool,
     },
-    /// Raster or vector image whose bytes are fetched via the content
-    /// WebSocket (`GetFile`).
+    /// Raster or vector image whose bytes are fetched via `file.read`.
     Image {},
     /// Non-text binary file or image exceeding the preview byte limit.
     Binary {
@@ -546,4 +546,122 @@ pub struct RemoveQueuedInput {
 pub struct Sent {
     /// The run the input became.
     pub run: RunId,
+}
+
+/// Requested representation of a stored attachment or workspace image file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContentVariant {
+    /// Original unmodified bytes.
+    #[default]
+    Original,
+    /// Server-rendered raster thumbnail constrained to fit within
+    /// `max_px × max_px` (`64..=2048`). Non-raster images such as SVG return
+    /// original bytes unmodified.
+    Preview {
+        /// Maximum width and height in physical pixels.
+        #[serde(rename = "maxPx")]
+        max_px: u32,
+    },
+}
+
+/// Bytes carried as a base64 string inside an ordinary JSON-RPC value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Base64Bytes(pub Vec<u8>);
+
+impl Serialize for Base64Bytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&base64::prelude::BASE64_STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Base64Bytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        base64::prelude::BASE64_STANDARD
+            .decode(encoded)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `attachment.read` params: the whole attachment, or a preview thumbnail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadAttachment {
+    /// Thread owning the attachment (membership verified on every read).
+    pub thread: ThreadId,
+    /// Attachment identifier within `thread`.
+    pub attachment: String,
+    /// Original bytes or thumbnail variant.
+    #[serde(default)]
+    pub variant: ContentVariant,
+}
+
+/// `attachment.read` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentContent {
+    /// Media type of the returned bytes.
+    pub mime: String,
+    /// Whole attachment bytes.
+    pub data: Base64Bytes,
+}
+
+/// `file.read` params: the whole file, or a preview thumbnail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFileBytes {
+    /// Optional workspace root used to resolve relative paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<FileRoot>,
+    /// Absolute path, `~`-prefixed path, or path relative to `root`.
+    pub path: String,
+    /// Original bytes or thumbnail variant.
+    #[serde(default)]
+    pub variant: ContentVariant,
+}
+
+/// `file.read` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBytes {
+    /// Media type of the returned bytes.
+    pub mime: String,
+    /// Whole file bytes.
+    pub data: Base64Bytes,
+}
+
+/// `entry.read` params: one stored transcript entry's serialized payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadEntry {
+    /// Thread owning the entry (membership verified on every read).
+    pub thread: ThreadId,
+    /// Stored entry row id.
+    pub entry: EntryId,
+}
+
+/// `entry.read` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryContent {
+    /// Row revision the bytes were read at.
+    pub revision: u64,
+    /// Serialized entry payload.
+    pub data: Base64Bytes,
+}
+
+/// `request.body` params: the whole body of a pending harness question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadRequestBody {
+    /// Thread owning the request.
+    pub thread: ThreadId,
+    /// Harness request id.
+    pub request: HarnessRequestId,
+}
+
+/// `blob.stage` params: upload one whole blob before referencing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageBlob {
+    /// Display name.
+    pub name: String,
+    /// Media type.
+    pub mime: String,
+    /// Whole blob bytes.
+    pub data: Base64Bytes,
 }

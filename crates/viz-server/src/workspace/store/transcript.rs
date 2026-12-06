@@ -551,7 +551,7 @@ fn has_visible(
 }
 
 /// Reads an anchored, turn-aligned page of projected entries bounded safely
-/// below [`limits::MAX_WS_FRAME`].
+/// below [`limits::MAX_MESSAGE_BYTES`].
 pub(in crate::workspace) fn entries(
     db: &Connection,
     thread: ThreadId,

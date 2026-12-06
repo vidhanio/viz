@@ -18,8 +18,8 @@ pub struct RunRequest {
     pub created_at: i64,
     pub state: RequestState,
     /// The whole body, or a preview when the full form is too large for a
-    /// control frame. A deferred body is not answerable; read the original
-    /// over the content plane before opening the form.
+    /// inline reply. A deferred body is not answerable; read the original
+    /// over `request.body` before opening the form.
     pub body: RequestBodyView,
 }
 
@@ -29,8 +29,8 @@ pub struct RunRequest {
 pub enum RequestBodyView {
     /// The complete body, safe to show and answer.
     Inline(RequestBody),
-    /// The body could not fit a control frame. The message is enough to show
-    /// the request; the schema must be read over the content plane.
+    /// The body did not fit the inline reply. The message is enough to show
+    /// the request; the schema must be read over `request.body`.
     Deferred { message_preview: String },
 }
 
@@ -125,7 +125,7 @@ pub enum Withdrawal {
 
 /// The resolved shape of a request after an answer: enough for clients to
 /// update local state without returning the full body, which stays on the
-/// content plane so an answer response cannot exceed a frame.
+/// inline reply so an answer response cannot exceed the message budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredRequest {
