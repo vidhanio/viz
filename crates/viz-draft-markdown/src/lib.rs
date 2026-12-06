@@ -475,9 +475,9 @@ fn parse_list_prefix(line: &str) -> Option<ListPrefix> {
         && matches!(rest[digits], b'.' | b')')
         && matches!(rest[digits + 1], b' ' | b'\t')
     {
-        let number = line[marker_start..marker_start + digits]
-            .parse()
-            .expect("nine ASCII digits fit u64");
+        let number = rest[..digits].iter().fold(0_u64, |number, &digit| {
+            number * 10 + u64::from(digit - b'0')
+        });
         return Some(ListPrefix {
             marker_start,
             marker_end: marker_start + digits + 1,
