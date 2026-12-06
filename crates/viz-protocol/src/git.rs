@@ -1,32 +1,31 @@
 //! Checkout status and bounded summaries of working-tree changes.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ThreadId;
 
 /// Subscribe to checkout status on the current WebSocket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchGit {
     pub stream: crate::StreamId,
     pub thread: ThreadId,
 }
 
 /// Release a checkout status subscription on the current WebSocket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnwatchGit {
     pub thread: ThreadId,
 }
 
 /// `git.diff` params: the changes in a thread's checkout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadGitDiff {
     pub thread: ThreadId,
 }
 
 /// `git.diff` result, bounded across both lists by
 /// [`crate::limits::GIT_DIFF_BYTES`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiff {
     /// HEAD against the index.
     pub staged: Vec<GitFileDiff>,
@@ -36,7 +35,7 @@ pub struct GitDiff {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitFileDiff {
     pub file: GitChangesFile,
     pub old_mode: Option<u16>,
@@ -44,7 +43,7 @@ pub struct GitFileDiff {
     pub content: GitDiffContent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "hunks", rename_all = "snake_case")]
 pub enum GitDiffContent {
     Text(Vec<GitHunk>),
@@ -55,7 +54,7 @@ pub enum GitDiffContent {
     Unavailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHunk {
     /// The starts are 1-based. An empty side has length zero.
     pub old_start: u32,
@@ -66,7 +65,7 @@ pub struct GitHunk {
     pub lines: Vec<(GitDiffLineKind, String)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitDiffLineKind {
     Context,
@@ -74,14 +73,14 @@ pub enum GitDiffLineKind {
     Remove,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
     pub checkout: String,
     pub branch: Option<String>,
     pub changes: GitChanges,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitFailure {
     Busy,
@@ -94,13 +93,13 @@ pub enum GitFailure {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitLineStats {
     pub added: usize,
     pub removed: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitChanges {
     pub stats: GitLineStats,
     pub incomplete: bool,
@@ -122,7 +121,7 @@ impl GitChanges {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitChangesFile {
     pub old_path: Option<String>,
@@ -132,7 +131,7 @@ pub struct GitChangesFile {
     pub stats: Option<GitLineStats>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitFileKind {
     Added,

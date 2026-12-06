@@ -1,9 +1,8 @@
 //! Server-hosted folder browsing for selecting project directories.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrowseFolders {
     /// A directory or a typed path to complete. Relative paths use the project
@@ -13,7 +12,7 @@ pub struct BrowseFolders {
     pub show_hidden: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderEntry {
     pub path: String,
     pub name: String,
@@ -22,7 +21,7 @@ pub struct FolderEntry {
     pub issue: Option<FolderIssue>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FolderIssue {
     PermissionDenied,
@@ -31,7 +30,7 @@ pub enum FolderIssue {
     Unavailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderEntries {
     pub path: String,
     pub parent: Option<String>,

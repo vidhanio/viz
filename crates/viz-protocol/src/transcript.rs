@@ -6,13 +6,12 @@
 //! call can be committed after text that started later;
 //! [`TranscriptEntry::order`] recovers the start order.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{PlanEntry, ToolCall};
 
 /// One part of a turn's output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptEntry {
     /// Stable identity, shared by the live and the committed entry.
@@ -23,7 +22,7 @@ pub struct TranscriptEntry {
 }
 
 /// The content of an [`TranscriptEntry`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type", content = "data")]
 pub enum Body {
     /// Agent prose.
@@ -39,7 +38,7 @@ pub enum Body {
 }
 
 /// A context compaction, live while it runs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compaction {
     /// The harness's id, unique within the session.
@@ -59,7 +58,7 @@ pub struct Compaction {
     pub ended_at: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionStatus {
     InProgress,
@@ -70,7 +69,7 @@ pub enum CompactionStatus {
 
 /// A run of streamed text. Long messages are committed as several segments, so
 /// little is lost when the server stops mid-turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Segment {
     pub text: String,
@@ -83,7 +82,7 @@ pub struct Segment {
 }
 
 /// On-disk content-addressed media payload extracted at server ingestion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaBlob {
     /// Thread-scoped attachment identifier (canonical SHA-256 hex digest)
@@ -96,7 +95,7 @@ pub struct MediaBlob {
 }
 
 /// An image, audio clip, or resource in the agent's own output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Media {
     pub block: ContentBlock,
@@ -110,7 +109,7 @@ pub struct Media {
 }
 
 /// Whether streamed content is prose or thinking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TextKind {
     Text,
@@ -118,7 +117,7 @@ pub enum TextKind {
 }
 
 /// A plan as it stood at one moment; each change is a new entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     /// The harness's plan id, when it keeps several plans.
@@ -128,7 +127,7 @@ pub struct Plan {
     pub content: PlanContent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum PlanContent {
     Items { entries: Vec<PlanEntry> },
@@ -136,7 +135,7 @@ pub enum PlanContent {
 }
 
 /// The running turn's uncommitted entries, in start order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveTurn {
     /// The caller's identity for the turn, the prefix of its entry keys.
     pub turn: String,
@@ -145,7 +144,7 @@ pub struct LiveTurn {
 
 /// One ACP content block, including the payload, annotations and extension
 /// fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentBlock {
     pub kind: ContentKind,
     /// The original block with its ACP field names.
@@ -153,7 +152,7 @@ pub struct ContentBlock {
 }
 
 /// The content types clients can use to render a block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
     Text,
@@ -167,7 +166,7 @@ pub enum ContentKind {
 /// Incremental suffix appended to an existing live [`Body::Text`] or
 /// [`Body::Thought`] segment so streaming tokens send only new bytes rather
 /// than resending the accumulated prose string on every chunk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveTextAppend {
     /// Key of the existing live [`TranscriptEntry`] to append to.
@@ -185,7 +184,7 @@ pub struct LiveTextAppend {
 /// Entries in [`Self::upsert`] replace values with matching keys,
 /// [`Self::append`] extends existing live text/thought segments in place, and
 /// [`Self::remove`] drops keys. A changed turn discards the previous tail.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveDelta {
     pub turn: Option<String>,
     pub upsert: Vec<TranscriptEntry>,

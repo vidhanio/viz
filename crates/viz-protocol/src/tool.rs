@@ -1,6 +1,5 @@
 //! A tool call as the fold keeps it, and the short text a plain client shows.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use similar::{DiffOp, TextDiff};
@@ -14,7 +13,7 @@ const OUTPUT_LIMIT: usize = 8000;
 
 /// One tool call, as last reported by the harness. Nothing the harness sent is
 /// shortened except the output of a terminal it streams.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     /// Tool-specific fields for clients.
@@ -56,7 +55,7 @@ pub struct ToolCall {
 }
 
 /// Progress of a tool call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallStatus {
     /// Not started.
@@ -78,7 +77,7 @@ impl ToolCallStatus {
 }
 
 /// A file and its optional one-based inclusive line range.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileTarget {
     pub path: String,
@@ -87,7 +86,7 @@ pub struct FileTarget {
 }
 
 /// One-based inclusive bounds. A single-line location has equal bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Location {
     pub line: Option<u32>,
@@ -95,7 +94,7 @@ pub struct Location {
 }
 
 /// Semantic tool input and structured search output as reported by the harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
@@ -130,7 +129,7 @@ pub enum ToolPayload {
 }
 
 /// Which filesystem operation an edit performs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FileOperation {
     Write,
@@ -140,7 +139,7 @@ pub enum FileOperation {
 }
 
 /// One reported match in a local file or on the web.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum SearchMatch {
     File { target: FileTarget, snippet: String },
@@ -160,7 +159,7 @@ impl ToolPayload {
 }
 
 /// One block of a tool call's content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type", content = "data")]
 pub enum ToolContent {
     /// Text, an image, audio, a resource link, or an embedded resource.
@@ -179,7 +178,7 @@ const fn is_zero(value: &u32) -> bool {
 }
 
 /// A file's contents before and after an edit.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDiff {
     pub path: String,
@@ -243,7 +242,7 @@ fn line_stats(old_text: Option<&str>, new_text: &str) -> (u32, u32) {
 }
 
 /// A command's output so far.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Terminal {
     pub id: String,
     pub output: String,
@@ -253,7 +252,7 @@ pub struct Terminal {
 }
 
 /// How a command ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exit {
     pub code: Option<i64>,
     pub signal: Option<String>,
@@ -438,7 +437,7 @@ fn truncate(text: &str, limit: usize) -> String {
 /// command it assesses. The fold gives it the reviewed action as its title,
 /// and a client can fold the record into the call it reviews or hide it unless
 /// it failed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
     /// The reviewed call, when the harness names it.

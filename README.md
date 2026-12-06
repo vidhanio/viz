@@ -58,7 +58,6 @@ Status: early.
 
 - One SQLite database per environment, with numbered migrations that upgrade existing databases.
 - Local clients use a private `0600` Unix socket, and remote clients tunnel over SSH. The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
-- A generated JSON Schema for the wire protocol lives in [`protocol/schema.json`](protocol/schema.json).
 - A Nix flake with a Home Manager module, plus a headless package without the desktop app or terminal client.
 - Secrets in the config can be inline, read from a file, or read from the environment.
 

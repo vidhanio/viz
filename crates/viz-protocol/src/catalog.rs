@@ -1,12 +1,11 @@
 //! Tool records, projects, worktrees, and harness catalogs.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ConfigOption;
 
 /// Context window usage reported by an ACP runner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ContextUsage {
     /// Tokens currently in context.
     pub used: u64,
@@ -15,7 +14,7 @@ pub struct ContextUsage {
 }
 
 /// A working directory shared by a group of threads.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     /// Stable managed id.
@@ -42,7 +41,7 @@ pub struct Project {
 }
 
 /// A linked Git worktree a thread runs in.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ThreadWorktree {
     /// Absolute path of the worktree root.
     pub path: String,
@@ -51,7 +50,7 @@ pub struct ThreadWorktree {
 }
 
 /// Where in a project's Git repository a thread runs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum WorktreeTarget {
     /// The project's own checkout.
@@ -74,7 +73,7 @@ pub enum WorktreeTarget {
 }
 
 /// Icon family representing a configured ACP runner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HarnessIcon {
     Claude,
@@ -86,7 +85,7 @@ pub enum HarnessIcon {
 }
 
 /// A configured ACP runner.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Harness {
     /// Configuration key used to select this harness.
@@ -107,7 +106,7 @@ pub struct Harness {
 
 /// `harness.sessions`: the sessions a harness saved for a project, or for
 /// the default directory.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ListHarnessSessions {
     pub harness: String,
     pub project: Option<String>,
@@ -115,7 +114,7 @@ pub struct ListHarnessSessions {
     pub cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HarnessSessions {
     /// Whether the harness can list its sessions at all.
     pub supported: bool,
@@ -124,7 +123,7 @@ pub struct HarnessSessions {
 }
 
 /// A session a harness saved.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessSession {
     pub id: String,
@@ -138,7 +137,7 @@ pub struct HarnessSession {
 
 /// `thread.import`: open a harness's saved session as a thread, with the
 /// history the harness replays.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ImportSession {
     pub harness: String,
     pub session: String,

@@ -3,14 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{DraftId, OptionValue, Placement, Prompt, ThreadId};
 
 /// An unsent prompt: in an existing thread's composer, or for a thread not yet
 /// launched.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
     pub id: DraftId,
@@ -22,7 +21,7 @@ pub struct Draft {
 }
 
 /// What a draft will be sent to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "for", rename_all = "lowercase")]
 pub enum DraftTarget {
     /// An existing thread; it has at most one draft.
@@ -32,7 +31,7 @@ pub enum DraftTarget {
 }
 
 /// How a draft's new thread launches.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftLaunch {
     #[serde(flatten)]
@@ -46,20 +45,20 @@ pub struct DraftLaunch {
 
 /// Create or replace a draft. A thread's draft replaces any other draft of
 /// that thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveDraft {
     pub draft: Draft,
 }
 
 /// Discard a draft.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteDraft {
     pub draft: DraftId,
 }
 
 /// A saved draft as the workspace directory lists it: everything but its
 /// prompt, which [`ReadDraft`] loads when an editor opens the draft.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftSummary {
     pub id: DraftId,
@@ -76,20 +75,20 @@ pub struct DraftSummary {
 }
 
 /// Load a draft's prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadDraft {
     pub draft: DraftId,
 }
 
 /// A draft's prompt at one revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftBody {
     pub revision: u64,
     pub prompt: Prompt,
 }
 
 /// The revision a [`SaveDraft`] committed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSaved {
     pub revision: u64,
 }

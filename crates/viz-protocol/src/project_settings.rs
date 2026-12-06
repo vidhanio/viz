@@ -2,13 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{OptionValue, Patch, WorktreeTarget};
 
 /// Stored project preferences. Optional defaults inherit from the environment.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProjectSettings {
     pub icon: ProjectIcon,
@@ -50,7 +49,7 @@ impl ProjectSettings {
 
 /// A patch omits untouched fields. Nullable preferences use explicit set or
 /// clear.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProjectSettingsPatch {
     pub icon: Option<ProjectIcon>,
@@ -73,7 +72,7 @@ pub struct ProjectSettingsPatch {
 }
 
 /// One change to a project's additional directories.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectoryEdit {
     /// Add one directory, resolved against the project checkout.
@@ -84,7 +83,7 @@ pub enum DirectoryEdit {
     Replace(Vec<String>),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DefaultCheckout {
     #[default]
@@ -93,7 +92,7 @@ pub enum DefaultCheckout {
 }
 
 /// Icon selection advertised in project summaries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",

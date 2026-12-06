@@ -1,13 +1,12 @@
 //! Where a thread stands in the user's triage, and how to move it.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ThreadId;
 
 /// A thread's place in triage. Every change returns the lifecycle before it,
 /// which [`TriageAction::Restore`] puts back.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lifecycle {
     pub standing: Standing,
@@ -17,7 +16,7 @@ pub struct Lifecycle {
 }
 
 /// Whether the user is done with a thread.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Standing {
     #[default]
@@ -30,9 +29,7 @@ pub enum Standing {
 }
 
 /// The part of the thread list a thread belongs in.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Shelf {
     /// Running, queued, or waiting for work it delegated.
@@ -43,7 +40,7 @@ pub enum Shelf {
 }
 
 /// Why a thread wants the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Attention {
     /// The agent awaits an answer.
@@ -55,7 +52,7 @@ pub enum Attention {
 }
 
 /// A change to a thread's [`Lifecycle`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum TriageAction {
     /// Done with it. Refused while it works.
@@ -73,7 +70,7 @@ pub enum TriageAction {
 }
 
 /// Triage a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageThread {
     pub thread: ThreadId,
     #[serde(flatten)]
@@ -81,7 +78,7 @@ pub struct TriageThread {
 }
 
 /// `thread.triage` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Triaged {
     /// The lifecycle before, for undoing.
     pub prior: Lifecycle,
@@ -89,7 +86,7 @@ pub struct Triaged {
 }
 
 /// Result of renaming, refiling or retitling a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadUpdated {
     pub title: String,

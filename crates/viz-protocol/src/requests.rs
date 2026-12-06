@@ -1,8 +1,5 @@
 //! Requests for updating threads, projects, and worktrees.
 
-use std::borrow::Cow;
-
-use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
@@ -56,26 +53,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Patch<T> {
     }
 }
 
-impl<T: JsonSchema> JsonSchema for Patch<T> {
-    fn schema_name() -> Cow<'static, str> {
-        Option::<T>::schema_name()
-    }
-
-    fn schema_id() -> Cow<'static, str> {
-        Option::<T>::schema_id()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        Option::<T>::json_schema(generator)
-    }
-}
-
 /// Empty successful response or notification params.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Empty {}
 
 /// Rename a thread, or file it under another project.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateThread {
     /// The thread to change.
     pub thread: ThreadId,
@@ -89,7 +72,7 @@ pub struct UpdateThread {
 }
 
 /// Apply one ordered batch of configuration changes to a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigureThread {
     /// The thread to configure.
     pub thread: ThreadId,
@@ -99,7 +82,7 @@ pub struct ConfigureThread {
 }
 
 /// The value selected for one harness option.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionChange {
     /// The option id.
     pub option: String,
@@ -108,7 +91,7 @@ pub struct OptionChange {
 }
 
 /// Stop work on a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopThread {
     /// The thread to stop.
     pub thread: ThreadId,
@@ -126,7 +109,7 @@ pub struct StopThread {
 /// `Running` means the stop intent committed and the harness has not ended
 /// yet. A terminal state means the addressed run is no longer open: either
 /// settlement committed first, or this stop cancelled a queued run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stopped {
     /// The run the stop addressed: the running attempt when there is one, or
     /// the thread's latest run when none is running.
@@ -137,21 +120,21 @@ pub struct Stopped {
 }
 
 /// Retry opening a thread's ACP session after a setup failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetrySetup {
     /// The thread whose setup failed.
     pub thread: ThreadId,
 }
 
 /// Release queued inputs held by an interrupt so they run now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseQueue {
     /// The thread whose held queue to release.
     pub thread: ThreadId,
 }
 
 /// What [`StopThread`] stops.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StopScope {
     /// Interrupt the running turn. Queued inputs stay queued but are held:
@@ -166,7 +149,7 @@ pub enum StopScope {
 }
 
 /// Delete a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteThread {
     /// The thread to delete.
@@ -180,7 +163,7 @@ pub struct DeleteThread {
 /// Move an idle thread to another checkout of its project's repository. The
 /// harness reopens its session there, or starts a new one primed with the
 /// transcript when it cannot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveThread {
     /// The thread to move.
     pub thread: ThreadId,
@@ -189,7 +172,7 @@ pub struct MoveThread {
 }
 
 /// `thread.move` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Moved {
     /// The new working directory.
     pub cwd: String,
@@ -198,7 +181,7 @@ pub struct Moved {
 }
 
 /// List a project's local and remote-tracking branches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListBranches {
     /// Project path.
     pub project: String,
@@ -214,7 +197,7 @@ pub struct ListBranches {
 }
 
 /// `project.branches` result.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BranchList {
     /// Short names usable as a worktree base, local branches first.
     pub branches: Vec<GitBranch>,
@@ -223,7 +206,7 @@ pub struct BranchList {
 }
 
 /// A branch usable as a worktree base.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitBranch {
     /// Short name, such as `main` or `origin/main`.
@@ -237,21 +220,21 @@ pub struct GitBranch {
 }
 
 /// List the worktrees of a project's repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListWorktrees {
     /// Project path.
     pub project: String,
 }
 
 /// `worktrees.list` result.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WorktreeList {
     /// The main checkout first, then linked worktrees.
     pub worktrees: Vec<Worktree>,
 }
 
 /// One checkout of a repository.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Worktree {
     /// Absolute path of the worktree root.
     pub path: String,
@@ -266,7 +249,7 @@ pub struct Worktree {
 }
 
 /// Remove a clean, unused worktree that viz created. Its branch is kept.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveWorktree {
     /// Absolute path of the worktree root.
     pub path: String,
@@ -276,11 +259,11 @@ pub struct RemoveWorktree {
 }
 
 /// List projects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListProjects {}
 
 /// Projects returned by `projects.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProjectList {
     /// Monotonic workspace revision at or before this snapshot was read.
     pub rev: u64,
@@ -289,7 +272,7 @@ pub struct ProjectList {
 }
 
 /// Add a project directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateProject {
     /// Existing directory; `~` expands to the server's home directory.
     pub path: String,
@@ -299,7 +282,7 @@ pub struct CreateProject {
 }
 
 /// Update a project's display name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateProject {
     /// Preferences to merge into the project settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,32 +295,32 @@ pub struct UpdateProject {
 }
 
 /// The project returned after creation or an update.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProjectResult {
     /// The resulting project.
     pub project: Project,
 }
 
 /// Remove a project directory from the project list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveProject {
     /// Project id.
     pub project: String,
 }
 
 /// List configured ACP runners.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListHarnesses {}
 
 /// ACP runners returned by `harnesses.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HarnessList {
     /// Configured ACP runners.
     pub harnesses: Vec<Harness>,
 }
 
 /// Fetch the runner's options for a model before creating a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessOptions {
     /// Configured runner name.
     pub harness: String,
@@ -347,14 +330,14 @@ pub struct HarnessOptions {
 
 /// The runner as `harnesses.list` would return it after learning the model's
 /// options. Clients replace their copy of this harness with it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HarnessOptionsResult {
     /// The runner's catalog entry, including the model's thinking levels.
     pub harness: Harness,
 }
 
 /// Search a thread's working directory or a registered project for files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchFiles {
     pub root: FileRoot,
     /// Fuzzy path query.
@@ -365,13 +348,13 @@ pub struct SearchFiles {
 }
 
 /// Search results from `files.search`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FileList {
     /// Matches ordered by score, then path.
     pub files: Vec<FileSearchMatch>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FileSearchMatch {
     /// Path relative to the thread's working directory.
     pub path: String,
@@ -381,7 +364,7 @@ pub struct FileSearchMatch {
     pub positions: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileSearchKind {
     File,
@@ -389,7 +372,7 @@ pub enum FileSearchKind {
 }
 
 /// Directory root used to search files or resolve relative file paths.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileRoot {
     /// Use the thread's working directory.
@@ -405,7 +388,7 @@ pub enum FileRoot {
 }
 
 /// Bounded 1-based line window requested from a text file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineWindow {
     /// 1-based starting line number.
     pub start: u32,
@@ -414,7 +397,7 @@ pub struct LineWindow {
 }
 
 /// Read a regular file on the server for in-app preview.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadFile {
     /// Optional workspace root used to resolve relative paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,7 +410,7 @@ pub struct ReadFile {
 }
 
 /// Preview payload returned by `files.read`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileContent {
     /// Resolved path on the server.
     pub path: String,
@@ -440,7 +423,7 @@ pub struct FileContent {
 }
 
 /// Typed content payload returned by `files.read`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -477,7 +460,7 @@ pub enum FileBody {
 }
 
 /// Metadata for one content-addressed attachment visible to a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobInfo {
     #[serde(flatten)]
     pub reference: crate::BlobRef,
@@ -492,7 +475,7 @@ pub struct BlobInfo {
 /// Without a prompt, asks the agent to pick up where its last turn stopped,
 /// as after a rate limit or a failure: the thread shows a `resumed` marker in
 /// place of a prompt, and the agent receives a short instruction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendInput {
     pub thread: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,14 +488,14 @@ pub struct SendInput {
 
 /// A user input waiting for the thread's running turn to stop. It has no
 /// transcript entry until its run starts.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct QueuedInput {
     pub run: RunId,
     pub prompt: crate::Prompt,
 }
 
 /// `requests.list` params: pending questions after `after`, in id order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRequests {
     pub thread: ThreadId,
     /// Return requests with an id greater than this one.
@@ -523,7 +506,7 @@ pub struct ListRequests {
 }
 
 /// One page of pending questions. `next` is the cursor for the following page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestPage {
     pub requests: Vec<RunRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,7 +514,7 @@ pub struct RequestPage {
 }
 
 /// `queue.list` params: queued inputs after `after`, in run order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListQueue {
     pub thread: ThreadId,
     /// Return inputs whose run is greater than this one.
@@ -542,7 +525,7 @@ pub struct ListQueue {
 }
 
 /// One page of queued inputs. `next` is the cursor for the following page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuePage {
     pub inputs: Vec<QueuedInputSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -552,14 +535,14 @@ pub struct QueuePage {
 /// `queue.remove` params: cancel a queued input before it runs. Fails once its
 /// run has started. Returns the removed input, so a client can put it back in
 /// the composer to edit and resend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveQueuedInput {
     pub thread: ThreadId,
     pub run: RunId,
 }
 
 /// `thread.send` result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Sent {
     /// The run the input became.
     pub run: RunId,

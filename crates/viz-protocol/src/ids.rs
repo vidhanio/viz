@@ -9,7 +9,6 @@
 
 use std::{borrow::Cow, fmt, str::FromStr, sync::Mutex};
 
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use uuid::{ContextV7, Timestamp, Uuid};
 
@@ -164,22 +163,6 @@ macro_rules! ids {
             }
         }
 
-        impl JsonSchema for $name {
-            fn schema_name() -> Cow<'static, str> {
-                stringify!($name).into()
-            }
-
-            fn json_schema(_: &mut SchemaGenerator) -> Schema {
-                json_schema!({
-                    "description": concat!("A ", $kind, " id: `", $prefix, "` followed by a hyphenated lowercase UUIDv7."),
-                    "type": "string",
-                    "pattern": concat!(
-                        "^", $prefix,
-                        "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-                    ),
-                })
-            }
-        }
     )*};
 }
 
@@ -276,7 +259,7 @@ impl From<Uuid> for HostId {
 }
 
 macro_rules! string_key {
-    ($name:ident, $schema:tt) => {
+    ($name:ident) => {
         impl $name {
             /// Borrows the validated wire value.
             #[must_use]
@@ -327,19 +310,9 @@ macro_rules! string_key {
                     .map_err(|error| rusqlite::types::FromSqlError::Other(Box::new(error)))
             }
         }
-
-        impl JsonSchema for $name {
-            fn schema_name() -> Cow<'static, str> {
-                stringify!($name).into()
-            }
-
-            fn json_schema(_: &mut SchemaGenerator) -> Schema {
-                json_schema!($schema)
-            }
-        }
     };
 }
 
-string_key!(BlobDigest, { "type": "string", "pattern": "^[0-9a-f]{64}$" });
-string_key!(IdempotencyKey, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });
-string_key!(HostId, { "type": "string", "minLength": 1, "maxLength": 256, "not": { "pattern": r"[\x00-\x1f\x7f-\x9f]" } });
+string_key!(BlobDigest);
+string_key!(IdempotencyKey);
+string_key!(HostId);

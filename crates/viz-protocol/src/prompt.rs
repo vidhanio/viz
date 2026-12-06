@@ -3,20 +3,19 @@
 use std::ops::Range;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{LegacyTaskId, PromptAttachment, ThreadId};
 
 /// Markdown with inline links into an ordered list of typed targets.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Prompt {
     pub text: String,
     pub refs: Vec<PromptRef>,
 }
 
 /// A target addressed by a `ref:N` link.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PromptRef {
     File {

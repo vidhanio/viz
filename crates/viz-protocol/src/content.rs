@@ -5,7 +5,6 @@
 
 use std::fmt;
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{BlobInfo, EntryId, FileRoot, ThreadId, limits};
@@ -14,7 +13,7 @@ use crate::{BlobInfo, EntryId, FileRoot, ThreadId, limits};
 pub const CONTENT_PROTOCOL_VERSION: u8 = 1;
 
 /// Requested representation of a stored attachment or workspace image file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContentVariant {
     /// Original unmodified bytes.
@@ -31,7 +30,7 @@ pub enum ContentVariant {
 }
 
 /// Client-to-server request header inside a binary content-plane frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ContentRequest {
     /// Pull one chunk (at most `CONTENT_CHUNK_BYTES`) of a thread-owned
@@ -152,7 +151,7 @@ impl ContentRequest {
 }
 
 /// Server-to-client response header inside a binary content-plane frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ContentResponse {
     /// One downloaded chunk; raw bytes follow in the binary payload suffix.

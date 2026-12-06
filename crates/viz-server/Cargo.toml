@@ -22,7 +22,6 @@ listenfd.workspace = true
 mime_guess.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
-schemars.workspace = true
 sd-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

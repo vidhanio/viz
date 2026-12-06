@@ -7,9 +7,9 @@ use viz_protocol::rpc::{ErrorCode, Response as JsonResponse, RpcError};
 pub(crate) use viz_protocol::{
     AttachmentCapabilities, CapacityWait, ConfigOption, ContextUsage as Usage, Entry,
     EntryData as NewEntry, EntryId, EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn,
-    Notification, PROTOCOL_VERSION, Project, PromptAttachment, Run, RunId, RunKind, RunStatus,
-    SearchHit, SetupFailure, SlashCommand as Command, ThreadId, ThreadState, ThreadSummary,
-    ThreadWorktree, WaitResult,
+    Notification, Project, PromptAttachment, Run, RunId, RunKind, RunStatus, SearchHit,
+    SetupFailure, SlashCommand as Command, ThreadId, ThreadState, ThreadSummary, ThreadWorktree,
+    WaitResult,
     rpc::{Id, IncomingRequest as Request},
 };
 

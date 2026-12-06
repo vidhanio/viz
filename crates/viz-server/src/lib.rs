@@ -23,7 +23,6 @@ use std::{
     sync::Arc,
 };
 
-use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -104,47 +103,6 @@ pub fn stdio(config: Option<&Path>) -> Result<(), ServeError> {
 /// Returns configuration errors.
 pub fn socket(config: Option<&Path>) -> Result<PathBuf, ServeError> {
     Ok(config::load_socket(config).map_err(Failure::from)?)
-}
-
-/// JSON Schema for the shared wire types, as written to
-/// `protocol/schema.json`.
-///
-/// # Errors
-///
-/// Returns an error if the schema cannot be serialized.
-pub fn schema() -> serde_json::Result<String> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Schema {
-        protocol: u32,
-        content_protocol: u8,
-        methods: serde_json::Value,
-        notification: schemars::Schema,
-        git_error_data: schemars::Schema,
-        content: ContentSchema,
-    }
-    #[derive(Serialize)]
-    struct ContentSchema {
-        request: schemars::Schema,
-        response: schemars::Schema,
-        variant: schemars::Schema,
-    }
-
-    let schema = Schema {
-        protocol: wire::PROTOCOL_VERSION,
-        content_protocol: viz_protocol::CONTENT_PROTOCOL_VERSION,
-        methods: viz_protocol::method_schemas(),
-        notification: schemars::schema_for!(wire::Notification),
-        git_error_data: schemars::schema_for!(viz_protocol::GitFailure),
-        content: ContentSchema {
-            request: schemars::schema_for!(viz_protocol::ContentRequest),
-            response: schemars::schema_for!(viz_protocol::ContentResponse),
-            variant: schemars::schema_for!(viz_protocol::ContentVariant),
-        },
-    };
-    let mut json = serde_json::to_string_pretty(&schema)?;
-    json.push('\n');
-    Ok(json)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {

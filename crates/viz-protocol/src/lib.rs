@@ -161,16 +161,6 @@ impl MethodScope {
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
-
-    /// Scope labels written into `protocol/schema.json`.
-    #[must_use]
-    pub fn names(self) -> Vec<&'static str> {
-        [(Self::OPERATOR, "operator"), (Self::PEER, "peer")]
-            .into_iter()
-            .filter(|(scope, _)| self.intersects(*scope))
-            .map(|(_, name)| name)
-            .collect()
-    }
 }
 
 /// A request method: its params type, its name on the wire, its required
@@ -205,7 +195,7 @@ const OP: MethodScope = MethodScope::OPERATOR;
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER);
 
 /// A successful workspace write and the sequence published by that write.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Revisioned<T> {
     pub rev: u64,
     pub value: T,
@@ -218,13 +208,6 @@ macro_rules! methods {
     (@value $response:ident) => { $response };
     (@revisioned revisioned) => { true };
     (@revisioned) => { false };
-    (@schema $lane:ident, $entries:ident, $name:literal, $params:ty) => {
-        $entries.insert($name.to_owned(), serde_json::json!({
-            "scopes": <$params as Method>::SCOPE.names(),
-            "params": schemars::schema_for!($params),
-            "result": schemars::schema_for!(<$params as Method>::WireResponse),
-        }));
-    };
     ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
         $(
         impl private::Sealed for $params {}
@@ -248,13 +231,6 @@ macro_rules! methods {
             }
         }
 
-        /// Input and output schemas for every public wire method.
-        #[must_use]
-        pub fn method_schemas() -> serde_json::Value {
-            let mut entries = serde_json::Map::new();
-            $(methods!(@schema $lane, entries, $name, $params);)*
-            serde_json::Value::Object(entries)
-        }
     };
 }
 

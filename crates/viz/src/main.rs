@@ -44,7 +44,7 @@ enum Command {
     /// Send a prompt, print the answer, and exit. Piped stdin is prepended to
     /// the prompt.
     Send(SendArgs),
-    /// Run the server in the foreground, or its SSH bridge and schema tools.
+    /// Run the server in the foreground, or its SSH bridge.
     Server {
         #[command(subcommand)]
         command: Option<ServerCommand>,
@@ -111,12 +111,6 @@ enum ServerCommand {
     /// Bridge stdin and stdout to the server's Unix socket, for SSH clients
     /// and peers.
     Stdio,
-    /// Write JSON Schema for the shared wire types.
-    Schema {
-        /// Write to this file instead of stdout.
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-    },
 }
 
 /// Which thread to talk to, and how to start a new one.
@@ -249,18 +243,6 @@ fn run() -> Result<()> {
                 let path = viz_server::socket(config)?;
                 autostart::ensure(config, &Endpoint::Unix { path })?;
                 Ok(viz_server::stdio(config)?)
-            }
-            ServerCommand::Schema { output } => {
-                let schema = viz_server::schema()?;
-                if let Some(output) = output {
-                    std::fs::write(&output, schema).map_err(|source| Error::Write {
-                        path: output,
-                        source,
-                    })
-                } else {
-                    print!("{schema}");
-                    Ok(())
-                }
             }
         },
         #[cfg(feature = "desktop")]

@@ -71,7 +71,6 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 rfd = { version = "0.18", default-features = false }
 rustix = "1"
-schemars = "1"
 sd-notify = "0.5"
 secrecy = { version = "0.10", features = ["serde"] }
 serde = "1"

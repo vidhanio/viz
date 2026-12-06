@@ -1,6 +1,5 @@
 //! Thread creation, configuration, summaries, and live transcript state.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -9,7 +8,7 @@ use super::{
 };
 
 /// `threads.list` params.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListThreads {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
@@ -18,7 +17,7 @@ pub struct ListThreads {
 }
 
 /// `threads.list` result.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ThreadList {
     /// Monotonic workspace revision at or before this snapshot was read.
     pub rev: u64,
@@ -27,7 +26,7 @@ pub struct ThreadList {
 }
 
 /// A `threads.list` item.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
     /// Its id.
@@ -68,7 +67,7 @@ pub struct ThreadSummary {
 }
 
 /// Project, checkout, and initial runner options for a new thread.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Placement {
     /// Registered project directory, if specified.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,7 +87,7 @@ pub struct Placement {
 }
 
 /// `thread.launch` params.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchThread {
     /// Preallocated identity for a delegated child. A parent and an
@@ -115,7 +114,7 @@ pub struct LaunchThread {
 }
 
 /// `thread.launch` result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Launched {
     /// The new thread.
     pub thread: ThreadId,
@@ -123,7 +122,7 @@ pub struct Launched {
 }
 
 /// Availability of a thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThreadStatus {
     /// Nothing is running.
@@ -135,7 +134,7 @@ pub enum ThreadStatus {
 }
 
 /// Config option value, stored as a string choice or a boolean.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OptionValue {
     /// A named choice.
@@ -145,7 +144,7 @@ pub enum OptionValue {
 }
 
 /// The control used for a configuration option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OptionKind {
     /// A choice among values.
@@ -155,7 +154,7 @@ pub enum OptionKind {
 }
 
 /// A choice offered by a select option.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OptionChoice {
     /// Value to send.
     pub value: String,
@@ -170,7 +169,7 @@ pub struct OptionChoice {
 }
 
 /// A select setting that depends on the chosen model.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DependentOption {
     /// Identifier for `thread.configure`.
     pub id: String,
@@ -185,7 +184,7 @@ pub struct DependentOption {
 }
 
 /// A choice in a model-dependent setting.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DependentChoice {
     /// Value to send.
     pub value: String,
@@ -200,7 +199,7 @@ pub struct DependentChoice {
 /// Retains the flat `{ type, value, choices }` shape rather than a tagged enum
 /// because existing SQLite `harness_catalogs.data` JSON rows persist
 /// `Vec<ConfigOption>` directly.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ConfigOption {
     /// Identifier for `thread.configure`.
     pub id: String,
@@ -282,7 +281,7 @@ impl ConfigOption {
 }
 
 /// A slash command offered by the ACP session.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SlashCommand {
     /// Command name without the slash.
     pub name: String,
@@ -295,7 +294,7 @@ pub struct SlashCommand {
 }
 
 /// What a slash command runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandSource {
     /// One of the harness's own commands, or one it does not say more about.
@@ -313,7 +312,7 @@ pub enum CommandSource {
 /// reason tells the user what to check: configuration, capability, or
 /// authentication errors need a change before a retry can succeed, while a
 /// spawn or timeout may succeed on a later retry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupFailureReason {
     /// The harness process could not start, or exited before initializing.
@@ -333,7 +332,7 @@ pub enum SetupFailureReason {
 
 /// A durable setup failure. It stays on the thread until a session opens
 /// successfully or the thread moves to another checkout.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SetupFailure {
     /// What kind of failure this is.
     pub reason: SetupFailureReason,
@@ -342,7 +341,7 @@ pub struct SetupFailure {
 }
 
 /// The current application state of a watched thread.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ThreadState {
     /// Status of this thread.
     pub status: ThreadStatus,
@@ -393,14 +392,14 @@ pub struct ThreadState {
 }
 
 /// A thread's queued run is waiting for static admission capacity.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CapacityWait {
     /// The quota group that is full or has an earlier run ahead.
     pub group: String,
 }
 
 /// A display preview. Dequeue returns the original prompt for editing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedInputSummary {
     pub run: RunId,
     pub text: String,

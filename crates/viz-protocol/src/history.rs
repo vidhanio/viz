@@ -8,13 +8,12 @@
 
 use std::{borrow::Cow, fmt, str::FromStr};
 
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{EntryId, LegacyTaskId, ThreadId, ToolCall, TranscriptEntry};
 
 /// Content digest and presentation metadata for a named attachment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRef {
     /// Canonical lowercase SHA-256 hex digest returned by `UploadStage`.
     pub blob: crate::BlobDigest,
@@ -25,31 +24,30 @@ pub struct BlobRef {
 }
 
 /// Attachment capabilities of a thread's runner.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AttachmentCapabilities {
     /// The runner accepts image prompts. Files can always be sent as paths.
     pub images: bool,
 }
 
 /// Search across transcripts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchThreads {
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1, max = 200))]
     pub limit: Option<u16>,
 }
 
 /// A half-open UTF-8 byte span within [`SearchHit::snippet`] that matched the
 /// search query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HighlightSpan {
     pub start: u32,
     pub end: u32,
 }
 
 /// An entry that matched a transcript search.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SearchHit {
     pub thread: ThreadId,
     pub entry: EntryId,
@@ -61,13 +59,13 @@ pub struct SearchHit {
 }
 
 /// Matches for a full-text transcript search.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SearchHits {
     pub hits: Vec<SearchHit>,
 }
 
 /// Anchor position for [`ListEntries`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "at", rename_all = "snake_case")]
 pub enum EntryAnchor {
     /// The newest entries in the thread.
@@ -82,7 +80,7 @@ pub enum EntryAnchor {
 }
 
 /// Read an anchored page of transcript entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListEntries {
     pub thread: ThreadId,
     #[serde(flatten, default)]
@@ -93,7 +91,7 @@ pub struct ListEntries {
 
 /// A page of transcript entries, in ascending id order, with cursors for older
 /// (`before`) and newer (`after`) history.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EntryPage {
     pub entries: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,7 +100,7 @@ pub struct EntryPage {
     pub after: Option<EntryId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Entry {
     pub id: EntryId,
     /// Revision of this row, incremented when a tool record is replaced.
@@ -116,7 +114,7 @@ pub struct Entry {
     pub data: EntryData,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum EntryData {
     Prompt {
@@ -148,7 +146,7 @@ pub enum EntryData {
 }
 
 /// How a delegated task ended, and where it ran.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TaskOutcome {
     pub title: String,
     pub environment: String,
@@ -158,21 +156,21 @@ pub struct TaskOutcome {
     pub status: crate::RunStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PromptAttachment {
     pub id: String,
     pub name: String,
     pub mime: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PlanEntry {
     pub content: String,
     pub priority: PlanPriority,
     pub status: PlanStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlanPriority {
     High,
@@ -180,7 +178,7 @@ pub enum PlanPriority {
     Low,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     Pending,
@@ -268,20 +266,7 @@ impl<'de> Deserialize<'de> for StopReason {
     }
 }
 
-impl JsonSchema for StopReason {
-    fn schema_name() -> Cow<'static, str> {
-        "StopReason".into()
-    }
-
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "description": "Why a run's turn stopped (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`, `steered`, `error`, `interrupted`, or another harness-supplied value).",
-            "type": "string",
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunEnd {
     pub stop_reason: Option<StopReason>,
@@ -297,7 +282,7 @@ pub struct RunEnd {
 }
 
 /// Why a run failed, in terms a caller can act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunFailureReason {
     /// A provider-side or network failure that may succeed when tried again.
@@ -321,7 +306,7 @@ pub enum RunFailureReason {
 }
 
 /// How much of a failed run may have happened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunFailureCertainty {
     /// The prompt frame was never written to the harness, so nothing ran.
@@ -335,7 +320,7 @@ pub enum RunFailureCertainty {
 }
 
 /// The classification of a failed run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunFailure {
     pub reason: RunFailureReason,
@@ -346,7 +331,7 @@ pub struct RunFailure {
 }
 
 /// The last usage update inside a turn and the tokens reported at its end.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnUsage {
     pub context: Option<crate::ContextUsage>,
@@ -355,7 +340,7 @@ pub struct TurnUsage {
 }
 
 /// The harness's cumulative session cost at the time of the usage update.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageCost {
     pub currency: String,
     pub amount: serde_json::Number,
@@ -363,7 +348,7 @@ pub struct UsageCost {
 
 /// The harness's prompt response token account. Some harnesses report session
 /// totals here, so the fields retain the values exactly as reported.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnTokens {
     pub total_tokens: u64,
