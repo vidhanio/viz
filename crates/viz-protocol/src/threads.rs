@@ -99,6 +99,8 @@ pub struct LaunchThread {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::Prompt>,
+    /// Idempotency key scoped to the caller and operation. A retry must use
+    /// the same input and returns the original result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
     #[serde(flatten)]

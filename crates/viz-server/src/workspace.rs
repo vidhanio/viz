@@ -20,6 +20,7 @@ mod notifications;
 mod previews;
 mod project_wire;
 mod projects;
+mod receipts;
 mod reconcile;
 mod requests;
 pub(crate) mod rpc;

@@ -2,48 +2,20 @@
 //! end.
 //!
 //! Decisions are applied while the shell holds the workspace's write lease. A
-//! request ID replays the run it first created. An input sent while a run is
-//! active steers it: the active run stops, and the input waits. User inputs
-//! run in the order sent, ahead of the server's own runs (task results,
-//! resumes), which wait in order behind them. Waiting user inputs are visible
-//! and can be removed until they start. The worker claims the head and
-//! persists its prompt in the same commit, before the harness sees it;
-//! agent output outside a turn claims the same slot as a continuation instead.
-//! Stopping pending runs cancels them without transcript entries, and stopping
-//! the running one signals the worker after the commit. A run ends once, with
-//! an end entry. A run found running at startup was interrupted, and is never
-//! replayed.
+//! new input sent while a run is active steers it: the active run stops, and
+//! the input waits. User inputs run in the order sent, ahead of the server's
+//! own runs (task results, resumes), which wait in order behind them. Waiting
+//! user inputs are visible and can be removed until they start. The worker
+//! claims the head and persists its prompt in the same commit, before the
+//! harness sees it; agent output outside a turn claims the same slot as a
+//! continuation instead. Stopping pending runs cancels them without transcript
+//! entries, and stopping the running one signals the worker after the commit. A
+//! run ends once, with an end entry. A run found running at startup was
+//! interrupted, and is never replayed.
 
 use viz_protocol::{
     RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, RunId, RunStatus, StopScope,
 };
-
-/// The dispatch information needed to accept a new input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SubmissionState {
-    pub(crate) previous: Option<RunId>,
-    pub(crate) active: Option<RunId>,
-}
-
-/// A retry returns the recorded ID. A new input may steer the active run after
-/// commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Submission {
-    Replay(RunId),
-    Enqueue { steer: Option<RunId> },
-}
-
-/// Decide placement and the worker effect for a send: an active run is
-/// always steered.
-#[must_use]
-pub(crate) const fn submit(state: SubmissionState) -> Submission {
-    if let Some(run) = state.previous {
-        return Submission::Replay(run);
-    }
-    Submission::Enqueue {
-        steer: state.active,
-    }
-}
 
 /// What an idle worker does with its thread's runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

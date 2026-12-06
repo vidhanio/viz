@@ -26,10 +26,10 @@ use viz_client::{
         AnswerRequest, Body, CancelDelivery, CapacityWait, ChildThread, ContentVariant,
         CreateProject, DefaultCheckout, DelegateThread, DeleteThread, DirectoryEdit, Entry,
         EntryAnchor, EntryData, FormValue, Harness, HarnessOptions, IdempotencyKey, ImportSession,
-        JournalCursor, LaunchThread, ListChildren, ListEntries, ListHarnessSessions, ListHarnesses,
-        ListQueue, ListRequests, ListThreads, LiveTurn, OptionRole, OptionValue, PROTOCOL_VERSION,
-        Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH, ReadChild,
-        ReadThreadState, ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody,
+        JournalCursor, LaunchThread, Launched, ListChildren, ListEntries, ListHarnessSessions,
+        ListHarnesses, ListQueue, ListRequests, ListThreads, LiveTurn, OptionRole, OptionValue,
+        PROTOCOL_VERSION, Patch, Placement, ProjectSettingsPatch, Prompt, PromptRef, RPC_PATH,
+        ReadChild, ReadThreadState, ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody,
         RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId,
         RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope, StopThread,
         StreamId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
@@ -204,7 +204,7 @@ async fn stop(server: &mut Child) -> Result<()> {
 }
 
 #[tokio::test]
-async fn prompt_replay_and_approval() -> Result<()> {
+async fn prompt_history_and_approval() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
 
@@ -244,7 +244,7 @@ async fn prompt_replay_and_approval() -> Result<()> {
                 "replacement watch did not return the requested baseline"
             );
         }
-        let client = replay_prompt(client, endpoint, launched.thread).await?;
+        let client = restore_prompt(client, endpoint, launched.thread).await?;
         permissions_auto_approve(&client, launched.thread).await?;
         transfer_attachment(&client, launched.thread).await?;
         pills_reach_the_harness_by_name(&client, launched.thread).await?;
@@ -253,6 +253,174 @@ async fn prompt_replay_and_approval() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("ACP smoke test timed out")?
+}
+
+#[tokio::test]
+async fn keyed_submissions_replay_across_daemon_restart() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let key = IdempotencyKey::generate();
+        let launch = LaunchThread {
+            request_id: Some(key.clone()),
+            prompt: Some(Prompt::new("first prompt")),
+            ..LaunchThread::default()
+        };
+        let (launched, replayed) =
+            tokio::try_join!(client.request(&launch), client.request(&launch))?;
+        ensure!(replayed == launched, "two launches committed under one key");
+        let thread = launched.thread;
+        let run = launched.run.context("launch did not create a run")?;
+        ensure!(wait_answer(&client, thread, run).await? == "echo: first prompt");
+
+        let held = daemon.root.path().join("receipt-held");
+        let input = SendInput {
+            thread,
+            prompt: Some(Prompt::new(format!("hold {}", held.display()))),
+            request_id: Some(key.clone()),
+        };
+        let sent = client.request(&input).await?;
+        ensure!(
+            client.request(&input).await? == sent,
+            "retry enqueued a second send"
+        );
+        while !held.with_extension("started").exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let cancel = StopThread {
+            thread,
+            scope: StopScope::All,
+            request_id: Some(key),
+        };
+        let stopped = client.request(&cancel).await?;
+        ensure!(stopped.run == Some(sent.run));
+        ensure!(client.request(&cancel).await? == stopped);
+        fs::write(&held, [])?;
+        let waited = client
+            .request(&WaitThread {
+                thread,
+                run: Some(sent.run),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        ensure!(matches!(
+            waited.run.map(|run| run.state),
+            Some(RunState::Cancelled)
+        ));
+
+        let newer = daemon.root.path().join("receipt-newer");
+        let run = send(&client, thread, &format!("hold {}", newer.display())).await?;
+        while !newer.with_extension("started").exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        ensure!(
+            client.request(&cancel).await? == stopped,
+            "the earlier stop returned a different receipt"
+        );
+        fs::write(&newer, [])?;
+        ensure!(
+            wait_answer(&client, thread, run).await? == format!("echo: hold {}", newer.display()),
+            "replaying the old stop affected a newer turn"
+        );
+
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &mut reconnect).await?;
+        ensure!(
+            client.request(&launch).await? == launched,
+            "launch receipt lost after restart"
+        );
+        ensure!(
+            client.request(&input).await? == sent,
+            "send receipt lost after restart"
+        );
+
+        ensure!(
+            client.request(&cancel).await? == stopped,
+            "stop receipt lost after restart"
+        );
+
+        check_receipt_scopes(&daemon.endpoint(), &launch, launched).await?;
+        reject_changed_submissions(&client, launch, input, cancel).await
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("submission receipts test timed out")?
+}
+
+async fn check_receipt_scopes(
+    endpoint: &Endpoint,
+    launch: &LaunchThread,
+    launched: Launched,
+) -> Result<()> {
+    let peer = PeerIdentity {
+        source: "receipt-peer",
+        delegation: false,
+    };
+    let operator = Client::connect_peer(endpoint, "smoke", peer).await?;
+    ensure!(operator.request(launch).await? == launched);
+    let delegator = Client::connect_peer(
+        endpoint,
+        "smoke",
+        PeerIdentity {
+            delegation: true,
+            ..peer
+        },
+    )
+    .await?;
+    let delegated = delegator
+        .request(&LaunchThread {
+            child: Some(ThreadId::new()),
+            parent: Some(ThreadId::new()),
+            request_id: launch.request_id.clone(),
+            ..LaunchThread::default()
+        })
+        .await?;
+    ensure!(
+        delegated.thread != launched.thread,
+        "the peer used the operator's receipt"
+    );
+    Ok(())
+}
+
+async fn reject_changed_submissions(
+    client: &Driver,
+    launch: LaunchThread,
+    input: SendInput,
+    cancel: StopThread,
+) -> Result<()> {
+    let changed_launch = LaunchThread {
+        prompt: None,
+        ..launch
+    };
+    let changed_send = SendInput {
+        prompt: None,
+        ..input
+    };
+    let changed_stop = StopThread {
+        scope: StopScope::Turn,
+        ..cancel
+    };
+    for rejection in [
+        client.request(&changed_launch).await.err(),
+        client.request(&changed_send).await.err(),
+        client.request(&changed_stop).await.err(),
+    ] {
+        ensure!(
+            matches!(
+                rejection,
+                Some(Error::Rpc {
+                    code: ErrorCode::INVALID_PARAMS,
+                    ..
+                })
+            ),
+            "a key was reused for different input: {rejection:?}"
+        );
+    }
+    Ok(())
 }
 
 /// ACP failures keep the harness's structured reason and reset time, and viz
@@ -2515,12 +2683,11 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
             time::sleep(Duration::from_millis(10)).await;
         }
 
-        let key = IdempotencyKey::generate();
         let stopped = client
             .request(&StopThread {
                 thread,
                 scope: StopScope::Run { run },
-                request_id: Some(key.clone()),
+                request_id: Some(IdempotencyKey::generate()),
             })
             .await?;
         ensure!(
@@ -2574,17 +2741,6 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
             "the late response settled the run: {end:?}"
         );
 
-        let replay = client
-            .request(&StopThread {
-                thread,
-                scope: StopScope::Run { run },
-                request_id: Some(key),
-            })
-            .await?;
-        ensure!(
-            replay == stopped,
-            "replaying the idempotency key did not return its receipt"
-        );
         let later = client
             .request(&StopThread {
                 thread,
@@ -3080,11 +3236,11 @@ async fn complete(client: &Driver, thread: ThreadId, prompt: &str) -> Result<Str
     }
 }
 
-async fn replay_prompt(client: Driver, endpoint: Endpoint, thread: ThreadId) -> Result<Driver> {
+async fn restore_prompt(client: Driver, endpoint: Endpoint, thread: ThreadId) -> Result<Driver> {
     let input = SendInput {
         thread,
         prompt: Some(Prompt::new("smoke")),
-        request_id: Some(IdempotencyKey::from(uuid::Uuid::new_v4())),
+        request_id: None,
     };
     let sent = client.request(&input).await?;
     drop(client);
@@ -3102,8 +3258,6 @@ async fn replay_prompt(client: Driver, endpoint: Endpoint, thread: ThreadId) -> 
             && matches!(watches.thread, Some((id, _)) if id == thread),
         "reconnect did not restore the workspace and selected thread"
     );
-    let replayed = client.request(&input).await?;
-    ensure!(sent.run == replayed.run, "retry created a second run");
     let outcome = client
         .request(&WaitThread {
             thread,

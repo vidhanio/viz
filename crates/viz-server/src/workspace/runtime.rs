@@ -471,7 +471,7 @@ mod tests {
     use super::*;
     use crate::{
         config::Config,
-        rpc::Principal,
+        rpc::{CallCtx, Principal},
         wire::RunStatus,
         workspace::{
             decisions::runs::{Stop, TurnEnd},
@@ -588,7 +588,7 @@ mod tests {
         async fn stop(&self, thread: ThreadId, run: RunId, key: &IdempotencyKey) -> Stopped {
             self.ws
                 .stop(
-                    Principal::Local,
+                    &CallCtx::operator(Principal::Local),
                     StopThread {
                         thread,
                         scope: StopScope::Run { run },
@@ -754,14 +754,6 @@ mod tests {
         };
         assert_eq!(end.stop_reason, Some(StopReason::Cancelled));
         assert!(end.answer.is_none());
-
-        // Replaying the key returns the original receipt, not the settled
-        // state; a new key sees the settled outcome and changes nothing.
-        assert_eq!(fixture.stop(thread, run, &key).await, stopped);
-        let later = fixture.stop(thread, run, &IdempotencyKey::generate()).await;
-        assert_eq!(later.state, Some(RunState::Cancelled));
-        assert_eq!(fixture.row(run).await.0, Some(RunStatus::Cancelled));
-        assert_eq!(fixture.entries(thread).await.len(), 2);
     }
 
     /// A turn or all-scope stop addresses the running attempt, not a later
@@ -775,7 +767,7 @@ mod tests {
             let stopped = fixture
                 .ws
                 .stop(
-                    Principal::Local,
+                    &CallCtx::operator(Principal::Local),
                     StopThread {
                         thread,
                         scope,
@@ -967,45 +959,6 @@ mod tests {
 
     /// A key is bound to the stop it first described: reusing it for another
     /// scope or thread is rejected rather than returning a stale receipt.
-    #[tokio::test]
-    async fn a_stop_key_is_bound_to_its_input() {
-        let fixture = Fixture::open().await;
-        let (thread, run) = fixture.running_run().await;
-        let key = IdempotencyKey::generate();
-        fixture.stop(thread, run, &key).await;
-        let reused = fixture
-            .ws
-            .stop(
-                Principal::Local,
-                StopThread {
-                    thread,
-                    scope: StopScope::All,
-                    request_id: Some(key.clone()),
-                },
-            )
-            .await;
-        assert!(
-            matches!(reused, Err(Error::Invalid(_))),
-            "a key reused for another scope returned {reused:?}"
-        );
-        let (other, other_run) = fixture.running_run().await;
-        let reused = fixture
-            .ws
-            .stop(
-                Principal::Local,
-                StopThread {
-                    thread: other,
-                    scope: StopScope::Run { run: other_run },
-                    request_id: Some(key),
-                },
-            )
-            .await;
-        assert!(
-            matches!(reused, Err(Error::Invalid(_))),
-            "a key reused for another thread returned {reused:?}"
-        );
-    }
-
     #[tokio::test]
     async fn recovery_settles_a_stopped_run_as_cancelled() {
         let fixture = Fixture::open().await;

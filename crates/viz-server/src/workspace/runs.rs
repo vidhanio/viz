@@ -299,7 +299,6 @@ pub(crate) fn read_run(
 pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) origin: Origin,
-    pub(super) request_id: Option<&'a str>,
     /// An entry already appended that stands in for the prompt, such as a
     /// task's result.
     pub(super) existing_entry: Option<EntryId>,
@@ -310,7 +309,6 @@ impl<'a> NewRun<'a> {
         Self {
             prompt,
             origin: Origin::Prompt,
-            request_id: None,
             existing_entry: None,
         }
     }
@@ -319,14 +317,13 @@ impl<'a> NewRun<'a> {
 pub(super) fn enqueue(db: &Connection, thread: ThreadId, new: NewRun<'_>) -> Result<RunId, Error> {
     let id = RunId::new();
     db.prepare_cached(
-        "INSERT INTO runs (id, thread, kind, status, request_id, prompt, prompt_entry)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+        "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
     )?
     .execute(params![
         id,
         thread,
         new.origin.as_str(),
-        new.request_id,
         store::json(new.prompt)?,
         new.existing_entry,
     ])?;
@@ -343,17 +340,6 @@ pub(super) fn enqueue(db: &Connection, thread: ThreadId, new: NewRun<'_>) -> Res
         store::touch(db, thread, lifecycle::on_agent_activity)?;
     }
     Ok(id)
-}
-
-pub(super) fn by_request(
-    db: &Connection,
-    thread: ThreadId,
-    request_id: &str,
-) -> Result<Option<RunId>, Error> {
-    Ok(db
-        .prepare_cached("SELECT id FROM runs WHERE thread = ?1 AND request_id = ?2")?
-        .query_row(params![thread, request_id], |row| row.get(0))
-        .optional()?)
 }
 
 pub(crate) fn active_run_from(db: &Connection, thread: ThreadId) -> Result<Option<RunId>, Error> {

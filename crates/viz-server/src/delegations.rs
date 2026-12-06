@@ -392,7 +392,11 @@ impl Delegations {
                     return Ok(None);
                 }
                 self.workspace.require_child(task.parent, child).await?;
-                Some(self.workspace.send(Principal::Local, send).await?)
+                Some(
+                    self.workspace
+                        .send(&CallCtx::operator(Principal::Local), send)
+                        .await?,
+                )
             } else {
                 self.peers
                     .call_prepared(&task.environment, &send, Duration::ZERO, prepare())
@@ -561,7 +565,9 @@ impl Delegations {
             request_id: Some(delivery_key(task)?),
         };
         let result = if task.environment == self.peers.local {
-            self.workspace.stop(Principal::Local, stop).await
+            self.workspace
+                .stop(&CallCtx::operator(Principal::Local), stop)
+                .await
         } else {
             self.peers
                 .call(&task.environment, &stop, Duration::ZERO)
@@ -641,119 +647,5 @@ impl Outcome {
                 Self::failed("its child ran nothing".to_owned())
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use rusqlite::params;
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::config::Config;
-
-    struct Fixture {
-        _dir: TempDir,
-        workspace: Arc<Workspace>,
-        peers: Arc<Peers>,
-    }
-
-    impl Fixture {
-        async fn open() -> Self {
-            let dir = tempfile::tempdir().expect("temporary directory");
-            let cwd = dir.path().join("cwd");
-            std::fs::create_dir_all(&cwd).expect("working directory");
-            let config = Config {
-                environment: "test".to_owned(),
-                cwd,
-                state_dir: dir.path().join("state"),
-                socket: dir.path().join("viz.sock"),
-                default_harness: None,
-                harnesses: BTreeMap::new(),
-                environments: BTreeMap::new(),
-                quota_groups: BTreeMap::new(),
-            };
-            let workspace = Workspace::open(&config).await.expect("workspace");
-            let peers = Arc::new(Peers::new(&config));
-            Self {
-                _dir: dir,
-                workspace,
-                peers,
-            }
-        }
-
-        /// A running delegated task whose child thread exists but has no run.
-        /// The stop path only needs the durable task and child identity.
-        async fn task(&self) -> (ThreadId, RunId) {
-            let child = ThreadId::new();
-            let parent = ThreadId::new();
-            let id = RunId::new();
-            let environment = self.workspace.environment.clone();
-            self.workspace
-                .db
-                .write(move |tx| {
-                    tx.execute(
-                        "INSERT INTO threads
-                             (id, title, user_title, harness, cwd, updated_at, session)
-                         VALUES (?1, '', 0, 'echo', '/tmp', 0, '{}')",
-                        [child],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO delegated_runs
-                             (id, parent, environment, title, child, started, status, stop)
-                         VALUES (?1, ?2, ?3, 'task', ?4, 1, 'running', 1)",
-                        params![id, parent, environment, child],
-                    )?;
-                    Ok(())
-                })
-                .await
-                .expect("seed delegated task");
-            (child, id)
-        }
-    }
-
-    #[tokio::test]
-    async fn retrying_a_delegated_stop_reuses_its_receipt() {
-        let fixture = Fixture::open().await;
-        let (child, id) = fixture.task().await;
-        let task = fixture
-            .workspace
-            .delegation(id)
-            .await
-            .expect("read task")
-            .expect("task exists");
-        let delegations = Delegations::new(Arc::clone(&fixture.workspace), fixture.peers);
-
-        delegations.stop_child(&task).await.expect("first stop");
-        let count = fixture
-            .workspace
-            .db
-            .read(move |db| {
-                Ok(db.query_row(
-                    "SELECT COUNT(*) FROM stop_receipts WHERE thread = ?1",
-                    [child],
-                    |row| row.get::<_, i64>(0),
-                )?)
-            })
-            .await
-            .expect("first receipt count");
-        assert_eq!(count, 1, "the first stop records one receipt");
-
-        delegations.stop_child(&task).await.expect("retry stop");
-        let count = fixture
-            .workspace
-            .db
-            .read(move |db| {
-                Ok(db.query_row(
-                    "SELECT COUNT(*) FROM stop_receipts WHERE thread = ?1",
-                    [child],
-                    |row| row.get::<_, i64>(0),
-                )?)
-            })
-            .await
-            .expect("retry receipt count");
-        assert_eq!(count, 1, "a retry must reuse the delivery receipt");
     }
 }

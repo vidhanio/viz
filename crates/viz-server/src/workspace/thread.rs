@@ -3,14 +3,14 @@
 
 use std::{path::Path, sync::Arc};
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::params;
 use viz_protocol::{
     CancelDelivery, CancelledDelivery, LaunchThread, Launched, Patch, Prompt, RunId, SendInput,
     Sent, StopScope, StopThread, Stopped, ThreadId, ThreadUpdated, UpdateThread, Withdrawal,
 };
 
 use super::{
-    Workspace, attachments, delegations,
+    Workspace, attachments, delegations, receipts,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
@@ -20,75 +20,9 @@ use super::{
 use crate::{
     acp::{Housekeeping, Selection},
     error::Error,
-    rpc::{CallCtx, Principal},
-    workspace::decisions::{placement, runs as decisions, threads, titles},
+    rpc::CallCtx,
+    workspace::decisions::{placement, threads, titles},
 };
-
-/// The thread an earlier launch with `request_id` created.
-fn launched(db: &Connection, request_id: Option<&str>) -> Result<Option<Launched>, Error> {
-    let Some(request_id) = request_id else {
-        return Ok(None);
-    };
-    Ok(db
-        .prepare_cached("SELECT thread, run FROM launch_requests WHERE request_id = ?1")?
-        .query_row([request_id], |row| {
-            Ok(Launched {
-                thread: row.get(0)?,
-                run: row.get(1)?,
-            })
-        })
-        .optional()?)
-}
-
-/// The receipt a keyed stop committed, with its exact input.
-fn stop_receipt(
-    db: &Connection,
-    principal: &Principal,
-    request_id: &str,
-) -> Result<Option<(ThreadId, StopScope, Stopped)>, Error> {
-    let stored = db
-        .prepare_cached(
-            "SELECT thread, scope, response FROM stop_receipts
-             WHERE principal = ?1 AND request_id = ?2",
-        )?
-        .query_row(params![principal.key(), request_id], |row| {
-            Ok((
-                row.get::<_, ThreadId>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .optional()?;
-    stored
-        .map(|(thread, scope, response)| {
-            Ok((
-                thread,
-                store::from_json(&scope)?,
-                store::from_json(&response)?,
-            ))
-        })
-        .transpose()
-}
-
-/// Checked inside the writer transaction so a delayed request cannot commit
-/// after the owner acknowledges the cancellation fence.
-fn require_delivery_open(
-    db: &Connection,
-    principal: &Principal,
-    child: ThreadId,
-    key: &str,
-) -> Result<(), Error> {
-    let cancelled: bool = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM cancelled_deliveries
-         WHERE principal = ?1 AND child = ?2 AND request_id = ?3)",
-        params![principal.key(), child, key],
-        |row| row.get(0),
-    )?;
-    if cancelled {
-        return Err(Error::invalid("delegated delivery was cancelled"));
-    }
-    Ok(())
-}
 
 fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selection> {
     (model.is_some() || thinking.is_some()).then_some(Selection { model, thinking })
@@ -115,6 +49,26 @@ impl Workspace {
                 "a preallocated child requires a parent and request id",
             ));
         }
+        let key = args.request_id.take();
+        let submission = key.map(|key| receipts::LAUNCH.bind(&ctx, key, &args));
+        // Replay before resolving mutable placement defaults or preparing a
+        // checkout. The accepting transaction checks again for racing launches.
+        let submission = if let Some(submission) = submission {
+            let child = args.child;
+            let (submission, replay) = self
+                .db
+                .read(move |db| {
+                    let replay = submission.replay_delivery(db, child)?;
+                    Ok((submission, replay))
+                })
+                .await?;
+            if let Some(replay) = replay {
+                return Ok(replay);
+            }
+            Some(submission)
+        } else {
+            None
+        };
         let parent = match args.parent {
             Some(parent) if ctx.delegator().is_none() => {
                 let binding = self
@@ -143,7 +97,7 @@ impl Workspace {
                         created: None,
                     };
                     return self
-                        .launch_in(ctx, args, None, Some(&shared))
+                        .launch_in(ctx, args, submission, None, Some(&shared))
                         .await
                         .map(|(launched, _)| launched);
                 }
@@ -158,7 +112,7 @@ impl Workspace {
         // resolves an inherited (`None`) target from its settings.
         if args.placement.project.is_none() && args.placement.worktree.is_none() {
             return self
-                .launch_in(ctx, args, default_model, None)
+                .launch_in(ctx, args, submission, default_model, None)
                 .await
                 .map(|(launched, _)| launched);
         }
@@ -167,26 +121,6 @@ impl Workspace {
         let (project, source) = placement::child_worktree(named.as_deref(), placed)?;
         let (project, source) = (project.to_owned(), source.to_owned());
         args.placement.project = Some(project.clone());
-        let request_id = args.request_id.clone();
-        let known = project.clone();
-        if let Some(found) = self
-            .db
-            .read(move |db| {
-                if let Some(found) = launched(
-                    db,
-                    request_id
-                        .as_ref()
-                        .map(viz_protocol::IdempotencyKey::as_str),
-                )? {
-                    return Ok(Some(found));
-                }
-                store::StoredProject::require(db, &known)?;
-                Ok(None)
-            })
-            .await?
-        {
-            return Ok(found);
-        }
         let title = args.title.clone().unwrap_or_else(|| {
             titles::from_prompt(args.prompt.as_ref().map_or("", |prompt| &prompt.text))
         });
@@ -197,7 +131,7 @@ impl Workspace {
                     .place(&project, Path::new(&source), target.as_ref(), &title)
                     .await?;
                 let result = workspace
-                    .launch_in(ctx, args, default_model, Some(&placement))
+                    .launch_in(ctx, args, submission, default_model, Some(&placement))
                     .await;
                 if !matches!(result, Ok((_, true))) {
                     worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
@@ -230,6 +164,7 @@ impl Workspace {
         self: &Arc<Self>,
         ctx: CallCtx,
         args: LaunchThread,
+        submission: Option<receipts::Submission<Launched>>,
         default_model: Option<String>,
         placement: Option<&Placement>,
     ) -> Result<(Launched, bool), Error> {
@@ -242,7 +177,7 @@ impl Workspace {
         } else {
             None
         };
-        self.launch_tx(ctx, args, default_model, placement, scratch)
+        self.launch_tx(ctx, args, submission, default_model, placement, scratch)
             .await
     }
 
@@ -250,6 +185,7 @@ impl Workspace {
         self: &Arc<Self>,
         ctx: CallCtx,
         args: LaunchThread,
+        submission: Option<receipts::Submission<Launched>>,
         default_model: Option<String>,
         placement: Option<&Placement>,
         scratch: Option<scratch::PreparedScratch>,
@@ -260,14 +196,9 @@ impl Workspace {
         let result = self
             .db
             .write(move |tx| {
-                let request = args
-                    .request_id
-                    .as_ref()
-                    .map(viz_protocol::IdempotencyKey::as_str);
-                if let (Some(child), Some(key)) = (args.child, request) {
-                    require_delivery_open(tx, &ctx.principal, child, key)?;
-                }
-                if let Some(found) = launched(tx, request)? {
+                if let Some(submission) = &submission
+                    && let Some(found) = submission.replay_delivery(tx, args.child)?
+                {
                     return Ok((found, false));
                 }
                 threads::validate_title(args.title.as_deref())?;
@@ -336,13 +267,10 @@ impl Workspace {
                 } else {
                     None
                 };
-                if let Some(request_id) = request {
-                    tx.execute(
-                        "INSERT INTO launch_requests (request_id, thread, run) VALUES (?1, ?2, ?3)",
-                        params![request_id, thread, run],
-                    )?;
-                }
                 let launched = Launched { thread, run };
+                if let Some(submission) = &submission {
+                    submission.record(tx, thread, &launched)?;
+                }
                 tx.after(move || {
                     ws.relist(thread);
                     ws.kick(thread, run.is_none());
@@ -358,34 +286,22 @@ impl Workspace {
     /// agent to continue where it stopped.
     pub(crate) async fn send(
         self: &Arc<Self>,
-        principal: Principal,
-        args: SendInput,
+        ctx: &CallCtx,
+        mut args: SendInput,
     ) -> Result<Sent, Error> {
         let thread = args.thread;
+        let key = args.request_id.take();
+        let submission = key.map(|key| receipts::SEND.bind(ctx, key, &args));
+        let principal = ctx.principal.clone();
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
-                store::require_thread(tx, thread)?;
-                let request = args
-                    .request_id
-                    .as_ref()
-                    .map(viz_protocol::IdempotencyKey::as_str);
-                if let Some(key) = request {
-                    require_delivery_open(tx, &principal, thread, key)?;
-                }
-                let previous = request
-                    .map(|request| runs::by_request(tx, thread, request))
-                    .transpose()?
-                    .flatten();
-                let active = match previous {
-                    Some(_) => None,
-                    None => runs::active_run_from(tx, thread)?,
-                };
-                let steer = match decisions::submit(decisions::SubmissionState { previous, active })
+                if let Some(submission) = &submission
+                    && let Some(sent) = submission.replay_delivery(tx, Some(thread))?
                 {
-                    decisions::Submission::Replay(run) => return Ok(Sent { run }),
-                    decisions::Submission::Enqueue { steer } => steer,
-                };
+                    return Ok(sent);
+                }
+                let steer = runs::active_run_from(tx, thread)?;
                 if let Some(prompt) = &args.prompt {
                     attachments::claim_prompt(tx, &ws.leases, &principal.key(), thread, prompt)?;
                 }
@@ -397,10 +313,13 @@ impl Workspace {
                     thread,
                     NewRun {
                         origin,
-                        request_id: request,
                         ..NewRun::new(prompt)
                     },
                 )?;
+                let sent = Sent { run };
+                if let Some(submission) = &submission {
+                    submission.record(tx, thread, &sent)?;
+                }
                 if let Some(active) = steer {
                     store::withdraw_pending(tx, Some(active), Withdrawal::Steered)?;
                 }
@@ -411,7 +330,7 @@ impl Workspace {
                     ws.relist(thread);
                     ws.kick(thread, false);
                 });
-                Ok(Sent { run })
+                Ok(sent)
             })
             .await
     }
@@ -431,32 +350,40 @@ impl Workspace {
         ctx: CallCtx,
         input: CancelDelivery,
     ) -> Result<CancelledDelivery, Error> {
-        let principal = ctx.principal.clone();
-        let principal_key = principal.key();
         let delegator = ctx.delegator().map(str::to_owned);
+        let namespace = receipts::namespace(&ctx);
+        let stop_key = input.request_id.clone();
         let launched = self
             .db
             .write(move |tx| {
-                let key = input.request_id.as_str();
-                let mut committed = launched(tx, Some(key))?;
-                if committed.is_none() {
-                    committed = runs::by_request(tx, input.thread, key)?.map(|run| Launched {
-                        thread: input.thread,
-                        run: Some(run),
-                    });
-                }
-                if let Some(found) = committed {
-                    let binding = StoredThread::require(tx, found.thread)?.into_binding();
+                let key = &input.request_id;
+                let committed =
+                    match receipts::LAUNCH.delivered(tx, &namespace, key, input.thread)? {
+                        Some(launched) => Some(launched),
+                        None => receipts::SEND
+                            .delivered(tx, &namespace, key, input.thread)?
+                            .map(|sent| Launched {
+                                thread: input.thread,
+                                run: Some(sent.run),
+                            }),
+                    };
+                let committed = if let Some(found) = committed
+                    && let Some(child) = StoredThread::find(tx, found.thread)?
+                {
+                    let binding = child.into_binding();
                     if binding.parent != Some(input.parent)
                         || binding.parent_environment.as_deref() != delegator.as_deref()
                     {
                         return Err(Error::invalid("delivery does not belong to this parent"));
                     }
-                }
+                    Some(found)
+                } else {
+                    None
+                };
                 tx.execute(
-                    "INSERT OR IGNORE INTO cancelled_deliveries (principal, child, request_id)
+                    "INSERT OR IGNORE INTO cancelled_deliveries (namespace, child, request_id)
                  VALUES (?1, ?2, ?3)",
-                    params![principal_key, input.thread, key],
+                    params![namespace, input.thread, key.as_str()],
                 )?;
                 Ok(committed)
             })
@@ -464,11 +391,11 @@ impl Workspace {
         if let Some(child) = launched {
             match self
                 .stop(
-                    ctx.principal.clone(),
+                    &ctx,
                     StopThread {
                         thread: child.thread,
                         scope: StopScope::All,
-                        request_id: None,
+                        request_id: Some(stop_key),
                     },
                 )
                 .await
@@ -488,7 +415,7 @@ impl Workspace {
     /// observes.
     pub(crate) async fn stop(
         self: &Arc<Self>,
-        principal: Principal,
+        ctx: &CallCtx,
         args: StopThread,
     ) -> Result<Stopped, Error> {
         let StopThread {
@@ -496,20 +423,15 @@ impl Workspace {
             scope,
             request_id,
         } = args;
-        let request_id = request_id.map(|key| key.as_str().to_owned());
+        let submission = request_id
+            .map(|key| receipts::STOP.bind(ctx, key, &receipts::stop_input(thread, scope)));
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
-                if let Some(key) = request_id.as_deref()
-                    && let Some((stored_thread, stored_scope, receipt)) =
-                        stop_receipt(tx, &principal, key)?
+                if let Some(submission) = &submission
+                    && let Some(stopped) = submission.replay(tx)?
                 {
-                    if stored_thread != thread || stored_scope != scope {
-                        return Err(Error::invalid(
-                            "requestId was already used for a different stop",
-                        ));
-                    }
-                    return Ok(receipt);
+                    return Ok(stopped);
                 }
                 store::require_thread(tx, thread)?;
                 if let StopScope::Run { run } = scope
@@ -547,18 +469,8 @@ impl Workspace {
                         state: None,
                     },
                 };
-                if let Some(key) = request_id.as_deref() {
-                    tx.execute(
-                        "INSERT INTO stop_receipts (principal, request_id, thread, scope, response)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            principal.key(),
-                            key,
-                            thread,
-                            store::json(&scope)?,
-                            store::json(&stopped)?
-                        ],
-                    )?;
+                if let Some(submission) = &submission {
+                    submission.record(tx, thread, &stopped)?;
                 }
                 let delegations =
                     scope == StopScope::All && delegations::stop_delegations_of(tx, thread)?;

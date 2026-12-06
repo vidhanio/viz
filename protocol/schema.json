@@ -1,5 +1,5 @@
 {
-  "protocol": 25,
+  "protocol": 26,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -5178,7 +5178,7 @@
             }
           },
           "requestId": {
-            "description": "Idempotency key: a retry with the same id returns the same receipt.",
+            "description": "Idempotency key scoped to the caller and operation. A retry must use\nthe same input and returns the original result.",
             "anyOf": [
               {
                 "$ref": "#/$defs/IdempotencyKey"
@@ -9114,6 +9114,7 @@
             ]
           },
           "requestId": {
+            "description": "Idempotency key scoped to the caller and operation. A retry must use\nthe same input and returns the original result.",
             "anyOf": [
               {
                 "$ref": "#/$defs/IdempotencyKey"
@@ -9526,7 +9527,7 @@
             ]
           },
           "requestId": {
-            "description": "Idempotency key: a retry with the same id returns the same run.",
+            "description": "Idempotency key scoped to the caller and operation. A retry must use\nthe same input and returns the original result.",
             "anyOf": [
               {
                 "$ref": "#/$defs/IdempotencyKey"

@@ -129,7 +129,7 @@ handlers! {
             workspace.launch(ctx.clone(), input).await
         }
         SendInput, |workspace, ctx, input| {
-            workspace.send(ctx.principal.clone(), input).await
+            workspace.send(ctx, input).await
         }
         RemoveQueuedInput, |workspace, RemoveQueuedInput { thread, run }| {
             let ws = Arc::clone(workspace);
@@ -159,7 +159,7 @@ handlers! {
         }
         CancelDelivery, |workspace, ctx, input| { workspace.cancel_delivery(ctx.clone(), input).await }
         StopThread, |workspace, ctx, input| {
-            workspace.stop(ctx.principal.clone(), input).await
+            workspace.stop(ctx, input).await
         }
         RetrySetup, |workspace, RetrySetup { thread }| {
             workspace.retry_setup(thread).await?;

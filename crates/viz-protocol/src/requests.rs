@@ -107,7 +107,8 @@ pub struct StopThread {
     /// What to stop; the running turn when omitted.
     #[serde(default)]
     pub scope: StopScope,
-    /// Idempotency key: a retry with the same id returns the same receipt.
+    /// Idempotency key scoped to the caller and operation. A retry must use
+    /// the same input and returns the original result.
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
 }
@@ -488,7 +489,8 @@ pub struct SendInput {
     pub thread: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::Prompt>,
-    /// Idempotency key: a retry with the same id returns the same run.
+    /// Idempotency key scoped to the caller and operation. A retry must use
+    /// the same input and returns the original result.
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
 }
