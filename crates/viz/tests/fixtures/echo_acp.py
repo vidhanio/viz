@@ -121,6 +121,8 @@ def dispatch(method, params):
             path = prompt.removeprefix("ask-hold ")
             prompt = ask(params["sessionId"])
             hold(path)
+        if prompt.startswith("ask-busy "):
+            prompt = ask(params["sessionId"], prompt.removeprefix("ask-busy "))
         if prompt == "big-form":
             prompt = big_form(params["sessionId"])
         if prompt == "approve":
@@ -407,7 +409,7 @@ def slow_response(path):
                 file.write(f"{cancels}\n")
 
 
-def ask(session_id):
+def ask(session_id, busy_until=None):
     """Asks the client a one-field question and echoes the answer."""
     send(
         {
@@ -425,6 +427,9 @@ def ask(session_id):
             },
         }
     )
+    # Leave the question open while the harness works without reading stdin.
+    while busy_until is not None and not os.path.exists(busy_until):
+        time.sleep(0.01)
     reply = json.loads(next(sys.stdin))
     result = reply.get("result", {})
     if result.get("action") != "accept":

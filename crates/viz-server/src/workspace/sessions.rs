@@ -19,13 +19,21 @@ use crate::{
     workspace::decisions::{lifecycle::on_run_end, options::Labels, titles},
 };
 
-#[derive(Default)]
 pub(super) struct SessionSlot {
     pub(super) current: Option<Session>,
     updates: Option<watch::Receiver<()>>,
+    events: viz_acp::ClientEvents,
 }
 
 impl SessionSlot {
+    pub(super) const fn new(events: viz_acp::ClientEvents) -> Self {
+        Self {
+            current: None,
+            updates: None,
+            events,
+        }
+    }
+
     /// Releases the session, telling the harness it is closed here.
     pub(super) async fn close(&mut self) {
         self.updates.take();
@@ -119,6 +127,7 @@ impl Workspace {
             .db
             .read(move |db| {
                 let binding = StoredThread::require(db, thread)?.into_binding();
+                super::git::admit_checkout(db, &binding.checkout)?;
                 let has_history = !runs::replay_prompts(db, thread, true)?.is_empty();
                 Ok((binding, has_history))
             })
@@ -149,7 +158,7 @@ impl Workspace {
         let running = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::from(viz_acp::Error::Cancelled)),
-            result = Session::open(&self.harness_processes, config, setup, operation, &env, self.client_events(thread)) => result?,
+            result = Session::open(&self.harness_processes, config, setup, operation, &env, slot.events.clone()) => result?,
         };
         let setup = async {
             let fell_back = running.fell_back();
@@ -323,11 +332,7 @@ impl Workspace {
 }
 
 impl Workspace {
-    /// Deletes or archives a thread's saved harness session in the
-    /// background, where the harness supports it. Only for a session no
-    /// worker holds: a live one goes through [`Driver::housekeep`].
-    ///
-    /// [`Driver::housekeep`]: super::worker::Driver::housekeep
+    /// Deletes the saved harness session after its owning task has closed it.
     pub(super) fn housekeep(self: &Arc<Self>, binding: &Binding, command: Housekeeping) {
         let Some(saved) = SavedRef::of(binding) else {
             return;

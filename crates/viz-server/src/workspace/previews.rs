@@ -274,7 +274,7 @@ mod tests {
             quota_groups: BTreeMap::new(),
         };
         std::fs::create_dir_all(&config.cwd).expect("working directory");
-        let ws = Workspace::open(&config).await.expect("workspace");
+        let (ws, _inbox) = Workspace::open(&config).await.expect("workspace");
         let original = image::RgbImage::from_fn(1600, 1200, |x, y| {
             let noise = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
             image::Rgb(noise.to_le_bytes()[..3].try_into().expect("three bytes"))

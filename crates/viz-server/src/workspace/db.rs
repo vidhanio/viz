@@ -294,6 +294,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0018_journal_branch.sql")),
         M::up(include_str!("../../migrations/0019_image_previews.sql")),
         M::up(include_str!("../../migrations/0020_receipts.sql")).foreign_key_check(),
+        M::up(include_str!("../../migrations/0021_thread_effects.sql")),
     ])
 }
 

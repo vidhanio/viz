@@ -18,8 +18,8 @@ pub(super) use self::{
         ProjectRow, StoredProject, directory, path_text, project_at, project_rows, thread_worktree,
     },
     requests::{
-        insert_request, pending_requests_after, read_request, read_request_body,
-        save_request_state, withdraw_pending,
+        insert_request, pending_requests_after, read_request, read_request_body, request_state,
+        save_request_state, withdraw_gone, withdraw_pending,
     },
     threads::{
         Binding, Handoff, NewThread, SavedSession, StoredThread, ThreadRecord,

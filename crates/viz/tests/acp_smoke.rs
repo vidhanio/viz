@@ -1409,6 +1409,41 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
     result.context("answer rollback test timed out")?
 }
 
+#[tokio::test]
+async fn an_answer_commits_while_the_harness_is_busy() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(15), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut client = connect(&mut server, &mut reconnect).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        client.watch_thread(thread).await?;
+        let ready = daemon.root.path().join("ready-to-read");
+        let run = send(&client, thread, &format!("ask-busy {}", ready.display())).await?;
+        let state = wait_pending_state(&mut client, thread).await?;
+        let answered = client
+            .request(&AnswerRequest {
+                thread,
+                request: state.requests[0].id,
+                answer: RequestAnswer::Accept {
+                    fields: BTreeMap::from([("colour".into(), FormValue::Text("teal".into()))]),
+                },
+                on_behalf_of: None,
+            })
+            .await?;
+        ensure!(matches!(
+            answered.state,
+            viz_client::protocol::RequestState::Answered { .. }
+        ));
+        fs::write(ready, "")?;
+        ensure!(wait_answer(&client, thread, run).await? == "echo: colour teal");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("busy harness answer test timed out")?
+}
+
 /// A form larger than a state page stays discoverable, is read in full on
 /// demand over the content plane, and can still be answered.
 #[tokio::test]

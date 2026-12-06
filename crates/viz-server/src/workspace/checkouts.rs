@@ -7,11 +7,13 @@
 
 use std::{path::Path, sync::Arc};
 
+use tokio::sync::oneshot;
 use viz_protocol::{MoveThread, Moved, ThreadId, Worktree, WorktreeList, WorktreeTarget};
 
 use super::{
-    Workspace, runs,
+    Workspace, git, runs,
     store::{self, Handoff, StoredThread},
+    worker::{ThreadMsg, worker_closed},
     worktree::{self, Placement},
 };
 use crate::{
@@ -177,18 +179,31 @@ impl Workspace {
                     return Err(placement::Rejection::Unmanaged(path).into());
                 }
                 let unused = path.clone();
-                let ws = Arc::clone(&workspace);
-                let reservation = workspace
+                workspace
                     .db
                     .write(move |tx| {
                         Self::require_unused(tx, &unused, None)?;
-                        ws.reserve(Path::new(&unused))
+                        git::reserve_removal(tx, &unused, force)
                     })
                     .await?;
-                let result = worktree::remove(&workspace.worktrees, &path, force).await;
-                drop(reservation);
-                result?;
-                Ok(())
+                let prepared = async {
+                    let token = worktree::prepare_release(&path, force).await?;
+                    let armed_path = path.clone();
+                    let armed_token = token.clone();
+                    workspace
+                        .db
+                        .write(move |tx| git::arm_removal(tx, &armed_path, &armed_token))
+                        .await?;
+                    Ok::<_, Error>(token)
+                }
+                .await;
+                match prepared {
+                    Ok(token) => workspace.finish_removal(&path, &token, force).await,
+                    Err(error) => {
+                        workspace.clear_removal(&path).await?;
+                        Err(error)
+                    }
+                }
             })
             .await
             .map_err(viz_git::Error::from)?
@@ -247,14 +262,24 @@ impl Workspace {
         placement: Placement,
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
-        let driver = self
-            .db
+        let (reply, result) = oneshot::channel();
+        self.db
             .write(move |tx| {
                 store::require_thread(tx, thread)?;
-                ws.driver(thread)
+                tx.after(move || {
+                    ws.post(
+                        thread,
+                        ThreadMsg::Rebind {
+                            before: Box::new(before),
+                            after: placement,
+                            reply,
+                        },
+                    );
+                });
+                Ok(())
             })
             .await?;
-        driver.rebind(before, placement).await
+        result.await.map_err(|_| worker_closed())?
     }
 
     /// Only the session owner may change the binding while the thread is idle.
@@ -264,17 +289,15 @@ impl Workspace {
         before: &store::Binding,
         placement: &Placement,
     ) -> Result<(), Error> {
-        let dest = Path::new(
-            placement
-                .checkout
-                .worktree
-                .as_deref()
-                .unwrap_or(&placement.checkout.cwd),
-        );
-        let canonical = tokio::fs::canonicalize(dest).await?;
+        let dest = placement
+            .checkout
+            .worktree
+            .as_deref()
+            .unwrap_or(&placement.checkout.cwd);
+        // Placement was resolved before waiting for the session owner.
+        tokio::fs::metadata(dest).await?;
         let expected_checkout = before.checkout.clone();
         let next_checkout = placement.checkout.clone();
-        let reservations = Arc::clone(&self.reservations);
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
@@ -283,10 +306,10 @@ impl Workspace {
                     return Err(threads::Rejection::Moved.into());
                 }
                 runs::require_idle(tx, thread)?;
-                if reservations.removing(&canonical) {
+                if git::thread_checkout_removing(tx, thread)? {
                     return Err(viz_git::Error::Busy.into());
                 }
-                reservations.admit_checkout(&next_checkout)?;
+                git::admit_checkout(tx, &next_checkout)?;
                 let prompted = runs::has_history(tx, thread)?;
                 let mut session = current.session;
                 session.handoff = threads::handoff(prompted, session.handoff, || Handoff::Moved {

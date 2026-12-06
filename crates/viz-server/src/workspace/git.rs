@@ -1,20 +1,17 @@
 //! Resolve Git requests against thread checkouts and coordinate mutations with
 //! runs.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::Path;
 
+use rusqlite::{Connection, params};
 use viz_git::Repository;
 use viz_protocol::{
     GitChanges, GitChangesFile, GitDiff, GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind,
     GitHunk, GitLineStats, GitStatus, ThreadId, limits,
 };
 
-use super::{Workspace, store, worker::Workers};
-use crate::error::Error;
+use super::{Workspace, store, worktree};
+use crate::{error::Error, workspace::decisions::placement::Checkout};
 
 impl Workspace {
     pub(super) async fn git_diff(&self, thread: ThreadId) -> Result<GitDiff, Error> {
@@ -54,141 +51,148 @@ impl Workspace {
         })
     }
 
-    /// Reserves the checkout for a Git operation until the guard drops.
-    /// Returns [`viz_git::Error::Busy`] if a reservation or turn occupies it.
-    pub(super) fn reserve(&self, root: &Path) -> Result<Reservation, Error> {
-        self.reservations.reserve(&self.workers, root)
+    /// Clears a finished or unarmed removal and wakes the threads it excluded.
+    pub(super) async fn clear_removal(&self, path: &str) -> Result<(), Error> {
+        let path = path.to_owned();
+        let supervisor = self.supervisor.clone();
+        self.db
+            .write(move |tx| {
+                tx.execute("DELETE FROM worktree_removals WHERE path = ?1", [&path])?;
+                let threads = tx
+                    .prepare_cached(
+                        "SELECT id FROM threads
+                 WHERE worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')",
+                    )?
+                    .query_map([path], |row| row.get::<_, ThreadId>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                tx.after(move || {
+                    for thread in threads {
+                        super::worker::wake(&supervisor, thread);
+                    }
+                });
+                Ok(())
+            })
+            .await
     }
 
-    /// The checkout root a thread's turns occupy, if it runs in a repository.
-    pub(super) async fn turn_root(&self, thread: ThreadId) -> Result<Option<PathBuf>, Error> {
-        match self.git_repository(thread).await {
-            Ok(repo) => Ok(repo.identity().checkout.clone()),
-            Err(Error::Git(viz_git::Error::NotRepository) | Error::NoThread(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-/// Exclusive operations on checkouts and the turns running in them.
-///
-/// Worktree removal excludes turns in that checkout until its guard drops.
-#[derive(Default)]
-pub(super) struct Reservations(std::sync::Mutex<Held>);
-
-#[derive(Default)]
-pub(super) struct Held {
-    removals: HashSet<PathBuf>,
-    /// Turns under way per checkout root.
-    turns: HashMap<PathBuf, usize>,
-}
-
-impl Reservations {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.0.lock().expect("workspace lock poisoned")
-    }
-
-    /// Validates a thread's destination synchronously without filesystem I/O.
-    /// Stored project, worktree, scratch, and default paths are canonicalized
-    /// before entering the SQLite writer.
-    pub(super) fn admit_checkout(
+    pub(super) async fn finish_removal(
         &self,
-        checkout: &crate::workspace::decisions::placement::Checkout,
+        path: &str,
+        token: &str,
+        force: bool,
     ) -> Result<(), Error> {
-        let path = Path::new(checkout.worktree.as_deref().unwrap_or(&checkout.cwd));
-        if self.removing(path) {
-            return Err(viz_git::Error::Busy.into());
+        let result = worktree::remove_released(&self.worktrees, path, token, force).await;
+        self.clear_removal(path).await?;
+        result
+    }
+
+    /// Startup resolves every intent before queued turns can be claimed. An
+    /// unarmed intent never authorized removal of a marked checkout.
+    pub(super) async fn recover_worktree_removals(&self) -> Result<(), Error> {
+        let intents = self
+            .db
+            .read(|db| {
+                Ok(db
+                    .prepare("SELECT path, token, force FROM worktree_removals")?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        for (path, token, force) in intents {
+            if let Some(token) = token {
+                // Legacy release rows could coexist with a thread bound to
+                // that path after a failed removal. Clear those intents.
+                if let Err(error) = self
+                    .db
+                    .read({
+                        let path = path.clone();
+                        move |db| Self::require_unused(db, &path, None)
+                    })
+                    .await
+                {
+                    if !matches!(
+                        error,
+                        Error::Placement(
+                            crate::workspace::decisions::placement::Rejection::InUse { .. }
+                        )
+                    ) {
+                        return Err(error);
+                    }
+                } else if let Err(error) =
+                    worktree::remove_released(&self.worktrees, &path, &token, force).await
+                {
+                    tracing::warn!(%path, error = %viz_rpc::Report(&error), "recovering worktree removal");
+                }
+            }
+            self.clear_removal(&path).await?;
         }
         Ok(())
     }
-
-    /// Whether `path` lies in a worktree being removed.
-    pub(super) fn removing(&self, path: &Path) -> bool {
-        self.lock().excludes(path)
-    }
-
-    pub(super) fn reserve(
-        self: &Arc<Self>,
-        workers: &Arc<Workers>,
-        root: &Path,
-    ) -> Result<Reservation, Error> {
-        let mut held = self.lock();
-        let busy = held
-            .removals
-            .iter()
-            .any(|other| root.starts_with(other) || other.starts_with(root))
-            || held.turns.keys().any(|turn| turn.starts_with(root));
-        if busy {
-            return Err(viz_git::Error::Busy.into());
-        }
-        held.removals.insert(root.to_owned());
-        drop(held);
-        Ok(Reservation {
-            reservations: Arc::clone(self),
-            workers: Arc::clone(workers),
-            root: root.to_owned(),
-        })
-    }
-
-    pub(super) fn occupy(self: &Arc<Self>, root: Option<&Path>) -> Option<Occupancy> {
-        let Some(root) = root else {
-            return Some(Occupancy {
-                reservations: Arc::clone(self),
-                root: None,
-            });
-        };
-        let mut held = self.lock();
-        if held.excludes(root) {
-            return None;
-        }
-        *held.turns.entry(root.to_owned()).or_default() += 1;
-        drop(held);
-        Some(Occupancy {
-            reservations: Arc::clone(self),
-            root: Some(root.to_owned()),
-        })
-    }
 }
 
-impl Held {
-    fn excludes(&self, root: &Path) -> bool {
-        self.removals.iter().any(|held| root.starts_with(held))
+/// The writer orders reservations against run claims and checkout binding.
+pub(super) fn reserve_removal(db: &Connection, path: &str, force: bool) -> Result<(), Error> {
+    let busy = db.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM worktree_removals AS r
+            WHERE r.path = ?1 OR (r.path >= ?1 || '/' AND r.path < ?1 || '0')
+               OR (?1 >= r.path || '/' AND ?1 < r.path || '0')
+         ) OR EXISTS (
+            SELECT 1 FROM runs JOIN threads ON threads.id = runs.thread
+            WHERE runs.status = 'running'
+              AND (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
+         )",
+        [path],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if busy {
+        return Err(viz_git::Error::Busy.into());
     }
+    db.execute(
+        "INSERT INTO worktree_removals (path, force) VALUES (?1, ?2)",
+        params![path, force],
+    )?;
+    Ok(())
 }
 
-/// Holds a checkout for an action until dropped.
-pub(super) struct Reservation {
-    reservations: Arc<Reservations>,
-    workers: Arc<Workers>,
-    root: PathBuf,
+pub(super) fn arm_removal(db: &Connection, path: &str, token: &str) -> Result<(), Error> {
+    db.execute(
+        "UPDATE worktree_removals SET token = ?2 WHERE path = ?1",
+        params![path, token],
+    )?;
+    Ok(())
 }
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        self.reservations.lock().removals.remove(&self.root);
-        self.workers.wake_all();
+pub(super) fn thread_checkout_removing(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
+    Ok(db.prepare_cached(
+        "SELECT EXISTS (
+            SELECT 1 FROM threads AS t JOIN worktree_removals AS r
+            WHERE t.id = ?1 AND (
+                t.worktree = r.path OR t.cwd = r.path OR (t.cwd >= r.path || '/' AND t.cwd < r.path || '0')
+            )
+        )",
+    )?.query_row([thread], |row| row.get(0))?)
+}
+
+pub(super) fn admit_checkout(db: &Connection, checkout: &Checkout) -> Result<(), Error> {
+    let removing = db
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM worktree_removals AS r
+         WHERE ?2 = r.path OR ?1 = r.path OR (?1 >= r.path || '/' AND ?1 < r.path || '0'))",
+        )?
+        .query_row(params![checkout.cwd, checkout.worktree], |row| {
+            row.get::<_, bool>(0)
+        })?;
+    if removing {
+        return Err(viz_git::Error::Busy.into());
     }
-}
-
-/// A turn's hold on its checkout root until dropped.
-pub(super) struct Occupancy {
-    reservations: Arc<Reservations>,
-    root: Option<PathBuf>,
-}
-
-impl Drop for Occupancy {
-    fn drop(&mut self) {
-        let Some(root) = &self.root else {
-            return;
-        };
-        let mut held = self.reservations.lock();
-        if let Some(count) = held.turns.get_mut(root) {
-            *count -= 1;
-            if *count == 0 {
-                held.turns.remove(root);
-            }
-        }
-    }
+    Ok(())
 }
 
 pub(super) fn checkout_path(repo: &Repository) -> Result<&Path, viz_git::Error> {

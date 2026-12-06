@@ -24,8 +24,6 @@
 //! harness that reports unprompted work likewise bypasses it, because the
 //! provider already ran that work before viz could refuse it.
 
-use std::sync::Arc;
-
 use rusqlite::{Connection, OptionalExtension as _, params};
 use viz_protocol::ThreadId;
 
@@ -96,8 +94,8 @@ impl Workspace {
             && self.quota_has_room(tx, group)?
             && let Some(next) = next_waiter(tx, group)?
         {
-            let workers = Arc::clone(&self.workers);
-            tx.after(move || workers.wake(next));
+            let supervisor = self.supervisor.clone();
+            tx.after(move || super::worker::wake(&supervisor, next));
         }
         Ok(())
     }

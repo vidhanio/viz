@@ -163,7 +163,7 @@ async fn run(
     let stop = CancellationToken::new();
     let signals = daemon::shutdown_signals(stop.clone())?;
     let peers = Arc::new(Peers::new(&config));
-    let workspace = Workspace::open(&config).await?;
+    let (workspace, thread_supervisor) = Workspace::open(&config).await?;
     let delegations = Delegations::new(Arc::clone(&workspace), Arc::clone(&peers));
     let server = Arc::new(Server::new(
         &config,
@@ -177,7 +177,10 @@ async fn run(
     let mut peer_links = None;
     let result = async {
         peer_links = Some(peers.resume(&stop));
-        workspace.resume().await.map_err(Failure::Resume)?;
+        workspace
+            .resume(thread_supervisor)
+            .await
+            .map_err(Failure::Resume)?;
         supervisor = Some(delegations.resume());
         server.run(&config, unix).await
     }

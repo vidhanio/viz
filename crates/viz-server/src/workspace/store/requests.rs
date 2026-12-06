@@ -53,6 +53,40 @@ pub(in crate::workspace) fn read_request(
     .transpose()
 }
 
+pub(in crate::workspace) fn request_state(
+    db: &Connection,
+    thread: ThreadId,
+    id: HarnessRequestId,
+) -> Result<Option<RequestState>, Error> {
+    db.prepare_cached("SELECT state FROM run_requests WHERE id = ?1 AND thread = ?2")?
+        .query_row(params![id, thread], |row| row.get::<_, String>(0))
+        .optional()?
+        .as_deref()
+        .map(from_json)
+        .transpose()
+}
+
+/// Records a reply channel that closed. At settlement, pending questions
+/// instead take the run's withdrawal reason.
+pub(in crate::workspace) fn withdraw_gone(
+    db: &Connection,
+    thread: ThreadId,
+    id: HarnessRequestId,
+    include_pending: bool,
+) -> Result<(), Error> {
+    let gone = RequestState::Withdrawn {
+        at: now(),
+        reason: Withdrawal::Harness,
+    };
+    db.execute(
+        "UPDATE run_requests SET state = ?3, pending = 0
+         WHERE id = ?1 AND thread = ?2
+           AND (json_extract(state, '$.type') = 'answered' OR (?4 AND pending = 1))",
+        params![id, thread, json(&gone)?, include_pending],
+    )?;
+    Ok(())
+}
+
 pub(in crate::workspace) fn pending_requests(
     db: &Connection,
     thread: ThreadId,

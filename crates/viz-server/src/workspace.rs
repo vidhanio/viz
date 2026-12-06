@@ -56,8 +56,7 @@ pub(crate) use self::{
     reconcile::SweepError,
 };
 use self::{
-    db::Database, notifications::Updates, reconcile::ResourceLeases, requests::Requests,
-    worker::Workers,
+    db::Database, notifications::Updates, reconcile::ResourceLeases, worker::SupervisorMsg,
 };
 use crate::{
     config::{Config, HarnessConfig},
@@ -90,16 +89,13 @@ pub(crate) struct Workspace {
     harnesses: BTreeMap<String, HarnessConfig>,
     updates: Arc<Updates>,
     quota_groups: BTreeMap<String, i64>,
-    workers: Arc<Workers>,
-    reservations: Arc<git::Reservations>,
-    requests: Arc<Requests>,
+    supervisor: tokio::sync::mpsc::UnboundedSender<SupervisorMsg>,
     checks: harnesses::Checks,
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
     pub(crate) delegations: Arc<Notify>,
     agent: agent::AgentContext,
     closing: CancellationToken,
-    runtime: tokio::runtime::Handle,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
 }
@@ -159,7 +155,9 @@ async fn canonical(path: &Path) -> Result<PathBuf, OpenError> {
 }
 
 impl Workspace {
-    pub(crate) async fn open(config: &Config) -> Result<Arc<Self>, OpenError> {
+    pub(crate) async fn open(
+        config: &Config,
+    ) -> Result<(Arc<Self>, impl Future<Output = ()> + Send + use<>), OpenError> {
         let dir = config.state_dir.join(&config.environment);
         tokio::fs::DirBuilder::new()
             .recursive(true)
@@ -219,7 +217,8 @@ impl Workspace {
             journal.updates.clone(),
             Arc::clone(&journal.seq),
         ));
-        Ok(Arc::new(Self {
+        let (supervisor, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let workspace = Arc::new(Self {
             db,
             journal,
             state,
@@ -235,24 +234,27 @@ impl Workspace {
             harnesses: config.harnesses.clone(),
             updates,
             quota_groups: config.quota_groups.clone(),
-            workers: Arc::new(Workers::default()),
-            reservations: Arc::new(git::Reservations::default()),
-            requests: Arc::new(Requests::default()),
+            supervisor,
             checks: harnesses::Checks::default(),
             delegations: Arc::new(Notify::new()),
             agent: agent::AgentContext::new(&config.environment, &config.socket),
             closing,
-            runtime: tokio::runtime::Handle::current(),
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
-        }))
+        });
+        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox);
+        Ok((workspace, supervisor))
     }
 
-    pub(crate) async fn resume(self: &Arc<Self>) -> Result<(), Error> {
-        self.release_worktrees().await?;
+    pub(crate) async fn resume(
+        self: &Arc<Self>,
+        supervisor: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), Error> {
+        self.recover_worktree_removals().await?;
+        self.jobs.spawn(supervisor);
         let queued = self.db.read(runs::queued_threads).await?;
         for thread in queued {
-            self.kick(thread, false);
+            self.wake(thread);
         }
         self.jobs.spawn(Arc::clone(self).reconcile_forever());
         Ok(())

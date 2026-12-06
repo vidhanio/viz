@@ -144,7 +144,7 @@ handlers! {
                     }
                     tx.after(move || {
                         ws.relist(thread);
-                        ws.workers.wake(thread);
+                        ws.wake(thread);
                     });
                     Ok(removed)
                 })

@@ -135,7 +135,6 @@ impl Workspace {
                     return Ok(thread);
                 }
                 let thread = store::create_thread_record(
-                    &ws.reservations,
                     tx,
                     &NewThread {
                         id: None,
@@ -159,7 +158,7 @@ impl Workspace {
                 tx.after(move || {
                     drop((turns, extracted));
                     ws.relist(thread);
-                    ws.kick(thread, true);
+                    ws.prepare(thread);
                 });
                 Ok(thread)
             })

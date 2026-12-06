@@ -299,6 +299,7 @@ pub(crate) fn read_run(
 pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) origin: Origin,
+    pub(super) steers: Option<RunId>,
     /// An entry already appended that stands in for the prompt, such as a
     /// task's result.
     pub(super) existing_entry: Option<EntryId>,
@@ -310,6 +311,7 @@ impl<'a> NewRun<'a> {
             prompt,
             origin: Origin::Prompt,
             existing_entry: None,
+            steers: None,
         }
     }
 }
@@ -317,8 +319,8 @@ impl<'a> NewRun<'a> {
 pub(super) fn enqueue(db: &Connection, thread: ThreadId, new: NewRun<'_>) -> Result<RunId, Error> {
     let id = RunId::new();
     db.prepare_cached(
-        "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+        "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry, steers)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
     )?
     .execute(params![
         id,
@@ -326,6 +328,7 @@ pub(super) fn enqueue(db: &Connection, thread: ThreadId, new: NewRun<'_>) -> Res
         new.origin.as_str(),
         store::json(new.prompt)?,
         new.existing_entry,
+        new.steers,
     ])?;
     let record = StoredThread::require(db, thread)?;
     let title = titles::enqueue(record.title, &new.prompt.display_text());
@@ -344,6 +347,10 @@ pub(super) fn enqueue(db: &Connection, thread: ThreadId, new: NewRun<'_>) -> Res
 
 pub(crate) fn active_run_from(db: &Connection, thread: ThreadId) -> Result<Option<RunId>, Error> {
     store::require_thread(db, thread)?;
+    active_run(db, thread)
+}
+
+fn active_run(db: &Connection, thread: ThreadId) -> Result<Option<RunId>, Error> {
     Ok(db
         .prepare_cached("SELECT id FROM runs WHERE thread = ?1 AND status = 'running'")?
         .query_row([thread], |row| row.get(0))
@@ -426,7 +433,7 @@ pub(super) struct Head {
 /// What an idle worker should do: the run at the head of its queue, or an
 /// orphaned running run to settle.
 pub(super) fn next(db: &Connection, thread: ThreadId) -> Result<(Claim, Option<Head>), Error> {
-    let active = active_run_from(db, thread)?;
+    let active = active_run(db, thread)?;
     let head = db
         .prepare_cached(&format!(
             "SELECT r.id, r.kind, r.prompt, r.prompt_entry
@@ -475,7 +482,10 @@ impl Head {
         workspace: &Workspace,
     ) -> Result<Option<(Claimed, super::admission::Grant)>, Error> {
         let (claim, head) = next(db, thread)?;
-        if claim != Claim::Start(self.id) || head.is_none() {
+        if claim != Claim::Start(self.id)
+            || head.is_none()
+            || super::git::thread_checkout_removing(db, thread)?
+        {
             return Ok(None);
         }
         let Some(grant) = workspace.admit_run(db, thread)? else {
@@ -626,6 +636,12 @@ pub(super) fn request_stop(db: &Connection, run: RunId) -> Result<(), Error> {
 pub(super) fn stop_requested(db: &Connection, run: RunId) -> Result<bool, Error> {
     Ok(db
         .prepare_cached("SELECT stop_requested_at IS NOT NULL FROM runs WHERE id = ?1")?
+        .query_row([run], |row| row.get(0))?)
+}
+
+pub(super) fn steer_requested(db: &Connection, run: RunId) -> Result<bool, Error> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM runs WHERE steers = ?1)")?
         .query_row([run], |row| row.get(0))?)
 }
 

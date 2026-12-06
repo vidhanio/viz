@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use viz_protocol::{Lifecycle, OptionRole, OptionValue, Standing, ThreadUpdated};
 
-use super::{super::git::Reservations, json, lifecycle, now};
+use super::{super::git, json, lifecycle, now};
 use crate::{
     acp::{Desired, Selection},
     error::Error,
@@ -404,11 +404,10 @@ pub(in crate::workspace) struct NewThread<'a> {
 }
 
 pub(in crate::workspace) fn create_thread_record(
-    reservations: &Reservations,
     db: &Connection,
     new: &NewThread<'_>,
 ) -> Result<ThreadId, Error> {
-    reservations.admit_checkout(new.checkout)?;
+    git::admit_checkout(db, new.checkout)?;
     let id = new.id.unwrap_or_else(ThreadId::new);
     db.execute(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,

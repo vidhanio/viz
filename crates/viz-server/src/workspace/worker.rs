@@ -1,26 +1,24 @@
-//! A worker owns one thread's ACP session. Its mailbox serializes configuration
-//! and checkout changes with prompting. Run controls use a coalescing watch
-//! channel so stop can interrupt an effect without waiting behind
-//! configuration.
+//! The supervisor routes commands. Each thread task owns its session and
+//! interprets committed run controls and answers while driving ACP.
 
 use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
 use tokio::{
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{OptionValue, RunId, ThreadId};
+use viz_acp::{ClientRequest, TerminalAccess};
+use viz_protocol::{HarnessRequestId, OptionValue, RunId, RunStatus, ThreadId};
 
 use super::{
-    Workspace, admission, runs,
+    Workspace, admission, git,
+    requests::Replies,
+    runs,
     sessions::{self, SessionSlot},
     store::{self, PreparedEntry},
     worktree::Placement,
@@ -31,86 +29,13 @@ use crate::{
     workspace::decisions::runs::{Claim, Settlement},
 };
 
-const MAX_RETRY: Duration = Duration::from_mins(1);
-
-#[derive(Default)]
-pub(super) struct Workers(Mutex<HashMap<ThreadId, Arc<Driver>>>);
-
-impl Workers {
-    pub(super) fn get(&self, thread: ThreadId) -> Option<Arc<Driver>> {
-        self.0
-            .lock()
-            .expect("workspace lock poisoned")
-            .get(&thread)
-            .cloned()
-    }
-
-    /// Asks every worker to look at its queue again.
-    pub(super) fn wake_all(&self) {
-        for driver in self.0.lock().expect("workspace lock poisoned").values() {
-            driver.wake(false);
-        }
-    }
-
-    /// Asks one thread's worker to look at its queue again.
-    pub(super) fn wake(&self, thread: ThreadId) {
-        if let Some(driver) = self.get(thread) {
-            driver.wake(false);
-        }
-    }
-
-    pub(super) fn remove(&self, thread: ThreadId) -> Option<Arc<Driver>> {
-        self.0
-            .lock()
-            .expect("workspace lock poisoned")
-            .remove(&thread)
-    }
-}
-
-pub(super) struct Driver {
-    pub(super) lifetime: CancellationToken,
-    pub(super) queued: Notify,
-    prepare: AtomicBool,
-    inbox: mpsc::UnboundedSender<Request>,
-    active: watch::Sender<Option<Active>>,
-    done: watch::Receiver<()>,
-}
-
-struct Worker {
-    inbox: mpsc::UnboundedReceiver<Request>,
-    slot: SessionSlot,
-    /// Drops only after the slot, acknowledging that the process was released.
-    _done: watch::Sender<()>,
-}
-
-/// When to repeat a step that failed: after one second, then twice as long
-/// each time.
-#[derive(Default)]
-struct Retry {
-    at: Option<Instant>,
-    delay: Duration,
-}
-
-impl Retry {
-    fn schedule(&mut self) {
-        self.delay = (self.delay * 2).clamp(Duration::from_secs(1), MAX_RETRY);
-        self.at = Some(Instant::now() + self.delay);
-    }
-
-    async fn due(&mut self) {
-        match self.at {
-            Some(at) => sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-        self.at = None;
-    }
-}
-
-enum Request {
+pub(super) enum ThreadMsg {
+    Wake,
+    Prepare,
     Configure {
         option: String,
         value: OptionValue,
-        reply: oneshot::Sender<Result<(), Error>>,
+        reply: Option<oneshot::Sender<Result<(), Error>>>,
     },
     Rebind {
         before: Box<store::Binding>,
@@ -118,217 +43,244 @@ enum Request {
         reply: oneshot::Sender<Result<(), Error>>,
     },
     Title(String),
-    /// Archive or unarchive the saved session once the worker has released
-    /// it, so only one process ever has the session open.
     Housekeep(Box<store::Binding>, Housekeeping),
+    Close(oneshot::Sender<()>),
 }
 
-#[derive(Clone, Copy)]
-struct Active {
-    run: RunId,
-    intent: Intent,
+type Inbox = mpsc::UnboundedReceiver<ThreadMsg>;
+type Sender = mpsc::UnboundedSender<ThreadMsg>;
+
+pub(super) enum SupervisorMsg {
+    Forward(ThreadId, ThreadMsg),
+    Exited(ThreadId, Inbox, Option<oneshot::Sender<()>>),
+    Shutdown,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Intent {
-    Continue,
-    Steer,
-    Stop,
+pub(super) struct ThreadInbox {
+    inbox: Inbox,
+    events: mpsc::Receiver<ClientRequest>,
+    deferred: VecDeque<ThreadMsg>,
+    closed: Option<oneshot::Sender<()>>,
+    lifetime: CancellationToken,
 }
 
 pub(super) struct Turn {
     pub(super) run: RunId,
     pub(super) cancel: CancellationToken,
     pub(super) steer: CancellationToken,
+    pub(super) unresolved: Vec<HarnessRequestId>,
 }
 
-impl Driver {
-    fn new(lifetime: CancellationToken) -> (Self, Worker) {
-        let (send, inbox) = mpsc::unbounded_channel();
-        let (closed, done) = watch::channel(());
-        (
-            Self {
-                lifetime,
-                queued: Notify::new(),
-                prepare: AtomicBool::new(false),
-                inbox: send,
-                active: watch::Sender::new(None),
-                done,
-            },
-            Worker {
-                inbox,
-                slot: SessionSlot::default(),
-                _done: closed,
-            },
-        )
-    }
-
-    fn wake(&self, prepare: bool) {
-        if prepare {
-            self.prepare.store(true, Ordering::Relaxed);
-        }
-        self.queued.notify_one();
-    }
-
-    /// The run under way, if any.
-    pub(super) fn active_run(&self) -> Option<RunId> {
-        self.active.borrow().map(|active| active.run)
-    }
-
-    pub(super) fn is_current(&self, run: RunId) -> bool {
-        self.active.borrow().is_some_and(|active| active.run == run)
-    }
-
-    pub(super) fn signal(&self, run: RunId, intent: Intent) {
-        self.active.send_if_modified(|active| {
-            let Some(active) = active.as_mut().filter(|active| active.run == run) else {
-                return false;
-            };
-            if active.intent == Intent::Stop || active.intent == intent {
-                return false;
-            }
-            active.intent = intent;
-            true
-        });
-    }
-
-    pub(super) fn stopping(&self, run: RunId) -> bool {
-        self.lifetime.is_cancelled()
-            || self
-                .active
-                .borrow()
-                .is_some_and(|active| active.run == run && active.intent == Intent::Stop)
-    }
-
-    /// Call under the write lease immediately after committing the claim.
-    pub(super) fn begin(&self, run: RunId) -> Turn {
-        self.active.send_replace(Some(Active {
+impl Turn {
+    pub(super) fn new(run: RunId, lifetime: &CancellationToken) -> Self {
+        Self {
             run,
-            intent: Intent::Continue,
-        }));
-        Turn {
-            run,
-            cancel: self.lifetime.child_token(),
+            cancel: lifetime.child_token(),
             steer: CancellationToken::new(),
+            unresolved: Vec::new(),
         }
     }
+}
 
-    pub(super) fn end(&self) {
-        self.active.send_replace(None);
+impl ThreadInbox {
+    fn close(&mut self, reply: oneshot::Sender<()>) {
+        self.lifetime.cancel();
+        self.closed = Some(reply);
     }
 
-    /// Translate the worker intent into the ACP adapter's cancellation handles.
-    pub(super) async fn interpret<T>(&self, turn: &Turn, effect: impl Future<Output = T>) -> T {
-        let mut signals = self.active.subscribe();
+    /// Drive the ACP effect in the same task that owns its reply channels.
+    /// Read once before starting the effect and again for every committed wake.
+    pub(super) async fn drive<T>(
+        &mut self,
+        ws: &Workspace,
+        thread: ThreadId,
+        turn: Option<&Turn>,
+        effect: impl Future<Output = T>,
+    ) -> (T, Vec<HarnessRequestId>) {
+        let mut replies = Replies::default();
+        let mut wake = turn.is_some();
         tokio::pin!(effect);
         loop {
-            let active = *signals.borrow_and_update();
-            if let Some(active) = active {
-                match active.intent {
-                    Intent::Continue => {}
-                    Intent::Steer => turn.steer.cancel(),
-                    Intent::Stop => turn.cancel.cancel(),
-                }
+            if std::mem::take(&mut wake)
+                && let Some(turn) = turn
+                && let Err(error) = Self::apply_controls(ws, thread, turn, &mut replies).await
+            {
+                tracing::error!(%thread, error = %viz_rpc::Report(&error), "applying thread effects");
+                turn.cancel.cancel();
             }
             tokio::select! {
                 biased;
-                _ = signals.changed() => {},
-                result = &mut effect => return result,
+                message = self.inbox.recv(), if !self.lifetime.is_cancelled() => {
+                    match message {
+                        Some(ThreadMsg::Wake) => wake = true,
+                        Some(ThreadMsg::Close(reply)) => self.close(reply),
+                        Some(mut message) => {
+                            // The claim can commit before an idle configuration
+                            // reaches this task. Let this caller answer the turn.
+                            if turn.is_some() && let ThreadMsg::Configure { reply, .. } = &mut message
+                                && let Some(reply) = reply.take()
+                            {
+                                let _ = reply.send(Ok(()));
+                            }
+                            self.deferred.push_back(message);
+                        }
+                        None => self.lifetime.cancel(),
+                    }
+                }
+                result = &mut effect => {
+                    return (result, replies.into_ids());
+                }
+                Some(request) = self.events.recv() => {
+                    if let Some(turn) = turn
+                        && !turn.cancel.is_cancelled() && !turn.steer.is_cancelled()
+                        && !request.reply.is_closed()
+                    {
+                        match ws.admit_request(thread, turn.run, request.body).await {
+                            Ok(Some(id)) => replies.insert(id, request.reply),
+                            Ok(None) => {}
+                            Err(error) => tracing::error!(%thread, error = %viz_rpc::Report(&error), "recording a harness request"),
+                        }
+                    }
+                }
+                id = replies.closed() => {
+                    if let Err(error) = replies.withdraw(ws, thread, id).await {
+                        tracing::error!(%thread, error = %viz_rpc::Report(&error), "withdrawing a harness request");
+                    }
+                }
             }
         }
     }
 
-    async fn request(
-        &self,
-        make: impl FnOnce(oneshot::Sender<Result<(), Error>>) -> Request,
+    async fn apply_controls(
+        ws: &Workspace,
+        thread: ThreadId,
+        turn: &Turn,
+        replies: &mut Replies,
     ) -> Result<(), Error> {
-        let (reply, result) = oneshot::channel();
-        self.inbox.send(make(reply)).map_err(|_| worker_closed())?;
-        result.await.map_err(|_| worker_closed())?
+        let run = turn.run;
+        let (stop, steer) = ws
+            .db
+            .read(move |db| {
+                let running = runs::status(db, thread, run)? == Some(RunStatus::Running);
+                Ok((
+                    !running || runs::stop_requested(db, run)?,
+                    running && runs::steer_requested(db, run)?,
+                ))
+            })
+            .await?;
+        replies.deliver(ws, thread).await?;
+        if stop {
+            turn.cancel.cancel();
+        } else if steer {
+            turn.steer.cancel();
+        }
+        Ok(())
     }
 
-    pub(super) async fn rebind(
-        &self,
-        before: store::Binding,
-        after: Placement,
-    ) -> Result<(), Error> {
-        self.request(move |reply| Request::Rebind {
-            before: Box::new(before),
-            after,
-            reply,
-        })
-        .await
-    }
-
-    /// Names the open session after the user's title once the worker is free.
-    pub(super) fn title(&self, title: String) {
-        let _ = self.inbox.send(Request::Title(title));
-    }
-
-    /// Applies `command` to the saved session once the worker is free.
-    pub(super) fn housekeep(&self, binding: store::Binding, command: Housekeeping) {
-        let _ = self
-            .inbox
-            .send(Request::Housekeep(Box::new(binding), command));
-    }
-
-    pub(super) async fn close(&self) {
-        self.lifetime.cancel();
-        let _ = self.done.clone().changed().await;
+    pub(super) const fn lifetime(&self) -> &CancellationToken {
+        &self.lifetime
     }
 }
 
-fn worker_closed() -> Error {
+pub(super) fn wake(supervisor: &mpsc::UnboundedSender<SupervisorMsg>, thread: ThreadId) {
+    let _ = supervisor.send(SupervisorMsg::Forward(thread, ThreadMsg::Wake));
+}
+
+pub(super) fn worker_closed() -> Error {
     Error::unavailable("thread worker stopped")
 }
 
 impl Workspace {
-    /// The caller holds the workspace write lease while resolving a thread so
-    /// deletion cannot race insertion of its driver.
-    pub(super) fn driver(self: &Arc<Self>, thread: ThreadId) -> Result<Arc<Driver>, Error> {
-        let mut workers = self.workers.0.lock().expect("workspace lock poisoned");
-        if self.closing.is_cancelled() {
-            return Err(worker_closed());
-        }
-        Ok(Arc::clone(workers.entry(thread).or_insert_with(|| {
-            let (driver, worker) = Driver::new(self.closing.child_token());
-            let driver = Arc::new(driver);
-            let workspace = Arc::clone(self);
-            let handle = Arc::clone(&driver);
-            self.jobs.spawn_on(
-                async move { workspace.worker(thread, &handle, worker).await },
-                &self.runtime,
-            );
-            driver
-        })))
+    pub(super) fn wake(&self, thread: ThreadId) {
+        wake(&self.supervisor, thread);
     }
 
-    pub(super) fn kick(self: &Arc<Self>, thread: ThreadId, prepare: bool) {
-        if let Ok(driver) = self.driver(thread) {
-            driver.wake(prepare);
+    pub(super) fn prepare(&self, thread: ThreadId) {
+        self.post(thread, ThreadMsg::Prepare);
+    }
+
+    pub(super) fn post(&self, thread: ThreadId, message: ThreadMsg) {
+        let _ = self
+            .supervisor
+            .send(SupervisorMsg::Forward(thread, message));
+    }
+
+    pub(super) async fn supervise(
+        workspace: Weak<Self>,
+        mut inbox: mpsc::UnboundedReceiver<SupervisorMsg>,
+    ) {
+        let mut tasks = HashMap::<ThreadId, Sender>::new();
+        while let Some(message) = inbox.recv().await {
+            let Some(ws) = workspace.upgrade() else { break };
+            match message {
+                SupervisorMsg::Shutdown => break,
+                SupervisorMsg::Forward(thread, message) if !ws.closing.is_cancelled() => {
+                    let message = match tasks.get(&thread) {
+                        Some(sender) => match sender.send(message) {
+                            Ok(()) => continue,
+                            Err(error) => error.0,
+                        },
+                        None => message,
+                    };
+                    if let ThreadMsg::Close(reply) = message {
+                        let _ = reply.send(());
+                    } else {
+                        let (send, inbox) = mpsc::unbounded_channel();
+                        send.send(message).expect("new thread mailbox");
+                        tasks.insert(thread, send);
+                        ws.spawn_thread(thread, inbox);
+                    }
+                }
+                SupervisorMsg::Forward(..) => {}
+                SupervisorMsg::Exited(thread, inbox, closed) => {
+                    // The supervisor alone can send here. The returned mailbox
+                    // preserves messages sent between the idle decision and
+                    // exit.
+                    if inbox.is_empty() || ws.closing.is_cancelled() {
+                        tasks.remove(&thread);
+                    } else {
+                        ws.spawn_thread(thread, inbox);
+                    }
+                    if let Some(reply) = closed {
+                        let _ = reply.send(());
+                    }
+                }
+            }
         }
+    }
+
+    fn spawn_thread(self: &Arc<Self>, thread: ThreadId, inbox: Inbox) {
+        let ws = Arc::clone(self);
+        self.jobs.spawn(async move {
+            let (requests, events) = mpsc::channel(32);
+            let slot = SessionSlot::new(viz_acp::ClientEvents {
+                requests: Some(requests),
+                terminals: TerminalAccess::Local,
+            });
+            let mailbox = ThreadInbox {
+                inbox,
+                events,
+                deferred: VecDeque::new(),
+                closed: None,
+                lifetime: ws.closing.child_token(),
+            };
+            let mailbox = ws.thread_task(thread, slot, mailbox).await;
+            let _ =
+                ws.supervisor
+                    .send(SupervisorMsg::Exited(thread, mailbox.inbox, mailbox.closed));
+        });
     }
 
     pub(crate) async fn shutdown(&self) {
-        {
-            let _workers = self.workers.0.lock().expect("workspace lock poisoned");
-            self.closing.cancel();
-            self.jobs.close();
-        }
+        self.closing.cancel();
+        let _ = self.supervisor.send(SupervisorMsg::Shutdown);
+        self.jobs.close();
         self.harness_processes.shutdown().await;
         self.jobs.wait().await;
-        self.workers
-            .0
-            .lock()
-            .expect("workspace lock poisoned")
-            .clear();
         self.db.shutdown().await;
     }
 
-    /// Applies an option at once when the worker is free. A turn under way
-    /// holds the session, so a request made during a turn is saved before
-    /// entering the worker's mailbox. A caller overtaken by a turn can return
-    /// once the request is queued, which lets it answer that turn's requests.
+    /// Save active-turn settings without waiting on the turn they configure.
     pub(super) async fn configure(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -337,8 +289,7 @@ impl Workspace {
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
         let (reply, result) = oneshot::channel();
-        let (driver, deferred) = self
-            .db
+        self.db
             .write(move |tx| {
                 let options = store::StoredThread::require(tx, thread)?
                     .saved_session()
@@ -350,257 +301,318 @@ impl Workspace {
                 {
                     return Err(Error::invalid(format!("invalid value for option {option}")));
                 }
-                let driver = ws.driver(thread)?;
-                let deferred = if driver.active_run().is_some() {
-                    let relist = sessions::defer_option(tx, thread, &option, value.clone())?;
-                    tx.after(move || ws.session_changed(thread, relist));
-                    true
+                let deferred = if runs::active_run_from(tx, thread)?.is_some() {
+                    Some(sessions::defer_option(tx, thread, &option, value.clone())?)
                 } else {
-                    false
+                    None
                 };
-                driver
-                    .inbox
-                    .send(Request::Configure {
-                        option,
-                        value,
-                        reply,
-                    })
-                    .map_err(|_| worker_closed())?;
-                Ok((driver, deferred))
+                tx.after(move || {
+                    let reply = if let Some(relist) = deferred {
+                        ws.session_changed(thread, relist);
+                        let _ = reply.send(Ok(()));
+                        None
+                    } else {
+                        Some(reply)
+                    };
+                    ws.post(
+                        thread,
+                        ThreadMsg::Configure {
+                            option,
+                            value,
+                            reply,
+                        },
+                    );
+                });
+                Ok(())
             })
             .await?;
-        if deferred {
-            return Ok(());
-        }
-        let mut active = driver.active.subscribe();
-        tokio::select! {
-            biased;
-            result = result => result.map_err(|_| worker_closed())?,
-            true = async { active.wait_for(Option::is_some).await.is_ok() } => Ok(()),
-        }
+        result.await.map_err(|_| worker_closed())?
     }
 
-    async fn worker(self: &Arc<Self>, thread: ThreadId, driver: &Arc<Driver>, mut worker: Worker) {
+    async fn thread_task(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        mut slot: SessionSlot,
+        mut mailbox: ThreadInbox,
+    ) -> ThreadInbox {
         let mut ready = false;
+        let mut prepare = false;
         let mut retry = Retry::default();
         loop {
-            tokio::select! {
+            let message = tokio::select! {
                 biased;
-                () = driver.lifetime.cancelled() => break,
-                request = worker.inbox.recv() => {
-                    if let Some(request) = request {
-                        if let Some(session) = &worker.slot.current
-                            && !session.is_alive()
-                        {
-                            session.disconnect().await;
-                            if let Err(error) = self.continue_idle(thread, driver, session).await {
-                                tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving idle ACP output");
-                            } else {
-                                worker.slot.close().await;
-                            }
-                        }
-                        self.handle_request(thread, driver, &mut worker.slot, request).await;
-                    } else {
-                        break;
-                    }
-                }
-                changed = worker.slot.changed() => {
+                () = mailbox.lifetime.cancelled() => break,
+                message = async { mailbox.deferred.pop_front() },
+                    if !mailbox.deferred.is_empty() => message,
+                message = mailbox.inbox.recv() => message,
+                Some(_) = mailbox.events.recv() => continue,
+                changed = slot.changed() => {
                     if changed {
-                        if let Err(error) = self.refresh_session(thread, &worker.slot).await {
-                            tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving ACP session update");
+                        if let Err(error) = self.refresh_session(thread, &slot).await {
+                            tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving ACP session update");
                         }
                         ready = true;
                     }
+                    continue;
                 }
-                () = driver.queued.notified() => ready = true,
                 () = std::future::ready(()), if ready => {
-                    let prepare = driver.prepare.swap(false, Ordering::Relaxed);
-                    ready = match self
-                        .step(thread, driver, &mut worker.slot, prepare)
-                        .await
-                    {
+                    match self.step(thread, &mut mailbox, &mut slot, prepare).await {
                         Ok(more) => {
                             retry = Retry::default();
-                            more
+                            ready = more;
+                            prepare = false;
                         }
                         Err(error) => {
-                            tracing::error!(%thread, error = &error as &dyn std::error::Error, "ACP scheduler failed");
-                            if prepare {
-                                driver.prepare.store(true, Ordering::Relaxed);
-                            }
+                            tracing::error!(%thread, error = %viz_rpc::Report(&error), "ACP scheduler failed");
                             retry.schedule();
-                            false
+                            ready = false;
                         }
-                    };
+                    }
+                    continue;
                 }
-                () = retry.due() => ready = true,
+                () = retry.due() => {
+                    ready = true;
+                    continue;
+                }
+                () = std::future::ready(()), if slot.current.is_none() && retry.at.is_none() => break,
+            };
+            match message {
+                Some(ThreadMsg::Wake) => ready = true,
+                Some(ThreadMsg::Prepare) => {
+                    ready = true;
+                    prepare = true;
+                }
+                Some(ThreadMsg::Close(reply)) => mailbox.close(reply),
+                Some(message) => {
+                    if let Some(session) = &slot.current
+                        && !session.is_alive()
+                    {
+                        session.disconnect().await;
+                        if let Err(error) = self.continue_idle(thread, &mut mailbox, session).await
+                        {
+                            tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
+                        } else {
+                            slot.close().await;
+                        }
+                    }
+                    if !mailbox.lifetime.is_cancelled() {
+                        prepare |= self
+                            .handle_thread_message(thread, &mut mailbox, &mut slot, message)
+                            .await;
+                        ready = true;
+                    }
+                }
+                None => break,
             }
         }
-        worker.slot.close().await;
+        slot.close().await;
+        mailbox
     }
 
-    async fn handle_request(
+    async fn handle_thread_message(
         self: &Arc<Self>,
         thread: ThreadId,
-        driver: &Arc<Driver>,
+        mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
-        request: Request,
-    ) {
-        match request {
-            Request::Configure {
+        message: ThreadMsg,
+    ) -> bool {
+        match message {
+            ThreadMsg::Configure {
                 option,
                 value,
                 reply,
             } => {
-                let result = self
-                    .configure_session(thread, slot, &driver.lifetime, &option, value)
+                let lifetime = mailbox.lifetime.clone();
+                let (result, _) = mailbox
+                    .drive(
+                        self,
+                        thread,
+                        None,
+                        Box::pin(self.configure_session(thread, slot, &lifetime, &option, value)),
+                    )
                     .await;
-                if let Err(error) = &result
-                    && reply.is_closed()
-                {
-                    tracing::warn!(
-                        %thread,
-                        %option,
-                        error = %viz_rpc::Report(error),
-                        "applying a deferred option"
-                    );
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                } else if let Err(error) = result {
+                    tracing::warn!(%thread, %option, error = %viz_rpc::Report(&error), "applying a deferred option");
                 }
-                if result.is_ok() {
-                    driver.wake(false);
-                }
-                let _ = reply.send(result);
             }
-            Request::Rebind {
+            ThreadMsg::Rebind {
                 before,
                 after,
                 reply,
             } => {
                 if !reply.is_closed() {
                     let result = self.apply_checkout(thread, &before, &after).await;
-                    if result.is_ok() {
+                    let changed = result.is_ok();
+                    if changed {
                         slot.close().await;
-                        driver.wake(true);
                     }
                     let _ = reply.send(result);
+                    return changed;
                 }
             }
-            Request::Title(title) => self.title_session(thread, slot, &title).await,
-            Request::Housekeep(binding, command) => {
+            ThreadMsg::Title(title) => {
+                mailbox
+                    .drive(self, thread, None, self.title_session(thread, slot, &title))
+                    .await;
+            }
+            ThreadMsg::Housekeep(binding, command) => {
                 if let Some(session) = &slot.current
-                    && let Err(error) = self.continue_idle(thread, driver, session).await
+                    && let Err(error) = self.continue_idle(thread, mailbox, session).await
                 {
-                    tracing::error!(%thread, error = &error as &dyn std::error::Error, "saving idle ACP output");
+                    tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
                 }
                 slot.close().await;
                 self.housekeep_now(&binding, command).await;
             }
+            ThreadMsg::Wake | ThreadMsg::Prepare | ThreadMsg::Close(_) => {
+                unreachable!("handled by thread loop")
+            }
         }
+        false
     }
 
     async fn step(
         self: &Arc<Self>,
         thread: ThreadId,
-        driver: &Arc<Driver>,
+        mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
         prepare: bool,
     ) -> Result<bool, Error> {
-        if let Some(session) = slot.current.as_ref() {
+        if let Some(session) = &slot.current {
             if !session.is_alive() {
                 session.disconnect().await;
             }
-            self.continue_idle(thread, driver, session).await?;
+            self.continue_idle(thread, mailbox, session).await?;
             if !session.is_alive() {
                 slot.close().await;
             }
         }
+        if mailbox.lifetime.is_cancelled() {
+            return Ok(false);
+        }
         let (claim, head) = self.db.read(move |db| runs::next(db, thread)).await?;
         if let Claim::Orphan(run) = claim {
-            // No worker is on it: its settlement failed earlier.
-            // Settle it and release its quota before claiming another run.
             let ws = Arc::clone(self);
             self.db
                 .write(move |tx| {
-                    runs::settle_simple(tx, thread, run, Settlement::orphaned(), false)?;
-                    let waiters = admission::released(tx, run)?;
-                    tx.after(move || {
-                        ws.settled(thread);
-                        for waiter in waiters {
-                            ws.workers.wake(waiter);
-                        }
-                    });
+                    if runs::status(tx, thread, run)? == Some(RunStatus::Running) {
+                        runs::settle_simple(tx, thread, run, Settlement::orphaned(), false)?;
+                        let waiters = admission::released(tx, run)?;
+                        tx.after(move || {
+                            ws.settled(thread);
+                            for waiter in waiters {
+                                ws.wake(waiter);
+                            }
+                        });
+                    }
                     Ok(())
                 })
                 .await?;
             return Ok(true);
         }
-        let has_head = head.is_some();
-        let claim = if let Some(head) = head {
-            let root = self.turn_root(thread).await?;
-            let staged = match head.start_entry() {
-                Some(data) => Some(PreparedEntry::stage(&self.blobs, data).await?),
-                None => None,
-            };
-            let writer = Arc::clone(driver);
-            let reservations = Arc::clone(&self.reservations);
-            let ws = Arc::clone(self);
-            let claimed = self
-                .db
-                .write(move |tx| {
-                    if writer.lifetime.is_cancelled() {
-                        return Ok(None);
-                    }
-                    let Some(occupancy) = reservations.occupy(root.as_deref()) else {
-                        return Ok(None);
-                    };
-                    let previous_group = admission::waiting_group(tx, thread)?;
-                    let started = head.start(tx, thread, staged.as_ref(), &ws)?;
-                    if let Some(group) = previous_group
-                        && admission::waiting_group(tx, thread)?.as_ref() != Some(&group)
-                    {
-                        ws.wake_quota(tx, &group)?;
-                    }
-                    let Some((claim, grant)) = started else {
-                        return Ok(None);
-                    };
-                    if let Some(group) = grant.group() {
-                        ws.wake_quota(tx, group)?;
-                    }
-                    // Begun under the write lease, so a stop committed after
-                    // this claim finds the turn to signal.
-                    let turn = writer.begin(claim.id);
-                    tx.after(move || {
-                        drop(staged);
-                        ws.changed(Some(thread));
-                    });
-                    Ok(Some((claim, turn, occupancy)))
-                })
-                .await;
-            if claimed.is_err() {
-                driver.end();
+        if let Some(head) = head {
+            let claim = self.claim_head(thread, head, &mailbox.lifetime).await?;
+            if let Some(claim) = claim {
+                let mut turn = Turn::new(claim.id, &mailbox.lifetime);
+                let (result, unresolved) = mailbox
+                    .drive(
+                        self,
+                        thread,
+                        Some(&turn),
+                        Box::pin(self.prompt(thread, slot, claim, &turn)),
+                    )
+                    .await;
+                turn.unresolved = unresolved;
+                if let Err(error) = self.finish(thread, &turn, result).await {
+                    self.abandon(thread, turn.run, &error).await;
+                    return Err(error);
+                }
+                return Ok(true);
             }
-            claimed?
-        } else {
-            None
-        };
-        if let Some((claim, turn, _occupancy)) = claim {
-            let result = driver
-                .interpret(&turn, Box::pin(self.prompt(thread, slot, claim, &turn)))
-                .await;
-            if let Err(error) = self.finish(thread, driver, &turn, result).await {
-                self.abandon(thread, driver, turn.run, &error).await;
-                return Err(error);
-            }
-            return Ok(true);
-        }
-        // A queued head that did not claim a slot must wait; only a thread
-        // with no queued head may prepare a session.
-        if has_head || !prepare {
             return Ok(false);
         }
-        // `session` records and logs setup failures before returning them. The
-        // background preparation reports the failure through thread state; it
-        // does not retry setup behind the user's back.
-        let _ = self.session(thread, slot, &driver.lifetime).await;
-        Ok(true)
+        if prepare
+            && self
+                .db
+                .read(move |db| {
+                    Ok(store::thread_exists(db, thread)?
+                        && !git::thread_checkout_removing(db, thread)?)
+                })
+                .await?
+        {
+            let lifetime = mailbox.lifetime.clone();
+            let _ = mailbox
+                .drive(
+                    self,
+                    thread,
+                    None,
+                    Box::pin(self.session(thread, slot, &lifetime)),
+                )
+                .await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn claim_head(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        head: runs::Head,
+        lifetime: &CancellationToken,
+    ) -> Result<Option<runs::Claimed>, Error> {
+        let staged = match head.start_entry() {
+            Some(data) => Some(PreparedEntry::stage(&self.blobs, data).await?),
+            None => None,
+        };
+        let lifetime = lifetime.clone();
+        let ws = Arc::clone(self);
+        self.db
+            .write(move |tx| {
+                if lifetime.is_cancelled() {
+                    return Ok(None);
+                }
+                let previous_group = admission::waiting_group(tx, thread)?;
+                let started = head.start(tx, thread, staged.as_ref(), &ws)?;
+                if let Some(group) = previous_group
+                    && admission::waiting_group(tx, thread)?.as_ref() != Some(&group)
+                {
+                    ws.wake_quota(tx, &group)?;
+                }
+                let Some((claim, grant)) = started else {
+                    return Ok(None);
+                };
+                if let Some(group) = grant.group() {
+                    ws.wake_quota(tx, group)?;
+                }
+                tx.after(move || {
+                    drop(staged);
+                    ws.changed(Some(thread));
+                });
+                Ok(Some(claim))
+            })
+            .await
+    }
+}
+
+#[derive(Default)]
+struct Retry {
+    at: Option<Instant>,
+    delay: Duration,
+}
+
+impl Retry {
+    fn schedule(&mut self) {
+        self.delay = (self.delay * 2).clamp(Duration::from_secs(1), Duration::from_mins(1));
+        self.at = Some(Instant::now() + self.delay);
+    }
+
+    async fn due(&mut self) {
+        match self.at {
+            Some(at) => sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+        self.at = None;
     }
 }

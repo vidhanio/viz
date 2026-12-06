@@ -10,7 +10,7 @@
 //!   `threads.cwd` or a registered `projects.path`.
 //!
 //! Managed worktrees are removed only for explicit deletion intents recorded
-//! in `worktree_releases` and only while Git permits clean removal.
+//! in `worktree_removals`.
 //!
 //! [`ResourceLeases`] protects in-flight creations (blobs being written or
 //! staged, and scratch directories prepared outside the database) so
@@ -24,11 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 use tokio::sync::{RwLock, RwLockReadGuard};
 use viz_protocol::ThreadId;
 
-use super::{Workspace, db::Database, store, worktree};
+use super::{Workspace, db::Database, store};
 use crate::error::Error;
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
@@ -293,15 +293,8 @@ impl Workspace {
         }
     }
 
-    /// Runs every periodic cleanup: released worktrees, unreferenced blobs, and
-    /// orphaned attachment and scratch directories.
+    /// Collects unreferenced blobs and orphaned directories.
     pub(super) async fn reconcile_periodic(&self) {
-        if let Err(error) = self.release_worktrees().await {
-            tracing::warn!(
-                error = &error as &dyn std::error::Error,
-                "releasing deleted thread worktrees"
-            );
-        }
         if !self.identity.matches(self.state.database()) {
             tracing::error!(
                 database = %self.state.database().display(),
@@ -351,81 +344,6 @@ impl Workspace {
         .await
         .map_err(Error::worker("blob collector"))?
         .map_err(Error::from)
-    }
-
-    /// Resumes explicit worktree removals left pending by interruption.
-    pub(super) async fn release_worktrees(&self) -> Result<(), Error> {
-        let paths = self
-            .db
-            .read(|db| {
-                Ok(db
-                    .prepare("SELECT path FROM worktree_releases")?
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
-            })
-            .await?;
-        for path in paths {
-            let reservations = Arc::clone(&self.reservations);
-            let workers = Arc::clone(&self.workers);
-            let unused = path.clone();
-            let reservation = self
-                .db
-                .write(move |tx| {
-                    match Self::require_unused(tx, &unused, None) {
-                        Ok(()) => {}
-                        Err(Error::Placement(
-                            crate::workspace::decisions::placement::Rejection::InUse { .. },
-                        )) => {
-                            tx.execute("DELETE FROM worktree_releases WHERE path = ?1", [&unused])?;
-                            return Ok(None);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    Ok(Some(reservations.reserve(&workers, Path::new(&unused))?))
-                })
-                .await;
-            match reservation {
-                Ok(Some(_reservation)) => {
-                    if let Err(error) = self.remove_released_worktree(&path).await {
-                        tracing::warn!(%path, error = &error as &dyn std::error::Error, "removing a deleted thread's worktree");
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(%path, error = &error as &dyn std::error::Error, "reserving a worktree for cleanup");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes an explicitly released worktree while the caller holds its
-    /// exclusive reservation. An already absent checkout completes the intent.
-    pub(super) async fn remove_released_worktree(&self, path: &str) -> Result<(), Error> {
-        let path = path.to_owned();
-        let read = path.clone();
-        let token = self
-            .db
-            .read(move |db| {
-                Ok(db
-                    .query_row(
-                        "SELECT token FROM worktree_releases WHERE path = ?1",
-                        [read],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?)
-            })
-            .await?;
-        let Some(token) = token else {
-            return Ok(());
-        };
-        worktree::remove_released(&self.worktrees, &path, &token).await?;
-        self.db
-            .write(move |tx| {
-                tx.execute("DELETE FROM worktree_releases WHERE path = ?1", [path])?;
-                Ok(())
-            })
-            .await
     }
 
     /// Reconciles `attachments/<thread>` and `scratch/<dir>` against SQLite.

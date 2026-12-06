@@ -4,17 +4,18 @@
 use std::{path::Path, sync::Arc};
 
 use rusqlite::params;
+use tokio::sync::oneshot;
 use viz_protocol::{
-    CancelDelivery, CancelledDelivery, LaunchThread, Launched, Patch, Prompt, RunId, SendInput,
-    Sent, StopScope, StopThread, Stopped, ThreadId, ThreadUpdated, UpdateThread, Withdrawal,
+    CancelDelivery, CancelledDelivery, LaunchThread, Launched, Patch, Prompt, SendInput, Sent,
+    StopScope, StopThread, Stopped, ThreadId, ThreadUpdated, UpdateThread, Withdrawal,
 };
 
 use super::{
-    Workspace, attachments, delegations, receipts,
+    Workspace, attachments, delegations, git, receipts,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
-    worker::Intent,
+    worker::{ThreadMsg, worker_closed},
     worktree::{self, Placement},
 };
 use crate::{
@@ -236,7 +237,6 @@ impl Workspace {
                     ..SavedSession::default()
                 };
                 let thread = store::create_thread_record(
-                    &ws.reservations,
                     tx,
                     &NewThread {
                         id: args.child,
@@ -273,7 +273,11 @@ impl Workspace {
                 }
                 tx.after(move || {
                     ws.relist(thread);
-                    ws.kick(thread, run.is_none());
+                    if run.is_none() {
+                        ws.prepare(thread);
+                    } else {
+                        ws.wake(thread);
+                    }
                 });
                 Ok((launched, true))
             })
@@ -313,6 +317,7 @@ impl Workspace {
                     thread,
                     NewRun {
                         origin,
+                        steers: steer,
                         ..NewRun::new(prompt)
                     },
                 )?;
@@ -321,26 +326,19 @@ impl Workspace {
                     submission.record(tx, thread, &sent)?;
                 }
                 if let Some(active) = steer {
+                    tx.execute(
+                        "UPDATE runs SET steers = ?2 WHERE id = ?1",
+                        params![run, active],
+                    )?;
                     store::withdraw_pending(tx, Some(active), Withdrawal::Steered)?;
                 }
                 tx.after(move || {
-                    if let Some(active) = steer {
-                        ws.steer_active(thread, active);
-                    }
                     ws.relist(thread);
-                    ws.kick(thread, false);
+                    ws.wake(thread);
                 });
                 Ok(sent)
             })
             .await
-    }
-
-    /// Call after committing the withdrawal of the run's pending requests.
-    pub(super) fn steer_active(&self, thread: ThreadId, active: RunId) {
-        self.requests.release_run(active);
-        if let Some(driver) = self.workers.get(thread) {
-            driver.signal(active, Intent::Steer);
-        }
     }
 
     /// Fences a delivery before reporting it absent, or stops the child if
@@ -475,12 +473,7 @@ impl Workspace {
                 let delegations =
                     scope == StopScope::All && delegations::stop_delegations_of(tx, thread)?;
                 tx.after(move || {
-                    if let Some(active) = active {
-                        ws.requests.release_run(active);
-                        if let Some(driver) = ws.workers.get(thread) {
-                            driver.signal(active, Intent::Stop);
-                        }
-                    }
+                    ws.wake(thread);
                     if delegations {
                         ws.delegations.notify_one();
                     }
@@ -499,7 +492,7 @@ impl Workspace {
         self.db
             .write(move |tx| {
                 store::require_thread(tx, thread)?;
-                tx.after(move || ws.kick(thread, true));
+                tx.after(move || ws.prepare(thread));
                 Ok(())
             })
             .await
@@ -513,7 +506,7 @@ impl Workspace {
                 runs::release(tx, thread)?;
                 tx.after(move || {
                     ws.relist(thread);
-                    ws.kick(thread, false);
+                    ws.wake(thread);
                 });
                 Ok(())
             })
@@ -557,16 +550,21 @@ impl Workspace {
                     },
                 )?;
                 store::save_metadata(tx, thread, &updated)?;
-                tx.after(move || ws.relist(thread));
+                let title = match &updated.title {
+                    threads::Title::User(title) if updated.title != current.title => {
+                        Some(title.clone())
+                    }
+                    _ => None,
+                };
+                tx.after(move || {
+                    ws.relist(thread);
+                    if let Some(title) = title {
+                        ws.post(thread, ThreadMsg::Title(title));
+                    }
+                });
                 Ok((current, updated))
             })
             .await?;
-        if let threads::Title::User(title) = &updated.title
-            && updated.title != current.title
-            && let Some(driver) = self.workers.get(thread)
-        {
-            driver.title(title.clone());
-        }
         Ok(store::updated(&current, &updated))
     }
 
@@ -590,7 +588,7 @@ impl Workspace {
         thread: ThreadId,
         remove_worktree: bool,
     ) -> Result<(), Error> {
-        let reserved = if remove_worktree {
+        let (binding, removal) = if remove_worktree {
             let path = self
                 .db
                 .read(move |db| {
@@ -606,8 +604,8 @@ impl Workspace {
             }
             let owned = path.clone();
             let ws = Arc::clone(self);
-            let (reservation, idle_driver) = self
-                .db
+            let (reply, closed) = oneshot::channel();
+            self.db
                 .write(move |tx| {
                     let binding = StoredThread::require(tx, thread)?.into_binding();
                     if binding.checkout.worktree.as_deref() != Some(owned.as_str()) {
@@ -615,37 +613,62 @@ impl Workspace {
                     }
                     runs::require_idle(tx, thread)?;
                     Self::require_unused(tx, &owned, Some(thread))?;
-                    let reservation = ws.reserve(Path::new(&owned))?;
-                    Ok((reservation, ws.workers.remove(thread)))
+                    git::reserve_removal(tx, &owned, false)?;
+                    tx.after(move || ws.post(thread, ThreadMsg::Close(reply)));
+                    Ok(())
                 })
                 .await?;
-            if let Some(driver) = idle_driver {
-                driver.close().await;
+            let prepared = async {
+                closed.await.map_err(|_| worker_closed())?;
+                let token = worktree::prepare_release(&path, false).await?;
+                let binding = self
+                    .delete_record(thread, Some((path.clone(), token.clone())))
+                    .await?;
+                Ok::<_, Error>((binding, Some((path.clone(), token))))
             }
-            let token = worktree::prepare_release(&path).await?;
-            Some((path, token, reservation))
+            .await;
+            match prepared {
+                Ok(deleted) => deleted,
+                Err(error) => {
+                    self.clear_removal(&path).await?;
+                    return Err(error);
+                }
+            }
         } else {
-            None
+            (self.delete_record(thread, None).await?, None)
         };
-        let release = reserved
-            .as_ref()
-            .map(|(path, token, _)| (path.clone(), token.clone()));
+        self.housekeep(&binding, Housekeeping::Delete);
+        if let Err(error) = tokio::fs::remove_dir_all(self.attachment_dir(thread)).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "removing materialized thread attachments");
+        }
+        if let Some((path, token)) = removal {
+            self.finish_removal(&path, &token, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_record(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        release: Option<(String, String)>,
+    ) -> Result<store::Binding, Error> {
+        // A removal already closed the session before marking the checkout.
+        let wait_for_close = release.is_none();
+        let (reply, closed) = oneshot::channel();
         let ws = Arc::clone(self);
         let binding = self
             .db
             .write(move |tx| {
                 let binding = StoredThread::require(tx, thread)?.into_binding();
                 if let Some((path, token)) = release {
-                    if binding.checkout.worktree.as_deref() != Some(path.as_str()) {
-                        return Err(threads::Rejection::Moved.into());
-                    }
+                    // A send can queue work while the removal is being
+                    // prepared.
                     runs::require_idle(tx, thread)?;
-                    Self::require_unused(tx, &path, Some(thread))?;
-                    tx.execute(
-                        "INSERT INTO worktree_releases (path, token) VALUES (?1, ?2)
-                         ON CONFLICT (path) DO UPDATE SET token = excluded.token",
-                        params![path, token],
-                    )?;
+                    git::arm_removal(tx, &path, &token)?;
+                } else if git::thread_checkout_removing(tx, thread)? {
+                    return Err(viz_git::Error::Busy.into());
                 }
                 delegations::release_delegations_of(tx, thread)?;
                 let waiting = super::admission::waiting_group(tx, thread)?;
@@ -659,8 +682,9 @@ impl Workspace {
                 }
                 tx.after(move || {
                     for waiter in waiters {
-                        ws.workers.wake(waiter);
+                        ws.wake(waiter);
                     }
+                    ws.post(thread, ThreadMsg::Close(reply));
                     ws.updates.remove(thread);
                     ws.settled(thread);
                     ws.delegations.notify_one();
@@ -668,19 +692,10 @@ impl Workspace {
                 Ok(binding)
             })
             .await?;
-        if let Some(driver) = self.workers.remove(thread) {
-            driver.close().await;
+        if wait_for_close {
+            closed.await.map_err(|_| worker_closed())?;
         }
-        self.housekeep(&binding, Housekeeping::Delete);
-        if let Err(error) = tokio::fs::remove_dir_all(self.attachment_dir(thread)).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "removing materialized thread attachments");
-        }
-        if let Some((path, _, _reservation)) = reserved {
-            self.remove_released_worktree(&path).await?;
-        }
-        Ok(())
+        Ok(binding)
     }
 }
 

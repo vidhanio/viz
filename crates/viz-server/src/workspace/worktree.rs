@@ -218,17 +218,24 @@ pub(super) async fn managed(root: &Path, path: &str) -> bool {
 
 /// Marks the exact checkout selected for removal so a retry cannot delete a
 /// different worktree created later at the same path.
-pub(super) async fn prepare_release(path: &str) -> Result<String, Error> {
+pub(super) async fn prepare_release(path: &str, force: bool) -> Result<String, Error> {
     let cancel = CancellationToken::new();
     let repo = discover(Path::new(path), &cancel).await?;
-    repo.require_clean(&cancel).await?;
+    if !force {
+        repo.require_clean(&cancel).await?;
+    }
     let token = uuid::Uuid::new_v4().to_string();
     tokio::fs::write(repo.identity().git_dir.join(RELEASE_MARKER), &token).await?;
     Ok(token)
 }
 
 /// Removes the marked instance if it still exists.
-pub(super) async fn remove_released(root: &Path, path: &str, token: &str) -> Result<(), Error> {
+pub(super) async fn remove_released(
+    root: &Path,
+    path: &str,
+    token: &str,
+    force: bool,
+) -> Result<(), Error> {
     match tokio::fs::symlink_metadata(path).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -240,7 +247,7 @@ pub(super) async fn remove_released(root: &Path, path: &str, token: &str) -> Res
         result => result?,
     };
     match tokio::fs::read_to_string(repo.identity().git_dir.join(RELEASE_MARKER)).await {
-        Ok(marker) if marker == token => remove(root, path, false).await,
+        Ok(marker) if marker == token => remove(root, path, force).await,
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }

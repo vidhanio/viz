@@ -13,7 +13,7 @@ use super::{
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
     store::{Handoff, PreparedEntry, Publisher, StoredThread},
-    worker::{Driver, Turn},
+    worker::{ThreadInbox, Turn},
 };
 use crate::{
     acp::{
@@ -39,28 +39,39 @@ impl Workspace {
     pub(super) async fn continue_idle(
         self: &Arc<Self>,
         thread: ThreadId,
-        driver: &Arc<Driver>,
+        mailbox: &mut ThreadInbox,
         session: &Session,
     ) -> Result<(), Error> {
-        if !session.has_idle_updates().await || driver.lifetime.is_cancelled() {
+        if !session.has_idle_updates().await || mailbox.lifetime().is_cancelled() {
             return Ok(());
         }
-        // The harness already produced this work, so admission must not drop
-        // it as if it were a new queued execution. An autonomous turn has no
-        // queue position and may temporarily exceed a group's active count.
-        let Some((turn, entry, _occupancy)) = self.begin_continuation(thread, driver).await? else {
+        // The harness already produced this work, so an autonomous turn has
+        // no queue position and may temporarily exceed a group's active count.
+        let begun = self
+            .db
+            .write(move |tx| {
+                if !super::store::thread_exists(tx, thread)?
+                    || super::git::thread_checkout_removing(tx, thread)?
+                {
+                    return Ok(None);
+                }
+                let (run, entry) = runs::begin_unprompted(tx, thread)?;
+                Ok(Some((run, entry, runs::has_queue(tx, thread)?)))
+            })
+            .await?;
+        let Some((run, entry, queued)) = begun else {
             return Ok(());
         };
-        let run = turn.run;
-        // Input queued before the run began never steered it.
-        if self.has_queued_runs(thread).await? {
+        let mut turn = Turn::new(run, mailbox.lifetime());
+        if queued {
             turn.steer.cancel();
         }
         let id = session.id();
-        let finished = driver
-            .interpret(
-                &turn,
-                // The turn loop is large; keep it off the worker's stack.
+        let (finished, unresolved) = mailbox
+            .drive(
+                self,
+                thread,
+                Some(&turn),
                 Box::pin(session.follow(
                     Follow {
                         turn: entry.to_string(),
@@ -73,44 +84,12 @@ impl Workspace {
                 )),
             )
             .await;
-        let result = self.finish(thread, driver, &turn, Ok(finished)).await;
+        turn.unresolved = unresolved;
+        let result = self.finish(thread, &turn, Ok(finished)).await;
         if let Err(error) = &result {
-            self.abandon(thread, driver, run, error).await;
+            self.abandon(thread, run, error).await;
         }
         result
-    }
-
-    async fn has_queued_runs(&self, thread: ThreadId) -> Result<bool, Error> {
-        self.db.read(move |db| runs::has_queue(db, thread)).await
-    }
-
-    /// Claims a run only while its checkout can be occupied.
-    async fn begin_continuation(
-        &self,
-        thread: ThreadId,
-        driver: &Arc<Driver>,
-    ) -> Result<Option<(Turn, viz_protocol::EntryId, super::git::Occupancy)>, Error> {
-        let root = self.turn_root(thread).await?;
-        let writer = Arc::clone(driver);
-        let reservations = Arc::clone(&self.reservations);
-        let begun = self
-            .db
-            .write(move |tx| {
-                if writer.lifetime.is_cancelled() {
-                    return Ok(None);
-                }
-                let Some(occupancy) = reservations.occupy(root.as_deref()) else {
-                    return Ok(None);
-                };
-                let (run, entry) = runs::begin_unprompted(tx, thread)?;
-                let turn = writer.begin(run);
-                Ok(Some((turn, entry, occupancy)))
-            })
-            .await;
-        if begun.is_err() {
-            driver.end();
-        }
-        begun
     }
 
     /// Commit the turn's final transcript, snapshot, end entry, request
@@ -124,7 +103,6 @@ impl Workspace {
     pub(super) async fn finish(
         self: &Arc<Self>,
         thread: ThreadId,
-        driver: &Arc<Driver>,
         turn: &Turn,
         finished: Result<Finished, Error>,
     ) -> Result<(), Error> {
@@ -174,8 +152,7 @@ impl Workspace {
             publisher.push(self, Some(thread), &session, entry).await?;
         }
         let publications = publisher.finish();
-        let driver = Arc::clone(driver);
-        let requests = Arc::clone(&self.requests);
+        let unresolved = turn.unresolved.clone();
         let updates = Arc::clone(&self.updates);
         let ws = Arc::clone(self);
         self.db
@@ -185,6 +162,9 @@ impl Workspace {
                 // the attempt this turn owns.
                 let current = runs::status(tx, thread, run)? == Some(RunStatus::Running);
                 let relist = if current {
+                    for id in unresolved {
+                        super::store::withdraw_gone(tx, thread, id, false)?;
+                    }
                     runs::settle_turn(
                         tx,
                         thread,
@@ -209,8 +189,6 @@ impl Workspace {
                 };
                 tx.after(move || {
                     drop((publications, extracted, natural_end));
-                    driver.end();
-                    requests.release_run(run);
                     let _ = updates.live(thread, None);
                     if current {
                         if relist {
@@ -219,7 +197,7 @@ impl Workspace {
                         ws.settled(thread);
                     }
                     for waiter in waiters {
-                        ws.workers.wake(waiter);
+                        ws.wake(waiter);
                     }
                 });
                 Ok(())
@@ -232,13 +210,7 @@ impl Workspace {
     /// Settles it as orphaned, with its end entry, lifecycle, and follow-ups,
     /// like any other run; only if that fails too is it marked failed with a
     /// bare update.
-    pub(super) async fn abandon(
-        self: &Arc<Self>,
-        thread: ThreadId,
-        driver: &Arc<Driver>,
-        run: RunId,
-        error: &Error,
-    ) {
+    pub(super) async fn abandon(self: &Arc<Self>, thread: ThreadId, run: RunId, error: &Error) {
         let message = format!("settling the run failed: {}", viz_rpc::report(error));
         let watched = self.updates.is_watched(thread);
         // Each write publishes its own settlement once it commits, so a
@@ -249,7 +221,7 @@ impl Workspace {
                 let _ = ws.updates.live(thread, None);
                 ws.settled(thread);
                 for waiter in waiters {
-                    ws.workers.wake(waiter);
+                    ws.wake(waiter);
                 }
             });
         };
@@ -279,8 +251,6 @@ impl Workspace {
                 tracing::error!(%thread, %run, error = &error as &dyn std::error::Error, "could not fail an unsettled run");
             }
         }
-        driver.end();
-        self.requests.release_run(run);
     }
 
     pub(super) async fn prompt(
@@ -352,14 +322,6 @@ impl Workspace {
         mut live: Option<viz_acp::LiveTurn>,
         snapshot: Option<SessionSnapshot>,
     ) -> Result<(), Error> {
-        let current = move |ws: &Self| {
-            ws.workers
-                .get(thread)
-                .is_some_and(|driver| driver.is_current(run))
-        };
-        if !current(self) {
-            return Ok(());
-        }
         let extracted = attachments::extract_media_blobs(self, &mut entries, live.as_mut()).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
@@ -370,7 +332,7 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
-                if !current(&ws) {
+                if runs::status(tx, thread, run)? != Some(RunStatus::Running) {
                     return Ok(());
                 }
                 let persisted = !prepared.is_empty() || snapshot.is_some();
@@ -500,7 +462,7 @@ mod tests {
                 environments: BTreeMap::new(),
                 quota_groups: BTreeMap::new(),
             };
-            let ws = Workspace::open(&config).await.expect("workspace");
+            let (ws, _inbox) = Workspace::open(&config).await.expect("workspace");
             Self { _dir: dir, ws }
         }
 
@@ -549,15 +511,10 @@ mod tests {
         }
 
         fn turn(run: RunId) -> Turn {
-            Turn {
-                run,
-                cancel: CancellationToken::new(),
-                steer: CancellationToken::new(),
-            }
+            Turn::new(run, &CancellationToken::new())
         }
 
         async fn finish(&self, thread: ThreadId, run: RunId) -> Result<(), Error> {
-            let driver = self.ws.driver(thread).expect("driver");
             let turn = Self::turn(run);
             let finished = Finished {
                 outcome: Ok(Outcome {
@@ -571,7 +528,7 @@ mod tests {
                     snapshot: None,
                 },
             };
-            self.ws.finish(thread, &driver, &turn, Ok(finished)).await
+            self.ws.finish(thread, &turn, Ok(finished)).await
         }
 
         async fn finish_error(
@@ -580,9 +537,8 @@ mod tests {
             run: RunId,
             error: Error,
         ) -> Result<(), Error> {
-            let driver = self.ws.driver(thread).expect("driver");
             let turn = Self::turn(run);
-            self.ws.finish(thread, &driver, &turn, Err(error)).await
+            self.ws.finish(thread, &turn, Err(error)).await
         }
 
         async fn stop(&self, thread: ThreadId, run: RunId, key: &IdempotencyKey) -> Stopped {
@@ -839,7 +795,6 @@ mod tests {
     async fn a_begun_prompt_error_keeps_its_final_output() {
         let fixture = Fixture::open().await;
         let (thread, run) = fixture.running_run().await;
-        let driver = fixture.ws.driver(thread).expect("driver");
         let turn = Fixture::turn(run);
         let finished = Finished {
             outcome: Err(viz_acp::Error::FrameTooLarge),
@@ -851,7 +806,7 @@ mod tests {
         };
         fixture
             .ws
-            .finish(thread, &driver, &turn, Ok(finished))
+            .finish(thread, &turn, Ok(finished))
             .await
             .expect("settle begun failure");
 
@@ -991,30 +946,25 @@ mod tests {
     async fn a_durable_stop_refuses_a_late_question() {
         let fixture = Fixture::open().await;
         let (thread, run) = fixture.running_run().await;
-        let driver = fixture.ws.driver(thread).expect("driver");
-        let _turn = driver.begin(run);
         fixture
             .ws
             .db
             .write(move |tx| runs::cancel(tx, thread, StopScope::Run { run }))
             .await
             .expect("stop intent");
-        assert!(
-            !driver.stopping(run),
-            "the worker observed the stop before the race could be tested"
-        );
-
         let admitted = fixture
             .ws
-            .admits_for_test(
+            .admit_request(
                 thread,
+                run,
                 RequestBody::Question {
                     message: "should not be admitted".to_owned(),
                     schema: serde_json::json!({"type": "object"}),
                 },
             )
-            .await;
-        assert!(!admitted);
+            .await
+            .expect("admission query");
+        assert!(admitted.is_none());
         let pending: i64 = fixture
             .ws
             .db
@@ -1055,12 +1005,10 @@ mod tests {
             })
             .await
             .expect("trigger");
-        let driver = fixture.ws.driver(thread).expect("driver");
         fixture
             .ws
             .abandon(
                 thread,
-                &driver,
                 run,
                 &Error::Unavailable("injected settlement failure".to_owned()),
             )
