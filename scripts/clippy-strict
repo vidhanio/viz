@@ -9,8 +9,10 @@
 # nesting thresholds (see scripts/strict/clippy.toml).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-args=("$@")
-[[ ${#args[@]} -eq 0 ]] && args=(--workspace)
+# Path dependencies other agents own are not linted with a package: only
+# the named packages must pass.
+args=("$@" --no-deps)
+[[ $# -eq 0 ]] && args=(--workspace)
 lints=(
   allow_attributes wildcard_enum_match_arm
   let_underscore_must_use let_underscore_future map_err_ignore unused_result_ok
