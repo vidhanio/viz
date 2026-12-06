@@ -203,6 +203,9 @@ async fn cleanup_add(repo: &Repository, path: &Path, branch: &str) {
         .arg(path);
     if let Err(error) = run(remove, &cancel).await {
         tracing::warn!(%error, "failed to remove worktree after add failure");
+        if let Err(error) = tokio::fs::remove_dir_all(path).await {
+            tracing::warn!(%error, "failed to remove worktree directory after add failure");
+        }
     }
     let mut delete = command(repo.open_path());
     delete.args(["branch", "-D", "--", branch]);
@@ -227,7 +230,16 @@ async fn run_post_checkout(path: &Path, cancel: &CancellationToken) -> Result<()
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let message = stderr.trim().chars().take(crate::MAX_ERROR_CHARS).collect();
+    let stderr = stderr
+        .trim()
+        .chars()
+        .take(crate::MAX_ERROR_CHARS)
+        .collect::<String>();
+    let message = if stderr.is_empty() {
+        output.status.to_string()
+    } else {
+        stderr
+    };
     Err(Error::Hook(message))
 }
 
