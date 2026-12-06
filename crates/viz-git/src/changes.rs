@@ -957,6 +957,7 @@ async fn push_untracked_diff(
     let mut file = placeholder;
     if !entry.directory {
         let read = read_untracked(root, &entry.path, budget.remaining - cost).await?;
+        *truncated |= read.truncated;
         file.new_mode = (read.mode != 0).then_some(read.mode);
         file.file.incomplete = read.truncated;
         file.file.stats = read.stats;

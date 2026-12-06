@@ -137,9 +137,11 @@ async fn bounded(
         .take()
         .ok_or(Error::Invalid("git stderr pipe"))?;
     let read = async {
-        let (stdout, stdout_truncated) = read_bounded(stdout, limit).await?;
-        let (stderr, _) = read_bounded(stderr, MAX_ERROR_CHARS * 4).await?;
-        Ok::<_, std::io::Error>((stdout, stdout_truncated, stderr))
+        let (stdout, stderr) = tokio::try_join!(
+            read_bounded(stdout, limit),
+            read_bounded(stderr, MAX_ERROR_CHARS * 4),
+        )?;
+        Ok::<_, std::io::Error>((stdout.0, stdout.1, stderr.0))
     };
     let (read, status) = tokio::select! {
         biased;
