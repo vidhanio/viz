@@ -14,6 +14,22 @@ pub(crate) enum Rejection {
     BranchPrefix,
 }
 
+/// Trims a project name and rejects one that is blank.
+///
+/// # Errors
+/// Returns [`Rejection::EmptyName`] when the name has no non-whitespace text.
+pub(crate) fn validate_name(name: Option<String>) -> Result<Option<String>, Rejection> {
+    name.map(|name| {
+        let name = name.trim();
+        if name.is_empty() {
+            Err(Rejection::EmptyName)
+        } else {
+            Ok(name.to_owned())
+        }
+    })
+    .transpose()
+}
+
 /// Apply a patch to persisted preferences using validated filesystem and
 /// harness facts.
 ///

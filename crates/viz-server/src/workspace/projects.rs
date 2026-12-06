@@ -16,9 +16,7 @@ impl Workspace {
         path: &str,
         name: Option<String>,
     ) -> Result<Project, Error> {
-        if path.is_empty() || name.as_deref() == Some("") {
-            return Err(Error::invalid("project path and name must not be empty"));
-        }
+        let name = projects::validate_name(name)?;
         let canonical = store::directory(Path::new(path)).await?;
         let path = store::path_text(&canonical)?.to_owned();
         let name = name.unwrap_or_else(|| {
@@ -56,9 +54,7 @@ impl Workspace {
         name: Option<String>,
         mut changes: ProjectSettingsPatch,
     ) -> Result<(), Error> {
-        if name.as_deref().is_some_and(|name| name.trim().is_empty()) {
-            return Err(projects::Rejection::EmptyName.into());
-        }
+        let name = projects::validate_name(name)?;
         if let Patch::Set(harness) = &changes.default_harness {
             self.harness(Some(harness))?;
         }
