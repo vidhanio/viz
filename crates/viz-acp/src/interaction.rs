@@ -95,6 +95,10 @@ impl Incoming {
 
     /// Dispatches one harness request, returning a response when it can be
     /// answered immediately. Waiting requests are answered by [`Self::answer`].
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+    )]
     pub async fn dispatch(
         &mut self,
         host: &mut Host,
@@ -127,18 +131,20 @@ impl Incoming {
             AgentRequest::WaitForTerminalExitRequest(request) => {
                 self.wait_for_terminal(host, id, method.to_string(), request)
             }
-            request @ (AgentRequest::CreateTerminalRequest(_)
-            | AgentRequest::TerminalOutputRequest(_)
-            | AgentRequest::KillTerminalRequest(_)
-            | AgentRequest::ReleaseTerminalRequest(_)) => {
-                host.flush();
-                Some(response(id, host.handle(&request, &method).await))
+            AgentRequest::CreateTerminalRequest(request) => {
+                Some(response(id, host.create_terminal(request, &method).await))
             }
-            AgentRequest::WriteTextFileRequest(_)
-            | AgentRequest::ReadTextFileRequest(_)
-            | AgentRequest::MessageMcpRequest(_)
-            | AgentRequest::ExtMethodRequest(_)
-            | _ => Some(response(id, Err(Error::method_not_found()))),
+            AgentRequest::TerminalOutputRequest(request) => {
+                Some(response(id, host.terminal_output(&request, &method)))
+            }
+            AgentRequest::KillTerminalRequest(request) => {
+                Some(response(id, host.kill_terminal(&request, &method)))
+            }
+            AgentRequest::ReleaseTerminalRequest(request) => {
+                Some(response(id, host.release_terminal(&request, &method)))
+            }
+            // ACP requests this client does not serve, including future kinds.
+            _ => Some(response(id, Err(Error::method_not_found()))),
         }
     }
 
@@ -213,6 +219,10 @@ impl Incoming {
 
     /// Turns an elicitation into the caller's question request. Other
     /// elicitation modes are not advertised and report the missing method.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+    )]
     fn elicit(
         &mut self,
         id: RawJsonRpcId,
@@ -224,7 +234,8 @@ impl Incoming {
         };
         let session = match form.scope {
             ElicitationScope::Session(scope) => Some(scope.session_id),
-            ElicitationScope::Request(_) | _ => None,
+            // Request-scoped elicitation has no session to attach.
+            _ => None,
         };
         let schema = match serde_json::to_value(&form.requested_schema) {
             Ok(schema) => schema,

@@ -25,9 +25,9 @@ use uuid::Uuid;
 use crate::{
     process::{ExitWatcher, ProcessGroup, runtime_env},
     schema::{
-        AgentRequest, CreateTerminalRequest, CreateTerminalResponse, KillTerminalResponse,
-        ReleaseTerminalResponse, SessionId, TerminalExitStatus, TerminalId, TerminalOutputResponse,
-        WaitForTerminalExitResponse,
+        CreateTerminalRequest, CreateTerminalResponse, KillTerminalRequest, KillTerminalResponse,
+        ReleaseTerminalRequest, ReleaseTerminalResponse, SessionId, TerminalExitStatus, TerminalId,
+        TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitResponse,
     },
 };
 
@@ -126,53 +126,65 @@ impl Host {
         })
     }
 
-    pub async fn handle(&mut self, request: &AgentRequest, method: &str) -> Result<Value, Error> {
-        match request {
-            AgentRequest::CreateTerminalRequest(request)
-                if self.access == TerminalAccess::Local =>
-            {
-                CreateTerminalResponse::new(self.create(request.clone()).await?).into_json(method)
-            }
-            AgentRequest::TerminalOutputRequest(request) => self
-                .output(&request.session_id, &request.terminal_id)
-                .ok_or_else(unknown_terminal)?
-                .into_json(method),
-            AgentRequest::KillTerminalRequest(request) => {
-                self.terminal(&request.session_id, &request.terminal_id)?
-                    .cancel();
-                KillTerminalResponse::new().into_json(method)
-            }
-            AgentRequest::ReleaseTerminalRequest(request) => {
-                let Entry::Occupied(mut entry) = self.terminals.entry(request.terminal_id.clone())
-                else {
-                    return Err(unknown_terminal());
-                };
-                if !entry.get().visible_to(&request.session_id) {
-                    return Err(unknown_terminal());
-                }
-                match &mut entry.get_mut().state {
-                    TerminalState::Running {
-                        released, cancel, ..
-                    } => {
-                        *released = true;
-                        cancel.cancel();
-                    }
-                    TerminalState::Exited(_) => {
-                        entry.remove();
-                    }
-                }
-                ReleaseTerminalResponse::new().into_json(method)
-            }
-            AgentRequest::WriteTextFileRequest(_)
-            | AgentRequest::ReadTextFileRequest(_)
-            | AgentRequest::RequestPermissionRequest(_)
-            | AgentRequest::CreateTerminalRequest(_)
-            | AgentRequest::WaitForTerminalExitRequest(_)
-            | AgentRequest::CreateElicitationRequest(_)
-            | AgentRequest::MessageMcpRequest(_)
-            | AgentRequest::ExtMethodRequest(_)
-            | _ => Err(Error::method_not_found()),
+    pub async fn create_terminal(
+        &mut self,
+        request: CreateTerminalRequest,
+        method: &str,
+    ) -> Result<Value, Error> {
+        self.flush();
+        if self.access != TerminalAccess::Local {
+            return Err(Error::method_not_found());
         }
+        let id = self.create(request).await?;
+        CreateTerminalResponse::new(id).into_json(method)
+    }
+
+    pub fn terminal_output(
+        &mut self,
+        request: &TerminalOutputRequest,
+        method: &str,
+    ) -> Result<Value, Error> {
+        self.flush();
+        self.output(&request.session_id, &request.terminal_id)
+            .ok_or_else(unknown_terminal)?
+            .into_json(method)
+    }
+
+    pub fn kill_terminal(
+        &mut self,
+        request: &KillTerminalRequest,
+        method: &str,
+    ) -> Result<Value, Error> {
+        self.flush();
+        self.terminal(&request.session_id, &request.terminal_id)?
+            .cancel();
+        KillTerminalResponse::new().into_json(method)
+    }
+
+    pub fn release_terminal(
+        &mut self,
+        request: &ReleaseTerminalRequest,
+        method: &str,
+    ) -> Result<Value, Error> {
+        self.flush();
+        let Entry::Occupied(mut entry) = self.terminals.entry(request.terminal_id.clone()) else {
+            return Err(unknown_terminal());
+        };
+        if !entry.get().visible_to(&request.session_id) {
+            return Err(unknown_terminal());
+        }
+        match &mut entry.get_mut().state {
+            TerminalState::Running {
+                released, cancel, ..
+            } => {
+                *released = true;
+                cancel.cancel();
+            }
+            TerminalState::Exited(_) => {
+                entry.remove();
+            }
+        }
+        ReleaseTerminalResponse::new().into_json(method)
     }
 
     pub fn wait_for_exit(

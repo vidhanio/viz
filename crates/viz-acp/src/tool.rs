@@ -264,6 +264,10 @@ fn apply_raw_output(call: &mut ToolCall, output: Value) {
     call.raw_output = Some(bound_raw_output(output));
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
 fn replace_content(call: &mut ToolCall, content: Vec<ToolCallContent>) {
     call.content.clear();
     for item in content {
@@ -280,7 +284,8 @@ fn replace_content(call: &mut ToolCall, content: Vec<ToolCallContent>) {
                 ensure_terminal(call, &terminal.terminal_id.0);
                 ToolContent::Terminal(terminal.terminal_id.0.to_string())
             }
-            ToolCallContent::Session(_) | _ => continue,
+            // A session content block has no terminal or diff payload to show.
+            _ => continue,
         };
         call.content.push(item);
     }
@@ -454,12 +459,17 @@ fn exit_code(output: &Value) -> Option<i64> {
     })
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
 const fn tool_status(status: AcpStatus) -> ToolCallStatus {
     match status {
         AcpStatus::InProgress => ToolCallStatus::InProgress,
         AcpStatus::Completed => ToolCallStatus::Completed,
         AcpStatus::Failed => ToolCallStatus::Failed,
-        AcpStatus::Pending | _ => ToolCallStatus::Pending,
+        // Future ACP statuses have no viz equivalent yet.
+        _ => ToolCallStatus::Pending,
     }
 }
 

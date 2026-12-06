@@ -54,7 +54,7 @@ pub use interaction::{ClientEvents, ClientRequest};
 pub use local_io::TerminalAccess;
 pub use options::{Capabilities, Catalog, Desired, HarnessConfig, Selection, catalog, refresh};
 pub use process::Harnesses;
-pub use prompt::{StoredAttachment, build_prompt};
+pub use prompt::StoredAttachment;
 pub use session::{
     FinalOutput, Finished, Follow, Outcome, Prompt, Session, SessionLaunch, SessionSnapshot,
     stop_reason_name,
