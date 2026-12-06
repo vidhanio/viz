@@ -1036,7 +1036,7 @@ impl Desktop {
                     })
                     .await
                     .map_err(|error| viz_client::report(&error))?;
-                if matches!(file.body, FileBody::Image {}) {
+                if matches!(file.body, FileBody::Image) {
                     let payload = live
                         .client
                         .get_file(
@@ -1128,7 +1128,7 @@ impl Desktop {
                             self.timeline_file_preview_visible(request, visible);
                         }
                     }
-                    FileBody::Image {} => {
+                    FileBody::Image => {
                         if let Some(bytes) = image_bytes {
                             preview.body = FilePreviewBody::Image { size: content.size };
                             self.decode_preview_image(&content.mime, bytes);

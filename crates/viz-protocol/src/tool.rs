@@ -153,7 +153,11 @@ impl ToolPayload {
     pub fn targets(&self) -> &[FileTarget] {
         match self {
             Self::Read { targets } | Self::Edit { targets, .. } => targets,
-            _ => &[],
+            Self::Execute { .. }
+            | Self::Search { .. }
+            | Self::Fetch { .. }
+            | Self::Mcp { .. }
+            | Self::Other { .. } => &[],
         }
     }
 }
@@ -301,7 +305,11 @@ impl ToolCall {
     pub fn input_text(&self) -> Option<String> {
         let text = match self.raw_input.as_ref()? {
             Value::String(text) => truncate(text, INPUT_LIMIT),
-            value => pretty_truncated(value, INPUT_LIMIT),
+            value @ (Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Array(_)
+            | Value::Object(_)) => pretty_truncated(value, INPUT_LIMIT),
         };
         (!text.is_empty()).then_some(text)
     }
@@ -338,7 +346,7 @@ impl ToolCall {
             ToolContent::Block(block) if block.kind == ContentKind::Text => {
                 block.payload.get("text").and_then(Value::as_str)
             }
-            _ => None,
+            ToolContent::Block(_) | ToolContent::Diff(_) | ToolContent::Terminal(_) => None,
         }));
         let text = if text.is_empty() {
             join(
@@ -371,7 +379,7 @@ impl ToolCall {
     pub fn diffs(&self) -> impl Iterator<Item = &ToolDiff> {
         self.content.iter().filter_map(|content| match content {
             ToolContent::Diff(diff) => Some(diff),
-            _ => None,
+            ToolContent::Block(_) | ToolContent::Terminal(_) => None,
         })
     }
 }
@@ -419,7 +427,9 @@ fn pretty_truncated(value: &Value, limit: usize) -> String {
         chars: 0,
         limit,
     };
-    let _ = serde_json::to_writer_pretty(&mut writer, value);
+    if let Err(error) = serde_json::to_writer_pretty(&mut writer, value) {
+        debug_assert!(error.is_io(), "pretty-printing stops at the writer limit");
+    }
     String::from_utf8(writer.bytes).unwrap_or_default()
 }
 

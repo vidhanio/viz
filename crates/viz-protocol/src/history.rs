@@ -152,7 +152,7 @@ pub struct TaskOutcome {
     pub environment: String,
     /// The child thread, when the task got one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread: Option<crate::ThreadId>,
+    pub thread: Option<ThreadId>,
     pub status: crate::RunStatus,
 }
 

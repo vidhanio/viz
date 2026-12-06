@@ -58,6 +58,10 @@ fn parse_prefixed(
     {
         return Err(error);
     }
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a parse failure after the format check is the same id error"
+    )]
     Uuid::try_parse(uuid).map_err(|_| error)
 }
 
@@ -103,13 +107,11 @@ macro_rules! ids {
             /// display.
             #[must_use]
             pub fn short(self) -> String {
-                use std::fmt::Write as _;
-
                 let bytes = self.0.as_bytes();
                 let head = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                 let mut short = String::with_capacity($prefix.len() + 8);
                 short.push_str($prefix);
-                let _ = write!(short, "{head:08x}");
+                short.push_str(&format!("{head:08x}"));
                 short
             }
         }

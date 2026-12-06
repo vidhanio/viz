@@ -41,41 +41,7 @@ impl SshStream {
                 message: format!("invalid remote executable: {error}"),
                 permanent: true,
             })?;
-        let mut command = Command::new("ssh");
-        command.args([
-            "-T",
-            "-e",
-            "none",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-        ]);
-        #[cfg(unix)]
-        {
-            command.process_group(0);
-            if let Some(path) = control_path() {
-                command.args([
-                    "-o",
-                    "ControlMaster=auto",
-                    "-o",
-                    &path,
-                    "-o",
-                    "ControlPersist=60",
-                ]);
-            }
-        }
-        let mut child = command
-            .args(["--", destination, &format!("{executable} server stdio")])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
+        let mut child = ssh_command(destination, &executable)
             .spawn()
             .map_err(|error| Error::Ssh {
                 message: format!("starting ssh for {destination}: {error}"),
@@ -98,6 +64,45 @@ impl SshStream {
             process,
         ))
     }
+}
+
+fn ssh_command(destination: &str, executable: &str) -> Command {
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-e",
+        "none",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+        if let Some(path) = control_path() {
+            command.args([
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                &path,
+                "-o",
+                "ControlPersist=60",
+            ]);
+        }
+    }
+    command
+        .args(["--", destination, &format!("{executable} server stdio")])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
 }
 
 impl SshProcess {
@@ -166,7 +171,8 @@ async fn supervise(
             }
         }),
     );
-    let _ = reply.send(Diagnostics {
+    // The handle may have been dropped without asking for diagnostics.
+    let _sent = reply.send(Diagnostics {
         status: status.ok().and_then(std::result::Result::ok),
         stderr,
     });

@@ -243,7 +243,7 @@ impl Workspace {
                 let body = if total > viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64 {
                     FileBody::Binary { too_large: true }
                 } else {
-                    FileBody::Image {}
+                    FileBody::Image
                 };
                 return Ok(FileContent {
                     path: path_str,

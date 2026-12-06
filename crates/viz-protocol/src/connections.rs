@@ -79,6 +79,10 @@ pub enum Notification {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "empty params serialize as a JSON object"
+)]
 pub struct ListEnvironments {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

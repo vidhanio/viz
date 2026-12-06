@@ -123,9 +123,11 @@ pub enum Withdrawal {
     Restarted,
 }
 
-/// The resolved shape of a request after an answer: enough for clients to
-/// update local state without returning the full body, which stays on the
-/// inline reply so an answer response cannot exceed the message budget.
+/// The resolved shape of a request after an answer.
+///
+/// It carries enough for clients to update local state without returning the
+/// full body, which stays on the inline reply so an answer response cannot
+/// exceed the message budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredRequest {

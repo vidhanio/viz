@@ -104,23 +104,7 @@ impl VizUri {
                 project: plain_id?.parse().ok()?,
             },
             "file" => parse_file_uri(&url, text, rest)?,
-            "attachment" => {
-                if url.query().is_some() || url.fragment().is_some() {
-                    return None;
-                }
-                let (thread, id) = rest.split_once('/')?;
-                if id.contains('/') {
-                    return None;
-                }
-                let id = decode(id)?;
-                if id.is_empty() || id.chars().any(char::is_control) {
-                    return None;
-                }
-                Self::Attachment {
-                    thread: thread.parse().ok()?,
-                    id,
-                }
-            }
+            "attachment" => parse_attachment_uri(&url, rest)?,
             "model" => parse_model_uri(&url, rest)?,
             "skill" => {
                 let name = decode(plain_id?)?;
@@ -132,6 +116,24 @@ impl VizUri {
             _ => return None,
         })
     }
+}
+
+fn parse_attachment_uri(url: &Url, rest: &str) -> Option<VizUri> {
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    let (thread, id) = rest.split_once('/')?;
+    if id.contains('/') {
+        return None;
+    }
+    let id = decode(id)?;
+    if id.is_empty() || id.chars().any(char::is_control) {
+        return None;
+    }
+    Some(VizUri::Attachment {
+        thread: thread.parse().ok()?,
+        id,
+    })
 }
 
 fn parse_file_uri(url: &Url, raw: &str, rest: &str) -> Option<VizUri> {

@@ -159,9 +159,12 @@ fn read_secret_file(path: &Path) -> Result<SecretString, ResolveSecretError> {
         .strip_suffix(b"\r\n")
         .or_else(|| raw.strip_suffix(b"\n"))
         .unwrap_or(raw);
-    let text = std::str::from_utf8(raw).map_err(|_| ResolveSecretError::File {
+    let text = std::str::from_utf8(raw).map_err(|error| ResolveSecretError::File {
         path: path.to_path_buf(),
-        source: io::Error::new(io::ErrorKind::InvalidData, "secret file is not valid UTF-8"),
+        source: io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("secret file is not valid UTF-8: {error}"),
+        ),
     })?;
     Ok(SecretString::new(text.into()))
 }

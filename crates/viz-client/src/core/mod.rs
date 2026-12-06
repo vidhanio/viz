@@ -502,7 +502,7 @@ impl Core {
                 stream: cursor.stream,
             });
         }
-        if gap.harnesses {
+        if gap.harnesses() {
             events.push(Deferred::Harnesses);
         }
         events

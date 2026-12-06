@@ -151,6 +151,10 @@ fn read(config_path: &ConfigPath) -> Result<toml::Table> {
     toml::from_str(&text).map_err(|source| parse_error(path, &text, &source))
 }
 
+#[expect(
+    clippy::verbose_file_reads,
+    reason = "the config is read through the no-follow descriptor opened above"
+)]
 fn read_regular(path: &Path) -> io::Result<String> {
     #[cfg(unix)]
     let mut file = {
@@ -182,11 +186,11 @@ fn take<T: DeserializeOwned + Default>(
     file.remove(key).map_or_else(
         || Ok(T::default()),
         |table| {
-            table.try_into().map_err(|_| Error::Parse {
+            table.try_into().map_err(|error| Error::Parse {
                 path: path.to_path_buf(),
                 line: None,
                 column: None,
-                message: format!("invalid [{key}] settings"),
+                message: format!("invalid [{key}] settings: {error}"),
             })
         },
     )

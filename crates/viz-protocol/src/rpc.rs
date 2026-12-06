@@ -61,7 +61,8 @@ impl<'a, P> Request<'a, P> {
 /// A response with exactly one successful result or error.
 #[derive(Debug, Serialize)]
 pub struct Response<'a, R> {
-    jsonrpc: TwoPointZero,
+    /// Always the JSON-RPC 2.0 marker.
+    pub jsonrpc: TwoPointZero,
     pub id: Id<'a>,
     #[serde(flatten)]
     pub payload: Payload<R>,

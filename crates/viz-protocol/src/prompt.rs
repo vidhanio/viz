@@ -78,7 +78,13 @@ impl Prompt {
                 name: name.clone(),
                 mime: mime.clone(),
             }),
-            _ => None,
+            PromptRef::File { .. }
+            | PromptRef::Link { .. }
+            | PromptRef::Thread { .. }
+            | PromptRef::Task { .. }
+            | PromptRef::Skill { .. }
+            | PromptRef::Environment { .. }
+            | PromptRef::Model { .. } => None,
         })
     }
 
@@ -152,7 +158,15 @@ impl Prompt {
                     }
                     None
                 }
-                _ => None,
+                Event::InlineMath(_)
+                | Event::DisplayMath(_)
+                | Event::Html(_)
+                | Event::InlineHtml(_)
+                | Event::FootnoteReference(_)
+                | Event::Rule
+                | Event::TaskListMarker(_)
+                | Event::Start(_)
+                | Event::End(_) => None,
             })
     }
 

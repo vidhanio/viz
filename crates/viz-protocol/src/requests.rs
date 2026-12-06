@@ -56,6 +56,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Patch<T> {
 
 /// Empty successful response or notification params.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "empty params serialize as a JSON object"
+)]
 pub struct Empty {}
 
 /// Rename a thread, or file it under another project.
@@ -261,6 +265,10 @@ pub struct RemoveWorktree {
 
 /// List projects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "empty params serialize as a JSON object"
+)]
 pub struct ListProjects {}
 
 /// Projects returned by `projects.list`.
@@ -311,6 +319,10 @@ pub struct RemoveProject {
 
 /// List configured ACP runners.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "empty params serialize as a JSON object"
+)]
 pub struct ListHarnesses {}
 
 /// ACP runners returned by `harnesses.list`.
@@ -450,7 +462,7 @@ pub enum FileBody {
         has_more: bool,
     },
     /// Raster or vector image whose bytes are fetched via `file.read`.
-    Image {},
+    Image,
     /// Non-text binary file or image exceeding the preview byte limit.
     Binary {
         /// Whether an image exceeded the inline preview size ceiling.

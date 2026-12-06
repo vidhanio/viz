@@ -87,7 +87,11 @@ impl Error {
                     | &viz_protocol::rpc::ErrorCode::INVALID_REQUEST
                     | &viz_protocol::rpc::ErrorCode::METHOD_NOT_FOUND
             ),
-            _ => false,
+            Self::Connect { .. }
+            | Self::Encode { .. }
+            | Self::Decode { .. }
+            | Self::WriteContent(_)
+            | Self::Closed(_) => false,
         }
     }
 }

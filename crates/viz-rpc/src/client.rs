@@ -10,18 +10,21 @@ use std::{
 
 use serde_json::value::RawValue;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
     net::UnixStream,
     sync::{mpsc, oneshot, watch},
 };
 use viz_protocol::{
-    HELLO, Hello, HelloError, HelloRequest, Method, Notification, PROTOCOL_VERSION, PeerHello,
-    StreamId,
+    AttachmentContent, Base64Bytes, BlobInfo, ContentVariant, EntryContent, EntryId, FileBytes,
+    FileRoot, HELLO, HarnessRequestId, Hello, HelloError, HelloRequest, Method, Notification,
+    PROTOCOL_VERSION, PeerHello, ReadAttachment, ReadEntry, ReadFileBytes, ReadRequestBody,
+    RequestBody, StageBlob, StreamId, ThreadId,
     rpc::{Id, Response, RpcError},
 };
 
 use crate::{
     Endpoint, Error, Result,
+    content::{DownloadedContent, bounded, too_large},
     line::Lines,
     ssh::{SshProcess, SshStream},
 };
@@ -72,7 +75,7 @@ pub struct Connection {
 #[derive(Debug, Default)]
 pub struct NotificationGap {
     all: bool,
-    pub harnesses: bool,
+    harnesses: bool,
 }
 
 impl NotificationGap {
@@ -81,6 +84,12 @@ impl NotificationGap {
             all: true,
             harnesses,
         }
+    }
+
+    /// Whether the harness list changed among the dropped updates.
+    #[must_use]
+    pub const fn harnesses(&self) -> bool {
+        self.harnesses
     }
 
     /// Whether an update for this stream may have been dropped.
@@ -206,11 +215,13 @@ impl Transport {
 
     async fn closed(&self) {
         let mut status = self.status.subscribe();
-        let _ = status.wait_for(Option::is_some).await;
+        // A dropped sender also means the connection is closed.
+        let _waited = status.wait_for(Option::is_some).await;
     }
 
     fn close(&self, reason: impl Into<Arc<str>>) {
-        let _ = self.close.send(reason.into());
+        // The actor may already be gone; its status still reports the close.
+        let _sent = self.close.send(reason.into());
     }
 
     async fn call(&self, method: &'static str, line: String, id: u64) -> Result<Box<RawValue>> {
@@ -218,7 +229,7 @@ impl Transport {
         self.calls
             .send(Call { id, line, reply })
             .await
-            .map_err(|_| self.close_error())?;
+            .map_err(|_error| self.close_error())?;
         match result.await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(rpc_error(method, error)),
@@ -479,6 +490,147 @@ impl Client {
         let value = self.transport.call(method, line, id).await?;
         serde_json::from_str(value.get()).map_err(|source| Error::Decode { method, source })
     }
+
+    /// Reads a thread-owned attachment (or its server-rendered preview
+    /// thumbnail) up to `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] on server rejection, a size over `max_bytes`, or
+    /// [`Error::Closed`] if the connection closes.
+    pub async fn get_attachment(
+        &self,
+        thread: ThreadId,
+        attachment: &str,
+        variant: ContentVariant,
+        max_bytes: usize,
+    ) -> Result<DownloadedContent> {
+        const METHOD: &str = "attachment.read";
+        let AttachmentContent { mime, data } = self
+            .request(&ReadAttachment {
+                thread,
+                attachment: attachment.to_owned(),
+                variant,
+            })
+            .await?;
+        bounded(METHOD, max_bytes, mime, data)
+    }
+
+    /// Reads a regular file (or its server-rendered preview thumbnail) up to
+    /// `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] on server rejection, a size over `max_bytes`, or
+    /// [`Error::Closed`] if the connection closes.
+    pub async fn get_file(
+        &self,
+        root: Option<FileRoot>,
+        path: &str,
+        variant: ContentVariant,
+        max_bytes: usize,
+    ) -> Result<DownloadedContent> {
+        const METHOD: &str = "file.read";
+        let FileBytes { mime, data } = self
+            .request(&ReadFileBytes {
+                root,
+                path: path.to_owned(),
+                variant,
+            })
+            .await?;
+        bounded(METHOD, max_bytes, mime, data)
+    }
+
+    /// Writes original file bytes to `destination`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transfer fails or the writer fails.
+    pub async fn download_file(
+        &self,
+        root: Option<FileRoot>,
+        path: &str,
+        destination: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        let FileBytes { data, .. } = self
+            .request(&ReadFileBytes {
+                root,
+                path: path.to_owned(),
+                variant: ContentVariant::Original,
+            })
+            .await?;
+        destination
+            .write_all(&data.0)
+            .await
+            .map_err(Error::WriteContent)?;
+        destination.flush().await.map_err(Error::WriteContent)
+    }
+
+    /// Reads the full bytes of a stored transcript entry up to `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] on server rejection, a size over `max_bytes`, or
+    /// [`Error::Closed`] if the connection closes.
+    pub async fn get_entry(
+        &self,
+        thread: ThreadId,
+        entry: EntryId,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.get_entry_revisioned(thread, entry, max_bytes)
+            .await
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Reads full entry bytes and the stored revision they were read at.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get_entry`].
+    pub async fn get_entry_revisioned(
+        &self,
+        thread: ThreadId,
+        entry: EntryId,
+        max_bytes: usize,
+    ) -> Result<(u64, Vec<u8>)> {
+        const METHOD: &str = "entry.read";
+        let EntryContent { revision, data } = self.request(&ReadEntry { thread, entry }).await?;
+        if data.0.len() > max_bytes {
+            return Err(too_large(METHOD, max_bytes));
+        }
+        Ok((revision, data.0))
+    }
+
+    /// Reads the whole body of a pending harness question.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] on server rejection or [`Error::Closed`] if the
+    /// connection closes.
+    pub async fn get_request_body(
+        &self,
+        thread: ThreadId,
+        request: HarnessRequestId,
+    ) -> Result<RequestBody> {
+        self.request(&ReadRequestBody { thread, request }).await
+    }
+
+    /// Uploads one whole blob and returns its content-addressed metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Rpc`] when the server rejects or the blob exceeds
+    /// [`viz_protocol::limits::ATTACHMENT_TOTAL_BYTES`], or [`Error::Closed`]
+    /// if the connection closes.
+    pub async fn stage_blob(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
+        self.request(&StageBlob {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            data: Base64Bytes(bytes.to_vec()),
+        })
+        .await
+    }
 }
 
 async fn handshake(
@@ -534,6 +686,8 @@ fn rpc_error(method: &'static str, error: RpcError) -> Error {
     }
 }
 
+type PendingReply = oneshot::Sender<Result<Box<RawValue>, RpcError>>;
+
 struct Actor {
     calls: mpsc::Receiver<Call>,
     close: mpsc::UnboundedReceiver<Arc<str>>,
@@ -542,7 +696,7 @@ struct Actor {
     lagged: Arc<AtomicBool>,
     harnesses: Arc<AtomicBool>,
     deliver: bool,
-    pending: HashMap<u64, oneshot::Sender<Result<Box<RawValue>, RpcError>>>,
+    pending: HashMap<u64, PendingReply>,
 }
 
 impl Actor {
@@ -584,7 +738,9 @@ impl Actor {
                 return;
             };
             if let Some(reply) = self.pending.remove(&id) {
-                let _ = reply.send(response.payload.into_result());
+                // The caller may have stopped waiting; the response is then
+                // unused.
+                let _delivered = reply.send(response.payload.into_result());
             }
             return;
         }

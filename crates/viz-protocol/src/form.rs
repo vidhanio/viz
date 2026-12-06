@@ -69,7 +69,7 @@ pub fn question_fields(schema: &Value) -> Vec<QuestionField<'_>> {
                     },
                 ],
                 FieldKind::Text | FieldKind::Choices => choices(field),
-                _ => Vec::new(),
+                FieldKind::Integer | FieldKind::Number | FieldKind::Unsupported => Vec::new(),
             };
             if kind == FieldKind::Choices && options.is_empty() {
                 kind = FieldKind::Unsupported;
@@ -131,19 +131,29 @@ impl QuestionField<'_> {
     /// field.
     pub fn parse_text(&self, text: String) -> Result<FormValue, FormParseError> {
         match self.kind {
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "the form error is the user-facing validation message"
+            )]
             FieldKind::Integer => text
                 .trim()
                 .parse::<i64>()
                 .map(serde_json::Number::from)
                 .map(FormValue::Number)
                 .map_err(|_| FormParseError::InvalidInteger),
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "the form error is the user-facing validation message"
+            )]
             FieldKind::Number => text
                 .trim()
                 .parse::<serde_json::Number>()
                 .map(FormValue::Number)
                 .map_err(|_| FormParseError::InvalidNumber),
             FieldKind::Text if self.options.is_empty() => Ok(FormValue::Text(text)),
-            _ => Err(FormParseError::SelectionRequired),
+            FieldKind::Boolean | FieldKind::Choices | FieldKind::Text | FieldKind::Unsupported => {
+                Err(FormParseError::SelectionRequired)
+            }
         }
     }
 
