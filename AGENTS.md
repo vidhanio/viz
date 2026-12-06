@@ -25,7 +25,7 @@ viz is a single-user workspace for running ACP harnesses, reviewing work across 
 
 ## Verification
 
-Use the dev shell and run `treefmt --fail-on-change` and `cargo clippy --workspace --all-targets -- -D warnings`. Before the final commit, run `nix build .#viz` to check the packaged build; the flake only sees files Git tracks, so `git add` new files first. For manual runs, use `scripts/sandbox` (see [server guidance](crates/viz-server/AGENTS.md)); never test against the real daemon or its state. Use real harnesses for provider-specific behavior.
+Use the dev shell and run `treefmt --fail-on-change` and `cargo clippy --workspace --all-targets -- -D warnings`. A crate you simplify must also pass `scripts/clippy-strict -p <crate>`: exhaustive enum matches, no swallowed errors or panics in place of types, and low size and nesting thresholds. Fix the code, not the lint; an `#[expect]` needs a reason a reviewer would accept. Before the final commit, run `nix build .#viz` to check the packaged build; the flake only sees files Git tracks, so `git add` new files first. For manual runs, use `scripts/sandbox` (see [server guidance](crates/viz-server/AGENTS.md)); never test against the real daemon or its state. Use real harnesses for provider-specific behavior.
 
 ## Tests
 
