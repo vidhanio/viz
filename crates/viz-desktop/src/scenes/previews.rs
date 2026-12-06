@@ -137,16 +137,29 @@ pub(super) fn timeline_working(s: &mut Desktop) {
     finish_scene(s);
 }
 
-/// Composer with the `@` completion drawer open.
+/// Composer with Markdown styling and the `@` completion drawer open.
 pub(super) fn composer(s: &mut Desktop) {
     seed_workspace(s);
-    s.model.composer.draft.text = "@exp".into();
+    let markdown = r"# Export review
+**Review** the [report](https://example.com/report) and `render`.
+- [x] keep the fence
+- [ ] check [local](file://src/export.rs)
+
+```rust
+fn main() {}
+```
+";
+    let token = "@exp";
+    let draft = format!("{markdown}{token}");
+    let completion_end = draft.len();
+    let completion_start = completion_end - token.len();
+    s.model.composer.draft.text = draft;
     s.widgets.draft.focused = true;
     s.reconcile_completion_scope();
     s.model.composer.completion.advance(CompletionToken {
         kind: CompletionKind::File,
-        range: 0..4,
-        query: "exp".into(),
+        range: completion_start..completion_end,
+        query: token.trim_start_matches('@').to_owned(),
     });
     s.model.composer.completion.files = Some(Ok(vec![
         FileSearchMatch {
