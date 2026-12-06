@@ -8,6 +8,7 @@
 pub mod attachments;
 pub mod commands;
 pub mod completion;
+pub mod content;
 pub mod core;
 pub mod driver;
 pub mod filter;
@@ -23,11 +24,12 @@ pub mod time;
 pub mod workspace;
 pub use viz_protocol as protocol;
 pub use viz_rpc::{
-    Client, Connection, DownloadedContent, Endpoint, Error, NotificationEvent, PeerIdentity,
-    Report, ResolveEndpointError, Result, dial, report,
+    Client, Connection, Endpoint, Error, Notification, PeerIdentity, Report, ResolveEndpointError,
+    Result, report,
 };
 
 pub use crate::{
+    content::DownloadedContent,
     driver::Driver,
     reconnect::Reconnect,
     session::{LiveConnection, SessionEvent, SessionHandle},

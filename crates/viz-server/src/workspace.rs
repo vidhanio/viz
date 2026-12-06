@@ -48,13 +48,12 @@ use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, RunId, ThreadId};
 
+use self::{db::Database, worker::SupervisorMsg};
 pub(crate) use self::{
-    blobs::StagedUpload,
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
-    notifications::{Change, WatchLease},
+    notifications::{Change, LiveUpdate, WatchLease},
 };
-use self::{db::Database, worker::SupervisorMsg};
 use crate::{
     config::{Config, HarnessConfig},
     error::Error,
@@ -503,30 +502,16 @@ impl Workspace {
             .await
     }
 
-    /// Begins a disk-streamed upload into `$STATE/<env>/blobs/uploads/`.
-    pub(crate) async fn begin_upload(&self, principal: &str) -> Result<StagedUpload, Error> {
-        self.blobs.begin_upload(principal.to_owned()).await
-    }
-
-    /// Commits a disk-streamed upload under a principal-scoped stage.
-    pub(crate) async fn stage_committed_blob(
+    /// Stages one complete principal-owned upload.
+    pub(crate) async fn stage_blob(
         &self,
         principal_key: &str,
         name: String,
         mime: String,
-        upload: Option<StagedUpload>,
-        expected_size: u64,
+        bytes: Vec<u8>,
     ) -> Result<viz_protocol::BlobInfo, Error> {
         attachments::validate_name(&name)?;
-        let blob = self
-            .blobs
-            .stage_upload(
-                upload,
-                expected_size,
-                principal_key.to_owned(),
-                mime.clone(),
-            )
-            .await?;
+        let blob = self.blobs.stage_bytes(principal_key, bytes, &mime).await?;
         Ok(viz_protocol::BlobInfo {
             reference: viz_protocol::BlobRef {
                 blob: viz_protocol::BlobDigest::try_from(blob.id)?,

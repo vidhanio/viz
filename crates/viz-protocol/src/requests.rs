@@ -607,6 +607,8 @@ pub struct ReadAttachment {
     /// Original bytes or thumbnail variant.
     #[serde(default)]
     pub variant: ContentVariant,
+    /// Most decoded bytes the caller will accept.
+    pub max_bytes: u64,
 }
 
 /// `attachment.read` result.
@@ -629,6 +631,8 @@ pub struct ReadFileBytes {
     /// Original bytes or thumbnail variant.
     #[serde(default)]
     pub variant: ContentVariant,
+    /// Most decoded bytes the caller will accept.
+    pub max_bytes: u64,
 }
 
 /// `file.read` result.
@@ -647,6 +651,8 @@ pub struct ReadEntry {
     pub thread: ThreadId,
     /// Stored entry row id.
     pub entry: EntryId,
+    /// Most decoded bytes the caller will accept.
+    pub max_bytes: u64,
 }
 
 /// `entry.read` result.
@@ -665,6 +671,8 @@ pub struct ReadRequestBody {
     pub thread: ThreadId,
     /// Harness request id.
     pub request: HarnessRequestId,
+    /// Most decoded bytes the caller will accept.
+    pub max_bytes: u64,
 }
 
 /// `blob.stage` params: upload one whole blob before referencing it.

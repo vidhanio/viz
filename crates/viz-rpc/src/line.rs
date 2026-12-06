@@ -16,8 +16,13 @@ pub struct Lines<R> {
 impl<R: AsyncRead + Unpin> Lines<R> {
     /// Wraps `reader`, limiting each line to the protocol's maximum.
     pub fn new(reader: R) -> Self {
+        Self::from_buf_reader(BufReader::new(reader))
+    }
+
+    /// Keeps a buffered reader and the bytes it has already read.
+    pub const fn from_buf_reader(reader: BufReader<R>) -> Self {
         Self {
-            reader: BufReader::new(reader),
+            reader,
             partial: Vec::new(),
             max: viz_protocol::limits::MAX_LINE_BYTES,
         }

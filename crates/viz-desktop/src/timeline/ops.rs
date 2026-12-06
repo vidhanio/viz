@@ -1037,16 +1037,15 @@ impl Desktop {
                     .await
                     .map_err(|error| viz_client::report(&error))?;
                 if matches!(file.body, FileBody::Image) {
-                    let payload = live
-                        .client
-                        .get_file(
-                            root,
-                            &file.path,
-                            ContentVariant::Preview { max_px: 1600 },
-                            limits::PREVIEW_IMAGE_BYTES,
-                        )
-                        .await
-                        .map_err(|error| viz_client::report(&error))?;
+                    let payload = viz_client::content::file(
+                        &live.client,
+                        root,
+                        &file.path,
+                        ContentVariant::Preview { max_px: 1600 },
+                        limits::PREVIEW_IMAGE_BYTES,
+                    )
+                    .await
+                    .map_err(|error| viz_client::report(&error))?;
                     Ok((file, Some(payload.bytes)))
                 } else {
                     Ok((file, None))
@@ -1168,11 +1167,16 @@ impl Desktop {
                         max_px: limits::ATTACHMENT_PREVIEW_PX,
                     }
                 };
-                live.client
-                    .get_attachment(thread, &id_req, variant, limits::ATTACHMENT_TOTAL_BYTES)
-                    .await
-                    .map(|payload| (payload.mime, payload.bytes))
-                    .map_err(|error| viz_client::report(&error))
+                viz_client::content::attachment(
+                    &live.client,
+                    thread,
+                    &id_req,
+                    variant,
+                    limits::ATTACHMENT_TOTAL_BYTES,
+                )
+                .await
+                .map(|payload| (payload.mime, payload.bytes))
+                .map_err(|error| viz_client::report(&error))
             },
             move |desktop, _tx, result| {
                 desktop.apply_thread_attachment_loaded_direct(thread, id, preview_request, result);
@@ -1408,8 +1412,7 @@ async fn save_file(content: &Client, root: Option<FileRoot>, path: &str) -> Resu
         .map_err(|error| viz_client::report(&error))?
         .into_parts();
     let mut file = tokio::fs::File::from_std(file);
-    content
-        .download_file(root, path, &mut file)
+    viz_client::content::download_file(content, root, path, &mut file)
         .await
         .map_err(|error| viz_client::report(&error))?;
     drop(file);
@@ -1424,10 +1427,14 @@ async fn fetch_entry(
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<(u64, Box<EntryData>), String> {
-    let (rev, bytes) = content
-        .get_entry_revisioned(thread, entry, limits::ATTACHMENT_TOTAL_BYTES)
-        .await
-        .map_err(|error| viz_client::report(&error))?;
+    let (rev, bytes) = viz_client::content::entry_revisioned(
+        content,
+        thread,
+        entry,
+        limits::ATTACHMENT_TOTAL_BYTES,
+    )
+    .await
+    .map_err(|error| viz_client::report(&error))?;
     tokio::task::spawn_blocking(move || {
         serde_json::from_slice::<EntryData>(&bytes)
             .map(|data| (rev, Box::new(data)))

@@ -2,18 +2,23 @@
 
 mod socket;
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use serde::Serialize;
 use serde_json::value::RawValue;
-use tokio::{net::UnixStream, sync::mpsc};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::UnixStream,
+    sync::mpsc,
+};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AttachmentContent, Base64Bytes, EntryContent, FileBytes, HELLO, Hello, HelloError,
     HelloRequest, HostId, ListEnvironments, Method, PROTOCOL_VERSION, PeerHello, ReadAttachment,
     ReadEntry, ReadFileBytes, ReadRequestBody, RequestBody, StageBlob, limits,
-    rpc::{ErrorCode, Id, IncomingRequest, Response as JsonResponse, RpcError},
+    rpc::{ErrorCode, Id, IncomingRequest, RpcError},
 };
+use viz_rpc::PeerIdentity;
 
 use crate::{
     config::{self, Config},
@@ -22,13 +27,14 @@ use crate::{
     environments::Peers,
     error::{Error, RequestError},
     rpc::{self, CallCtx, Handler, Principal, handlers},
-    wire::{Response as WireResponse, encode, raw_params},
+    wire::{encode, encode_reply, raw_params, rpc_error},
     workspace::Workspace,
 };
 
 type Result<T, E = SessionError> = std::result::Result<T, E>;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why one client connection ended.
 #[derive(Debug, thiserror::Error)]
@@ -111,29 +117,8 @@ impl Server {
     /// local session or a peer proxy.
     async fn connection(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
         let mut lines = viz_rpc::Lines::new(stream);
-        let Some(line) = lines.next().await? else {
+        let Some((id, hello)) = read_hello(&mut lines).await? else {
             return Ok(());
-        };
-        let request = match parse_request(line.as_bytes()) {
-            Ok(request) => request,
-            Err(error) => {
-                let error = Error::from(error);
-                reply::<Hello>(&mut lines, Id::Null, Err(error)).await?;
-                return Ok(());
-            }
-        };
-        let id = request.id.clone().into_owned();
-        if request.method != HELLO {
-            let error = Error::invalid("expected a hello request");
-            reply::<Hello>(&mut lines, id, Err(error)).await?;
-            return Ok(());
-        }
-        let hello = match rpc::parse::<HelloRequest>(raw_params(&request)) {
-            Ok(hello) => hello,
-            Err(error) => {
-                reply::<Hello>(&mut lines, id, Err(error)).await?;
-                return Ok(());
-            }
         };
         if hello.protocol != PROTOCOL_VERSION {
             refuse(
@@ -169,7 +154,7 @@ impl Server {
                     .await?;
                     return Ok(());
                 }
-                self.proxy(lines, target.to_owned(), line, id).await
+                self.proxy(lines, target.to_owned(), id).await
             }
         }
     }
@@ -194,12 +179,12 @@ impl Server {
             }
             Some(_) => {
                 let error = Error::invalid("invalid peer identity");
-                reply::<Hello>(&mut lines, id, Err(error)).await?;
+                reply::<Hello, _>(&mut lines, id, Err(error)).await?;
                 return Ok(());
             }
         };
-        reply::<Hello>(&mut lines, id.clone(), Ok(self.hello())).await?;
-        let stream = lines.into_inner().into_inner();
+        reply::<Hello, _>(&mut lines, id.clone(), Ok(self.hello())).await?;
+        let stream = lines.into_inner();
         socket::local_session(stream, Arc::clone(self), ctx).await
     }
 
@@ -207,7 +192,6 @@ impl Server {
         self: &Arc<Self>,
         mut lines: viz_rpc::Lines<UnixStream>,
         target: String,
-        hello: String,
         id: Id<'static>,
     ) -> Result<()> {
         let Some(peer) = self.peers.get(&target) else {
@@ -225,38 +209,38 @@ impl Server {
             return Ok(());
         };
         let endpoint = peer.endpoint.clone();
-        let mut peer = match tokio::select! {
+        let hello = PeerIdentity {
+            source: &self.environment,
+            delegation: false,
+        }
+        .hello(None);
+        let (peer, hello) = match tokio::select! {
             () = self.stop.cancelled() => {
                 let error = Error::unavailable("the server is stopping");
-                reply::<Hello>(&mut lines, id, Err(error)).await?;
+                reply::<Hello, _>(&mut lines, id, Err(error)).await?;
                 return Ok(());
             }
-            result = viz_rpc::dial(&endpoint) => result,
+            result = viz_rpc::dial_peer(&endpoint, &hello) => result,
         } {
-            Ok(peer) => viz_rpc::Lines::new(peer),
+            Ok(connected) => connected,
             Err(error) => {
-                let (code, message, data) = dial_failure(&error, &target);
-                refuse(&mut lines, id, code, message, data).await?;
+                let failure = dial_failure(&error, &target);
+                refuse(&mut lines, id, failure.code, failure.message, failure.data).await?;
                 return Ok(());
             }
         };
-        peer.write(&hello).await?;
-        let Some(reply_line) = peer.next().await? else {
-            let error = Error::unavailable(format!("environment {target} closed the handshake"));
-            reply::<Hello>(&mut lines, id, Err(error)).await?;
-            return Ok(());
-        };
-        let response: JsonResponse<'_, Hello> = serde_json::from_str(&reply_line)?;
-        if response.payload.into_result().is_err() {
-            lines.write(&reply_line).await?;
+        if !self
+            .check_proxy_target(&mut lines, &id, &target, &hello)
+            .await?
+        {
             return Ok(());
         }
-        lines.write(&reply_line).await?;
+        reply::<Hello, _>(&mut lines, id, Ok(hello)).await?;
         if !self.peers.reachable(&target) {
             self.peers.wake(&target);
         }
-        let mut client = lines.into_inner().into_inner();
-        let mut peer = peer.into_inner().into_inner();
+        let mut client = lines.into_inner();
+        let mut peer = peer;
         tokio::select! {
             () = self.stop.cancelled() => {}
             result = tokio::io::copy_bidirectional(&mut client, &mut peer) => { result?; }
@@ -264,17 +248,29 @@ impl Server {
         Ok(())
     }
 
-    async fn call(
+    /// Refuses a peer that answers for another environment.
+    async fn check_proxy_target(
         &self,
-        ctx: &CallCtx,
-        method: &str,
-        raw: &str,
-        selected: Option<Route>,
-    ) -> std::result::Result<Box<RawValue>, Error> {
-        match selected {
-            Some(Route::Service(call)) => call(self, ctx, raw).await,
-            _ => Err(rpc::unknown(method)),
+        lines: &mut viz_rpc::Lines<UnixStream>,
+        id: &Id<'static>,
+        target: &str,
+        hello: &Hello,
+    ) -> Result<bool> {
+        if hello.environment == target {
+            return Ok(true);
         }
+        refuse(
+            lines,
+            id.clone(),
+            ErrorCode::NOT_FOUND,
+            format!("this is environment {}, not {target}", hello.environment),
+            Some(HelloError::UnknownEnvironment {
+                expected: target.to_owned(),
+                actual: hello.environment.clone(),
+            }),
+        )
+        .await?;
+        Ok(false)
     }
 
     fn hello(&self) -> Hello {
@@ -285,132 +281,14 @@ impl Server {
             host: self.host.clone(),
         }
     }
-}
 
-fn dial_failure(error: &viz_rpc::Error, target: &str) -> (ErrorCode, String, Option<HelloError>) {
-    match error {
-        viz_rpc::Error::Protocol { server } => (
-            ErrorCode::INVALID_PARAMS,
-            format!("environment {target} speaks protocol {server}"),
-            Some(HelloError::Protocol { server: *server }),
-        ),
-        viz_rpc::Error::Environment { actual, .. } => (
-            ErrorCode::NOT_FOUND,
-            format!("this is environment {actual}, not {target}"),
-            Some(HelloError::UnknownEnvironment {
-                expected: target.to_owned(),
-                actual: actual.clone(),
-            }),
-        ),
-        error => (ErrorCode::UNAVAILABLE, viz_rpc::report(error), None),
-    }
-}
-
-async fn reply<T: Serialize>(
-    lines: &mut viz_rpc::Lines<UnixStream>,
-    id: Id<'_>,
-    result: std::result::Result<T, Error>,
-) -> Result<()> {
-    let line = serde_json::to_string(&WireResponse::new(id, result))?;
-    lines.write(&line).await?;
-    Ok(())
-}
-
-async fn refuse(
-    lines: &mut viz_rpc::Lines<UnixStream>,
-    id: Id<'_>,
-    code: ErrorCode,
-    message: String,
-    data: Option<HelloError>,
-) -> Result<()> {
-    let error = RpcError {
-        code,
-        message,
-        data: data.and_then(|reason| serde_json::to_value(reason).ok()),
-    };
-    let line = serde_json::to_string(&JsonResponse::<Hello>::new(id, Err(error)))?;
-    lines.write(&line).await?;
-    Ok(())
-}
-
-fn parse_request(data: &[u8]) -> std::result::Result<IncomingRequest<'_>, RequestError> {
-    let request: IncomingRequest<'_> = serde_json::from_slice(data).map_err(|error| {
-        if error.is_syntax() || error.is_eof() {
-            RequestError::Malformed(error)
-        } else {
-            RequestError::NotARequest(error)
-        }
-    })?;
-    if request.id == Id::Null {
-        return Err(RequestError::NoId);
-    }
-    Ok(request)
-}
-
-handlers! {
-    Server {
-        ListEnvironments, sync |server, _| {
-            Ok(viz_protocol::EnvironmentList { environments: server.peers.list() })
-        }
-        ReadAttachment, |server, _ctx, ReadAttachment { thread, attachment, variant }| {
-            let limit = limits::ATTACHMENT_TOTAL_BYTES;
-            let (bytes, total, mime) = server
-                .workspace
-                .read_attachment_chunk(thread, &attachment, variant, 0, limit)
-                .await?;
-            whole("attachment", total, limit)?;
-            Ok(AttachmentContent { mime, data: Base64Bytes(bytes) })
-        }
-        ReadFileBytes, |server, _ctx, ReadFileBytes { root, path, variant }| {
-            let limit = limits::ATTACHMENT_TOTAL_BYTES;
-            let (bytes, total, mime, _) = server
-                .workspace
-                .read_file_chunk(root, &path, variant, 0, limit)
-                .await?;
-            whole("file", total, limit)?;
-            Ok(FileBytes { mime, data: Base64Bytes(bytes) })
-        }
-        ReadEntry, |server, _ctx, ReadEntry { thread, entry }| {
-            let limit = limits::ATTACHMENT_TOTAL_BYTES;
-            let (bytes, total, revision) = server
-                .workspace
-                .read_entry_chunk(thread, entry, None, 0, limit)
-                .await?;
-            whole("entry", total, limit)?;
-            Ok(EntryContent { revision, data: Base64Bytes(bytes) })
-        }
-        ReadRequestBody, |server, _ctx, ReadRequestBody { thread, request }| {
-            server.read_request_body(thread, request).await
-        }
-        StageBlob, |server, ctx, StageBlob { name, mime, data }| {
-            let principal = ctx.principal.key();
-            let mut upload = server.workspace.begin_upload(&principal).await?;
-            let size = upload.append(0, bytes::Bytes::from(data.0)).await?;
-            server
-                .workspace
-                .stage_committed_blob(&principal, name, mime, Some(upload), size)
-                .await
-        }
-    }
-}
-
-fn whole(what: &str, total: u64, limit: usize) -> std::result::Result<(), Error> {
-    if total > limit as u64 {
-        return Err(Error::invalid(format!(
-            "{what} exceeds the {}-MiB limit",
-            limit / (1024 * 1024)
-        )));
-    }
-    Ok(())
-}
-
-impl Server {
     async fn read_request_body(
         &self,
         thread: viz_protocol::ThreadId,
         request: viz_protocol::HarnessRequestId,
+        max_bytes: u64,
     ) -> std::result::Result<RequestBody, Error> {
-        let limit = limits::REQUEST_BODY_BYTES;
+        let limit = bounded(limits::REQUEST_BODY_BYTES, max_bytes);
         if let Some((bytes, total)) = self
             .workspace
             .read_request_chunk_optional(thread, request, 0, limit)
@@ -432,19 +310,219 @@ impl Server {
         self.peers
             .call(
                 &environment,
-                &ReadRequestBody { thread, request },
+                &ReadRequestBody {
+                    thread,
+                    request,
+                    max_bytes: max_bytes.min(limits::REQUEST_BODY_BYTES as u64),
+                },
                 Duration::ZERO,
             )
             .await
     }
 }
 
-type RpcResult<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = std::result::Result<Box<RawValue>, Error>> + Send + 'a>,
->;
+/// The hello error a gateway returns when dialing a peer fails.
+struct DialFailure {
+    code: ErrorCode,
+    message: String,
+    data: Option<HelloError>,
+}
+
+fn dial_failure(error: &viz_rpc::Error, target: &str) -> DialFailure {
+    match error {
+        viz_rpc::Error::Protocol { server } => DialFailure {
+            code: ErrorCode::INVALID_PARAMS,
+            message: format!("environment {target} speaks protocol {server}"),
+            data: Some(HelloError::Protocol { server: *server }),
+        },
+        viz_rpc::Error::Environment { actual, .. } => DialFailure {
+            code: ErrorCode::NOT_FOUND,
+            message: format!("this is environment {actual}, not {target}"),
+            data: Some(HelloError::UnknownEnvironment {
+                expected: target.to_owned(),
+                actual: actual.clone(),
+            }),
+        },
+        viz_rpc::Error::Ssh {
+            message,
+            permanent: true,
+        } => DialFailure {
+            code: ErrorCode::UNAVAILABLE,
+            message: message.clone(),
+            data: Some(HelloError::Ssh {
+                message: message.clone(),
+            }),
+        },
+        error @ (viz_rpc::Error::Connect { .. }
+        | viz_rpc::Error::Ssh {
+            permanent: false, ..
+        }
+        | viz_rpc::Error::Rpc { .. }
+        | viz_rpc::Error::Encode { .. }
+        | viz_rpc::Error::Decode { .. }
+        | viz_rpc::Error::WriteContent(_)
+        | viz_rpc::Error::Closed(_)) => DialFailure {
+            code: ErrorCode::UNAVAILABLE,
+            message: viz_rpc::report(error),
+            data: None,
+        },
+    }
+}
+
+/// Reads the first line as a hello, writing a refusal when it is not one.
+///
+/// A closed stream or a client that missed the hello deadline is not waiting
+/// for a reply, so both return `None` without writing.
+async fn read_hello(
+    lines: &mut viz_rpc::Lines<UnixStream>,
+) -> Result<Option<(Id<'static>, HelloRequest)>> {
+    let line = match tokio::time::timeout(HELLO_TIMEOUT, lines.next()).await {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) | Err(_) => return Ok(None),
+        Ok(Err(error)) => return Err(error.into()),
+    };
+    let request = match parse_request(line.as_bytes()) {
+        Ok(request) => request,
+        Err(error) => {
+            let error = Error::from(error);
+            reply::<Hello, _>(lines, Id::Null, Err(error)).await?;
+            return Ok(None);
+        }
+    };
+    let id = request.id.clone().into_owned();
+    if request.method != HELLO {
+        let error = Error::invalid("expected a hello request");
+        reply::<Hello, _>(lines, id, Err(error)).await?;
+        return Ok(None);
+    }
+    match rpc::parse::<HelloRequest>(raw_params(&request)) {
+        Ok(hello) => Ok(Some((id, hello))),
+        Err(error) => {
+            reply::<Hello, _>(lines, id, Err(error)).await?;
+            Ok(None)
+        }
+    }
+}
+
+async fn reply<T: Serialize, R: AsyncRead + AsyncWrite + Unpin>(
+    lines: &mut viz_rpc::Lines<R>,
+    id: Id<'_>,
+    result: std::result::Result<T, Error>,
+) -> Result<()> {
+    let line = encode_reply(id, result.map_err(|error| rpc_error(&error)))?;
+    lines.write(&line).await?;
+    Ok(())
+}
+
+async fn write_error<R: AsyncRead + AsyncWrite + Unpin>(
+    lines: &mut viz_rpc::Lines<R>,
+    id: Id<'_>,
+    error: RpcError,
+) -> Result<()> {
+    let line = encode_reply::<Hello>(id, Err(error))?;
+    lines.write(&line).await?;
+    Ok(())
+}
+
+async fn refuse<R: AsyncRead + AsyncWrite + Unpin>(
+    lines: &mut viz_rpc::Lines<R>,
+    id: Id<'_>,
+    code: ErrorCode,
+    message: String,
+    data: Option<HelloError>,
+) -> Result<()> {
+    write_error(
+        lines,
+        id,
+        RpcError {
+            code,
+            message,
+            data: data.and_then(|reason| serde_json::to_value(reason).ok()),
+        },
+    )
+    .await
+}
+
+fn parse_request(data: &[u8]) -> std::result::Result<IncomingRequest<'_>, RequestError> {
+    let request: IncomingRequest<'_> = serde_json::from_slice(data).map_err(|error| {
+        if error.is_syntax() || error.is_eof() {
+            RequestError::Malformed(error)
+        } else {
+            RequestError::NotARequest(error)
+        }
+    })?;
+    if request.id == Id::Null {
+        return Err(RequestError::NoId);
+    }
+    Ok(request)
+}
+
+handlers! {
+    Server {
+        ListEnvironments, sync |server, _| {
+            Ok(viz_protocol::EnvironmentList { environments: server.peers.list() })
+        }
+        ReadAttachment, |server, _ctx, ReadAttachment { thread, attachment, variant, max_bytes }| {
+            let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
+            let (bytes, total, mime) = server
+                .workspace
+                .read_attachment_chunk(thread, &attachment, variant, 0, limit)
+                .await?;
+            whole("attachment", total, limit)?;
+            Ok(AttachmentContent { mime, data: Base64Bytes(bytes) })
+        }
+        ReadFileBytes, |server, _ctx, ReadFileBytes { root, path, variant, max_bytes }| {
+            let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
+            let (bytes, total, mime, _) = server
+                .workspace
+                .read_file_chunk(root, &path, variant, 0, limit)
+                .await?;
+            whole("file", total, limit)?;
+            Ok(FileBytes { mime, data: Base64Bytes(bytes) })
+        }
+        ReadEntry, |server, _ctx, ReadEntry { thread, entry, max_bytes }| {
+            let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
+            let (bytes, total, revision) = server
+                .workspace
+                .read_entry_chunk(thread, entry, None, 0, limit)
+                .await?;
+            whole("entry", total, limit)?;
+            Ok(EntryContent { revision, data: Base64Bytes(bytes) })
+        }
+        ReadRequestBody, |server, _ctx, ReadRequestBody { thread, request, max_bytes }| {
+            server.read_request_body(thread, request, max_bytes).await
+        }
+        StageBlob, |server, ctx, StageBlob { name, mime, data }| {
+            whole("blob", data.0.len() as u64, limits::ATTACHMENT_TOTAL_BYTES)?;
+            server
+                .workspace
+                .stage_blob(&ctx.principal.key(), name, mime, data.0)
+                .await
+        }
+    }
+}
+
+fn bounded(hard: usize, requested: u64) -> usize {
+    usize::try_from(requested).unwrap_or(usize::MAX).min(hard)
+}
+
+fn whole(what: &str, total: u64, limit: usize) -> std::result::Result<(), Error> {
+    if total > limit as u64 {
+        return Err(Error::invalid(format!(
+            "{what} too large to transfer ({} MiB > {} MiB)",
+            total.div_ceil(limits::MIB as u64),
+            (limit as u64).div_ceil(limits::MIB as u64)
+        )));
+    }
+    Ok(())
+}
+
+type RpcResult<'a> =
+    std::pin::Pin<Box<dyn Future<Output = std::result::Result<Box<RawValue>, Error>> + Send + 'a>>;
 type ServiceCall<C> = for<'a> fn(&'a C, &'a CallCtx, &'a str) -> RpcResult<'a>;
 type SessionCall<C> = for<'a> fn(&'a mut C, &'a CallCtx, &'a str) -> RpcResult<'a>;
 
+#[derive(Clone, Copy)]
 enum Route {
     Service(ServiceCall<Server>),
     Subscription(SessionCall<socket::Subscriptions>),

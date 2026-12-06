@@ -1,12 +1,10 @@
 //! Tokio execution of transport commands emitted by the pure client core.
 
-use std::collections::VecDeque;
-
-use viz_rpc::NotificationEvent;
+use viz_rpc::Notification;
 
 use crate::{
     Client, Connection, Endpoint, Result,
-    core::{Change, Command, Core, Deferred, Event, Recovery},
+    core::{Change, Command, Core, Event, Recovery},
     protocol::{
         Hello, ListQueue, ListRequests, Method, Snapshot, ThreadChange, ThreadId, ThreadSnapshot,
         ThreadState, Watch, WatchPage, WatchWorkspace, WorkspaceSnapshot, limits, rpc::ErrorCode,
@@ -19,7 +17,6 @@ use crate::{
 pub struct Driver {
     connection: Connection,
     core: Core,
-    pending: VecDeque<Deferred>,
 }
 
 /// Baselines for an interactive session's workspace and selected thread.
@@ -27,6 +24,44 @@ pub struct Driver {
 pub struct RestoredWatches {
     pub workspace: Snapshot<WorkspaceSnapshot>,
     pub thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
+}
+
+/// The failure event that ends a watch attempt, when `command` starts one.
+const fn failure_event(command: &Command) -> Option<Event> {
+    match command {
+        Command::WatchWorkspace(request) => Some(Event::WatchWorkspaceFailed(request.stream)),
+        Command::WatchThread {
+            request,
+            recovery: false,
+        } => Some(Event::WatchThreadFailed(request.stream)),
+        Command::WatchGit { request, .. } => Some(Event::WatchGitFailed(request.stream)),
+        Command::WatchThread { recovery: true, .. }
+        | Command::UnwatchThread(_)
+        | Command::UnwatchGit(_) => None,
+    }
+}
+
+/// The thread whose watch a recovery command re-establishes.
+const fn recovering_thread(command: &Command) -> Option<ThreadId> {
+    match command {
+        Command::WatchThread {
+            request,
+            recovery: true,
+        } => Some(request.thread),
+        Command::WatchGit {
+            request,
+            recovery: true,
+        } => Some(request.thread),
+        Command::WatchWorkspace(_)
+        | Command::WatchThread {
+            recovery: false, ..
+        }
+        | Command::WatchGit {
+            recovery: false, ..
+        }
+        | Command::UnwatchThread(_)
+        | Command::UnwatchGit(_) => None,
+    }
 }
 
 impl Driver {
@@ -41,7 +76,6 @@ impl Driver {
         Ok(Self {
             connection,
             core: Core::default(),
-            pending: VecDeque::default(),
         })
     }
 
@@ -144,7 +178,19 @@ impl Driver {
                 thread,
                 change: ThreadChange::State(state),
             } => (*thread, state.as_mut()),
-            _ => return Ok(Some(change)),
+            Change::Thread {
+                change:
+                    ThreadChange::Upsert(_)
+                    | ThreadChange::Reset
+                    | ThreadChange::Live(_)
+                    | ThreadChange::Cursor,
+                ..
+            }
+            | Change::WorkspaceSnapshot(_)
+            | Change::Workspace { .. }
+            | Change::ThreadRemoved { .. }
+            | Change::Git { .. }
+            | Change::Harnesses => return Ok(Some(change)),
         };
         match self.hydrate_thread_state(thread, state).await {
             Ok(()) => Ok(Some(change)),
@@ -280,26 +326,8 @@ impl Driver {
         let Some(command) = transition.command else {
             return self.hydrate(transition.change).await;
         };
-        let failed = match &command {
-            Command::WatchWorkspace(request) => Some(Event::WatchWorkspaceFailed(request.stream)),
-            Command::WatchThread {
-                request,
-                recovery: false,
-            } => Some(Event::WatchThreadFailed(request.stream)),
-            Command::WatchGit { request, .. } => Some(Event::WatchGitFailed(request.stream)),
-            _ => None,
-        };
-        let recovering = match &command {
-            Command::WatchThread {
-                request,
-                recovery: true,
-            } => Some(request.thread),
-            Command::WatchGit {
-                request,
-                recovery: true,
-            } => Some(request.thread),
-            _ => None,
-        };
+        let failed = failure_event(&command);
+        let recovering = recovering_thread(&command);
         match self.execute(command).await {
             Ok(Some(event)) => {
                 let mut next = self.core.apply(event);
@@ -420,49 +448,22 @@ impl Driver {
 
     /// Pulls one update. Dropping this future leaves the receive queue intact.
     pub async fn recv(&mut self) -> Option<Incoming> {
-        if !self.pending.is_empty() {
-            return Some(Incoming(IncomingKind::Recover));
-        }
-        self.connection
-            .notifications
-            .recv()
-            .await
-            .map(|event| Incoming(IncomingKind::Transport(event)))
+        self.connection.notifications.recv().await.map(Incoming)
     }
 
-    /// Accepts a received update, recovering subscriptions after a receive gap.
+    /// Accepts a received update.
     ///
     /// # Errors
     ///
-    /// Returns a connection or server error if recovery fails.
+    /// Returns a connection or server error if applying it fails.
     pub async fn accept(&mut self, incoming: Incoming) -> Result<Option<Change>> {
-        match incoming.0 {
-            IncomingKind::Transport(NotificationEvent::Note(note)) => {
-                self.apply(Event::Notification(note)).await
-            }
-            IncomingKind::Transport(NotificationEvent::Lagged(gap)) => {
-                self.pending.extend(self.core.lagged(&gap));
-                Ok(None)
-            }
-            IncomingKind::Recover => match self.pending.pop_front() {
-                Some(deferred) if deferred.is_current(&self.core) => {
-                    self.apply(deferred.into_event()).await
-                }
-                Some(_) | None => Ok(None),
-            },
-        }
+        self.apply(Event::Notification(incoming.0)).await
     }
 }
 
 /// A notification awaiting sequencing by its connection driver.
 #[derive(Debug)]
-pub struct Incoming(IncomingKind);
-
-#[derive(Debug)]
-enum IncomingKind {
-    Transport(NotificationEvent),
-    Recover,
-}
+pub struct Incoming(Notification);
 
 impl Drop for Driver {
     fn drop(&mut self) {

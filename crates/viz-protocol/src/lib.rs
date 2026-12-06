@@ -315,6 +315,11 @@ pub enum HelloError {
         /// The environment that answered.
         actual: String,
     },
+    /// The remote transport failed permanently and needs manual intervention.
+    Ssh {
+        /// OpenSSH diagnostic.
+        message: String,
+    },
 }
 
 /// The serving environment, as the handshake's success reply describes it.

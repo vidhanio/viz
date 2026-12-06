@@ -5,21 +5,16 @@
 //! replicas, and presentation on top of it.
 
 mod client;
-mod content;
-mod endpoint;
 mod error;
 mod line;
 mod ssh;
 
+pub use viz_config::{Endpoint, ResolveEndpointError};
 pub use viz_protocol as protocol;
+pub use viz_protocol::Notification;
 
 pub use crate::{
-    client::{
-        Client, Connection, Io, NotificationEvent, NotificationGap, Notifications, PeerIdentity,
-        dial,
-    },
-    content::DownloadedContent,
-    endpoint::{Endpoint, ResolveEndpointError},
+    client::{Client, Connection, Io, Notifications, PeerIdentity, dial_peer},
     error::{Error, Report, Result, report},
     line::Lines,
 };

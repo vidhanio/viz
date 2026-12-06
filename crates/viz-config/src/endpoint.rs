@@ -2,7 +2,7 @@
 
 use std::{fmt, path::PathBuf};
 
-use viz_config::{Connection, default_socket, validate_socket_path};
+use crate::{Connection, default_socket, validate_socket_path};
 
 /// A validated server endpoint.
 #[derive(Debug, Clone)]
@@ -17,8 +17,7 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    /// Resolves connection settings, defaulting to
-    /// [`viz_config::default_socket`] when no transport is configured.
+    /// Resolves connection settings, defaulting to the standard socket.
     ///
     /// # Errors
     ///
@@ -33,7 +32,7 @@ impl Endpoint {
                 || destination.starts_with('-')
                 || destination
                     .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
+                    .any(|character| character.is_whitespace() || character.is_control())
             {
                 return Err(ResolveEndpointError::InvalidSshDestination);
             }
@@ -93,5 +92,5 @@ pub enum ResolveEndpointError {
     CommandWithoutSsh,
     /// The default or configured Unix socket path is invalid.
     #[error(transparent)]
-    Socket(#[from] viz_config::Error),
+    Socket(#[from] crate::Error),
 }

@@ -395,9 +395,9 @@ fn parse_line_fragment(frag: &str) -> Option<(NonZeroU32, NonZeroU32)> {
         digits.parse::<NonZeroU32>().ok()
     };
     if let Some((start, end)) = frag.split_once('-') {
-        let a = parse_num(start)?;
-        let b = parse_num(end)?;
-        Some((a.min(b), a.max(b)))
+        let start = parse_num(start)?;
+        let end = parse_num(end)?;
+        Some((start.min(end), start.max(end)))
     } else {
         let line = parse_num(frag)?;
         Some((line, line))

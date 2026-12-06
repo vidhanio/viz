@@ -10,7 +10,7 @@ use std::{
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::{
-    io::{AsyncWriteExt as _, ReadHalf, WriteHalf},
+    io::{AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf},
     net::UnixStream,
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
@@ -24,11 +24,11 @@ use viz_protocol::{
 use super::{Route, Server, SessionError, parse_request, route};
 use crate::{
     error::Error,
-    rpc::{CallCtx, SessionHandler},
-    wire::{Id, Notification, Response, ThreadId, raw_params},
+    rpc::{CallCtx, SessionHandler, unknown},
+    wire::{Id, Notification, ThreadId, encode_reply, raw_params, rpc_error},
     workspace::{
-        Change, WatchLease,
-        journal::{BindingChange, PAGE_BYTES, Payload},
+        Change, LiveUpdate, WatchLease,
+        journal::{BindingChange, PAGE_BYTES, Payload, Record},
     },
 };
 
@@ -37,7 +37,8 @@ type Result<T, E = SessionError> = std::result::Result<T, E>;
 const MAX_SERVICE_REQUESTS: usize = 32;
 const MAX_THREAD_WATCHES: usize = 32;
 const MAX_CHECKOUT_WATCHES: usize = 32;
-const WRITE_QUEUE: usize = 64;
+/// Lines buffered for the writer before producers wait for capacity.
+const WRITE_QUEUE: usize = 8;
 
 #[derive(Serialize)]
 struct NotificationFrame<'a, T> {
@@ -76,13 +77,14 @@ async fn send_note(outgoing: &mpsc::Sender<String>, value: Notification) -> Resu
         #[serde(flatten)]
         notification: Notification,
     }
-    outgoing
-        .send(json_line(&Note {
+    queue(
+        outgoing,
+        json_line(&Note {
             jsonrpc: "2.0",
             notification: value,
-        })?)
-        .await?;
-    Ok(())
+        })?,
+    )
+    .await
 }
 
 struct WatchCursor {
@@ -124,20 +126,23 @@ impl DirectoryPages {
 /// Serves one local client until it disconnects, writes fail, or the server
 /// stops.
 pub(super) async fn local_session(
-    stream: UnixStream,
+    stream: BufReader<UnixStream>,
     server: Arc<Server>,
     ctx: CallCtx,
 ) -> Result<()> {
     let (read, write) = tokio::io::split(stream);
     let (outgoing, lines) = mpsc::channel(WRITE_QUEUE);
-    let mut writer = tokio::spawn(write_lines(write, lines));
-    let result = session(read, &server, &ctx, outgoing.clone(), &mut writer).await;
-    writer.abort();
-    result
+    let writer = tokio::spawn(write_lines(write, lines));
+    session(read, &server, &ctx, outgoing, writer).await
 }
 
+/// Writes queued lines until the session closes.
+///
+/// The writer is a separate task, so a blocked socket write cannot itself
+/// stall request parsing; producers apply backpressure through the queue.
+/// There is deliberately no write timeout.
 async fn write_lines(
-    mut write: WriteHalf<UnixStream>,
+    mut write: WriteHalf<BufReader<UnixStream>>,
     mut lines: mpsc::Receiver<String>,
 ) -> std::io::Result<()> {
     while let Some(line) = lines.recv().await {
@@ -147,117 +152,214 @@ async fn write_lines(
     Ok(())
 }
 
+/// Serves requests until the client closes stdin or the connection ends.
+///
+/// The writer task is scoped here: on a clean EOF it gets up to two seconds to
+/// finish replies for accepted requests, then the session aborts it.
+/// Per-connection state that survives across requests.
+struct SessionState {
+    subscriptions: Subscriptions,
+    checkout: CheckoutWatches,
+    jobs: JoinSet<Result<()>>,
+    git_jobs: JoinSet<()>,
+}
+
+impl SessionState {
+    fn new(server: &Arc<Server>) -> Self {
+        Self {
+            subscriptions: Subscriptions::new(Arc::clone(server)),
+            checkout: CheckoutWatches::new(Arc::clone(server)),
+            jobs: JoinSet::new(),
+            git_jobs: JoinSet::new(),
+        }
+    }
+
+    /// Handles one request line, including reporting a parse failure.
+    async fn dispatch(
+        &mut self,
+        line: &str,
+        server: &Arc<Server>,
+        ctx: &CallCtx,
+        outgoing: &mpsc::Sender<String>,
+    ) -> Result<()> {
+        let request = match parse_request(line.as_bytes()) {
+            Ok(request) => request,
+            Err(error) => {
+                send_response(outgoing, Id::Null, Err(error.into())).await?;
+                return Ok(());
+            }
+        };
+        match route(request.method_name()) {
+            Some(Route::Subscription(call)) => {
+                let raw = raw_params(&request).to_owned();
+                let result = call(&mut self.subscriptions, ctx, &raw).await;
+                send_response(outgoing, request.id.into_owned(), result).await?;
+                self.subscriptions.refresh_previews(outgoing).await?;
+            }
+            Some(Route::Checkout(call)) => {
+                let raw = raw_params(&request).to_owned();
+                let result = call(&mut self.checkout, ctx, &raw).await;
+                send_response(outgoing, request.id.into_owned(), result).await?;
+                self.start_git_watch(server, outgoing);
+            }
+            Some(Route::Service(_)) if self.jobs.len() >= MAX_SERVICE_REQUESTS => {
+                send_response(
+                    outgoing,
+                    request.id.into_owned(),
+                    Err(Error::unavailable("too many requests in flight")),
+                )
+                .await?;
+            }
+            Some(Route::Service(call)) => {
+                let raw = raw_params(&request).to_owned();
+                let pending = PendingCall {
+                    id: request.id.into_owned(),
+                    method: request.method.into_owned(),
+                    raw,
+                    call,
+                };
+                let server = Arc::clone(server);
+                let outgoing = outgoing.clone();
+                let ctx = ctx.clone();
+                self.jobs
+                    .spawn(async move { client_call(&server, &ctx, &outgoing, pending).await });
+            }
+            None => {
+                let error = unknown(request.method_name());
+                send_response(outgoing, request.id.into_owned(), Err(error)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the watcher requested by the checkout call just handled.
+    fn start_git_watch(&mut self, server: &Arc<Server>, outgoing: &mpsc::Sender<String>) {
+        let Some(job) = self.checkout.pending.take() else {
+            return;
+        };
+        let thread = job.thread;
+        let handle = self
+            .git_jobs
+            .spawn(watch_checkout(Arc::clone(server), outgoing.clone(), job));
+        self.checkout.watches.insert(thread, handle);
+    }
+}
+
 async fn session(
-    read: ReadHalf<UnixStream>,
+    read: ReadHalf<BufReader<UnixStream>>,
     server: &Arc<Server>,
     ctx: &CallCtx,
     outgoing: mpsc::Sender<String>,
-    writer: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    mut writer: tokio::task::JoinHandle<std::io::Result<()>>,
 ) -> Result<()> {
-    let mut lines = viz_rpc::Lines::new(read);
-    let mut events = server.workspace.subscribe();
-    let mut subscriptions = Subscriptions::new(Arc::clone(server));
-    let mut checkout = CheckoutWatches::new(Arc::clone(server));
-    let mut jobs = JoinSet::new();
-    let mut git_jobs = JoinSet::new();
-    loop {
-        tokio::select! {
-            () = server.stop.cancelled() => return Ok(()),
-            result = &mut *writer => {
-                return match result {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error.into()),
-                    Err(error) => Err(SessionError::Io(std::io::Error::other(error))),
-                };
-            }
-            result = jobs.join_next(), if !jobs.is_empty() => reap(result),
-            result = git_jobs.join_next_with_id(), if !git_jobs.is_empty() => {
-                if let Some(result) = result {
-                    let id = result.map_or_else(
-                        |error: tokio::task::JoinError| error.id(),
-                        |(id, ())| id,
-                    );
-                    checkout.watches.retain(|_, handle| handle.id() != id);
+    let mut shutdown = Shutdown::ConnectionClosed;
+    let mut state = SessionState::new(server);
+    let result = async {
+        let mut lines = viz_rpc::Lines::new(read);
+        let mut events = server.workspace.subscribe();
+        loop {
+            tokio::select! {
+                () = server.stop.cancelled() => return Ok(()),
+                result = &mut writer => {
+                    return match result {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(error)) => Err(error.into()),
+                        Err(error) => Err(SessionError::Io(std::io::Error::other(error))),
+                    };
+                }
+                result = state.jobs.join_next(), if !state.jobs.is_empty() => reap(result)?,
+                result = state.git_jobs.join_next_with_id(), if !state.git_jobs.is_empty() => {
+                    if let Some(result) = result {
+                        let id = result.map_or_else(
+                            |error: tokio::task::JoinError| error.id(),
+                            |(id, ())| id,
+                        );
+                        state.checkout.watches.retain(|_, handle| handle.id() != id);
+                    }
+                }
+                event = events.recv() => match event {
+                    Ok(change) => state.subscriptions.publish(change, &outgoing).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        state.subscriptions.invalidate(&outgoing).await?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+                line = lines.next() => {
+                    let Some(line) = line? else {
+                        shutdown = Shutdown::InputClosed;
+                        break;
+                    };
+                    state.dispatch(&line, server, ctx, &outgoing).await?;
                 }
             }
-            event = events.recv() => match event {
-                Ok(change) => subscriptions.publish(change, &outgoing).await?,
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    subscriptions.invalidate(&outgoing).await?;
+        }
+        Ok(())
+    }
+    .await;
+    finish(shutdown, state, outgoing, writer).await;
+    result
+}
+
+/// How a session stopped reading requests.
+#[derive(Clone, Copy)]
+enum Shutdown {
+    /// The stream ended, so a stdio bridge may expect queued replies.
+    InputClosed,
+    /// The connection was cancelled or failed; no reader is waiting.
+    ConnectionClosed,
+}
+
+/// Releases request, sender, and writer resources after the read loop ends.
+async fn finish(
+    shutdown: Shutdown,
+    mut state: SessionState,
+    outgoing: mpsc::Sender<String>,
+    mut writer: tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let input_closed = matches!(shutdown, Shutdown::InputClosed);
+    if input_closed {
+        // A clean EOF only stops reading new requests. Requests already
+        // accepted still own their replies, so let them finish rather than
+        // committing work whose caller never hears the answer.
+        while let Some(result) = state.jobs.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(error = %error, "accepted request failed after stdin closed");
                 }
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            },
-            line = lines.next() => {
-                let Some(line) = line? else { return Ok(()) };
-                let request = match parse_request(line.as_bytes()) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        send_response(&outgoing, Id::Null, Err(error.into())).await?;
-                        continue;
-                    }
-                };
-                match route(request.method_name()) {
-                    Some(Route::Subscription(call)) => {
-                        let raw = raw_params(&request).to_owned();
-                        let result = call(&mut subscriptions, ctx, &raw).await;
-                        send_response(&outgoing, request.id.into_owned(), result).await?;
-                        subscriptions.refresh_previews(&outgoing).await?;
-                    }
-                    Some(Route::Checkout(call)) => {
-                        let raw = raw_params(&request).to_owned();
-                        let result = call(&mut checkout, ctx, &raw).await;
-                        send_response(&outgoing, request.id.into_owned(), result).await?;
-                        if let Some(job) = checkout.pending.take() {
-                            let thread = job.thread;
-                            let handle = git_jobs.spawn(watch_checkout(
-                                Arc::clone(server),
-                                outgoing.clone(),
-                                job,
-                            ));
-                            checkout.watches.insert(thread, handle);
-                        }
-                    }
-                    _selected if jobs.len() >= MAX_SERVICE_REQUESTS => {
-                        send_response(
-                            &outgoing,
-                            request.id.into_owned(),
-                            Err(Error::unavailable("too many requests in flight")),
-                        )
-                        .await?;
-                    }
-                    selected => {
-                        let args = raw_params(&request).to_owned();
-                        let method = request.method.into_owned();
-                        let id = request.id.into_owned();
-                        let server = Arc::clone(server);
-                        let outgoing = outgoing.clone();
-                        let ctx = ctx.clone();
-                        jobs.spawn(async move {
-                            if let Err(error) = client_call(
-                                &server, &ctx, id, &method, &args, selected, &outgoing,
-                            )
-                            .await
-                            {
-                                tracing::debug!(
-                                    error = &error as &dyn std::error::Error,
-                                    %method,
-                                    "client request ended"
-                                );
-                            }
-                        });
-                    }
+                Err(error) => {
+                    tracing::debug!(error = %error, "accepted request stopped after stdin closed");
                 }
             }
         }
     }
+    // Socket failures and stops have no reader waiting for replies. Abort
+    // remaining work and reap it so its writer senders are gone before the
+    // queue is closed.
+    state.jobs.abort_all();
+    while state.jobs.join_next().await.is_some() {}
+    state.git_jobs.abort_all();
+    while state.git_jobs.join_next().await.is_some() {}
+    drop(state);
+    // Closing the last sender is what tells the writer to finish its queue.
+    drop(outgoing);
+    if input_closed
+        && tokio::time::timeout(Duration::from_secs(2), &mut writer)
+            .await
+            .is_err()
+    {
+        tracing::debug!("timed out draining replies after stdin closed");
+    }
+    writer.abort();
 }
 
-fn reap(result: Option<std::result::Result<(), tokio::task::JoinError>>) {
-    if let Some(Err(error)) = result {
-        tracing::warn!(
-            error = &error as &dyn std::error::Error,
-            "client request task failed"
-        );
+/// Reports a finished client call; a failed call ends the session rather than
+/// leaving its reply queued behind notifications.
+fn reap(result: Option<std::result::Result<Result<()>, tokio::task::JoinError>>) -> Result<()> {
+    match result {
+        None => Ok(()),
+        Some(Ok(result)) => result,
+        Some(Err(error)) => Err(SessionError::Io(std::io::Error::other(error))),
     }
 }
 
@@ -266,36 +368,59 @@ async fn send_response(
     id: Id<'_>,
     result: std::result::Result<Box<RawValue>, Error>,
 ) -> Result<()> {
-    let line = serde_json::to_string(&Response::new(id.clone(), result))?;
+    let line = encode_reply(id.clone(), result.map_err(|error| rpc_error(&error)))?;
     let line = if line.len() > limits::MAX_LINE_BYTES {
-        serde_json::to_string(&Response::<serde_json::Value>::new(
+        encode_reply::<serde_json::Value>(
             id,
-            Err(Error::unavailable("response exceeds the wire budget")),
-        ))?
+            Err(rpc_error(&Error::unavailable(
+                "response exceeds the wire budget",
+            ))),
+        )?
     } else {
         line
     };
-    outgoing.send(line).await?;
-    Ok(())
+    queue(outgoing, line).await
+}
+
+/// Waits for room in the bounded writer queue.
+///
+/// A notification burst backs up here instead of filling a reply slot or
+/// dropping updates. A closed writer ends the session.
+async fn queue(outgoing: &mpsc::Sender<String>, line: String) -> Result<()> {
+    outgoing
+        .send(line)
+        .await
+        .map_err(|_error| SessionError::Closed)
+}
+
+/// One parsed service request waiting for its reply.
+struct PendingCall {
+    id: Id<'static>,
+    method: String,
+    raw: String,
+    call: super::ServiceCall<Server>,
 }
 
 async fn client_call(
     server: &Server,
     ctx: &CallCtx,
-    id: Id<'_>,
-    method: &str,
-    raw: &str,
-    selected: Option<Route>,
     outgoing: &mpsc::Sender<String>,
+    pending: PendingCall,
 ) -> Result<()> {
-    let call = server.call(ctx, method, raw, selected);
-    let result = if viz_protocol::publishes_revision(method) {
-        call.await.and_then(|value| {
+    let PendingCall {
+        id,
+        method,
+        raw,
+        call,
+    } = pending;
+    let result = call(server, ctx, &raw).await;
+    let result = if viz_protocol::publishes_revision(&method) {
+        result.and_then(|value| {
             let rev = server.workspace.revision();
             crate::wire::encode(viz_protocol::Revisioned { rev, value })
         })
     } else {
-        call.await
+        result
     };
     send_response(outgoing, id, result).await
 }
@@ -317,6 +442,248 @@ impl Subscriptions {
             directory: None,
             observed: 0,
         }
+    }
+
+    async fn activate_thread(
+        &mut self,
+        thread: ThreadId,
+        stream: StreamId,
+        seq: u64,
+    ) -> Result<(), Error> {
+        let lease = self.server.workspace.open_watch(thread).await?;
+        self.install_thread(thread, stream, seq, lease);
+        Ok(())
+    }
+
+    fn install_thread(&mut self, thread: ThreadId, stream: StreamId, seq: u64, lease: WatchLease) {
+        self.watches.insert(
+            thread,
+            ThreadWatch {
+                cursor: WatchCursor { stream, seq },
+                live_version: 0,
+                live_revision: 0,
+                live: None,
+                _lease: lease,
+            },
+        );
+    }
+
+    async fn publish(&mut self, change: Change, notes: &mpsc::Sender<String>) -> Result<()> {
+        match change {
+            Change::Committed(record) => self.publish_committed(&record, notes).await,
+            Change::Watermark(seq) => self.publish_watermark(seq, notes).await,
+            Change::Live { thread, update } => self.publish_live(thread, &update, notes).await,
+            Change::Thread(thread) | Change::Settled(thread) => {
+                self.refresh_preview(thread, notes).await
+            }
+            Change::Harnesses if self.workspace.is_some() => {
+                send_note(notes, Notification::HarnessesChanged(Empty {})).await
+            }
+            Change::Harnesses => Ok(()),
+        }
+    }
+
+    async fn publish_committed(
+        &mut self,
+        record: &Record,
+        notes: &mpsc::Sender<String>,
+    ) -> Result<()> {
+        let Some(thread) = record.thread else {
+            if let Some(watch) = &mut self.workspace
+                && record.seq > watch.seq
+            {
+                notes
+                    .send(delta_line(
+                        "workspace.delta",
+                        watch.stream,
+                        watch.seq,
+                        record.seq,
+                        &[record.change.as_ref()],
+                    )?)
+                    .await?;
+                watch.seq = record.seq;
+            }
+            return Ok(());
+        };
+        if let Some(watch) = self.watches.get_mut(&thread)
+            && record.seq > watch.cursor.seq
+        {
+            let cursor = &mut watch.cursor;
+            notes
+                .send(delta_line(
+                    "thread.delta",
+                    cursor.stream,
+                    cursor.seq,
+                    record.seq,
+                    &record.change,
+                )?)
+                .await?;
+            cursor.seq = record.seq;
+        }
+        if matches!(&record.binding, BindingChange::Removed) {
+            self.watches.remove(&thread);
+        }
+        Ok(())
+    }
+
+    async fn publish_watermark(&mut self, seq: u64, notes: &mpsc::Sender<String>) -> Result<()> {
+        self.observed = seq;
+        if let Some(watch) = &mut self.workspace
+            && seq > watch.seq
+        {
+            notes
+                .send(delta_line(
+                    "workspace.delta",
+                    watch.stream,
+                    watch.seq,
+                    seq,
+                    &[] as &[WorkspaceChange; 0],
+                )?)
+                .await?;
+            watch.seq = seq;
+        }
+        for watch in self.watches.values_mut() {
+            if seq > watch.cursor.seq {
+                notes
+                    .send(delta_line(
+                        "thread.delta",
+                        watch.cursor.stream,
+                        watch.cursor.seq,
+                        seq,
+                        &ThreadChange::Cursor,
+                    )?)
+                    .await?;
+                watch.cursor.seq = seq;
+            }
+        }
+        Ok(())
+    }
+
+    async fn publish_live(
+        &mut self,
+        thread: ThreadId,
+        update: &LiveUpdate,
+        notes: &mpsc::Sender<String>,
+    ) -> Result<()> {
+        let Some(watch) = self.watches.get_mut(&thread) else {
+            return Ok(());
+        };
+        if update.revision <= watch.live_revision {
+            return Ok(());
+        }
+        if watch.live_version == update.base
+            && update.committed <= self.observed.max(watch.cursor.seq)
+        {
+            let delta = update.delta.clone();
+            watch.live_revision = update.revision;
+            delta.clone().apply(&mut watch.live);
+            watch.live_version = update.next;
+            send_preview(notes, &watch.cursor, delta).await?;
+        } else {
+            self.refresh_preview(thread, notes).await?;
+        }
+        Ok(())
+    }
+
+    /// Starts a workspace watch, returning a replay page when it has one.
+    ///
+    /// A snapshot is paged through `self.directory` by the caller; a replay
+    /// installs its cursor here and returns the page to send.
+    async fn begin_workspace(
+        &mut self,
+        stream: StreamId,
+        since: Option<JournalCursor>,
+    ) -> Result<Option<WatchPage<Vec<WorkspaceChange>, WorkspaceChange>>, Error> {
+        self.workspace = None;
+        self.directory = None;
+        let Some(since) = since else {
+            let (cursor, changes) = self.server.workspace.snapshot().await?;
+            let mut remaining = VecDeque::with_capacity(changes.len());
+            for change in changes {
+                let bytes = serde_json::to_vec(&change)?.len();
+                if bytes > PAGE_BYTES {
+                    return Err(Error::unavailable("directory item exceeds the wire budget"));
+                }
+                remaining.push_back((bytes, change));
+            }
+            self.directory = Some(DirectoryPages {
+                stream,
+                cursor,
+                remaining,
+            });
+            return Ok(None);
+        };
+        let Some((cursor, changes, more)) = self.server.workspace.replay(since, None).await? else {
+            return Ok(Some(WatchPage::Reset));
+        };
+        let changes = changes
+            .into_iter()
+            .filter_map(|record| match record {
+                Payload::Directory(change) => Some(change),
+                Payload::Thread(_) => None,
+            })
+            .collect();
+        if !more {
+            self.workspace = Some(WatchCursor {
+                stream,
+                seq: cursor.seq,
+            });
+        }
+        Ok(Some(WatchPage::Replay {
+            cursor,
+            changes,
+            more,
+        }))
+    }
+
+    async fn refresh_previews(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
+        for (&thread, watch) in &mut self.watches {
+            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_preview(
+        &mut self,
+        thread: ThreadId,
+        notes: &mpsc::Sender<String>,
+    ) -> Result<()> {
+        if let Some(watch) = self.watches.get_mut(&thread) {
+            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
+        }
+        Ok(())
+    }
+
+    async fn invalidate_directory(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
+        if let Some(watch) = self.workspace.take() {
+            notes
+                .send(delta_line(
+                    "workspace.delta",
+                    watch.stream,
+                    watch.seq,
+                    watch.seq,
+                    &[WorkspaceChange::Resync],
+                )?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn invalidate(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
+        self.invalidate_directory(notes).await?;
+        for (_, watch) in self.watches.drain() {
+            let cursor = watch.cursor;
+            notes
+                .send(delta_line(
+                    "thread.delta",
+                    cursor.stream,
+                    cursor.seq,
+                    cursor.seq,
+                    &ThreadChange::Reset,
+                )?)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -370,32 +737,6 @@ impl SessionHandler<Watch> for Subscriptions {
     }
 }
 
-impl Subscriptions {
-    async fn activate_thread(
-        &mut self,
-        thread: ThreadId,
-        stream: StreamId,
-        seq: u64,
-    ) -> Result<(), Error> {
-        let lease = self.server.workspace.open_watch(thread).await?;
-        self.install_thread(thread, stream, seq, lease);
-        Ok(())
-    }
-
-    fn install_thread(&mut self, thread: ThreadId, stream: StreamId, seq: u64, lease: WatchLease) {
-        self.watches.insert(
-            thread,
-            ThreadWatch {
-                cursor: WatchCursor { stream, seq },
-                live_version: 0,
-                live_revision: 0,
-                live: None,
-                _lease: lease,
-            },
-        );
-    }
-}
-
 impl SessionHandler<Unwatch> for Subscriptions {
     fn handle(
         &mut self,
@@ -417,48 +758,8 @@ impl SessionHandler<WatchWorkspace> for Subscriptions {
             next,
         }: WatchWorkspace,
     ) -> Result<WatchPage<Vec<WorkspaceChange>, WorkspaceChange>, Error> {
-        if !next {
-            self.workspace = None;
-            self.directory = None;
-            if let Some(since) = since {
-                let Some((cursor, changes, more)) =
-                    self.server.workspace.replay(since, None).await?
-                else {
-                    return Ok(WatchPage::Reset);
-                };
-                let changes = changes
-                    .into_iter()
-                    .filter_map(|record| match record {
-                        Payload::Directory(change) => Some(change),
-                        Payload::Thread(_) => None,
-                    })
-                    .collect();
-                if !more {
-                    self.workspace = Some(WatchCursor {
-                        stream,
-                        seq: cursor.seq,
-                    });
-                }
-                return Ok(WatchPage::Replay {
-                    cursor,
-                    changes,
-                    more,
-                });
-            }
-            let (cursor, changes) = self.server.workspace.snapshot().await?;
-            let mut remaining = VecDeque::with_capacity(changes.len());
-            for change in changes {
-                let bytes = serde_json::to_vec(&change)?.len();
-                if bytes > PAGE_BYTES {
-                    return Err(Error::unavailable("directory item exceeds the wire budget"));
-                }
-                remaining.push_back((bytes, change));
-            }
-            self.directory = Some(DirectoryPages {
-                stream,
-                cursor,
-                remaining,
-            });
+        if !next && let Some(page) = self.begin_workspace(stream, since).await? {
+            return Ok(page);
         }
         let pages = self
             .directory
@@ -476,157 +777,6 @@ impl SessionHandler<WatchWorkspace> for Subscriptions {
             state,
             more,
         })
-    }
-}
-
-impl Subscriptions {
-    async fn publish(&mut self, change: Change, notes: &mpsc::Sender<String>) -> Result<()> {
-        match change {
-            Change::Committed(record) => match record.thread {
-                None => {
-                    if let Some(watch) = &mut self.workspace
-                        && record.seq > watch.seq
-                    {
-                        notes
-                            .send(delta_line(
-                                "workspace.delta",
-                                watch.stream,
-                                watch.seq,
-                                record.seq,
-                                &[record.change.as_ref()],
-                            )?)
-                            .await?;
-                        watch.seq = record.seq;
-                    }
-                }
-                Some(thread) => {
-                    if let Some(watch) = self.watches.get_mut(&thread)
-                        && record.seq > watch.cursor.seq
-                    {
-                        let cursor = &mut watch.cursor;
-                        notes
-                            .send(delta_line(
-                                "thread.delta",
-                                cursor.stream,
-                                cursor.seq,
-                                record.seq,
-                                &record.change,
-                            )?)
-                            .await?;
-                        cursor.seq = record.seq;
-                    }
-                    if matches!(record.binding, BindingChange::Removed) {
-                        self.watches.remove(&thread);
-                    }
-                }
-            },
-            Change::Watermark(seq) => {
-                self.observed = seq;
-                if let Some(watch) = &mut self.workspace
-                    && seq > watch.seq
-                {
-                    notes
-                        .send(delta_line(
-                            "workspace.delta",
-                            watch.stream,
-                            watch.seq,
-                            seq,
-                            &[] as &[WorkspaceChange; 0],
-                        )?)
-                        .await?;
-                    watch.seq = seq;
-                }
-                for watch in self.watches.values_mut() {
-                    if seq > watch.cursor.seq {
-                        notes
-                            .send(delta_line(
-                                "thread.delta",
-                                watch.cursor.stream,
-                                watch.cursor.seq,
-                                seq,
-                                &ThreadChange::Cursor,
-                            )?)
-                            .await?;
-                        watch.cursor.seq = seq;
-                    }
-                }
-            }
-            Change::Live { thread, update } => {
-                if let Some(watch) = self.watches.get_mut(&thread) {
-                    if update.revision <= watch.live_revision {
-                        return Ok(());
-                    }
-                    if watch.live_version == update.base
-                        && update.committed <= self.observed.max(watch.cursor.seq)
-                    {
-                        watch.live_revision = update.revision;
-                        update.delta.clone().apply(&mut watch.live);
-                        watch.live_version = update.next;
-                        send_preview(notes, &watch.cursor, update.delta.clone()).await?;
-                    } else {
-                        self.refresh_preview(thread, notes).await?;
-                    }
-                }
-            }
-            Change::Thread(thread) | Change::Settled(thread) => {
-                self.refresh_preview(thread, notes).await?;
-            }
-            Change::Harnesses if self.workspace.is_some() => {
-                send_note(notes, Notification::HarnessesChanged(Empty {})).await?;
-            }
-            Change::Harnesses => {}
-        }
-        Ok(())
-    }
-
-    async fn refresh_previews(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
-        for (&thread, watch) in &mut self.watches {
-            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
-        }
-        Ok(())
-    }
-
-    async fn refresh_preview(
-        &mut self,
-        thread: ThreadId,
-        notes: &mpsc::Sender<String>,
-    ) -> Result<()> {
-        if let Some(watch) = self.watches.get_mut(&thread) {
-            refresh_preview(&self.server.workspace, self.observed, thread, watch, notes).await?;
-        }
-        Ok(())
-    }
-
-    async fn invalidate_directory(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
-        if let Some(watch) = self.workspace.take() {
-            notes
-                .send(delta_line(
-                    "workspace.delta",
-                    watch.stream,
-                    watch.seq,
-                    watch.seq,
-                    &[WorkspaceChange::Resync],
-                )?)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn invalidate(&mut self, notes: &mpsc::Sender<String>) -> Result<()> {
-        self.invalidate_directory(notes).await?;
-        for (_, watch) in self.watches.drain() {
-            let cursor = watch.cursor;
-            notes
-                .send(delta_line(
-                    "thread.delta",
-                    cursor.stream,
-                    cursor.seq,
-                    cursor.seq,
-                    &ThreadChange::Reset,
-                )?)
-                .await?;
-        }
-        Ok(())
     }
 }
 
@@ -736,6 +886,27 @@ impl SessionHandler<UnwatchGit> for CheckoutWatches {
     }
 }
 
+/// Sends the empty snapshot that ends a removed checkout watch.
+async fn send_checkout_stopped(
+    outgoing: &mpsc::Sender<String>,
+    snapshot: &mut viz_protocol::GitSnapshot,
+) {
+    if let Err(error) = send_note(outgoing, git_delta(snapshot, None)).await {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            "checkout watcher could not send a Git delta"
+        );
+    }
+}
+
+/// Falls back to a periodic Git status poll when filesystem watching is
+/// unavailable or fails.
+fn checkout_timer() -> tokio::time::Interval {
+    let mut timer = tokio::time::interval(Duration::from_secs(3));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
+}
+
 async fn watch_checkout(
     server: Arc<Server>,
     outgoing: mpsc::Sender<String>,
@@ -749,8 +920,7 @@ async fn watch_checkout(
 ) {
     let cancel = server.stop.child_token();
     let mut watch = open_checkout_watch(&repo, thread, &cancel).await;
-    let mut timer = tokio::time::interval(Duration::from_secs(3));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut timer = checkout_timer();
     if !push_git_status(&server, &outgoing, &repo, &mut previous).await {
         return;
     }
@@ -758,14 +928,9 @@ async fn watch_checkout(
         tokio::select! {
             () = cancel.cancelled() => break,
             _ = timer.tick(), if watch.is_none() => {},
-            result = async { watch.as_mut().expect("watch present").changed(&cancel).await }, if watch.is_some() => {
-                match result {
-                    Ok(()) => {}
-                    Err(viz_git::Error::Cancelled) => break,
-                    Err(error) => {
-                        tracing::warn!(%thread, error = &error as &dyn std::error::Error, "checkout watcher failed, polling for Git changes");
-                        watch = None;
-                    }
+            changed = checkout_watch_changed(&cancel, &mut watch, thread), if watch.is_some() => {
+                if !changed {
+                    break;
                 }
             },
             event = changes.recv() => {
@@ -774,10 +939,10 @@ async fn watch_checkout(
                         match &record.binding {
                             BindingChange::Directory(path) if path != &cwd => {}
                             BindingChange::Removed => {
-                                let _ = send_note(&outgoing, git_delta(&mut previous, None)).await;
+                                send_checkout_stopped(&outgoing, &mut previous).await;
                                 break;
                             }
-                            _ => continue,
+                            BindingChange::Unchanged | BindingChange::Directory(_) => continue,
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -791,13 +956,38 @@ async fn watch_checkout(
                         watch = open_checkout_watch(&repo, thread, &cancel).await;
                     }
                 } else {
-                    let _ = send_note(&outgoing, git_delta(&mut previous, None)).await;
+                    send_checkout_stopped(&outgoing, &mut previous).await;
                     break;
                 }
             }
         }
         if !push_git_status(&server, &outgoing, &repo, &mut previous).await {
             break;
+        }
+    }
+}
+
+/// Polls one Git watcher; a cancellation ends the whole checkout job, while a
+/// watcher failure falls back to polling.
+async fn checkout_watch_changed(
+    cancel: &CancellationToken,
+    watch: &mut Option<viz_git::StatusWatch>,
+    thread: ThreadId,
+) -> bool {
+    let Some(active) = watch.as_mut() else {
+        return true;
+    };
+    match active.changed(cancel).await {
+        Ok(()) => true,
+        Err(viz_git::Error::Cancelled) => false,
+        Err(error) => {
+            tracing::warn!(
+                %thread,
+                error = &error as &dyn std::error::Error,
+                "checkout watcher failed, polling for Git changes"
+            );
+            *watch = None;
+            true
         }
     }
 }

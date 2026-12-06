@@ -18,8 +18,8 @@ use tokio::{
     time,
 };
 use viz_client::{
-    Client, Endpoint, Error, PeerIdentity, Reconnect, SessionEvent, SessionHandle,
-    core::{Change, Submission, SubmissionOutcome, Ticket},
+    Client, Endpoint, Error, PeerIdentity, Reconnect,
+    core::{Change, Submission, SubmissionOutcome},
     driver::Driver,
     placement::LaunchSettings,
     protocol::{
@@ -27,11 +27,11 @@ use viz_client::{
         ContentVariant, CreateProject, DefaultCheckout, DelegateThread, DeleteThread,
         DirectoryEdit, Entry, EntryAnchor, EntryData, FormValue, Harness, HarnessOptions,
         IdempotencyKey, ImportSession, JournalCursor, LaunchThread, Launched, ListChildren,
-        ListEntries, ListHarnessSessions, ListHarnesses, ListQueue, ListRequests, ListThreads,
-        LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch, Placement,
-        ProjectSettingsPatch, Prompt, PromptRef, ReadChild, ReadThreadState, ReleaseQueue,
-        RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
-        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListQueue, ListRequests,
+        ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch,
+        Placement, ProjectSettingsPatch, Prompt, PromptRef, ReadChild, ReadThreadState,
+        ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
+        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
         SetupFailureReason, StopReason, StopScope, StopThread, StreamId, ThreadChange, ThreadId,
         ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateProject, UpdateThread,
         WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
@@ -644,6 +644,27 @@ async fn the_hello_is_the_handshake() -> Result<()> {
             "a peer was proxied: {proxied:?}"
         );
 
+        // The server keeps bytes read alongside the hello: the first call
+        // arrives in the same write and must not be dropped with the buffer.
+        let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
+        let pipelined = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
+             \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"environments.list\",\
+             \"params\":{{}}}}\n"
+        );
+        stream.write_all(pipelined.as_bytes()).await?;
+        let mut reader = BufReader::new(stream);
+        let mut hello_reply = String::new();
+        let mut list_reply = String::new();
+        reader.read_line(&mut hello_reply).await?;
+        reader.read_line(&mut list_reply).await?;
+        ensure!(
+            hello_reply.contains(r#""environment":"smoke""#)
+                && list_reply.contains(r#""environments""#),
+            "pipelined bytes were lost: {hello_reply:?} {list_reply:?}"
+        );
+
         // Reject both older and newer wire versions before any session.
         for version in [PROTOCOL_VERSION + 1, PROTOCOL_VERSION - 1] {
             let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
@@ -669,13 +690,144 @@ async fn the_hello_is_the_handshake() -> Result<()> {
     result.context("handshake test timed out")?
 }
 
+/// A reply whose header cannot be parsed closes the connection, so its caller
+/// gets an error instead of waiting forever.
+#[tokio::test]
+async fn an_unreadable_reply_fails_the_call() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let socket = root.path().join("malformed.sock");
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut lines = BufReader::new(stream);
+        let mut hello = String::new();
+        lines.read_line(&mut hello).await?;
+        let reply = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"protocol\":{PROTOCOL_VERSION},\
+             \"version\":\"test\",\"environment\":\"fake\",\
+             \"host\":\"00000000-0000-0000-0000-000000000000\"}}}}\n"
+        );
+        lines.write_all(reply.as_bytes()).await?;
+        let mut call = String::new();
+        lines.read_line(&mut call).await?;
+        lines.write_all(b"{\"id\":1\n").await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let endpoint = Endpoint::Unix { path: socket };
+    let connection = Client::connect(&endpoint, None).await?;
+    let result = time::timeout(
+        Duration::from_secs(5),
+        connection.client.request(&ListEnvironments {}),
+    )
+    .await
+    .context("a malformed reply left the call pending")?;
+    ensure!(
+        matches!(&result, Err(Error::Closed(reason)) if reason.contains("unreadable")),
+        "unexpected result for a malformed reply: {result:?}"
+    );
+    server.await??;
+    Ok(())
+}
+
+/// Closing stdin after pipelined requests drains their replies before the
+/// stdio bridge exits.
+#[tokio::test]
+async fn stdio_bridge_drains_replies_after_stdin_eof() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut command = daemon.command()?;
+        command
+            .arg("stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let mut stdin = child.stdin.take().context("stdio child has no stdin")?;
+        let requests = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
+             \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"environments.list\",\
+             \"params\":{{}}}}\n"
+        );
+        stdin.write_all(requests.as_bytes()).await?;
+        drop(stdin);
+        let output = child.wait_with_output().await?;
+        ensure!(
+            output.status.success(),
+            "stdio bridge failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            stdout.contains(r#""environment":"smoke""#) && stdout.contains(r#""environments""#),
+            "stdio bridge dropped a reply: {stdout:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("stdio bridge test timed out")?
+}
+
+/// A clean EOF keeps serving accepted work until it answers, so a slow wait
+/// still reaches its caller.
+#[tokio::test]
+async fn stdio_bridge_finishes_accepted_work_after_stdin_eof() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(15), async {
+        let driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let thread = driver.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("stdio-held");
+        let started = daemon.root.path().join("stdio-held.started");
+        send(&driver, thread, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut command = daemon.command()?;
+        command
+            .arg("stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let mut stdin = child.stdin.take().context("stdio child has no stdin")?;
+        let requests = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
+             \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"thread.wait\",\
+             \"params\":{{\"thread\":\"{thread}\",\"timeoutMs\":3000}}}}\n"
+        );
+        stdin.write_all(requests.as_bytes()).await?;
+        drop(stdin);
+        let output = child.wait_with_output().await?;
+        fs::write(&release, "")?;
+        ensure!(
+            output.status.success(),
+            "stdio bridge failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            stdout.contains(r#""timedOut":true"#),
+            "an accepted wait did not answer after EOF: {stdout:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("stdio EOF work test timed out")?
+}
+
 /// A whole blob upload and a download can overlap ordinary RPCs.
 async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
     let client = driver.requests();
     let list = ListThreads::default();
     let bytes = b"attachment data\n".repeat(40_000);
     let (blob, _) = tokio::try_join!(
-        client.stage_blob("fixture.txt", "text/plain", &bytes),
+        viz_client::content::stage_blob(&client, "fixture.txt", "text/plain", &bytes),
         driver.request(&list),
     )?;
     let id = blob.reference.blob.to_string();
@@ -696,11 +848,45 @@ async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
         })
         .await?;
     let (download, _) = tokio::try_join!(
-        client.get_attachment(thread, &id, ContentVariant::Original, bytes.len()),
+        viz_client::content::attachment(
+            &client,
+            thread,
+            &id,
+            ContentVariant::Original,
+            bytes.len()
+        ),
         driver.request(&list),
     )?;
     ensure!(download.bytes == bytes, "the attachment changed in transit");
     Ok(())
+}
+
+/// Saving a file over the transfer cap reports the cap instead of sending the
+/// value.
+#[tokio::test]
+async fn saving_an_oversized_file_reports_the_limit() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let path = daemon.root.path().join("too-large.bin");
+        fs::File::create(&path)?.set_len((limits::ATTACHMENT_TOTAL_BYTES + 1) as u64)?;
+        let path = path.to_str().context("non-UTF-8 fixture path")?;
+        let client = driver.requests();
+        let error = viz_client::content::download_file(&client, None, path, &mut tokio::io::sink())
+            .await
+            .expect_err("an oversized file was saved");
+        ensure!(
+            error
+                .to_string()
+                .contains("file too large to transfer (21 MiB > 20 MiB)"),
+            "unexpected save error: {error}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("oversized file test timed out")?
 }
 
 #[tokio::test]
@@ -711,10 +897,9 @@ async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
         let mut reconnect = Reconnect::new(daemon.endpoint());
         let driver = connect(&mut server, &mut reconnect).await?;
         let bytes = b"staged before restart";
-        let blob = driver
-            .requests()
-            .stage_blob("note.txt", "text/plain", bytes)
-            .await?;
+        let requests = driver.requests();
+        let blob =
+            viz_client::content::stage_blob(&requests, "note.txt", "text/plain", bytes).await?;
         drop(driver);
         stop(&mut server).await?;
         server = daemon.spawn()?;
@@ -736,10 +921,15 @@ async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
                 ..LaunchThread::default()
             })
             .await?;
-        let download = driver
-            .requests()
-            .get_attachment(launched.thread, &id, ContentVariant::Original, bytes.len())
-            .await?;
+        let requests = driver.requests();
+        let download = viz_client::content::attachment(
+            &requests,
+            launched.thread,
+            &id,
+            ContentVariant::Original,
+            bytes.len(),
+        )
+        .await?;
         ensure!(download.bytes == bytes);
         Ok(())
     })
@@ -756,10 +946,9 @@ async fn startup_finishes_blob_collection_before_accepting_the_digest_again() ->
         let mut reconnect = Reconnect::new(daemon.endpoint());
         let driver = connect(&mut server, &mut reconnect).await?;
         let bytes = b"collect and upload again";
-        let blob = driver
-            .requests()
-            .stage_blob("note.txt", "text/plain", bytes)
-            .await?;
+        let requests = driver.requests();
+        let blob =
+            viz_client::content::stage_blob(&requests, "note.txt", "text/plain", bytes).await?;
         let id = blob.reference.blob.as_str();
         let path = daemon
             .database
@@ -783,10 +972,9 @@ async fn startup_finishes_blob_collection_before_accepting_the_digest_again() ->
         server = daemon.spawn()?;
         let driver = connect(&mut server, &mut reconnect).await?;
         ensure!(!path.exists(), "the committed unlink was left pending");
-        let staged = driver
-            .requests()
-            .stage_blob("note.txt", "text/plain", bytes)
-            .await?;
+        let requests = driver.requests();
+        let staged =
+            viz_client::content::stage_blob(&requests, "note.txt", "text/plain", bytes).await?;
         ensure!(staged == blob, "the same digest could not be staged again");
         Ok(())
     })
@@ -946,6 +1134,136 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("delegation test timed out")?
+}
+
+/// An SSH authentication failure is permanent and carries OpenSSH's stderr,
+/// whether the gateway or a direct caller dials the peer.
+#[tokio::test]
+async fn peer_auth_failure_is_permanent_through_the_gateway() -> Result<()> {
+    let origin = Daemon::new()?;
+    let bin = origin.root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let ssh = bin.join("ssh");
+    fs::write(
+        &ssh,
+        "#!/bin/sh\nprintf 'Permission denied (publickey).\\n' >&2\nexit 255\n",
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let mut config = fs::read_to_string(&origin.config)?;
+    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
+    fs::write(&origin.config, config)?;
+    let paths = std::iter::once(bin)
+        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
+        .collect::<Vec<_>>();
+    let mut server = origin
+        .command()?
+        .env("PATH", env::join_paths(paths)?)
+        .spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        drop(connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?);
+        let error = Client::connect(&origin.endpoint(), Some("peer"))
+            .await
+            .expect_err("an unauthenticated peer was accepted");
+        ensure!(
+            error.is_permanent(),
+            "authentication failure was retryable: {error}"
+        );
+        ensure!(
+            matches!(
+                &error,
+                Error::Ssh { message, permanent: true }
+                    if message.contains("Permission denied")
+            ),
+            "authentication failure lost its stderr: {error}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("peer authentication test timed out")?
+}
+
+/// A selected remote environment proxies calls, but its catalog comes from the
+/// gateway, and the gateway refuses a peer that answers as another environment.
+#[tokio::test]
+async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    let bin = origin.root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let ssh = bin.join("ssh");
+    fs::write(
+        &ssh,
+        "#!/bin/sh\nexec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let mut config = fs::read_to_string(&origin.config)?;
+    config.push_str(
+        "\n[server.peers.peer]\nssh = \"fixture@peer\"\n\
+         [server.peers.alias]\nssh = \"fixture@peer\"\n",
+    );
+    fs::write(&origin.config, config)?;
+    let paths = std::iter::once(bin)
+        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
+        .collect::<Vec<_>>();
+    let mut server = origin
+        .command()?
+        .env("PATH", env::join_paths(paths)?)
+        .env("VIZ_TEST_BINARY", env!("CARGO_BIN_EXE_viz"))
+        .env("VIZ_TEST_PEER", &peer.config)
+        .spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let gateway = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
+        ensure!(
+            remote.hello.environment == "peer",
+            "proxy reached the wrong server"
+        );
+        let list = remote.client.request(&ListEnvironments {}).await?;
+        ensure!(
+            list.environments
+                .iter()
+                .any(|environment| environment.id == "smoke")
+                && list
+                    .environments
+                    .iter()
+                    .any(|environment| environment.id == "alias"),
+            "the catalog was answered by the peer instead of the gateway: {:?}",
+            list.environments
+        );
+        // The proxy must preserve bytes read alongside the gateway hello too:
+        // write the handshake and a peer-served call in the same packet.
+        let mut stream = tokio::net::UnixStream::connect(&origin.socket).await?;
+        let requests = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
+             \"params\":{{\"protocol\":{PROTOCOL_VERSION},\"environment\":\"peer\"}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"threads.list\",\"params\":{{}}}}\n"
+        );
+        stream.write_all(requests.as_bytes()).await?;
+        let mut reader = BufReader::new(stream);
+        let mut hello_reply = String::new();
+        let mut list_reply = String::new();
+        reader.read_line(&mut hello_reply).await?;
+        reader.read_line(&mut list_reply).await?;
+        ensure!(
+            hello_reply.contains(r#""environment":"peer""#) && list_reply.contains(r#""threads""#),
+            "the proxy dropped bytes buffered after its hello: \
+             {hello_reply:?} {list_reply:?}"
+        );
+        let error = Client::connect(&origin.endpoint(), Some("alias"))
+            .await
+            .expect_err("a peer answering as another environment was accepted");
+        ensure!(
+            matches!(&error, Error::Environment { expected, actual }
+                if expected == "alias" && actual == "peer"),
+            "the proxy did not validate the peer identity: {error}"
+        );
+        drop(gateway);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("gateway catalog test timed out")?
 }
 
 /// The child ID returned while the peer host is unreachable is the ID the
@@ -1627,10 +1945,8 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
             "the pending form was not listed as a projection"
         );
 
-        let body = client
-            .requests()
-            .get_request_body(thread, request.id)
-            .await?;
+        let requests = client.requests();
+        let body = viz_client::content::request_body(&requests, thread, request.id).await?;
         ensure!(
             serde_json::to_vec(&body)?.len() > limits::MAX_MESSAGE_BYTES,
             "the fixture form fits a control frame and does not test the boundary"
@@ -3844,10 +4160,7 @@ async fn an_idle_thread_watch_survives_journal_retention() -> Result<()> {
 
 #[tokio::test]
 async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()> {
-    use viz_client::{
-        NotificationEvent,
-        protocol::{Notification, StreamId, ThreadChange, Watch, WatchPage},
-    };
+    use viz_client::protocol::{Notification, StreamId, ThreadChange, Watch, WatchPage};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -3893,9 +4206,7 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
                 .await?;
             loop {
                 match connection.notifications.recv().await {
-                    Some(NotificationEvent::Note(Notification::ThreadDelta(delta)))
-                        if delta.stream == stream =>
-                    {
+                    Some(Notification::ThreadDelta(delta)) if delta.stream == stream => {
                         ensure!(
                             matches!(delta.change, ThreadChange::Reset),
                             "deletion did not reset watch {}",
@@ -3903,10 +4214,7 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
                         );
                         break;
                     }
-                    Some(NotificationEvent::Note(_)) => {}
-                    Some(NotificationEvent::Lagged(gap)) => {
-                        bail!("unexpected notification gap {gap:?}");
-                    }
+                    Some(_) => {}
                     None => bail!("socket closed before the deletion reset"),
                 }
             }
@@ -3915,137 +4223,6 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
     })
     .await
     .context("watch deletion slot test timed out")??;
-    stop(&mut server).await
-}
-
-#[allow(clippy::too_many_lines, reason = "one end-to-end recovery scenario")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recovery_deleted_thread_does_not_tear_down_the_session() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-    time::timeout(Duration::from_secs(60), async {
-        let endpoint = daemon.endpoint();
-        let release = daemon.root.path().join("release");
-        let setup = connect(&mut server, &mut Reconnect::new(endpoint.clone())).await?;
-        let watched = setup.request(&LaunchThread::default()).await?;
-        let held = setup
-            .request(&LaunchThread {
-                prompt: Some(Prompt::new(format!("hold {}", release.display()))),
-                ..LaunchThread::default()
-            })
-            .await?;
-        let other = setup.request(&LaunchThread::default()).await?;
-        drop(setup);
-
-        // Pause the session's event consumer so the watched thread's updates
-        // overflow its notification inbox; deleting the thread then makes the
-        // automatic recovery request fail with NOT_FOUND.
-        let (release_events, events_allowed) = tokio::sync::watch::channel(false);
-        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let session = SessionHandle::start(endpoint.clone(), Some(watched.thread), move |event| {
-            let connected = matches!(event, SessionEvent::Connected { .. });
-            let _ = events_tx.send(event);
-            if connected {
-                // Keep the socket actor running while the consumer is paused.
-                let mut events_allowed = events_allowed.clone();
-                tokio::task::block_in_place(|| {
-                    let _ = tokio::runtime::Handle::current()
-                        .block_on(events_allowed.wait_for(|allowed| *allowed));
-                });
-            }
-        });
-        loop {
-            match events.recv().await {
-                Some(SessionEvent::Connected { .. }) => break,
-                Some(SessionEvent::Disconnected { error, .. }) => {
-                    bail!("the session could not connect: {error}");
-                }
-                Some(_) => {}
-                None => bail!("the session ended before connecting"),
-            }
-        }
-        let live = session
-            .live()
-            .context("the session has no live connection")?;
-        let waiting = tokio::spawn(async move {
-            live.client
-                .request(&WaitThread {
-                    thread: held.thread,
-                    run: held.run,
-                    timeout_ms: Some(60_000),
-                })
-                .await
-        });
-
-        let writer = Driver::connect(&endpoint, None).await?;
-        for index in 0..1_100_u32 {
-            writer
-                .request(&UpdateThread {
-                    thread: watched.thread,
-                    title: Patch::Set(format!("title {index}")),
-                    project: Patch::Keep,
-                })
-                .await?;
-        }
-        writer
-            .request(&DeleteThread {
-                thread: watched.thread,
-                remove_worktree: false,
-            })
-            .await?;
-        release_events.send_replace(true);
-
-        loop {
-            match time::timeout(Duration::from_secs(10), events.recv()).await {
-                Ok(Some(SessionEvent::Change {
-                    change: Change::ThreadRemoved { thread },
-                    ..
-                })) => {
-                    ensure!(thread == watched.thread);
-                    break;
-                }
-                Ok(Some(SessionEvent::Disconnected { error, .. })) => {
-                    bail!("session disconnected after deleting a recovering watch: {error}");
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => bail!("the session ended before reporting the removal"),
-                Err(_) => bail!("timed out waiting for the removed thread"),
-            }
-        }
-        ensure!(
-            session.live().is_some(),
-            "the session dropped its live connection"
-        );
-
-        // The live session still services controls and unrelated in-flight
-        // calls after the removed watch.
-        session.watch_thread(other.thread, Ticket::default());
-        loop {
-            match time::timeout(Duration::from_secs(10), events.recv()).await {
-                Ok(Some(SessionEvent::Change {
-                    change: Change::ThreadSnapshot { thread, .. },
-                    ..
-                })) if thread == other.thread => break,
-                Ok(Some(SessionEvent::Disconnected { error, .. })) => {
-                    bail!("the session disconnected while selecting another thread: {error}");
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => bail!("the session ended while selecting another thread"),
-                Err(_) => bail!("timed out selecting another thread"),
-            }
-        }
-        fs::write(&release, "")?;
-        let outcome = waiting.await.context("wait task panicked")??;
-        ensure!(
-            outcome
-                .run
-                .is_some_and(|run| run.state.status().is_settled()),
-            "the in-flight wait did not complete after the watch was removed"
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("recovered watch deletion test timed out")??;
     stop(&mut server).await
 }
 
@@ -4183,19 +4360,19 @@ async fn two_editors_follow_one_draft() -> Result<()> {
 }
 
 #[tokio::test]
-async fn overflowing_notifications_leave_replies_live_and_resume_the_stream() -> Result<()> {
+async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Result<()> {
     use viz_client::protocol::{Draft, DraftId, DraftTarget, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {
-        let mut driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut driver = connect(&mut server, &mut reconnect).await?;
         driver.watch_workspace().await?;
         let id = DraftId::new();
-        // Every request has to receive its reply on the same socket whose
-        // subscriber has stopped reading. The notification inbox holds 1024.
+        let mut latest = 0;
         for updated_at in 1..=1100 {
-            driver
+            if driver
                 .request(&SaveDraft {
                     draft: Draft {
                         id,
@@ -4204,25 +4381,37 @@ async fn overflowing_notifications_leave_replies_live_and_resume_the_stream() ->
                         updated_at,
                     },
                 })
-                .await?;
-        }
-        // A recovered stream provides a replacement projection assembled
-        // from replay. Queued notes from the previous stream are obsolete.
-        loop {
-            let incoming = driver
-                .recv()
                 .await
-                .context("socket closed during overflow")?;
-            if let Some(Change::WorkspaceSnapshot(snapshot)) = driver.accept(incoming).await?
-                && snapshot
-                    .state
-                    .draft_summaries
-                    .iter()
-                    .any(|draft| draft.id == id && draft.updated_at == 1100)
+                .is_err()
             {
                 break;
             }
+            latest = updated_at;
         }
+        ensure!(latest > 0, "no draft save was acknowledged");
+        while driver.recv().await.is_some() {}
+        let reason = driver
+            .requests()
+            .close_reason()
+            .context("overflow did not close the connection")?;
+        ensure!(
+            reason.contains("notification queue overflowed"),
+            "unexpected close reason: {reason}"
+        );
+        let mut resumed = connect(&mut server, &mut reconnect).await?;
+        let Some(Change::WorkspaceSnapshot(snapshot)) = resumed.watch_workspace().await? else {
+            bail!("reconnect did not return a workspace baseline");
+        };
+        // A save committed just before the overflow may have lost its reply, so
+        // the baseline can be newer than the last acknowledged draft.
+        ensure!(
+            snapshot
+                .state
+                .draft_summaries
+                .iter()
+                .any(|draft| draft.id == id && draft.updated_at >= latest),
+            "the reconnect baseline did not contain the latest draft"
+        );
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -4231,224 +4420,16 @@ async fn overflowing_notifications_leave_replies_live_and_resume_the_stream() ->
 }
 
 #[tokio::test]
-async fn old_stream_traffic_does_not_displace_the_replacement_watch() -> Result<()> {
-    use viz_client::{
-        NotificationEvent,
-        protocol::{Notification, StreamId, UpdateThread, Watch, WatchPage},
-    };
+async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines() -> Result<()> {
+    use viz_client::protocol::{StreamId, Watch, WatchPage};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(60), async {
-        let mut connection = loop {
-            if let Ok(connection) = Client::connect(&daemon.endpoint(), None).await {
-                break connection;
-            }
-            if let Some(status) = server.try_wait()? {
-                bail!("viz server exited before accepting connections: {status}");
-            }
-            time::sleep(Duration::from_millis(25)).await;
-        };
-        let thread = connection
-            .client
-            .request(&LaunchThread::default())
-            .await?
-            .thread;
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let mut connection = connect(&mut server, &mut reconnect).await?;
+        let thread = connection.request(&LaunchThread::default()).await?.thread;
         let baseline = connection
-            .client
-            .request(&Watch {
-                thread,
-                stream: StreamId(1),
-                since: None,
-            })
-            .await?;
-        ensure!(
-            matches!(baseline, WatchPage::Baseline { .. }),
-            "first watch did not return a baseline"
-        );
-        for title in 0..1100_u32 {
-            connection
-                .client
-                .request(&UpdateThread {
-                    thread,
-                    title: Patch::Set(format!("old {title}")),
-                    project: Patch::Keep,
-                })
-                .await?;
-        }
-        // The gap is recorded but has not been read. In-flight traffic for the
-        // retired stream must not consume the queue while recovery waits, or
-        // it will drop the replacement watch's first update.
-        for title in 0..64_u32 {
-            connection
-                .client
-                .request(&UpdateThread {
-                    thread,
-                    title: Patch::Set(format!("late old {title}")),
-                    project: Patch::Keep,
-                })
-                .await?;
-        }
-        let replacement = connection
-            .client
-            .request(&Watch {
-                thread,
-                stream: StreamId(2),
-                since: None,
-            })
-            .await?;
-        ensure!(
-            matches!(replacement, WatchPage::Baseline { .. }),
-            "replacement watch did not return a baseline"
-        );
-        connection
-            .client
-            .request(&UpdateThread {
-                thread,
-                title: Patch::Set("replacement".into()),
-                project: Patch::Keep,
-            })
-            .await?;
-
-        let mut lagged = false;
-        loop {
-            match connection.notifications.recv().await {
-                Some(NotificationEvent::Lagged(gap)) => {
-                    ensure!(gap.affects(StreamId(1)), "unexpected gap {gap:?}");
-                    ensure!(!lagged, "retired traffic caused a second gap");
-                    lagged = true;
-                }
-                Some(NotificationEvent::Note(Notification::ThreadDelta(delta))) => {
-                    ensure!(
-                        delta.stream != StreamId(1),
-                        "a retired stream update surfaced after its replacement"
-                    );
-                    if delta.stream == StreamId(2) {
-                        break;
-                    }
-                }
-                Some(NotificationEvent::Note(_)) => {}
-                None => bail!("socket closed before the replacement update"),
-            }
-        }
-        ensure!(lagged, "the overflow was never reported");
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("old stream notification test timed out")??;
-    stop(&mut server).await
-}
-
-#[tokio::test]
-async fn a_queued_thread_recovery_does_not_replace_a_newer_watch() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-    time::timeout(Duration::from_secs(120), async {
-        let mut driver = loop {
-            if let Ok(driver) = Driver::connect(&daemon.endpoint(), None).await {
-                break driver;
-            }
-            if let Some(status) = server.try_wait()? {
-                bail!("viz server exited before accepting connections: {status}");
-            }
-            time::sleep(Duration::from_millis(25)).await;
-        };
-        let first = driver.request(&LaunchThread::default()).await?.thread;
-        let second = driver.request(&LaunchThread::default()).await?.thread;
-        ensure!(
-            matches!(
-                driver.watch_thread(first).await?,
-                Some(Change::ThreadSnapshot { thread, .. }) if thread == first
-            ),
-            "first watch did not return a baseline"
-        );
-        // Overflow the notification queue while the only active watch is the
-        // one the gap will invalidate.
-        for title in 0..1100_u32 {
-            driver
-                .request(&UpdateThread {
-                    thread: first,
-                    title: Patch::Set(format!("first {title}")),
-                    project: Patch::Keep,
-                })
-                .await?;
-        }
-        let mut lagged = false;
-        while !lagged {
-            let incoming = driver
-                .recv()
-                .await
-                .context("driver closed before the notification gap")?;
-            lagged = driver.accept(incoming).await?.is_none();
-        }
-        // The gap queued `RecoverThread(first)`. A user control installs a
-        // different watch before that recovery runs.
-        ensure!(
-            matches!(
-                driver.watch_thread(second).await?,
-                Some(Change::ThreadSnapshot { thread, .. }) if thread == second
-            ),
-            "replacement watch did not return a baseline"
-        );
-        let incoming = driver
-            .recv()
-            .await
-            .context("driver closed before the queued recovery")?;
-        let skipped = driver.accept(incoming).await?;
-        ensure!(
-            skipped.is_none(),
-            "a queued recovery replaced the newer user watch: {skipped:?}"
-        );
-        driver
-            .request(&UpdateThread {
-                thread: second,
-                title: Patch::Set("second".into()),
-                project: Patch::Keep,
-            })
-            .await?;
-        loop {
-            let incoming = driver
-                .recv()
-                .await
-                .context("driver closed before the replacement update")?;
-            let Some(change) = driver.accept(incoming).await? else {
-                continue;
-            };
-            match change {
-                Change::Thread { thread, .. } if thread == second => break,
-                other => bail!("unexpected change for the replacement watch: {other:?}"),
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("queued recovery watch test timed out")??;
-    stop(&mut server).await
-}
-
-#[tokio::test]
-async fn a_lagging_thread_stream_discards_notes_queued_before_its_replacement() -> Result<()> {
-    use viz_client::{
-        NotificationEvent,
-        protocol::{Notification, StreamId, UpdateThread, Watch, WatchPage},
-    };
-
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-    time::timeout(Duration::from_secs(60), async {
-        let mut connection = loop {
-            if let Ok(connection) = Client::connect(&daemon.endpoint(), None).await {
-                break connection;
-            }
-            if let Some(status) = server.try_wait()? {
-                bail!("viz server exited before accepting connections: {status}");
-            }
-            time::sleep(Duration::from_millis(25)).await;
-        };
-        let launched = connection.client.request(&LaunchThread::default()).await?;
-        let thread = launched.thread;
-        let baseline = connection
-            .client
             .request(&Watch {
                 thread,
                 stream: StreamId(1),
@@ -4462,61 +4443,46 @@ async fn a_lagging_thread_stream_discards_notes_queued_before_its_replacement() 
         // The subscriber stops reading while the watched thread changes often
         // enough to overflow the 1024-note inbox.
         for title in 0..1100_u32 {
-            connection
-                .client
+            if connection
                 .request(&UpdateThread {
                     thread,
                     title: Patch::Set(format!("title {title}")),
                     project: Patch::Keep,
                 })
-                .await?;
-        }
-        loop {
-            match connection.notifications.recv().await {
-                Some(NotificationEvent::Lagged(gap)) => {
-                    ensure!(gap.affects(StreamId(1)), "unexpected gap {gap:?}");
-                    break;
-                }
-                Some(NotificationEvent::Note(_)) => {}
-                None => bail!("socket closed before the notification gap"),
+                .await
+                .is_err()
+            {
+                break;
             }
         }
-        // A fresh stream replaces the lagged one; its baseline is newer than
-        // every update still queued for stream 1.
-        let replacement = connection
-            .client
-            .request(&Watch {
-                thread,
-                stream: StreamId(2),
-                since: None,
-            })
-            .await?;
+        while connection.recv().await.is_some() {}
+        let reason = connection
+            .requests()
+            .close_reason()
+            .context("overflow did not close the connection")?;
         ensure!(
-            matches!(replacement, WatchPage::Baseline { .. }),
-            "replacement watch did not return a baseline"
+            reason.contains("notification queue overflowed"),
+            "unexpected close reason: {reason}"
         );
-        connection
-            .client
+
+        // A reconnect asks for fresh baselines rather than replaying notes
+        // queued on the closed stream.
+        let mut resumed = connect(&mut server, &mut reconnect).await?;
+        let replacement = resumed.watch_thread(thread).await?;
+        ensure!(
+            matches!(
+                replacement,
+                Some(Change::ThreadSnapshot { thread: watched, .. }) if watched == thread
+            ),
+            "reconnect did not re-snapshot the watch"
+        );
+        resumed
             .request(&UpdateThread {
                 thread,
                 title: Patch::Set("fresh".into()),
                 project: Patch::Keep,
             })
             .await?;
-        loop {
-            match connection.notifications.recv().await {
-                Some(NotificationEvent::Note(Notification::ThreadDelta(delta))) => {
-                    ensure!(
-                        delta.stream == StreamId(2),
-                        "a note for the replaced stream arrived after its baseline"
-                    );
-                    break;
-                }
-                Some(NotificationEvent::Note(_)) => {}
-                Some(NotificationEvent::Lagged(_)) => bail!("a second notification gap"),
-                None => bail!("socket closed before the replacement update"),
-            }
-        }
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -4739,10 +4705,14 @@ async fn opaque_tool_metadata_keeps_the_tool_hydratable() -> Result<()> {
             "the projected tool lost its identity"
         );
 
-        let (rev, bytes) = writer
-            .requests()
-            .get_entry_revisioned(thread, committed.id, 16 * 1024 * 1024)
-            .await?;
+        let requests = writer.requests();
+        let (rev, bytes) = viz_client::content::entry_revisioned(
+            &requests,
+            thread,
+            committed.id,
+            16 * 1024 * 1024,
+        )
+        .await?;
         ensure!(
             rev == committed.rev,
             "hydrated revision {rev} did not match {}",
@@ -4848,10 +4818,10 @@ async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
         let entry = big_tool_entry(&fresh).context("fresh history did not carry the big tool")?;
         assert_bounded_big_tool(entry)?;
 
-        let (rev, bytes) = writer
-            .requests()
-            .get_entry_revisioned(thread, entry.id, 16 * 1024 * 1024)
-            .await?;
+        let requests = writer.requests();
+        let (rev, bytes) =
+            viz_client::content::entry_revisioned(&requests, thread, entry.id, 16 * 1024 * 1024)
+                .await?;
         ensure!(
             rev == entry.rev,
             "hydrated revision {rev} did not match {}",

@@ -694,10 +694,8 @@ async fn hydrate_question(client: &Driver, request: &mut RunRequest) -> Result<(
     if request.body.inline().is_some() {
         return Ok(());
     }
-    let body = client
-        .requests()
-        .get_request_body(request.thread, request.id)
-        .await?;
+    let requests = client.requests();
+    let body = viz_client::content::request_body(&requests, request.thread, request.id).await?;
     request.body = viz_client::protocol::RequestBodyView::Inline(body);
     Ok(())
 }

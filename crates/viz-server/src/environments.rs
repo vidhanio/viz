@@ -15,7 +15,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::Method;
+use viz_protocol::{Base64Bytes, Method, StageBlob};
 use viz_rpc::{Client, Endpoint, PeerIdentity};
 
 use crate::{
@@ -241,7 +241,11 @@ impl Peers {
             let client = peer.connect(false).await?;
             match timeout(
                 UPLOAD_TIMEOUT,
-                client.stage_blob(sha, "application/octet-stream", &bytes),
+                client.request(&StageBlob {
+                    name: sha.to_owned(),
+                    mime: "application/octet-stream".to_owned(),
+                    data: Base64Bytes(bytes),
+                }),
             )
             .await
             {

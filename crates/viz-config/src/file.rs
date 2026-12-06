@@ -215,7 +215,7 @@ fn line_column(text: &str, span: Option<Range<usize>>) -> (Option<usize>, Option
         offset -= 1;
     }
     let prefix = &text[..offset];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
     let col_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
     let column = prefix[col_start..].chars().count() + 1;
     (Some(line), Some(column))

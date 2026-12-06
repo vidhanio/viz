@@ -12,14 +12,17 @@ pub const MIB: usize = 1024 * 1024;
 /// replies, so they use [`MAX_LINE_BYTES`] instead.
 pub const MAX_MESSAGE_BYTES: usize = 2 * MIB;
 
-/// Maximum bytes in one newline-delimited JSON-RPC line (`48 MiB`).
+/// Maximum bytes in one newline-delimited JSON-RPC line.
 ///
-/// A `20 MiB` attachment encodes to roughly `27 MiB` of base64 plus envelope
-/// and JSON escaping, so this leaves generous headroom while still bounding a
-/// hostile peer.
-pub const MAX_LINE_BYTES: usize = 48 * MIB;
+/// One `20 MiB` payload encodes to `ceil(20 MiB / 3) * 4` base64 bytes. The
+/// extra 64 KiB bounds envelope fields and JSON escaping without admitting a
+/// second whole payload.
+pub const MAX_LINE_BYTES: usize = (ATTACHMENT_TOTAL_BYTES.div_ceil(3) * 4) + 64 * KIB;
 
-/// Maximum decoded byte total for attachments on a single prompt (`20 MiB`).
+/// Maximum decoded bytes in one content payload (`20 MiB`).
+///
+/// This bounds a single uploaded blob and the combined attachments on one
+/// prompt; it is also the cap a save refuses to exceed.
 pub const ATTACHMENT_TOTAL_BYTES: usize = 20 * MIB;
 
 /// Maximum serialized entry bytes returned in one transcript page

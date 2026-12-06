@@ -501,40 +501,43 @@ impl Desktop {
         if !self.model.requests.loading.insert(id) {
             return;
         }
-        let sent = self.spawn_rpc(
-            move |live| async move { live.client.get_request_body(thread, id).await },
-            move |desktop, tx, result| {
-                desktop.model.requests.loading.remove(&id);
-                match result {
-                    Ok(body) => {
-                        if let Some(request) = desktop
-                            .model
-                            .cache_mut()
-                            .open_thread_existing_mut(thread)
-                            .and_then(|open| open.state.as_mut())
-                            .and_then(|state| {
-                                state.requests.iter_mut().find(|request| {
-                                    request.id == id
-                                        && request.state
-                                            == viz_client::protocol::RequestState::Pending
+        let sent =
+            self.spawn_rpc(
+                move |live| async move {
+                    viz_client::content::request_body(&live.client, thread, id).await
+                },
+                move |desktop, tx, result| {
+                    desktop.model.requests.loading.remove(&id);
+                    match result {
+                        Ok(body) => {
+                            if let Some(request) = desktop
+                                .model
+                                .cache_mut()
+                                .open_thread_existing_mut(thread)
+                                .and_then(|open| open.state.as_mut())
+                                .and_then(|state| {
+                                    state.requests.iter_mut().find(|request| {
+                                        request.id == id
+                                            && request.state
+                                                == viz_client::protocol::RequestState::Pending
+                                    })
                                 })
-                            })
-                        {
-                            request.body = RequestBodyView::Inline(body);
+                            {
+                                request.body = RequestBodyView::Inline(body);
+                            }
                         }
+                        Err(error) if !matches!(error, viz_client::Error::Closed(_)) => {
+                            desktop.show_toast(
+                                tx,
+                                "Couldn’t load question",
+                                Some(viz_client::report(&error)),
+                                crate::ui::Tone::Warning,
+                            );
+                        }
+                        Err(_) => {}
                     }
-                    Err(error) if !matches!(error, viz_client::Error::Closed(_)) => {
-                        desktop.show_toast(
-                            tx,
-                            "Couldn’t load question",
-                            Some(viz_client::report(&error)),
-                            crate::ui::Tone::Warning,
-                        );
-                    }
-                    Err(_) => {}
-                }
-            },
-        );
+                },
+            );
         if !sent {
             self.model.requests.loading.remove(&id);
         }

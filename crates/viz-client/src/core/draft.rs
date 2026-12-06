@@ -348,14 +348,15 @@ pub async fn stage_prompt_attachments(
 ) -> crate::Result<()> {
     for file in attachments {
         let local_id = file.id.to_string();
-        let mut matching = prompt.refs.iter_mut().filter_map(|target| match target {
-            PromptRef::Attachment { id, .. } if *id == local_id => Some(id),
-            _ => None,
+        let mut matching = prompt.refs.iter_mut().filter_map(|target| {
+            let PromptRef::Attachment { id, .. } = target else {
+                return None;
+            };
+            (*id == local_id).then_some(id)
         });
         if let Some(first) = matching.next() {
-            let info = client
-                .stage_blob(&file.name, &file.mime, &file.bytes)
-                .await?;
+            let info =
+                crate::content::stage_blob(client, &file.name, &file.mime, &file.bytes).await?;
             let blob = info.reference.blob.to_string();
             first.clone_from(&blob);
             for id in matching {

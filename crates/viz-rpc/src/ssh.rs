@@ -3,38 +3,54 @@
 use std::{
     io,
     pin::Pin,
-    process::{ExitStatus, Stdio},
+    process::Stdio,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, Join, ReadBuf, join},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, Join, ReadBuf, join},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::{mpsc, oneshot},
+    sync::Mutex,
+    task::JoinHandle,
     time::timeout,
 };
 
 use crate::{Error, Result};
 
+/// The last part of SSH's standard error kept for handshake diagnostics.
 const STDERR_LIMIT: usize = 8192;
 
+/// One SSH child's standard input and output, joined into a byte stream.
+///
+/// Keeping the process handle alive here means dropping the stream also drops
+/// the SSH child (`kill_on_drop`), while [`SshProcess`] clones can still
+/// explain a failed handshake.
 pub struct SshStream {
     io: Join<ChildStdout, ChildStdin>,
     _process: SshProcess,
 }
 
+/// The one stderr capture task, taken when a handshake fails.
+type StderrCapture = Arc<Mutex<Option<JoinHandle<Vec<u8>>>>>;
+
+/// A cloneable handle to an SSH child and its captured stderr.
 #[derive(Clone)]
 pub struct SshProcess {
-    diagnostics: mpsc::Sender<oneshot::Sender<Diagnostics>>,
-}
-
-struct Diagnostics {
-    status: Option<ExitStatus>,
-    stderr: Vec<u8>,
+    /// Shared so a failed handshake can kill and reap the child.
+    child: Arc<Mutex<Child>>,
+    /// The stderr reader task, taken once to collect the tail.
+    stderr: StderrCapture,
 }
 
 impl SshStream {
+    /// Starts `ssh destination executable server stdio`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ssh`] when the executable cannot be quoted or the SSH
+    /// process cannot be started.
     pub fn spawn(destination: &str, executable: Option<&str>) -> Result<(Self, SshProcess)> {
         let executable =
             shlex::try_quote(executable.unwrap_or("viz")).map_err(|error| Error::Ssh {
@@ -53,9 +69,10 @@ impl SshStream {
         let stdin = child.stdin.take().expect("piped SSH stdin");
         let stdout = child.stdout.take().expect("piped SSH stdout");
         let pipe = child.stderr.take().expect("piped SSH stderr");
-        let (diagnostics, requests) = mpsc::channel(1);
-        let process = SshProcess { diagnostics };
-        tokio::spawn(supervise(child, pipe, requests));
+        let process = SshProcess {
+            child: Arc::new(Mutex::new(child)),
+            stderr: Arc::new(Mutex::new(Some(tokio::spawn(capture(pipe))))),
+        };
         Ok((
             Self {
                 io: join(stdout, stdin),
@@ -66,6 +83,7 @@ impl SshStream {
     }
 }
 
+/// Builds the non-interactive SSH command used for every remote connection.
 fn ssh_command(destination: &str, executable: &str) -> Command {
     let mut command = Command::new("ssh");
     command.args([
@@ -82,19 +100,7 @@ fn ssh_command(destination: &str, executable: &str) -> Command {
         "ServerAliveCountMax=3",
     ]);
     #[cfg(unix)]
-    {
-        command.process_group(0);
-        if let Some(path) = control_path() {
-            command.args([
-                "-o",
-                "ControlMaster=auto",
-                "-o",
-                &path,
-                "-o",
-                "ControlPersist=60",
-            ]);
-        }
-    }
+    command.process_group(0);
     command
         .args(["--", destination, &format!("{executable} server stdio")])
         .env("LC_ALL", "C")
@@ -106,16 +112,26 @@ fn ssh_command(destination: &str, executable: &str) -> Command {
 }
 
 impl SshProcess {
-    /// Explains a failed handshake with the SSH process's exit status and
-    /// stderr tail.
+    /// Explains a failed handshake with the SSH exit status and stderr tail.
+    ///
+    /// Kills the child first so a hung SSH process cannot delay the error. A
+    /// missing remote executable (exit 127), rejected host key, or failed
+    /// authentication is marked permanent; those need the user to fix the
+    /// remote configuration rather than retry.
     pub async fn failure(self, destination: &str, detail: &str) -> Error {
-        let (reply, result) = oneshot::channel();
-        self.diagnostics
-            .send(reply)
-            .await
-            .expect("the SSH task lives while its handle is held");
-        let Diagnostics { status, stderr } =
-            result.await.expect("the SSH task returns diagnostics");
+        let mut child = self.child.lock().await;
+        if let Err(error) = child.start_kill() {
+            tracing::debug!(error = %error, "killing the SSH process");
+        }
+        drop(child);
+        let stderr = self.stderr.lock().await.take();
+        let wait = async {
+            let mut child = self.child.lock().await;
+            child.wait().await
+        };
+        let (status, stderr) =
+            tokio::join!(timeout(Duration::from_millis(250), wait), drain(stderr),);
+        let status = status.ok().and_then(std::result::Result::ok);
         let diagnostic = String::from_utf8_lossy(&stderr);
         let diagnostic = diagnostic.trim();
         let lower = diagnostic.to_ascii_lowercase();
@@ -144,50 +160,28 @@ impl SshProcess {
     }
 }
 
-/// The stream owns stdin and stdout. The process task owns the child and
-/// drains stderr until the stream is dropped or the failed dial requests its
-/// tail.
-async fn supervise(
-    mut child: Child,
-    mut pipe: ChildStderr,
-    mut requests: mpsc::Receiver<oneshot::Sender<Diagnostics>>,
-) {
-    let mut stderr = Vec::new();
-    let mut pipe_open = true;
-    let reply = loop {
-        tokio::select! {
-            request = requests.recv() => match request {
-                Some(reply) => break reply,
-                None => return,
-            },
-            open = capture_stderr(&mut pipe, &mut stderr), if pipe_open => pipe_open = open,
-        }
-    };
-    let (status, _) = tokio::join!(
-        timeout(Duration::from_millis(250), child.wait()),
-        timeout(Duration::from_millis(350), async {
-            while pipe_open {
-                pipe_open = capture_stderr(&mut pipe, &mut stderr).await;
-            }
-        }),
-    );
-    // The handle may have been dropped without asking for diagnostics.
-    let _sent = reply.send(Diagnostics {
-        status: status.ok().and_then(std::result::Result::ok),
-        stderr,
-    });
+/// Waits briefly for the stderr reader task, returning no tail on timeout.
+async fn drain(handle: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    match handle {
+        Some(handle) => timeout(Duration::from_millis(350), handle)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    }
 }
 
-async fn capture_stderr(pipe: &mut ChildStderr, tail: &mut Vec<u8>) -> bool {
+/// Reads stderr until EOF, keeping only the most recent [`STDERR_LIMIT`] bytes.
+async fn capture(mut pipe: ChildStderr) -> Vec<u8> {
+    let mut tail = Vec::new();
     let mut bytes = [0; 1024];
-    if let Ok(size @ 1..) = pipe.read(&mut bytes).await {
+    while let Ok(size @ 1..) = pipe.read(&mut bytes).await {
         let excess = (tail.len() + size).saturating_sub(STDERR_LIMIT);
         tail.drain(..excess);
         tail.extend_from_slice(&bytes[..size]);
-        true
-    } else {
-        false
     }
+    tail
 }
 
 impl AsyncRead for SshStream {
@@ -216,36 +210,4 @@ impl AsyncWrite for SshStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
-}
-
-#[cfg(unix)]
-fn control_path() -> Option<String> {
-    use std::{
-        fs,
-        os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
-    };
-
-    let directory = viz_config::runtime_dir()?;
-    let prefix = directory.join("ssh-");
-    let prefix = prefix.to_str().filter(|path| {
-        !path
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '$'))
-    })?;
-    if !directory.is_absolute() || prefix.len() + 40 + 17 > viz_config::MAX_UNIX_SOCKET_PATH {
-        return None;
-    }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&directory)
-        .ok()?;
-    let metadata = fs::symlink_metadata(&directory).ok()?;
-    if !metadata.is_dir()
-        || metadata.uid() != rustix::process::getuid().as_raw()
-        || metadata.mode() & 0o777 != 0o700
-    {
-        return None;
-    }
-    Some(format!("ControlPath={}%C", prefix.replace('%', "%%")))
 }

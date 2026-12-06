@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
-    Client, Error, LiveConnection, SessionEvent, SessionHandle,
+    Client, Error, LiveConnection, SessionEvent, SessionHandle, content,
     core::{
         Change, DraftAttachment, DraftData, Submission, SubmissionOutcome, ThreadWatch, Ticket,
         WatchPhase, codec, fingerprint, submission_id,
@@ -985,9 +985,7 @@ impl App {
         };
         let updates = self.updates.clone();
         tokio::spawn(async move {
-            let body = live
-                .client
-                .get_request_body(thread, request)
+            let body = content::request_body(&live.client, thread, request)
                 .await
                 .map_err(|error| viz_client::report(&error));
             if updates
@@ -1027,7 +1025,7 @@ impl App {
     fn hydrate(&mut self, thread: ThreadId, entry: EntryId) {
         self.fetch("fetch the full entry", move |client| async move {
             let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
-            let data = match client.get_entry_revisioned(thread, entry, limit).await {
+            let data = match content::entry_revisioned(&client, thread, entry, limit).await {
                 Ok((rev, bytes)) => serde_json::from_slice::<EntryData>(&bytes)
                     .map(|data| (rev, Box::new(data)))
                     .map_err(|error| viz_client::report(&error)),
