@@ -156,12 +156,7 @@ impl Journal {
     }
 
     pub(super) fn record(&self, db: &Connection) -> Result<Vec<Arc<Record>>, Error> {
-        let mut keys = db.prepare_cached(
-            "SELECT kind, key FROM change_keys AS changed
-             WHERE kind <> 'state' OR NOT EXISTS (
-                SELECT 1 FROM change_keys WHERE kind = 'thread' AND key = changed.key
-             ) ORDER BY kind, key",
-        )?;
+        let mut keys = db.prepare_cached("SELECT kind, key FROM change_keys ORDER BY kind, key")?;
         let mut rows = keys.query([])?;
         let mut records = Vec::new();
         let mut total: i64 = db.query_row(
@@ -244,7 +239,7 @@ impl Journal {
                     },
                 ))
             }
-            "thread" | "state" => {
+            "thread" => {
                 let thread = row.get(1)?;
                 thread_change = Some((
                     Some(thread),
@@ -254,16 +249,12 @@ impl Journal {
                         Err(error) => return Err(error),
                     }),
                 ));
-                if kind == "thread" {
-                    Some(store::thread_row(db, thread)?.map_or(
-                        WorkspaceChange::ThreadRemoved { thread },
-                        |record| WorkspaceChange::ThreadUpsert {
-                            thread: Box::new(self.summary(record)),
-                        },
-                    ))
-                } else {
-                    None
-                }
+                Some(store::thread_row(db, thread)?.map_or(
+                    WorkspaceChange::ThreadRemoved { thread },
+                    |record| WorkspaceChange::ThreadUpsert {
+                        thread: Box::new(self.summary(record)),
+                    },
+                ))
             }
             "entry" => {
                 thread_change = store::changed_entry(db, row.get(1)?)?.map(|(thread, entry)| {

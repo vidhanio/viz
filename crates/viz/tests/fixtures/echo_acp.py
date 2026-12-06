@@ -117,6 +117,10 @@ def dispatch(method, params):
             raise AuthRequired("credentials must be renewed")
         if prompt == "ask":
             prompt = ask(params["sessionId"])
+        if prompt.startswith("ask-hold "):
+            path = prompt.removeprefix("ask-hold ")
+            prompt = ask(params["sessionId"])
+            hold(path)
         if prompt == "big-form":
             prompt = big_form(params["sessionId"])
         if prompt == "approve":

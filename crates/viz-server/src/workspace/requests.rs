@@ -140,7 +140,6 @@ impl Workspace {
         };
         let updates = Arc::clone(&self.updates);
         let requests = Arc::clone(&self.requests);
-        let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
                 if !driver.is_current(run)
@@ -167,7 +166,6 @@ impl Workspace {
                             answer: sender,
                         },
                     );
-                    ws.relist(thread);
                 });
                 Ok(Admitted::Wait(id, receiver))
             })
@@ -246,7 +244,6 @@ impl Workspace {
             ..
         } = input;
         let requests = Arc::clone(&self.requests);
-        let ws = Arc::clone(self);
         let (delivery, delivered) = oneshot::channel();
         let mut request = self
             .db
@@ -281,7 +278,6 @@ impl Workspace {
                     let waiting = requests.waiters().remove(&id);
                     let accepted = waiting.is_some_and(|waiter| waiter.answer.send(answer).is_ok());
                     let _ = delivery.send(accepted);
-                    ws.relist(thread);
                 });
                 Ok(request)
             })
@@ -294,13 +290,8 @@ impl Workspace {
                 at: store::now(),
                 reason: Withdrawal::Harness,
             };
-            let ws = Arc::clone(self);
             self.db
-                .write(move |tx| {
-                    store::save_request_state(tx, &request)?;
-                    tx.after(move || ws.relist(thread));
-                    Ok(())
-                })
+                .write(move |tx| store::save_request_state(tx, &request))
                 .await?;
             return Err(Error::unavailable(
                 "the harness no longer waits for this request",
@@ -320,7 +311,6 @@ impl Workspace {
         id: HarnessRequestId,
         reason: Withdrawal,
     ) -> Result<(), Error> {
-        let ws = Arc::clone(self);
         self.db
             .write(move |tx| {
                 let Some(mut request) = store::read_request(tx, thread, id)? else {
@@ -341,7 +331,6 @@ impl Workspace {
                 };
                 request.state = state;
                 store::save_request_state(tx, &request)?;
-                tx.after(move || ws.relist(thread));
                 Ok(())
             })
             .await

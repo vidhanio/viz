@@ -1149,6 +1149,8 @@ async fn wait_pending_state(
 
 #[tokio::test]
 async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result<()> {
+    use viz_client::protocol::{Attention, WatchWorkspace, WorkspaceChange};
+
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(15), async {
@@ -1156,9 +1158,23 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
         let mut client = connect(&mut server, &mut reconnect).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         client.watch_thread(thread).await?;
-        let run = send(&client, thread, "ask").await?;
+        let release = daemon.root.path().join("answered");
+        let run = send(&client, thread, &format!("ask-hold {}", release.display())).await?;
         let state = wait_pending_state(&mut client, thread).await?;
         let request = state.requests[0].id;
+        let directory = WatchWorkspace {
+            stream: StreamId(42),
+            since: None,
+            next: false,
+        };
+        let WatchPage::Baseline { cursor, state, .. } = client.request(&directory).await? else {
+            bail!("missing directory baseline");
+        };
+        ensure!(state.iter().any(|change| matches!(
+            change,
+            WorkspaceChange::ThreadUpsert { thread: summary }
+                if summary.id == thread && summary.attention == Some(Attention::Question)
+        )));
 
         let db = rusqlite::Connection::open(&daemon.database)?;
         // Saving the answer succeeds, but the writer's commit fails after the
@@ -1194,6 +1210,26 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
         );
         db.execute_batch("DROP TRIGGER fail_answer_commit")?;
         client.request(&answer("blue")).await?;
+        let WatchPage::Replay { changes, .. } = client
+            .request(&WatchWorkspace {
+                since: Some(cursor),
+                ..directory
+            })
+            .await?
+        else {
+            bail!("missing directory changes after answering");
+        };
+        ensure!(
+            changes.iter().any(|change| matches!(
+                change,
+                WorkspaceChange::ThreadUpsert { thread: summary }
+                    if summary.id == thread
+                        && summary.status == ThreadStatus::Working
+                        && summary.attention.is_none()
+            )),
+            "answering should clear directory attention before the run ends"
+        );
+        fs::write(release, "")?;
         ensure!(
             wait_answer(&client, thread, run).await? == "echo: colour blue",
             "the harness should receive only the committed answer"
