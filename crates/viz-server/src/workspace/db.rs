@@ -291,6 +291,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0015_admission_waits.sql")),
         M::up(include_str!("../../migrations/0016_draft_revisions.sql")),
         M::up(include_str!("../../migrations/0017_request_summary.sql")),
+        M::up(include_str!("../../migrations/0018_journal_branch.sql")),
     ])
 }
 

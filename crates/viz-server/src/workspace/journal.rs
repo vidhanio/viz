@@ -9,7 +9,6 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
@@ -49,19 +48,12 @@ pub(crate) enum BindingChange {
 
 type Scoped = (Option<ThreadId>, Payload);
 
-#[derive(Clone)]
-struct CheckoutHead {
-    git: bool,
-    branch: Option<String>,
-}
-
 pub(crate) struct Journal {
     epoch: JournalEpoch,
     pub(super) seq: Arc<AtomicU64>,
     pub(super) updates: broadcast::Sender<Change>,
     environment: String,
     names: HashMap<String, String>,
-    heads: Mutex<HashMap<String, CheckoutHead>>,
 }
 
 impl Journal {
@@ -75,7 +67,6 @@ impl Journal {
                 .iter()
                 .filter_map(|(id, harness)| Some((id.clone(), harness.name.clone()?)))
                 .collect(),
-            heads: Mutex::default(),
         }
     }
 
@@ -231,11 +222,10 @@ impl Journal {
         let directory = match kind {
             "project" => {
                 let path: String = row.get(1)?;
-                self.invalidate(&path);
                 Some(store::StoredProject::find(db, &path)?.map_or(
                     WorkspaceChange::ProjectRemoved { project: path },
                     |project| WorkspaceChange::ProjectUpsert {
-                        project: Box::new(self.project(project.into_project_row())),
+                        project: Box::new(Self::project(project.into_project_row())),
                     },
                 ))
             }
@@ -243,7 +233,7 @@ impl Journal {
                 let thread = row.get(1)?;
                 thread_change = Some((
                     Some(thread),
-                    Payload::Thread(match self.state(db, thread) {
+                    Payload::Thread(match Self::state(db, thread) {
                         Ok(state) => ThreadChange::State(Box::new(state)),
                         Err(Error::NoThread(_)) => ThreadChange::Reset,
                         Err(error) => return Err(error),
@@ -283,10 +273,6 @@ impl Journal {
                     None => WorkspaceChange::ChildRemoved { thread },
                 })
             }
-            "head" => {
-                self.invalidate(&row.get::<_, String>(1)?);
-                None
-            }
             _ => return Err(Error::corrupt("unknown change journal key")),
         };
         Ok([
@@ -295,42 +281,21 @@ impl Journal {
         ])
     }
 
-    pub(super) fn invalidate(&self, path: &str) {
-        self.heads.lock().remove(path);
-    }
-
-    fn head_branch(&self, path: &str) -> CheckoutHead {
-        let mut heads = self.heads.lock();
-        if let Some(head) = heads.get(path) {
-            return head.clone();
-        }
-        if heads.len() >= 512 {
-            heads.clear();
-        }
-        let head = viz_git::fast_head_branch(Path::new(path));
-        let checkout = CheckoutHead {
-            git: head.is_some(),
-            branch: head.flatten(),
-        };
-        heads.insert(path.to_owned(), checkout.clone());
-        checkout
-    }
-
-    fn worktree(&self, path: Option<String>) -> Option<ThreadWorktree> {
+    fn worktree(path: Option<String>) -> Option<ThreadWorktree> {
         let path = path?;
         Some(ThreadWorktree {
-            branch: self.head_branch(&path).branch,
+            branch: viz_git::fast_head_branch(Path::new(&path)).flatten(),
             path,
         })
     }
 
-    fn project(&self, row: store::ProjectRow) -> Project {
-        let checkout = self.head_branch(&row.path);
+    fn project(row: store::ProjectRow) -> Project {
+        let head = viz_git::fast_head_branch(Path::new(&row.path));
         super::project_wire::preview(Project {
             id: row.id,
             settings: row.settings,
-            git: checkout.git,
-            branch: checkout.branch,
+            git: head.is_some(),
+            branch: head.flatten(),
             path: row.path,
             name: row.name,
             created_at: row.created_at,
@@ -342,13 +307,13 @@ impl Journal {
         if let Some(name) = self.names.get(&record.summary.harness) {
             record.summary.harness_name.clone_from(name);
         }
-        record.summary.worktree = self.worktree(record.worktree_path);
+        record.summary.worktree = Self::worktree(record.worktree_path);
         record.summary
     }
 
-    pub(super) fn state(&self, db: &Connection, thread: ThreadId) -> Result<ThreadState, Error> {
+    pub(super) fn state(db: &Connection, thread: ThreadId) -> Result<ThreadState, Error> {
         let (mut state, path) = store::state_row(db, thread)?;
-        state.worktree = self.worktree(path);
+        state.worktree = Self::worktree(path);
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         super::state_wire::project(&mut state);
@@ -378,7 +343,7 @@ impl Journal {
             store::project_rows(db)?
                 .into_iter()
                 .map(|row| WorkspaceChange::ProjectUpsert {
-                    project: Box::new(self.project(row)),
+                    project: Box::new(Self::project(row)),
                 });
         let threads = store::thread_rows(db, None, None)?.into_iter().map(|row| {
             WorkspaceChange::ThreadUpsert {

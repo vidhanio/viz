@@ -767,7 +767,6 @@ impl Workspace {
         }
         if let Some((path, _, _reservation)) = reserved {
             self.remove_released_worktree(&path).await?;
-            self.journal.invalidate(&path);
         }
         Ok(())
     }

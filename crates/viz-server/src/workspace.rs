@@ -408,7 +408,7 @@ impl Workspace {
         self.db
             .read(move |db| {
                 let cursor = journal.cursor(db)?;
-                let state = journal.state(db, thread)?;
+                let state = journal::Journal::state(db, thread)?;
                 let page = store::entries(
                     db,
                     thread,
