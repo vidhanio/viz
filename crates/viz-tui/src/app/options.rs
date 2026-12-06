@@ -242,7 +242,7 @@ pub fn open_models(app: &mut App) {
 
 pub(super) fn open_harness_model_picker(app: &mut App) {
     let mut tabs = vec!["All".to_owned()];
-    tabs.extend(app.harnesses.iter().map(|h| h.name.clone()));
+    tabs.extend(app.harnesses.iter().map(|harness| harness.name.clone()));
     let active = app.model_tab.min(tabs.len().saturating_sub(1));
     app.model_tab = active;
     let items = harness_model_items(app, active);
@@ -255,7 +255,7 @@ pub(super) fn open_harness_model_picker(app: &mut App) {
 }
 
 pub(super) fn harness_model_items(app: &App, tab: usize) -> Vec<Item<Choice>> {
-    let current_harness = app.harness().map(|h| h.id.as_str());
+    let current_harness = app.harness().map(|harness| harness.id.as_str());
     let current_model = option(app, OptionRole::Model).and_then(|opt| match opt.value {
         OptionValue::Select(val) => Some(val),
         OptionValue::Boolean(_) => None,
@@ -331,9 +331,9 @@ fn choose_harness_model(
     let harness_name = app
         .harnesses
         .iter()
-        .find(|h| h.id == harness_id)
-        .map_or_else(|| harness_id.clone(), |h| h.name.clone());
-    if app.harness().map(|h| h.id.as_str()) != Some(harness_id.as_str()) {
+        .find(|harness| harness.id == harness_id)
+        .map_or_else(|| harness_id.clone(), |harness| harness.name.clone());
+    if app.harness().map(|harness| harness.id.as_str()) != Some(harness_id.as_str()) {
         app.draft.inherited.options.clear();
     }
     app.draft.inherited.placement.harness = None;
@@ -585,13 +585,13 @@ pub(super) fn pick_branches(app: &mut App, branches: Vec<GitBranch>, default: Op
         return;
     }
     let mut sorted = branches;
-    sorted.sort_by(|a, b| {
+    sorted.sort_by(|left, right| {
         let is_default =
             |branch: &GitBranch| !branch.remote && default == Some(branch.name.as_str());
-        is_default(b)
-            .cmp(&is_default(a))
-            .then(a.remote.cmp(&b.remote))
-            .then(a.name.cmp(&b.name))
+        is_default(right)
+            .cmp(&is_default(left))
+            .then(left.remote.cmp(&right.remote))
+            .then(left.name.cmp(&right.name))
     });
     let items: Vec<Item<Choice>> = sorted
         .into_iter()
@@ -600,7 +600,7 @@ pub(super) fn pick_branches(app: &mut App, branches: Vec<GitBranch>, default: Op
             let detail = [
                 is_default.then(|| "default".to_owned()),
                 branch.remote.then(|| "remote".to_owned()),
-                branch.upstream.map(|u| format!("tracks {u}")),
+                branch.upstream.map(|upstream| format!("tracks {upstream}")),
                 branch
                     .checked_out_elsewhere
                     .then(|| "checked out elsewhere".to_owned()),
@@ -707,15 +707,14 @@ pub fn open_import(app: &mut App, args: &str) {
     }
     let query = args.trim();
     if !query.is_empty()
-        && let Some(harness) = app
-            .harnesses
-            .iter()
-            .find(|h| h.id.eq_ignore_ascii_case(query) || h.name.eq_ignore_ascii_case(query))
+        && let Some(harness) = app.harnesses.iter().find(|harness| {
+            harness.id.eq_ignore_ascii_case(query) || harness.name.eq_ignore_ascii_case(query)
+        })
     {
         start_import_harness(app, harness.id.clone());
         return;
     }
-    let current = app.harness().map(|h| h.id.as_str());
+    let current = app.harness().map(|harness| harness.id.as_str());
     let items: Vec<Item<Choice>> = app
         .harnesses
         .iter()
@@ -758,7 +757,12 @@ pub fn show_import_sessions(app: &mut App, page: ImportPage) {
     }
     if append {
         for session in sessions {
-            if !app.import.sessions.iter().any(|s| s.id == session.id) {
+            if !app
+                .import
+                .sessions
+                .iter()
+                .any(|existing| existing.id == session.id)
+            {
                 app.import.sessions.push(session);
             }
         }
@@ -774,8 +778,11 @@ pub fn show_import_sessions(app: &mut App, page: ImportPage) {
     let harness_name = app
         .harnesses
         .iter()
-        .find(|h| h.id == app.import.harness)
-        .map_or_else(|| app.import.harness.clone(), |h| h.name.clone());
+        .find(|harness| harness.id == app.import.harness)
+        .map_or_else(
+            || app.import.harness.clone(),
+            |harness| harness.name.clone(),
+        );
     app.pick = Some(Picker::new(format!("Import · {harness_name}"), items));
 }
 
@@ -806,7 +813,7 @@ fn import_item(app: &App, session: &HarnessSession) -> Item<Choice> {
         .title
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty())
+        .filter(|title| !title.is_empty())
         .unwrap_or(&session.id)
         .to_owned();
     let detail = [
@@ -961,10 +968,10 @@ pub fn open_threads(app: &mut App) {
     let views = resume_views(app);
     let active_tab = views
         .iter()
-        .position(|&v| v == app.resume_view)
+        .position(|&view| view == app.resume_view)
         .unwrap_or(0);
     app.resume_view = views[active_tab];
-    let tabs: Vec<String> = views.iter().map(|v| v.label().to_owned()).collect();
+    let tabs: Vec<String> = views.iter().map(|view| view.label().to_owned()).collect();
     let items = resume_items(app, app.resume_view);
     app.pick = Some(Picker::new(THREADS, items).with_tabs(TabMode::Threads, tabs, active_tab));
 }
@@ -1001,22 +1008,22 @@ pub(super) fn resume_items(app: &App, view: ResumeView) -> Vec<Item<Choice>> {
             .and_modify(|latest| *latest = (*latest).max(thread.updated_at))
             .or_insert(thread.updated_at);
     }
-    threads.sort_by(|a, b| {
-        let a_here = here_project.is_some() && a.project.as_deref() == here_project;
-        let b_here = here_project.is_some() && b.project.as_deref() == here_project;
-        let a_ts = project_latest
-            .get(&a.project.as_deref())
+    threads.sort_by(|left, right| {
+        let left_here = here_project.is_some() && left.project.as_deref() == here_project;
+        let right_here = here_project.is_some() && right.project.as_deref() == here_project;
+        let left_ts = project_latest
+            .get(&left.project.as_deref())
             .copied()
             .unwrap_or(0);
-        let b_ts = project_latest
-            .get(&b.project.as_deref())
+        let right_ts = project_latest
+            .get(&right.project.as_deref())
             .copied()
             .unwrap_or(0);
-        b_here
-            .cmp(&a_here)
-            .then(b_ts.cmp(&a_ts))
-            .then(a.project.cmp(&b.project))
-            .then(b.updated_at.cmp(&a.updated_at))
+        right_here
+            .cmp(&left_here)
+            .then(right_ts.cmp(&left_ts))
+            .then(left.project.cmp(&right.project))
+            .then(right.updated_at.cmp(&left.updated_at))
     });
 
     let now = viz_client::time::now_ms();
@@ -1214,7 +1221,7 @@ fn resume_item(
         .worktree
         .as_ref()
         .and_then(|wt| wt.branch.as_deref())
-        .map(|b| format!("⎇ {b}"));
+        .map(|branch| format!("⎇ {branch}"));
     let detail = [
         (view != ResumeView::Project)
             .then(|| project_name.map(str::to_owned))

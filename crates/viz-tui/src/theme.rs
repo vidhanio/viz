@@ -99,11 +99,11 @@ pub fn tinted() -> Option<Blocks> {
 }
 
 fn blocks(background: Rgb) -> Blocks {
-    let (r, g, b) = background;
-    let dark = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 < 128_000;
+    let (red, green, blue) = background;
+    let dark = u32::from(red) * 299 + u32::from(green) * 587 + u32::from(blue) * 114 < 128_000;
     let neutral = if dark { (255, 255, 255) } else { (0, 0, 0) };
     let (lift, hue) = if dark { (0.07, 0.14) } else { (0.06, 0.12) };
-    let rgb = |(r, g, b): Rgb| Color::Rgb(r, g, b);
+    let rgb = |(red, green, blue): Rgb| Color::Rgb(red, green, blue);
     Blocks {
         user: rgb(mix(background, neutral, lift)),
         pending: rgb(mix(
@@ -119,8 +119,8 @@ fn blocks(background: Rgb) -> Blocks {
 type Rgb = (u8, u8, u8);
 
 fn mix(from: Rgb, to: Rgb, amount: f32) -> Rgb {
-    let channel = |a: u8, b: u8| {
-        let mixed = (f32::from(b) - f32::from(a)).mul_add(amount, f32::from(a));
+    let channel = |start: u8, end: u8| {
+        let mixed = (f32::from(end) - f32::from(start)).mul_add(amount, f32::from(start));
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,

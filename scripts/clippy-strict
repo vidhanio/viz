@@ -23,6 +23,7 @@ lints=(
   mem_forget try_err string_add format_push_string verbose_file_reads
   redundant_type_annotations same_name_method assertions_on_result_states
   if_then_some_else_none excessive_nesting
+  min_ident_chars many_single_char_names items_after_statements manual_let_else
 )
 flags=(-D warnings -D unused_qualifications)
 for lint in "${lints[@]}"; do flags+=(-D "clippy::$lint"); done

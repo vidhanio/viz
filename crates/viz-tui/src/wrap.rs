@@ -39,7 +39,7 @@ pub fn line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
         if used + grapheme_width > width && !row.is_empty() {
             let carried = space.map_or_else(Vec::new, |at| row.split_off(at));
             rows.push(trim_end(std::mem::replace(&mut row, carried)));
-            used = hang + row.iter().map(|(g, _)| g.width()).sum::<usize>();
+            used = hang + row.iter().map(|(cell, _)| cell.width()).sum::<usize>();
             space = None;
             if grapheme == " " && row.is_empty() {
                 continue;
@@ -77,11 +77,14 @@ fn fill_row(row: &mut Line<'static>, style: Style, width: usize) {
 }
 
 fn hang(graphemes: &[(&str, Style)]) -> usize {
-    let spaces = graphemes.iter().take_while(|(g, _)| *g == " ").count();
+    let spaces = graphemes
+        .iter()
+        .take_while(|(cell, _)| *cell == " ")
+        .count();
     let rest: String = graphemes[spaces..]
         .iter()
         .take(8)
-        .map(|(g, _)| *g)
+        .map(|(cell, _)| *cell)
         .collect();
     let marker = MARKERS
         .iter()
@@ -96,7 +99,7 @@ fn hang(graphemes: &[(&str, Style)]) -> usize {
 }
 
 fn trim_end(mut row: Vec<(&str, Style)>) -> Vec<(&str, Style)> {
-    while row.last().is_some_and(|(g, _)| *g == " ") {
+    while row.last().is_some_and(|(cell, _)| *cell == " ") {
         row.pop();
     }
     row

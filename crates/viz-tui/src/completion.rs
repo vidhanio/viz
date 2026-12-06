@@ -246,7 +246,7 @@ pub fn match_threads(
                 } => {
                     let harness_name = workspace
                         .summary(*id)
-                        .map_or(harness_id.as_str(), |t| t.harness_name.as_str());
+                        .map_or(harness_id.as_str(), |thread| thread.harness_name.as_str());
                     [
                         project.clone(),
                         Some(harness_name.to_owned()),

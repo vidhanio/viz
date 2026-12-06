@@ -718,7 +718,10 @@ impl App {
 
     fn on_harness_options(&mut self, generation: u64, harness: Harness) {
         if generation > self.harnesses_listed
-            && let Some(entry) = self.harnesses.iter_mut().find(|h| h.id == harness.id)
+            && let Some(entry) = self
+                .harnesses
+                .iter_mut()
+                .find(|entry| entry.id == harness.id)
         {
             *entry = harness;
         }
@@ -1644,18 +1647,7 @@ impl App {
             return;
         }
         match trigger {
-            Trigger::Slash => {
-                let items = completion::match_commands(&query, self.commands());
-                let selected = self
-                    .completion
-                    .as_ref()
-                    .filter(|completion| completion.trigger == Trigger::Slash)
-                    .map_or(0, |completion| completion.selected);
-                self.completion = Completion::new(Trigger::Slash, range, items).map(|mut c| {
-                    c.selected = selected.min(c.items.len().saturating_sub(1));
-                    c
-                });
-            }
+            Trigger::Slash => self.refresh_slash_completion(&query, range),
             Trigger::Skill => {
                 let items = completion::match_skills(&query, self.commands());
                 self.completion = Completion::new(Trigger::Skill, range, items);
@@ -1688,6 +1680,19 @@ impl App {
                 }
             }
         }
+    }
+
+    fn refresh_slash_completion(&mut self, query: &str, range: std::ops::Range<usize>) {
+        let items = completion::match_commands(query, self.commands());
+        let selected = self
+            .completion
+            .as_ref()
+            .filter(|completion| completion.trigger == Trigger::Slash)
+            .map_or(0, |completion| completion.selected);
+        self.completion = Completion::new(Trigger::Slash, range, items).map(|mut completion| {
+            completion.selected = selected.min(completion.items.len().saturating_sub(1));
+            completion
+        });
     }
 
     fn file_root(&self) -> Option<FileRoot> {

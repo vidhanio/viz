@@ -118,7 +118,7 @@ impl<T> Picker<T> {
                     ranker.score(&haystack).map(|score| (index, score))
                 })
                 .collect();
-            scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            scored.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
             self.matches = scored.into_iter().map(|(index, _)| index).collect();
         }
         self.selected = 0;

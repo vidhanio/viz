@@ -147,8 +147,8 @@ impl Transcript {
                 matches!(&entry.data, EntryData::Run(end) if end.answer.is_some())
                     || matches!(
                         &entry.data,
-                        EntryData::Transcript(t)
-                            if matches!(t.body, viz_client::protocol::Body::Text(_))
+                        EntryData::Transcript(transcript)
+                            if matches!(transcript.body, viz_client::protocol::Body::Text(_))
                     )
             });
             self.core.append(batch.iter());
