@@ -57,8 +57,8 @@ impl TurnFailure {
 }
 
 impl std::fmt::Display for TurnFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.detail)
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
     }
 }
 
@@ -94,7 +94,20 @@ pub fn classify(error: Error, prose: &str, progress: PromptProgress) -> Error {
             detail: format!("publishing ACP updates: {source}"),
         }),
         Error::Turn(failure) => Error::Turn(failure),
-        other => {
+        other @ (Error::FrameTooLarge
+        | Error::Json(_)
+        | Error::Version(_)
+        | Error::Unsupported(_)
+        | Error::Cancelled
+        | Error::Timeout(_)
+        | Error::Spawn { .. }
+        | Error::MissingPipe(_)
+        | Error::Path(_)
+        | Error::Io { .. }
+        | Error::Environment(_)
+        | Error::Unavailable(_)
+        | Error::Selection(_)
+        | Error::InvalidOption(_)) => {
             let detail = other.to_string();
             Error::Turn(TurnFailure {
                 reason: run_failure(&other).reason,
@@ -114,29 +127,13 @@ pub fn run_failure(error: &Error) -> RunFailure {
         Error::Protocol { source, .. } => {
             protocol_failure(source, "", RunFailureCertainty::PossiblyExecuted).failure()
         }
-        Error::Closed(_message) => RunFailure {
+        Error::Closed(_) => RunFailure {
             reason: RunFailureReason::HarnessLost,
             certainty: RunFailureCertainty::PossiblyExecuted,
             retry_at: None,
         },
-        Error::FrameTooLarge | Error::Json(_) | Error::Version(_) | Error::Unsupported(_) => {
-            RunFailure {
-                reason: RunFailureReason::Invalid,
-                certainty: RunFailureCertainty::NotDelivered,
-                retry_at: None,
-            }
-        }
-        Error::Cancelled => RunFailure {
-            reason: RunFailureReason::Refused,
-            certainty: RunFailureCertainty::NotDelivered,
-            retry_at: None,
-        },
-        Error::CancelTimeout | Error::Publish(_) | Error::Timeout(_) => RunFailure {
-            reason: RunFailureReason::HarnessLost,
-            certainty: RunFailureCertainty::PossiblyExecuted,
-            retry_at: None,
-        },
-        Error::Spawn { .. }
+        Error::FrameTooLarge | Error::Json(_) | Error::Version(_) | Error::Unsupported(_)
+        | Error::Spawn { .. }
         | Error::MissingPipe(_)
         | Error::Path(_)
         | Error::Io { .. }
@@ -146,6 +143,16 @@ pub fn run_failure(error: &Error) -> RunFailure {
         | Error::InvalidOption(_) => RunFailure {
             reason: RunFailureReason::Invalid,
             certainty: RunFailureCertainty::NotDelivered,
+            retry_at: None,
+        },
+        Error::Cancelled => RunFailure {
+            reason: RunFailureReason::Refused,
+            certainty: RunFailureCertainty::NotDelivered,
+            retry_at: None,
+        },
+        Error::CancelTimeout | Error::Publish(_) | Error::Timeout(_) => RunFailure {
+            reason: RunFailureReason::HarnessLost,
+            certainty: RunFailureCertainty::PossiblyExecuted,
             retry_at: None,
         },
     }
@@ -161,13 +168,12 @@ fn protocol_failure(
         .as_ref()
         .and_then(error_detail)
         .unwrap_or(&source.message);
-    if let Some(data) = source.data.as_ref() {
-        if let Some(failure) = claude_failure(data, detail, certainty) {
-            return failure;
-        }
-        if let Some(failure) = codex_failure(data, detail, certainty) {
-            return failure;
-        }
+    if let Some(failure) = source
+        .data
+        .as_ref()
+        .and_then(|data| provider_failure(data, detail, certainty))
+    {
+        return failure;
     }
     if source.code == ErrorCode::AUTH_REQUIRED {
         return TurnFailure {
@@ -177,31 +183,8 @@ fn protocol_failure(
             detail: detail.to_owned(),
         };
     }
-    let texts = [source.message.as_str(), detail, prose];
-    if let Some(failure) = texts
-        .into_iter()
-        .find_map(|text| usage_limit(text, certainty))
-    {
+    if let Some(failure) = text_failure(source, prose, detail, certainty) {
         return failure;
-    }
-    if let Some(message) = texts.into_iter().find(|text| {
-        let text = text.to_ascii_lowercase();
-        [
-            "authentication required",
-            "authentication failed",
-            "please log in",
-            "invalid api key",
-            "unauthorized",
-        ]
-        .iter()
-        .any(|phrase| text.contains(phrase))
-    }) {
-        return TurnFailure {
-            reason: RunFailureReason::Auth,
-            certainty,
-            retry_at: None,
-            detail: message.trim().to_owned(),
-        };
     }
     let reason = match source.code {
         ErrorCode::INTERNAL_ERROR => RunFailureReason::Transient,
@@ -220,26 +203,58 @@ fn protocol_failure(
     }
 }
 
+/// Reads provider failure data, which is authoritative over message text.
+fn provider_failure(
+    data: &Value,
+    detail: &str,
+    certainty: RunFailureCertainty,
+) -> Option<TurnFailure> {
+    claude_failure(data, detail, certainty).or_else(|| codex_failure(data, detail, certainty))
+}
+
+/// Classifies failure kinds that both adapters report. Their key sets are
+/// disjoint, so one table is the single authority for both providers.
+fn kind_reason(kind: &str) -> Option<RunFailureReason> {
+    Some(match kind {
+        // `claude-agent-acp` `errorKind`.
+        "rate_limit" | "rateLimitExceeded" => RunFailureReason::RateLimited,
+        "billing_error" | "sessionBudgetExceeded" | "usageLimitExceeded" => {
+            RunFailureReason::QuotaExhausted
+        }
+        "authentication_failed"
+        | "oauth_org_not_allowed"
+        | "verification_required"
+        | "cloud_credential_error"
+        | "unauthorized" => RunFailureReason::Auth,
+        "account_on_hold" | "cyberPolicy" | "misalignmentPolicyViolation" | "tooManyDenials"
+        | "sandboxError" => RunFailureReason::Policy,
+        "max_output_tokens" | "contextWindowExceeded" => RunFailureReason::ContextExhausted,
+        "invalid_request" | "model_not_found" | "activeTurnNotSteerable" | "badRequest"
+        | "threadRollbackFailed" => RunFailureReason::Invalid,
+        // `codex-acp` transport categories.
+        "flexUnavailable"
+        | "serverOverloaded"
+        | "internalServerError"
+        | "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected"
+        | "responseTooManyFailedAttempts"
+        | "other"
+        // Claude's catch-all transient kinds.
+        | "overloaded"
+        | "server_error"
+        | "unknown" => RunFailureReason::Transient,
+        _ => return None,
+    })
+}
+
 /// Reads `claude-agent-acp`'s `errorKind` data.
 fn claude_failure(
     data: &Value,
     detail: &str,
     certainty: RunFailureCertainty,
 ) -> Option<TurnFailure> {
-    let kind = data.get("errorKind")?.as_str()?;
-    let reason = match kind {
-        "rate_limit" => RunFailureReason::RateLimited,
-        "billing_error" => RunFailureReason::QuotaExhausted,
-        "authentication_failed"
-        | "oauth_org_not_allowed"
-        | "verification_required"
-        | "cloud_credential_error" => RunFailureReason::Auth,
-        "account_on_hold" => RunFailureReason::Policy,
-        "max_output_tokens" => RunFailureReason::ContextExhausted,
-        "invalid_request" | "model_not_found" => RunFailureReason::Invalid,
-        "overloaded" | "server_error" | "unknown" => RunFailureReason::Transient,
-        _ => return None,
-    };
+    let reason = kind_reason(data.get("errorKind")?.as_str()?)?;
     let retry_at = (reason == RunFailureReason::RateLimited)
         .then(|| {
             data.get("rateLimit")
@@ -262,52 +277,19 @@ fn codex_failure(
     detail: &str,
     certainty: RunFailureCertainty,
 ) -> Option<TurnFailure> {
-    let info = data.get("codexErrorInfo")?;
-    let (reason, status) = match info {
-        Value::String(kind) => (
-            match kind.as_str() {
-                "contextWindowExceeded" => RunFailureReason::ContextExhausted,
-                "sessionBudgetExceeded" | "usageLimitExceeded" => RunFailureReason::QuotaExhausted,
-                "rateLimitExceeded" => RunFailureReason::RateLimited,
-                "flexUnavailable"
-                | "serverOverloaded"
-                | "internalServerError"
-                | "httpConnectionFailed"
-                | "responseStreamConnectionFailed"
-                | "responseStreamDisconnected"
-                | "responseTooManyFailedAttempts"
-                | "other" => RunFailureReason::Transient,
-                "cyberPolicy"
-                | "misalignmentPolicyViolation"
-                | "tooManyDenials"
-                | "sandboxError" => RunFailureReason::Policy,
-                "unauthorized" => RunFailureReason::Auth,
-                "activeTurnNotSteerable" | "badRequest" | "threadRollbackFailed" => {
-                    RunFailureReason::Invalid
-                }
-                _ => return None,
-            },
-            None,
-        ),
+    let (kind, status) = match data.get("codexErrorInfo")? {
+        Value::String(kind) => (kind.as_str(), None),
         Value::Object(categories) => {
             let (kind, body) = categories.iter().next()?;
             let status = body.get("httpStatusCode").and_then(Value::as_i64);
-            let reason = match kind.as_str() {
-                "httpConnectionFailed"
-                | "responseStreamConnectionFailed"
-                | "responseStreamDisconnected"
-                | "responseTooManyFailedAttempts" => RunFailureReason::Transient,
-                "activeTurnNotSteerable" => RunFailureReason::Invalid,
-                _ => return None,
-            };
-            (reason, status)
+            (kind.as_str(), status)
         }
-        _ => return None,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => return None,
     };
     let reason = match status {
         Some(429) => RunFailureReason::RateLimited,
         Some(401 | 403) => RunFailureReason::Auth,
-        _ => reason,
+        _ => kind_reason(kind)?,
     };
     Some(TurnFailure {
         reason,
@@ -328,6 +310,40 @@ fn error_detail(data: &Value) -> Option<&str> {
 /// Converts the adapter's Unix-seconds reset timestamp to Unix milliseconds.
 fn epoch_ms(value: &Value) -> Option<i64> {
     value.as_i64()?.checked_mul(1_000)
+}
+
+/// Recognizes provider usage-limit prose when no structured kind was sent.
+fn text_failure(
+    source: &agent_client_protocol::Error,
+    prose: &str,
+    detail: &str,
+    certainty: RunFailureCertainty,
+) -> Option<TurnFailure> {
+    let texts = [source.message.as_str(), detail, prose];
+    if let Some(failure) = texts
+        .into_iter()
+        .find_map(|text| usage_limit(text, certainty))
+    {
+        return Some(failure);
+    }
+    let message = texts.into_iter().find(|text| {
+        let text = text.to_ascii_lowercase();
+        [
+            "authentication required",
+            "authentication failed",
+            "please log in",
+            "invalid api key",
+            "unauthorized",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    })?;
+    Some(TurnFailure {
+        reason: RunFailureReason::Auth,
+        certainty,
+        retry_at: None,
+        detail: message.trim().to_owned(),
+    })
 }
 
 fn usage_limit(text: &str, certainty: RunFailureCertainty) -> Option<TurnFailure> {
