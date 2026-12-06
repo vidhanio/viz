@@ -75,6 +75,7 @@ async fn git_files(root: &Path, cancel: &CancellationToken) -> Result<Vec<PathBu
         "--cached",
         "--others",
         "--exclude-standard",
+        "--deduplicate",
     ]);
     let output = run(git, cancel).await?;
     Ok(output

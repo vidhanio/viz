@@ -157,7 +157,7 @@ async fn bounded(
     })
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(
+pub(crate) async fn read_bounded<R: AsyncRead + Unpin>(
     pipe: R,
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {

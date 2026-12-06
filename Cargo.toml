@@ -47,6 +47,11 @@ notify = "8"
 nucleo-matcher = "0.3"
 parking_lot = "0.12"
 percent-encoding = "2"
+process-wrap = { version = "11", default-features = false, features = [
+  "tokio1",
+  "kill-on-drop",
+  "process-group",
+] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }

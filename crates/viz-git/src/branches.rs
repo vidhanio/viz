@@ -3,11 +3,22 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
 };
 
+#[cfg(unix)]
+use process_wrap::tokio::ProcessGroup;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Repository, bounded, bytes_path, command, output, run, trim_newline};
+use crate::{
+    Error, Repository, bytes_path, command, failure, output, read_bounded, run, trim_newline,
+};
+
+const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
+const HOOK_DIAGNOSTIC_LIMIT: usize = crate::MAX_ERROR_CHARS * 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
@@ -95,6 +106,10 @@ impl Repository {
     /// Create a branch at `base` and check it out at `path`, running Git's
     /// `post-checkout` hook.
     ///
+    /// The branch is created with an atomic must-not-exist update before the
+    /// worktree is added, so a concurrent caller cannot be mistaken for this
+    /// call's branch. Rollback only removes the reference this call created.
+    ///
     /// # Errors
     /// Returns an error when the branch or path is invalid or Git fails.
     pub async fn add_worktree_from(
@@ -107,33 +122,22 @@ impl Repository {
         if !path.is_absolute() {
             return Err(Error::Invalid("absolute worktree path"));
         }
-        if branch_exists(self, branch, cancel).await? {
+        let base_oid = resolve_base(self, base, cancel).await?;
+        if !claim_branch(self, branch, &base_oid, cancel).await? {
             return Err(Error::Invalid("branch already exists"));
         }
-        match tokio::fs::symlink_metadata(path).await {
-            Ok(_) => return Err(Error::Invalid("worktree path already exists")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let mut git = command(self.open_path());
-        git.args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "worktree",
-            "add",
-            "--no-track",
-            "-b",
-            branch,
-            "--",
-        ])
-        .arg(path)
-        .arg(base);
-        if let Err(error) = run(git, cancel).await {
-            cleanup_add(self, path, branch).await;
+        if let Err(error) = reserve_path(path).await {
+            let cancel = CancellationToken::new();
+            delete_branch(self, branch, &base_oid, &cancel).await;
             return Err(error);
         }
-        if let Err(error) = run_post_checkout(path, cancel).await {
-            cleanup_add(self, path, branch).await;
+        let result = async {
+            add_worktree(self, path, branch, cancel).await?;
+            run_post_checkout(path, cancel).await
+        }
+        .await;
+        if let Err(error) = result {
+            rollback_add(self, path, branch, &base_oid).await;
             return Err(error);
         }
         Ok(())
@@ -183,88 +187,190 @@ impl Repository {
     }
 }
 
-async fn branch_exists(
-    repo: &Repository,
-    branch: &str,
-    cancel: &CancellationToken,
-) -> Result<bool, Error> {
-    let mut git = command(repo.open_path());
-    git.args(["show-ref", "--verify", "--quiet"])
-        .arg(format!("refs/heads/{branch}"));
-    let output = output(&mut git, cancel).await?;
-    Ok(output.status.success())
+fn branch_ref(branch: &str) -> String {
+    format!("refs/heads/{branch}")
 }
 
-async fn cleanup_add(repo: &Repository, path: &Path, branch: &str) {
+async fn resolve_base(
+    repo: &Repository,
+    base: &str,
+    cancel: &CancellationToken,
+) -> Result<String, Error> {
+    let mut git = command(repo.open_path());
+    git.args(["rev-parse", "--verify", "--end-of-options"])
+        .arg(format!("{base}^{{commit}}"));
+    let output = run(git, cancel).await?;
+    let oid = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+    if oid.is_empty() {
+        return Err(Error::Invalid("base commit"));
+    }
+    Ok(oid)
+}
+
+async fn claim_branch(
+    repo: &Repository,
+    branch: &str,
+    base_oid: &str,
+    cancel: &CancellationToken,
+) -> Result<bool, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut git = command(repo.open_path());
+    git.args(["update-ref", &branch_ref(branch), base_oid, ""]);
+    let output = output(&mut git, cancel).await?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("reference already exists") {
+        Ok(false)
+    } else {
+        Err(failure(&git, &output.stderr))
+    }
+}
+
+async fn reserve_path(path: &Path) -> Result<(), Error> {
+    match tokio::fs::create_dir(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(Error::Invalid("worktree path already exists"))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn add_worktree(
+    repo: &Repository,
+    path: &Path,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let mut git = command(repo.open_path());
+    git.args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--"])
+        .arg(path)
+        .arg(branch);
+    run(git, cancel).await?;
+    Ok(())
+}
+
+async fn rollback_add(repo: &Repository, path: &Path, branch: &str, base_oid: &str) {
     let cancel = CancellationToken::new();
-    let mut remove = command(repo.open_path());
-    remove
-        .args(["worktree", "remove", "--force", "--"])
-        .arg(path);
-    if let Err(error) = run(remove, &cancel).await {
+    remove_worktree(repo, path, &cancel).await;
+    delete_branch(repo, branch, base_oid, &cancel).await;
+}
+
+async fn remove_worktree(repo: &Repository, path: &Path, cancel: &CancellationToken) {
+    let mut git = command(repo.open_path());
+    git.args(["worktree", "remove", "--force", "--"]).arg(path);
+    if let Err(error) = run(git, cancel).await {
         tracing::warn!(%error, "failed to remove worktree after add failure");
-        if let Err(error) = tokio::fs::remove_dir_all(path).await {
+        if let Err(error) = tokio::fs::remove_dir_all(path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
             tracing::warn!(%error, "failed to remove worktree directory after add failure");
         }
     }
-    let mut delete = command(repo.open_path());
-    delete.args(["branch", "-D", "--", branch]);
-    if let Err(error) = run(delete, &cancel).await {
-        tracing::warn!(%error, "failed to delete branch after add failure");
+}
+
+async fn delete_branch(
+    repo: &Repository,
+    branch: &str,
+    base_oid: &str,
+    cancel: &CancellationToken,
+) {
+    let mut git = command(repo.open_path());
+    git.args(["update-ref", "-d", &branch_ref(branch), base_oid]);
+    if let Err(error) = run(git, cancel).await {
+        tracing::warn!(%error, "failed to delete claimed branch after add failure");
     }
 }
 
+#[derive(Debug)]
+struct HookResult {
+    status: ExitStatus,
+    stderr: Vec<u8>,
+}
+
 async fn run_post_checkout(path: &Path, cancel: &CancellationToken) -> Result<(), Error> {
-    if !has_post_checkout(path, cancel).await? {
-        return Ok(());
-    }
     let mut head = command(path);
     head.args(["rev-parse", "HEAD"]);
-    let head = run(head, cancel).await?;
-    let head = String::from_utf8_lossy(trim_newline(&head)).into_owned();
+    let head = String::from_utf8_lossy(trim_newline(&run(head, cancel).await?)).into_owned();
     let zeros = "0".repeat(head.len());
     let mut git = command(path);
-    git.args(["hook", "run", "post-checkout", "--", &zeros, &head, "1"]);
-    let output = bounded(&mut git, 0, cancel).await?;
-    if output.status.success() {
+    git.args([
+        "hook",
+        "run",
+        "--ignore-missing",
+        "post-checkout",
+        "--",
+        &zeros,
+        &head,
+        "1",
+    ]);
+    git.stdout(Stdio::null());
+    let result = run_hook(git, cancel).await?;
+    if result.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&result.stderr);
     let stderr = stderr
         .trim()
         .chars()
         .take(crate::MAX_ERROR_CHARS)
         .collect::<String>();
     let message = if stderr.is_empty() {
-        output.status.to_string()
+        result.status.to_string()
     } else {
         stderr
     };
     Err(Error::Hook(message))
 }
 
-async fn has_post_checkout(path: &Path, cancel: &CancellationToken) -> Result<bool, Error> {
-    let mut git = command(path);
-    git.args([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "hooks/post-checkout",
-    ]);
-    let path = bytes_path(trim_newline(&run(git, cancel).await?));
-    let metadata = match tokio::fs::metadata(&path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
+async fn run_hook(git: Command, cancel: &CancellationToken) -> Result<HookResult, Error> {
+    let mut wrapped = CommandWrap::from(git);
+    wrapped.wrap(KillOnDrop);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Ok(false);
+    wrapped.wrap(ProcessGroup::leader());
+    let mut child = wrapped.spawn()?;
+    let stderr = child
+        .stderr()
+        .take()
+        .ok_or(Error::Invalid("git stderr pipe"))?;
+    let reader = tokio::spawn(async move {
+        let (stderr, _) = read_bounded(stderr, HOOK_DIAGNOSTIC_LIMIT).await?;
+        Ok::<_, std::io::Error>(stderr)
+    });
+    let status = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            stop_hook(&mut child).await;
+            reader.abort();
+            return Err(Error::Cancelled);
         }
+        result = tokio::time::timeout(HOOK_TIMEOUT, child.wait()) => {
+            let Ok(status) = result else {
+                stop_hook(&mut child).await;
+                reader.abort();
+                return Err(Error::Hook(format!(
+                    "timed out after {} seconds",
+                    HOOK_TIMEOUT.as_secs()
+                )));
+            };
+            status?
+        }
+    };
+    let stderr = reader.await??;
+    Ok(HookResult { status, stderr })
+}
+
+async fn stop_hook(child: &mut Box<dyn ChildWrapper>) {
+    if let Err(error) = child.start_kill() {
+        tracing::debug!(%error, "failed to signal hook process group");
     }
-    Ok(metadata.is_file())
+    if let Err(error) = child.wait().await {
+        tracing::warn!(%error, "failed to reap hook process group");
+    }
 }
 
 async fn for_each_ref(repo: &Repository, cancel: &CancellationToken) -> Result<Refs, Error> {
@@ -314,7 +420,7 @@ fn parse_refs(output: &[u8]) -> Result<Refs, Error> {
         });
     }
     refs.branches
-        .sort_by(|a, b| (a.remote, &a.name).cmp(&(b.remote, &b.name)));
+        .sort_by(|left, right| (left.remote, &left.name).cmp(&(right.remote, &right.name)));
     Ok(refs)
 }
 

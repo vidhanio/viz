@@ -16,7 +16,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Identity, Repository, bytes_path, command, failure, run};
+use crate::{Error, Identity, Repository, bytes_path, command, failure, read_bounded, run};
 
 /// Receives coalesced status invalidations while the watcher is alive.
 #[derive(Debug)]
@@ -165,9 +165,15 @@ fn nested_git(path: &Path) -> Option<&Path> {
 }
 
 fn metadata(path: &Path) -> Relevance {
+    if path.extension() == Some(OsStr::new("lock")) {
+        return Relevance::Ignore;
+    }
     if path == Path::new("HEAD")
         || path == Path::new("index")
         || path == Path::new("packed-refs")
+        || path == Path::new("info/exclude")
+        || path == Path::new("config")
+        || path == Path::new("config.worktree")
         || path.starts_with("refs")
     {
         return Relevance::Metadata;
@@ -183,13 +189,18 @@ fn metadata(path: &Path) -> Relevance {
         return Relevance::Ignore;
     };
     if components.next().is_none()
-        && (file.as_os_str() == OsStr::new("HEAD") || file.as_os_str() == OsStr::new("index"))
+        && (file.as_os_str() == OsStr::new("HEAD")
+            || file.as_os_str() == OsStr::new("index")
+            || file.as_os_str() == OsStr::new("config.worktree"))
     {
         Relevance::Metadata
     } else {
         Relevance::Ignore
     }
 }
+
+const MAX_IGNORE_PATHS: usize = 256;
+const MAX_IGNORE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct Batch {
@@ -218,7 +229,14 @@ impl Batch {
             match classify(&path, target) {
                 Relevance::Metadata => self.wake = true,
                 Relevance::Worktree => {
-                    self.paths.insert(path);
+                    if self.paths.contains(&path) {
+                        continue;
+                    }
+                    if self.paths.len() >= MAX_IGNORE_PATHS {
+                        self.wake = true;
+                    } else {
+                        self.paths.insert(path);
+                    }
                 }
                 Relevance::Ignore => {}
             }
@@ -237,13 +255,20 @@ impl Batch {
             return;
         }
         let ignored = match &target.identity.checkout {
-            Some(root) => match ignored_paths(root, &self.paths).await {
-                Ok(ignored) => ignored,
-                Err(error) => {
-                    send(changes, Err(error));
-                    return;
+            Some(root) => {
+                let checked = tokio::select! {
+                    biased;
+                    () = changes.closed() => return,
+                    checked = ignored_paths(root, &self.paths) => checked,
+                };
+                match checked {
+                    Ok(ignored) => ignored,
+                    Err(error) => {
+                        send(changes, Err(error));
+                        return;
+                    }
                 }
-            },
+            }
             None => HashSet::new(),
         };
         if self.wake || self.paths.iter().any(|path| !ignored.contains(path)) {
@@ -267,25 +292,43 @@ async fn ignored_paths(root: &Path, paths: &HashSet<PathBuf>) -> Result<HashSet<
     git.args(["check-ignore", "--stdin", "-z"])
         .stdin(Stdio::piped());
     let mut child = git.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut stdin = child.stdin.take().ok_or(Error::Invalid("git stdin pipe"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(Error::Invalid("git stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or(Error::Invalid("git stderr pipe"))?;
+    let write = async move {
         for path in paths {
             stdin.write_all(path.as_os_str().as_bytes()).await?;
             stdin.write_all(&[0]).await?;
         }
+        stdin.shutdown().await
+    };
+    let read_stdout = async move { read_bounded(stdout, MAX_IGNORE_BYTES).await };
+    let read_stderr = async move {
+        let (stderr, _) = read_bounded(stderr, crate::MAX_ERROR_CHARS * 4).await?;
+        Ok::<_, std::io::Error>(stderr)
+    };
+    let ((), (stdout, truncated), stderr, status) =
+        tokio::try_join!(write, read_stdout, read_stderr, child.wait())?;
+    if truncated {
+        return Ok(HashSet::new());
     }
-    let output = child.wait_with_output().await?;
-    match output.status.code() {
-        Some(0) => Ok(output
-            .stdout
+    match status.code() {
+        Some(0) => Ok(stdout
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
             .map(bytes_path)
             .collect()),
         Some(1) => Ok(HashSet::new()),
-        Some(128) if String::from_utf8_lossy(&output.stderr).contains("is in submodule") => {
+        Some(128) if String::from_utf8_lossy(&stderr).contains("is in submodule") => {
             Ok(HashSet::new())
         }
-        _ => Err(failure(&git, &output.stderr)),
+        _ => Err(failure(&git, &stderr)),
     }
 }
 
