@@ -43,7 +43,7 @@ Crate guides: [crates/viz-server/AGENTS.md](crates/viz-server/AGENTS.md) (migrat
 
 Push every invariant as high as possible:
 
-1. **Rust types first:** Model states as data-carrying enums (discriminated unions) and validated newtypes parsed at boundaries; exhaustive `match` on owned enums; RAII guards (`Drop`) for process groups and cleanup; no `bool` flags or sentinel values standing in for enums.
+1. **Rust types first:** Model states as data-carrying enums (discriminated unions) and validated newtypes parsed at boundaries; exhaustive `match` on owned enums; RAII guards (`Drop`) for process groups and cleanup; no `bool` flags or sentinel values standing in for enums. Prefer methods and associated functions on domain types over free functions wherever a clear receiver or owning type exists.
 2. **SQLite constraints second:** `STRICT` tables, partial `UNIQUE` indexes for cardinality invariants, cross-column `CHECK` constraints, `BEFORE UPDATE` `RAISE(ABORT, ...)` triggers for illegal transitions, and compile-time typed `sqlx` queries.
 3. **Mechanical lints & arch tests third:** Fix code, never silence lints; an `#[expect(..., reason = "...")]` must carry a concrete reason. No swallowed errors, no `unwrap`/`panic!`/`unreachable!` in place of types, no `#[rustfmt::skip]`.
 4. **Anti-golf (readable beats short):** Simplicity comes from deleting concepts, layers, and duplication — never from compressing names, packing tuples, chaining obscure combinators, or stripping invariant doc comments.
