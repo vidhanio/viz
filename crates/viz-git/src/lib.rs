@@ -78,7 +78,7 @@ impl Repository {
         repository::branch(self, cancel).await
     }
 
-    /// Staged and unstaged changes within shared file and path budgets.
+    /// Staged and unstaged changes within shared file and byte budgets.
     ///
     /// # Errors
     /// Returns an error when Git cannot report status or diffs.
@@ -111,7 +111,7 @@ impl Repository {
     }
 
     /// Create a branch at `base` and check it out at `path`, running Git's
-    /// `post-checkout` hook. A failed add removes the worktree and branch.
+    /// `post-checkout` hook.
     ///
     /// # Errors
     /// Returns an error when the branch or path is invalid or Git fails.
