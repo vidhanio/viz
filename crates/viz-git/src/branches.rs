@@ -7,7 +7,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Repository, command, run, trim_newline};
+use crate::{Error, Repository, bounded, bytes_path, command, output, run, trim_newline};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
@@ -96,12 +96,106 @@ pub async fn add_worktree_from(
     if !path.is_absolute() {
         return Err(Error::Invalid("absolute worktree path"));
     }
+    if branch_exists(repo, branch, cancel).await? {
+        return Err(Error::Invalid("branch already exists"));
+    }
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => return Err(Error::Invalid("worktree path already exists")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let mut git = command(repo.open_path());
-    git.args(["worktree", "add", "-b", branch, "--"])
-        .arg(path)
-        .arg(base);
-    run(git, cancel).await?;
+    git.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "worktree",
+        "add",
+        "--no-track",
+        "-b",
+        branch,
+        "--",
+    ])
+    .arg(path)
+    .arg(base);
+    if let Err(error) = run(git, cancel).await {
+        cleanup_add(repo, path, branch).await;
+        return Err(error);
+    }
+    if let Err(error) = run_post_checkout(path, cancel).await {
+        cleanup_add(repo, path, branch).await;
+        return Err(error);
+    }
     Ok(())
+}
+
+async fn branch_exists(
+    repo: &Repository,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<bool, Error> {
+    let mut git = command(repo.open_path());
+    git.args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"));
+    let output = output(&mut git, cancel).await?;
+    Ok(output.status.success())
+}
+
+async fn cleanup_add(repo: &Repository, path: &Path, branch: &str) {
+    let cancel = CancellationToken::new();
+    let mut remove = command(repo.open_path());
+    remove.args(["worktree", "remove", "--force", "--"]).arg(path);
+    if let Err(error) = run(remove, &cancel).await {
+        tracing::warn!(%error, "failed to remove worktree after add failure");
+    }
+    let mut delete = command(repo.open_path());
+    delete.args(["branch", "-D", "--", branch]);
+    if let Err(error) = run(delete, &cancel).await {
+        tracing::warn!(%error, "failed to delete branch after add failure");
+    }
+}
+
+async fn run_post_checkout(path: &Path, cancel: &CancellationToken) -> Result<(), Error> {
+    if !has_post_checkout(path, cancel).await? {
+        return Ok(());
+    }
+    let mut head = command(path);
+    head.args(["rev-parse", "HEAD"]);
+    let head = run(head, cancel).await?;
+    let head = String::from_utf8_lossy(trim_newline(&head)).into_owned();
+    let zeros = "0".repeat(head.len());
+    let mut git = command(path);
+    git.args(["hook", "run", "post-checkout", "--", &zeros, &head, "1"]);
+    let output = bounded(&mut git, 0, cancel).await?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = stderr.trim().chars().take(crate::MAX_ERROR_CHARS).collect();
+    Err(Error::Hook(message))
+}
+
+async fn has_post_checkout(path: &Path, cancel: &CancellationToken) -> Result<bool, Error> {
+    let mut git = command(path);
+    git.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "hooks/post-checkout",
+    ]);
+    let path = bytes_path(trim_newline(&run(git, cancel).await?));
+    let metadata = match tokio::fs::metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(metadata.is_file())
 }
 
 pub async fn discard_branch(
@@ -143,7 +237,7 @@ async fn for_each_ref(repo: &Repository, cancel: &CancellationToken) -> Result<R
         "-c",
         "core.quotePath=false",
         "for-each-ref",
-        "--format=%(refname)%00%(refname:short)%00%(upstream:short)%00%(symref)",
+        "--format=%(refname)%00%(upstream:short)%00%(symref)",
         "refs/heads",
         "refs/remotes",
     ]);
@@ -160,21 +254,24 @@ fn parse_refs(output: &[u8]) -> Result<Refs, Error> {
         let fields = trim_newline(line)
             .split(|byte| *byte == 0)
             .collect::<Vec<_>>();
-        let [name, short, upstream, symref] = fields.as_slice() else {
+        let [name, upstream, symref] = fields.as_slice() else {
             return Err(Error::Invalid("git for-each-ref output"));
         };
         if !symref.is_empty() {
             record_default(&mut refs.default, name, symref);
             continue;
         }
-        let remote = name.starts_with(b"refs/remotes/");
-        if !remote && !name.starts_with(b"refs/heads/") {
+        let (remote, name) = if let Some(name) = name.strip_prefix(b"refs/remotes/") {
+            (true, name)
+        } else if let Some(name) = name.strip_prefix(b"refs/heads/") {
+            (false, name)
+        } else {
             continue;
-        }
+        };
         let upstream = (!remote && !upstream.is_empty())
             .then(|| String::from_utf8_lossy(upstream).into_owned());
         refs.branches.push(Branch {
-            name: String::from_utf8_lossy(short).into_owned(),
+            name: String::from_utf8_lossy(name).into_owned(),
             remote,
             checked_out_elsewhere: false,
             upstream,
