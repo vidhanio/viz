@@ -16,7 +16,6 @@ use axum::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::value::RawValue;
-use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     EnvironmentList, Hello, HostId, ListEnvironments, Method, PROTOCOL_VERSION, RPC_PATH, upgrade,
@@ -24,6 +23,7 @@ use viz_protocol::{
 
 use crate::{
     config::Config,
+    daemon::BoundListener,
     delegations::Delegations,
     environments::Peers,
     error::{Error, RequestError},
@@ -97,7 +97,7 @@ impl Server {
     pub(crate) async fn run(
         self: &Arc<Self>,
         config: &Config,
-        unix: UnixListener,
+        unix: BoundListener,
     ) -> Result<(), crate::Failure> {
         let router = Router::new()
             .route(RPC_PATH, get(upgrade))

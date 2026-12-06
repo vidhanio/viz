@@ -5,12 +5,13 @@ use std::{
     fs::{self, DirBuilder, Permissions},
     io::ErrorKind,
     os::unix::{
-        fs::{DirBuilderExt as _, FileTypeExt as _, PermissionsExt as _},
+        fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
         net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
     },
     path::{Path, PathBuf},
 };
 
+use axum::serve::Listener;
 use sd_notify::NotifyState;
 use tokio::{net::UnixListener, signal::unix::SignalKind};
 use tokio_util::sync::CancellationToken;
@@ -81,13 +82,35 @@ pub enum DaemonError {
 
 type Result<T, E = DaemonError> = std::result::Result<T, E>;
 
-/// Removes a server-bound Unix socket path when the listener shuts down.
-pub(crate) struct SocketGuard(Option<PathBuf>);
+/// Owns a listening socket and, for a self-bound listener, its directory entry.
+pub(crate) struct BoundListener {
+    listener: UnixListener,
+    entry: Option<(PathBuf, u64, u64)>,
+}
 
-impl Drop for SocketGuard {
+impl Listener for BoundListener {
+    type Addr = tokio::net::unix::SocketAddr;
+    type Io = tokio::net::UnixStream;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        Listener::accept(&mut self.listener).await
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+impl Drop for BoundListener {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
+        // Unlink while the listener is still bound, before a restart can
+        // mistake the old entry for a stale socket.
+        if let Some((path, dev, ino)) = &self.entry
+            && fs::symlink_metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == (*dev, *ino))
+            && let Err(error) = fs::remove_file(path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "removing Unix socket");
         }
     }
 }
@@ -117,10 +140,13 @@ pub(crate) fn activated_listener() -> Result<Option<StdUnixListener>> {
 pub(crate) fn unix_listener(
     path: &Path,
     activated: Option<StdUnixListener>,
-) -> Result<(UnixListener, SocketGuard)> {
+) -> Result<BoundListener> {
     if let Some(listener) = activated {
         let listener = UnixListener::from_std(listener).map_err(DaemonError::Adopt)?;
-        return Ok((listener, SocketGuard(None)));
+        return Ok(BoundListener {
+            listener,
+            entry: None,
+        });
     }
     viz_config::validate_socket_path(path)?;
     let parent = path
@@ -185,13 +211,21 @@ pub(crate) fn unix_listener(
         path: path.to_owned(),
         source,
     })?;
+    let meta = fs::symlink_metadata(path).map_err(|source| DaemonError::Inspect {
+        path: path.to_owned(),
+        source,
+    })?;
+    let bound = BoundListener {
+        listener,
+        entry: Some((path.to_owned(), meta.dev(), meta.ino())),
+    };
     fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(|source| {
         DaemonError::Permissions {
             path: path.to_owned(),
             source,
         }
     })?;
-    Ok((listener, SocketGuard(Some(path.to_owned()))))
+    Ok(bound)
 }
 
 pub(crate) fn ready(status: &str) -> Result<()> {

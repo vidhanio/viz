@@ -159,7 +159,7 @@ async fn run(
     activation: Option<std::os::unix::net::UnixListener>,
     host: Option<String>,
 ) -> Result<()> {
-    let (unix, _socket_guard) = daemon::unix_listener(&config.socket, activation)?;
+    let unix = daemon::unix_listener(&config.socket, activation)?;
     let stop = CancellationToken::new();
     let signals = daemon::shutdown_signals(stop.clone())?;
     let peers = Arc::new(Peers::new(&config));
