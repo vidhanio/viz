@@ -560,14 +560,14 @@ impl Delegations {
             scope: StopScope::All,
             request_id: Some(delivery_key(task)?),
         };
-        if task.environment == self.peers.local {
-            return self.workspace.stop(Principal::Local, stop).await.map(drop);
-        }
-        match self
-            .peers
-            .call(&task.environment, &stop, Duration::ZERO)
-            .await
-        {
+        let result = if task.environment == self.peers.local {
+            self.workspace.stop(Principal::Local, stop).await
+        } else {
+            self.peers
+                .call(&task.environment, &stop, Duration::ZERO)
+                .await
+        };
+        match result {
             // The child is gone; the wait reports how it ended.
             Err(error) if error.rejected() => Ok(()),
             result => result.map(drop),
