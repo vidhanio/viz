@@ -42,6 +42,10 @@ pub enum DaemonError {
     },
     #[error("socket directory {0} must be a real directory, not a symlink")]
     SymlinkDirectory(PathBuf),
+    #[error(
+        "socket directory {0} must be owned by the server user and may not be group- or other-writable"
+    )]
+    UnsafeDirectory(PathBuf),
     #[error("setting permissions on {path}")]
     Permissions {
         path: PathBuf,
@@ -134,9 +138,9 @@ pub(crate) fn activated_listener() -> Result<Option<StdUnixListener>> {
     Ok(listener)
 }
 
-/// Adopt an activated Unix listener or bind a fresh `0600` socket inside a
-/// `0700` directory, unlinking an existing socket only after a connect probe
-/// confirms it is stale.
+/// Adopts an activated Unix listener or binds a fresh `0600` socket in a
+/// directory writable only by the server user. Missing directories are created
+/// with `0700`. A connect probe determines whether an existing socket is stale.
 pub(crate) fn unix_listener(
     path: &Path,
     activated: Option<StdUnixListener>,
@@ -167,12 +171,9 @@ pub(crate) fn unix_listener(
     if !parent_meta.file_type().is_dir() {
         return Err(DaemonError::SymlinkDirectory(parent.to_owned()));
     }
-    fs::set_permissions(parent, Permissions::from_mode(0o700)).map_err(|source| {
-        DaemonError::Permissions {
-            path: parent.to_owned(),
-            source,
-        }
-    })?;
+    if parent_meta.uid() != rustix::process::geteuid().as_raw() || parent_meta.mode() & 0o022 != 0 {
+        return Err(DaemonError::UnsafeDirectory(parent.to_owned()));
+    }
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.file_type().is_socket() {
