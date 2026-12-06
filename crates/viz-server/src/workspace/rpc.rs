@@ -138,8 +138,15 @@ handlers! {
                 .db
                 .write(move |tx| {
                     store::require_thread(tx, thread)?;
+                    let waiting = super::admission::waiting_group(tx, thread)?;
                     let removed = runs::remove(tx, thread, run)?;
-                    tx.after(move || ws.relist(thread));
+                    if let Some(group) = waiting {
+                        ws.wake_quota(tx, &group)?;
+                    }
+                    tx.after(move || {
+                        ws.relist(thread);
+                        ws.workers.wake(thread);
+                    });
                     Ok(removed)
                 })
                 .await

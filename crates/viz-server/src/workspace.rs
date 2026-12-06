@@ -1,6 +1,7 @@
 //! A local environment's ACP threads, durable run queue, project metadata, and
 //! transcript.
 
+mod admission;
 mod agent;
 mod attachments;
 mod blobs;
@@ -86,6 +87,7 @@ pub(crate) struct Workspace {
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
     updates: Arc<Updates>,
+    quota_groups: BTreeMap<String, i64>,
     workers: Arc<Workers>,
     reservations: Arc<git::Reservations>,
     requests: Arc<Requests>,
@@ -205,6 +207,9 @@ impl Workspace {
         if !state.is_fresh() {
             reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
         }
+        // Settlement, and removal of waits without queued work, run before any
+        // worker can admit queued work, so attempts and dead waits left by a
+        // previous process cannot consume capacity.
         db.write(|tx| runs::recover(tx))
             .await
             .map_err(OpenError::Recover)?;
@@ -227,6 +232,7 @@ impl Workspace {
             default_harness: config.default_harness.clone(),
             harnesses: config.harnesses.clone(),
             updates,
+            quota_groups: config.quota_groups.clone(),
             workers: Arc::new(Workers::default()),
             reservations: Arc::new(git::Reservations::default()),
             requests: Arc::new(Requests::default()),

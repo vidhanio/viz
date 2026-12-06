@@ -126,6 +126,7 @@ pub(super) fn thread_state() -> ThreadState {
         queue_next: None,
         held: false,
         setup_failure: None,
+        capacity: None,
     }
 }
 

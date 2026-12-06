@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{OptionValue, RunId, ThreadId};
 
 use super::{
-    Workspace, runs,
+    Workspace, admission, runs,
     sessions::{self, SessionSlot},
     store::{self, PreparedEntry},
     worktree::Placement,
@@ -48,6 +48,13 @@ impl Workers {
     /// Asks every worker to look at its queue again.
     pub(super) fn wake_all(&self) {
         for driver in self.0.lock().expect("workspace lock poisoned").values() {
+            driver.wake(false);
+        }
+    }
+
+    /// Asks one thread's worker to look at its queue again.
+    pub(super) fn wake(&self, thread: ThreadId) {
+        if let Some(driver) = self.get(thread) {
             driver.wake(false);
         }
     }
@@ -458,6 +465,9 @@ impl Workspace {
                         "applying a deferred option"
                     );
                 }
+                if result.is_ok() {
+                    driver.wake(false);
+                }
                 let _ = reply.send(result);
             }
             Request::Rebind {
@@ -506,16 +516,24 @@ impl Workspace {
         let (claim, head) = self.db.read(move |db| runs::next(db, thread)).await?;
         if let Claim::Orphan(run) = claim {
             // No worker is on it: its settlement failed earlier.
+            // Settle it and release its quota before claiming another run.
             let ws = Arc::clone(self);
             self.db
                 .write(move |tx| {
                     runs::settle_simple(tx, thread, run, Settlement::orphaned(), false)?;
-                    tx.after(move || ws.settled(thread));
+                    let waiters = admission::released(tx, run)?;
+                    tx.after(move || {
+                        ws.settled(thread);
+                        for waiter in waiters {
+                            ws.workers.wake(waiter);
+                        }
+                    });
                     Ok(())
                 })
                 .await?;
             return Ok(true);
         }
+        let has_head = head.is_some();
         let claim = if let Some(head) = head {
             let root = self.turn_root(thread).await?;
             let staged = match head.start_entry() {
@@ -534,9 +552,19 @@ impl Workspace {
                     let Some(occupancy) = reservations.occupy(root.as_deref()) else {
                         return Ok(None);
                     };
-                    let Some(claim) = head.start(tx, thread, staged.as_ref())? else {
+                    let previous_group = admission::waiting_group(tx, thread)?;
+                    let started = head.start(tx, thread, staged.as_ref(), &ws)?;
+                    if let Some(group) = previous_group
+                        && admission::waiting_group(tx, thread)?.as_ref() != Some(&group)
+                    {
+                        ws.wake_quota(tx, &group)?;
+                    }
+                    let Some((claim, grant)) = started else {
                         return Ok(None);
                     };
+                    if let Some(group) = grant.group() {
+                        ws.wake_quota(tx, group)?;
+                    }
                     // Begun under the write lease, so a stop committed after
                     // this claim finds the turn to signal.
                     let turn = writer.begin(claim.id);
@@ -564,7 +592,9 @@ impl Workspace {
             }
             return Ok(true);
         }
-        if !prepare {
+        // A queued head that did not claim a slot must wait; only a thread
+        // with no queued head may prepare a session.
+        if has_head || !prepare {
             return Ok(false);
         }
         // `session` records and logs setup failures before returning them. The

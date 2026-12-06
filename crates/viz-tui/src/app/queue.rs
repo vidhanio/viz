@@ -139,6 +139,7 @@ mod tests {
             queue_next: None,
             held: false,
             setup_failure: None,
+            capacity: None,
         });
         app.take_effects();
         app.editor.insert("typed");

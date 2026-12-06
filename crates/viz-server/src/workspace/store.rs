@@ -24,8 +24,8 @@ pub(super) use self::{
     threads::{
         Binding, Handoff, NewThread, SavedSession, StoredThread, ThreadRecord,
         create_thread_record, mark_read, record_setup_failure, require_thread, save_lifecycle,
-        save_metadata, save_session, set_title, state_row, thread_cwd, thread_exists, thread_row,
-        thread_rows, touch, updated,
+        save_metadata, save_session, session_model, set_title, state_row, thread_cwd,
+        thread_exists, thread_row, thread_rows, touch, updated,
     },
     transcript::{
         PreparedEntry, Publication, Publisher, append_entry, changed_entry, entries, search,

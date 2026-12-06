@@ -673,6 +673,7 @@ mod tests {
                 default_harness: None,
                 harnesses: BTreeMap::new(),
                 environments: BTreeMap::new(),
+                quota_groups: BTreeMap::new(),
             };
             let workspace = Workspace::open(&config).await.expect("workspace");
             let peers = Arc::new(Peers::new(&config));

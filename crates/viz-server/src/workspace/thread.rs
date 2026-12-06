@@ -389,7 +389,8 @@ impl Workspace {
                 if let Some(prompt) = &args.prompt {
                     attachments::claim_prompt(tx, &ws.leases, &principal.key(), thread, prompt)?;
                 }
-                let (prompt, origin) = merge_held(&runs::take_held(tx, thread)?, args.prompt);
+                let held = runs::take_held(tx, thread)?;
+                let (prompt, origin) = merge_held(&held, args.prompt);
                 let prompt = &prompt;
                 let run = runs::enqueue(
                     tx,
@@ -516,7 +517,11 @@ impl Workspace {
                 {
                     return Err(Error::NoRun { thread, run });
                 }
+                let waiting = super::admission::waiting_group(tx, thread)?;
                 let cancellation = runs::cancel(tx, thread, scope)?;
+                if let Some(group) = waiting {
+                    ws.wake_quota(tx, &group)?;
+                }
                 let active = cancellation.active;
                 if let Some(active) = active {
                     store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled)?;
@@ -731,8 +736,19 @@ impl Workspace {
                     )?;
                 }
                 delegations::release_delegations_of(tx, thread)?;
+                let waiting = super::admission::waiting_group(tx, thread)?;
+                let waiters = match runs::active_run_from(tx, thread)? {
+                    Some(run) => super::admission::released(tx, run)?,
+                    None => Vec::new(),
+                };
                 tx.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
+                if let Some(group) = waiting {
+                    ws.wake_quota(tx, &group)?;
+                }
                 tx.after(move || {
+                    for waiter in waiters {
+                        ws.workers.wake(waiter);
+                    }
                     ws.updates.remove(thread);
                     ws.settled(thread);
                     ws.delegations.notify_one();

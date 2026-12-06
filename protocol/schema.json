@@ -1,5 +1,5 @@
 {
-  "protocol": 23,
+  "protocol": 24,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -2174,6 +2174,17 @@
                   }
                 ],
                 "default": null
+              },
+              "capacity": {
+                "description": "Why queued work is not starting: its quota group has no free active\nslot or another run in the group is ahead of it. `None` once it is\nadmitted or when no quota group applies.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CapacityWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -3900,6 +3911,19 @@
                 "type": "string",
                 "const": "unknown"
               }
+            ]
+          },
+          "CapacityWait": {
+            "description": "A thread's queued run is waiting for static admission capacity.",
+            "type": "object",
+            "properties": {
+              "group": {
+                "description": "The quota group that is full or has an earlier run ahead.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "group"
             ]
           }
         }
@@ -12223,6 +12247,17 @@
                   }
                 ],
                 "default": null
+              },
+              "capacity": {
+                "description": "Why queued work is not starting: its quota group has no free active\nslot or another run in the group is ahead of it. `None` once it is\nadmitted or when no quota group applies.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CapacityWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -12907,6 +12942,19 @@
                 "type": "string",
                 "const": "unknown"
               }
+            ]
+          },
+          "CapacityWait": {
+            "description": "A thread's queued run is waiting for static admission capacity.",
+            "type": "object",
+            "properties": {
+              "group": {
+                "description": "The quota group that is full or has an earlier run ahead.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "group"
             ]
           },
           "ThreadChange": {
@@ -19064,6 +19112,17 @@
               }
             ],
             "default": null
+          },
+          "capacity": {
+            "description": "Why queued work is not starting: its quota group has no free active\nslot or another run in the group is ahead of it. `None` once it is\nadmitted or when no quota group applies.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CapacityWait"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -19748,6 +19807,19 @@
             "type": "string",
             "const": "unknown"
           }
+        ]
+      },
+      "CapacityWait": {
+        "description": "A thread's queued run is waiting for static admission capacity.",
+        "type": "object",
+        "properties": {
+          "group": {
+            "description": "The quota group that is full or has an earlier run ahead.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "group"
         ]
       },
       "LiveDelta": {

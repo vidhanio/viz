@@ -383,6 +383,18 @@ pub struct ThreadState {
     /// to another checkout.
     #[serde(default)]
     pub setup_failure: Option<SetupFailure>,
+    /// Why queued work is not starting: its quota group has no free active
+    /// slot or another run in the group is ahead of it. `None` once it is
+    /// admitted or when no quota group applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityWait>,
+}
+
+/// A thread's queued run is waiting for static admission capacity.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CapacityWait {
+    /// The quota group that is full or has an earlier run ahead.
+    pub group: String,
 }
 
 /// A display preview. Dequeue returns the original prompt for editing.

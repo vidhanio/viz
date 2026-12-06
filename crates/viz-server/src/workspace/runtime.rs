@@ -8,7 +8,7 @@ use std::sync::Arc;
 use viz_protocol::ThreadId;
 
 use super::{
-    Workspace, attachments,
+    Workspace, admission, attachments,
     db::Tx,
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
@@ -45,6 +45,9 @@ impl Workspace {
         if !session.has_idle_updates() || driver.lifetime.is_cancelled() {
             return Ok(());
         }
+        // The harness already produced this work, so admission must not drop
+        // it as if it were a new queued execution. An autonomous turn has no
+        // queue position and may temporarily exceed a group's active count.
         let Some((turn, entry, _occupancy)) = self.begin_continuation(thread, driver).await? else {
             return Ok(());
         };
@@ -199,6 +202,11 @@ impl Workspace {
                 } else {
                     false
                 };
+                let waiters = if current {
+                    admission::released(tx, run)?
+                } else {
+                    Vec::new()
+                };
                 tx.after(move || {
                     drop((publications, extracted, natural_end));
                     driver.end();
@@ -209,6 +217,9 @@ impl Workspace {
                             ws.relist(thread);
                         }
                         ws.settled(thread);
+                    }
+                    for waiter in waiters {
+                        ws.workers.wake(waiter);
                     }
                 });
                 Ok(())
@@ -233,10 +244,13 @@ impl Workspace {
         // Each write publishes its own settlement once it commits, so a
         // cancelled caller cannot leave a settled run unannounced.
         let ws = Arc::clone(self);
-        let announce = move |tx: &mut Tx<'_>| {
+        let announce = move |tx: &mut Tx<'_>, waiters: Vec<ThreadId>| {
             tx.after(move || {
                 let _ = ws.updates.live(thread, None);
                 ws.settled(thread);
+                for waiter in waiters {
+                    ws.workers.wake(waiter);
+                }
             });
         };
         let fallback = announce.clone();
@@ -247,7 +261,7 @@ impl Workspace {
                     return Ok(());
                 }
                 runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched)?;
-                announce(tx);
+                announce(tx, admission::released(tx, run)?);
                 Ok(())
             })
             .await;
@@ -257,7 +271,7 @@ impl Workspace {
                 .db
                 .write(move |tx| {
                     runs::mark_unsettled(tx, run, &message)?;
-                    fallback(tx);
+                    fallback(tx, admission::released(tx, run)?);
                     Ok(())
                 })
                 .await
@@ -484,6 +498,7 @@ mod tests {
                 default_harness: None,
                 harnesses: BTreeMap::new(),
                 environments: BTreeMap::new(),
+                quota_groups: BTreeMap::new(),
             };
             let ws = Workspace::open(&config).await.expect("workspace");
             Self { _dir: dir, ws }

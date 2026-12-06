@@ -288,6 +288,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0012_setup_failures.sql")),
         M::up(include_str!("../../migrations/0013_stop_intents.sql")),
         M::up(include_str!("../../migrations/0014_pill_labels.sql")),
+        M::up(include_str!("../../migrations/0015_admission_waits.sql")),
     ])
 }
 

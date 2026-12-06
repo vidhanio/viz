@@ -370,12 +370,23 @@ fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
             ])
         })
         .collect();
-    let hint = if app.state.as_ref().is_some_and(|state| state.held) {
-        "    held after an interrupt · run `viz thread release-queue` or send a message"
+    let footer = if app.state.as_ref().is_some_and(|state| state.held) {
+        "    held after an interrupt · run `viz thread release-queue` or send a message".to_owned()
     } else {
-        "    queued until the turn stops · alt+↑ edit · /queue"
+        app.state
+            .as_ref()
+            .and_then(|state| state.capacity.as_ref())
+            .map_or_else(
+                || "    queued until the turn stops · alt+↑ edit · /queue".to_owned(),
+                |wait| {
+                    format!(
+                        "    waiting for {} capacity · alt+↑ edit · /queue",
+                        wait.group
+                    )
+                },
+            )
     };
-    lines.push(Line::from(Span::styled(hint, theme::dim())));
+    lines.push(Line::from(Span::styled(footer, theme::dim())));
     lines
 }
 

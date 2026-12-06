@@ -63,6 +63,29 @@
 # command = "omp"
 # args = ["acp"]
 
+# Static admission control. Independent of the harnesses' own provider limits.
+# A quota group caps how many of its runs execute at once. Once full, later
+# claimants queue behind the threads already waiting, and the waiting threads
+# expose the group in their thread state (capacity) instead of starting.
+# [server.quota_groups.opencode]
+# active = 5
+# Assign a harness to a group. A harness without one is not group-limited.
+# The optional per-model table overrides the group for raw model ids chosen by
+# the thread; unlisted models use quota_group. Before a harness reports a model
+# and with no model selected at launch, quota_group applies (or the run is
+# ungrouped if it is unset): viz does not infer a provider default, so
+# quota_models cannot match yet.
+# [server.quota_groups.opencode-opus]
+# active = 2
+# [server.harnesses.claude]
+# quota_group = "opencode"
+# [server.harnesses.claude.quota_models]
+# "claude-opus-5-5" = "opencode-opus"
+#
+# Until durable parking lands, a parent that waits inside its turn still holds
+# its slot, so a group filled by parked parents waits until one of their
+# children settles or the turn is stopped.
+
 [desktop.theme]
 # Follows the system appearance. Pick a built-in base16 scheme for each side.
 # Defaults: dark = "github-dark", light = "github".

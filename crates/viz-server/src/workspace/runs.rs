@@ -203,9 +203,8 @@ pub(super) fn is_working(db: &Connection, thread: ThreadId) -> Result<bool, Erro
         .query_row([thread], |row| row.get(0))?)
 }
 
-/// Queued user inputs, in run order, while a run is under way or the queue
-/// is held. Wakes and resumes are the server's, and an input sent to an idle
-/// thread starts at once, so neither is shown waiting.
+/// Queued user inputs, in run order. The server's own continuation runs
+/// are omitted.
 pub(super) fn read_queue(db: &Connection, thread: ThreadId) -> Result<Vec<QueuedInput>, Error> {
     queue_rows(db, thread, None, None)
 }
@@ -228,9 +227,6 @@ fn queue_rows(
     after: Option<RunId>,
     limit: Option<usize>,
 ) -> Result<Vec<QueuedInput>, Error> {
-    if active_run_from(db, thread)?.is_none() && !is_held(db, thread)? {
-        return Ok(Vec::new());
-    }
     let limit = limit.map_or(i64::MAX, |limit| {
         i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
     });
@@ -490,11 +486,15 @@ impl Head {
         db: &Connection,
         thread: ThreadId,
         staged: Option<&PreparedEntry>,
-    ) -> Result<Option<Claimed>, Error> {
+        workspace: &Workspace,
+    ) -> Result<Option<(Claimed, super::admission::Grant)>, Error> {
         let (claim, head) = next(db, thread)?;
         if claim != Claim::Start(self.id) || head.is_none() {
             return Ok(None);
         }
+        let Some(grant) = workspace.admit_run(db, thread)? else {
+            return Ok(None);
+        };
         let entry = match (&self.start, staged) {
             (Some(data), Some(staged)) => store::append_entry(db, thread, data, staged)?,
             (None, _) => db
@@ -503,13 +503,20 @@ impl Head {
                 .ok_or_else(|| Error::corrupt("queued run lost its entry"))?,
             (Some(_), None) => return Err(Error::corrupt("start entry was not staged")),
         };
-        db.prepare_cached("UPDATE runs SET status = 'running', prompt_entry = ?2 WHERE id = ?1")?
-            .execute(params![self.id, entry])?;
-        Ok(Some(Claimed {
-            id: self.id,
-            entry,
-            prompt: self.prompt,
-        }))
+        db.prepare_cached(
+            "UPDATE runs SET status = 'running', prompt_entry = ?2, quota_group = ?3
+             WHERE id = ?1",
+        )?
+        .execute(params![self.id, entry, grant.group()])?;
+        super::admission::clear_wait(db, thread)?;
+        Ok(Some((
+            Claimed {
+                id: self.id,
+                entry,
+                prompt: self.prompt,
+            },
+            grant,
+        )))
     }
 }
 
@@ -821,7 +828,6 @@ fn release_without_entry(db: &Connection, run: RunId, settlement: Settlement) ->
     Ok(())
 }
 
-/// Ends the runs a stopped server left running, and withdraws every request.
 /// Settles the runs a stopped daemon left running and queues a continuation
 /// for each one the user had not stopped, so work in progress resumes on its
 /// own once the daemon is back. The harness reloads its saved session and is
@@ -896,6 +902,7 @@ pub(super) fn remove(db: &Connection, thread: ThreadId, run: RunId) -> Result<Qu
         .optional()?
         .ok_or(decisions::NotQueued)?;
     cancel_queued(db, &[run], "removed from queue")?;
+    prune_wait(db, thread)?;
     if read_queue(db, thread)?.is_empty() {
         set_held(db, thread, false)?;
     }
@@ -926,7 +933,21 @@ pub(super) fn cancel(
         StopScope::All => set_held(db, thread, false)?,
         StopScope::Run { .. } => {}
     }
+    prune_wait(db, thread)?;
     Ok(cancellation)
+}
+
+/// The wait belongs to the thread while it has runnable queued work.
+fn prune_wait(db: &Connection, thread: ThreadId) -> Result<(), Error> {
+    db.prepare_cached(&format!(
+        "UPDATE threads AS t SET capacity_group = NULL, capacity_position = NULL
+         WHERE t.id = ?1 AND t.capacity_group IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM runs AS r WHERE r.thread = t.id AND r.status = 'queued'
+               AND {PENDING_RUN}
+         )"
+    ))?
+    .execute([thread])?;
+    Ok(())
 }
 
 pub(super) fn require_idle(db: &Connection, thread: ThreadId) -> Result<(), Error> {

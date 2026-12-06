@@ -4,7 +4,7 @@
 
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::IconButtonVariant;
-use viz_client::protocol::{QueuedInputSummary, RemoveQueuedInput, RunId};
+use viz_client::protocol::{CapacityWait, QueuedInputSummary, RemoveQueuedInput, RunId};
 
 use crate::{
     app::Desktop,
@@ -29,6 +29,8 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
         return None;
     }
     let held = state.held;
+    let front = queue[0].run;
+    let capacity = state.capacity.as_ref();
     let connected = s.model.connected();
     let items = col()
         .key("queued-list")
@@ -36,7 +38,10 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
         .label("Queued messages")
         .w_full()
         .gap(S8)
-        .children(queue.iter().map(|input| card(input, held, connected, t)));
+        .children(queue.iter().map(|input| {
+            let waiting = capacity.filter(|_| input.run == front);
+            card(input, held, waiting, connected, t)
+        }));
     Some(
         col()
             .key("queued")
@@ -49,17 +54,25 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
     )
 }
 
-fn card(input: &QueuedInputSummary, held: bool, connected: bool, t: &Theme) -> El {
+fn card(
+    input: &QueuedInputSummary,
+    held: bool,
+    capacity: Option<&CapacityWait>,
+    connected: bool,
+    t: &Theme,
+) -> El {
     let run = input.run;
     let display = input.text.clone();
     let attachments = input.attachments;
     let state = if held {
-        "Held after an interrupt · release or send to run"
+        "Held after an interrupt · release or send to run".to_owned()
+    } else if let Some(wait) = capacity {
+        format!("Queued · waiting for {} capacity", wait.group)
     } else {
-        "Queued"
+        "Queued".to_owned()
     };
     let label = match attachments {
-        0 => state.to_owned(),
+        0 => state,
         1 => format!("{state} · 1 attachment"),
         n => format!("{state} · {n} attachments"),
     };

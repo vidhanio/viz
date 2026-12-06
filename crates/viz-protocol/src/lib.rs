@@ -91,10 +91,10 @@ pub use stream::{
     WatchWorkspace, WorkspaceSnapshot,
 };
 pub use threads::{
-    CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread, Launched,
-    ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement, QueuedInputSummary,
-    SetupFailure, SetupFailureReason, SlashCommand, ThreadList, ThreadState, ThreadStatus,
-    ThreadSummary,
+    CapacityWait, CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread,
+    Launched, ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement,
+    QueuedInputSummary, SetupFailure, SetupFailureReason, SlashCommand, ThreadList, ThreadState,
+    ThreadStatus, ThreadSummary,
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
@@ -107,7 +107,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";

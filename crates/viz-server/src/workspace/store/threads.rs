@@ -2,15 +2,15 @@
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use viz_protocol::{Lifecycle, Standing, ThreadUpdated};
+use viz_protocol::{Lifecycle, OptionRole, OptionValue, Standing, ThreadUpdated};
 
 use super::{super::git::Reservations, json, lifecycle, now};
 use crate::{
     acp::{Desired, Selection},
     error::Error,
     wire::{
-        AttachmentCapabilities, Command, ConfigOption, SetupFailure, ThreadId, ThreadState,
-        ThreadSummary, Usage,
+        AttachmentCapabilities, CapacityWait, Command, ConfigOption, SetupFailure, ThreadId,
+        ThreadState, ThreadSummary, Usage,
     },
     workspace::decisions::{
         lifecycle as triage,
@@ -57,6 +57,32 @@ pub(in crate::workspace) struct SavedSession {
     pub(in crate::workspace) default_model: Option<String>,
     /// The earlier turns the next prompt must carry, and why.
     pub(in crate::workspace) handoff: Option<Handoff>,
+}
+
+impl SavedSession {
+    /// The raw model id the thread last chose, if any. The `threads.model`
+    /// column is the display label, so quota groups must resolve this instead.
+    pub(in crate::workspace) fn model(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|option| option.role() == OptionRole::Model)
+            .and_then(|option| match &option.value {
+                OptionValue::Select(value) => Some(value.as_str()),
+                OptionValue::Boolean(_) => None,
+            })
+            .or_else(|| {
+                self.selection
+                    .as_ref()
+                    .and_then(|selection| selection.model.as_deref())
+            })
+            .or_else(|| {
+                self.desired.get("model").and_then(|value| match value {
+                    OptionValue::Select(value) => Some(value.as_str()),
+                    OptionValue::Boolean(_) => None,
+                })
+            })
+            .or(self.default_model.as_deref())
+    }
 }
 
 /// Reads a cached value, or its default when this version cannot.
@@ -125,11 +151,14 @@ pub(in crate::workspace) struct StoredThread {
     /// Why setup failed, as JSON. Its presence is the failure flag.
     setup_failure: Option<String>,
     pub(in crate::workspace) last_input_at: Option<i64>,
+    /// The quota group this thread is waiting on, if it has asked for a slot
+    /// and not yet started.
+    capacity_group: Option<String>,
 }
 
 const COLUMNS: &str = "id, title, user_title, harness, cwd, project, worktree, parent, \
      parent_environment, archived, unread, updated_at, session, model, thinking, settled_at, \
-     last_input_at, setup_failure";
+     last_input_at, setup_failure, capacity_group";
 
 impl StoredThread {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -156,6 +185,7 @@ impl StoredThread {
             thinking: row.get(14)?,
             last_input_at: row.get(16)?,
             setup_failure: row.get(17)?,
+            capacity_group: row.get(18)?,
         })
     }
 
@@ -243,6 +273,12 @@ impl StoredThread {
             worktree_path: self.worktree,
         }
     }
+}
+
+/// The raw model id in a persisted session row, for admission queries that do
+/// not need the rest of the thread.
+pub(in crate::workspace) fn session_model(thread: ThreadId, text: &str) -> Option<String> {
+    decode_session(thread, text).model().map(str::to_owned)
 }
 
 /// A session this version cannot read at all starts over: the harness reports
@@ -468,6 +504,7 @@ pub(in crate::workspace) fn state_row(
             queue_next: None,
             held,
             setup_failure,
+            capacity: record.capacity_group.map(|group| CapacityWait { group }),
         },
         record.worktree,
     ))

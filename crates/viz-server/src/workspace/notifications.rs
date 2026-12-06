@@ -206,6 +206,7 @@ impl Workspace {
 
     pub(super) fn settled(&self, thread: ThreadId) {
         let _ = self.updates.changes.send(Change::Settled(thread));
+        self.workers.wake(thread);
     }
 
     /// Counts an app watching `thread`, which also reads it.
