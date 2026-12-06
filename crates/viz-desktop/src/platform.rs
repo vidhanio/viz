@@ -22,7 +22,7 @@ pub enum AttachmentSource {
 /// Result of reading a batch of attachments on the blocking pool.
 #[derive(Debug, Clone, Default)]
 pub struct LoadedAttachments {
-    /// Raw-byte attachments ready to stage on the content channel.
+    /// Raw-byte attachments ready to stage over the connection.
     pub attachments: Vec<DraftAttachment>,
     /// Per-file errors to report via toast.
     pub errors: Vec<String>,

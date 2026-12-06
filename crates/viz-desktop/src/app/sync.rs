@@ -481,7 +481,7 @@ impl Desktop {
 
     /// Fetches projected question bodies only when their form is on screen.
     /// Thread-state hydration stays on the bounded projection; only the open
-    /// form reads its full body over the content plane.
+    /// form reads its full body through `request.body`.
     pub(crate) fn load_request_bodies(&mut self, thread: ThreadId) {
         let Some(id) = self
             .model

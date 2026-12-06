@@ -16,7 +16,7 @@ pub struct Requests {
     pub environment: String,
     pub sending: BTreeSet<HarnessRequestId>,
     pub resolved: BTreeSet<HarnessRequestId>,
-    /// Pending forms whose full body is being fetched over the content plane.
+    /// Pending forms whose full body is being fetched through `request.body`.
     pub loading: BTreeSet<HarnessRequestId>,
     pub forms: BTreeMap<HarnessRequestId, Form>,
 }

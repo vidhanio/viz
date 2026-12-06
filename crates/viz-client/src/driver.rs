@@ -84,7 +84,7 @@ impl Driver {
     /// Watched state is capped by the server so one notification fits a
     /// frame. Interactive clients want the whole list, so the shared driver
     /// finishes it here. Request bodies stay projected; a client reads the
-    /// original over the content plane only when it opens a form.
+    /// original through `request.body` only when it opens a form.
     ///
     /// # Errors
     ///

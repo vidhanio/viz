@@ -2,7 +2,7 @@
 
 use viz_protocol::ThreadId;
 
-/// Monotonic identifier for one live WebSocket connection session.
+/// Monotonic identifier for one live connection session.
 ///
 /// `SessionId(0)` is the inactive sentinel used while disconnected or switching
 /// environments so late replies from a prior connection are dropped at the

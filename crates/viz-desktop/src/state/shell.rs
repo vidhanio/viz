@@ -43,7 +43,7 @@ pub const MAX_CONCURRENT_MEDIA_FETCHES: usize = 4;
 pub const MAX_CONCURRENT_ENTRY_FETCHES: usize = 2;
 
 /// Ephemeral per-connection session state cleared atomically whenever the
-/// WebSocket drops or switches environments.
+/// connection drops or switches environments.
 #[derive(Debug, Clone, Default)]
 pub struct LiveSession {
     pub harness_request: Option<super::Ticket>,
@@ -180,7 +180,7 @@ pub struct ConnectionState {
     /// Per-connection ephemeral tracking cleared atomically on disconnect or
     /// environment switch.
     pub live: LiveSession,
-    /// Live WebSocket connection status.
+    /// Live connection status.
     pub status: Status,
     /// Display endpoint string, once desktop config is read.
     pub endpoint: Option<String>,
