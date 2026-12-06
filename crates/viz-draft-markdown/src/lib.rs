@@ -949,6 +949,7 @@ mod tests {
         for (text, mask) in [
             ("@x\n# h", 0..3),
             ("@x\r\n# h", 0..4),
+            ("# 界", 2..5),
             ("界", 10..20),
             ("界", 1..2),
         ] {
@@ -974,7 +975,8 @@ mod tests {
                 .any(|span| matches!(span.kind, SpanKind::Emphasis | SpanKind::Strong))
         );
         let text = "use `@foo`";
-        let outline = Outline::parse(text, &[]);
+        let mask = 5..9;
+        let outline = Outline::parse(text, std::slice::from_ref(&mask));
         assert!(outline.in_code(text, text.find("@foo").expect("masked code")));
         let text = "``x``";
         let outline = Outline::parse(text, &[]);
