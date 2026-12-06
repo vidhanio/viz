@@ -1309,6 +1309,52 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
     result.context("cancel test timed out")?
 }
 
+/// Input sent to a busy subagent steers its turn, and the task follows the
+/// work into that input's run: it is not reported cancelled, and waiting
+/// returns the steering input's answer.
+#[tokio::test]
+async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let client = connect(&mut server, &mut reconnect).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let spawned = daemon
+            .cli(&[
+                "agent",
+                "spawn",
+                "--json",
+                "--parent",
+                &parent.to_string(),
+                &format!("hold {}", release.display()),
+            ])
+            .await?;
+        let task: serde_json::Value = serde_json::from_str(&spawned)?;
+        let task = task["id"]
+            .as_str()
+            .context("spawn printed no child thread ID")?
+            .to_owned();
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        daemon.cli(&["thread", "send", &task, "follow up"]).await?;
+        fs::write(&release, "")?;
+        let waited = daemon.cli(&["agent", "wait", "--json", &task]).await?;
+        let waited: serde_json::Value = serde_json::from_str(&waited)?;
+        ensure!(
+            waited["status"] == "completed" && waited["result"] == "echo: follow up",
+            "the task did not follow the steering input: {waited}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("steered subagent test timed out")?
+}
+
 /// Input sent while a turn is stuck in a long command waits in the thread's
 /// queue in send order, can be removed until it starts, and runs once the turn
 /// lets go.

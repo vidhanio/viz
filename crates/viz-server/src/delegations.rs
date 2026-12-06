@@ -362,8 +362,10 @@ impl Delegations {
         if task.stop {
             self.stop_child(&task).await?;
         }
+        // A task is its child's work, not one run: input sent to a busy child
+        // steers its turn and carries the work on in a run of its own.
         let waited = tokio::select! {
-            waited = self.wait(&task.environment, child, task.run) => waited,
+            waited = self.wait(&task.environment, child) => waited,
             _ = cancelled.changed(), if !task.stop => return Ok(false),
         };
         match waited {
@@ -489,18 +491,14 @@ impl Delegations {
         Ok(reply.launched)
     }
 
-    async fn wait(
-        &self,
-        environment: &str,
-        thread: ThreadId,
-        run: Option<RunId>,
-    ) -> Result<WaitResult, Error> {
+    /// Waits for the child to go idle; the result is its latest run.
+    async fn wait(&self, environment: &str, thread: ThreadId) -> Result<WaitResult, Error> {
         if environment == self.peers.local {
-            self.workspace.wait_run(thread, run, WAIT).await
+            self.workspace.wait_run(thread, None, WAIT).await
         } else {
             let wait = WaitThread {
                 thread,
-                run,
+                run: None,
                 timeout_ms: Some(u64::try_from(WAIT.as_millis()).unwrap_or(u64::MAX)),
             };
             self.peers.call(environment, &wait, WAIT).await
@@ -662,7 +660,7 @@ impl Outcome {
         }
     }
 
-    /// A task's outcome from its idle child's last run. A run a stop ended
+    /// A task's outcome from its idle child's latest run. A run a stop ended
     /// counts as cancelled; one that finished first keeps its answer.
     fn from_run(stopped: bool, last: Option<RunState>) -> Self {
         match last {
