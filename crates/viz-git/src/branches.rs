@@ -46,86 +46,141 @@ struct Refs {
     default: Option<String>,
 }
 
-pub async fn branches(repo: &Repository, cancel: &CancellationToken) -> Result<Branches, Error> {
-    let refs = for_each_ref(repo, cancel).await?;
-    let worktrees = worktrees(repo, cancel).await?;
-    let configured = configured_default(repo, cancel).await?;
-    let current = repo.identity.checkout.as_deref();
-    let elsewhere = worktrees
-        .iter()
-        .filter(|entry| current != Some(entry.path.as_path()))
-        .filter_map(|entry| entry.branch.clone())
-        .collect::<HashSet<_>>();
-    let Refs {
-        mut branches,
-        default,
-    } = refs;
-    for branch in &mut branches {
-        branch.checked_out_elsewhere = !branch.remote && elsewhere.contains(&branch.name);
-    }
-    let default = default.or_else(|| {
-        configured.filter(|name| {
-            branches
-                .iter()
-                .any(|branch| !branch.remote && &branch.name == name)
+impl Repository {
+    /// Local and remote-tracking branches with checkout information.
+    ///
+    /// # Errors
+    /// Returns an error when references or worktrees cannot be listed.
+    pub async fn branches(&self, cancel: &CancellationToken) -> Result<Branches, Error> {
+        let refs = for_each_ref(self, cancel).await?;
+        let worktrees = self.worktrees(cancel).await?;
+        let configured = configured_default(self, cancel).await?;
+        let current = self.identity.checkout.as_deref();
+        let elsewhere = worktrees
+            .iter()
+            .filter(|entry| current != Some(entry.path.as_path()))
+            .filter_map(|entry| entry.branch.clone())
+            .collect::<HashSet<_>>();
+        let Refs {
+            mut branches,
+            default,
+        } = refs;
+        for branch in &mut branches {
+            branch.checked_out_elsewhere = !branch.remote && elsewhere.contains(&branch.name);
+        }
+        let default = default.or_else(|| {
+            configured.filter(|name| {
+                branches
+                    .iter()
+                    .any(|branch| !branch.remote && &branch.name == name)
+            })
+        });
+        Ok(Branches {
+            entries: branches,
+            default,
         })
-    });
-    Ok(Branches {
-        entries: branches,
-        default,
-    })
-}
+    }
 
-pub async fn worktrees(
-    repo: &Repository,
-    cancel: &CancellationToken,
-) -> Result<Vec<Worktree>, Error> {
-    let mut git = command(repo.open_path());
-    git.args(["worktree", "list", "--porcelain", "-z"]);
-    let output = run(git, cancel).await?;
-    Ok(parse_worktrees(&output))
-}
+    /// The main checkout first, then each linked worktree.
+    ///
+    /// # Errors
+    /// Returns an error when Git cannot list worktrees.
+    pub async fn worktrees(&self, cancel: &CancellationToken) -> Result<Vec<Worktree>, Error> {
+        let mut git = command(self.open_path());
+        git.args(["worktree", "list", "--porcelain", "-z"]);
+        let output = run(git, cancel).await?;
+        Ok(parse_worktrees(&output))
+    }
 
-pub async fn add_worktree_from(
-    repo: &Repository,
-    path: &Path,
-    branch: &str,
-    base: &str,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
-    if !path.is_absolute() {
-        return Err(Error::Invalid("absolute worktree path"));
+    /// Create a branch at `base` and check it out at `path`, running Git's
+    /// `post-checkout` hook.
+    ///
+    /// # Errors
+    /// Returns an error when the branch or path is invalid or Git fails.
+    pub async fn add_worktree_from(
+        &self,
+        path: &Path,
+        branch: &str,
+        base: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        if !path.is_absolute() {
+            return Err(Error::Invalid("absolute worktree path"));
+        }
+        if branch_exists(self, branch, cancel).await? {
+            return Err(Error::Invalid("branch already exists"));
+        }
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(_) => return Err(Error::Invalid("worktree path already exists")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut git = command(self.open_path());
+        git.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            branch,
+            "--",
+        ])
+        .arg(path)
+        .arg(base);
+        if let Err(error) = run(git, cancel).await {
+            cleanup_add(self, path, branch).await;
+            return Err(error);
+        }
+        if let Err(error) = run_post_checkout(path, cancel).await {
+            cleanup_add(self, path, branch).await;
+            return Err(error);
+        }
+        Ok(())
     }
-    if branch_exists(repo, branch, cancel).await? {
-        return Err(Error::Invalid("branch already exists"));
+
+    /// Delete a local branch that is not checked out in any worktree.
+    ///
+    /// # Errors
+    /// Returns an error when the branch is checked out or deletion fails.
+    pub async fn discard_branch(
+        &self,
+        branch: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        let mut git = command(self.open_path());
+        git.args(["branch", "-D", "--", branch]);
+        run(git, cancel).await?;
+        Ok(())
     }
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => return Err(Error::Invalid("worktree path already exists")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+
+    /// Remove another worktree of this repository, refusing local changes
+    /// unless `mode` discards them.
+    ///
+    /// # Errors
+    /// Returns an error when `path` is not a linked worktree of this
+    /// repository, has changes, or cannot be removed.
+    pub async fn remove_worktree_with(
+        &self,
+        path: &Path,
+        mode: WorktreeRemoval,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        if mode == WorktreeRemoval::Clean {
+            Self::discover(path, cancel)
+                .await?
+                .require_clean(cancel)
+                .await?;
+        }
+        let mut git = command(self.open_path());
+        git.args(["worktree", "remove"]);
+        if mode == WorktreeRemoval::Discard {
+            git.arg("--force");
+        }
+        git.arg("--").arg(path);
+        run(git, cancel).await?;
+        Ok(())
     }
-    let mut git = command(repo.open_path());
-    git.args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "worktree",
-        "add",
-        "--no-track",
-        "-b",
-        branch,
-        "--",
-    ])
-    .arg(path)
-    .arg(base);
-    if let Err(error) = run(git, cancel).await {
-        cleanup_add(repo, path, branch).await;
-        return Err(error);
-    }
-    if let Err(error) = run_post_checkout(path, cancel).await {
-        cleanup_add(repo, path, branch).await;
-        return Err(error);
-    }
-    Ok(())
 }
 
 async fn branch_exists(
@@ -143,7 +198,9 @@ async fn branch_exists(
 async fn cleanup_add(repo: &Repository, path: &Path, branch: &str) {
     let cancel = CancellationToken::new();
     let mut remove = command(repo.open_path());
-    remove.args(["worktree", "remove", "--force", "--"]).arg(path);
+    remove
+        .args(["worktree", "remove", "--force", "--"])
+        .arg(path);
     if let Err(error) = run(remove, &cancel).await {
         tracing::warn!(%error, "failed to remove worktree after add failure");
     }
@@ -196,39 +253,6 @@ async fn has_post_checkout(path: &Path, cancel: &CancellationToken) -> Result<bo
         }
     }
     Ok(metadata.is_file())
-}
-
-pub async fn discard_branch(
-    repo: &Repository,
-    branch: &str,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
-    let mut git = command(repo.open_path());
-    git.args(["branch", "-D", "--", branch]);
-    run(git, cancel).await?;
-    Ok(())
-}
-
-pub async fn remove_worktree_with(
-    repo: &Repository,
-    path: &Path,
-    mode: WorktreeRemoval,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
-    if mode == WorktreeRemoval::Clean {
-        Repository::discover(path, cancel)
-            .await?
-            .require_clean(cancel)
-            .await?;
-    }
-    let mut git = command(repo.open_path());
-    git.args(["worktree", "remove"]);
-    if mode == WorktreeRemoval::Discard {
-        git.arg("--force");
-    }
-    git.arg("--").arg(path);
-    run(git, cancel).await?;
-    Ok(())
 }
 
 async fn for_each_ref(repo: &Repository, cancel: &CancellationToken) -> Result<Refs, Error> {
@@ -317,7 +341,7 @@ fn parse_worktrees(output: &[u8]) -> Vec<Worktree> {
                 entries.push(entry);
             }
             current = Some(Worktree {
-                path: crate::bytes_path(path),
+                path: bytes_path(path),
                 branch: None,
                 main: entries.is_empty(),
                 bare: false,

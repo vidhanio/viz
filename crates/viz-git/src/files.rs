@@ -17,7 +17,7 @@ use crate::{Error, bytes_path, command, fast_head_branch, run};
 
 const MAX_ENTRIES_PER_ROOT: usize = 200_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PathKind {
     File,
     Directory,
@@ -32,7 +32,7 @@ pub struct FileMatch {
     pub positions: Vec<u32>,
 }
 
-type Ranked = (Reverse<u32>, PathBuf, bool, String);
+type Ranked = (Reverse<u32>, PathBuf, PathKind);
 
 /// Find files and directories under `root`, best score first.
 ///
@@ -118,17 +118,13 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn push(&mut self, display: &str, directory: bool) {
+    fn push(&mut self, display: &str, kind: PathKind) {
         if let Some(score) = self
             .pattern
             .score(Utf32Str::new(display, &mut self.utf32), &mut self.matcher)
         {
-            self.selected.push((
-                Reverse(score),
-                PathBuf::from(display),
-                directory,
-                display.to_owned(),
-            ));
+            self.selected
+                .push((Reverse(score), PathBuf::from(display), kind));
             if self.selected.len() > self.limit {
                 self.selected.pop();
             }
@@ -137,13 +133,13 @@ impl Scan<'_> {
 
     /// Scores `display` and its parent directories.
     fn record(&mut self, display: &str, seen: &mut HashSet<String>) {
-        self.push(display, false);
+        self.push(display, PathKind::File);
         let mut cursor = display;
         while let Some((parent, _)) = cursor.rsplit_once('/') {
             if !seen.insert(parent.to_owned()) {
                 break;
             }
-            self.push(parent, true);
+            self.push(parent, PathKind::Directory);
             cursor = parent;
         }
     }
@@ -195,7 +191,14 @@ impl Scan<'_> {
             let Some(display) = relative.to_str() else {
                 continue;
             };
-            self.push(display, kind.is_dir());
+            self.push(
+                display,
+                if kind.is_dir() {
+                    PathKind::Directory
+                } else {
+                    PathKind::File
+                },
+            );
         }
         Ok(())
     }
@@ -211,7 +214,8 @@ impl Scan<'_> {
         selected
             .into_sorted_vec()
             .into_iter()
-            .map(|(Reverse(score), path, directory, display)| {
+            .map(|(Reverse(score), path, kind)| {
+                let display = path.to_string_lossy();
                 let mut positions = Vec::new();
                 pattern.indices(
                     Utf32Str::new(&display, &mut utf32),
@@ -222,11 +226,7 @@ impl Scan<'_> {
                 positions.dedup();
                 FileMatch {
                     path,
-                    kind: if directory {
-                        PathKind::Directory
-                    } else {
-                        PathKind::File
-                    },
+                    kind,
                     score,
                     positions,
                 }

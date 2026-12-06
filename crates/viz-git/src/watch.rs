@@ -40,32 +40,38 @@ impl StatusWatch {
     }
 }
 
-pub async fn watch(
-    repo: &Repository,
-    debounce: Duration,
-    cancel: &CancellationToken,
-) -> Result<StatusWatch, Error> {
-    if cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let identity = repo.identity().clone();
-    let watched = identity.clone();
-    let (watcher, events) = tokio::task::spawn_blocking(move || {
-        let (callback, events) = mpsc::unbounded_channel();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            if callback.send(event).is_err() {
-                tracing::debug!("status watch receiver closed");
-            }
-        })?;
-        for root in roots(&watched) {
-            watcher.watch(&root, RecursiveMode::Recursive)?;
+impl Repository {
+    /// Watch the checkout and Git metadata, coalescing events for `debounce`.
+    ///
+    /// # Errors
+    /// Returns an error if the filesystem watcher cannot be created.
+    pub async fn watch(
+        &self,
+        debounce: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<StatusWatch, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
         }
-        Ok::<_, Error>((watcher, events))
-    })
-    .await??;
-    let (changes, receiver) = mpsc::channel(1);
-    tokio::spawn(change_loop(watcher, events, changes, debounce, identity));
-    Ok(StatusWatch { changes: receiver })
+        let identity = self.identity().clone();
+        let watched_identity = identity.clone();
+        let (watcher, events) = tokio::task::spawn_blocking(move || {
+            let (callback, events) = mpsc::unbounded_channel();
+            let mut watcher = notify::recommended_watcher(move |event| {
+                if callback.send(event).is_err() {
+                    tracing::debug!("status watch receiver closed");
+                }
+            })?;
+            for root in roots(&watched_identity) {
+                watcher.watch(&root, RecursiveMode::Recursive)?;
+            }
+            Ok::<_, Error>((watcher, events))
+        })
+        .await??;
+        let (changes, receiver) = mpsc::channel(1);
+        tokio::spawn(change_loop(watcher, events, changes, debounce, identity));
+        Ok(StatusWatch { changes: receiver })
+    }
 }
 
 /// Watch the checkout, or the metadata directory for a bare repository. A
@@ -183,12 +189,7 @@ impl Batch {
             },
             None => HashSet::new(),
         };
-        if self.wake
-            || self
-                .paths
-                .iter()
-                .any(|path| !ignored.contains(path))
-        {
+        if self.wake || self.paths.iter().any(|path| !ignored.contains(path)) {
             send(changes, Ok(()));
         }
     }
@@ -196,18 +197,14 @@ impl Batch {
 
 fn send(changes: &mpsc::Sender<Result<(), Error>>, message: Result<(), Error>) {
     match changes.try_send(message) {
-        Ok(()) => {}
+        Ok(()) | Err(TrySendError::Closed(_)) => {}
         Err(TrySendError::Full(_)) => {
             tracing::debug!("status wakeup already pending");
         }
-        Err(TrySendError::Closed(_)) => {}
     }
 }
 
-async fn ignored_paths(
-    root: &Path,
-    paths: &HashSet<PathBuf>,
-) -> Result<HashSet<PathBuf>, Error> {
+async fn ignored_paths(root: &Path, paths: &HashSet<PathBuf>) -> Result<HashSet<PathBuf>, Error> {
     use std::os::unix::ffi::OsStrExt as _;
     let mut git = command(root);
     git.args(["check-ignore", "--stdin", "-z"])

@@ -4,6 +4,11 @@
 //! that own their rules (hooks, locks, branch validation). Cancelling a call
 //! drops and kills the Git process.
 
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "Repository methods live beside the module that implements each operation"
+)]
+
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -59,165 +64,6 @@ pub enum Error {
     Bare,
     #[error("directory is outside a Git repository")]
     NotRepository,
-}
-
-impl Repository {
-    /// Resolve the repository containing `path` through `git rev-parse`.
-    ///
-    /// # Errors
-    /// Returns an error when the repository cannot be discovered.
-    pub async fn discover(path: &Path, cancel: &CancellationToken) -> Result<Self, Error> {
-        repository::discover(path, cancel).await
-    }
-
-    #[must_use]
-    pub const fn identity(&self) -> &Identity {
-        &self.identity
-    }
-
-    /// The current branch, if `HEAD` is attached.
-    ///
-    /// # Errors
-    /// Returns an error if `HEAD` cannot be read.
-    pub async fn branch(&self, cancel: &CancellationToken) -> Result<Option<String>, Error> {
-        repository::branch(self, cancel).await
-    }
-
-    /// Local and remote-tracking branches with checkout information.
-    ///
-    /// # Errors
-    /// Returns an error when references or worktrees cannot be listed.
-    pub async fn branches(&self, cancel: &CancellationToken) -> Result<Branches, Error> {
-        branches::branches(self, cancel).await
-    }
-
-    /// The main checkout first, then each linked worktree.
-    ///
-    /// # Errors
-    /// Returns an error when Git cannot list worktrees.
-    pub async fn worktrees(&self, cancel: &CancellationToken) -> Result<Vec<Worktree>, Error> {
-        branches::worktrees(self, cancel).await
-    }
-
-    /// Create a branch at `base` and check it out at `path`, running Git's
-    /// `post-checkout` hook.
-    ///
-    /// # Errors
-    /// Returns an error when the branch or path is invalid or Git fails.
-    pub async fn add_worktree_from(
-        &self,
-        path: &Path,
-        branch: &str,
-        base: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        branches::add_worktree_from(self, path, branch, base, cancel).await
-    }
-
-    /// Delete a local branch that is not checked out in any worktree.
-    ///
-    /// # Errors
-    /// Returns an error when the branch is checked out or deletion fails.
-    pub async fn discard_branch(
-        &self,
-        branch: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        branches::discard_branch(self, branch, cancel).await
-    }
-
-    /// Remove another worktree of this repository, refusing local changes
-    /// unless `mode` discards them.
-    ///
-    /// # Errors
-    /// Returns an error when `path` is not a linked worktree of this
-    /// repository, has changes, or cannot be removed.
-    pub async fn remove_worktree_with(
-        &self,
-        path: impl AsRef<Path>,
-        mode: WorktreeRemoval,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        branches::remove_worktree_with(self, path.as_ref(), mode, cancel).await
-    }
-
-    /// Fails on staged, unstaged, or untracked changes, unresolved conflicts,
-    /// or an in-progress merge, rebase, cherry-pick, revert, or bisect.
-    ///
-    /// # Errors
-    /// Returns an error when the checkout is not clean.
-    pub async fn require_clean(&self, cancel: &CancellationToken) -> Result<(), Error> {
-        require_clean(self, cancel).await
-    }
-
-    /// Watch the checkout and Git metadata, coalescing events for `debounce`.
-    ///
-    /// # Errors
-    /// Returns an error if the filesystem watcher cannot be created.
-    pub async fn watch(
-        &self,
-        debounce: std::time::Duration,
-        cancel: &CancellationToken,
-    ) -> Result<StatusWatch, Error> {
-        watch::watch(self, debounce, cancel).await
-    }
-
-    fn open_path(&self) -> &Path {
-        self.identity
-            .checkout
-            .as_deref()
-            .unwrap_or(&self.identity.git_dir)
-    }
-
-    fn checkout_path(&self) -> Result<&Path, Error> {
-        self.identity.checkout.as_deref().ok_or(Error::Bare)
-    }
-}
-
-const OPERATIONS: [&str; 7] = [
-    "MERGE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "rebase-merge",
-    "rebase-apply",
-    "BISECT_LOG",
-    "sequencer",
-];
-
-async fn require_clean(repo: &Repository, cancel: &CancellationToken) -> Result<(), Error> {
-    for operation in OPERATIONS {
-        if tokio::fs::try_exists(repo.identity.git_dir.join(operation)).await? {
-            return Err(Error::Conflicted);
-        }
-    }
-    let mut command = command(repo.open_path());
-    command.args([
-        "status",
-        "--porcelain=v2",
-        "-z",
-        "--untracked-files=normal",
-        "--no-renames",
-    ]);
-    let output = run(command, cancel).await?;
-    let mut conflicted = false;
-    let mut dirty = false;
-    for entry in output.split(|byte| *byte == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        if entry.starts_with(b"u ") {
-            conflicted = true;
-        } else {
-            dirty = true;
-        }
-    }
-    if conflicted {
-        Err(Error::Conflicted)
-    } else if dirty {
-        Err(Error::Dirty)
-    } else {
-        Ok(())
-    }
 }
 
 fn command(dir: &Path) -> Command {

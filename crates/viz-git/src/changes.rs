@@ -104,6 +104,30 @@ enum Stage {
     Worktree,
 }
 
+#[derive(Debug)]
+struct FileLimit {
+    remaining: usize,
+    cut: bool,
+}
+
+impl FileLimit {
+    const fn new() -> Self {
+        Self {
+            remaining: MAX_FILES,
+            cut: false,
+        }
+    }
+
+    const fn take(&mut self) -> bool {
+        if self.remaining == 0 {
+            self.cut = true;
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
 impl Repository {
     /// Staged and unstaged changes within `max_bytes` of encoded paths and
     /// metadata.
@@ -124,79 +148,30 @@ impl Repository {
                 ..Changes::default()
             });
         }
-        let root = self.checkout_path()?;
         let status = read_status(self, cancel).await?;
-        let conflicts = status
-            .conflicts
-            .iter()
-            .map(|conflict| conflict.path.clone())
-            .collect();
+        let conflicts = conflict_paths(&status);
         let (staged_raw, mut staged_patches) =
             tracked(self, Stage::Index, &conflicts, MAX_SUMMARY_BYTES, cancel).await?;
-        let (unstaged_raw, mut unstaged_patches) = tracked(
-            self,
-            Stage::Worktree,
-            &conflicts,
-            MAX_SUMMARY_BYTES,
-            cancel,
+        let (unstaged_raw, mut unstaged_patches) =
+            tracked(self, Stage::Worktree, &conflicts, MAX_SUMMARY_BYTES, cancel).await?;
+        let mut budget = Budget::new(max_bytes);
+        let mut limit = FileLimit::new();
+        let mut staged =
+            collect_tracked_changes(staged_raw, &mut staged_patches, &mut budget, &mut limit);
+        let mut unstaged =
+            collect_tracked_changes(unstaged_raw, &mut unstaged_patches, &mut budget, &mut limit);
+        collect_status_changes(
+            self.checkout_path()?,
+            status,
+            &mut budget,
+            &mut limit,
+            &mut unstaged,
         )
         .await?;
-
-        let mut budget = Budget::new(max_bytes);
-        let mut incomplete = staged_patches.truncated || unstaged_patches.truncated;
-        let mut files = MAX_FILES;
-        let mut staged = Vec::new();
-        for raw in staged_raw {
-            if files == 0 {
-                incomplete = true;
-                break;
-            }
-            files -= 1;
-            let file = attach(raw, &mut staged_patches, &mut incomplete).file;
-            if !push_changed(file, &mut budget, &mut staged) {
-                incomplete = true;
-                break;
-            }
-        }
-        let mut unstaged = Vec::new();
-        for raw in unstaged_raw {
-            if files == 0 {
-                incomplete = true;
-                break;
-            }
-            files -= 1;
-            let file = attach(raw, &mut unstaged_patches, &mut incomplete).file;
-            if !push_changed(file, &mut budget, &mut unstaged) {
-                incomplete = true;
-                break;
-            }
-        }
-        for conflict in status.conflicts {
-            if files == 0 {
-                incomplete = true;
-                break;
-            }
-            files -= 1;
-            if !push_changed(conflict.into_changed(), &mut budget, &mut unstaged) {
-                incomplete = true;
-                break;
-            }
-        }
-        for entry in status.untracked {
-            if files == 0 {
-                incomplete = true;
-                break;
-            }
-            files -= 1;
-            if !push_untracked_change(root, entry, &mut budget, &mut unstaged, &mut incomplete)
-                .await?
-            {
-                break;
-            }
-        }
+        let incomplete = staged_patches.truncated || unstaged_patches.truncated || limit.cut;
         sort_changes(&mut staged);
         sort_changes(&mut unstaged);
-        let stats = staged
+        let line_stats = staged
             .iter()
             .chain(&unstaged)
             .filter_map(|file| file.stats)
@@ -208,7 +183,7 @@ impl Repository {
         Ok(Changes {
             staged,
             unstaged,
-            stats,
+            stats: line_stats,
             incomplete,
         })
     }
@@ -218,11 +193,7 @@ impl Repository {
     ///
     /// # Errors
     /// Returns an error when Git cannot report status or diffs.
-    pub async fn diff(
-        &self,
-        max_bytes: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Diff, Error> {
+    pub async fn diff(&self, max_bytes: usize, cancel: &CancellationToken) -> Result<Diff, Error> {
         if self.identity.checkout.is_none() {
             return Ok(Diff::default());
         }
@@ -232,65 +203,27 @@ impl Repository {
                 ..Diff::default()
             });
         }
-        let root = self.checkout_path()?;
         let status = read_status(self, cancel).await?;
-        let conflicts = status
-            .conflicts
-            .iter()
-            .map(|conflict| conflict.path.clone())
-            .collect();
+        let conflicts = conflict_paths(&status);
         let (staged_raw, mut staged_patches) =
             tracked(self, Stage::Index, &conflicts, max_bytes, cancel).await?;
         let (unstaged_raw, mut unstaged_patches) =
             tracked(self, Stage::Worktree, &conflicts, max_bytes, cancel).await?;
-
         let mut budget = Budget::new(max_bytes);
-        let mut truncated = staged_patches.truncated || unstaged_patches.truncated;
-        let mut files = MAX_FILES;
-        let mut staged = Vec::new();
-        for raw in staged_raw {
-            if files == 0 {
-                truncated = true;
-                break;
-            }
-            files -= 1;
-            let entry = attach(raw, &mut staged_patches, &mut truncated);
-            if !push_diff(entry, &mut budget, &mut staged, &mut truncated) {
-                break;
-            }
-        }
-        let mut unstaged = Vec::new();
-        for raw in unstaged_raw {
-            if files == 0 {
-                truncated = true;
-                break;
-            }
-            files -= 1;
-            let entry = attach(raw, &mut unstaged_patches, &mut truncated);
-            if !push_diff(entry, &mut budget, &mut unstaged, &mut truncated) {
-                break;
-            }
-        }
-        for conflict in status.conflicts {
-            if files == 0 {
-                truncated = true;
-                break;
-            }
-            files -= 1;
-            if !push_diff(conflict.into_diff(), &mut budget, &mut unstaged, &mut truncated) {
-                break;
-            }
-        }
-        for entry in status.untracked {
-            if files == 0 {
-                truncated = true;
-                break;
-            }
-            files -= 1;
-            if !push_untracked_diff(root, entry, &mut budget, &mut unstaged, &mut truncated).await? {
-                break;
-            }
-        }
+        let mut limit = FileLimit::new();
+        let mut staged =
+            collect_tracked_diffs(staged_raw, &mut staged_patches, &mut budget, &mut limit);
+        let mut unstaged =
+            collect_tracked_diffs(unstaged_raw, &mut unstaged_patches, &mut budget, &mut limit);
+        collect_status_diffs(
+            self.checkout_path()?,
+            status,
+            &mut budget,
+            &mut limit,
+            &mut unstaged,
+        )
+        .await?;
+        let truncated = staged_patches.truncated || unstaged_patches.truncated || limit.cut;
         sort_diffs(&mut staged);
         sort_diffs(&mut unstaged);
         Ok(Diff {
@@ -299,6 +232,106 @@ impl Repository {
             truncated,
         })
     }
+}
+
+fn conflict_paths(status: &Status) -> HashSet<PathBuf> {
+    status
+        .conflicts
+        .iter()
+        .map(|conflict| conflict.path.clone())
+        .collect()
+}
+
+fn collect_tracked_changes(
+    raw: Vec<RawFile>,
+    patches: &mut Patches,
+    budget: &mut Budget,
+    limit: &mut FileLimit,
+) -> Vec<ChangedFile> {
+    let mut out = Vec::new();
+    for file in raw {
+        if !limit.take() {
+            break;
+        }
+        let file = attach(file, patches, &mut limit.cut).file;
+        if !push_changed(file, budget, &mut out) {
+            limit.cut = true;
+            break;
+        }
+    }
+    out
+}
+
+async fn collect_status_changes(
+    root: &Path,
+    status: Status,
+    budget: &mut Budget,
+    limit: &mut FileLimit,
+    out: &mut Vec<ChangedFile>,
+) -> Result<(), Error> {
+    for conflict in status.conflicts {
+        if !limit.take() {
+            break;
+        }
+        if !push_changed(conflict.into_changed(), budget, out) {
+            limit.cut = true;
+            break;
+        }
+    }
+    for entry in status.untracked {
+        if !limit.take() {
+            break;
+        }
+        if !push_untracked_change(root, entry, budget, out, &mut limit.cut).await? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn collect_tracked_diffs(
+    raw: Vec<RawFile>,
+    patches: &mut Patches,
+    budget: &mut Budget,
+    limit: &mut FileLimit,
+) -> Vec<FileDiff> {
+    let mut out = Vec::new();
+    for raw in raw {
+        if !limit.take() {
+            break;
+        }
+        let entry = attach(raw, patches, &mut limit.cut);
+        if !push_diff(entry, budget, &mut out, &mut limit.cut) {
+            break;
+        }
+    }
+    out
+}
+
+async fn collect_status_diffs(
+    root: &Path,
+    status: Status,
+    budget: &mut Budget,
+    limit: &mut FileLimit,
+    out: &mut Vec<FileDiff>,
+) -> Result<(), Error> {
+    for conflict in status.conflicts {
+        if !limit.take() {
+            break;
+        }
+        if !push_diff(conflict.into_diff(), budget, out, &mut limit.cut) {
+            break;
+        }
+    }
+    for entry in status.untracked {
+        if !limit.take() {
+            break;
+        }
+        if !push_untracked_diff(root, entry, budget, out, &mut limit.cut).await? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -358,9 +391,7 @@ fn parse_status(output: &[u8]) -> Result<Status, Error> {
     let mut status = Status::default();
     for record in output.split(|byte| *byte == 0) {
         if let Some(rest) = record.strip_prefix(b"u ") {
-            let fields = rest
-                .splitn(10, |byte| *byte == b' ')
-                .collect::<Vec<_>>();
+            let fields = rest.splitn(10, |byte| *byte == b' ').collect::<Vec<_>>();
             if fields.len() != 10 {
                 return Err(Error::Invalid("git status output"));
             }
@@ -370,10 +401,9 @@ fn parse_status(output: &[u8]) -> Result<Status, Error> {
                 path: bytes_path(fields[9]),
             });
         } else if let Some(path) = record.strip_prefix(b"? ") {
-            let (path, directory) = match path.strip_suffix(b"/") {
-                Some(path) => (path, true),
-                None => (path, false),
-            };
+            let (path, directory) = path
+                .strip_suffix(b"/")
+                .map_or((path, false), |path| (path, true));
             status.untracked.push(UntrackedEntry {
                 path: bytes_path(path),
                 directory,
@@ -447,35 +477,16 @@ fn parse_raw(output: &[u8], conflicts: &HashSet<PathBuf>) -> Result<Vec<RawFile>
         if meta.is_empty() {
             continue;
         }
-        let Some(meta) = meta.strip_prefix(b":") else {
-            return Err(Error::Invalid("git diff --raw output"));
-        };
-        let mut parts = meta.splitn(5, |byte| *byte == b' ');
-        let old_mode = parts.next().ok_or(Error::Invalid("git diff --raw output"))?;
-        let new_mode = parts.next().ok_or(Error::Invalid("git diff --raw output"))?;
-        parts.next().ok_or(Error::Invalid("git diff --raw output"))?;
-        parts.next().ok_or(Error::Invalid("git diff --raw output"))?;
-        let status = parts.next().ok_or(Error::Invalid("git diff --raw output"))?;
-        let letter = *status
-            .first()
-            .ok_or(Error::Invalid("git diff --raw output"))?;
+        let meta = raw_meta(meta)?;
         let first = fields
             .next()
             .ok_or(Error::Invalid("git diff --raw output"))?;
-        let (old_path, new_path) = match letter {
-            b'A' => (None, Some(bytes_path(first))),
-            b'D' => (Some(bytes_path(first)), None),
-            b'R' | b'C' => {
-                let second = fields
-                    .next()
-                    .ok_or(Error::Invalid("git diff --raw output"))?;
-                (Some(bytes_path(first)), Some(bytes_path(second)))
-            }
-            b'U' => continue,
-            _ => {
-                let path = bytes_path(first);
-                (Some(path.clone()), Some(path))
-            }
+        let Some(RawPaths {
+            old: old_path,
+            new: new_path,
+        }) = raw_paths(meta.letter, first, &mut fields)?
+        else {
+            continue;
         };
         if old_path
             .as_ref()
@@ -486,7 +497,7 @@ fn parse_raw(output: &[u8], conflicts: &HashSet<PathBuf>) -> Result<Vec<RawFile>
         {
             continue;
         }
-        let kind = match letter {
+        let kind = match meta.letter {
             b'A' => FileKind::Added,
             b'D' => FileKind::Deleted,
             b'M' => FileKind::Modified,
@@ -498,13 +509,88 @@ fn parse_raw(output: &[u8], conflicts: &HashSet<PathBuf>) -> Result<Vec<RawFile>
         files.push(RawFile {
             old_path,
             new_path,
-            old_mode: mode(old_mode)?,
-            new_mode: mode(new_mode)?,
+            old_mode: mode(meta.old_mode)?,
+            new_mode: mode(meta.new_mode)?,
             kind,
-            sections: usize::from(letter == b'T') + 1,
+            sections: usize::from(meta.letter == b'T') + 1,
         });
     }
     Ok(files)
+}
+
+struct RawMeta<'a> {
+    old_mode: &'a [u8],
+    new_mode: &'a [u8],
+    letter: u8,
+}
+
+fn raw_meta(meta: &[u8]) -> Result<RawMeta<'_>, Error> {
+    let Some(meta) = meta.strip_prefix(b":") else {
+        return Err(Error::Invalid("git diff --raw output"));
+    };
+    let mut parts = meta.splitn(5, |byte| *byte == b' ');
+    let old_mode = parts
+        .next()
+        .ok_or(Error::Invalid("git diff --raw output"))?;
+    let new_mode = parts
+        .next()
+        .ok_or(Error::Invalid("git diff --raw output"))?;
+    parts
+        .next()
+        .ok_or(Error::Invalid("git diff --raw output"))?;
+    parts
+        .next()
+        .ok_or(Error::Invalid("git diff --raw output"))?;
+    let status = parts
+        .next()
+        .ok_or(Error::Invalid("git diff --raw output"))?;
+    let letter = *status
+        .first()
+        .ok_or(Error::Invalid("git diff --raw output"))?;
+    Ok(RawMeta {
+        old_mode,
+        new_mode,
+        letter,
+    })
+}
+
+struct RawPaths {
+    old: Option<PathBuf>,
+    new: Option<PathBuf>,
+}
+
+fn raw_paths<'a>(
+    letter: u8,
+    first: &'a [u8],
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<RawPaths>, Error> {
+    Ok(match letter {
+        b'A' => Some(RawPaths {
+            old: None,
+            new: Some(bytes_path(first)),
+        }),
+        b'D' => Some(RawPaths {
+            old: Some(bytes_path(first)),
+            new: None,
+        }),
+        b'R' | b'C' => {
+            let second = fields
+                .next()
+                .ok_or(Error::Invalid("git diff --raw output"))?;
+            Some(RawPaths {
+                old: Some(bytes_path(first)),
+                new: Some(bytes_path(second)),
+            })
+        }
+        b'U' => None,
+        _ => {
+            let path = bytes_path(first);
+            Some(RawPaths {
+                old: Some(path.clone()),
+                new: Some(path),
+            })
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -684,7 +770,7 @@ fn attach(raw: RawFile, patches: &mut Patches, incomplete: &mut bool) -> FileDif
     }
 }
 
-fn is_commit(mode: Option<u16>) -> bool {
+const fn is_commit(mode: Option<u16>) -> bool {
     matches!(mode, Some(mode) if mode & 0o170_000 == 0o160_000)
 }
 
@@ -704,8 +790,12 @@ fn mode(bytes: &[u8]) -> Result<Option<u16>, Error> {
     if bytes == b"000000" {
         return Ok(None);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid("git file mode"))?;
-    let mode = u16::from_str_radix(text, 8).map_err(|_| Error::Invalid("git file mode"))?;
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(Error::Invalid("git file mode"));
+    };
+    let Ok(mode) = u16::from_str_radix(text, 8) else {
+        return Err(Error::Invalid("git file mode"));
+    };
     Ok(Some(mode))
 }
 
@@ -719,7 +809,7 @@ impl Budget {
         Self { remaining }
     }
 
-    fn charge(&mut self, cost: usize) -> bool {
+    const fn charge(&mut self, cost: usize) -> bool {
         if cost > self.remaining {
             return false;
         }
