@@ -140,12 +140,22 @@ pub(super) async fn create(
     let cwd = match prepared {
         Ok(cwd) => cwd,
         Err(error) => {
-            if repo
-                .remove_worktree_with(&path, WorktreeRemoval::Clean, &cancel)
+            if let Err(rollback) = repo
+                .remove_worktree_with(&path, WorktreeRemoval::Discard, &cancel)
                 .await
-                .is_ok()
             {
-                let _ = repo.discard_branch(&branch, &cancel).await;
+                tracing::warn!(
+                    path = %path.display(),
+                    error = &rollback as &dyn std::error::Error,
+                    "discarding a failed worktree"
+                );
+            }
+            if let Err(rollback) = repo.discard_branch(&branch, &cancel).await {
+                tracing::warn!(
+                    %branch,
+                    error = &rollback as &dyn std::error::Error,
+                    "discarding a failed worktree's branch"
+                );
             }
             return Err(error);
         }
@@ -255,16 +265,33 @@ pub(super) async fn discard(root: &Path, source: &Path, placement: &Placement) {
     let (Some(path), Some(branch)) = (&placement.checkout.worktree, &placement.created) else {
         return;
     };
-    let result = async {
-        let cancel = CancellationToken::new();
-        let repo = discover(source, &cancel).await?;
-        remove(root, path, true).await?;
-        repo.discard_branch(branch, &cancel).await?;
-        Ok::<_, Error>(())
+    let cancel = CancellationToken::new();
+    let repo = discover(source, &cancel).await;
+    // The branch can be discarded independently: a worktree removal can fail
+    // while the branch's own checkout is already gone, and a branch deletion
+    // can fail while the worktree directory still needs to go.
+    if let Err(error) = remove(root, path, true).await {
+        tracing::warn!(
+            %path,
+            error = &error as &dyn std::error::Error,
+            "removing a worktree while rolling back"
+        );
     }
-    .await;
-    if let Err(error) = result {
-        tracing::warn!(%path, error = &error as &dyn std::error::Error, "rolling back worktree");
+    match repo {
+        Ok(repo) => {
+            if let Err(error) = repo.discard_branch(branch, &cancel).await {
+                tracing::warn!(
+                    %branch,
+                    error = &error as &dyn std::error::Error,
+                    "discarding a branch while rolling back"
+                );
+            }
+        }
+        Err(error) => tracing::warn!(
+            %path,
+            error = &error as &dyn std::error::Error,
+            "discovering a checked-out repository while rolling back"
+        ),
     }
 }
 
