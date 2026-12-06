@@ -1,43 +1,43 @@
-//! The TUI's state and its response to input and server changes.
-//!
-//! The app never performs I/O. It records [`Effect`]s, which the run loop
-//! executes against the client and answers with [`Outcome`]s, and it keeps the
-//! current thread's full transcript in memory for whole-document rendering.
-
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
+use tokio::sync::mpsc;
 use viz_client::{
+    Client, Error, LiveConnection, SessionEvent, SessionHandle,
     core::{
-        Change, DraftAttachment, DraftData, Submission, SubmissionOutcome, codec, fingerprint,
-        submission_id,
+        Change, DraftAttachment, DraftData, Submission, SubmissionOutcome, ThreadWatch, Ticket,
+        WatchPhase, codec, fingerprint, submission_id,
     },
+    placement,
     protocol::{
-        AnswerRequest, CancelChild, ConfigureThread, DeleteThread, EntryData, EntryId, EntryPage,
-        Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff, GitStatus, Harness,
-        HarnessRequestId, HarnessSession, IdempotencyKey, ImportSession, Launched, MoveThread,
-        Moved, OptionValue, PromptAttachment, PromptRef, QueuedInput, RemoveWorktree, RequestBody,
-        RequestBodyView, RequestState, RunId, RunRequest, SearchHit, SendInput, ThreadChange,
-        ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread, UpdateThread, UsageCost,
-        Worktree, WorktreeTarget, limits,
+        EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch,
+        FormValue, GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey,
+        ImportSession, Launched, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
+        ListHarnesses, ListWorktrees, Method, OptionValue, PromptAttachment, PromptRef,
+        QueuedInput, RemoveQueuedInput, RemoveWorktree, RequestBody, RequestBodyView, RequestState,
+        RunId, RunRequest, SearchFiles, SearchHit, SearchThreads, SendInput, StopScope, StopThread,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree,
+        WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
 };
 use viz_transcript::present;
 
-mod agents;
-mod command;
-mod draft;
-mod options;
-mod queue;
-mod requests;
+pub mod agents;
+pub mod command;
+pub mod draft;
+pub mod options;
+pub mod queue;
+pub mod requests;
 
-use self::options::{ImportBrowser, ResumeView};
+use options::{ImportBrowser, ResumeView};
+
 pub use self::{
     agents::{Agent, Standing},
     draft::DraftOutcome,
@@ -46,7 +46,7 @@ pub use self::{
 use super::{
     attachments::{self, ClipboardContent},
     commands,
-    completion::{self, Action, Completion},
+    completion::{self, Action as CompletionAction, Completion},
     editor::{Editor, Trigger},
     osc,
     picker::Picker,
@@ -54,147 +54,55 @@ use super::{
     transcript::{Ingested, Transcript},
 };
 
-/// The thread picker's title.
-const THREADS: &str = "Threads";
-/// How long the first Ctrl+C waits for a second one.
+pub const THREADS: &str = "Threads";
 const QUIT_WINDOW: Duration = Duration::from_secs(1);
-/// File matches offered for an `@` mention.
 pub const FILE_LIMIT: u16 = 12;
 
-/// Where the TUI runs and what it may assume about the server.
 #[derive(Debug, Clone)]
 pub struct Context {
-    /// Whether the server shares this machine, so its paths are local.
     pub same_host: bool,
-    /// This machine's host name, for working-directory reports.
-    pub hostname: String,
     pub environment: String,
     pub cwd: PathBuf,
 }
 
 pub use viz_client::placement::LaunchSettings as Settings;
 
-/// Work for the run loop.
-#[derive(Debug)]
-pub enum Effect {
-    /// Watch a thread and its checkout.
-    Watch(ThreadId),
-    Unwatch,
-    Job(Job),
-    /// Save a submitted prompt to the history file.
-    Remember(String),
-    /// Edit this text in the user's editor, suspending the TUI.
-    Edit(String),
-    /// Read an image, file list, or text from the clipboard (local or OSC
-    /// 5522).
-    PasteClipboard,
-    /// Switch the live connection to another environment.
-    SwitchEnvironment(String),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    None,
     Quit,
+    Edit(String),
+    PasteClipboard,
 }
 
-/// A prompt on its way to the server.
 #[derive(Debug)]
-struct Submitted {
-    /// The thread it was sent to; `None` for a launch.
+pub struct Submitted {
     thread: Option<ThreadId>,
     draft: DraftData,
     attachments: Vec<DraftAttachment>,
     fingerprint: [u8; 32],
 }
 
-/// A request the run loop sends on the app's behalf.
 #[derive(Debug)]
-pub enum Job {
-    /// Stages `attachments` and submits a prompt once under `id`.
-    Submit {
-        id: IdempotencyKey,
-        submission: Submission,
-        attachments: Vec<DraftAttachment>,
-    },
-    Stop(ThreadId),
-    /// Takes a queued input out of the queue, back into the editor when
-    /// `edit` is set.
-    Unqueue {
-        thread: ThreadId,
-        run: RunId,
-        edit: bool,
-    },
-    Answer(AnswerRequest),
-    /// Fetches a projected question body over the content plane.
-    RequestBody {
-        thread: ThreadId,
-        request: HarnessRequestId,
-    },
-    Configure(ConfigureThread),
-    Retitle(UpdateThread),
-    /// Lists harnesses; `generation` orders it against model probes.
-    Harnesses {
-        generation: u64,
-    },
-    /// Learns `model`'s options; `generation` orders it against lists.
-    HarnessOptions {
-        generation: u64,
-        harness: String,
-        model: String,
-    },
-    Environments,
-    Files {
-        root: FileRoot,
-        query: String,
-        generation: u64,
-    },
-    Resume(viz_client::protocol::SendInput),
-    Triage(TriageThread),
-    Delete(DeleteThread),
-    Move(MoveThread),
-    Worktrees {
-        project: String,
-    },
-    Branches {
-        project: String,
-    },
-    RemoveWorktree(RemoveWorktree),
-    HarnessSessions {
-        harness: String,
-        project: Option<String>,
-        cursor: Option<String>,
-    },
-    ImportSession(ImportSession),
-    Search(String),
-    CancelChild(CancelChild),
-    /// Fetches the checkout's patches for `/diff`.
-    Diff(ThreadId),
-    ReadDraft(viz_client::protocol::DraftId),
-    WriteDraft(viz_client::core::DraftWrite),
-    /// Fetches the page of history before `before`.
-    History {
-        thread: ThreadId,
-        before: EntryId,
-    },
-    /// Fetches the full content of an entry trimmed on the control channel.
-    Hydrate {
-        thread: ThreadId,
-        entry: EntryId,
-    },
-}
-
-/// A finished [`Job`].
-#[derive(Debug)]
-pub enum Outcome {
-    /// How the submission under `id` ended.
+pub enum Update {
     Submitted {
         id: IdempotencyKey,
         outcome: SubmissionOutcome,
     },
     Imported(Launched),
-    /// The server's harness list, answering the request issued as
-    /// `generation`.
+    History {
+        thread: ThreadId,
+        before: EntryId,
+        page: EntryPage,
+    },
+    Diff {
+        thread: ThreadId,
+        diff: GitDiff,
+    },
     Harnesses {
         generation: u64,
         harnesses: Vec<Harness>,
     },
-    /// The server's entry for a probed harness, answering `generation`.
     HarnessOptions {
         generation: u64,
         harness: Harness,
@@ -204,25 +112,20 @@ pub enum Outcome {
         generation: u64,
         files: Vec<FileSearchMatch>,
     },
-    Moved(Moved),
     Unqueued {
         thread: ThreadId,
         input: QueuedInput,
         edit: bool,
     },
+    RequestBody {
+        thread: ThreadId,
+        request: HarnessRequestId,
+        body: Result<RequestBody, String>,
+    },
     Hydrated {
         thread: ThreadId,
         entry: EntryId,
         data: Result<(u64, Box<EntryData>), String>,
-    },
-    History {
-        thread: ThreadId,
-        before: EntryId,
-        page: EntryPage,
-    },
-    Diff {
-        thread: ThreadId,
-        diff: GitDiff,
     },
     Worktrees(Vec<Worktree>),
     Branches {
@@ -235,23 +138,12 @@ pub enum Outcome {
     WorktreeDirty {
         path: String,
     },
-    HarnessSessions {
-        harness: String,
-        supported: bool,
-        sessions: Vec<HarnessSession>,
-        next: Option<String>,
-        append: bool,
-    },
+    HarnessSessions(options::ImportPage),
     Search {
         query: String,
         hits: Vec<SearchHit>,
     },
-    Draft(draft::DraftOutcome),
-    RequestBody {
-        thread: ThreadId,
-        request: HarnessRequestId,
-        body: Result<RequestBody, String>,
-    },
+    Draft(DraftOutcome),
     Done,
     Failed {
         action: &'static str,
@@ -259,22 +151,17 @@ pub enum Outcome {
     },
 }
 
-/// A modal list replacing the editor.
 pub type Pick = Picker<Choice>;
 
-/// What a picker row selects.
 #[derive(Debug, Clone)]
 pub enum Choice {
     Thread(ThreadId),
-    /// A value for a harness option.
     Option {
         id: String,
         category: Option<String>,
         value: OptionValue,
     },
-    /// An option to choose a value for.
     Setting(String),
-    /// A harness and optional model for new threads.
     HarnessModel {
         harness: String,
         model: Option<String>,
@@ -290,23 +177,14 @@ pub enum Choice {
         force: bool,
     },
     ImportHarness(String),
-    ImportSession {
-        harness: String,
-        session: String,
-        project: Option<String>,
-        title: Option<String>,
-        existing: Option<ThreadId>,
-    },
+    ImportSession(options::ImportChoice),
     MoreSessions {
         harness: String,
         project: Option<String>,
         cursor: String,
     },
     Environment(String),
-    /// Removes one attachment by index, or all when `None`.
     Detach(Option<usize>),
-    /// Takes a queued input out of the queue, back into the editor when
-    /// `edit` is set.
     Unqueue {
         run: RunId,
         edit: bool,
@@ -317,23 +195,48 @@ pub enum Choice {
     Cancel,
 }
 
-/// Progress through answering the first pending request.
 #[derive(Debug)]
 pub struct Answering {
     pub request: HarnessRequestId,
-    /// The complete question this form answers. A deferred preview never
-    /// becomes an editor.
     pub body: RequestBody,
     pub selected: usize,
-    /// The question field being answered.
     pub field: usize,
-    /// Choices toggled for a multi-select field.
     pub chosen: Vec<String>,
     pub values: BTreeMap<String, FormValue>,
     pub error: Option<String>,
 }
 
-#[derive(Debug)]
+enum PickUpdate {
+    Worktrees(Vec<Worktree>),
+    Branches {
+        branches: Vec<GitBranch>,
+        default: Option<String>,
+    },
+    Dirty(String),
+    Sessions(options::ImportPage),
+    Search {
+        query: String,
+        hits: Vec<SearchHit>,
+    },
+}
+
+pub struct Connect {
+    pub session: viz_client::core::SessionId,
+    pub environments: Vec<Environment>,
+    pub harnesses: Vec<Harness>,
+    pub workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
+    pub watched: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+}
+
+struct Connection {
+    session: viz_client::core::SessionId,
+    same_host: bool,
+    environments: Vec<Environment>,
+    harnesses: Vec<Harness>,
+    workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
+    thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+}
+
 pub struct App {
     pub ctx: Context,
     pub settings: Settings,
@@ -347,64 +250,62 @@ pub struct App {
     pub pick: Option<Pick>,
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
-    loading_request: Option<HarnessRequestId>,
+    pub loading_request: Option<HarnessRequestId>,
     pub options: render::Options,
-    /// Files or images queued to upload and attach to the next prompt.
     pub attachments: Vec<DraftAttachment>,
-    /// Active filter tab in `/resume`.
-    resume_view: ResumeView,
-    /// Active harness filter tab in the unified Harness & Model picker.
-    model_tab: usize,
-    /// Paginated session import state.
-    import: ImportBrowser,
-    /// The watched checkout's status.
+    pub resume_view: ResumeView,
+    pub model_tab: usize,
+    pub import: ImportBrowser,
     pub git: Option<GitStatus>,
-    files_generation: u64,
-    /// Issues harness list and model probe requests in order.
-    harness_generation: u64,
-    /// The request whose harness list `harnesses` holds. A probe issued
-    /// before it is older than that list and must not replace its entry.
-    harnesses_listed: u64,
-    /// Bumped when `state.cwd` changes, invalidating cached tool headers.
-    pub cwd_generation: u64,
-    /// Force a clear and full redraw on the next frame (e.g., thread switch).
-    pub reset_screen: bool,
-    /// Position-independent sequences for the next frame.
+    pub files_generation: u64,
+    pub harness_generation: u64,
+    pub harnesses_listed: u64,
+    pub screen: Screen,
     pub control: Vec<String>,
-    effects: Vec<Effect>,
-    /// A launch is in flight.
     pub launching: bool,
-    /// Prompts on their way to the server, kept to put back in the editor
-    /// when one fails.
-    submissions: HashMap<IdempotencyKey, Submitted>,
-    /// The key of a submission whose outcome is unknown, reused when the
-    /// same prompt is submitted again so the server runs it once.
-    retry: Option<(IdempotencyKey, [u8; 32])>,
-    /// The submitted prompt, shown until its entry arrives.
+    pub submissions: HashMap<IdempotencyKey, Submitted>,
+    pub retry: Option<(IdempotencyKey, [u8; 32])>,
     pub pending_prompt: Option<String>,
-    quit_armed: Option<Instant>,
+    pub quit_armed: Option<Instant>,
     pub focused: bool,
-    /// A finished or failed turn the user has not acted on.
-    unseen: Option<osc::State>,
-    reported: Option<osc::Status>,
-    reported_agents: BTreeMap<String, osc::State>,
-    reported_title: Option<String>,
-    reported_cwd: Option<String>,
-    /// Why the connection is down, while it is.
     pub offline: Option<String>,
     pub run_started: Option<Instant>,
     pub frame: usize,
-    last_answer: Option<String>,
+    pub last_answer: Option<String>,
     pub cost: Option<UsageCost>,
-    /// A short message in the footer, until it expires.
     pub notice: Option<(String, Instant)>,
-    /// The prompt's text column, for mapping the editor to the screen.
     pub editor_width: u16,
-    draft: draft::DraftState,
+    pub draft: draft::DraftState,
+    pub handle: SessionHandle,
+    pub session: Option<viz_client::core::SessionId>,
+    pub watch: WatchPhase,
+    pub tickets: Ticket,
+    pub updates: mpsc::UnboundedSender<(viz_client::core::SessionId, Update)>,
+    pub quit: Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Screen {
+    #[default]
+    Keep,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quit {
+    #[default]
+    Running,
+    Quit,
 }
 
 impl App {
-    pub fn new(ctx: Context, settings: Settings) -> Self {
+    pub fn new(
+        ctx: Context,
+        settings: Settings,
+        handle: SessionHandle,
+        updates: mpsc::UnboundedSender<(viz_client::core::SessionId, Update)>,
+    ) -> Self {
+        let session = handle.live().map(|live| live.session);
         Self {
             ctx,
             settings,
@@ -431,22 +332,14 @@ impl App {
             files_generation: 0,
             harness_generation: 0,
             harnesses_listed: 0,
-            cwd_generation: 0,
-            reset_screen: false,
-            draft: draft::DraftState::default(),
+            screen: Screen::Keep,
             control: Vec::new(),
-            effects: Vec::new(),
             launching: false,
             submissions: HashMap::new(),
             retry: None,
             pending_prompt: None,
             quit_armed: None,
             focused: true,
-            unseen: None,
-            reported: None,
-            reported_agents: BTreeMap::new(),
-            reported_title: None,
-            reported_cwd: None,
             offline: None,
             run_started: None,
             frame: 0,
@@ -454,16 +347,21 @@ impl App {
             cost: None,
             notice: None,
             editor_width: 80,
+            draft: draft::DraftState::default(),
+            handle,
+            session,
+            watch: WatchPhase::Closed,
+            tickets: Ticket::default(),
+            updates,
+            quit: Quit::Running,
         }
     }
 
-    pub fn take_effects(&mut self) -> Vec<Effect> {
-        std::mem::take(&mut self.effects)
-    }
-
-    /// Whether the spinner and elapsed time need regular frames.
     pub fn animating(&self) -> bool {
-        self.working() || self.launching || self.offline.is_some() || self.active_agents() > 0
+        self.working()
+            || self.launching
+            || self.offline.is_some()
+            || agents::active_agents(self) > 0
     }
 
     pub fn working(&self) -> bool {
@@ -483,7 +381,6 @@ impl App {
             .or(self.settings.title.as_deref())
     }
 
-    /// The first unanswered request of the current thread.
     pub fn request(&self) -> Option<&RunRequest> {
         self.state
             .as_ref()?
@@ -492,13 +389,11 @@ impl App {
             .find(|request| matches!(request.state, RequestState::Pending))
     }
 
-    /// Whether the current request body is being read over the content plane.
     pub fn request_loading(&self) -> bool {
         self.request()
             .is_some_and(|request| self.loading_request == Some(request.id))
     }
 
-    /// The open thread's harness, or the one a new thread would launch with.
     pub fn harness(&self) -> Option<&Harness> {
         if let Some(state) = &self.state {
             return self
@@ -511,21 +406,14 @@ impl App {
             .project
             .as_deref()
             .and_then(|path| self.workspace.as_ref()?.project(path));
-        viz_client::placement::launch_harness(
-            self.settings.harness.as_deref(),
-            project,
-            &self.harnesses,
-        )
+        placement::launch_harness(self.settings.harness.as_deref(), project, &self.harnesses)
     }
 
-    // ----- Server input -------------------------------------------------
-
-    /// Starts on a thread, or opens the thread picker.
     pub fn open(&mut self, thread: Option<ThreadId>, pick: bool) {
         if let Some(thread) = thread {
             self.switch_to(thread, None);
         } else if pick {
-            self.open_threads();
+            options::open_threads(self);
         }
     }
 
@@ -536,16 +424,20 @@ impl App {
                     snapshot.seq,
                     snapshot.state,
                 ));
-                self.on_directory();
-                if self.pick.as_ref().is_some_and(|pick| pick.title == THREADS) {
-                    self.open_threads();
+                draft::on_directory(self);
+                if self
+                    .pick
+                    .as_ref()
+                    .is_some_and(|picker| picker.title == THREADS)
+                {
+                    options::open_threads(self);
                 }
             }
             Change::Workspace { seq, changes } => {
                 if let Some(workspace) = &mut self.workspace {
                     workspace.apply_batch(seq, changes);
                 }
-                self.on_directory();
+                draft::on_directory(self);
             }
             Change::ThreadSnapshot { thread, state } if Some(thread) == self.thread => {
                 let state = *state;
@@ -554,7 +446,7 @@ impl App {
                         .baseline(state.page, state.state.live.as_ref(), state.resumed);
                 self.set_state(state.state);
                 self.apply_ingested(ingested);
-                self.load_draft(thread);
+                draft::load_draft(self, thread);
             }
             Change::Thread { thread, change } if Some(thread) == self.thread => match change {
                 ThreadChange::Upsert(entries) => {
@@ -568,15 +460,11 @@ impl App {
             Change::ThreadRemoved { thread } if Some(thread) == self.thread => {
                 self.thread = None;
                 self.state = None;
-                self.transcript = crate::transcript::Transcript::default();
+                self.transcript = Transcript::default();
                 self.git = None;
             }
             Change::Git { thread, status } if Some(thread) == self.thread => self.git = status,
-            Change::Harnesses => {
-                let generation = self.next_harness_generation();
-                self.effects
-                    .push(Effect::Job(Job::Harnesses { generation }));
-            }
+            Change::Harnesses => self.reload_harnesses(),
             Change::ThreadSnapshot { .. }
             | Change::Thread { .. }
             | Change::ThreadRemoved { .. }
@@ -584,21 +472,144 @@ impl App {
         }
     }
 
-    /// Resets session state after switching to a different environment.
-    pub fn reset_for_environment(
-        &mut self,
-        environment: &str,
-        same_host: bool,
-        project: Option<String>,
-        register: bool,
-    ) {
+    pub fn session_event(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::Connected {
+                session,
+                hello,
+                same_host,
+                environments,
+                harnesses,
+                workspace,
+                thread,
+            } if self.ctx.environment == hello.environment => {
+                self.connected(Connection {
+                    session,
+                    same_host,
+                    environments,
+                    harnesses,
+                    workspace,
+                    thread,
+                });
+            }
+            SessionEvent::Change {
+                session,
+                generation,
+                change,
+            } if self.session == Some(session) => {
+                if change_applies(&mut self.watch, &change, generation) {
+                    self.on_change(change);
+                }
+            }
+            SessionEvent::WatchThreadFailed {
+                session,
+                thread,
+                generation,
+                error,
+                ..
+            } if self.session == Some(session)
+                && self.watch.fail(ThreadWatch { thread, generation }) =>
+            {
+                self.watch_failed(thread, &error);
+            }
+            SessionEvent::WatchGitFailed { error, .. } => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "couldn't watch the checkout"
+                );
+            }
+            SessionEvent::Disconnected { error, .. } => {
+                self.offline = Some(viz_client::report(&error));
+            }
+            SessionEvent::Fatal(detail) => self.offline = Some(detail),
+            SessionEvent::Endpoint(_)
+            | SessionEvent::Connected { .. }
+            | SessionEvent::Change { .. }
+            | SessionEvent::WatchThreadFailed { .. } => {}
+        }
+    }
+
+    fn connected(&mut self, connection: Connection) {
+        self.session = Some(connection.session);
+        self.offline = None;
+        self.ctx.same_host = connection.same_host;
+        self.watch = connection
+            .thread
+            .as_ref()
+            .map_or(WatchPhase::Closed, |(thread, _)| {
+                WatchPhase::Live(ThreadWatch {
+                    thread: *thread,
+                    generation: Ticket::default(),
+                })
+            });
+        if self.thread.is_none() && self.settings.project.is_none() {
+            let (project, register) = placement::resolve(
+                &connection.workspace.state.projects,
+                &self.ctx.cwd,
+                None,
+                connection.same_host,
+            );
+            self.settings.project = project;
+            self.settings.register = register;
+        }
+        draft::retry_draft_writes(self);
+        self.on_change(Change::WorkspaceSnapshot(connection.workspace));
+        let generation = options::next_harness_generation(self);
+        self.on_harnesses(generation, connection.harnesses);
+        self.on_environments(connection.environments);
+        if let Some((thread, state)) = connection.thread {
+            self.on_change(Change::ThreadSnapshot { thread, state });
+        }
+        if let Some(selected) = self.thread {
+            self.watch_thread(selected);
+        } else if self.watch.latest().is_some() {
+            self.watch = WatchPhase::Closed;
+            self.handle.unwatch_thread();
+        }
+    }
+
+    pub fn begin(&mut self, connect: Connect, resume_latest: bool) {
+        let Connect {
+            session,
+            environments,
+            harnesses,
+            workspace,
+            watched,
+        } = connect;
+        self.session = Some(session);
+        self.on_change(Change::WorkspaceSnapshot(workspace));
+        let generation = options::next_harness_generation(self);
+        self.on_harnesses(generation, harnesses);
+        self.on_environments(environments);
+        if let Some((thread, state)) = watched {
+            self.watch_thread(thread);
+            self.on_change(Change::ThreadSnapshot { thread, state });
+        }
+        if resume_latest && self.thread.is_none() {
+            self.say(Line::styled(
+                "No earlier thread here; starting a new one",
+                theme::dim(),
+            ));
+        }
+    }
+
+    fn watch_failed(&mut self, thread: ThreadId, error: &Error) {
+        let previous = self.watch.live().map(|watch| watch.thread);
+        self.on_failed("open the thread", &viz_client::report(error));
+        if self.thread == Some(thread) {
+            if let Some(previous) = previous {
+                self.watch = WatchPhase::Closed;
+                self.open(Some(previous), false);
+            } else {
+                command::start_new(self, "── new thread ──");
+            }
+        }
+    }
+
+    pub fn reset_for_environment(&mut self, environment: &str) {
         environment.clone_into(&mut self.ctx.environment);
-        self.ctx.same_host = same_host;
-        self.settings = Settings {
-            project,
-            register,
-            ..Settings::default()
-        };
+        self.ctx.same_host = false;
+        self.settings = Settings::default();
         self.thread = None;
         self.state = None;
         self.workspace = None;
@@ -609,7 +620,6 @@ impl App {
         self.editor.clear_references();
         self.attachments.clear();
         self.git = None;
-        self.unseen = None;
         self.run_started = None;
         self.cost = None;
         self.last_answer = None;
@@ -617,103 +627,118 @@ impl App {
         self.launching = false;
         self.draft = draft::DraftState::default();
         self.transcript.reset();
-        self.reset_screen = true;
+        self.screen = Screen::Reset;
+        self.session = None;
+        self.watch = WatchPhase::Closed;
+        self.handle.switch_environment(environment.to_owned(), None);
         self.say(Line::styled(
             format!("── environment: {environment} ──"),
             theme::dim(),
         ));
     }
 
-    pub fn on_outcome(&mut self, outcome: Outcome) {
-        match outcome {
-            Outcome::Submitted { id, outcome } => self.on_submitted(id, outcome),
-            Outcome::Imported(launched) => {
-                self.switch_to(launched.thread, None);
-                self.flash("Imported session");
-            }
-            Outcome::History {
+    pub fn on_update(&mut self, session: viz_client::core::SessionId, update: Update) {
+        if self.session != Some(session) {
+            return;
+        }
+        match update {
+            Update::Submitted { id, outcome } => self.on_submitted(id, outcome),
+            Update::Imported(launched) => self.on_imported(launched),
+            Update::History {
                 thread,
                 before,
                 page,
-            } => {
-                if self.thread == Some(thread) {
-                    let ingested = self.transcript.older(before, page);
-                    self.apply_ingested(ingested);
-                }
-            }
-            Outcome::Diff { thread, diff } => {
-                if self.thread == Some(thread) {
-                    self.show_patches(&diff);
-                }
-            }
-            Outcome::Harnesses {
+            } => self.on_history(thread, before, page),
+            Update::Diff { thread, diff } => self.on_diff(thread, &diff),
+            Update::Harnesses {
                 generation,
                 harnesses,
-            } => {
-                if generation > self.harnesses_listed {
-                    self.harnesses_listed = generation;
-                    self.harnesses = harnesses;
-                    self.maybe_fetch_harness_options();
-                }
-            }
-            Outcome::HarnessOptions {
+            } => self.on_harnesses(generation, harnesses),
+            Update::HarnessOptions {
                 generation,
                 harness,
-            } => {
-                if generation > self.harnesses_listed
-                    && let Some(entry) = self.harnesses.iter_mut().find(|h| h.id == harness.id)
-                {
-                    *entry = harness;
-                }
-            }
-            Outcome::Environments(environments) => self.on_environments(environments),
-            Outcome::Files { generation, files } => {
-                if generation == self.files_generation
-                    && let Some(token) = self.editor.completion_token()
-                    && token.trigger == Trigger::File
-                {
-                    let items = completion::match_files(files);
-                    self.completion = Completion::new(Trigger::File, token.range, items);
-                }
-            }
-            Outcome::Moved(moved) => self.on_moved(moved),
-            Outcome::Unqueued {
+            } => self.on_harness_options(generation, harness),
+            Update::Environments(environments) => self.on_environments(environments),
+            Update::Files { generation, files } => self.on_files(generation, files),
+            Update::Unqueued {
                 thread,
                 input,
                 edit,
-            } => self.on_unqueued(thread, &input, edit),
-            Outcome::RequestBody {
+            } => queue::on_unqueued(self, thread, &input, edit),
+            Update::RequestBody {
                 thread,
                 request,
                 body,
-            } => self.request_body(thread, request, body),
-            Outcome::Hydrated {
+            } => self.on_request_body(thread, request, body),
+            Update::Hydrated {
                 thread,
                 entry,
                 data,
-            } => self.hydrated(thread, entry, data),
-            Outcome::Worktrees(worktrees) => self.pick_worktree(worktrees),
-            Outcome::Branches { branches, default } => {
-                self.pick_branches(branches, default.as_deref());
+            } => self.on_hydrated(thread, entry, data),
+            Update::Worktrees(worktrees) => self.on_picker_update(PickUpdate::Worktrees(worktrees)),
+            Update::Branches { branches, default } => {
+                self.on_picker_update(PickUpdate::Branches { branches, default });
             }
-            Outcome::WorktreeRemoved { path } => {
+            Update::WorktreeDirty { path } => self.on_picker_update(PickUpdate::Dirty(path)),
+            Update::HarnessSessions(page) => self.on_picker_update(PickUpdate::Sessions(page)),
+            Update::Search { query, hits } => {
+                self.on_picker_update(PickUpdate::Search { query, hits });
+            }
+            Update::WorktreeRemoved { path } => {
                 self.say(Line::styled(
                     format!("Removed worktree {path}"),
                     theme::dim(),
                 ));
             }
-            Outcome::WorktreeDirty { path } => self.confirm_force_remove_worktree(path),
-            Outcome::HarnessSessions {
-                harness,
-                supported,
-                sessions,
-                next,
-                append,
-            } => self.show_import_sessions(&harness, supported, sessions, next, append),
-            Outcome::Search { query, hits } => self.pick_search(&query, hits),
-            Outcome::Draft(outcome) => self.on_draft(outcome),
-            Outcome::Done => {}
-            Outcome::Failed { action, error } => self.on_failed(action, &error),
+            Update::Draft(outcome) => draft::on_draft(self, outcome),
+            Update::Done => {}
+            Update::Failed { action, error } => self.on_failed(action, &error),
+        }
+    }
+
+    fn on_imported(&mut self, launched: Launched) {
+        self.switch_to(launched.thread, None);
+        self.flash("Imported session");
+    }
+
+    fn on_diff(&mut self, thread: ThreadId, diff: &GitDiff) {
+        if self.thread == Some(thread) {
+            command::show_patches(self, diff);
+        }
+    }
+
+    fn on_picker_update(&mut self, update: PickUpdate) {
+        match update {
+            PickUpdate::Worktrees(worktrees) => options::pick_worktree(self, &worktrees),
+            PickUpdate::Branches { branches, default } => {
+                options::pick_branches(self, branches, default.as_deref());
+            }
+            PickUpdate::Dirty(path) => options::confirm_force_remove_worktree(self, path),
+            PickUpdate::Sessions(page) => options::show_import_sessions(self, page),
+            PickUpdate::Search { query, hits } => options::pick_search(self, &query, hits),
+        }
+    }
+
+    fn on_history(&mut self, thread: ThreadId, before: EntryId, page: EntryPage) {
+        if self.thread == Some(thread) {
+            let ingested = self.transcript.older(before, page);
+            self.apply_ingested(ingested);
+        }
+    }
+
+    fn on_harnesses(&mut self, generation: u64, harnesses: Vec<Harness>) {
+        if generation > self.harnesses_listed {
+            self.harnesses_listed = generation;
+            self.harnesses = harnesses;
+            options::maybe_fetch_harness_options(self);
+        }
+    }
+
+    fn on_harness_options(&mut self, generation: u64, harness: Harness) {
+        if generation > self.harnesses_listed
+            && let Some(entry) = self.harnesses.iter_mut().find(|h| h.id == harness.id)
+        {
+            *entry = harness;
         }
     }
 
@@ -722,65 +747,49 @@ impl App {
             && self
                 .notice
                 .as_ref()
-                .is_some_and(|(msg, _)| msg == "Loading environments…");
+                .is_some_and(|(message, _)| message == "Loading environments…");
         self.environments = environments;
         if open {
-            self.open_environments();
+            options::open_environments(self);
         }
     }
 
-    fn on_moved(&mut self, moved: Moved) {
-        let place = moved
-            .worktree
-            .and_then(|worktree| worktree.branch)
-            .map_or_else(
-                || "the project checkout".to_owned(),
-                |branch| format!("⎇ {branch}"),
-            );
-        self.say(Line::styled(format!("Moved to {place}"), theme::dim()));
+    fn on_files(&mut self, generation: u64, files: Vec<FileSearchMatch>) {
+        if generation == self.files_generation
+            && let Some(token) = self.editor.completion_token()
+            && token.trigger == Trigger::File
+        {
+            let items = completion::match_files(files);
+            self.completion = Completion::new(Trigger::File, token.range, items);
+        }
     }
 
-    fn on_failed(&mut self, action: &'static str, error: &str) {
+    pub fn on_failed(&mut self, action: &'static str, error: &str) {
         self.say(Line::styled(
             format!("✗ Couldn’t {action}: {error}"),
             theme::error(),
         ));
     }
 
-    pub fn set_offline(&mut self, reason: Option<String>) {
-        self.offline = reason;
-    }
-
     fn set_state(&mut self, state: ThreadState) {
         let was = self.state.as_ref().map(|state| state.status);
-        match (was, state.status) {
-            (Some(ThreadStatus::Working), ThreadStatus::Idle) => {
-                self.unseen = Some(osc::State::Done);
-                self.notify("finished");
-            }
-            (_, ThreadStatus::Failed) if was != Some(ThreadStatus::Failed) => {
-                self.unseen = Some(osc::State::Error);
-                if was.is_some() {
-                    self.notify("failed");
-                }
-            }
-            (_, ThreadStatus::Working) => self.unseen = None,
-            _ => {}
+        if was == Some(ThreadStatus::Working) && state.status == ThreadStatus::Idle {
+            self.notify("finished");
+        }
+        if state.status == ThreadStatus::Failed
+            && was.is_some_and(|was| was != ThreadStatus::Failed)
+        {
+            self.notify("failed");
         }
         if state.status == ThreadStatus::Working {
             self.run_started.get_or_insert_with(Instant::now);
         } else {
             self.run_started = None;
         }
-        if self.state.as_ref().map(|prev| prev.cwd.as_str()) != Some(state.cwd.as_str()) {
-            self.cwd_generation = self.cwd_generation.wrapping_add(1);
-        }
         self.state = Some(state);
         self.open_pending();
     }
 
-    /// Opens the first pending form, after fetching its full body when the
-    /// server projected it into a state page.
     fn open_pending(&mut self) {
         let Some(thread) = self.thread else {
             self.answering = None;
@@ -796,10 +805,7 @@ impl App {
             self.answering = None;
             if self.loading_request != Some(id) {
                 self.loading_request = Some(id);
-                self.effects.push(Effect::Job(Job::RequestBody {
-                    thread,
-                    request: id,
-                }));
+                self.fetch_request_body(thread, id);
             }
             return;
         };
@@ -821,8 +827,7 @@ impl App {
         }
     }
 
-    /// Replaces a projected question body and opens its form.
-    fn request_body(
+    fn on_request_body(
         &mut self,
         thread: ThreadId,
         request: HarnessRequestId,
@@ -844,22 +849,13 @@ impl App {
                 }
                 self.open_pending();
             }
-            Err(error) => self.say(Line::styled(
-                format!("✗ Couldn’t load the question: {error}"),
-                theme::error(),
-            )),
+            Err(error) => self.on_failed("load the question", &error),
         }
     }
 
-    /// Applies side effects from newly ingested transcript entries and starts
-    /// non-blocking hydration fetches for trimmed entries.
     fn apply_ingested(&mut self, ingested: Ingested) {
         if ingested.prompt_committed {
             self.pending_prompt = None;
-            // A prompt mark tells the terminal a new prompt began, which
-            // drops working and blocked status records.
-            self.reported = None;
-            self.reported_agents.clear();
         }
         if let Some(answer) = ingested.last_answer {
             self.last_answer = Some(answer);
@@ -869,21 +865,15 @@ impl App {
         }
         if let Some(thread) = self.thread {
             if let Some(before) = ingested.older {
-                self.effects
-                    .push(Effect::Job(Job::History { thread, before }));
+                self.load_history(thread, before);
             }
             for request in ingested.hydrate {
-                self.effects.push(Effect::Job(Job::Hydrate {
-                    thread,
-                    entry: request.entry,
-                }));
+                self.hydrate(thread, request.entry);
             }
         }
     }
 
-    /// Replaces a stored entry with its full content in place, or leaves it
-    /// trimmed if the fetch failed.
-    fn hydrated(
+    fn on_hydrated(
         &mut self,
         thread: ThreadId,
         entry: EntryId,
@@ -902,17 +892,15 @@ impl App {
         }
     }
 
-    /// Appends a single TUI-local line to the transcript.
     pub fn say(&mut self, line: Line<'static>) {
         self.transcript.push_note(vec![line]);
     }
 
-    /// Appends a block of TUI-local lines to the transcript.
-    pub(super) fn say_lines(&mut self, lines: Vec<Line<'static>>) {
+    pub fn say_lines(&mut self, lines: Vec<Line<'static>>) {
         self.transcript.push_note(lines);
     }
 
-    fn flash(&mut self, text: impl Into<String>) {
+    pub fn flash(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + Duration::from_secs(3)));
     }
 
@@ -923,109 +911,286 @@ impl App {
         }
     }
 
-    // ----- Terminal reports ---------------------------------------------
-
-    /// Status, title, and directory sequences that changed since the last
-    /// frame.
     pub fn reports(&mut self) -> Vec<String> {
         let mut out = std::mem::take(&mut self.control);
-        let status = self.program_status();
-        if self.reported.as_ref() != Some(&status) {
-            out.push(osc::program_status(&status));
-            out.push(osc::progress(status.state));
-            self.reported = Some(status);
-        }
-        out.extend(self.agent_reports());
         let title = self
             .title()
             .map_or_else(|| "viz".to_owned(), |title| format!("viz · {title}"));
-        if self.reported_title.as_ref() != Some(&title) {
-            out.push(osc::title(&title));
-            self.reported_title = Some(title);
-        }
-        if self.ctx.same_host
-            && let Some(cwd) = self.state.as_ref().map(|state| state.cwd.clone())
-            && self.reported_cwd.as_ref() != Some(&cwd)
-        {
-            out.push(osc::working_directory(&self.ctx.hostname, &cwd));
-            self.reported_cwd = Some(cwd);
-        }
+        out.push(osc::title(&title));
         out
     }
 
-    /// Active OSC 7501 status sequences to re-emit after a full clear and
-    /// redraw, which replays OSC 133 prompt marks.
-    pub fn reassert_reports(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Some(status) = &self.reported {
-            out.push(osc::program_status(status));
-            out.push(osc::progress(status.state));
-        }
-        out.extend(self.reassert_agent_reports());
-        out
+    pub fn live(&self) -> Option<LiveConnection> {
+        self.handle
+            .live()
+            .filter(|live| self.session == Some(live.session))
     }
 
-    fn program_status(&self) -> osc::Status {
-        let title = self.title().map(str::to_owned);
-        if let Some(request) = self.request() {
-            let message = match &request.body {
-                RequestBodyView::Inline(RequestBody::Question { message, .. })
-                | RequestBodyView::Deferred {
-                    message_preview: message,
-                } => message.clone(),
+    pub fn fetch<F>(&mut self, action: &'static str, start: impl FnOnce(Client) -> F)
+    where
+        F: Future<Output = Result<Update, Error>> + Send + 'static,
+    {
+        let Some(live) = self.live() else {
+            self.on_failed(action, "not connected");
+            return;
+        };
+        let future = start(live.client);
+        let updates = self.updates.clone();
+        tokio::spawn(async move {
+            let update = match future.await {
+                Ok(update) => update,
+                Err(error) => Update::Failed {
+                    action,
+                    error: viz_client::report(&error),
+                },
             };
-            return osc::Status {
-                state: osc::State::Blocked(osc::Blocked::Question),
-                title,
-                message: Some(message),
-            };
-        }
-        if self.working() || self.launching {
-            return osc::Status {
-                state: osc::State::Working,
-                title,
-                message: self.transcript.running_tool().map(str::to_owned),
-            };
-        }
-        osc::Status {
-            state: self.unseen.unwrap_or(osc::State::Idle),
-            title,
-            message: None,
-        }
-    }
-
-    /// Sequences for leaving: a thread still running keeps running on the
-    /// server, but this terminal no longer follows it.
-    pub fn farewell(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .reported_agents
-            .keys()
-            .map(|key| osc::clear_agent(key))
-            .collect();
-        let state = self.reported.as_ref().map(|status| status.state);
-        match state {
-            Some(osc::State::Working | osc::State::Blocked(_)) => {
-                out.push(osc::program_status(&osc::Status {
-                    state: osc::State::Idle,
-                    title: self.title().map(str::to_owned),
-                    message: None,
-                }));
-                out.push(osc::progress(osc::State::Idle));
+            if updates.send((live.session, update)).is_err() {
+                tracing::debug!("the TUI event loop has ended");
             }
-            _ => out.push(osc::progress(osc::State::Idle)),
-        }
-        out
+        });
     }
 
-    // ----- Attachments & Clipboard --------------------------------------
+    pub fn fetch_quiet<F>(&self, start: impl FnOnce(Client) -> F)
+    where
+        F: Future<Output = Result<Update, Error>> + Send + 'static,
+    {
+        let Some(live) = self.live() else {
+            return;
+        };
+        let future = start(live.client);
+        let updates = self.updates.clone();
+        tokio::spawn(async move {
+            let Ok(update) = future.await else {
+                return;
+            };
+            if updates.send((live.session, update)).is_err() {
+                tracing::debug!("the TUI event loop has ended");
+            }
+        });
+    }
 
-    /// Remaining attachment byte budget for the current prompt.
+    pub fn done_request<M>(&mut self, action: &'static str, params: M)
+    where
+        M: Method + Send + 'static,
+    {
+        self.fetch(action, move |client| async move {
+            client.request(&params).await?;
+            Ok(Update::Done)
+        });
+    }
+
+    fn reload_harnesses(&mut self) {
+        let generation = options::next_harness_generation(self);
+        self.fetch("list harnesses", move |client| async move {
+            let list = client.request(&ListHarnesses {}).await?;
+            Ok(Update::Harnesses {
+                generation,
+                harnesses: list.harnesses,
+            })
+        });
+    }
+
+    fn fetch_request_body(&mut self, thread: ThreadId, request: HarnessRequestId) {
+        self.fetch("load the question", move |client| async move {
+            let body = match client.get_request_body(thread, request).await {
+                Ok(body) => Ok(body),
+                Err(error) => Err(viz_client::report(&error)),
+            };
+            Ok(Update::RequestBody {
+                thread,
+                request,
+                body,
+            })
+        });
+    }
+
+    fn load_history(&mut self, thread: ThreadId, before: EntryId) {
+        self.fetch("load earlier history", move |client| async move {
+            let page = client
+                .request(&ListEntries {
+                    thread,
+                    anchor: EntryAnchor::Before { entry: before },
+                    limit: Some(limits::MAX_PAGE_LIMIT),
+                })
+                .await?;
+            Ok(Update::History {
+                thread,
+                before,
+                page,
+            })
+        });
+    }
+
+    fn hydrate(&mut self, thread: ThreadId, entry: EntryId) {
+        self.fetch("fetch the full entry", move |client| async move {
+            let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
+            let data = match client.get_entry_revisioned(thread, entry, limit).await {
+                Ok((rev, bytes)) => serde_json::from_slice::<EntryData>(&bytes)
+                    .map(|data| (rev, Box::new(data)))
+                    .map_err(|error| viz_client::report(&error)),
+                Err(error) => Err(viz_client::report(&error)),
+            };
+            Ok(Update::Hydrated {
+                thread,
+                entry,
+                data,
+            })
+        });
+    }
+
+    fn fetch_files(&mut self, root: FileRoot, query: String, generation: u64) {
+        self.fetch("search files", move |client| async move {
+            let list = client
+                .request(&SearchFiles {
+                    root,
+                    query,
+                    limit: Some(FILE_LIMIT),
+                })
+                .await?;
+            Ok(Update::Files {
+                generation,
+                files: list.files,
+            })
+        });
+    }
+
+    fn search_threads(&mut self, query: String) {
+        self.fetch("search", move |client| async move {
+            let found = client
+                .request(&SearchThreads {
+                    query: query.clone(),
+                    limit: Some(50),
+                })
+                .await?;
+            Ok(Update::Search {
+                query,
+                hits: found.hits,
+            })
+        });
+    }
+
+    fn fetch_environments(&mut self) {
+        self.fetch("list environments", |client| async move {
+            let list = client.request(&ListEnvironments {}).await?;
+            Ok(Update::Environments(list.environments))
+        });
+    }
+
+    fn fetch_worktrees(&mut self, project: String) {
+        self.fetch("list worktrees", move |client| async move {
+            let list = client.request(&ListWorktrees { project }).await?;
+            Ok(Update::Worktrees(list.worktrees))
+        });
+    }
+
+    fn fetch_branches(&mut self, project: String) {
+        self.fetch("list branches", move |client| async move {
+            let mut branches = Vec::new();
+            let mut default = None;
+            let mut offset = Some(0);
+            while let Some(next) = offset {
+                let page = client
+                    .request(&ListBranches {
+                        project: project.clone(),
+                        query: None,
+                        offset: Some(next),
+                        limit: Some(200),
+                    })
+                    .await?;
+                if default.is_none() {
+                    default = page.default;
+                }
+                branches.extend(page.branches);
+                offset = page.next;
+            }
+            Ok(Update::Branches { branches, default })
+        });
+    }
+
+    fn remove_worktree(&mut self, params: RemoveWorktree) {
+        let path = params.path.clone();
+        let force = params.force;
+        self.fetch("remove the worktree", move |client| async move {
+            match client.request(&params).await {
+                Ok(_) => Ok(Update::WorktreeRemoved { path }),
+                Err(Error::Rpc {
+                    git_failure: Some(viz_client::protocol::GitFailure::Dirty),
+                    ..
+                }) if !force => Ok(Update::WorktreeDirty { path }),
+                Err(error) => Err(error),
+            }
+        });
+    }
+
+    fn fetch_harness_sessions(
+        &mut self,
+        harness: String,
+        project: Option<String>,
+        cursor: Option<String>,
+    ) {
+        let append = cursor.is_some();
+        self.fetch("list saved sessions", move |client| async move {
+            let res = client
+                .request(&ListHarnessSessions {
+                    harness: harness.clone(),
+                    project,
+                    cursor,
+                })
+                .await?;
+            Ok(Update::HarnessSessions(options::ImportPage {
+                harness,
+                supported: res.supported,
+                sessions: res.sessions,
+                next: res.next,
+                append,
+            }))
+        });
+    }
+
+    fn import_session(&mut self, params: ImportSession) {
+        self.fetch("import the session", move |client| async move {
+            client.request(&params).await.map(Update::Imported)
+        });
+    }
+
+    fn unqueue_request(&mut self, thread: ThreadId, run: RunId, edit: bool) {
+        let action = if edit {
+            "edit the queued message"
+        } else {
+            "remove the queued message"
+        };
+        self.fetch(action, move |client| async move {
+            let input = client.request(&RemoveQueuedInput { thread, run }).await?;
+            Ok(Update::Unqueued {
+                thread,
+                input,
+                edit,
+            })
+        });
+    }
+
+    pub fn watch_thread(&mut self, thread: ThreadId) {
+        let watch = match self.watch.latest() {
+            Some(watch) if watch.thread == thread => watch,
+            _ => {
+                let watch = ThreadWatch {
+                    thread,
+                    generation: self.tickets.next(),
+                };
+                self.watch.begin(watch);
+                self.handle.watch_thread(thread, watch.generation);
+                watch
+            }
+        };
+        self.handle.watch_git(thread, watch.generation);
+    }
+
     pub fn remaining_attachment_bytes(&self) -> usize {
         let used: usize = self.attachments.iter().map(|att| att.bytes.len()).sum();
         limits::ATTACHMENT_TOTAL_BYTES.saturating_sub(used)
     }
 
-    pub(super) fn attach_command(&mut self, args: &str) {
+    pub fn attach_command(&mut self, args: &str) {
         let trimmed = args.trim();
         if trimmed.is_empty() {
             self.flash("Usage: /attach <path> (or press ctrl+v / drop files)");
@@ -1039,7 +1204,7 @@ impl App {
         self.attach_files(&paths);
     }
 
-    fn attach_files(&mut self, paths: &[PathBuf]) {
+    pub fn attach_files(&mut self, paths: &[PathBuf]) {
         let (loaded, errors) = attachments::load_files(paths, self.remaining_attachment_bytes());
         self.add_attachments(loaded, errors);
     }
@@ -1073,7 +1238,6 @@ impl App {
         }
     }
 
-    /// Handles the result of a `Ctrl+V` clipboard read (local or OSC 5522).
     pub fn on_clipboard(&mut self, content: ClipboardContent) {
         match content {
             ClipboardContent::Attachments(loaded) => self.add_attachments(loaded, Vec::new()),
@@ -1082,11 +1246,9 @@ impl App {
                 self.refresh_completion();
             }
             ClipboardContent::Empty => self.flash("Nothing to paste from clipboard"),
-            ClipboardContent::Error(err) => self.flash(err),
+            ClipboardContent::Error(error) => self.flash(error),
         }
     }
-
-    // ----- Keys ---------------------------------------------------------
 
     pub fn paste(&mut self, text: &str) {
         if let Some(pick) = &mut self.pick {
@@ -1102,25 +1264,20 @@ impl App {
         self.refresh_completion();
     }
 
-    pub fn key(&mut self, key: KeyEvent) {
+    pub fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
-            return;
+            return Action::None;
         }
-        if self.unseen.is_some() {
-            self.unseen = None;
-        }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            self.interrupt_key();
-            return;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return self.interrupt_key();
         }
         self.quit_armed = None;
         if self.pick.is_some() {
-            self.pick_key(key);
-            return;
+            options::pick_key(self, key);
+            return Action::None;
         }
-        if self.answering.is_some() && self.request_key(key) {
-            return;
+        if self.answering.is_some() && requests::request_key(self, key) {
+            return Action::None;
         }
         if self.answering.is_none()
             && key.code == KeyCode::Enter
@@ -1130,70 +1287,156 @@ impl App {
                 .is_some_and(|request| matches!(request.body, RequestBodyView::Deferred { .. }))
         {
             self.open_pending();
-            return;
+            return Action::None;
         }
-        self.editor_key(key);
+        self.editor_key(key)
     }
 
-    /// Ctrl+C closes a picker, else clears the prompt (and its suggestions),
-    /// else arms quitting.
-    fn interrupt_key(&mut self) {
+    fn interrupt_key(&mut self) -> Action {
         if self.pick.take().is_some() {
-            return;
+            return Action::None;
         }
         if !self.editor.is_empty() || !self.attachments.is_empty() {
             self.editor.clear();
             self.attachments.clear();
             self.completion = None;
-            return;
+            return Action::None;
         }
         if self.quit_armed.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
-            self.effects.push(Effect::Quit);
-        } else {
-            self.quit_armed = Some(Instant::now());
-            self.flash("Press ctrl+c again to quit");
+            return Action::Quit;
         }
+        self.quit_armed = Some(Instant::now());
+        self.flash("Press ctrl+c again to quit");
+        Action::None
     }
 
-    fn editor_key(&mut self, key: KeyEvent) {
+    fn editor_key(&mut self, key: KeyEvent) -> Action {
+        if self.completion.is_some() && self.completion_key(key) {
+            return Action::None;
+        }
+        if let Some(action) = self.editor_control_key(key) {
+            self.refresh_completion();
+            return action;
+        }
+        if self.editor_move(key) {
+            self.refresh_completion();
+        }
+        Action::None
+    }
+
+    fn editor_move(&mut self, key: KeyEvent) -> bool {
+        let width = usize::from(self.editor_width);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if key.code == KeyCode::Up && alt {
+            queue::edit_last_queued(self);
+        } else if key.code == KeyCode::Up {
+            if !self.editor.up(width) {
+                self.editor.history_previous();
+            }
+        } else if key.code == KeyCode::Down {
+            if !self.editor.down(width) {
+                self.editor.history_next();
+            }
+        } else if key.code == KeyCode::Left {
+            if ctrl || alt {
+                self.editor.word_left();
+            } else {
+                self.editor.left();
+            }
+        } else if key.code == KeyCode::Right {
+            if ctrl || alt {
+                self.editor.word_right();
+            } else {
+                self.editor.right();
+            }
+        } else if key.code == KeyCode::Home {
+            self.editor.line_start();
+        } else if key.code == KeyCode::End {
+            self.editor.line_end();
+        } else if key.code == KeyCode::Backspace {
+            if alt {
+                self.editor.delete_word_back();
+            } else {
+                self.editor.backspace();
+            }
+        } else if key.code == KeyCode::Delete {
+            if alt {
+                self.editor.delete_word_forward();
+            } else {
+                self.editor.delete();
+            }
+        } else if key.code == KeyCode::Tab {
+            self.editor_tab();
+        } else if let KeyCode::Char(ch) = key.code
+            && !ctrl
+            && !alt
+        {
+            let mut buffer = [0; 4];
+            self.editor.insert(ch.encode_utf8(&mut buffer));
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn editor_control_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let width = usize::from(self.editor_width);
-        if self.completion.is_some() && self.completion_key(key) {
-            return;
+        if let KeyCode::Char(ch) = key.code {
+            return if ctrl {
+                self.control_char(ch)
+            } else if alt {
+                match ch {
+                    'b' => {
+                        self.editor.word_left();
+                        Some(Action::None)
+                    }
+                    'f' => {
+                        self.editor.word_right();
+                        Some(Action::None)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
         }
-        match key.code {
-            KeyCode::Enter if shift || alt => self.editor_newline(),
-            KeyCode::Char('j') if ctrl => self.editor_newline(),
-            KeyCode::Enter => self.editor_enter(),
-            KeyCode::Esc => {
-                if self.working() {
-                    self.stop();
-                }
+        if key.code == KeyCode::Enter && (shift || alt) {
+            self.editor_newline();
+        } else if key.code == KeyCode::Enter {
+            self.editor_enter();
+        } else if key.code == KeyCode::Esc {
+            if self.working() {
+                self.stop();
             }
-            KeyCode::Char('d') if ctrl => {
+        } else if key.code == KeyCode::BackTab {
+            self.editor_backtab();
+        } else {
+            return None;
+        }
+        Some(Action::None)
+    }
+
+    fn control_char(&mut self, ch: char) -> Option<Action> {
+        match ch {
+            'j' => self.editor_newline(),
+            'd' => {
                 if self.editor.is_empty() {
-                    self.effects.push(Effect::Quit);
-                } else {
-                    self.editor.delete();
+                    return Some(Action::Quit);
                 }
+                self.editor.delete();
             }
-            KeyCode::Char('g') if ctrl => {
+            'g' => {
                 self.completion = None;
-                self.effects
-                    .push(Effect::Edit(self.editor.text().to_owned()));
-                return;
+                return Some(Action::Edit(self.editor.text().to_owned()));
             }
-            KeyCode::Char('v') if ctrl => {
-                self.effects.push(Effect::PasteClipboard);
-                return;
-            }
-            KeyCode::BackTab => self.editor_backtab(),
-            KeyCode::Char('p') if ctrl => self.cycle_model(),
-            KeyCode::Char('l') if ctrl => self.open_models(),
-            KeyCode::Char('r') if ctrl => self.open_threads(),
-            KeyCode::Char('t') if ctrl => {
+            'v' => return Some(Action::PasteClipboard),
+            'p' => options::cycle_model(self),
+            'l' => options::open_models(self),
+            'r' => options::open_threads(self),
+            't' => {
                 self.options.thinking = !self.options.thinking;
                 self.flash(if self.options.thinking {
                     "Showing thinking"
@@ -1201,7 +1444,7 @@ impl App {
                     "Hiding thinking"
                 });
             }
-            KeyCode::Char('o') if ctrl => {
+            'o' => {
                 self.options.tools = !self.options.tools;
                 self.flash(if self.options.tools {
                     "Expanded tool output"
@@ -1209,50 +1452,17 @@ impl App {
                     "Collapsed tool output"
                 });
             }
-            KeyCode::Up if alt => self.edit_last_queued(),
-            KeyCode::Up => {
-                if !self.editor.up(width) {
-                    self.editor.history_previous();
-                }
-            }
-            KeyCode::Down => {
-                if !self.editor.down(width) {
-                    self.editor.history_next();
-                }
-            }
-            KeyCode::Left if ctrl || alt => self.editor.word_left(),
-            KeyCode::Right if ctrl || alt => self.editor.word_right(),
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Char('b') if ctrl => self.editor.left(),
-            KeyCode::Char('f') if ctrl => self.editor.right(),
-            KeyCode::Char('b') if alt => self.editor.word_left(),
-            KeyCode::Char('f') if alt => self.editor.word_right(),
-            KeyCode::Home => self.editor.line_start(),
-            KeyCode::End => self.editor.line_end(),
-            KeyCode::Char('a') if ctrl => self.editor.line_start(),
-            KeyCode::Char('e') if ctrl => self.editor.line_end(),
-            KeyCode::Backspace if alt || ctrl => self.editor.delete_word_back(),
-            KeyCode::Char('w' | 'h') if ctrl => {
-                if key.code == KeyCode::Char('h') {
-                    self.editor.backspace();
-                } else {
-                    self.editor.delete_word_back();
-                }
-            }
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete | KeyCode::Char('d') if alt => self.editor.delete_word_forward(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Char('u') if ctrl => self.editor.kill_to_line_start(),
-            KeyCode::Char('k') if ctrl => self.editor.kill_to_line_end(),
-            KeyCode::Tab => self.editor_tab(),
-            KeyCode::Char(ch) if !ctrl && !alt => {
-                let mut buffer = [0; 4];
-                self.editor.insert(ch.encode_utf8(&mut buffer));
-            }
-            _ => return,
+            'b' => self.editor.left(),
+            'f' => self.editor.right(),
+            'a' => self.editor.line_start(),
+            'e' => self.editor.line_end(),
+            'w' => self.editor.delete_word_back(),
+            'h' => self.editor.backspace(),
+            'u' => self.editor.kill_to_line_start(),
+            'k' => self.editor.kill_to_line_end(),
+            _ => return None,
         }
-        self.refresh_completion();
+        Some(Action::None)
     }
 
     fn editor_outline(&self) -> viz_draft_markdown::Outline {
@@ -1321,32 +1531,35 @@ impl App {
                     .apply_replacement(rep.range, &rep.text, rep.selection.end);
             }
             viz_draft_markdown::TabOutcome::Consumed
-            | viz_draft_markdown::TabOutcome::Unhandled => self.cycle_thinking(),
+            | viz_draft_markdown::TabOutcome::Unhandled => options::cycle_thinking(self),
         }
     }
 
-    /// Handles a key while suggestions are shown; `false` passes it on.
     fn completion_key(&mut self, key: KeyEvent) -> bool {
         let Some(completion) = &mut self.completion else {
             return false;
         };
-        match key.code {
-            KeyCode::Up => completion.up(),
-            KeyCode::Down => completion.down(),
-            KeyCode::Left if completion.trigger == Trigger::Model => {
-                if !completion.cycle_thinking(-1) {
-                    return false;
-                }
+        let model = completion.trigger == Trigger::Model;
+        if key.code == KeyCode::Up {
+            completion.up();
+        } else if key.code == KeyCode::Down {
+            completion.down();
+        } else if key.code == KeyCode::Left && model {
+            if !completion.cycle_thinking(-1) {
+                return false;
             }
-            KeyCode::Right if completion.trigger == Trigger::Model => {
-                if !completion.cycle_thinking(1) {
-                    return false;
-                }
+        } else if key.code == KeyCode::Right && model {
+            if !completion.cycle_thinking(1) {
+                return false;
             }
-            KeyCode::Esc => self.completion = None,
-            KeyCode::Tab => self.accept_completion(false),
-            KeyCode::Enter if key.modifiers.is_empty() => self.accept_completion(true),
-            _ => return false,
+        } else if key.code == KeyCode::Esc {
+            self.completion = None;
+        } else if key.code == KeyCode::Tab {
+            self.accept_completion(false);
+        } else if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            self.accept_completion(true);
+        } else {
+            return false;
         }
         true
     }
@@ -1362,7 +1575,7 @@ impl App {
         let effective_thinking = item.effective_thinking(completion.thinking);
         let thinking_levels = item.thinking_levels;
         match item.action {
-            Action::Command(candidate) => {
+            CompletionAction::Command(candidate) => {
                 if submit && !candidate.takes_args() {
                     self.editor.set_text(format!("/{}", item.label));
                     self.submit();
@@ -1370,7 +1583,7 @@ impl App {
                     self.editor.set_text(format!("/{} ", item.label));
                 }
             }
-            Action::Mention {
+            CompletionAction::Mention {
                 target,
                 label,
                 directory,
@@ -1381,12 +1594,12 @@ impl App {
                     self.refresh_completion();
                 }
             }
-            Action::Model {
+            CompletionAction::Model {
                 harness_id,
                 model_value,
                 model_label,
             } => {
-                let thinking = effective_thinking.and_then(|idx| thinking_levels.get(idx));
+                let thinking = effective_thinking.and_then(|index| thinking_levels.get(index));
                 let text = thinking.map_or_else(
                     || model_label.clone(),
                     |level| format!("{model_label} · {}", level.label),
@@ -1402,7 +1615,6 @@ impl App {
         }
     }
 
-    /// The commands and skills the current or next thread's harness offers.
     fn commands(&self) -> &[viz_client::protocol::SlashCommand] {
         self.state
             .as_ref()
@@ -1411,7 +1623,6 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Unified completion refresh for `/`, `@`, `$`, `^`, and `&`.
     fn refresh_completion(&mut self) {
         let Some(token) = self.editor.completion_token() else {
             self.completion = None;
@@ -1431,13 +1642,13 @@ impl App {
         match trigger {
             Trigger::Slash => {
                 let items = completion::match_commands(&query, self.commands());
-                let prev_selected = self
+                let selected = self
                     .completion
                     .as_ref()
-                    .filter(|c| c.trigger == Trigger::Slash)
-                    .map_or(0, |c| c.selected);
+                    .filter(|completion| completion.trigger == Trigger::Slash)
+                    .map_or(0, |completion| completion.selected);
                 self.completion = Completion::new(Trigger::Slash, range, items).map(|mut c| {
-                    c.selected = prev_selected.min(c.items.len().saturating_sub(1));
+                    c.selected = selected.min(c.items.len().saturating_sub(1));
                     c
                 });
             }
@@ -1446,8 +1657,8 @@ impl App {
                 self.completion = Completion::new(Trigger::Skill, range, items);
             }
             Trigger::Model => {
-                let active_harness = self.harness().map(|h| h.id.as_str());
-                let active_options = self.options();
+                let active_harness = self.harness().map(|harness| harness.id.as_str());
+                let active_options = options::options(self);
                 let active_model =
                     completion::active_model_value(&active_options, self.settings.model.as_deref());
                 let items = completion::match_models(
@@ -1464,13 +1675,10 @@ impl App {
                 self.completion = Completion::new(Trigger::Thread, range, items);
             }
             Trigger::File => {
+                self.files_generation += 1;
+                let generation = self.files_generation;
                 if let Some(root) = self.file_root() {
-                    self.files_generation += 1;
-                    self.effects.push(Effect::Job(Job::Files {
-                        root,
-                        query,
-                        generation: self.files_generation,
-                    }));
+                    self.fetch_files(root, query, generation);
                 } else {
                     self.completion = None;
                 }
@@ -1488,22 +1696,17 @@ impl App {
             .map(|project| FileRoot::Project { project })
     }
 
-    // ----- Submitting ---------------------------------------------------
-
-    /// Replaces the prompt with text returned from the external editor.
     pub fn edited(&mut self, text: String) {
         self.editor.apply_external_edit(text);
         self.refresh_completion();
-        self.track_draft();
+        draft::track_draft(self);
     }
 
-    /// Submits `text` as if typed, such as a prompt given on the command line.
     pub fn submit_text(&mut self, text: &str) {
         self.editor.set_text(text);
         self.submit();
     }
 
-    /// Sends the prompt; a running turn stops for it.
     fn submit(&mut self) {
         if self.editor.text().trim().is_empty() && self.attachments.is_empty() {
             return;
@@ -1511,9 +1714,9 @@ impl App {
         if let Some((command, args)) = commands::parse(self.editor.text().trim()) {
             let args = args.to_owned();
             let text = self.editor.submit();
-            self.effects.push(Effect::Remember(text));
+            crate::history::append(&text);
             self.completion = None;
-            self.run(command, &args);
+            command::run(self, command, &args);
             return;
         }
         if self.launching {
@@ -1522,54 +1725,13 @@ impl App {
         }
         let draft = self.editor.submit_draft();
         let submitted = draft.clone();
-        let text = &draft.text;
-        if !text.trim().is_empty() {
-            self.effects.push(Effect::Remember(text.to_owned()));
+        if !draft.text.trim().is_empty() {
+            crate::history::append(&draft.text);
         }
         self.completion = None;
         let attachments = std::mem::take(&mut self.attachments);
-        let mut prompt = codec::encode(&draft);
-        for attachment in &attachments {
-            prompt.append_attachment(PromptAttachment {
-                id: attachment.id.to_string(),
-                name: attachment.name.clone(),
-                mime: attachment.mime.clone(),
-            });
-        }
-        let pending_display = if text.trim().is_empty() && !attachments.is_empty() {
-            attachments
-                .iter()
-                .map(|att| format!("📎 {}", att.name))
-                .collect::<Vec<_>>()
-                .join("  ")
-        } else {
-            draft.text
-        };
-        let environment = &self.ctx.environment;
-        let (submission, fingerprint) = if let Some(thread) = self.thread {
-            // Input to a working thread waits in its queue, which the server
-            // publishes; only an idle thread's prompt shows as pending.
-            if !self.working() {
-                self.pending_prompt = Some(pending_display);
-            }
-            let input = SendInput {
-                thread,
-                prompt: Some(prompt),
-                request_id: None,
-            };
-            let fingerprint = fingerprint(environment, &input);
-            (Submission::Send(input), fingerprint)
-        } else {
-            let launch = self.settings.launch(Some(prompt));
-            let fingerprint = fingerprint(environment, &(&launch, self.settings.register));
-            self.launching = true;
-            self.pending_prompt = Some(pending_display);
-            let submission = Submission::Launch {
-                launch: Box::new(launch),
-                register: self.settings.register,
-            };
-            (submission, fingerprint)
-        };
+        let (prompt, pending_display) = Self::prompt(&draft, &attachments);
+        let (submission, fingerprint) = self.submission(prompt, pending_display);
         let id = submission_id(&mut self.retry, fingerprint);
         self.submissions.insert(
             id.clone(),
@@ -1580,14 +1742,66 @@ impl App {
                 fingerprint,
             },
         );
-        self.effects.push(Effect::Job(Job::Submit {
-            id,
-            submission,
-            attachments,
-        }));
+        self.fetch("submit", move |client| async move {
+            let outcome = submission.submit(&client, id.clone(), &attachments).await;
+            Ok(Update::Submitted { id, outcome })
+        });
         if self.thread.is_some() {
-            self.flush_draft();
+            draft::flush_draft(self);
         }
+    }
+
+    fn submission(
+        &mut self,
+        prompt: viz_client::protocol::Prompt,
+        pending_display: String,
+    ) -> (Submission, [u8; 32]) {
+        let environment = self.ctx.environment.clone();
+        if let Some(thread) = self.thread {
+            if !self.working() {
+                self.pending_prompt = Some(pending_display);
+            }
+            let input = SendInput {
+                thread,
+                prompt: Some(prompt),
+                request_id: None,
+            };
+            let fingerprint = fingerprint(&environment, &input);
+            return (Submission::Send(input), fingerprint);
+        }
+        let launch = self.settings.launch(Some(prompt));
+        let fingerprint = fingerprint(&environment, &(&launch, self.settings.register));
+        self.launching = true;
+        self.pending_prompt = Some(pending_display);
+        let submission = Submission::Launch {
+            launch: Box::new(launch),
+            register: self.settings.register,
+        };
+        (submission, fingerprint)
+    }
+
+    fn prompt(
+        draft: &DraftData,
+        attachments: &[DraftAttachment],
+    ) -> (viz_client::protocol::Prompt, String) {
+        let mut prompt = codec::encode(draft);
+        for attachment in attachments {
+            prompt.append_attachment(PromptAttachment {
+                id: attachment.id.to_string(),
+                name: attachment.name.clone(),
+                mime: attachment.mime.clone(),
+            });
+        }
+        let display = if draft.text.trim().is_empty() && !attachments.is_empty() {
+            attachments
+                .iter()
+                .map(|attachment| format!("📎 {}", attachment.name))
+                .collect::<Vec<_>>()
+                .join("  ")
+        } else {
+            draft.text.clone()
+        };
+        (prompt, display)
     }
 
     fn on_submitted(&mut self, id: IdempotencyKey, outcome: SubmissionOutcome) {
@@ -1606,10 +1820,10 @@ impl App {
             SubmissionOutcome::Created(Launched { thread, .. }) => {
                 self.retry = None;
                 self.settings.register = false;
-                self.clear_launch_draft();
+                draft::clear_launch_draft(self);
                 self.thread = Some(thread);
                 self.state = None;
-                self.effects.push(Effect::Watch(thread));
+                self.watch_thread(thread);
             }
             SubmissionOutcome::Sent(_) => {
                 if self.retry.as_ref().is_some_and(|(retry, _)| *retry == id) {
@@ -1636,8 +1850,6 @@ impl App {
         }
     }
 
-    /// Puts a failed submission back in an empty editor for the thread it
-    /// was meant for. `retry` keeps its key, for an outcome that is unknown.
     fn restore_submission(&mut self, submitted: Submitted, retry: Option<IdempotencyKey>) {
         self.pending_prompt = None;
         if self.thread != submitted.thread
@@ -1653,545 +1865,58 @@ impl App {
 
     fn stop(&mut self) {
         if let Some(thread) = self.thread {
-            self.effects.push(Effect::Job(Job::Stop(thread)));
+            self.done_request(
+                "interrupt",
+                StopThread {
+                    thread,
+                    scope: StopScope::Turn,
+                    request_id: None,
+                },
+            );
             self.flash("Interrupting…");
         }
     }
 
-    /// Leaves the current thread for `thread`, marking the switch in
-    /// scrollback with `title`, or the thread's own title when known.
-    fn switch_to(&mut self, thread: ThreadId, title: Option<String>) {
+    pub fn switch_to(&mut self, thread: ThreadId, title: Option<String>) {
         if self.thread == Some(thread) {
             return;
         }
-        self.leave_draft();
+        draft::leave_draft(self);
         self.thread = Some(thread);
         self.state = None;
         self.answering = None;
-        self.unseen = None;
         self.run_started = None;
         self.cost = None;
         self.last_answer = None;
         self.pending_prompt = None;
         self.git = None;
         self.transcript.reset();
-        self.reset_screen = true;
+        self.screen = Screen::Reset;
         let title = title
             .or_else(|| self.summary().map(|summary| summary.title.clone()))
             .unwrap_or_else(|| thread.short());
         self.say(Line::styled(format!("── {title} ──"), theme::dim()));
-        self.effects.push(Effect::Watch(thread));
+        self.watch_thread(thread);
     }
 }
 
-#[cfg(test)]
-pub mod tests {
-    use super::*;
-
-    pub fn app() -> App {
-        App::new(
-            Context {
-                same_host: true,
-                hostname: "box".into(),
-                environment: "test".into(),
-                cwd: "/tmp".into(),
-            },
-            Settings::default(),
-        )
-    }
-
-    #[test]
-    fn first_prompt_launches_with_the_settings() {
-        let mut app = app();
-        app.settings.project = Some("/tmp/project".into());
-        app.settings.register = true;
-        app.editor.insert("hello");
-        app.submit();
-        let effects = app.take_effects();
-        let Some(Effect::Job(Job::Submit {
-            submission: Submission::Launch { launch, register },
-            ..
-        })) = effects.last()
-        else {
-            panic!("expected a launch, got {effects:?}");
-        };
-        assert!(*register);
-        assert_eq!(launch.placement.project.as_deref(), Some("/tmp/project"));
-        assert_eq!(app.pending_prompt.as_deref(), Some("hello"));
-    }
-
-    /// A prompt whose outcome is unknown comes back to the editor, and an
-    /// unchanged resubmission reuses its key so the server runs it once.
-    #[test]
-    fn an_unknown_submission_retries_under_the_same_key() {
-        fn submitted(app: &mut App) -> IdempotencyKey {
-            app.take_effects()
-                .into_iter()
-                .find_map(|effect| match effect {
-                    Effect::Job(Job::Submit { id, .. }) => Some(id),
-                    _ => None,
-                })
-                .expect("a submission")
-        }
-
-        let mut app = app();
-        app.thread = Some(ThreadId::from_u128(1));
-        app.take_effects();
-        app.submit_text("hello");
-        let first = submitted(&mut app);
-        assert!(app.editor.is_empty());
-        app.on_outcome(Outcome::Submitted {
-            id: first.clone(),
-            outcome: SubmissionOutcome::Unknown,
-        });
-        assert_eq!(app.editor.text(), "hello");
-        app.submit();
-        assert_eq!(submitted(&mut app), first);
-        app.on_outcome(Outcome::Submitted {
-            id: first.clone(),
-            outcome: SubmissionOutcome::Unknown,
-        });
-        app.editor.insert(" again");
-        app.submit();
-        assert_ne!(submitted(&mut app), first);
-    }
-
-    #[test]
-    fn ctrl_c_clears_the_prompt_while_suggesting() {
-        let mut app = app();
-        app.take_effects();
-        app.editor.insert("/di");
-        app.refresh_completion();
-        assert!(app.completion.is_some());
-        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(app.editor.is_empty());
-        assert!(app.completion.is_none());
-    }
-
-    fn transcript_text(app: &App) -> String {
-        let cwd = app.state.as_ref().map(|state| state.cwd.as_str());
-        app.transcript.plain_text(app.options, cwd)
-    }
-
-    fn finished_tool(key: &str, output: &str) -> viz_client::protocol::TranscriptEntry {
-        let mut tool = viz_client::protocol::ToolCall::new(key.to_owned());
-        tool.title = "build".to_owned();
-        tool.status = viz_client::protocol::ToolCallStatus::Completed;
-        tool.display_output = Some(output.to_owned());
-        viz_client::protocol::TranscriptEntry {
-            key: key.to_owned(),
-            order: 0,
-            body: viz_client::protocol::Body::Tool(Box::new(tool)),
-        }
-    }
-
-    #[test]
-    fn trimmed_entries_render_immediately_and_hydrate_in_place() {
-        let mut app = app();
-        let thread = ThreadId::from_u128(1);
-        app.thread = Some(thread);
-        app.take_effects();
-        let trimmed = EntryId::from_u128(1);
-        app.on_change(Change::Thread {
-            thread,
-            change: ThreadChange::Upsert(vec![
-                viz_client::protocol::Entry {
-                    rev: 0,
-                    id: trimmed,
-                    full: Some(2_000),
-                    data: EntryData::Transcript(finished_tool("t:0", "first lines")),
-                },
-                viz_client::protocol::Entry {
-                    rev: 0,
-                    id: EntryId::from_u128(2),
-                    full: None,
-                    data: EntryData::Continued,
-                },
-            ]),
-        });
-        let initial = transcript_text(&app);
-        assert!(initial.contains("first lines"));
-        assert!(
-            initial.contains("continued"),
-            "later entries render without blocking on hydration"
-        );
-        assert!(app.take_effects().iter().any(|effect| matches!(
-            effect,
-            Effect::Job(Job::Hydrate { entry, .. }) if *entry == trimmed
-        )));
-
-        let full = EntryData::Transcript(finished_tool("t:0", "first lines\nthe real ending"));
-        app.hydrated(thread, trimmed, Ok((0, Box::new(full))));
-        let text = transcript_text(&app);
-        assert!(text.contains("the real ending"));
-        assert!(!text.contains("shortened by the server"));
-        assert!(text.contains("continued"));
-    }
-
-    #[test]
-    fn hydrated_tool_output_over_preview_cap_shows_real_ending() {
-        let mut app = app();
-        let thread = ThreadId::from_u128(1);
-        app.thread = Some(thread);
-        let trimmed = EntryId::from_u128(1);
-        app.on_change(Change::Thread {
-            thread,
-            change: ThreadChange::Upsert(vec![viz_client::protocol::Entry {
-                rev: 0,
-                id: trimmed,
-                full: Some(20_000),
-                data: EntryData::Transcript(finished_tool("t:0", "prefix")),
-            }]),
-        });
-
-        let big = format!("{}\nfinal marker line", "x".repeat(12_000));
-        app.hydrated(
-            thread,
-            trimmed,
-            Ok((
-                0,
-                Box::new(EntryData::Transcript(finished_tool("t:0", &big))),
-            )),
-        );
-        let text = transcript_text(&app);
-        assert!(
-            text.contains("final marker line"),
-            "expected the real ending past 8k chars, got: {text}"
-        );
-    }
-
-    #[test]
-    fn a_failed_fetch_keeps_the_trimmed_entry() {
-        let mut app = app();
-        let thread = ThreadId::from_u128(1);
-        app.thread = Some(thread);
-        let trimmed = EntryId::from_u128(1);
-        app.on_change(Change::Thread {
-            thread,
-            change: ThreadChange::Upsert(vec![viz_client::protocol::Entry {
-                rev: 0,
-                id: trimmed,
-                full: Some(2_000),
-                data: EntryData::Transcript(finished_tool("t:0", "first lines")),
-            }]),
-        });
-        app.hydrated(thread, trimmed, Err("gone".to_owned()));
-        let text = transcript_text(&app);
-        assert!(text.contains("first lines"));
-        assert!(text.contains("shortened by the server; the full entry is 2 KB"));
-    }
-
-    #[test]
-    fn ctrl_o_and_ctrl_t_rerender_earlier_transcript_entries() {
-        let mut app = app();
-        let thread = ThreadId::from_u128(1);
-        app.thread = Some(thread);
-        let output = (1..=12)
-            .map(|n| format!("line-{n}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        app.on_change(Change::Thread {
-            thread,
-            change: ThreadChange::Upsert(vec![
-                viz_client::protocol::Entry {
-                    rev: 0,
-                    id: EntryId::from_u128(1),
-                    full: None,
-                    data: EntryData::Transcript(viz_client::protocol::TranscriptEntry {
-                        key: "t:0".into(),
-                        order: 0,
-                        body: viz_client::protocol::Body::Thought(viz_client::protocol::Segment {
-                            text: "first thought\nsecond thought detail".into(),
-                            message: "m".into(),
-                            started_at: None,
-                            ended_at: None,
-                        }),
-                    }),
-                },
-                viz_client::protocol::Entry {
-                    rev: 0,
-                    id: EntryId::from_u128(2),
-                    full: None,
-                    data: EntryData::Transcript(finished_tool("t:1", &output)),
-                },
-            ]),
-        });
-
-        let collapsed = transcript_text(&app);
-        assert!(!collapsed.contains("second thought detail"));
-        assert!(!collapsed.contains("line-1\n"));
-        assert!(collapsed.contains("ctrl+o to expand"));
-
-        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-        app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-
-        let expanded = transcript_text(&app);
-        assert!(expanded.contains("second thought detail"));
-        assert!(expanded.contains("line-1"));
-        assert!(!expanded.contains("ctrl+o to expand"));
-    }
-
-    #[test]
-    fn double_ctrl_c_quits() {
-        let mut app = app();
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        app.take_effects();
-        app.key(ctrl_c);
-        assert!(app.take_effects().is_empty());
-        app.key(ctrl_c);
-        assert!(matches!(app.take_effects().as_slice(), [Effect::Quit]));
-    }
-
-    #[test]
-    fn model_probe_replaces_the_harness_unless_a_newer_list_arrived() {
-        use viz_client::protocol::{
-            ConfigOption, DependentChoice, DependentOption, HarnessIcon, OptionChoice, OptionKind,
-            OptionRole,
-        };
-
-        let mut app = app();
-        app.harnesses = vec![Harness {
-            id: "claude".into(),
-            name: "Claude Code".into(),
-            icon: HarnessIcon::Claude,
-            default: true,
-            options: vec![ConfigOption {
-                id: "model".into(),
-                name: "Model".into(),
-                description: None,
-                category: Some("model".into()),
-                kind: OptionKind::Select,
-                value: OptionValue::Select("sonnet".into()),
-                choices: vec![
-                    OptionChoice {
-                        value: "sonnet".into(),
-                        name: "Sonnet".into(),
-                        description: None,
-                        group: None,
-                        thinking: None,
-                    },
-                    OptionChoice {
-                        value: "opus".into(),
-                        name: "Opus".into(),
-                        description: None,
-                        group: None,
-                        thinking: None,
-                    },
-                ],
-            }],
-            commands: Vec::new(),
-        }];
-        app.take_effects();
-        app.submit_text("/model");
-        let pick = app.pick.as_mut().expect("unified picker open");
-        pick.set_query("opus".into());
-        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.settings.harness.as_deref(), Some("claude"));
-        assert_eq!(app.settings.model.as_deref(), Some("opus"));
-        let probe = app
-            .take_effects()
-            .into_iter()
-            .find_map(|eff| match eff {
-                Effect::Job(Job::HarnessOptions {
+fn change_applies(watch: &mut WatchPhase, change: &Change, generation: Ticket) -> bool {
+    match change {
+        Change::ThreadSnapshot { thread, .. } | Change::Thread { thread, .. } => {
+            let baseline = matches!(change, Change::ThreadSnapshot { .. });
+            watch.accept(
+                ThreadWatch {
+                    thread: *thread,
                     generation,
-                    harness,
-                    model,
-                }) if harness == "claude" && model == "opus" => Some(generation),
-                _ => None,
-            })
-            .expect("probes the model's options");
-
-        // The server's entry after the probe carries the model's levels.
-        let listed = app.harnesses[0].clone();
-        let mut probed = listed.clone();
-        probed.options[0].choices[1].thinking = Some(DependentOption {
-            id: "effort".into(),
-            name: "Effort".into(),
-            description: None,
-            value: OptionValue::Select("high".into()),
-            choices: vec![DependentChoice {
-                value: "high".into(),
-                name: "High".into(),
-                description: None,
-            }],
-        });
-
-        // A list requested after the probe is newer than the probe's entry,
-        // so the late probe reply must not replace it.
-        let generation = app.next_harness_generation();
-        app.on_outcome(Outcome::Harnesses {
-            generation,
-            harnesses: vec![listed],
-        });
-        app.on_outcome(Outcome::HarnessOptions {
-            generation: probe,
-            harness: probed.clone(),
-        });
-        assert_eq!(app.current_value(OptionRole::Thinking), None);
-
-        // Otherwise the probe's entry replaces the harness.
-        let generation = app.next_harness_generation();
-        app.on_outcome(Outcome::HarnessOptions {
-            generation,
-            harness: probed,
-        });
-        assert_eq!(
-            app.current_value(OptionRole::Thinking).as_deref(),
-            Some("High")
-        );
-    }
-
-    #[test]
-    fn resume_picker_switches_tabs_between_project_active_done_and_archived() {
-        use viz_client::protocol::{Lifecycle, Shelf};
-
-        let mut app = app();
-        app.settings.project = Some("/repo/a".into());
-        let make =
-            |id: u128, title: &str, project: &str, shelf: Shelf, archived: bool| ThreadSummary {
-                id: ThreadId::from_u128(id),
-                title: title.into(),
-                harness: "claude".into(),
-                harness_name: "Claude".into(),
-                model: Some("Opus".into()),
-                thinking: None,
-                project: Some(project.into()),
-                worktree: None,
-                parent: None,
-                parent_environment: None,
-                status: ThreadStatus::Idle,
-                shelf,
-                attention: None,
-                waiting_on: 0,
-                lifecycle: Lifecycle {
-                    archived,
-                    ..Lifecycle::default()
                 },
-                last_input_at: None,
-                updated_at: i64::try_from(id).unwrap_or(0),
-            };
-        app.workspace = Some(WorkspaceReplica::from_snapshot(
-            1,
-            viz_client::protocol::WorkspaceSnapshot {
-                draft_summaries: Vec::new(),
-                projects: Vec::new(),
-                threads: vec![
-                    make(1, "Here", "/repo/a", Shelf::Active, false),
-                    make(2, "Other", "/repo/b", Shelf::Active, false),
-                    make(3, "Finished", "/repo/a", Shelf::Settled, false),
-                    make(4, "Old", "/repo/a", Shelf::Settled, true),
-                ],
-                delegated: Vec::new(),
-            },
-        ));
-        app.open_threads();
-        let tab0 = app
-            .pick
-            .as_ref()
-            .expect("resume open")
-            .selected()
-            .expect("item")
-            .label
-            .clone();
-        assert!(tab0.contains("Here") || tab0.contains("Finished"));
-
-        // Tab -> Active -> Done -> Archived
-        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // Active
-        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // Done
-        let done_label = app
-            .pick
-            .as_ref()
-            .expect("done")
-            .selected()
-            .expect("item")
-            .label
-            .clone();
-        assert!(done_label.contains("Finished"), "got {done_label}");
-        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // Archived
-        let archived_label = app
-            .pick
-            .as_ref()
-            .expect("archived")
-            .selected()
-            .expect("item")
-            .label
-            .clone();
-        assert!(archived_label.contains("Old"), "got {archived_label}");
-    }
-
-    #[test]
-    fn dirty_worktree_removal_offers_force_confirmation() {
-        let mut app = app();
-        app.take_effects();
-        app.on_outcome(Outcome::WorktreeDirty {
-            path: "/tmp/wt".into(),
-        });
-        let pick = app.pick.as_mut().expect("force confirm picker");
-        pick.down();
-        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.take_effects().iter().any(|eff| matches!(
-            eff,
-            Effect::Job(Job::RemoveWorktree(RemoveWorktree { path, force: true }))
-                if path == "/tmp/wt"
-        )));
-    }
-
-    #[test]
-    fn env_picker_emits_switch_environment_effect() {
-        use viz_client::protocol::EnvironmentStatus;
-
-        let mut app = app();
-        app.environments = vec![
-            Environment {
-                id: "test".into(),
-                status: EnvironmentStatus::Local,
-                url: None,
-            },
-            Environment {
-                id: "remote-box".into(),
-                status: EnvironmentStatus::Reachable,
-                url: None,
-            },
-        ];
-        app.take_effects();
-        app.submit_text("/env");
-        let pick = app.pick.as_mut().expect("env picker");
-        pick.set_query("remote".into());
-        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.take_effects().iter().any(|eff| matches!(
-            eff,
-            Effect::SwitchEnvironment(env) if env == "remote-box"
-        )));
-    }
-
-    #[test]
-    fn markdown_editor_handles_fences_lists_and_code_completion_guard() {
-        let mut app = app();
-        app.take_effects();
-
-        // Plain Enter inside a fenced code block inserts an indented newline
-        // instead of submitting.
-        app.editor.set_text("```rust\n  let x = 1;");
-        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.editor.text(), "```rust\n  let x = 1;\n  ");
-        assert!(
-            app.take_effects().is_empty(),
-            "Enter inside code fence must not submit"
-        );
-
-        // Shift+Enter continues numbered lists and Tab/BackTab
-        // indents/outdents.
-        app.editor.set_text("1. first");
-        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
-        assert_eq!(app.editor.text(), "1. first\n2. ");
-        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.editor.text(), "1. first\n  2. ");
-        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-        assert_eq!(app.editor.text(), "1. first\n2. ");
-
-        // Inline code suppresses mention completion triggers.
-        app.editor.set_text("check `$HOME");
-        app.refresh_completion();
-        assert!(app.completion.is_none());
+                baseline,
+            )
+        }
+        Change::ThreadRemoved { thread } => watch.remove(ThreadWatch {
+            thread: *thread,
+            generation,
+        }),
+        Change::Git { .. } => watch.latest().map(|watch| watch.generation) == Some(generation),
+        Change::WorkspaceSnapshot(_) | Change::Workspace { .. } | Change::Harnesses => true,
     }
 }

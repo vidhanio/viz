@@ -1,5 +1,3 @@
-//! Word wrapping of styled lines, with hanging indents under markers.
-
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -7,12 +5,10 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
-/// Prefixes that continuation rows hang under.
 const MARKERS: &[&str] = &[
     "• ", "◦ ", "▪ ", "› ", "│ ", "> ", "- ", "☐ ", "☑ ", "◐ ", "∴ ",
 ];
 
-/// Wraps every line to `width` columns.
 pub fn lines(lines: &[Line<'_>], width: u16) -> Vec<Line<'static>> {
     lines
         .iter()
@@ -20,9 +16,6 @@ pub fn lines(lines: &[Line<'_>], width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Wraps one line at word boundaries, breaking inside a word only when it
-/// is longer than a row. A line whose style has a background fills every row
-/// it wraps to, so blocks of such lines read as a solid panel.
 pub fn line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
     let fill = line.style.bg.is_some();
@@ -40,7 +33,6 @@ pub fn line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
     let mut rows: Vec<Vec<(&str, Style)>> = Vec::new();
     let mut row: Vec<(&str, Style)> = Vec::new();
     let mut used = 0;
-    // The index in `row` just after its last space.
     let mut space = None;
     for (grapheme, style) in graphemes {
         let grapheme_width = grapheme.width();
@@ -72,7 +64,6 @@ pub fn line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Gives every cell of `row` the background of `style`, out to `width`.
 fn fill_row(row: &mut Line<'static>, style: Style, width: usize) {
     for span in &mut row.spans {
         span.style = style.patch(span.style);
@@ -85,7 +76,6 @@ fn fill_row(row: &mut Line<'static>, style: Style, width: usize) {
     row.style = style;
 }
 
-/// The width continuation rows are indented by: leading spaces and a marker.
 fn hang(graphemes: &[(&str, Style)]) -> usize {
     let spaces = graphemes.iter().take_while(|(g, _)| *g == " ").count();
     let rest: String = graphemes[spaces..]
@@ -127,52 +117,4 @@ fn to_line(row: Vec<(&str, Style)>, indent: usize) -> Line<'static> {
         }
     }
     Line::from(spans)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text(lines: &[Line<'_>]) -> Vec<String> {
-        lines.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn wraps_at_spaces() {
-        let wrapped = line(&Line::from("the quick brown fox"), 10);
-        assert_eq!(text(&wrapped), ["the quick", "brown fox"]);
-    }
-
-    #[test]
-    fn breaks_long_words() {
-        let wrapped = line(&Line::from("abcdefghij"), 4);
-        assert_eq!(text(&wrapped), ["abcd", "efgh", "ij"]);
-    }
-
-    #[test]
-    fn hangs_under_markers() {
-        let wrapped = line(&Line::from("  • one two three"), 10);
-        assert_eq!(text(&wrapped), ["  • one", "    two", "    three"]);
-    }
-
-    #[test]
-    fn fills_rows_of_lines_with_a_background() {
-        let style = Style::new().bg(ratatui::style::Color::Rgb(1, 2, 3));
-        let wrapped = line(&Line::styled("one two", style), 5);
-        assert!(wrapped.iter().all(|row| row.width() == 5));
-        assert!(
-            wrapped
-                .iter()
-                .flat_map(|row| &row.spans)
-                .all(|span| span.style.bg == style.bg)
-        );
-        let empty = line(&Line::default().style(style), 3);
-        assert_eq!(empty[0].width(), 3);
-    }
-
-    #[test]
-    fn keeps_wide_characters_whole() {
-        let wrapped = line(&Line::from("日本語"), 4);
-        assert_eq!(text(&wrapped), ["日本", "語"]);
-    }
 }

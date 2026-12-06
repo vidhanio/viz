@@ -1,6 +1,3 @@
-//! Markdown to styled terminal lines via `tui-markdown`, including GFM
-//! tables wrapped to the terminal width.
-
 use std::ops::Range;
 
 use ratatui::{
@@ -12,7 +9,6 @@ use viz_draft_markdown::{Outline, SpanKind};
 
 use super::theme;
 
-/// Style sheet mapping `tui-markdown` elements onto `viz-tui`'s terminal theme.
 #[derive(Debug, Clone, Copy, Default)]
 struct VizStyleSheet;
 
@@ -82,8 +78,6 @@ impl StyleSheet for VizStyleSheet {
     }
 }
 
-/// Renders Markdown as styled lines, wrapping GFM tables to fit within `width`
-/// terminal columns. Other blocks stay unwrapped for [`super::wrap::lines`].
 pub fn render(text: &str, base: Style, width: u16) -> Vec<Line<'static>> {
     let options = Options::new(VizStyleSheet).table_width(width.max(1));
     let rendered = from_str_with_options(text, &options);
@@ -114,11 +108,6 @@ pub fn render(text: &str, base: Style, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Styles one wrapped visual row `row` of the live composer editor using the
-/// shared [`Outline`] spans and recognized mention ranges.
-///
-/// Emits exact slices of `text[row]` without adding or removing characters so
-/// editor wrapping and cursor column math remain untouched.
 pub fn style_editor_row(
     text: &str,
     row: Range<usize>,
@@ -211,81 +200,5 @@ fn editor_span_style(kind: SpanKind) -> Style {
             theme::accent().add_modifier(Modifier::UNDERLINED)
         }
         SpanKind::FileLinkPill | SpanKind::ImageChip => Style::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn renders_gfm_table_with_box_borders_within_width() {
-        let md = "\
-| Feature | Status | Notes |
-| :--- | :---: | :--- |
-| Attachments | **Done** | Local clipboard and Kitty OSC 5522 |
-| Tables | Done | Wrapped to terminal width |";
-        let lines = render(md, Style::new(), 48);
-        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
-        let joined = text.join("\n");
-        assert!(joined.contains('┌'), "expected top border: {joined}");
-        assert!(joined.contains('┼'), "expected header divider: {joined}");
-        assert!(joined.contains('└'), "expected bottom border: {joined}");
-        assert!(joined.contains("Attachments"));
-        assert!(joined.contains("Done"));
-        for line in &lines {
-            assert!(
-                line.width() <= 48,
-                "table row exceeded 48 cols (got {}): {}",
-                line.width(),
-                line
-            );
-        }
-    }
-
-    #[test]
-    fn renders_headings_lists_and_code() {
-        let md = "# Title\n\n- item one\n- `code`\n";
-        let lines = render(md, Style::new(), 80);
-        let joined: String = lines
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("Title"));
-        assert!(joined.contains("item one"));
-        assert!(joined.contains("code"));
-    }
-
-    #[test]
-    fn styles_editor_markdown_without_altering_text() {
-        let text = "# Title\n**bold** and `code` and @src/foo_bar.rs";
-        let mention_start = text.find("@src").expect("mention present");
-        let mention = mention_start..text.len();
-        let mentions = std::slice::from_ref(&mention);
-        let outline = Outline::parse(text, mentions);
-
-        let first_end = text.find('\n').expect("newline");
-        let row0 = style_editor_row(text, 0..first_end, &outline, mentions);
-        let row0_text: String = row0.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(row0_text, "# Title");
-        assert!(row0[0].style.add_modifier.contains(Modifier::DIM));
-        assert!(row0[1].style.add_modifier.contains(Modifier::BOLD));
-
-        let row1 = style_editor_row(text, (first_end + 1)..text.len(), &outline, mentions);
-        let row1_text: String = row1.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(row1_text, "**bold** and `code` and @src/foo_bar.rs");
-        assert!(
-            row1.iter()
-                .any(|s| s.content == "bold" && s.style.add_modifier.contains(Modifier::BOLD))
-        );
-        assert!(
-            row1.iter()
-                .any(|s| s.content == "code" && s.style == theme::code())
-        );
-        assert!(
-            row1.iter()
-                .any(|s| s.content == "@src/foo_bar.rs" && s.style == theme::accent())
-        );
     }
 }

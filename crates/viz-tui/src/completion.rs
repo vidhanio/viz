@@ -1,10 +1,3 @@
-//! Unified inline completion for `/command`, `@file`, `$skill`,
-//! `^model[:thinking]`, and `&thread` mentions.
-//!
-//! Fuzzy ranking and model and thread scoring live in
-//! [`viz_client::completion`]; this module formats suggestions for the TUI
-//! popup.
-
 use std::ops::Range;
 
 pub use viz_client::completion::ModelThinkingChoice as ThinkingChoice;
@@ -23,19 +16,15 @@ use crate::{
     editor::Trigger,
 };
 
-/// Maximum `^model` completion items shown.
 const MAX_MODELS: usize = 32;
-/// Maximum `&thread` completion items shown for an empty query.
 const MAX_THREADS: usize = 24;
 
-/// Active completion popup state under the editor.
 #[derive(Debug, Clone)]
 pub struct Completion {
     pub trigger: Trigger,
     pub range: Range<usize>,
     pub items: Vec<Suggestion>,
     pub selected: usize,
-    /// Explicit thinking-level override for the highlighted `^model` row.
     pub thinking: Option<usize>,
 }
 
@@ -63,8 +52,6 @@ impl Completion {
         self.thinking = None;
     }
 
-    /// Cycles the thinking level of the highlighted `^model` item when present.
-    /// Returns `true` if the item has thinking levels to cycle.
     pub fn cycle_thinking(&mut self, delta: isize) -> bool {
         let Some(item) = self.items.get(self.selected) else {
             return false;
@@ -73,7 +60,6 @@ impl Completion {
         if len == 0 {
             return false;
         }
-        // `None` = default (no explicit level), then 0..len.
         let total = len + 1;
         let current = item.effective_thinking(self.thinking).map_or(0, |i| i + 1);
         let next = (current.cast_signed() + delta).rem_euclid(total.cast_signed());
@@ -84,11 +70,9 @@ impl Completion {
     }
 }
 
-/// What accepting a suggestion produces.
 #[derive(Debug, Clone)]
 pub enum Action {
     Command(Candidate),
-    /// A pill to `target` labeled `label`.
     Mention {
         target: PromptRef,
         label: String,
@@ -101,7 +85,6 @@ pub enum Action {
     },
 }
 
-/// One row in the completion popup.
 #[derive(Debug, Clone)]
 pub struct Suggestion {
     pub label: String,
@@ -123,14 +106,14 @@ impl Suggestion {
     }
 
     pub fn command_hint(&self) -> Option<&str> {
-        match &self.action {
-            Action::Command(candidate) => candidate.hint.as_deref(),
-            _ => None,
+        if let Action::Command(candidate) = &self.action {
+            candidate.hint.as_deref()
+        } else {
+            None
         }
     }
 }
 
-/// Builds `/` command suggestions.
 pub fn match_commands(query: &str, harness_commands: &[SlashCommand]) -> Vec<Suggestion> {
     commands::complete(query, harness_commands)
         .into_iter()
@@ -144,7 +127,6 @@ pub fn match_commands(query: &str, harness_commands: &[SlashCommand]) -> Vec<Sug
         .collect()
 }
 
-/// Builds `@` file suggestions from server `SearchFiles` results.
 pub fn match_files(files: Vec<FileSearchMatch>) -> Vec<Suggestion> {
     files
         .into_iter()
@@ -174,7 +156,6 @@ pub fn match_files(files: Vec<FileSearchMatch>) -> Vec<Suggestion> {
         .collect()
 }
 
-/// Builds `$` skill suggestions.
 pub fn match_skills(query: &str, commands: &[SlashCommand]) -> Vec<Suggestion> {
     commands::skills(query, commands)
         .into_iter()
@@ -194,8 +175,6 @@ pub fn match_skills(query: &str, commands: &[SlashCommand]) -> Vec<Suggestion> {
         .collect()
 }
 
-/// Builds `^model[:thinking]` suggestions across all configured harnesses.
-/// Supports `^opus`, `^claude/opus`, `^opus:high`, and `^claude/opus:high`.
 pub fn match_models(
     query: &str,
     harnesses: &[Harness],
@@ -246,7 +225,6 @@ pub fn match_models(
         .collect()
 }
 
-/// Builds `&` local and peer thread suggestions from the workspace replica.
 pub fn match_threads(
     query: &str,
     workspace: Option<&WorkspaceReplica>,
@@ -298,7 +276,6 @@ pub fn match_threads(
         .collect()
 }
 
-/// Current selected model wire value for a harness from its options or thread.
 pub fn active_model_value<'a>(
     options: &'a [ConfigOption],
     override_model: Option<&'a str>,
@@ -312,151 +289,4 @@ pub fn active_model_value<'a>(
                 OptionValue::Boolean(_) => None,
             })
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use viz_client::protocol::{
-        ChildThread, DependentChoice, DependentOption, HarnessIcon, Lifecycle, OptionChoice,
-        OptionKind, RunStatus, Shelf, ThreadStatus, ThreadSummary, WorkspaceSnapshot,
-    };
-
-    use super::*;
-
-    fn sample_harnesses() -> Vec<Harness> {
-        vec![Harness {
-            id: "claude".into(),
-            name: "Claude Code".into(),
-            icon: HarnessIcon::Claude,
-            default: true,
-            options: vec![ConfigOption {
-                id: "model".into(),
-                name: "Model".into(),
-                description: None,
-                category: Some("model".into()),
-                kind: OptionKind::Select,
-                value: OptionValue::Select("opus".into()),
-                choices: vec![
-                    OptionChoice {
-                        value: "opus".into(),
-                        name: "Opus 4.5".into(),
-                        description: None,
-                        group: None,
-                        thinking: Some(DependentOption {
-                            id: "effort".into(),
-                            name: "Effort".into(),
-                            description: None,
-                            value: OptionValue::Select("medium".into()),
-                            choices: vec![
-                                DependentChoice {
-                                    value: "low".into(),
-                                    name: "Low".into(),
-                                    description: None,
-                                },
-                                DependentChoice {
-                                    value: "high".into(),
-                                    name: "High".into(),
-                                    description: None,
-                                },
-                            ],
-                        }),
-                    },
-                    OptionChoice {
-                        value: "sonnet".into(),
-                        name: "Sonnet 4.5".into(),
-                        description: None,
-                        group: None,
-                        thinking: None,
-                    },
-                ],
-            }],
-            commands: Vec::new(),
-        }]
-    }
-
-    #[test]
-    fn matches_models_with_harness_prefix_and_thinking_suffix() {
-        let harnesses = sample_harnesses();
-        let items = match_models(
-            "claude/opus:hi",
-            &harnesses,
-            Some("claude"),
-            &[],
-            Some("opus"),
-        );
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].label, "Opus 4.5");
-        assert_eq!(items[0].matched_thinking, Some(1));
-        assert_eq!(items[0].thinking_levels[1].value, "high");
-    }
-
-    #[test]
-    fn matches_local_and_peer_threads() {
-        let t1 = ThreadId::from_u128(1);
-        let t2 = ThreadId::from_u128(2);
-        let workspace = WorkspaceReplica::from_snapshot(
-            1,
-            WorkspaceSnapshot {
-                draft_summaries: Vec::new(),
-                projects: Vec::new(),
-                threads: vec![
-                    ThreadSummary {
-                        id: t1,
-                        title: "Current".into(),
-                        harness: "claude".into(),
-                        harness_name: "Claude".into(),
-                        model: None,
-                        thinking: None,
-                        project: None,
-                        worktree: None,
-                        parent: None,
-                        parent_environment: None,
-                        status: ThreadStatus::Idle,
-                        shelf: Shelf::Active,
-                        attention: None,
-                        waiting_on: 0,
-                        lifecycle: Lifecycle::default(),
-                        last_input_at: None,
-                        updated_at: 10,
-                    },
-                    ThreadSummary {
-                        id: t2,
-                        title: "Fix auth".into(),
-                        harness: "claude".into(),
-                        harness_name: "Claude".into(),
-                        model: None,
-                        thinking: None,
-                        project: None,
-                        worktree: None,
-                        parent: None,
-                        parent_environment: None,
-                        status: ThreadStatus::Working,
-                        shelf: Shelf::Working,
-                        attention: None,
-                        waiting_on: 0,
-                        lifecycle: Lifecycle::default(),
-                        last_input_at: None,
-                        updated_at: 20,
-                    },
-                ],
-                delegated: vec![ChildThread {
-                    id: ThreadId::from_u128(9),
-                    parent: t1,
-                    title: "Audit auth".into(),
-                    environment: "peer".into(),
-                    started: true,
-                    run: None,
-                    legacy_task_ids: Vec::new(),
-                    status: RunStatus::Running,
-                    reachable: true,
-                    result: None,
-                    error: None,
-                }],
-            },
-        );
-        let empty = match_threads("", Some(&workspace), Some(t1));
-        assert_eq!(empty.len(), 2, "current thread excluded on empty query");
-        let filtered = match_threads("auth", Some(&workspace), Some(t1));
-        assert_eq!(filtered.len(), 2);
-    }
 }

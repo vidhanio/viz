@@ -1,6 +1,3 @@
-//! The full rendered document: the thread transcript, live tail, status,
-//! requests, editor, suggestions, and footer.
-
 use std::time::Instant;
 
 use ratatui::{
@@ -12,7 +9,7 @@ use viz_client::protocol::{RequestBody, RequestBodyView, WorktreeTarget, questio
 use viz_transcript::present;
 
 use super::{
-    app::{Agent, App, Standing, request_choices},
+    app::{Agent, Answering, App, Standing, request_choices},
     editor::Trigger,
     markdown,
     picker::truncate,
@@ -22,19 +19,20 @@ use super::{
 };
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-/// Suggestions shown at once.
 const SUGGESTIONS: usize = 8;
 
-/// The full document's wrapped, encoded rows and optional editor/picker cursor.
-pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, u16)>) {
+pub struct Document {
+    pub rows: Vec<RenderedRow>,
+    pub cursor: Option<(usize, u16)>,
+}
+
+pub fn document(app: &mut App, width: u16) -> Document {
     let cwd = app.state.as_ref().map(|state| state.cwd.clone());
     let mut rows = app.transcript.render_rows(
         width,
         app.options,
         cwd.as_deref(),
-        app.cwd_generation,
-        app.pending_prompt.as_deref(),
-        true,
+        super::transcript::Render::Live(app.pending_prompt.as_deref()),
     );
 
     let mut bottom: Vec<Line<'static>> = Vec::new();
@@ -58,7 +56,8 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
                 .is_some_and(|(_, answering)| {
                     request_choices(&answering.body, answering.field).is_none()
                 });
-        let thinking = app.current_value(viz_client::protocol::OptionRole::Thinking);
+        let thinking =
+            super::app::options::current_value(app, viz_client::protocol::OptionRole::Thinking);
         bottom.extend(queued(app, width));
         bottom.extend(attachments_strip(app, width));
         bottom.push(rule(width, theme::thinking_level(thinking.as_deref())));
@@ -78,19 +77,19 @@ pub fn document(app: &mut App, width: u16) -> (Vec<RenderedRow>, Option<(usize, 
     }
     let shift = rows.len();
     rows.extend(bottom_rows);
-    (rows, cursor.map(|(row, column)| (row + shift, column)))
+    Document {
+        rows,
+        cursor: cursor.map(|(row, column)| (row + shift, column)),
+    }
 }
 
-/// The transcript without live chrome, drawn on exit so scrollback stays clean.
-pub fn final_transcript(app: &mut App, width: u16) -> Vec<RenderedRow> {
+pub fn final_transcript(app: &App, width: u16) -> Vec<RenderedRow> {
     let cwd = app.state.as_ref().map(|state| state.cwd.clone());
     app.transcript.render_rows(
         width,
         app.options,
         cwd.as_deref(),
-        app.cwd_generation,
-        None,
-        false,
+        super::transcript::Render::Committed,
     )
 }
 
@@ -159,7 +158,7 @@ fn setup_failure(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
-    let agents = app.agents();
+    let agents = super::app::agents::agents(app);
     let waiting: Vec<&Agent> = agents
         .iter()
         .filter(|agent| agent.standing == Standing::Question)
@@ -222,48 +221,78 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     };
     if let RequestBodyView::Deferred { message_preview } = &request.body {
-        let hint = if app.request_loading() {
-            format!("{} Loading question…", SPINNER[app.frame % SPINNER.len()])
-        } else {
-            "Couldn’t load the question · press Enter to retry".to_owned()
-        };
-        return vec![
-            Line::from(vec![
-                Span::styled("◆ ", theme::warning()),
-                Span::styled(message_preview.clone(), theme::bold()),
-            ]),
-            Line::styled(format!("  {hint}"), theme::dim()),
-        ];
+        return deferred_request(app, message_preview);
     }
     let Some(answering) = app.answering.as_ref() else {
         return Vec::new();
     };
-    let mut lines = Vec::new();
     let choices = request_choices(&answering.body, answering.field);
     let RequestBody::Question { message, schema } = &answering.body;
-    lines.push(Line::from(vec![
+    let mut lines = vec![Line::from(vec![
         Span::styled("◆ ", theme::warning()),
         Span::styled(message.clone(), theme::bold()),
-    ]));
+    ])];
+    lines.extend(request_fields(answering, schema));
+    if let Some(choices) = &choices {
+        lines.extend(choice_lines(choices, answering));
+    }
+    if let Some(error) = &answering.error {
+        lines.push(Line::styled(format!("  {error}"), theme::error()));
+    }
+    lines.push(Line::styled(
+        format!("  {}", choice_hint(choices.as_ref())),
+        theme::dim(),
+    ));
+    wrap::lines(&lines, width)
+}
+
+fn deferred_request(app: &App, preview: &str) -> Vec<Line<'static>> {
+    let hint = if app.request_loading() {
+        format!("{} Loading question…", SPINNER[app.frame % SPINNER.len()])
+    } else {
+        "Couldn’t load the question · press Enter to retry".to_owned()
+    };
+    vec![
+        Line::from(vec![
+            Span::styled("◆ ", theme::warning()),
+            Span::styled(preview.to_owned(), theme::bold()),
+        ]),
+        Line::styled(format!("  {hint}"), theme::dim()),
+    ]
+}
+
+fn request_fields(answering: &Answering, schema: &serde_json::Value) -> Vec<Line<'static>> {
     let fields: Vec<_> = question_fields(schema)
         .into_iter()
         .filter(|field| field.kind != viz_client::protocol::FieldKind::Unsupported)
         .collect();
-    if let Some(field) = fields.get(answering.field) {
-        let mut spans = vec![Span::styled(format!("  {}", field.title), theme::accent())];
-        if fields.len() > 1 {
-            spans.push(Span::styled(
-                format!("  ({} of {})", answering.field + 1, fields.len()),
-                theme::dim(),
-            ));
-        }
-        lines.push(Line::from(spans));
-        if let Some(description) = field.description {
-            lines.push(Line::styled(format!("  {description}"), theme::dim()));
-        }
+    let Some(field) = fields.get(answering.field) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mut spans = vec![Span::styled(format!("  {}", field.title), theme::accent())];
+    if fields.len() > 1 {
+        spans.push(Span::styled(
+            format!("  ({} of {})", answering.field + 1, fields.len()),
+            theme::dim(),
+        ));
     }
-    if let Some(choices) = &choices {
-        for (index, label) in choices.labels.iter().enumerate() {
+    lines.push(Line::from(spans));
+    if let Some(description) = field.description {
+        lines.push(Line::styled(format!("  {description}"), theme::dim()));
+    }
+    lines
+}
+
+fn choice_lines(
+    choices: &super::app::requests::Choices,
+    answering: &Answering,
+) -> Vec<Line<'static>> {
+    choices
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
             let selected = index == answering.selected;
             let mark = if choices.multiple {
                 if answering.chosen.contains(&choices.values[index]) {
@@ -274,7 +303,7 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
             } else {
                 ""
             };
-            lines.push(Line::from(vec![
+            Line::from(vec![
                 Span::styled(if selected { "› " } else { "  " }, theme::accent()),
                 Span::styled(format!("{}. {mark}", index + 1), theme::dim()),
                 Span::styled(
@@ -285,19 +314,17 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
                         Style::new()
                     },
                 ),
-            ]));
-        }
-    }
-    if let Some(error) = &answering.error {
-        lines.push(Line::styled(format!("  {error}"), theme::error()));
-    }
-    let hint = match &choices {
+            ])
+        })
+        .collect()
+}
+
+const fn choice_hint(choices: Option<&super::app::requests::Choices>) -> &'static str {
+    match choices {
         Some(choices) if choices.multiple => "↑↓ move · space toggle · enter confirm · esc decline",
         Some(_) => "↑↓ choose · enter confirm · esc decline",
         None => "type an answer · enter confirm · esc decline",
-    };
-    lines.push(Line::styled(format!("  {hint}"), theme::dim()));
-    wrap::lines(&lines, width)
+    }
 }
 
 fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
@@ -353,9 +380,8 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     )
 }
 
-/// Messages waiting for the running turn to stop, one line each.
 fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
-    let queue = app.queue();
+    let queue = super::app::queue::queue(app);
     if queue.is_empty() {
         return Vec::new();
     }
@@ -422,7 +448,6 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
         .selected
         .saturating_sub(SUGGESTIONS - 1)
         .min(completion.items.len().saturating_sub(SUGGESTIONS));
-    let prefix = completion.trigger.sigil();
     let label_width = completion
         .items
         .iter()
@@ -437,46 +462,7 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
         .enumerate()
         .skip(start)
         .take(SUGGESTIONS)
-        .map(|(index, item)| {
-            let selected = index == completion.selected;
-            let effective_thinking = if selected {
-                item.effective_thinking(completion.thinking)
-            } else {
-                item.matched_thinking
-            };
-            let thinking_suffix = effective_thinking
-                .and_then(|idx| item.thinking_levels.get(idx))
-                .map(|level| format!(" · {}", level.label))
-                .unwrap_or_default();
-            let label = format!("{prefix}{}{thinking_suffix}", item.label);
-            let pad = (label_width + 1).saturating_sub(label.width());
-            let room = usize::from(width).saturating_sub(label.width() + pad + 2);
-            let mut detail = item.detail.clone();
-            if let Some(hint) = item.command_hint() {
-                detail = format!("{hint} · {detail}");
-            }
-            if selected && completion.trigger == Trigger::Model && !item.thinking_levels.is_empty()
-            {
-                if detail.is_empty() {
-                    "←→ thinking".clone_into(&mut detail);
-                } else {
-                    detail = format!("{detail} · ←→ thinking");
-                }
-            }
-            Line::from(vec![
-                Span::styled(if selected { "› " } else { "  " }, theme::accent()),
-                Span::styled(
-                    label,
-                    if selected {
-                        theme::selected()
-                    } else {
-                        theme::accent()
-                    },
-                ),
-                Span::raw(" ".repeat(pad)),
-                Span::styled(truncate(&detail, room), theme::dim()),
-            ])
-        })
+        .map(|(index, item)| completion_line(completion, item, index, label_width, width))
         .collect();
     if completion.items.len() > SUGGESTIONS {
         lines.push(Line::styled(
@@ -487,51 +473,60 @@ fn completion(app: &App, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// Where the thread runs: its directory, branch, and uncommitted changes.
-fn location(app: &App) -> Vec<Span<'static>> {
-    let directory = app
-        .state
-        .as_ref()
-        .map(|state| state.cwd.clone())
-        .or_else(|| app.settings.project.clone())
-        .unwrap_or_else(|| app.ctx.cwd.display().to_string());
-    let directory = if app.ctx.same_host
-        && let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty())
-        && let Ok(relative) = std::path::Path::new(&directory).strip_prefix(home)
-    {
-        std::path::Path::new("~")
-            .join(relative)
-            .display()
-            .to_string()
+fn completion_line(
+    completion: &crate::completion::Completion,
+    item: &crate::completion::Suggestion,
+    index: usize,
+    label_width: usize,
+    width: u16,
+) -> Line<'static> {
+    let selected = index == completion.selected;
+    let effective_thinking = if selected {
+        item.effective_thinking(completion.thinking)
     } else {
-        directory
+        item.matched_thinking
     };
-    let pending = app.launch_checkout().filter(|_| app.state.is_none());
-    let branch = app
-        .git
-        .as_ref()
-        .and_then(|git| git.branch.clone())
-        .or_else(|| {
-            app.state
-                .as_ref()
-                .and_then(|state| state.worktree.as_ref())
-                .and_then(|worktree| worktree.branch.clone())
-        })
-        .or_else(|| match &pending {
-            Some(WorktreeTarget::New { .. }) => Some("new worktree".to_owned()),
-            Some(WorktreeTarget::Existing { path }) => Some(path.clone()),
-            Some(WorktreeTarget::Local) | None => None,
-        })
-        .or_else(|| {
-            let project = app
-                .state
-                .as_ref()
-                .and_then(|state| state.project.clone())
-                .or_else(|| app.settings.project.clone())?;
-            app.workspace.as_ref()?.project(&project)?.branch.clone()
-        });
+    let thinking_suffix = effective_thinking
+        .and_then(|idx| item.thinking_levels.get(idx))
+        .map(|level| format!(" · {}", level.label))
+        .unwrap_or_default();
+    let label = format!(
+        "{}{}{thinking_suffix}",
+        completion.trigger.sigil(),
+        item.label
+    );
+    let pad = (label_width + 1).saturating_sub(label.width());
+    let room = usize::from(width).saturating_sub(label.width() + pad + 2);
+    let mut detail = item.detail.clone();
+    if let Some(hint) = item.command_hint() {
+        detail = format!("{hint} · {detail}");
+    }
+    if selected && completion.trigger == Trigger::Model && !item.thinking_levels.is_empty() {
+        if detail.is_empty() {
+            "←→ thinking".clone_into(&mut detail);
+        } else {
+            detail = format!("{detail} · ←→ thinking");
+        }
+    }
+    Line::from(vec![
+        Span::styled(if selected { "› " } else { "  " }, theme::accent()),
+        Span::styled(
+            label,
+            if selected {
+                theme::selected()
+            } else {
+                theme::accent()
+            },
+        ),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(truncate(&detail, room), theme::dim()),
+    ])
+}
+
+fn location(app: &App) -> Vec<Span<'static>> {
+    let directory = short_directory(app);
     let mut left = vec![Span::styled(directory, theme::dim())];
-    if let Some(branch) = branch {
+    if let Some(branch) = git_branch(app) {
         left.push(Span::styled(format!(" ⎇ {branch}"), theme::dim()));
     }
     if let Some(changes) = app
@@ -552,12 +547,68 @@ fn location(app: &App) -> Vec<Span<'static>> {
     left
 }
 
+fn short_directory(app: &App) -> String {
+    let directory = app
+        .state
+        .as_ref()
+        .map(|state| state.cwd.clone())
+        .or_else(|| app.settings.project.clone())
+        .unwrap_or_else(|| app.ctx.cwd.display().to_string());
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        return directory;
+    };
+    if !app.ctx.same_host {
+        return directory;
+    }
+    let Ok(relative) = std::path::Path::new(&directory).strip_prefix(home) else {
+        return directory;
+    };
+    std::path::Path::new("~")
+        .join(relative)
+        .display()
+        .to_string()
+}
+
+fn git_branch(app: &App) -> Option<String> {
+    let pending = super::app::options::launch_checkout(app).filter(|_| app.state.is_none());
+    app.git
+        .as_ref()
+        .and_then(|git| git.branch.clone())
+        .or_else(|| {
+            app.state
+                .as_ref()
+                .and_then(|state| state.worktree.as_ref())
+                .and_then(|worktree| worktree.branch.clone())
+        })
+        .or_else(|| match &pending {
+            Some(WorktreeTarget::New { .. }) => Some("new worktree".to_owned()),
+            Some(WorktreeTarget::Existing { path }) => Some(path.clone()),
+            Some(WorktreeTarget::Local) | None => None,
+        })
+        .or_else(|| {
+            let project = app
+                .state
+                .as_ref()
+                .and_then(|state| state.project.clone())
+                .or_else(|| app.settings.project.clone())?;
+            app.workspace.as_ref()?.project(&project)?.branch.clone()
+        })
+}
+
 fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
-    let left = location(app);
+    let first = spread(
+        location(app),
+        vec![Span::styled(footer_title(app), theme::dim())],
+        width,
+    );
+    vec![first, spread(footer_status(app), footer_right(app), width)]
+}
+
+fn footer_title(app: &App) -> String {
     let child = app
         .summary()
         .is_some_and(|summary| summary.parent.is_some());
-    let title = app.title().map_or_else(
+    app.title().map_or_else(
         || {
             if app.thread.is_some() {
                 String::new()
@@ -572,29 +623,35 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
                 title.to_owned()
             }
         },
-    );
-    let first = spread(left, vec![Span::styled(title, theme::dim())], width);
+    )
+}
 
-    let second_left = if let Some((notice, until)) = &app.notice
+fn footer_status(app: &App) -> Vec<Span<'static>> {
+    if let Some((notice, until)) = &app.notice
         && Instant::now() < *until
     {
-        vec![Span::styled(notice.clone(), theme::warning())]
-    } else {
-        let harness = app.harness().map(|harness| harness.name.clone());
-        let env = (app.environments.len() > 1 || !app.ctx.same_host)
-            .then(|| format!("@{}", app.ctx.environment));
-        let parts: Vec<String> = [
-            child.then(|| "subagent (/parent)".to_owned()),
-            env,
-            harness,
-            app.current_value(viz_client::protocol::OptionRole::Model),
-            app.current_value(viz_client::protocol::OptionRole::Thinking),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        vec![Span::styled(parts.join(" · "), theme::dim())]
-    };
+        return vec![Span::styled(notice.clone(), theme::warning())];
+    }
+    let child = app
+        .summary()
+        .is_some_and(|summary| summary.parent.is_some());
+    let harness = app.harness().map(|harness| harness.name.clone());
+    let env = (app.environments.len() > 1 || !app.ctx.same_host)
+        .then(|| format!("@{}", app.ctx.environment));
+    let parts: Vec<String> = [
+        child.then(|| "subagent (/parent)".to_owned()),
+        env,
+        harness,
+        super::app::options::current_value(app, viz_client::protocol::OptionRole::Model),
+        super::app::options::current_value(app, viz_client::protocol::OptionRole::Thinking),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    vec![Span::styled(parts.join(" · "), theme::dim())]
+}
+
+fn footer_right(app: &App) -> Vec<Span<'static>> {
     let mut right = Vec::new();
     if let Some(usage) = app.state.as_ref().and_then(|state| state.usage)
         && usage.size > 0
@@ -616,10 +673,9 @@ fn footer(app: &App, width: u16) -> Vec<Line<'static>> {
         }
         right.push(Span::styled(cost, theme::dim()));
     }
-    vec![first, spread(second_left, right, width)]
+    right
 }
 
-/// `left` and `right` on one line, the left cut to fit.
 fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: u16) -> Line<'static> {
     let width = usize::from(width);
     let right_width: usize = right.iter().map(Span::width).sum();

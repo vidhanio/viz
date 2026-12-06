@@ -1,5 +1,3 @@
-//! Answering a harness's permission requests and questions.
-
 use crossterm::event::{KeyCode, KeyEvent};
 use viz_client::{
     protocol::{
@@ -9,156 +7,143 @@ use viz_client::{
     question::{parse_field_text, validate_answer},
 };
 
-use super::{App, Effect, Job};
+use super::App;
 
-impl App {
-    /// Handles a key while a request waits; `false` passes it to the editor
-    /// for typing a free-text answer.
-    pub(super) fn request_key(&mut self, key: KeyEvent) -> bool {
-        let (Some(request), Some(thread)) = (self.request().cloned(), self.thread) else {
-            self.answering = None;
-            return false;
-        };
-        let Some(answering) = &mut self.answering else {
-            return false;
-        };
-        let choices = request_choices(&answering.body, answering.field);
-        let typing = choices.is_none();
-        match key.code {
-            KeyCode::Esc => {
-                self.answer(thread, &request, RequestAnswer::Decline);
-                return true;
-            }
-            _ if typing => {
-                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-                    let text = self.editor.submit();
-                    self.answer_field(thread, &request, Some(text), None);
-                    return true;
-                }
-                return false;
-            }
-            _ => {}
+pub(super) fn request_key(app: &mut App, key: KeyEvent) -> bool {
+    let (Some(request), Some(thread)) = (app.request().cloned(), app.thread) else {
+        app.answering = None;
+        return false;
+    };
+    let choices = app
+        .answering
+        .as_ref()
+        .and_then(|answering| request_choices(&answering.body, answering.field));
+    let Some(choices) = choices else {
+        if key.code == KeyCode::Esc {
+            answer(app, thread, &request, RequestAnswer::Decline);
+            return true;
         }
-        let count = choices.as_ref().map_or(0, Choices::len);
-        let multiple = choices.as_ref().is_some_and(|choices| choices.multiple);
-        match key.code {
-            KeyCode::Up => answering.selected = answering.selected.saturating_sub(1),
-            KeyCode::Down => {
-                answering.selected = (answering.selected + 1).min(count.saturating_sub(1));
-            }
-            KeyCode::Char(' ') if multiple => {
-                if let Some(value) = choices
-                    .as_ref()
-                    .and_then(|choices| choices.values.get(answering.selected))
-                {
-                    if let Some(at) = answering.chosen.iter().position(|chosen| chosen == value) {
-                        answering.chosen.remove(at);
-                    } else {
-                        answering.chosen.push(value.clone());
-                    }
-                }
-            }
-            KeyCode::Char(digit @ '1'..='9') => {
-                let index = usize::from(digit as u8 - b'1');
-                if index < count {
-                    answering.selected = index;
-                    self.choose(thread, &request);
-                }
-            }
-            KeyCode::Enter => self.choose(thread, &request),
-            _ => {}
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            let text = app.editor.submit();
+            answer_field(app, thread, &request, Some(text), None);
+            return true;
         }
-        true
+        return false;
+    };
+    if key.code == KeyCode::Esc {
+        answer(app, thread, &request, RequestAnswer::Decline);
+        return true;
     }
-
-    pub(super) fn choose(&mut self, thread: ThreadId, request: &RunRequest) {
-        let Some(answering) = &self.answering else {
-            return;
-        };
-        let Some(choices) = request_choices(&answering.body, answering.field) else {
-            return;
-        };
-        if choices.multiple {
-            let chosen = answering.chosen.clone();
-            self.answer_field(thread, request, None, Some(FormValue::Choices(chosen)));
-        } else if let Some(value) = choices.values.get(answering.selected).cloned() {
-            let value = if choices.boolean {
-                FormValue::Boolean(value == "true")
+    let count = choices.labels.len();
+    let multiple = choices.multiple;
+    let Some(answering) = &mut app.answering else {
+        return false;
+    };
+    if key.code == KeyCode::Up {
+        answering.selected = answering.selected.saturating_sub(1);
+    } else if key.code == KeyCode::Down {
+        answering.selected = (answering.selected + 1).min(count.saturating_sub(1));
+    } else if key.code == KeyCode::Char(' ') && multiple {
+        if let Some(value) = choices.values.get(answering.selected) {
+            if let Some(at) = answering.chosen.iter().position(|chosen| chosen == value) {
+                answering.chosen.remove(at);
             } else {
-                FormValue::Text(value)
-            };
-            self.answer_field(thread, request, None, Some(value));
-        }
-    }
-
-    /// Records one question field and sends the answer after the last.
-    pub(super) fn answer_field(
-        &mut self,
-        thread: ThreadId,
-        request: &RunRequest,
-        text: Option<String>,
-        value: Option<FormValue>,
-    ) {
-        let Some(answering) = &mut self.answering else {
-            return;
-        };
-        let RequestBody::Question { schema, .. } = &answering.body;
-        let fields: Vec<_> = question_fields(schema)
-            .into_iter()
-            .filter(|field| field.kind != FieldKind::Unsupported)
-            .collect();
-        let Some(field) = fields.get(answering.field) else {
-            return;
-        };
-        let value = text
-            .map_or(Ok(value), |text| parse_field_text(field, text))
-            .and_then(|value| {
-                validate_answer(field, value.as_ref())?;
-                Ok(value)
-            });
-        match value {
-            Ok(value) => {
-                if let Some(value) = value {
-                    answering.values.insert(field.name.to_owned(), value);
-                }
-                answering.field += 1;
-                answering.error = None;
+                answering.chosen.push(value.clone());
             }
-            Err(error) => answering.error = Some(viz_client::report(&error)),
         }
-        answering.selected = 0;
-        answering.chosen.clear();
-        if answering.field >= fields.len() {
-            let fields = std::mem::take(&mut answering.values);
-            self.answer(thread, request, RequestAnswer::Accept { fields });
+    } else if let KeyCode::Char(digit @ '1'..='9') = key.code {
+        let index = usize::from(digit as u8 - b'1');
+        if index < count {
+            answering.selected = index;
+            choose(app, thread, &request);
         }
+    } else if key.code == KeyCode::Enter {
+        choose(app, thread, &request);
     }
+    true
+}
 
-    pub(super) fn answer(&mut self, thread: ThreadId, request: &RunRequest, answer: RequestAnswer) {
-        self.effects.push(Effect::Job(Job::Answer(AnswerRequest {
+pub(super) fn choose(app: &mut App, thread: ThreadId, request: &RunRequest) {
+    let Some(answering) = &app.answering else {
+        return;
+    };
+    let Some(choices) = request_choices(&answering.body, answering.field) else {
+        return;
+    };
+    if choices.multiple {
+        let chosen = answering.chosen.clone();
+        answer_field(app, thread, request, None, Some(FormValue::Choices(chosen)));
+    } else if let Some(value) = choices.values.get(answering.selected).cloned() {
+        let value = if choices.boolean {
+            FormValue::Boolean(value == "true")
+        } else {
+            FormValue::Text(value)
+        };
+        answer_field(app, thread, request, None, Some(value));
+    }
+}
+
+pub(super) fn answer_field(
+    app: &mut App,
+    thread: ThreadId,
+    request: &RunRequest,
+    text: Option<String>,
+    value: Option<FormValue>,
+) {
+    let Some(answering) = &mut app.answering else {
+        return;
+    };
+    let RequestBody::Question { schema, .. } = &answering.body;
+    let fields: Vec<_> = question_fields(schema)
+        .into_iter()
+        .filter(|field| field.kind != FieldKind::Unsupported)
+        .collect();
+    let Some(field) = fields.get(answering.field) else {
+        return;
+    };
+    let value = text
+        .map_or(Ok(value), |text| parse_field_text(field, text))
+        .and_then(|value| {
+            validate_answer(field, value.as_ref())?;
+            Ok(value)
+        });
+    match value {
+        Ok(value) => {
+            if let Some(value) = value {
+                answering.values.insert(field.name.to_owned(), value);
+            }
+            answering.field += 1;
+            answering.error = None;
+        }
+        Err(error) => answering.error = Some(viz_client::report(&error)),
+    }
+    answering.selected = 0;
+    answering.chosen.clear();
+    if answering.field >= fields.len() {
+        let fields = std::mem::take(&mut answering.values);
+        answer(app, thread, request, RequestAnswer::Accept { fields });
+    }
+}
+
+pub(super) fn answer(app: &mut App, thread: ThreadId, request: &RunRequest, answer: RequestAnswer) {
+    app.done_request(
+        "answer the request",
+        AnswerRequest {
             thread,
             request: request.id,
             answer,
             on_behalf_of: None,
-        })));
-        self.answering = None;
-    }
+        },
+    );
+    app.answering = None;
 }
 
-/// The choices of a permission or a question field, or `None` for a field
-/// answered by typing.
 #[derive(Debug)]
 pub struct Choices {
     pub labels: Vec<String>,
     pub values: Vec<String>,
     pub multiple: bool,
     pub boolean: bool,
-}
-
-impl Choices {
-    pub const fn len(&self) -> usize {
-        self.labels.len()
-    }
 }
 
 pub fn request_choices(body: &RequestBody, field: usize) -> Option<Choices> {

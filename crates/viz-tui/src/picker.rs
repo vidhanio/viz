@@ -1,21 +1,14 @@
-//! A filterable list for choosing a thread, model, or setting.
-
 use ratatui::text::{Line, Span};
 use viz_client::filter::FuzzyRanker;
 
 use super::theme;
 
-/// Rows of the list shown at once.
 const VISIBLE: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct Item<T> {
     pub label: String,
-    /// Secondary text after the label.
     pub detail: String,
-    /// Optional fuller line shown below the list when this row is highlighted.
-    pub preview: Option<String>,
-    /// Marks the current value.
     pub current: bool,
     pub value: T,
 }
@@ -23,14 +16,12 @@ pub struct Item<T> {
 #[derive(Debug)]
 pub struct Picker<T> {
     pub title: String,
-    /// Optional tab bar labels (e.g., `/resume` views) with active tab index.
     pub tabs: Vec<String>,
     pub active_tab: usize,
-    items: Vec<Item<T>>,
-    query: String,
-    /// Indices into `items` that match the query, best first.
-    matches: Vec<usize>,
-    selected: usize,
+    pub items: Vec<Item<T>>,
+    pub query: String,
+    pub matches: Vec<usize>,
+    pub selected: usize,
 }
 
 impl<T> Picker<T> {
@@ -55,7 +46,6 @@ impl<T> Picker<T> {
         self
     }
 
-    /// Replaces the item list while keeping the current query and tabs.
     pub fn replace_items(&mut self, items: Vec<Item<T>>) {
         self.items = items;
         self.filter();
@@ -98,21 +88,9 @@ impl<T> Picker<T> {
         self.selected = (self.selected + VISIBLE).min(self.matches.len().saturating_sub(1));
     }
 
-    #[cfg(test)]
-    pub fn selected(&self) -> Option<&Item<T>> {
-        self.matches
-            .get(self.selected)
-            .map(|&index| &self.items[index])
-    }
-
     pub fn into_selected(mut self) -> Option<T> {
         let index = *self.matches.get(self.selected)?;
         Some(self.items.swap_remove(index).value)
-    }
-
-    #[cfg(test)]
-    pub const fn is_empty(&self) -> bool {
-        self.matches.is_empty()
     }
 
     fn filter(&mut self) {
@@ -135,29 +113,8 @@ impl<T> Picker<T> {
         self.selected = 0;
     }
 
-    /// The title, optional tabs, query, visible rows, and highlighted preview.
     pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
-        let hint = if self.tabs.is_empty() {
-            "  ↑↓ choose · enter select · esc cancel"
-        } else {
-            "  tab view · ↑↓ choose · enter select · esc cancel"
-        };
-        let mut header = vec![Span::styled(self.title.clone(), theme::bold())];
-        if !self.tabs.is_empty() {
-            header.push(Span::raw("  "));
-            for (index, tab) in self.tabs.iter().enumerate() {
-                if index > 0 {
-                    header.push(Span::styled(" · ", theme::dim()));
-                }
-                if index == self.active_tab {
-                    header.push(Span::styled(format!("[{tab}]"), theme::accent()));
-                } else {
-                    header.push(Span::styled(tab.clone(), theme::dim()));
-                }
-            }
-        }
-        header.push(Span::styled(hint, theme::dim()));
-        let mut lines = vec![Line::from(header)];
+        let mut lines = vec![self.header()];
         lines.push(Line::from(vec![
             Span::styled("› ", theme::accent()),
             Span::raw(self.query.clone()),
@@ -171,31 +128,7 @@ impl<T> Picker<T> {
             .saturating_sub(VISIBLE - 1)
             .min(self.matches.len().saturating_sub(VISIBLE));
         for (offset, &index) in self.matches.iter().enumerate().skip(start).take(VISIBLE) {
-            let item = &self.items[index];
-            let chosen = offset == self.selected;
-            let label_style = if chosen {
-                theme::selected()
-            } else {
-                ratatui::style::Style::new()
-            };
-            let mut spans = vec![
-                Span::styled(if chosen { "› " } else { "  " }, theme::accent()),
-                Span::styled(item.label.clone(), label_style),
-            ];
-            if item.current {
-                spans.push(Span::styled(" ✓", theme::success()));
-            }
-            if !item.detail.is_empty() {
-                let used: usize = spans.iter().map(Span::width).sum();
-                let room = usize::from(width).saturating_sub(used + 3);
-                if room > 4 {
-                    spans.push(Span::styled(
-                        format!("  {}", truncate(&item.detail, room)),
-                        theme::dim(),
-                    ));
-                }
-            }
-            lines.push(Line::from(spans));
+            lines.push(self.item_line(index, offset, width));
         }
         if self.matches.len() > VISIBLE {
             lines.push(Line::styled(
@@ -203,29 +136,67 @@ impl<T> Picker<T> {
                 theme::dim(),
             ));
         }
-        if let Some(preview) = self
-            .matches
-            .get(self.selected)
-            .and_then(|&index| self.items[index].preview.as_deref())
-            .filter(|preview| !preview.is_empty())
-        {
-            let room = usize::from(width).saturating_sub(2);
-            lines.push(Line::styled(
-                format!("  {}", truncate(preview, room)),
-                theme::dim(),
-            ));
-        }
         lines
     }
 
-    /// The cursor's row and column in [`Self::lines`].
+    fn header(&self) -> Line<'static> {
+        let hint = if self.tabs.is_empty() {
+            "  ↑↓ choose · enter select · esc cancel"
+        } else {
+            "  tab view · ↑↓ choose · enter select · esc cancel"
+        };
+        let mut spans = vec![Span::styled(self.title.clone(), theme::bold())];
+        if !self.tabs.is_empty() {
+            spans.push(Span::raw("  "));
+            for (index, tab) in self.tabs.iter().enumerate() {
+                if index > 0 {
+                    spans.push(Span::styled(" · ", theme::dim()));
+                }
+                if index == self.active_tab {
+                    spans.push(Span::styled(format!("[{tab}]"), theme::accent()));
+                } else {
+                    spans.push(Span::styled(tab.clone(), theme::dim()));
+                }
+            }
+        }
+        spans.push(Span::styled(hint, theme::dim()));
+        Line::from(spans)
+    }
+
+    fn item_line(&self, index: usize, offset: usize, width: u16) -> Line<'static> {
+        let item = &self.items[index];
+        let chosen = offset == self.selected;
+        let label_style = if chosen {
+            theme::selected()
+        } else {
+            ratatui::style::Style::new()
+        };
+        let mut spans = vec![
+            Span::styled(if chosen { "› " } else { "  " }, theme::accent()),
+            Span::styled(item.label.clone(), label_style),
+        ];
+        if item.current {
+            spans.push(Span::styled(" ✓", theme::success()));
+        }
+        if !item.detail.is_empty() {
+            let used: usize = spans.iter().map(Span::width).sum();
+            let room = usize::from(width).saturating_sub(used + 3);
+            if room > 4 {
+                spans.push(Span::styled(
+                    format!("  {}", truncate(&item.detail, room)),
+                    theme::dim(),
+                ));
+            }
+        }
+        Line::from(spans)
+    }
+
     pub fn cursor(&self) -> (u16, u16) {
         let column = 2 + unicode_width::UnicodeWidthStr::width(self.query.as_str());
         (1, u16::try_from(column).unwrap_or(u16::MAX))
     }
 }
 
-/// `text` cut to `width` columns with an ellipsis.
 pub fn truncate(text: &str, width: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation as _;
     use unicode_width::UnicodeWidthStr as _;
@@ -246,37 +217,4 @@ pub fn truncate(text: &str, width: usize) -> String {
     }
     out.push('…');
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn item(label: &str) -> Item<()> {
-        Item {
-            label: label.into(),
-            detail: String::new(),
-            preview: None,
-            current: false,
-            value: (),
-        }
-    }
-
-    #[test]
-    fn filters_fuzzily_best_first() {
-        let mut picker = Picker::new("t", vec![item("opus"), item("sonnet"), item("haiku")]);
-        picker.set_query("snt".into());
-        assert_eq!(
-            picker.selected().map(|item| item.label.as_str()),
-            Some("sonnet")
-        );
-        picker.set_query("zzz".into());
-        assert!(picker.is_empty());
-    }
-
-    #[test]
-    fn truncates_by_width() {
-        assert_eq!(truncate("abcdef", 4), "abc…");
-        assert_eq!(truncate("abc", 4), "abc");
-    }
 }

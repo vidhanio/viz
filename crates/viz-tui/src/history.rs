@@ -1,21 +1,11 @@
-//! Prompt history kept across sessions, as JSON lines in
-//! `$XDG_STATE_HOME/viz/tui-history.jsonl`.
-//!
-//! Prompts can hold anything the user typed, so the file is created owner-only.
-//! History is a convenience: a missing or unreadable file starts empty, and
-//! failed writes are logged and otherwise ignored.
-
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead as _, BufReader, Write as _},
     path::PathBuf,
 };
 
-/// Prompts kept when the file is compacted.
 const KEEP: usize = 200;
-/// Lines allowed before the file is compacted on load.
 const COMPACT_AFTER: usize = 1_000;
-/// Longer prompts, usually large pastes, are not saved.
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
 
 fn path() -> Option<PathBuf> {
@@ -24,7 +14,6 @@ fn path() -> Option<PathBuf> {
         .map(|paths| paths.state_dir.join("tui-history.jsonl"))
 }
 
-/// The saved prompts, oldest first.
 pub fn load() -> Vec<String> {
     let Some(path) = path() else {
         return Vec::new();
@@ -50,7 +39,6 @@ pub fn load() -> Vec<String> {
     lines
 }
 
-/// Appends one prompt.
 pub fn append(prompt: &str) {
     if prompt.trim().is_empty() || prompt.len() > MAX_ENTRY_BYTES {
         return;

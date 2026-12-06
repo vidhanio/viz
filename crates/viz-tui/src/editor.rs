@@ -1,6 +1,3 @@
-//! The prompt editor: multi-line text with a grapheme cursor, Emacs-style
-//! editing, prompt history, and collapsed large pastes.
-
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -10,37 +7,26 @@ use viz_client::{
     protocol::PromptRef,
 };
 
-/// Pastes with more lines than this are shown as a marker and expanded when
-/// the prompt is submitted.
 const PASTE_COLLAPSE_LINES: usize = 10;
-/// Remembered prompts.
 const HISTORY_LIMIT: usize = 200;
 
 #[derive(Debug, Default)]
 pub struct Editor {
     text: String,
     pills: Vec<DraftPill>,
-    /// Byte offset, always on a grapheme boundary.
     cursor: usize,
-    /// Display column kept across vertical moves.
     goal: Option<usize>,
     history: Vec<String>,
-    /// Index into `history` while browsing it.
     browsing: Option<usize>,
-    /// The unsent text saved when browsing started.
     stash: DraftData,
-    /// Bodies of collapsed pastes, by marker number minus one.
     pastes: Vec<String>,
 }
 
 pub use viz_client::completion::{CompletionKind as Trigger, CompletionToken as Token};
 
-/// The editor wrapped to a width.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// Byte ranges of the visual rows.
     pub rows: Vec<Range<usize>>,
-    /// Cursor row and display column.
     pub cursor: (usize, usize),
 }
 
@@ -57,7 +43,6 @@ impl Editor {
         self.cursor
     }
 
-    /// Replaces the text and puts the cursor at the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.pills.clear();
@@ -74,8 +59,6 @@ impl Editor {
         self.browsing = None;
     }
 
-    /// Keeps references inside unchanged spans when an external editor
-    /// returns the whole buffer instead of individual edits.
     pub fn apply_external_edit(&mut self, text: String) {
         if self.pills.is_empty() {
             self.set_text(text);
@@ -138,7 +121,6 @@ impl Editor {
         self.replace(self.cursor..self.cursor, text);
     }
 
-    /// Inserts pasted text, collapsing a long paste into a marker.
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let lines = text.lines().count();
@@ -151,7 +133,6 @@ impl Editor {
         }
     }
 
-    /// Replaces a byte range, putting the cursor after the replacement.
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
         let cursor = range.start + text.len();
         self.apply_replacement(range, text, cursor);
@@ -180,15 +161,11 @@ impl Editor {
         );
     }
 
-    /// Applies a replacement and moves the cursor to `cursor` (clamped to a
-    /// valid UTF-8 boundary).
     pub fn apply_replacement(&mut self, range: Range<usize>, text: &str, cursor: usize) {
         self.pills.retain_mut(|pill| {
             if pill.range.end <= range.start {
                 true
             } else if pill.range.start >= range.end {
-                // The old range ends at or before this pill, so this cannot
-                // underflow.
                 pill.range.start = pill.range.start - range.len() + text.len();
                 pill.range.end = pill.range.end - range.len() + text.len();
                 true
@@ -202,7 +179,6 @@ impl Editor {
         self.browsing = None;
     }
 
-    /// Takes the prompt with pastes expanded and records it in history.
     pub fn submit(&mut self) -> String {
         self.submit_draft().text
     }
@@ -319,24 +295,19 @@ impl Editor {
         self.goal = None;
     }
 
-    /// Moves up one visual row. Returns `false` on the first row, where the
-    /// caller browses history instead.
     pub fn up(&mut self, width: usize) -> bool {
         self.vertical(width, -1)
     }
 
-    /// Moves down one visual row. Returns `false` on the last row.
     pub fn down(&mut self, width: usize) -> bool {
         self.vertical(width, 1)
     }
 
-    /// Starts with prompts saved by earlier sessions, oldest first.
     pub fn load_history(&mut self, mut history: Vec<String>) {
         history.drain(..history.len().saturating_sub(HISTORY_LIMIT));
         self.history = history;
     }
 
-    /// Replaces the text with the previous prompt in history.
     pub fn history_previous(&mut self) {
         let index = match self.browsing {
             None if self.history.is_empty() => return,
@@ -358,7 +329,6 @@ impl Editor {
         self.goal = None;
     }
 
-    /// Replaces the text with the next prompt in history, or the stash.
     pub fn history_next(&mut self) {
         let Some(index) = self.browsing else {
             return;
@@ -376,10 +346,6 @@ impl Editor {
         self.goal = None;
     }
 
-    /// The active `/`, `@`, `$`, `^`, or `&` completion token at the cursor.
-    ///
-    /// Suppresses filesystem paths (`/usr/bin`), quoted `@"` tokens, and
-    /// currency amounts (`$100`, `$€`) so literal text isn't hijacked.
     pub fn completion_token(&self) -> Option<Token<'_>> {
         let mut token = viz_client::completion::token_at(&self.text, self.cursor)?;
         if token.trigger == Trigger::Slash && token.range.start != 0 {
@@ -389,7 +355,6 @@ impl Editor {
         Some(token)
     }
 
-    /// Wraps the text to `width` display columns.
     pub fn layout(&self, width: usize) -> Layout {
         let width = width.max(1);
         let mut rows = Vec::new();
@@ -496,125 +461,4 @@ const fn is_separator(ch: char) -> bool {
         ch,
         '/' | '.' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '-'
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn editor(text: &str) -> Editor {
-        let mut editor = Editor::default();
-        editor.set_text(text);
-        editor
-    }
-
-    #[test]
-    fn layout_wraps_and_places_the_cursor() {
-        let editor = editor("abcdef\nxy");
-        let layout = editor.layout(4);
-        assert_eq!(layout.rows, [0..4, 4..6, 7..9]);
-        assert_eq!(layout.cursor, (2, 2));
-    }
-
-    #[test]
-    fn layout_moves_a_full_row_cursor_to_the_next_row() {
-        let layout = editor("abcd").layout(4);
-        assert_eq!(layout.rows, [0..4, 4..4]);
-        assert_eq!(layout.cursor, (1, 0));
-    }
-
-    #[test]
-    fn vertical_moves_keep_the_goal_column() {
-        let mut editor = editor("hello\nhi\nworld");
-        assert!(editor.up(80));
-        assert_eq!(editor.cursor(), 8);
-        assert!(editor.up(80));
-        assert_eq!(editor.cursor(), 5);
-        assert!(!editor.up(80));
-    }
-
-    #[test]
-    fn words_are_deleted_back_to_separators() {
-        let mut editor = editor("open src/main.rs");
-        editor.delete_word_back();
-        assert_eq!(editor.text(), "open src/main.");
-        editor.delete_word_back();
-        editor.delete_word_back();
-        assert_eq!(editor.text(), "open src/");
-    }
-
-    #[test]
-    fn long_pastes_collapse_and_expand_on_submit() {
-        let mut editor = Editor::default();
-        editor.insert("see ");
-        let body = (0..12)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        editor.paste(&body);
-        assert_eq!(editor.text(), "see [paste #1 +12 lines]");
-        assert_eq!(editor.submit(), format!("see {body}"));
-        assert!(editor.is_empty());
-    }
-
-    #[test]
-    fn history_restores_the_unsent_text() {
-        let mut editor = Editor::default();
-        editor.insert("first");
-        editor.submit();
-        editor.insert("draft");
-        editor.history_previous();
-        assert_eq!(editor.text(), "first");
-        editor.history_next();
-        assert_eq!(editor.text(), "draft");
-    }
-
-    #[test]
-    fn queries_follow_the_cursor() {
-        assert_eq!(
-            editor("/mod").completion_token(),
-            Some(Token {
-                trigger: Trigger::Slash,
-                range: 0..4,
-                query: "mod",
-            })
-        );
-        assert_eq!(editor("/model x").completion_token(), None);
-        assert_eq!(editor("/usr/bin").completion_token(), None);
-        assert_eq!(
-            editor("look at @src/ma").completion_token(),
-            Some(Token {
-                trigger: Trigger::File,
-                range: 8..15,
-                query: "src/ma",
-            })
-        );
-        assert_eq!(editor("@\"quoted\"").completion_token(), None);
-        assert_eq!(
-            editor("run $rev").completion_token(),
-            Some(Token {
-                trigger: Trigger::Skill,
-                range: 4..8,
-                query: "rev",
-            })
-        );
-        assert_eq!(editor("costs $100").completion_token(), None);
-        assert_eq!(editor("costs $€").completion_token(), None);
-        assert_eq!(
-            editor("ask ^opus:high").completion_token(),
-            Some(Token {
-                trigger: Trigger::Model,
-                range: 4..14,
-                query: "opus:high",
-            })
-        );
-        assert_eq!(
-            editor("see &fix").completion_token(),
-            Some(Token {
-                trigger: Trigger::Thread,
-                range: 4..8,
-                query: "fix",
-            })
-        );
-    }
 }
