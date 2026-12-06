@@ -1,81 +1,197 @@
-//! Workspace and transcript fixtures for desktop scenes.
+//! Shared protocol fixtures and the one workspace seed for desktop scenes.
 
 use viz_client::{
     SessionEvent,
     protocol::{
-        Body, ChildThread, ContextUsage, EntryData, Environment, EnvironmentStatus, Exit,
-        GitBranch, Hello, LegacyTaskId, LiveTurn, PROTOCOL_VERSION, PlanEntry, PlanPriority,
-        PlanStatus, Project, RunEnd, RunStatus, Snapshot, StreamId, TaskOutcome, ThreadId,
-        ThreadSnapshot, ThreadStatus, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload,
-        WorkspaceSnapshot, Worktree,
+        AttachmentCapabilities, Attention, Body, ConfigOption, Entry, EntryData, EntryId,
+        EntryPage, Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, Harness,
+        HarnessIcon, Hello, Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue,
+        PROTOCOL_VERSION, Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project,
+        ProjectId, ProjectSettings, Prompt, RunEnd, Segment, Shelf, Snapshot, StopReason, StreamId,
+        ThreadId, ThreadSnapshot, ThreadState, ThreadStatus, ThreadSummary, ThreadWorktree,
+        ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry,
+        WorkspaceSnapshot,
     },
 };
 
-use super::data::{
-    THREAD, WORKTREE, agent_tool, list, now_ms, preview_command, preview_edit, preview_entry,
-    preview_plan, preview_read, preview_text, preview_thread, preview_tool, preview_tool_entry,
-    prompt, response, sample_page, thread_state,
-};
 use crate::{
     app::Desktop,
-    state::{AsyncSlot, Checkouts, Model, SessionId},
+    state::{SessionId, Transcript},
 };
 
-/// Feeds the initial workspace and selected transcript into the desktop
-/// session.
+pub const THREAD: ThreadId = ThreadId::from_u128(11);
+const PROJECT: &str = "/work/workbench";
+const WORKTREE: &str = "/state/worktrees/workbench/viz-trim-export-whitespace";
+
+/// Deterministic preview clock (`2025-11-28T08:00:00Z`).
+pub(super) const NOW: i64 = 1_764_316_800_000;
+
+/// Sidebar row: id, title, parent, project, status.
+type Row = (
+    u64,
+    &'static str,
+    Option<u64>,
+    Option<&'static str>,
+    ThreadStatus,
+);
+
+const ROWS: &[Row] = &[
+    (
+        21_u64,
+        "Review line endings",
+        Some(11_u64),
+        Some(PROJECT),
+        ThreadStatus::Idle,
+    ),
+    (
+        20,
+        "Compare exports",
+        Some(11),
+        Some(PROJECT),
+        ThreadStatus::Working,
+    ),
+    (
+        11,
+        "Export markdown notes",
+        None,
+        Some(PROJECT),
+        ThreadStatus::Idle,
+    ),
+    (
+        10,
+        "Trim export whitespace",
+        None,
+        Some(PROJECT),
+        ThreadStatus::Idle,
+    ),
+    (
+        9,
+        "Audit error messages",
+        None,
+        Some(PROJECT),
+        ThreadStatus::Idle,
+    ),
+    (
+        7,
+        "Organize reference links",
+        None,
+        Some("/work/field-notes"),
+        ThreadStatus::Failed,
+    ),
+    (4, "Draft release notes", None, None, ThreadStatus::Idle),
+];
+
+/// Sidebar summaries covering drafts, working, unread, failed, and a child.
+pub fn list() -> Vec<ThreadSummary> {
+    ROWS.iter()
+        .map(|&(id, title, parent, project, status)| ThreadSummary {
+            id: ThreadId::from_u128(u128::from(id)),
+            title: title.into(),
+            parent: parent.map(|id: u64| ThreadId::from_u128(u128::from(id))),
+            parent_environment: None,
+            project: project.map(str::to_owned),
+            worktree: (id == 10).then(|| ThreadWorktree {
+                path: WORKTREE.into(),
+                branch: Some("viz/trim-export-whitespace".into()),
+            }),
+            harness: if id == 20 { "codex" } else { "claude" }.into(),
+            harness_name: if id == 20 { "Codex" } else { "Claude Code" }.into(),
+            status,
+            lifecycle: Lifecycle {
+                unread: id == 9,
+                ..Lifecycle::default()
+            },
+            shelf: if status == ThreadStatus::Working {
+                Shelf::Working
+            } else {
+                Shelf::Active
+            },
+            attention: (id == 9).then_some(Attention::Unread),
+            waiting_on: 0,
+            last_input_at: None,
+            updated_at: NOW - 120_000,
+            model: (id == 20).then(|| "GPT-5.5".into()),
+            thinking: parent.is_some().then(|| "high".into()),
+        })
+        .collect()
+}
+/// Empty page for a watched thread.
+pub(super) const fn empty_page() -> EntryPage {
+    EntryPage {
+        entries: Vec::new(),
+        before: None,
+        after: None,
+    }
+}
+
+/// Current application state of the selected preview thread.
+pub(super) fn thread_state() -> ThreadState {
+    ThreadState {
+        status: ThreadStatus::Idle,
+        harness: "claude".into(),
+        project: Some(PROJECT.into()),
+        worktree: None,
+        cwd: PROJECT.into(),
+        options: Vec::new(),
+        commands: Vec::new(),
+        attachments: AttachmentCapabilities { images: true },
+        live: None,
+        usage: None,
+        requests: Vec::new(),
+        requests_next: None,
+        queue: Vec::new(),
+        queue_next: None,
+        held: false,
+        setup_failure: None,
+        capacity: None,
+    }
+}
+
+/// Seeds two projects, the sidebar list, and the selected thread.
 pub(super) fn seed_workspace(s: &mut Desktop) {
-    let projects: Vec<Project> = [
-        ("Workbench", "/work/workbench"),
-        ("Field notes", "/work/field-notes"),
+    let projects = [
+        ("Workbench", PROJECT, true),
+        ("Field notes", "/work/field-notes", false),
     ]
-    .map(|(name, path)| Project {
-        id: viz_client::protocol::ProjectId::from_u128(if path == "/work/workbench" {
-            1
-        } else {
-            2
-        }),
-        settings: viz_client::protocol::ProjectSettings::default(),
+    .map(|(name, path, git)| Project {
+        id: ProjectId::from_u128(if git { 1 } else { 2 }),
+        settings: ProjectSettings::default(),
         name: name.into(),
         path: path.into(),
         created_at: 0,
-        git: path == "/work/workbench",
-        branch: (path == "/work/workbench").then(|| "main".into()),
+        git,
+        branch: git.then(|| "main".into()),
         partial: false,
     })
-    .into();
-    let threads = list()
-        .into_iter()
-        .filter(|thread| thread.parent.is_none())
-        .collect();
+    .into_iter()
+    .collect();
     connect(
         s,
         projects,
-        threads,
+        list(),
         Some((
             THREAD,
             Box::new(ThreadSnapshot {
                 resumed: false,
-                page: sample_page(&[]),
+                page: empty_page(),
                 state: thread_state(),
             }),
         )),
     );
-    s.widgets.draft.focused = true;
-    open_fold(&mut s.model, "turn-e1-0-fold");
-    open_fold(&mut s.model, "acp-1-write-1");
 }
 
-pub(super) fn seed_empty_workspace(s: &mut Desktop) {
+/// Seeds the zero-project first-launch state.
+pub(super) fn seed_empty(s: &mut Desktop) {
     connect(s, Vec::new(), Vec::new(), None);
 }
 
 fn connect(
     s: &mut Desktop,
     projects: Vec<Project>,
-    threads: Vec<viz_client::protocol::ThreadSummary>,
+    threads: Vec<ThreadSummary>,
     thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
 ) {
-    s.model.disclosure.tool_clock = now_ms();
+    s.model.disclosure.tool_clock = NOW;
     s.handle_session_event(
         SessionEvent::Connected {
             session: SessionId(1),
@@ -83,7 +199,7 @@ fn connect(
                 protocol: PROTOCOL_VERSION,
                 version: "preview".into(),
                 environment: "local".into(),
-                host: "preview".parse().expect("valid scene host"),
+                host: "preview".parse().expect("scene host"),
             },
             same_host: true,
             environments: vec![Environment {
@@ -108,334 +224,246 @@ fn connect(
     );
 }
 
-/// Changes the visible thread while the fixture builds its follow-up data.
-pub(super) fn select_preview(s: &mut Desktop, thread: ThreadId) {
-    s.show_thread(thread, false, None);
-    s.widgets.draft.focused = false;
+/// Builds a committed transcript from ordered entry data.
+pub(super) fn transcript(entries: impl IntoIterator<Item = EntryData>) -> Transcript {
+    let page = EntryPage {
+        entries: (1_u64..)
+            .zip(entries)
+            .map(|(id, data)| Entry {
+                rev: 0,
+                id: EntryId::from_u128(u128::from(id)),
+                full: None,
+                data,
+            })
+            .collect(),
+        before: None,
+        after: None,
+    };
+    Transcript::from_entries(&page.entries, page.before)
 }
 
-pub(super) fn clear_folds(m: &mut Model, thread: ThreadId) {
-    m.cache_mut().local.folds.remove(&thread);
-    m.timeline.bump_fold_rev();
+/// A user prompt entry.
+pub(super) fn prompt(text: &str) -> EntryData {
+    EntryData::Prompt {
+        prompt: Prompt::new(text),
+    }
 }
 
-pub(super) fn open_fold(m: &mut Model, key: &str) {
-    let selected = m.selection.selected();
-    m.set_fold(selected, key.to_owned(), true);
+fn segment(key: &str, text: &str) -> Segment {
+    Segment {
+        text: text.into(),
+        message: key.into(),
+        started_at: None,
+        ended_at: None,
+    }
 }
 
-pub(super) fn seed_activity(s: &mut Desktop) {
-    seed_workspace(s);
-    let m = &mut s.model;
-    m.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(
-        [
-            prompt("Check the sample exports."),
-            preview_tool_entry(preview_tool(
-                "search-1",
-                "Search",
-                ToolPayload::Search {
-                    query: Some("export newline conventions".into()),
-                    matches: Vec::new(),
-                },
-                ToolCallStatus::Completed,
-            )),
-            EntryData::Transcript(preview_text(
-                "1:0",
-                "\n\n**Compare the output.** The only meaningful difference should be the final newline.\n\n\n\n",
-                true,
-            )),
-            preview_tool_entry(ToolCall {
-                display_output: Some("    42 old.md\n    43 new.md\n    85 total\n".into()),
-                ..preview_tool(
-                    "run-1",
-                    "Check line counts",
-                    preview_command("wc -l old.md new.md", None),
-                    ToolCallStatus::Completed,
-                )
-            }),
-            response("The updated export preserves the final newline."),
-        ],
-        None,
-    );
-    clear_folds(m, THREAD);
-    open_fold(m, "turn-e1-0-fold");
-    open_fold(m, "acp-1-run-1");
+/// An assistant prose entry.
+pub(super) fn response(key: &str, text: &str) -> EntryData {
+    entry(key, Body::Text(segment(key, text)))
 }
 
-pub(super) fn seed_worklog(s: &mut Desktop) {
-    seed_workspace(s);
-    let m = &mut s.model;
-    let tool = |id, title, payload| preview_tool(id, title, payload, ToolCallStatus::Completed);
-    m.cache_mut().open_thread_mut(THREAD).transcript = preview_thread(
-        [
-            prompt("Make the export keep CRLF line endings, then run the tests."),
-            preview_plan(
-                [
-                    ("Find where blocks are joined", PlanStatus::Completed),
-                    ("Keep the input's line endings", PlanStatus::InProgress),
-                    ("Run the export tests", PlanStatus::Pending),
-                ]
-                .into_iter()
-                .map(|(content, status)| PlanEntry {
-                    content: content.into(),
-                    priority: PlanPriority::Medium,
-                    status,
-                })
-                .collect(),
-            ),
-            EntryData::Transcript(preview_text(
-                "1:0",
-                "The join uses a literal `\\n`; it should reuse whatever the source file used.",
-                true,
-            )),
-            preview_tool_entry(tool(
-                "read-1",
-                "Read",
-                preview_read("/work/workbench/src/export/markdown.rs", None),
-            )),
-            preview_tool_entry(tool("grep-1", "Search", ToolPayload::Search {
-                query: Some("join(\"\\n".into()), matches: Vec::new()
-            })),
-            preview_tool_entry(ToolCall {
-                display_output: Some("Updated 1 file.".into()),
-                content: vec![ToolContent::Diff(ToolDiff::new("/work/workbench/src/export/markdown.rs".into(), Some(
-                        "fn render(blocks: &[Block]) -> String {\n    let body = blocks.join(\"\\n\\n\");\n    body\n}\n"
-                            .into(),
-                    ), "fn render(blocks: &[Block], ending: LineEnding) -> String {\n    let separator = ending.repeat(2);\n    let body = blocks.join(&separator);\n    body + ending.as_str()\n}\n"
-                        .into(),))],
-                ..tool(
-                    "edit-1",
-                    "Edit",
-                    preview_edit("/work/workbench/src/export/markdown.rs"),
-                )
-            }),
-            preview_tool_entry(ToolCall {
-                exit: Some(Exit { code: Some(101), signal: None }),
-                display_output: Some(
-                    "running 12 tests\ntest export::crlf ... FAILED\n\nfailures:\n    export::crlf: expected \"a\\r\\n\\r\\nb\\r\\n\", got \"a\\r\\n\\r\\nb\\n\"\n".into(),
-                ),
-                ..tool(
-                    "test-1",
-                    "Run tests",
-                    preview_command("cargo test -p workbench export::", None),
-                )
-            }),
-            preview_tool_entry(ToolCall {
-                name: Some("mcp__docs__search_pages".into()),
-                arguments: Some("{\n  \"query\": \"CRLF in CommonMark\"\n}".into()),
-                ..tool("mcp-1", "mcp__docs__search_pages", ToolPayload::Mcp {
-                    summary: Some("CRLF in CommonMark".into())
-                })
-            }),
-            response("The test caught the last block's ending; I’ll fix that next."),
-            EntryData::TaskResult {
-                task: LegacyTaskId::from_u128(21),
-                text: "CRLF survives the join; only the final newline was missing.".into(),
-                outcome: Some(TaskOutcome {
-                    title: "Review line endings".into(),
-                    environment: "local".into(),
-                    thread: Some(ThreadId::from_u128(21)),
-                    status: RunStatus::Completed,
-                }),
+/// One transcript entry wrapper.
+pub(super) fn entry(key: &str, body: Body) -> EntryData {
+    EntryData::Transcript(TranscriptEntry {
+        key: key.into(),
+        order: 0,
+        body,
+    })
+}
+
+/// A plan card entry from `(step, status)` pairs.
+pub(super) fn plan(steps: &[(&str, PlanStatus)]) -> EntryData {
+    entry(
+        "plan",
+        Body::Plan(Plan {
+            id: None,
+            at: None,
+            content: PlanContent::Items {
+                entries: steps
+                    .iter()
+                    .map(|(content, status)| PlanEntry {
+                        content: (*content).into(),
+                        priority: PlanPriority::Medium,
+                        status: *status,
+                    })
+                    .collect(),
             },
-            EntryData::Run(RunEnd {
-                usage: None,
-                stop_reason: Some(viz_client::protocol::StopReason::Cancelled),
-                error: None,
-                failure: None,
-                answer: None,
-            }),
-        ],
-        None,
-    );
-    clear_folds(m, THREAD);
-    for key in [
-        "turn-e1-0-fold",
-        "acp-1-edit-1",
-        "acp-1-test-1",
-        "e10-detail",
-    ] {
-        open_fold(m, key);
-    }
-}
-
-pub(super) fn seed_subagents(s: &mut Desktop) {
-    seed_workspace(s);
-    let m = &mut s.model;
-    let cache = m.cache_mut();
-    cache.set_threads(list());
-    cache.workspace.set_children(
-        [
-            (20_u64, "Compare exports", RunStatus::Running),
-            (21, "Review line endings", RunStatus::Completed),
-        ]
-        .map(|(id, title, status)| ChildThread {
-            id: ThreadId::from_u128(u128::from(id)),
-            parent: THREAD,
-            environment: "local".into(),
-            started: true,
-            run: None,
-            legacy_task_ids: Vec::new(),
-            status,
-            reachable: true,
-            title: title.into(),
-            result: (status == RunStatus::Completed)
-                .then(|| "CRLF survives the join; only the final newline was missing.".into()),
-            error: None,
-        })
-        .into(),
-    );
-    let open = cache.open_thread_mut(THREAD);
-    open.transcript = preview_thread(
-        [
-            prompt("Compare the export against the old CLI, and review line endings."),
-            response("I’ll delegate the export comparison and the line-ending review."),
-            preview_tool_entry(agent_tool(
-                "spawn-1",
-                "spawn --title 'Compare exports' 'Diff the export against the old CLI'",
-                20,
-                ToolCallStatus::InProgress,
-            )),
-            preview_tool_entry(agent_tool(
-                "spawn-2",
-                "spawn --title 'Review line endings' 'Review CRLF handling'",
-                21,
-                ToolCallStatus::Completed,
-            )),
-            preview_tool_entry(agent_tool(
-                "message-1",
-                "spawn --to TASK 'Also check the header row'",
-                20,
-                ToolCallStatus::Completed,
-            )),
-        ],
-        None,
-    );
-    if let Some(state) = &mut open.state {
-        state.status = ThreadStatus::Working;
-    }
-}
-
-pub(super) fn seed_thread_details_subagents(s: &mut Desktop) {
-    seed_subagents(s);
-    let m = &mut s.model;
-    let cache = m.cache_mut();
-    cache.workspace.children_mut().push(ChildThread {
-        id: ThreadId::from_u128(22),
-        parent: THREAD,
-        environment: "build-box".into(),
-        started: true,
-        run: None,
-        legacy_task_ids: Vec::new(),
-        status: RunStatus::Completed,
-        reachable: true,
-        title: "Verify Linux release build".into(),
-        result: Some("Release binary built cleanly.".into()),
-        error: None,
-    });
-    cache.workspace.children_mut().push(ChildThread {
-        id: ThreadId::from_u128(23),
-        parent: THREAD,
-        environment: "local".into(),
-        started: true,
-        run: None,
-        legacy_task_ids: Vec::new(),
-        status: RunStatus::Completed,
-        reachable: true,
-        title: "Check markdown table escaping".into(),
-        result: Some("Pipe escapes verified.".into()),
-        error: None,
-    });
-    if let Some(state) = &mut cache.open_thread_mut(THREAD).state {
-        state.usage = Some(ContextUsage {
-            used: 34_817,
-            size: 200_000,
-        });
-    }
-}
-
-pub(super) fn seed_agents(s: &mut Desktop) {
-    seed_subagents(s);
-    let m = &mut s.model;
-    clear_folds(m, THREAD);
-    open_fold(m, "turn-e1-0-fold");
-}
-
-pub(super) fn seed_subagent(s: &mut Desktop) {
-    seed_workspace(s);
-    s.model.cache_mut().set_threads(list());
-    select_preview(s, ThreadId::from_u128(20));
-    let m = &mut s.model;
-    let mut state = thread_state();
-    state.status = ThreadStatus::Working;
-    state.usage = Some(ContextUsage {
-        used: 34_817,
-        size: 1_000_000,
-    });
-    state.live = Some(LiveTurn {
-        turn: "1".into(),
-        entries: vec![
-            preview_text(
-                "1:1",
-                "Run both exporters against the same inputs and compare their output.",
-                true,
-            ),
-            preview_entry(
-                "1:2",
-                Body::Tool(Box::new(ToolCall {
-                    started_at: Some(now_ms() - 11_000),
-                    ..preview_tool(
-                        "compare",
-                        "Compare sample exports",
-                        preview_command("diff -u old.md new.md", Some(30_000)),
-                        ToolCallStatus::InProgress,
-                    )
-                })),
-            ),
-        ],
-    });
-    let mut transcript = preview_thread(
-        [
-            prompt("Compare the markdown export with the old CLI’s output for the sample notes."),
-            response("I’ll compare the output for `samples/`."),
-        ],
-        None,
-    );
-    transcript.sync_acp(state.live.as_ref());
-    let open = m.cache_mut().open_thread_mut(ThreadId::from_u128(20));
-    open.loading = false;
-    open.transcript = transcript;
-    open.state = Some(state);
-}
-
-pub(super) fn seed_checkouts(m: &mut Model) {
-    m.cache_mut().checkouts.insert(
-        "/work/workbench".into(),
-        AsyncSlot::Ready(Checkouts {
-            branches: ["main", "release", "origin/main", "origin/release"]
-                .map(|name| GitBranch {
-                    name: name.into(),
-                    remote: name.starts_with("origin/"),
-                    upstream: None,
-                    checked_out_elsewhere: false,
-                })
-                .into(),
-            worktrees: vec![
-                Worktree {
-                    path: "/work/workbench".into(),
-                    branch: Some("main".into()),
-                    main: true,
-                    managed: false,
-                    threads: vec![THREAD],
-                },
-                Worktree {
-                    path: WORKTREE.into(),
-                    branch: Some("viz/trim-export-whitespace".into()),
-                    main: false,
-                    managed: true,
-                    threads: vec![ThreadId::from_u128(10)],
-                },
-            ],
         }),
+    )
+}
+
+/// A tool call with defaults from [`ToolCall::new`].
+pub(super) fn tool(
+    id: &str,
+    title: &str,
+    payload: ToolPayload,
+    status: ToolCallStatus,
+) -> ToolCall {
+    let mut tool = ToolCall::new(id.into());
+    tool.title = title.into();
+    tool.payload = payload;
+    tool.status = status;
+    tool
+}
+
+/// A tool call entry.
+pub(super) fn tool_entry(tool: ToolCall) -> EntryData {
+    let key = tool.id.clone();
+    entry(&key, Body::Tool(Box::new(tool)))
+}
+
+/// A file target, optionally with a line range.
+pub(super) fn target(path: &str, lines: Option<(u32, u32)>) -> FileTarget {
+    FileTarget {
+        path: path.into(),
+        location: Location {
+            line: lines.map(|(start, _)| start),
+            end_line: lines.map(|(_, end)| end),
+        },
+    }
+}
+
+/// A completed run end entry.
+pub(super) const fn run_end() -> EntryData {
+    EntryData::Run(RunEnd {
+        usage: None,
+        stop_reason: Some(StopReason::EndTurn),
+        error: None,
+        failure: None,
+        answer: None,
+    })
+}
+
+/// An edit tool call carrying a file diff.
+pub(super) fn diff_tool(id: &str, path: &str, old: &str, new: &str) -> ToolCall {
+    let mut call = tool(
+        id,
+        "Edit",
+        ToolPayload::Edit {
+            operation: FileOperation::Edit,
+            targets: vec![target(path, None)],
+        },
+        ToolCallStatus::Completed,
     );
+    call.display_output = Some("Updated 1 file.".into());
+    call.content = vec![ToolContent::Diff(ToolDiff::new(
+        path.into(),
+        Some(old.into()),
+        new.into(),
+    ))];
+    call
+}
+
+/// A completed command call with exit code and output.
+pub(super) fn command_tool(id: &str, command: &str, output: &str, code: i64) -> ToolCall {
+    let mut call = tool(
+        id,
+        "Run tests",
+        ToolPayload::Execute {
+            command: Some(command.into()),
+            timeout_ms: None,
+        },
+        ToolCallStatus::Completed,
+    );
+    call.display_output = Some(output.into());
+    call.exit = Some(Exit {
+        code: Some(code),
+        signal: None,
+    });
+    call
+}
+
+/// A read call entry.
+pub(super) fn read_tool(id: &str, path: &str) -> ToolCall {
+    tool(
+        id,
+        "Read",
+        ToolPayload::Read {
+            targets: vec![target(path, None)],
+        },
+        ToolCallStatus::Completed,
+    )
+}
+
+/// One harness descriptor.
+pub(super) fn harness(
+    id: &str,
+    name: &str,
+    default: bool,
+    icon: HarnessIcon,
+    options: Vec<ConfigOption>,
+) -> Harness {
+    Harness {
+        id: id.into(),
+        name: name.into(),
+        default,
+        icon,
+        options,
+        commands: Vec::new(),
+    }
+}
+
+/// A model select option for the picker.
+pub(super) fn model_option(current: &str, models: &[(&str, &str)]) -> ConfigOption {
+    ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: None,
+        category: Some("model".into()),
+        kind: OptionKind::Select,
+        value: OptionValue::Select(current.into()),
+        choices: models
+            .iter()
+            .map(|(value, name)| OptionChoice {
+                value: (*value).into(),
+                name: (*name).into(),
+                description: None,
+                group: None,
+                thinking: None,
+            })
+            .collect(),
+    }
+}
+
+/// A running live turn with one command already started.
+pub(super) fn live_turn(start: i64) -> LiveTurn {
+    let mut command = tool(
+        "run-live",
+        "Run build",
+        ToolPayload::Execute {
+            command: Some("cargo clippy --workspace --all-targets".into()),
+            timeout_ms: Some(60_000),
+        },
+        ToolCallStatus::InProgress,
+    );
+    command.started_at = Some(start + 2_000);
+    command.display_output =
+        Some("   Compiling viz-protocol v0.1.0\n   Compiling viz-client v0.1.0\n    Checking viz-desktop v0.1.0".into());
+    LiveTurn {
+        turn: EntryId::from_u128(1).to_string(),
+        entries: vec![
+            TranscriptEntry {
+                key: "1:1".into(),
+                order: 1,
+                body: Body::Thought(segment(
+                    "1:1",
+                    "Checking the workspace while the export tests run.",
+                )),
+            },
+            TranscriptEntry {
+                key: "1:2".into(),
+                order: 2,
+                body: Body::Tool(Box::new(command)),
+            },
+            TranscriptEntry {
+                key: "1:3".into(),
+                order: 3,
+                body: Body::Text(segment(
+                    "1:3",
+                    "Clippy is still checking the desktop crate.",
+                )),
+            },
+        ],
+    }
 }

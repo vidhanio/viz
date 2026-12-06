@@ -763,7 +763,7 @@ mod tests {
 
     use crate::{
         app::Desktop,
-        scenes::data::{THREAD, list},
+        scenes::fixtures::{THREAD, list},
         state::{SessionId, Ticket},
     };
 

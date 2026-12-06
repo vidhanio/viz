@@ -140,11 +140,6 @@ pub struct EnvironmentView {
 }
 
 impl EnvState {
-    /// Replaces the cached projects while preserving caller order.
-    pub fn set_projects(&mut self, projects: Vec<Project>) {
-        self.workspace.set_projects(projects);
-    }
-
     /// Looks up a project by its absolute path.
     #[must_use]
     pub fn project(&self, path: &str) -> Option<&Project> {
@@ -160,11 +155,6 @@ impl EnvState {
     #[must_use]
     pub fn has_projects(&self) -> bool {
         self.workspace.has_projects()
-    }
-
-    /// Replaces the cached thread summaries while preserving caller order.
-    pub fn set_threads(&mut self, threads: Vec<ThreadSummary>) {
-        self.workspace.set_threads(threads);
     }
 
     pub fn forget_thread_view(&mut self, id: ThreadId) {
