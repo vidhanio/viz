@@ -1314,3 +1314,71 @@ fn text_hunk(lines: Vec<String>) -> DiffContent {
             .collect(),
     }])
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use proptest::prelude::*;
+
+    use super::parse_tracked;
+
+    const SAMPLE_TRACKED: &[u8] = concat!(
+        ":100644 100644 1111111 2222222 M\0src/lib.rs\0",
+        ":100644 100644 3333333 4444444 R100\0old/name.rs\0new/name.rs\0",
+        "\0",
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        "--- a/src/lib.rs\n",
+        "+++ b/src/lib.rs\n",
+        "@@ -1,2 +1,2 @@ fn non_utf8_\x7f()\n",
+        "-old\n",
+        "+new\n",
+        " context\n",
+        "diff --git a/old/name.rs b/new/name.rs\n",
+        "similarity index 100%\n",
+        "rename from old/name.rs\n",
+        "rename to new/name.rs\n",
+    )
+    .as_bytes();
+
+    proptest! {
+        #[test]
+        fn truncated_tracked_prefixes_never_panic_or_emit_empty_paths(
+            cutoff in 0usize..=SAMPLE_TRACKED.len(),
+        ) {
+            let prefix = &SAMPLE_TRACKED[..cutoff];
+            let truncated = cutoff < SAMPLE_TRACKED.len();
+            let conflicts = HashSet::new();
+            let (files, patches) = parse_tracked(prefix, truncated, &conflicts)
+                .expect("truncated prefix must parse without failing");
+            for file in &files {
+                prop_assert!(file.old_path.is_some() || file.new_path.is_some());
+                for path in [file.old_path.as_ref(), file.new_path.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    prop_assert!(!path.as_os_str().is_empty());
+                }
+            }
+            if truncated {
+                prop_assert!(patches.truncated);
+            }
+        }
+
+        #[test]
+        fn arbitrary_bytes_never_panic_parse_tracked(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
+            let conflicts = HashSet::new();
+            if let Ok((files, _)) = parse_tracked(&bytes, true, &conflicts) {
+                for file in &files {
+                    prop_assert!(file.old_path.is_some() || file.new_path.is_some());
+                    for path in [file.old_path.as_ref(), file.new_path.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        prop_assert!(!path.as_os_str().is_empty());
+                    }
+                }
+            }
+        }
+    }
+}

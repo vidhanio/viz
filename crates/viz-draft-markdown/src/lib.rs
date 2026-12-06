@@ -1100,4 +1100,55 @@ mod tests {
         assert!(outline.in_code(text, 1));
         assert!(!outline.in_code(text, text.len()));
     }
+
+    fn assert_replacement_valid(text: &str, edit: &TextReplacement) {
+        assert!(edit.range.start <= edit.range.end && edit.range.end <= text.len());
+        assert!(text.is_char_boundary(edit.range.start));
+        assert!(text.is_char_boundary(edit.range.end));
+        let mut applied = text.to_owned();
+        applied.replace_range(edit.range.clone(), &edit.text);
+        assert!(edit.selection.start <= edit.selection.end && edit.selection.end <= applied.len());
+        assert!(applied.is_char_boundary(edit.selection.start));
+        assert!(applied.is_char_boundary(edit.selection.end));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn outline_and_edits_stay_on_utf8_boundaries(
+            text in "[a-zA-Z0-9 `~*_#>\\-\\+\\.\\[\\]\\(\\)\\r\\n\\t界🙂]{0,96}",
+            masks in proptest::collection::vec((0usize..120, 0usize..120), 0..5),
+            sel_start in 0usize..120,
+            sel_end in 0usize..120,
+        ) {
+            let mask_ranges: Vec<Range<usize>> = masks
+                .into_iter()
+                .map(|(start, end)| start..end)
+                .collect();
+            let outline = Outline::parse(&text, &mask_ranges);
+            assert_boundaries(&text, &outline);
+            for fence in outline.fences() {
+                for range in [&fence.opening, &fence.body, &fence.closing] {
+                    assert!(range.start <= range.end && range.end <= text.len());
+                    assert!(text.is_char_boundary(range.start));
+                    assert!(text.is_char_boundary(range.end));
+                }
+            }
+            let selection = sel_start..sel_end;
+            for mode in [EnterMode::Plain, EnterMode::Newline] {
+                if let Some(edit) = outline.enter_edit(&text, selection.clone(), mode) {
+                    assert_replacement_valid(&text, &edit);
+                }
+            }
+            for direction in [IndentDirection::Indent, IndentDirection::Outdent] {
+                if let TabOutcome::Replace(edit) = outline.tab_edit(&text, selection.clone(), direction) {
+                    assert_replacement_valid(&text, &edit);
+                }
+            }
+            for delim in ["*", "**", "`", "~~"] {
+                if let Some(edit) = toggle_wrap(&text, selection.clone(), delim) {
+                    assert_replacement_valid(&text, &edit);
+                }
+            }
+        }
+    }
 }

@@ -34,5 +34,8 @@ windows-sys = { workspace = true, features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+insta.workspace = true
+
 [lints]
 workspace = true

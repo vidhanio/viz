@@ -1,0 +1,105 @@
+---
+source: crates/viz-desktop/src/scenes/mod.rs
+expression: summaries
+---
+[
+  {
+    "name": "home-empty",
+    "selected_thread": null,
+    "timeline_items": 0,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": null,
+    "inspector_open": false,
+    "pending_requests": 0
+  },
+  {
+    "name": "home-project",
+    "selected_thread": null,
+    "timeline_items": 0,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": null,
+    "inspector_open": false,
+    "pending_requests": 0
+  },
+  {
+    "name": "sidebar",
+    "selected_thread": "Export markdown notes",
+    "timeline_items": 3,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": null,
+    "inspector_open": false,
+    "pending_requests": 0
+  },
+  {
+    "name": "timeline",
+    "selected_thread": "Export markdown notes",
+    "timeline_items": 7,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": null,
+    "inspector_open": true,
+    "pending_requests": 0
+  },
+  {
+    "name": "timeline-working",
+    "selected_thread": "Export markdown notes",
+    "timeline_items": 2,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": null,
+    "inspector_open": false,
+    "pending_requests": 0
+  },
+  {
+    "name": "composer",
+    "selected_thread": "Export markdown notes",
+    "timeline_items": 0,
+    "draft_len": 175,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": null,
+    "inspector_open": false,
+    "pending_requests": 0
+  },
+  {
+    "name": "model-picker",
+    "selected_thread": "Export markdown notes",
+    "timeline_items": 0,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": "Model",
+    "inspector_open": false,
+    "pending_requests": 0
+  },
+  {
+    "name": "palette",
+    "selected_thread": "Export markdown notes",
+    "timeline_items": 0,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": true,
+    "open_picker": null,
+    "inspector_open": false,
+    "pending_requests": 0
+  },
+  {
+    "name": "question",
+    "selected_thread": "Export markdown notes",
+    "timeline_items": 0,
+    "draft_len": 0,
+    "draft_pills": 0,
+    "palette_open": false,
+    "open_picker": null,
+    "inspector_open": false,
+    "pending_requests": 1
+  }
+]

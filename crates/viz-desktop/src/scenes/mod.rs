@@ -33,3 +33,65 @@ pub fn finish_scene(s: &mut Desktop) {
     s.widgets.model_query.focused = s.model.composer.open_picker == Some(Picker::Model);
     s.finish_mutation(None, false);
 }
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::SCENES;
+    use crate::app::Desktop;
+
+    #[derive(Serialize)]
+    struct SceneSummary {
+        name: &'static str,
+        selected_thread: Option<String>,
+        timeline_items: usize,
+        draft_len: usize,
+        draft_pills: usize,
+        palette_open: bool,
+        open_picker: Option<String>,
+        inspector_open: bool,
+        pending_requests: usize,
+    }
+
+    #[test]
+    fn registered_scenes_match_golden_summary() {
+        let summaries: Vec<SceneSummary> = SCENES
+            .iter()
+            .map(|(name, setup)| {
+                let mut desktop = Desktop::detached();
+                setup(&mut desktop);
+                let selected_id = desktop.model.selection.selected();
+                let selected_thread = selected_id.and_then(|thread_id| {
+                    desktop
+                        .model
+                        .cache()
+                        .workspace
+                        .summary(thread_id)
+                        .map(|summary| summary.title.clone())
+                });
+                let open = selected_id.and_then(|id| desktop.model.cache().open_thread(id));
+                let timeline_items = open.map_or(0, |thread| thread.transcript.items.len());
+                let pending_requests = open
+                    .and_then(|thread| thread.state.as_ref())
+                    .map_or(0, |state| state.requests.len());
+                SceneSummary {
+                    name,
+                    selected_thread,
+                    timeline_items,
+                    draft_len: desktop.widgets.draft.text.len(),
+                    draft_pills: desktop.widgets.draft_outline.pills.len(),
+                    palette_open: desktop.model.palette.open,
+                    open_picker: desktop
+                        .model
+                        .composer
+                        .open_picker
+                        .map(|picker| format!("{picker:?}")),
+                    inspector_open: desktop.widgets.inspector_pane.is_open(),
+                    pending_requests,
+                }
+            })
+            .collect();
+        insta::assert_json_snapshot!("registered_scenes", summaries);
+    }
+}
