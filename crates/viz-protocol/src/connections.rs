@@ -47,10 +47,6 @@ pub enum WorkspaceChange {
     DraftSummaryUpsert {
         draft: Box<crate::DraftSummary>,
     },
-    /// A hydrated draft was saved.
-    DraftUpsert {
-        draft: Box<crate::Draft>,
-    },
     /// A draft was discarded or sent.
     DraftRemoved {
         draft: crate::DraftId,

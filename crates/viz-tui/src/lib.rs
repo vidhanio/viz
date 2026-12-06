@@ -392,7 +392,7 @@ impl Session<'_> {
                         let _ = outcomes.send((live.session, outcome));
                     });
                 }
-                None if matches!(job, Job::SaveDraft { .. } | Job::DeleteDraft { .. }) => {}
+                None if matches!(job, Job::ReadDraft(_) | Job::WriteDraft(_)) => {}
                 None => self
                     .app
                     .on_outcome(failure(&job, "not connected".to_owned())),
@@ -415,8 +415,9 @@ impl Session<'_> {
             return;
         };
         let save = execute(live.client, job);
-        if let Ok(Outcome::Failed { error, .. } | Outcome::DraftFailed { error, .. }) =
-            tokio::time::timeout(Duration::from_secs(2), save).await
+        if let Ok(
+            Outcome::Failed { error, .. } | Outcome::Draft(app::DraftOutcome::Failed { error, .. }),
+        ) = tokio::time::timeout(Duration::from_secs(2), save).await
         {
             tracing::warn!(%error, "couldn't save the draft before quitting");
         }
@@ -610,8 +611,9 @@ const fn job_action(job: &Job) -> &'static str {
         Job::Diff(_) => "read the diff",
         Job::Unqueue { edit: true, .. } => "edit the queued message",
         Job::Unqueue { edit: false, .. } => "remove the queued message",
-        Job::SaveDraft { .. } => "save the draft",
-        Job::DeleteDraft { .. } => "discard the draft",
+        Job::ReadDraft(_) => "load the draft",
+        Job::WriteDraft(write) if write.draft.is_none() => "discard the draft",
+        Job::WriteDraft(_) => "save the draft",
         Job::History { .. } => "load earlier history",
         Job::Hydrate { .. } => "fetch the full entry",
     }
@@ -732,19 +734,11 @@ async fn execute(client: Client, job: Job) -> Outcome {
             query,
             generation,
         } => search_files(&client, root, query, generation).await,
-        Job::SaveDraft { ticket, save } => {
-            return write_draft(
-                &client,
-                save.draft.id,
-                ticket,
-                Some(save.draft),
-                "save the draft",
-            )
-            .await;
-        }
-        Job::DeleteDraft { ticket, delete } => {
-            return write_draft(&client, delete.draft, ticket, None, "discard the draft").await;
-        }
+        Job::ReadDraft(draft) => client
+            .request(&viz_client::protocol::ReadDraft { draft })
+            .await
+            .map(|body| Outcome::Draft(app::DraftOutcome::Read { draft, body })),
+        Job::WriteDraft(write) => return write_draft(&client, write, action).await,
         Job::Unqueue { thread, run, edit } => unqueue(&client, thread, run, edit).await,
         Job::Diff(thread) => client
             .request(&ReadGitDiff { thread })
@@ -784,25 +778,24 @@ async fn execute(client: Client, job: Job) -> Outcome {
 
 async fn write_draft(
     client: &Client,
-    id: viz_client::protocol::DraftId,
-    ticket: Ticket,
-    draft: Option<viz_client::protocol::Draft>,
+    write: viz_client::core::DraftWrite,
     action: &'static str,
 ) -> Outcome {
-    match viz_client::core::write_draft(client, id, draft).await {
-        Ok(rev) => Outcome::DraftSynced {
-            draft: id,
+    let (draft, ticket) = (write.id, write.ticket);
+    Outcome::Draft(match viz_client::core::write_draft(client, write).await {
+        Ok(revision) => app::DraftOutcome::Saved {
+            draft,
             ticket,
-            rev,
+            revision,
         },
-        Err(Error::Closed) => Outcome::Done,
-        Err(error) => Outcome::DraftFailed {
-            draft: id,
+        Err(Error::Closed) => return Outcome::Done,
+        Err(error) => app::DraftOutcome::Failed {
+            draft,
             ticket,
             action,
             error: viz_client::report(&error),
         },
-    }
+    })
 }
 
 async fn harness_options(

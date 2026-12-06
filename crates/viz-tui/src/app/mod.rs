@@ -18,13 +18,13 @@ use viz_client::{
         submission_id,
     },
     protocol::{
-        AnswerRequest, CancelChild, ConfigureThread, DeleteDraft, DeleteThread, EntryData, EntryId,
-        EntryPage, Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff,
-        GitStatus, Harness, HarnessRequestId, HarnessSession, IdempotencyKey, ImportSession,
-        Launched, MoveThread, Moved, OptionValue, PromptAttachment, PromptRef, QueuedInput,
-        RemoveWorktree, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, SaveDraft,
-        SearchHit, SendInput, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
-        TriageThread, UpdateThread, UsageCost, Worktree, WorktreeTarget, limits,
+        AnswerRequest, CancelChild, ConfigureThread, DeleteThread, EntryData, EntryId, EntryPage,
+        Environment, FileRoot, FileSearchMatch, FormValue, GitBranch, GitDiff, GitStatus, Harness,
+        HarnessRequestId, HarnessSession, IdempotencyKey, ImportSession, Launched, MoveThread,
+        Moved, OptionValue, PromptAttachment, PromptRef, QueuedInput, RemoveWorktree, RequestBody,
+        RequestBodyView, RequestState, RunId, RunRequest, SearchHit, SendInput, ThreadChange,
+        ThreadId, ThreadState, ThreadStatus, ThreadSummary, TriageThread, UpdateThread, UsageCost,
+        Worktree, WorktreeTarget, limits,
     },
     workspace::WorkspaceReplica,
 };
@@ -40,6 +40,7 @@ mod requests;
 use self::options::{ImportBrowser, ResumeView};
 pub use self::{
     agents::{Agent, Standing},
+    draft::DraftOutcome,
     requests::request_choices,
 };
 use super::{
@@ -164,14 +165,8 @@ pub enum Job {
     CancelChild(CancelChild),
     /// Fetches the checkout's patches for `/diff`.
     Diff(ThreadId),
-    SaveDraft {
-        ticket: viz_client::core::Ticket,
-        save: Box<SaveDraft>,
-    },
-    DeleteDraft {
-        ticket: viz_client::core::Ticket,
-        delete: DeleteDraft,
-    },
+    ReadDraft(viz_client::protocol::DraftId),
+    WriteDraft(viz_client::core::DraftWrite),
     /// Fetches the page of history before `before`.
     History {
         thread: ThreadId,
@@ -251,17 +246,7 @@ pub enum Outcome {
         query: String,
         hits: Vec<SearchHit>,
     },
-    DraftSynced {
-        draft: viz_client::protocol::DraftId,
-        ticket: viz_client::core::Ticket,
-        rev: u64,
-    },
-    DraftFailed {
-        draft: viz_client::protocol::DraftId,
-        ticket: viz_client::core::Ticket,
-        action: &'static str,
-        error: String,
-    },
+    Draft(draft::DraftOutcome),
     RequestBody {
         thread: ThreadId,
         request: HarnessRequestId,
@@ -415,7 +400,7 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     /// The prompt's text column, for mapping the editor to the screen.
     pub editor_width: u16,
-    draft: draft::DraftSync,
+    draft: draft::DraftState,
 }
 
 impl App {
@@ -448,7 +433,7 @@ impl App {
             harnesses_listed: 0,
             cwd_generation: 0,
             reset_screen: false,
-            draft: draft::DraftSync::default(),
+            draft: draft::DraftState::default(),
             control: Vec::new(),
             effects: Vec::new(),
             launching: false,
@@ -547,39 +532,20 @@ impl App {
     pub fn on_change(&mut self, change: Change) {
         match change {
             Change::WorkspaceSnapshot(snapshot) => {
-                let rev = snapshot.seq;
                 self.workspace = Some(WorkspaceReplica::from_snapshot(
                     snapshot.seq,
                     snapshot.state,
                 ));
-                self.sync_draft_from_snapshot(rev);
+                self.on_directory();
                 if self.pick.as_ref().is_some_and(|pick| pick.title == THREADS) {
                     self.open_threads();
                 }
             }
             Change::Workspace { seq, changes } => {
-                let mut draft_events = Vec::new();
                 if let Some(workspace) = &mut self.workspace {
-                    for change in &changes {
-                        match change {
-                            viz_client::protocol::WorkspaceChange::DraftUpsert { draft } => {
-                                draft_events.push((draft.id, Some(draft.as_ref().clone())));
-                            }
-                            viz_client::protocol::WorkspaceChange::DraftRemoved { draft } => {
-                                draft_events.push((*draft, None));
-                            }
-                            _ => {}
-                        }
-                    }
                     workspace.apply_batch(seq, changes);
                 }
-                for (id, draft) in draft_events {
-                    match draft {
-                        Some(draft) => self.on_remote_draft_upsert(&draft, seq),
-                        None => self.on_remote_draft_removed(id, seq),
-                    }
-                }
-                self.prune_draft_writes(seq);
+                self.on_directory();
             }
             Change::ThreadSnapshot { thread, state } if Some(thread) == self.thread => {
                 let state = *state;
@@ -649,7 +615,7 @@ impl App {
         self.last_answer = None;
         self.pending_prompt = None;
         self.launching = false;
-        self.draft = draft::DraftSync::default();
+        self.draft = draft::DraftState::default();
         self.transcript.reset();
         self.reset_screen = true;
         self.say(Line::styled(
@@ -745,13 +711,7 @@ impl App {
                 append,
             } => self.show_import_sessions(&harness, supported, sessions, next, append),
             Outcome::Search { query, hits } => self.pick_search(&query, hits),
-            Outcome::DraftSynced { draft, ticket, rev } => self.on_draft_synced(draft, ticket, rev),
-            Outcome::DraftFailed {
-                draft,
-                ticket,
-                action,
-                error,
-            } => self.on_draft_failed(draft, ticket, action, &error),
+            Outcome::Draft(outcome) => self.on_draft(outcome),
             Outcome::Done => {}
             Outcome::Failed { action, error } => self.on_failed(action, &error),
         }
@@ -2122,7 +2082,6 @@ pub mod tests {
                     make(4, "Old", "/repo/a", Shelf::Settled, true),
                 ],
                 delegated: Vec::new(),
-                drafts: Vec::new(),
             },
         ));
         app.open_threads();

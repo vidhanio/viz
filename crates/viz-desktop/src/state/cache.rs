@@ -128,11 +128,11 @@ pub struct EnvState {
 /// Desktop-local state, including unsaved editor data and outstanding writes.
 #[derive(Debug, Clone, Default)]
 pub struct EnvironmentView {
-    /// Waiting composer drafts keyed by thread id.
-    pub drafts: BTreeMap<ThreadId, DraftData>,
-    pub draft_writes: viz_client::core::DraftWrites,
-    /// Waiting drafts of threads not yet launched.
-    pub launch_drafts: Vec<super::LaunchDraft>,
+    /// Drafts with local attachments or a submission to retry, parked while
+    /// another draft is open.
+    pub drafts: BTreeMap<viz_client::protocol::DraftId, DraftData>,
+    /// The open draft's sync with the server, and unacknowledged writes.
+    pub sync: viz_client::core::DraftSync,
     /// Per-thread disclosure overrides (`true` = open, `false` = closed).
     pub folds: BTreeMap<ThreadId, HashMap<String, bool>>,
     /// Sent prompt recall history keyed by thread id.
@@ -170,7 +170,7 @@ impl EnvState {
     pub fn forget_thread_view(&mut self, id: ThreadId) {
         self.local.folds.remove(&id);
         self.local.prompt_history.remove(&id);
-        self.local.drafts.remove(&id);
+        self.local.drafts.remove(&super::drafts::thread_draft(id));
         if self
             .open_thread
             .as_ref()

@@ -15,9 +15,8 @@ use viz_client::{
 use super::Desktop;
 use crate::{
     state::{
-        DraftData, LaunchDraft, NewThread, PaneSwitch, Picker, SessionId, Status,
-        draft_branch_options,
-        drafts::{is_blank, thread_draft, wire_prompt},
+        DraftData, NewThread, PaneSwitch, Picker, SessionId, Status, draft_branch_options,
+        drafts::{thread_draft, wire_prompt},
         home_project_options,
         shell::{ActiveTarget, ThreadWatch, WatchPhase},
         step_index,
@@ -213,7 +212,7 @@ impl Desktop {
             .cache_mut()
             .local
             .drafts
-            .remove(&thread)
+            .remove(&thread_draft(thread))
             .unwrap_or_default();
         let text = mem::take(&mut restored.text);
         let pills = mem::take(&mut restored.pills);
@@ -266,29 +265,31 @@ impl Desktop {
 
     /// Reopens a waiting unlaunched thread's draft in the composer.
     pub fn open_draft(&mut self, id: DraftId, tx: &mut Tx) {
-        let Some(index) = self
+        let Some(waiting) = self
             .model
-            .cache()
-            .local
-            .launch_drafts
-            .iter()
-            .position(|waiting| waiting.thread.id == id)
+            .waiting_launches()
+            .into_iter()
+            .find(|waiting| waiting.thread.id == id)
         else {
             return;
         };
-        let LaunchDraft {
-            thread, mut draft, ..
-        } = self.model.cache_mut().local.launch_drafts.remove(index);
         self.model.selection.switch = PaneSwitch::Fade;
         self.clear_selection();
         if let Some(session) = self.session() {
             session.unwatch_thread();
         }
         self.load_harnesses();
+        let mut draft = self
+            .model
+            .cache_mut()
+            .local
+            .drafts
+            .remove(&id)
+            .unwrap_or_default();
         let text = mem::take(&mut draft.text);
         let pills = mem::take(&mut draft.pills);
         self.replace_draft_with_pills(&text, &pills);
-        self.model.selection.target = ActiveTarget::Draft(Box::new(thread));
+        self.model.selection.target = ActiveTarget::Draft(Box::new(waiting.thread));
         self.model.composer.draft = draft;
         self.entered_draft();
         tx.focus("draft", false);
@@ -304,70 +305,39 @@ impl Desktop {
             .is_some_and(|thread| thread.id == id)
         {
             self.model.selection.target = ActiveTarget::Home;
-            self.model.composer.draft_target = None;
-            self.model.composer.draft_dirty = false;
             self.clear_selection();
-        } else {
-            self.model
-                .cache_mut()
-                .local
-                .launch_drafts
-                .retain(|waiting| waiting.thread.id != id);
         }
+        self.model.cache_mut().local.drafts.remove(&id);
         self.write_draft(id, None);
         self.finish_mutation(Some(tx), false);
     }
 
-    /// Puts the open draft away: flushes it, then parks the selected thread's
-    /// composer text or the unlaunched thread in the cache.
+    /// Puts the open draft away: saves it, and parks what cannot be saved
+    /// (local attachments, a submission to retry) until it opens again.
     pub(crate) fn leave_draft(&mut self) {
         if self.model.launch_sending()
             && !self.draft_is_empty()
             && let Some(draft) = self.model.selection.new_thread_mut()
         {
             draft.id = DraftId::new();
-            self.model.composer.draft_target = None;
-            self.model.composer.draft_dirty = true;
         }
         self.flush_open_draft();
-        self.model.composer.draft_target = None;
-        self.model.composer.draft_dirty = false;
         let draft = self.take_open_draft();
-        match mem::take(&mut self.model.selection.target) {
-            ActiveTarget::Draft(thread)
-                if !draft.is_empty()
-                    || self
-                        .model
-                        .connection
-                        .live
-                        .attachment_reads
-                        .contains(&crate::state::AttachmentTarget::Draft(thread.id)) =>
-            {
-                self.model
-                    .cache_mut()
-                    .local
-                    .launch_drafts
-                    .push(LaunchDraft {
-                        thread: *thread,
-                        draft,
-                    });
+        if let Some((id, _)) = self.model.open_draft_target() {
+            let parked = &mut self.model.cache_mut().local.drafts;
+            if draft.attachments.is_empty() && draft.retry_submission.is_none() {
+                parked.remove(&id);
+            } else {
+                parked.insert(id, draft);
             }
-            ActiveTarget::Thread(thread) => {
-                if draft.is_empty() {
-                    self.model.cache_mut().local.drafts.remove(&thread);
-                } else {
-                    self.model.cache_mut().local.drafts.insert(thread, draft);
-                }
-            }
-            _ => {}
         }
+        self.model.selection.target = ActiveTarget::default();
+        self.model.cache_mut().local.sync.close();
     }
 
+    /// Starts syncing the draft just shown in the composer.
     pub(crate) fn entered_draft(&mut self) {
-        self.model.composer.draft_dirty = false;
-        self.model.composer.draft_target = (!self.draft_is_empty())
-            .then(|| self.model.open_draft_target())
-            .flatten();
+        self.open_selected_draft();
     }
 
     pub(crate) fn save_draft_prompt(
@@ -376,7 +346,7 @@ impl Desktop {
         target: DraftTarget,
         prompt: viz_client::protocol::Prompt,
     ) {
-        if is_blank(&prompt) {
+        if prompt.is_blank() {
             return;
         }
         self.write_draft(
@@ -420,11 +390,8 @@ impl Desktop {
                     }
                     self.model
                         .environment_view_mut(environment)
-                        .launch_drafts
-                        .push(LaunchDraft {
-                            thread: *thread,
-                            draft: pending.draft,
-                        });
+                        .drafts
+                        .insert(thread.id, pending.draft);
                 }
             }
             SubmissionTarget::Thread(thread)
@@ -437,7 +404,7 @@ impl Desktop {
                     .model
                     .environment_view_mut(environment)
                     .drafts
-                    .entry(thread)
+                    .entry(thread_draft(thread))
                     .or_default();
                 prepend_draft(saved, pending.draft);
                 if active {
@@ -458,7 +425,6 @@ impl Desktop {
         let text = mem::take(&mut current.text);
         let pills = mem::take(&mut current.pills);
         self.model.composer.draft = current;
-        self.model.composer.draft_dirty = true;
         self.replace_draft_with_pills(&text, &pills);
         self.sync_open_draft();
     }

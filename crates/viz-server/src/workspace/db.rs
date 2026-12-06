@@ -289,6 +289,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0013_stop_intents.sql")),
         M::up(include_str!("../../migrations/0014_pill_labels.sql")),
         M::up(include_str!("../../migrations/0015_admission_waits.sql")),
+        M::up(include_str!("../../migrations/0016_draft_revisions.sql")),
     ])
 }
 
@@ -370,6 +371,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(original.prompt.text, "existing draft");
+        assert_eq!(original.revision, 1);
 
         let aborted = transact(&mut connection, &journal, |tx| {
             tx.execute("UPDATE drafts SET updated_at = 2 WHERE id = ?1", [id])?;

@@ -501,7 +501,6 @@ impl Desktop {
         if quoted.is_empty() {
             return;
         }
-        self.model.composer.draft_dirty = true;
         let mut draft = self.take_open_draft();
         let prefix = format!("{quoted}\n\n");
         if draft.text.trim().is_empty() {

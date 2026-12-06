@@ -340,7 +340,6 @@ mod tests {
                 projects: Vec::new(),
                 threads,
                 delegated,
-                drafts: Vec::new(),
             },
         ));
         app.take_effects();

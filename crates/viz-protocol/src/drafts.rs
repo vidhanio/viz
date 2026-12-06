@@ -57,16 +57,39 @@ pub struct DeleteDraft {
     pub draft: DraftId,
 }
 
-/// Directory metadata. The prompt is loaded separately when needed.
+/// A saved draft as the workspace directory lists it: everything but its
+/// prompt, which [`ReadDraft`] loads when an editor opens the draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftSummary {
     pub id: DraftId,
-    pub thread: Option<ThreadId>,
+    #[serde(flatten)]
+    pub target: DraftTarget,
+    /// [`Prompt::preview`] of the draft's prompt.
+    pub preview: String,
+    /// Unix milliseconds of the last edit.
     pub updated_at: i64,
+    /// Counts the draft's saves. A body read at a revision is that save's
+    /// prompt, so a client compares revisions, never timestamps, to tell an
+    /// old prompt from a new one.
+    pub revision: u64,
 }
 
+/// Load a draft's prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadDraft {
     pub draft: DraftId,
+}
+
+/// A draft's prompt at one revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DraftBody {
+    pub revision: u64,
+    pub prompt: Prompt,
+}
+
+/// The revision a [`SaveDraft`] committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DraftSaved {
+    pub revision: u64,
 }

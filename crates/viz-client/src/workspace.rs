@@ -5,8 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use viz_protocol::{
-    ChildThread, Draft, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange,
-    WorkspaceSnapshot,
+    ChildThread, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
 };
 
 use crate::core::Overlay;
@@ -25,7 +24,6 @@ pub struct WorkspaceReplica {
     project_order: Vec<String>,
     threads: BTreeMap<ThreadId, ThreadSummary>,
     thread_order: Vec<ThreadId>,
-    drafts: BTreeMap<DraftId, Draft>,
     draft_summaries: BTreeMap<DraftId, viz_protocol::DraftSummary>,
     delegated: Vec<ChildThread>,
     /// Optimistic client-side edits layered over server state until the server
@@ -61,7 +59,6 @@ impl WorkspaceReplica {
         self.advance_rev(rev);
         self.set_projects(snapshot.projects);
         self.set_threads(snapshot.threads);
-        self.set_drafts(snapshot.drafts);
         self.draft_summaries = snapshot
             .draft_summaries
             .into_iter()
@@ -89,7 +86,6 @@ impl WorkspaceReplica {
                 self.remove_project(&project);
                 self.edits.projects.remove(&project);
             }
-            WorkspaceChange::DraftUpsert { draft } => self.upsert_draft(*draft),
             WorkspaceChange::DraftRemoved { draft } => {
                 self.remove_draft(draft);
             }
@@ -107,7 +103,6 @@ impl WorkspaceReplica {
     pub fn snapshot(&self) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
             projects: self.projects().cloned().collect(),
-            drafts: self.drafts.values().cloned().collect(),
             draft_summaries: self.draft_summaries.values().cloned().collect(),
             threads: self.threads().cloned().collect(),
             delegated: self.delegated.clone(),
@@ -130,7 +125,6 @@ impl WorkspaceReplica {
         self.project_order.clear();
         self.threads.clear();
         self.thread_order.clear();
-        self.drafts.clear();
         self.draft_summaries.clear();
         self.delegated.clear();
     }
@@ -393,34 +387,20 @@ impl WorkspaceReplica {
 
     // ----- Drafts ------------------------------------------------------
 
-    /// Replaces cached server drafts.
-    pub fn set_drafts(&mut self, drafts: Vec<Draft>) {
-        self.drafts.clear();
-        for draft in drafts {
-            self.drafts.insert(draft.id, draft);
-        }
-    }
-
-    /// Inserts or updates one draft.
-    pub fn upsert_draft(&mut self, draft: Draft) {
-        self.drafts.insert(draft.id, draft);
-    }
-
     /// Removes one draft by id.
-    pub fn remove_draft(&mut self, id: DraftId) -> Option<Draft> {
+    pub fn remove_draft(&mut self, id: DraftId) {
         self.draft_summaries.remove(&id);
-        self.drafts.remove(&id)
     }
 
-    /// Looks up one draft by id.
+    /// One saved draft's directory entry.
     #[must_use]
-    pub fn draft(&self, id: DraftId) -> Option<&Draft> {
-        self.drafts.get(&id)
+    pub fn draft_summary(&self, id: DraftId) -> Option<&viz_protocol::DraftSummary> {
+        self.draft_summaries.get(&id)
     }
 
-    /// Iterates cached server drafts.
-    pub fn drafts(&self) -> impl Iterator<Item = &Draft> {
-        self.drafts.values()
+    /// Every saved draft, without prompts.
+    pub fn draft_summaries(&self) -> impl Iterator<Item = &viz_protocol::DraftSummary> {
+        self.draft_summaries.values()
     }
 
     // ----- Tasks -------------------------------------------------------
@@ -504,7 +484,6 @@ mod tests {
             WorkspaceSnapshot {
                 draft_summaries: Vec::new(),
                 projects: vec![project("/b", "Beta")],
-                drafts: Vec::new(),
                 threads: vec![thread(1, "First")],
                 delegated: Vec::new(),
             },
@@ -551,7 +530,6 @@ mod tests {
             WorkspaceSnapshot {
                 draft_summaries: Vec::new(),
                 projects: Vec::new(),
-                drafts: Vec::new(),
                 threads: vec![
                     thread(1, "Parent"),
                     ThreadSummary {
@@ -594,7 +572,6 @@ mod tests {
             WorkspaceSnapshot {
                 draft_summaries: Vec::new(),
                 projects: Vec::new(),
-                drafts: Vec::new(),
                 threads: vec![
                     thread(1, "parent"),
                     archived,

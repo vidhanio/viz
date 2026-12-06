@@ -52,7 +52,6 @@ pub use self::{
         DraftCursor, DraftData, DraftPill, PROMPT_CHAR_LIMIT, PROMPT_WARN_LIMIT, PaletteChoice,
         PaletteSearch, PaletteState, Picker,
     },
-    drafts::LaunchDraft,
     home::{HomeProjectOption, draft_branch_options, home_project_options},
     model_list::{ListEmpty, ListItem, ModelRow, PickerList, picker_list},
     model_menu::{

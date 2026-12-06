@@ -143,7 +143,9 @@ impl Desktop {
     /// Applies scene-local editor and overlay state after adding fixtures.
     fn finish_scene(&mut self) {
         self.widgets.git_query = TextEdit::new(&self.model.git.query);
-        self.apply_remote_open_draft();
+        let text = std::mem::take(&mut self.model.composer.draft.text);
+        let pills = std::mem::take(&mut self.model.composer.draft.pills);
+        self.replace_draft_with_pills(&text, &pills);
 
         self.widgets.home_project_query = TextEdit::new(&self.model.composer.home_project.query);
         self.widgets.home_project_query.focused =

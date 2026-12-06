@@ -452,7 +452,6 @@ mod tests {
                     result: None,
                     error: None,
                 }],
-                drafts: Vec::new(),
             },
         );
         let empty = match_threads("", Some(&workspace), Some(t1));

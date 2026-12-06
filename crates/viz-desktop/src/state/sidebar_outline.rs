@@ -207,11 +207,12 @@ fn derive_drafts(
         .selection
         .new_thread()
         .map(|thread| (thread, text, model.composer.draft.attachments.len(), true));
-    let waiting = model.cache().local.launch_drafts.iter().map(|waiting| {
+    let waiting = model.waiting_launches();
+    let waiting = waiting.iter().map(|waiting| {
         (
             &waiting.thread,
-            waiting.draft.text.as_str(),
-            waiting.draft.attachments.len(),
+            waiting.preview.as_str(),
+            waiting.attachments,
             false,
         )
     });

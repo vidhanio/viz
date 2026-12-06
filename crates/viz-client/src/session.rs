@@ -312,7 +312,6 @@ async fn run_loop(
         let (error, was_connected) = match dialed {
             Ok(mut driver) => {
                 driver.restore_recovery(std::mem::take(&mut recovery));
-                driver.enable_draft_bodies();
                 next_id = next_id.wrapping_add(1).max(1);
                 let session_id = SessionId(next_id);
                 let ended = drive_session(

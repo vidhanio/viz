@@ -6,8 +6,8 @@ use viz_client::{
     SessionEvent,
     core::{Change, RevisionWindow},
     protocol::{
-        Draft, Entry, EntryId, Environment, Harness, LiveDelta, RequestBodyView, ThreadChange,
-        ThreadId, ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
+        Entry, EntryId, Environment, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId,
+        ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
     },
 };
 
@@ -304,7 +304,6 @@ impl Desktop {
             version: payload.version,
         };
         self.model.set_workspace_environment(payload.environment);
-        self.model.cache_mut().local.draft_writes.reconnect();
         self.model.connection.environments = payload.environments;
         let ticket = self.model.ticket();
         crate::model_picker::refresh_harnesses(&mut self.model, ticket, payload.harnesses);
@@ -363,12 +362,11 @@ impl Desktop {
         workspace
             .projects
             .sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
-        let drafts = std::mem::take(&mut workspace.drafts);
         self.model
             .cache_mut()
             .workspace
             .apply_snapshot(rev, workspace);
-        self.restore_drafts(drafts, rev);
+        self.follow_draft_directory();
         if self.model.connected()
             && self.model.selection.new_thread().is_none()
             && self
@@ -394,7 +392,6 @@ impl Desktop {
         changes: Vec<WorkspaceChange>,
         tx: Option<&mut Tx>,
     ) {
-        self.model.cache_mut().local.draft_writes.advance(rev);
         let mut selected_removed = false;
         let mut fallback = None;
         for change in changes {
@@ -417,21 +414,11 @@ impl Desktop {
                         .apply_change(WorkspaceChange::ThreadRemoved { thread });
                     self.model.cache_mut().forget_thread_view(thread);
                 }
-                WorkspaceChange::DraftUpsert { draft } => {
-                    if self.model.upsert_draft(*draft, rev) {
-                        self.apply_remote_open_draft();
-                    }
-                }
-                WorkspaceChange::DraftRemoved { draft } => {
-                    if self.model.remove_draft(draft, rev) {
-                        self.apply_remote_open_draft();
-                    }
-                }
                 other => self.model.cache_mut().workspace.apply_change(other),
             }
         }
         self.model.cache_mut().workspace.advance_rev(rev);
-        self.model.prune_draft_writes(rev);
+        self.follow_draft_directory();
         if selected_removed
             && self.model.connected()
             && self.model.selection.new_thread().is_none()
@@ -573,7 +560,6 @@ impl Desktop {
         if text.is_empty() {
             return;
         }
-        self.model.composer.draft_dirty = true;
         self.replace_draft_with_pills(&text, &[]);
         self.sync_open_draft();
         if let Some(tx) = tx {
@@ -695,24 +681,13 @@ impl Desktop {
         }
     }
 
-    fn restore_drafts(&mut self, drafts: Vec<Draft>, rev: u64) {
-        if self.model.set_drafts(drafts, rev) {
-            self.apply_remote_open_draft();
-        }
-    }
-
     fn resend_pending_drafts(&mut self) {
         self.abort_draft_writes();
-        let pending: Vec<_> = self
-            .model
-            .cache()
-            .local
-            .draft_writes
-            .pending()
-            .map(|(id, write)| (id, write.ticket, write.draft.clone()))
-            .collect();
-        for (id, ticket, draft) in pending {
-            self.spawn_write_draft(id, ticket, draft, std::time::Duration::ZERO);
+        let pending: Vec<_> = self.model.cache_mut().local.sync.reconnect().collect();
+        for action in pending {
+            if let viz_client::core::DraftAction::Write(write) = action {
+                self.spawn_write_draft(write, std::time::Duration::ZERO);
+            }
         }
     }
 
@@ -816,7 +791,6 @@ mod tests {
                 state: WorkspaceSnapshot {
                     draft_summaries: Vec::new(),
                     projects: Vec::new(),
-                    drafts: Vec::new(),
                     threads: list(),
                     delegated: Vec::new(),
                 },

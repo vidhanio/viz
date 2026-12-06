@@ -3152,8 +3152,12 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
         };
         ensure!(directory.state.draft_summaries.len() == ids.len());
         ensure!(
-            directory.state.drafts.is_empty(),
-            "draft bodies should be lazy"
+            directory
+                .state
+                .draft_summaries
+                .iter()
+                .all(|summary| summary.preview.len() < 1_000),
+            "the directory lists drafts without their prompts"
         );
         for draft in ids {
             let loaded = driver
@@ -3567,6 +3571,139 @@ async fn a_recovery_deleted_thread_does_not_tear_down_the_session() -> Result<()
     })
     .await
     .context("recovered watch deletion test timed out")??;
+    stop(&mut server).await
+}
+
+/// One editor of a draft, as a client drives [`DraftSync`].
+struct Editor {
+    driver: Driver,
+    directory: viz_client::workspace::WorkspaceReplica,
+    sync: viz_client::core::DraftSync,
+    prompt: Prompt,
+}
+
+impl Editor {
+    async fn open(mut driver: Driver, id: viz_client::protocol::DraftId) -> Result<Self> {
+        let Some(Change::WorkspaceSnapshot(snapshot)) = driver.watch_workspace().await? else {
+            bail!("missing directory baseline");
+        };
+        let mut editor = Self {
+            driver,
+            directory: viz_client::workspace::WorkspaceReplica::from_snapshot(
+                snapshot.seq,
+                snapshot.state,
+            ),
+            sync: viz_client::core::DraftSync::default(),
+            prompt: Prompt::default(),
+        };
+        let action = editor.sync.open(id, &editor.directory, &editor.prompt);
+        editor.act(action).await?;
+        Ok(editor)
+    }
+
+    async fn act(&mut self, mut action: Option<viz_client::core::DraftAction>) -> Result<()> {
+        use viz_client::{
+            core::DraftAction,
+            protocol::{DeleteDraft, ReadDraft, SaveDraft},
+        };
+        while let Some(next) = action.take() {
+            action = match next {
+                DraftAction::Show(prompt) => {
+                    self.prompt = prompt;
+                    None
+                }
+                DraftAction::Read(draft) => {
+                    let body = self.driver.request(&ReadDraft { draft }).await?;
+                    self.sync.loaded(draft, body, &self.prompt)
+                }
+                DraftAction::Write(write) => {
+                    let revision = if let Some(draft) = write.draft {
+                        self.driver.request(&SaveDraft { draft }).await?.revision
+                    } else {
+                        self.driver
+                            .request(&DeleteDraft { draft: write.id })
+                            .await?;
+                        0
+                    };
+                    self.sync
+                        .saved(write.id, write.ticket, revision, &self.prompt)
+                }
+            };
+        }
+        Ok(())
+    }
+
+    async fn type_and_save(&mut self, text: &str) -> Result<()> {
+        self.prompt = Prompt::new(text);
+        let target = viz_client::protocol::DraftTarget::Launch(Box::default());
+        let action = self.sync.save(&self.prompt, target, unix_ms());
+        self.act(action).await
+    }
+
+    /// Follows the directory until the editor shows `text`.
+    async fn shows(&mut self, text: &str) -> Result<()> {
+        while self.prompt.text != text {
+            let incoming = self.driver.recv().await.context("socket closed")?;
+            match self.driver.accept(incoming).await? {
+                Some(Change::Workspace { seq, changes }) => {
+                    self.directory.apply_batch(seq, changes);
+                }
+                Some(Change::WorkspaceSnapshot(snapshot)) => {
+                    self.directory.apply_snapshot(snapshot.seq, snapshot.state);
+                }
+                _ => continue,
+            }
+            let action = self.sync.directory(&self.directory, &self.prompt);
+            self.act(action).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Two editors of one draft see each other's saves; an editor holding
+/// unsaved text keeps it; a reopened editor loads the last save.
+#[tokio::test]
+async fn two_editors_follow_one_draft() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let id = viz_client::protocol::DraftId::new();
+        let mut tui = Editor::open(connect(&mut server, &mut reconnect).await?, id).await?;
+        let mut desktop = Editor::open(connect(&mut server, &mut reconnect).await?, id).await?;
+
+        tui.type_and_save("plan the release").await?;
+        desktop.shows("plan the release").await?;
+
+        desktop
+            .type_and_save("plan the release, then tag it")
+            .await?;
+        tui.shows("plan the release, then tag it").await?;
+
+        // Unsaved text outlives a newer save from elsewhere, then wins.
+        tui.prompt = Prompt::new("typed, not yet saved");
+        desktop.type_and_save("saved elsewhere meanwhile").await?;
+        let revision = loop {
+            let incoming = tui.driver.recv().await.context("socket closed")?;
+            if let Some(Change::Workspace { seq, changes }) = tui.driver.accept(incoming).await? {
+                tui.directory.apply_batch(seq, changes);
+                let action = tui.sync.directory(&tui.directory, &tui.prompt);
+                tui.act(action).await?;
+                if let Some(summary) = tui.directory.draft_summary(id) {
+                    break summary.revision;
+                }
+            }
+        };
+        ensure!(revision == 3 && tui.prompt.text == "typed, not yet saved");
+        tui.type_and_save("typed, now saved").await?;
+        desktop.shows("typed, now saved").await?;
+
+        let reopened = Editor::open(connect(&mut server, &mut reconnect).await?, id).await?;
+        ensure!(reopened.prompt.text == "typed, now saved");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("shared draft test timed out")??;
     stop(&mut server).await
 }
 

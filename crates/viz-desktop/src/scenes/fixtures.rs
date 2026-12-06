@@ -98,7 +98,6 @@ fn connect(
                 state: WorkspaceSnapshot {
                     draft_summaries: Vec::new(),
                     projects,
-                    drafts: Vec::new(),
                     threads,
                     delegated: Vec::new(),
                 },

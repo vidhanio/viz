@@ -149,11 +149,6 @@ pub struct ComposerState {
     /// Active attachment state with an editor snapshot during draft
     /// transitions.
     pub draft: DraftData,
-    pub draft_dirty: bool,
-    pub draft_target: Option<(
-        viz_client::protocol::DraftId,
-        viz_client::protocol::DraftTarget,
-    )>,
     /// True while files are being dragged over the composer drop zone.
     pub drag_over: bool,
     /// Index of the image attachment open in the full-size lightbox preview.

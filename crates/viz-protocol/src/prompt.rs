@@ -157,6 +157,29 @@ impl Prompt {
             })
     }
 
+    /// Whether the prompt says nothing: blank text and no references.
+    #[must_use]
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty() && self.refs.is_empty()
+    }
+
+    /// The first non-empty line of [`Self::display_text`], cut to 200
+    /// characters, for lists.
+    #[must_use]
+    pub fn preview(&self) -> String {
+        const MAX: usize = 200;
+        let text = self.display_text();
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        match line.char_indices().nth(MAX) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_owned(),
+        }
+    }
+
     /// Returns Markdown with reference links replaced by their display labels.
     #[must_use]
     pub fn display_text(&self) -> String {

@@ -4,13 +4,13 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use viz_protocol::{
     AnswerRequest, BranchList, BrowseFolders, CancelDelivery, ConfigureThread, CreateProject,
-    DeleteDraft, DeleteThread, Empty, FileBody, FileContent, FileList, FileRoot, HarnessList,
-    HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListEntries,
-    ListHarnessSessions, ListHarnesses, ListProjects, ListQueue, ListRequests, ListThreads,
-    ListWorktrees, MoveThread, ProjectResult, ReadDraft, ReadFile, ReadGitDiff, ReadThreadState,
-    ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RetrySetup, SaveDraft,
-    SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult, TriageThread,
-    UpdateProject, UpdateThread, WaitThread,
+    DeleteDraft, DeleteThread, DraftSaved, Empty, FileBody, FileContent, FileList, FileRoot,
+    HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches,
+    ListEntries, ListHarnessSessions, ListHarnesses, ListProjects, ListQueue, ListRequests,
+    ListThreads, ListWorktrees, MoveThread, ProjectResult, ReadDraft, ReadFile, ReadGitDiff,
+    ReadThreadState, ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RetrySetup,
+    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
+    TriageThread, UpdateProject, UpdateThread, WaitThread,
 };
 
 use super::{
@@ -69,8 +69,7 @@ handlers! {
         }
         ReadDraft, |workspace, ReadDraft { draft }| { workspace.read_draft(draft).await }
         SaveDraft, |workspace, SaveDraft { draft }| {
-            workspace.save_draft(draft).await?;
-            Ok(Empty {})
+            Ok(DraftSaved { revision: workspace.save_draft(draft).await? })
         }
         DeleteDraft, |workspace, DeleteDraft { draft }| {
             workspace.delete_draft(draft).await?;

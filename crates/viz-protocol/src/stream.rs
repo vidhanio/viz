@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChildThread, Draft, Entry, EntryPage, GitStatus, LiveDelta, Project, ThreadState, ThreadSummary,
+    ChildThread, Entry, EntryPage, GitStatus, LiveDelta, Project, ThreadState, ThreadSummary,
 };
 
 /// Client-assigned subscription identity, unique within a connection.
@@ -93,7 +93,6 @@ pub struct WatchWorkspace {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 pub struct WorkspaceSnapshot {
     pub projects: Vec<Project>,
-    pub drafts: Vec<Draft>,
     pub draft_summaries: Vec<crate::DraftSummary>,
     pub threads: Vec<ThreadSummary>,
     pub delegated: Vec<ChildThread>,

@@ -16,7 +16,9 @@ mod thread_window;
 mod ticket;
 pub use async_slot::AsyncSlot;
 pub use codec::{DraftAttachment, DraftData, DraftPill, PillRef, RefId};
-pub use draft::{DraftWrite, DraftWrites, stage_prompt_attachments, thread_draft, write_draft};
+pub use draft::{
+    DraftAction, DraftSync, DraftWrite, stage_prompt_attachments, thread_draft, write_draft,
+};
 pub use overlay::{Overlay, PendingEdit};
 pub use revisions::{EntryRevisions, PendingHistory, RevisionWindow};
 pub use scope::{SessionId, ThreadWatch, WatchPhase};
@@ -475,14 +477,6 @@ impl Core {
             stream: StreamId(self.ticket.next().number()),
             seq: None,
         }
-    }
-
-    pub(crate) fn accepts_directory(&self, delta: &Delta<Vec<WorkspaceChange>>) -> bool {
-        self.workspace.is_some_and(|cursor| {
-            cursor.stream == delta.stream
-                && cursor.seq == Some(delta.base)
-                && delta.seq > delta.base
-        })
     }
 
     pub(crate) fn lagged(&self, gap: &viz_rpc::NotificationGap) -> Vec<Deferred> {

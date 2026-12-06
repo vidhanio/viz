@@ -1,7 +1,11 @@
 //! Unsent thread and launch drafts.
+//!
+//! The directory lists every draft without its prompt; an editor loads the
+//! prompt when it opens the draft. Each save increments the draft's revision,
+//! which names that save's prompt exactly.
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
-use viz_protocol::{Draft, DraftId, DraftTarget, ThreadId};
+use viz_protocol::{Draft, DraftBody, DraftId, DraftSummary, DraftTarget, Prompt, ThreadId};
 
 use super::{
     Workspace,
@@ -9,29 +13,21 @@ use super::{
 };
 use crate::error::Error;
 
-type Raw = (DraftId, Option<ThreadId>, Option<String>, String, i64);
+const SUMMARY: &str = "SELECT id, thread, launch, prompt, updated_at, revision FROM drafts";
 
-fn raw(row: &Row<'_>) -> rusqlite::Result<Raw> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-    ))
-}
-
-fn decode((id, thread, launch, prompt, updated_at): Raw) -> Result<Draft, Error> {
-    let target = match (thread, launch) {
+fn summary_row(row: &Row<'_>) -> Result<DraftSummary, Error> {
+    let target = match (row.get(1)?, row.get::<_, Option<String>>(2)?) {
         (Some(thread), _) => DraftTarget::Thread { thread },
         (None, Some(launch)) => DraftTarget::Launch(Box::new(from_json(&launch)?)),
         (None, None) => return Err(Error::corrupt("draft without a target")),
     };
-    Ok(Draft {
-        id,
+    let prompt: Prompt = from_json(&row.get::<_, String>(3)?)?;
+    Ok(DraftSummary {
+        id: row.get(0)?,
         target,
-        prompt: from_json(&prompt)?,
-        updated_at,
+        preview: prompt.preview(),
+        updated_at: row.get(4)?,
+        revision: row.get::<_, i64>(5)?.cast_unsigned(),
     })
 }
 
@@ -42,21 +38,47 @@ pub(super) fn thread_draft_id(db: &Connection, thread: ThreadId) -> Result<Optio
         .optional()?)
 }
 
-pub(super) fn read_draft(db: &Connection, draft: DraftId) -> Result<Option<Draft>, Error> {
-    db.prepare_cached("SELECT id, thread, launch, prompt, updated_at FROM drafts WHERE id = ?1")?
-        .query_row([draft], raw)
+pub(super) fn read_draft(db: &Connection, draft: DraftId) -> Result<Option<DraftBody>, Error> {
+    db.prepare_cached("SELECT revision, prompt FROM drafts WHERE id = ?1")?
+        .query_row([draft], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
         .optional()?
-        .map(decode)
+        .map(|(revision, prompt)| {
+            Ok(DraftBody {
+                revision: revision.cast_unsigned(),
+                prompt: from_json(&prompt)?,
+            })
+        })
+        .transpose()
+}
+
+pub(super) fn summaries(db: &Connection) -> Result<Vec<DraftSummary>, Error> {
+    let mut statement = db.prepare_cached(&format!("{SUMMARY} ORDER BY updated_at DESC"))?;
+    let mut rows = statement.query([])?;
+    let mut summaries = Vec::new();
+    while let Some(row) = rows.next()? {
+        summaries.push(summary_row(row)?);
+    }
+    Ok(summaries)
+}
+
+pub(super) fn summary(db: &Connection, draft: DraftId) -> Result<Option<DraftSummary>, Error> {
+    db.prepare_cached(&format!("{SUMMARY} WHERE id = ?1"))?
+        .query([draft])?
+        .next()?
+        .map(summary_row)
         .transpose()
 }
 
 impl Workspace {
-    pub(crate) async fn read_draft(&self, draft: DraftId) -> Result<Option<Draft>, Error> {
+    pub(crate) async fn read_draft(&self, draft: DraftId) -> Result<Option<DraftBody>, Error> {
         self.db.read(move |db| read_draft(db, draft)).await
     }
 
-    /// Saves a draft. A thread keeps one draft, so saving another replaces it.
-    pub(crate) async fn save_draft(&self, draft: Draft) -> Result<(), Error> {
+    /// Saves a draft and returns the revision it committed. A thread keeps
+    /// one draft, so saving another replaces it.
+    pub(crate) async fn save_draft(&self, draft: Draft) -> Result<u64, Error> {
         self.db
             .write(move |tx| {
                 let (thread, launch) = match &draft.target {
@@ -71,21 +93,26 @@ impl Workspace {
                     }
                     DraftTarget::Launch(launch) => (None, Some(json(launch)?)),
                 };
-                tx.execute(
-                    "INSERT INTO drafts (id, thread, launch, prompt, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (id) DO UPDATE SET thread = excluded.thread,
-                        launch = excluded.launch, prompt = excluded.prompt,
-                        updated_at = excluded.updated_at",
-                    params![
-                        draft.id,
-                        thread,
-                        launch,
-                        json(&draft.prompt)?,
-                        draft.updated_at
-                    ],
-                )?;
-                Ok(())
+                Ok(tx
+                    .prepare_cached(
+                        "INSERT INTO drafts (id, thread, launch, prompt, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT (id) DO UPDATE SET thread = excluded.thread,
+                            launch = excluded.launch, prompt = excluded.prompt,
+                            updated_at = excluded.updated_at, revision = revision + 1
+                         RETURNING revision",
+                    )?
+                    .query_row(
+                        params![
+                            draft.id,
+                            thread,
+                            launch,
+                            json(&draft.prompt)?,
+                            draft.updated_at
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )?
+                    .cast_unsigned())
             })
             .await
     }
@@ -98,29 +125,4 @@ impl Workspace {
             })
             .await
     }
-}
-
-fn summary_row(row: &Row<'_>) -> rusqlite::Result<viz_protocol::DraftSummary> {
-    Ok(viz_protocol::DraftSummary {
-        id: row.get(0)?,
-        thread: row.get(1)?,
-        updated_at: row.get(2)?,
-    })
-}
-
-pub(super) fn summaries(db: &Connection) -> Result<Vec<viz_protocol::DraftSummary>, Error> {
-    Ok(db
-        .prepare_cached("SELECT id, thread, updated_at FROM drafts ORDER BY updated_at DESC")?
-        .query_map([], summary_row)?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-pub(super) fn summary(
-    db: &Connection,
-    draft: DraftId,
-) -> Result<Option<viz_protocol::DraftSummary>, Error> {
-    Ok(db
-        .prepare_cached("SELECT id, thread, updated_at FROM drafts WHERE id = ?1")?
-        .query_row([draft], summary_row)
-        .optional()?)
 }

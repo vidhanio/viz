@@ -40,7 +40,6 @@ const FILE_DELAY: Duration = Duration::from_millis(35);
 impl Desktop {
     pub fn composer_draft_changed(&mut self, tx: Option<&mut Tx>) {
         let was_draft = self.model.selection.new_thread().is_some();
-        self.model.composer.draft_dirty = true;
         self.model.composer.history_cursor = None;
         self.model.composer.history_stash = None;
         if self.model.selection.selected().is_none()
@@ -136,7 +135,6 @@ impl Desktop {
         {
             *open -= 1;
         }
-        self.model.composer.draft_dirty = true;
         let mut draft = self.take_open_draft();
         let id = file.id.to_string();
         viz_client::core::codec::remove(
@@ -203,7 +201,6 @@ impl Desktop {
             let text = mem::take(&mut stashed.text);
             let pills = mem::take(&mut stashed.pills);
             self.model.composer.draft = stashed;
-            self.model.composer.draft_dirty = true;
             self.replace_draft_with_pills(&text, &pills);
         }
         self.sync_open_draft();
@@ -414,7 +411,6 @@ impl Desktop {
         let text = mem::take(&mut decoded.text);
         let pills = mem::take(&mut decoded.pills);
         self.model.composer.draft = decoded;
-        self.model.composer.draft_dirty = true;
         self.replace_draft_with_pills(&text, &pills);
     }
 
@@ -433,7 +429,6 @@ impl Desktop {
             let draft = NewThread::new(None);
             self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
         }
-        self.model.composer.draft_dirty = true;
         let mut submitted = self.take_open_draft();
         let prompt = viz_client::core::codec::encode(&submitted);
         let environment = self.model.active_env_key().to_owned();
@@ -539,8 +534,6 @@ impl Desktop {
                         .is_some_and(|open| open.id == draft.id)
                     {
                         self.model.selection.target = ActiveTarget::Thread(thread);
-                        self.model.composer.draft_target = None;
-                        self.model.composer.draft_dirty = true;
                         self.sync_open_draft();
                         self.model.selection.switch = PaneSwitch::Cut;
                         tx.animated();
@@ -646,7 +639,7 @@ impl Desktop {
     fn resolve_attachment_target_draft(
         &mut self,
         target: AttachmentTarget,
-    ) -> Option<(bool, &mut crate::state::DraftData)> {
+    ) -> (bool, &mut crate::state::DraftData) {
         match target {
             AttachmentTarget::Draft(id) => {
                 if self
@@ -655,24 +648,26 @@ impl Desktop {
                     .new_thread()
                     .is_some_and(|thread| thread.id == id)
                 {
-                    Some((true, &mut self.model.composer.draft))
+                    (true, &mut self.model.composer.draft)
                 } else {
-                    self.model
-                        .cache_mut()
-                        .local
-                        .launch_drafts
-                        .iter_mut()
-                        .find(|waiting| waiting.thread.id == id)
-                        .map(|waiting| (false, &mut waiting.draft))
+                    (
+                        false,
+                        self.model.cache_mut().local.drafts.entry(id).or_default(),
+                    )
                 }
             }
             AttachmentTarget::Thread(id) if self.model.selection.selected() == Some(id) => {
-                Some((true, &mut self.model.composer.draft))
+                (true, &mut self.model.composer.draft)
             }
-            AttachmentTarget::Thread(id) => Some((
+            AttachmentTarget::Thread(id) => (
                 false,
-                self.model.cache_mut().local.drafts.entry(id).or_default(),
-            )),
+                self.model
+                    .cache_mut()
+                    .local
+                    .drafts
+                    .entry(crate::state::drafts::thread_draft(id))
+                    .or_default(),
+            ),
         }
     }
 
@@ -690,9 +685,8 @@ impl Desktop {
         }
         let mut errors = loaded.errors;
         let mut inserted_active = None;
-        if !loaded.attachments.is_empty()
-            && let Some((is_active, draft)) = self.resolve_attachment_target_draft(target)
-        {
+        if !loaded.attachments.is_empty() {
+            let (is_active, draft) = self.resolve_attachment_target_draft(target);
             let existing = &mut draft.attachments;
             let prior_len = existing.len();
             let mut size: usize = existing.iter().map(|file| file.bytes.len()).sum();
@@ -724,13 +718,6 @@ impl Desktop {
             insert_draft_refs(&mut self.widgets.draft, refs);
             self.update_draft_outline();
             self.composer_draft_changed(Some(tx));
-        }
-        if let AttachmentTarget::Draft(id) = target {
-            self.model
-                .cache_mut()
-                .local
-                .launch_drafts
-                .retain(|waiting| waiting.thread.id != id || !waiting.draft.is_empty());
         }
         if !errors.is_empty() {
             self.show_toast(

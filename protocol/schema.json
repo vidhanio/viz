@@ -1,5 +1,5 @@
 {
-  "protocol": 24,
+  "protocol": 25,
   "contentProtocol": 1,
   "methods": {
     "environments.list": {
@@ -5740,6 +5740,7 @@
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "ReadDraft",
+        "description": "Load a draft's prompt.",
         "type": "object",
         "properties": {
           "draft": {
@@ -5759,209 +5760,33 @@
       },
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Nullable_Draft",
+        "title": "Nullable_DraftBody",
         "anyOf": [
           {
-            "$ref": "#/$defs/Draft"
+            "$ref": "#/$defs/DraftBody"
           },
           {
             "type": "null"
           }
         ],
         "$defs": {
-          "Draft": {
-            "description": "An unsent prompt: in an existing thread's composer, or for a thread not yet\nlaunched.",
+          "DraftBody": {
+            "description": "A draft's prompt at one revision.",
             "type": "object",
             "properties": {
-              "id": {
-                "$ref": "#/$defs/DraftId"
+              "revision": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
               },
               "prompt": {
                 "$ref": "#/$defs/Prompt"
-              },
-              "updatedAt": {
-                "description": "Unix milliseconds of the last edit.",
-                "type": "integer",
-                "format": "int64"
               }
             },
             "required": [
-              "id",
-              "prompt",
-              "updatedAt"
-            ],
-            "oneOf": [
-              {
-                "description": "An existing thread; it has at most one draft.",
-                "type": "object",
-                "properties": {
-                  "for": {
-                    "type": "string",
-                    "const": "thread"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "for",
-                  "thread"
-                ]
-              },
-              {
-                "description": "A new thread, launched with these settings.",
-                "type": "object",
-                "properties": {
-                  "for": {
-                    "type": "string",
-                    "const": "launch"
-                  }
-                },
-                "$ref": "#/$defs/DraftLaunch",
-                "required": [
-                  "for"
-                ]
-              }
+              "revision",
+              "prompt"
             ]
-          },
-          "DraftId": {
-            "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "ThreadId": {
-            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "WorktreeTarget": {
-            "description": "Where in a project's Git repository a thread runs.",
-            "oneOf": [
-              {
-                "description": "The project's own checkout.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "local"
-                  }
-                },
-                "required": [
-                  "mode"
-                ]
-              },
-              {
-                "description": "A new linked worktree on a new branch.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "new"
-                  },
-                  "base": {
-                    "description": "Branch, remote-tracking branch or commit to start from; defaults\nto the project's base branch, else the source checkout's HEAD.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "branch": {
-                    "description": "New branch name; defaults to `viz/` and a slug of the thread title.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "mode"
-                ]
-              },
-              {
-                "description": "An existing linked worktree of the project's repository.",
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "const": "existing"
-                  },
-                  "path": {
-                    "description": "Absolute path of the worktree root.",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "mode",
-                  "path"
-                ]
-              }
-            ]
-          },
-          "OptionValue": {
-            "description": "Config option value, stored as a string choice or a boolean.",
-            "anyOf": [
-              {
-                "description": "A named choice.",
-                "type": "string"
-              },
-              {
-                "description": "On or off.",
-                "type": "boolean"
-              }
-            ]
-          },
-          "DraftLaunch": {
-            "description": "How a draft's new thread launches.",
-            "type": "object",
-            "properties": {
-              "project": {
-                "description": "Registered project directory, if specified.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "worktree": {
-                "description": "Checkout selection. Omit to inherit the project's default checkout\n(see `ProjectSettings::checkout`); `Local` always runs in the\nproject's own checkout.",
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorktreeTarget"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "harness": {
-                "description": "Configured runner. Omit to use the workspace or project default.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "model": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "thinking": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "remoteBase": {
-                "description": "A new worktree bases on the remote-tracking ref.",
-                "type": "boolean"
-              },
-              "options": {
-                "type": "object",
-                "additionalProperties": {
-                  "$ref": "#/$defs/OptionValue"
-                }
-              }
-            }
           },
           "Prompt": {
             "description": "Markdown with inline links into an ordered list of typed targets.",
@@ -6149,6 +5974,11 @@
                 ]
               }
             ]
+          },
+          "ThreadId": {
+            "description": "A thread id: `thr_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^thr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "LegacyTaskId": {
             "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
@@ -6576,7 +6406,7 @@
             "minimum": 0
           },
           "value": {
-            "$ref": "#/$defs/Empty"
+            "$ref": "#/$defs/DraftSaved"
           }
         },
         "required": [
@@ -6584,9 +6414,19 @@
           "value"
         ],
         "$defs": {
-          "Empty": {
-            "description": "Empty successful response or notification params.",
-            "type": "object"
+          "DraftSaved": {
+            "description": "The revision a [`SaveDraft`] committed.",
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "revision"
+            ]
           }
         }
       }
@@ -13349,23 +13189,6 @@
                 ]
               },
               {
-                "description": "A hydrated draft was saved.",
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "draft_upsert"
-                  },
-                  "draft": {
-                    "$ref": "#/$defs/Draft"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "draft"
-                ]
-              },
-              {
                 "description": "A draft was discarded or sent.",
                 "type": "object",
                 "properties": {
@@ -13894,57 +13717,33 @@
             ]
           },
           "DraftSummary": {
-            "description": "Directory metadata. The prompt is loaded separately when needed.",
+            "description": "A saved draft as the workspace directory lists it: everything but its\nprompt, which [`ReadDraft`] loads when an editor opens the draft.",
             "type": "object",
             "properties": {
               "id": {
                 "$ref": "#/$defs/DraftId"
               },
-              "thread": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/ThreadId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "updatedAt": {
-                "type": "integer",
-                "format": "int64"
-              }
-            },
-            "required": [
-              "id",
-              "updatedAt"
-            ]
-          },
-          "DraftId": {
-            "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
-          "Draft": {
-            "description": "An unsent prompt: in an existing thread's composer, or for a thread not yet\nlaunched.",
-            "type": "object",
-            "properties": {
-              "id": {
-                "$ref": "#/$defs/DraftId"
-              },
-              "prompt": {
-                "$ref": "#/$defs/Prompt"
+              "preview": {
+                "description": "[`Prompt::preview`] of the draft's prompt.",
+                "type": "string"
               },
               "updatedAt": {
                 "description": "Unix milliseconds of the last edit.",
                 "type": "integer",
                 "format": "int64"
+              },
+              "revision": {
+                "description": "Counts the draft's saves. A body read at a revision is that save's\nprompt, so a client compares revisions, never timestamps, to tell an\nold prompt from a new one.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
               }
             },
             "required": [
               "id",
-              "prompt",
-              "updatedAt"
+              "preview",
+              "updatedAt",
+              "revision"
             ],
             "oneOf": [
               {
@@ -13979,6 +13778,11 @@
                 ]
               }
             ]
+          },
+          "DraftId": {
+            "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "WorktreeTarget": {
             "description": "Where in a project's Git repository a thread runs.",
@@ -14096,198 +13900,6 @@
               }
             }
           },
-          "Prompt": {
-            "description": "Markdown with inline links into an ordered list of typed targets.",
-            "type": "object",
-            "properties": {
-              "text": {
-                "type": "string"
-              },
-              "refs": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/PromptRef"
-                }
-              }
-            },
-            "required": [
-              "text",
-              "refs"
-            ]
-          },
-          "PromptRef": {
-            "description": "A target addressed by a `ref:N` link.",
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "file"
-                  },
-                  "path": {
-                    "type": "string"
-                  },
-                  "directory": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "type",
-                  "path",
-                  "directory"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "attachment"
-                  },
-                  "id": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "mime": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "id",
-                  "name",
-                  "mime"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "link"
-                  },
-                  "uri": {
-                    "type": "string"
-                  },
-                  "name": {
-                    "type": "string"
-                  },
-                  "title": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "uri",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "thread"
-                  },
-                  "thread": {
-                    "$ref": "#/$defs/ThreadId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "thread"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "task"
-                  },
-                  "task": {
-                    "$ref": "#/$defs/LegacyTaskId"
-                  }
-                },
-                "required": [
-                  "type",
-                  "task"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "skill"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "environment"
-                  },
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "type",
-                  "name"
-                ]
-              },
-              {
-                "description": "A model, optionally pinned to a harness and thinking level.",
-                "type": "object",
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "model"
-                  },
-                  "harness": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "thinking": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "type",
-                  "model"
-                ]
-              }
-            ]
-          },
-          "LegacyTaskId": {
-            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
-            "type": "string",
-            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-          },
           "ChildThread": {
             "description": "A child thread as seen by the server that launched it. Its identity is\nallocated before launch, even when the owner's server is offline.",
             "type": "object",
@@ -14361,6 +13973,11 @@
             "description": "A run id: `run_` followed by a hyphenated lowercase UUIDv7.",
             "type": "string",
             "pattern": "^run_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "LegacyTaskId": {
+            "description": "A task id: `tsk_` followed by a hyphenated lowercase UUIDv7.",
+            "type": "string",
+            "pattern": "^tsk_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
           },
           "RunStatus": {
             "type": "string",
@@ -20155,23 +19772,6 @@
             ]
           },
           {
-            "description": "A hydrated draft was saved.",
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "const": "draft_upsert"
-              },
-              "draft": {
-                "$ref": "#/$defs/Draft"
-              }
-            },
-            "required": [
-              "kind",
-              "draft"
-            ]
-          },
-          {
             "description": "A draft was discarded or sent.",
             "type": "object",
             "properties": {
@@ -20642,57 +20242,33 @@
         ]
       },
       "DraftSummary": {
-        "description": "Directory metadata. The prompt is loaded separately when needed.",
+        "description": "A saved draft as the workspace directory lists it: everything but its\nprompt, which [`ReadDraft`] loads when an editor opens the draft.",
         "type": "object",
         "properties": {
           "id": {
             "$ref": "#/$defs/DraftId"
           },
-          "thread": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/ThreadId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "updatedAt": {
-            "type": "integer",
-            "format": "int64"
-          }
-        },
-        "required": [
-          "id",
-          "updatedAt"
-        ]
-      },
-      "DraftId": {
-        "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
-        "type": "string",
-        "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-      },
-      "Draft": {
-        "description": "An unsent prompt: in an existing thread's composer, or for a thread not yet\nlaunched.",
-        "type": "object",
-        "properties": {
-          "id": {
-            "$ref": "#/$defs/DraftId"
-          },
-          "prompt": {
-            "$ref": "#/$defs/Prompt"
+          "preview": {
+            "description": "[`Prompt::preview`] of the draft's prompt.",
+            "type": "string"
           },
           "updatedAt": {
             "description": "Unix milliseconds of the last edit.",
             "type": "integer",
             "format": "int64"
+          },
+          "revision": {
+            "description": "Counts the draft's saves. A body read at a revision is that save's\nprompt, so a client compares revisions, never timestamps, to tell an\nold prompt from a new one.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           }
         },
         "required": [
           "id",
-          "prompt",
-          "updatedAt"
+          "preview",
+          "updatedAt",
+          "revision"
         ],
         "oneOf": [
           {
@@ -20727,6 +20303,11 @@
             ]
           }
         ]
+      },
+      "DraftId": {
+        "description": "A draft id: `drf_` followed by a hyphenated lowercase UUIDv7.",
+        "type": "string",
+        "pattern": "^drf_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
       },
       "WorktreeTarget": {
         "description": "Where in a project's Git repository a thread runs.",

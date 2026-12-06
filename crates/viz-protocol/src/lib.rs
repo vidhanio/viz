@@ -46,7 +46,8 @@ pub use content::{
     decode_content_frame_offset, encode_content_frame,
 };
 pub use drafts::{
-    DeleteDraft, Draft, DraftLaunch, DraftSummary, DraftTarget, ReadDraft, SaveDraft,
+    DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSaved, DraftSummary, DraftTarget, ReadDraft,
+    SaveDraft,
 };
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
@@ -107,7 +108,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// WebSocket upgrade path on the Unix socket.
 pub const RPC_PATH: &str = "/v2/rpc";
@@ -285,8 +286,8 @@ macro_rules! with_methods {
             workspace $crate::ReleaseQueue => "thread.releaseQueue", Empty, OP;
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
-            workspace $crate::ReadDraft => "draft.read", Option<Draft>, OP;
-            workspace $crate::SaveDraft => "draft.save", Empty, OP, revisioned;
+            workspace $crate::ReadDraft => "draft.read", Option<DraftBody>, OP;
+            workspace $crate::SaveDraft => "draft.save", DraftSaved, OP, revisioned;
             workspace $crate::DeleteDraft => "draft.delete", Empty, OP, revisioned;
             workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
             workspace $crate::UpdateProject => "project.update", ProjectResult, OP_PEER, revisioned;

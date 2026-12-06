@@ -8,9 +8,8 @@ use crate::{
     Client, Connection, Endpoint, Result,
     core::{Change, Command, Core, Deferred, Event, Recovery},
     protocol::{
-        Hello, ListQueue, ListRequests, Method, Notification, ReadDraft, Snapshot, ThreadChange,
-        ThreadId, ThreadSnapshot, ThreadState, Watch, WatchPage, WatchWorkspace, WorkspaceChange,
-        WorkspaceSnapshot, limits, rpc::ErrorCode,
+        Hello, ListQueue, ListRequests, Method, Snapshot, ThreadChange, ThreadId, ThreadSnapshot,
+        ThreadState, Watch, WatchPage, WatchWorkspace, WorkspaceSnapshot, limits, rpc::ErrorCode,
     },
 };
 
@@ -20,7 +19,6 @@ use crate::{
 pub struct Driver {
     connection: Connection,
     core: Core,
-    draft_bodies: bool,
     pending: VecDeque<Deferred>,
 }
 
@@ -43,7 +41,6 @@ impl Driver {
         Ok(Self {
             connection,
             core: Core::default(),
-            draft_bodies: false,
             pending: VecDeque::default(),
         })
     }
@@ -164,10 +161,6 @@ impl Driver {
         self.core.recovery = recovery;
     }
 
-    pub(crate) const fn enable_draft_bodies(&mut self) {
-        self.draft_bodies = true;
-    }
-
     async fn execute(&mut self, command: Command) -> Result<Option<Event>> {
         let client = &self.connection.client;
         Ok(match command {
@@ -185,29 +178,6 @@ impl Driver {
                 None
             }
         })
-    }
-
-    async fn hydrate_drafts(&self, changes: &mut Vec<WorkspaceChange>) -> Result<()> {
-        if !self.draft_bodies {
-            return Ok(());
-        }
-        let summaries = changes
-            .iter()
-            .filter_map(|change| match change {
-                WorkspaceChange::DraftSummaryUpsert { draft } => Some(draft.as_ref().clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for summary in summaries {
-            if let Some(draft) = self.request(&ReadDraft { draft: summary.id }).await?
-                && draft.updated_at == summary.updated_at
-            {
-                changes.push(WorkspaceChange::DraftUpsert {
-                    draft: Box::new(draft),
-                });
-            }
-        }
-        Ok(())
     }
 
     async fn directory(&mut self, mut request: WatchWorkspace) -> Result<Event> {
@@ -230,10 +200,9 @@ impl Driver {
                 }
                 WatchPage::Baseline {
                     cursor,
-                    mut state,
+                    state,
                     more,
                 } => {
-                    self.hydrate_drafts(&mut state).await?;
                     directory.apply_batch(cursor.seq, state);
                     request.next = more;
                     if !more {
@@ -242,10 +211,9 @@ impl Driver {
                 }
                 WatchPage::Replay {
                     cursor,
-                    mut changes,
+                    changes,
                     more,
                 } => {
-                    self.hydrate_drafts(&mut changes).await?;
                     directory.apply_batch(cursor.seq, changes);
                     if !more {
                         let state = directory.snapshot();
@@ -461,12 +429,7 @@ impl Driver {
     /// Returns a connection or server error if recovery fails.
     pub async fn accept(&mut self, incoming: Incoming) -> Result<Option<Change>> {
         match incoming.0 {
-            IncomingKind::Transport(NotificationEvent::Note(mut note)) => {
-                if let Notification::WorkspaceDelta(delta) = &mut note
-                    && self.core.accepts_directory(delta)
-                {
-                    self.hydrate_drafts(&mut delta.change).await?;
-                }
+            IncomingKind::Transport(NotificationEvent::Note(note)) => {
                 self.apply(Event::Notification(note)).await
             }
             IncomingKind::Transport(NotificationEvent::Lagged(gap)) => {
