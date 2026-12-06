@@ -1,0 +1,232 @@
+//! Mechanical architectural invariant tests for the `viz` workspace.
+//!
+//! Enforces the boundaries and design rules declared in `AGENTS.md` in
+//! milliseconds under `cargo test` so agents self-correct before code review.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde_json::Value;
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/viz sits two levels below workspace root")
+        .to_path_buf()
+}
+
+fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "target" | ".git") {
+                continue;
+            }
+            collect_rust_files(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Checks crate dependency boundaries declared in `AGENTS.md`.
+#[test]
+fn crate_dependency_dag_matches_architecture() {
+    let root = workspace_root();
+    let output = Command::new("cargo")
+        .current_dir(&root)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value = serde_json::from_slice(&output.stdout).expect("parse cargo metadata");
+    let packages = metadata["packages"].as_array().expect("packages array");
+
+    let workspace_names: BTreeSet<String> = packages
+        .iter()
+        .filter_map(|pkg| pkg["name"].as_str().map(str::to_owned))
+        .collect();
+
+    let mut internal_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for pkg in packages {
+        let name = pkg["name"].as_str().expect("package name").to_owned();
+        let deps: BTreeSet<String> = pkg["dependencies"]
+            .as_array()
+            .expect("dependencies array")
+            .iter()
+            .filter(|dep| dep["kind"].is_null())
+            .filter_map(|dep| dep["name"].as_str())
+            .filter(|dep| workspace_names.contains(*dep))
+            .map(str::to_owned)
+            .collect();
+        internal_deps.insert(name, deps);
+    }
+
+    let rules: &[(&str, &[&str])] = &[
+        // Leaf crates must not depend on any other workspace crate.
+        ("viz-protocol", &[]),
+        ("viz-config", &[]),
+        ("viz-git", &[]),
+        ("viz-draft-markdown", &[]),
+        ("xtask", &[]),
+        // Protocol-only dependents.
+        ("viz-transcript", &["viz-protocol"]),
+        ("viz-acp", &["viz-protocol", "viz-config"]),
+        ("viz-desktop-ui", &["viz-protocol"]),
+    ];
+
+    for (crate_name, allowed) in rules {
+        let Some(actual) = internal_deps.get(*crate_name) else {
+            continue;
+        };
+        let allowed_set: BTreeSet<String> = allowed.iter().map(|s| (*s).to_owned()).collect();
+        let forbidden: Vec<&String> = actual.difference(&allowed_set).collect();
+        assert!(
+            forbidden.is_empty(),
+            "{crate_name} has forbidden internal dependencies: {forbidden:?} (allowed: {allowed:?})"
+        );
+    }
+
+    // Layering rules: server, client, rpc, and frontends stay separated.
+    let forbidden_edges: &[(&str, &[&str])] = &[
+        (
+            "viz-rpc",
+            &["viz-client", "viz-server", "viz-desktop", "viz-tui", "viz"],
+        ),
+        ("viz-server", &["viz-client", "viz-desktop", "viz-tui"]),
+        ("viz-client", &["viz-server", "viz-desktop", "viz-tui"]),
+        ("viz-desktop", &["viz-server", "viz-tui"]),
+        ("viz-tui", &["viz-server", "viz-desktop"]),
+    ];
+
+    for (crate_name, forbidden) in forbidden_edges {
+        let Some(actual) = internal_deps.get(*crate_name) else {
+            continue;
+        };
+        for bad in *forbidden {
+            assert!(
+                !actual.contains(*bad),
+                "layering violation: {crate_name} must not depend on {bad}"
+            );
+        }
+    }
+}
+
+/// Design Rule 2: live state has one owning task, never `Arc<Mutex<_>>` or
+/// `Arc<RwLock<_>>`.
+#[test]
+fn no_shared_mutex_or_rwlock_in_crates() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("crates"), &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        if path.ends_with("tests/arch.rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if contains_shared_lock(line) {
+                let rel = path.strip_prefix(&root).unwrap_or(&path);
+                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Design Rule 2 violation (shared Arc<Mutex/RwLock> found):\n{}",
+        violations.join("\n")
+    );
+}
+
+fn contains_shared_lock(line: &str) -> bool {
+    let Some(start) = line.find("Arc<") else {
+        return false;
+    };
+    let rest = &line[start + 4..];
+    rest.contains("Mutex<") || rest.contains("RwLock<")
+}
+
+/// Anti-golf invariant: never disable rustfmt with `#[rustfmt::skip]`.
+#[test]
+fn no_rustfmt_skip_in_crates() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("crates"), &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        if path.ends_with("tests/arch.rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if line.contains("rustfmt::skip") {
+                let rel = path.strip_prefix(&root).unwrap_or(&path);
+                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Anti-golf violation (#[rustfmt::skip] found):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Every workspace crate inherits `[lints] workspace = true`.
+#[test]
+fn every_crate_uses_workspace_lints() {
+    let root = workspace_root();
+    let entries = fs::read_dir(root.join("crates")).expect("read crates/");
+    let mut missing = Vec::new();
+    for entry in entries.flatten() {
+        let manifest = entry.path().join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&manifest).expect("read crate Cargo.toml");
+        if !text.contains("[lints]") || !text.contains("workspace = true") {
+            missing.push(manifest.display().to_string());
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "crates missing `[lints] workspace = true`: {missing:?}"
+    );
+}
+
+/// `AGENTS.md` is the single architectural source of truth; no `docs/` drift.
+#[test]
+fn no_docs_directory() {
+    let root = workspace_root();
+    assert!(
+        !root.join("docs").exists(),
+        "docs/ directory must not exist; keep architectural rules in AGENTS.md"
+    );
+}

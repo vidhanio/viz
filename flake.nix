@@ -209,14 +209,21 @@
             packages = [
               pkgs.cargo-edit
               pkgs.cargo-deny
+              pkgs.cargo-nextest
+              pkgs.clang
+              pkgs.mold
               pkgs.pkg-config
               pkgs.nil
               pkgs.python3
+              pkgs.sccache
               config.treefmt.build.wrapper
             ]
             ++ linkedLibs;
 
             LD_LIBRARY_PATH = lib.makeLibraryPath desktopRuntimeLibs;
+            RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
           };
 
           treefmt = {
