@@ -171,15 +171,17 @@ async fn supervisor(
             let workspace = closing.clone();
             let stopped = dead.clone().drop_guard();
             tokio::spawn(async move {
-                let actor = supervise(HarnessJob {
-                    harness,
+                let stdout = harness.stdout;
+                let supervised = Supervised {
                     actor,
-                    lines,
+                    child: harness.child,
+                    group: harness.group,
+                    pipes: spawn_pipes(harness.stdin, lines, harness.stderr, config.command),
+                    reaped: None,
                     stop,
                     workspace,
-                    label: config.command,
-                })
-                .await;
+                };
+                let actor = supervised.serve(stdout).await;
                 drop(stopped);
                 drop(live);
                 actor.settle().await;
@@ -329,16 +331,6 @@ pub fn runtime_env() -> impl Iterator<Item = (String, String)> {
 /// Drains buffered final replies or updates after the child exits.
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
-/// One launched harness and the actor that serves it.
-struct HarnessJob {
-    harness: Harness,
-    actor: Actor,
-    lines: mpsc::Receiver<String>,
-    stop: CancellationToken,
-    workspace: CancellationToken,
-    label: String,
-}
-
 /// One harness's pipe tasks, which report why a pipe stopped.
 type PipeResults = JoinSet<Option<String>>;
 
@@ -357,7 +349,8 @@ fn spawn_pipes(
     pipes
 }
 
-/// A harness process and the actor serving it.
+/// A harness process and the actor serving it. It owns every part of the
+/// process until cleanup has finished.
 struct Supervised {
     actor: Actor,
     child: Child,
@@ -366,44 +359,12 @@ struct Supervised {
     reaped: Option<std::io::Result<std::process::ExitStatus>>,
     stop: CancellationToken,
     workspace: CancellationToken,
-    stdout: Option<tokio::process::ChildStdout>,
 }
 
 impl Supervised {
-    fn new(job: HarnessJob) -> Self {
-        let HarnessJob {
-            harness,
-            actor,
-            lines,
-            stop,
-            workspace,
-            label,
-        } = job;
-        let Harness {
-            child,
-            group,
-            stdin,
-            stdout,
-            stderr,
-        } = harness;
-        Self {
-            actor,
-            child,
-            group,
-            pipes: spawn_pipes(stdin, lines, stderr, label),
-            reaped: None,
-            stop,
-            workspace,
-            stdout: Some(stdout),
-        }
-    }
-
-    async fn serve(&mut self) -> String {
-        let served = self
-            .actor
-            .serve(self.stdout.take().expect("stdout is served once"));
-        let exited = self.group.wait_for_exit();
-        tokio::pin!(served, exited);
+    async fn serve(mut self, stdout: tokio::process::ChildStdout) -> Actor {
+        let mut served = Box::pin(self.actor.serve(stdout));
+        let mut exited = Box::pin(self.group.wait_for_exit());
         let mut direct_wait = false;
         let reason = loop {
             tokio::select! {
@@ -429,29 +390,49 @@ impl Supervised {
                 },
             }
         };
-        match reason {
+        let reason = match reason {
             Some(reason) => reason,
-            None => drain(served, self.reaped.is_some(), &mut self.group).await,
-        }
+            None => drain(served.as_mut(), self.reaped.is_some(), &mut self.group).await,
+        };
+        drop(served);
+        drop(exited);
+        self.shutdown(reason).await
     }
 
     async fn shutdown(self, reason: String) -> Actor {
-        release(Release {
-            actor: self.actor,
-            child: self.child,
-            group: self.group,
-            pipes: self.pipes,
-            reaped: self.reaped,
-            reason,
+        let Self {
+            mut actor,
+            mut child,
+            mut group,
+            mut pipes,
+            reaped,
+            ..
+        } = self;
+        actor.close(reason);
+        if reaped.is_none() {
+            group.kill();
+        }
+        pipes.abort_all();
+        let process = async {
+            let status = match reaped {
+                Some(status) => status,
+                None => child.wait().await,
+            };
+            while pipes.join_next().await.is_some() {}
+            tracing::debug!(?status, "ACP process exited");
+        };
+        let terminals = actor.stop_terminals();
+        if tokio::time::timeout(REAP_TIMEOUT, async {
+            tokio::join!(process, terminals);
         })
         .await
+        .is_err()
+        {
+            actor.abandon_terminal_events();
+            tracing::warn!("ACP process cleanup timed out");
+        }
+        actor
     }
-}
-
-async fn supervise(job: HarnessJob) -> Actor {
-    let mut supervised = Supervised::new(job);
-    let reason = supervised.serve().await;
-    supervised.shutdown(reason).await
 }
 
 /// Waits briefly for final replies after the harness has exited.
@@ -466,43 +447,6 @@ async fn drain<F: Future<Output = String>>(
     tokio::time::timeout(EXIT_DRAIN_GRACE, served)
         .await
         .unwrap_or_else(|_| "the harness process exited".to_owned())
-}
-
-/// The state left after the serve loop ends.
-struct Release {
-    actor: Actor,
-    child: Child,
-    group: ProcessGroup,
-    pipes: PipeResults,
-    reaped: Option<std::io::Result<std::process::ExitStatus>>,
-    reason: String,
-}
-
-async fn release(mut release: Release) -> Actor {
-    release.actor.close(release.reason);
-    if release.reaped.is_none() {
-        release.group.kill();
-    }
-    release.pipes.abort_all();
-    let process = async {
-        let status = match release.reaped {
-            Some(status) => status,
-            None => release.child.wait().await,
-        };
-        while release.pipes.join_next().await.is_some() {}
-        tracing::debug!(?status, "ACP process exited");
-    };
-    let terminals = release.actor.stop_terminals();
-    if tokio::time::timeout(REAP_TIMEOUT, async {
-        tokio::join!(process, terminals);
-    })
-    .await
-    .is_err()
-    {
-        release.actor.abandon_terminal_events();
-        tracing::warn!("ACP process cleanup timed out");
-    }
-    release.actor
 }
 
 #[derive(Debug, Clone)]
