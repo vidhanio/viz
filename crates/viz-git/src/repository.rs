@@ -1,171 +1,128 @@
-//! Checkout identity and repository discovery.
+//! Checkout identity and discovery through `git rev-parse`.
 
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{Cancel, Error, blocking};
+use crate::{Error, bytes_path, command, run, run_optional, trim_newline};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub checkout: Option<PathBuf>,
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
-    pub main_checkout: Option<PathBuf>,
     pub linked: bool,
 }
 
-/// A discovered repository. Callers coordinate concurrent checkout mutations.
-///
-/// Each operation opens the repository afresh, so configuration, references,
-/// and the index are read as they are now.
 #[derive(Debug, Clone)]
 pub struct Repository {
-    identity: Identity,
+    pub(crate) identity: Identity,
 }
 
-impl Repository {
-    /// Resolve the repository from a directory inside a checkout or a bare
-    /// repository. Stop at filesystem boundaries, as Git does by default.
-    ///
-    /// # Errors
-    /// Returns an error when the repository cannot be discovered or opened.
-    pub async fn discover(path: &Path, cancel: &CancellationToken) -> Result<Self, Error> {
-        let path = path.to_owned();
-        blocking(cancel, move |_| {
-            let repo = gix::discover(path).map_err(|error| {
-                if error.is_not_found() {
-                    Error::NotRepository
-                } else {
-                    Error::Git(error)
-                }
-            })?;
-            Self::from_git(&repo)
-        })
-        .await
-    }
+pub async fn discover(path: &Path, cancel: &CancellationToken) -> Result<Repository, Error> {
+    let mut git = command(path);
+    git.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--absolute-git-dir",
+        "--git-common-dir",
+        "--is-bare-repository",
+    ]);
+    let output = match run(git, cancel).await {
+        Err(Error::Git { stderr, .. }) if stderr.contains("not a git repository") => {
+            return Err(Error::NotRepository);
+        }
+        result => result?,
+    };
+    let lines = output.split(|byte| *byte == b'\n').collect::<Vec<_>>();
+    let [git_dir, common_dir, bare, ..] = lines.as_slice() else {
+        return Err(Error::Invalid("git rev-parse output"));
+    };
+    let git_dir = canonical(git_dir).await?;
+    let common_dir = canonical(common_dir).await?;
+    let bare = *bare == b"true";
+    let checkout = if bare {
+        None
+    } else {
+        let mut git = command(path);
+        git.args(["rev-parse", "--show-toplevel"]);
+        let top = run(git, cancel).await?;
+        Some(canonical(trim_newline(&top)).await?)
+    };
+    Ok(Repository {
+        identity: Identity {
+            linked: git_dir != common_dir,
+            checkout,
+            git_dir,
+            common_dir,
+        },
+    })
+}
 
-    fn from_git(repo: &gix::Repository) -> Result<Self, Error> {
-        let checkout = repo.workdir().map(Path::canonicalize).transpose()?;
-        let git_dir = repo.git_dir().canonicalize()?;
-        let common_dir = repo.common_dir().canonicalize()?;
-        let linked = repo.kind() == gix::repository::Kind::LinkedWorkTree;
-        let main_checkout = if linked {
-            repo.main_repo()?
-                .workdir()
-                .map(Path::canonicalize)
-                .transpose()?
-        } else {
-            checkout.clone()
-        };
-        Ok(Self {
-            identity: Identity {
-                checkout,
-                git_dir,
-                common_dir,
-                main_checkout,
-                linked,
-            },
-        })
-    }
+async fn canonical(path: &[u8]) -> Result<PathBuf, Error> {
+    Ok(tokio::fs::canonicalize(bytes_path(path)).await?)
+}
 
-    #[must_use]
-    pub const fn identity(&self) -> &Identity {
-        &self.identity
-    }
-
-    /// Runs `job` on the blocking pool against the repository as it is now.
-    pub(super) async fn read<T: Send + 'static>(
-        &self,
-        cancel: &CancellationToken,
-        job: impl FnOnce(&gix::Repository, &Cancel) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        let path = self.open_path().to_owned();
-        blocking(cancel, move |cancel| job(&gix::open(path)?, cancel)).await
-    }
-
-    /// The checkout when there is one, so a linked worktree opens with its
-    /// own index and `HEAD`; else the bare repository.
-    fn open_path(&self) -> &Path {
-        self.identity
-            .checkout
-            .as_deref()
-            .unwrap_or(&self.identity.git_dir)
-    }
+pub async fn branch(
+    repo: &Repository,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, Error> {
+    let mut git = command(repo.open_path());
+    git.args(["symbolic-ref", "--short", "-q", "HEAD"]);
+    let Some(output) = run_optional(git, cancel).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        String::from_utf8_lossy(trim_newline(&output)).into_owned(),
+    ))
 }
 
 /// Fast synchronous `HEAD` branch inspection without opening the repository or
 /// canonicalizing paths.
 ///
-/// Walks upward from `path` to locate `.git` (directory or worktree pointer
-/// file), stopping at filesystem boundaries, and reads `<git_dir>/HEAD`
-/// directly:
+/// Walks upward from `path` to locate `.git` (a directory or worktree pointer
+/// file) and reads `<git_dir>/HEAD` directly:
 /// - `None` — `path` is not inside a Git checkout.
 /// - `Some(Some(branch))` — `HEAD` points to `refs/heads/<branch>`.
 /// - `Some(None)` — `HEAD` is detached or points outside `refs/heads/`.
 #[must_use]
 pub fn fast_head_branch(path: &Path) -> Option<Option<String>> {
-    let head_path = head_path(path)?;
-    let raw = std::fs::read_to_string(head_path).ok()?;
-    let trimmed = raw.trim_end_matches(['\r', '\n']);
-    Some(trimmed.strip_prefix("ref: refs/heads/").map(str::to_owned))
+    let Ok(raw) = std::fs::read_to_string(head_path(path)?) else {
+        return None;
+    };
+    let head = raw.trim_end_matches(['\r', '\n']);
+    Some(head.strip_prefix("ref: refs/heads/").map(str::to_owned))
 }
 
-/// Path to a checkout's HEAD, including linked Git worktrees.
+/// Path to a checkout's `HEAD`, including linked Git worktrees.
 #[must_use]
 pub fn head_path(path: &Path) -> Option<PathBuf> {
     locate_git_dir(path).map(|dir| dir.join("HEAD"))
 }
 
 fn locate_git_dir(start: &Path) -> Option<PathBuf> {
-    let owned = if start.is_absolute() {
-        start.to_path_buf()
+    let start = std::path::absolute(start).ok()?;
+    let mut current = if start.is_file() {
+        start.parent()?.to_path_buf()
     } else {
-        std::env::current_dir().ok()?.join(start)
+        start
     };
-    let mut current = if std::fs::metadata(&owned).ok()?.is_file() {
-        owned.parent()?
-    } else {
-        owned.as_path()
-    };
-    let start_dev = device_id(current)?;
     loop {
-        let dot_git = current.join(".git");
-        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
-            if meta.file_type().is_symlink() {
-                return None;
-            }
+        if let Ok(meta) = std::fs::symlink_metadata(current.join(".git")) {
             if meta.is_dir() {
-                return Some(dot_git);
+                return Some(current.join(".git"));
             }
             if meta.is_file() {
-                let text = std::fs::read_to_string(&dot_git).ok()?;
-                let first = text.lines().next()?.trim();
-                let target = first.strip_prefix("gitdir:")?.trim();
-                let target_path = Path::new(target);
-                return Some(if target_path.is_absolute() {
-                    target_path.to_path_buf()
+                let text = std::fs::read_to_string(current.join(".git")).ok()?;
+                let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+                let target = Path::new(target);
+                return Some(if target.is_absolute() {
+                    target.to_path_buf()
                 } else {
-                    current.join(target_path)
+                    current.join(target)
                 });
             }
         }
-        let parent = current.parent()?;
-        if device_id(parent)? != start_dev {
-            return None;
-        }
-        current = parent;
+        current = current.parent()?.to_path_buf();
     }
-}
-
-#[cfg(unix)]
-fn device_id(path: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    Some(std::fs::metadata(path).ok()?.dev())
-}
-
-#[cfg(not(unix))]
-fn device_id(_path: &Path) -> Option<u64> {
-    Some(0)
 }

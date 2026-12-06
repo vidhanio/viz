@@ -41,11 +41,10 @@ pub(super) async fn list(dir: &Path) -> Result<Vec<Listed>, Error> {
         .into_iter()
         .filter(|entry| !entry.bare)
         .map(|entry| {
-            let main = repo.identity().main_checkout.as_ref() == Some(&entry.path);
             Ok(Listed {
                 path: store::path_text(&entry.path)?.to_owned(),
                 branch: entry.branch,
-                main,
+                main: entry.main,
             })
         })
         .collect()

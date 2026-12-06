@@ -10,11 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-gix.workspace = true
 ignore.workspace = true
 notify.workspace = true
 nucleo-matcher.workspace = true
-process-wrap.workspace = true
+tracing.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
   "rt",
@@ -26,6 +25,3 @@ tokio = { workspace = true, features = [
   "fs",
 ] }
 tokio-util = { workspace = true, features = ["rt"] }
-
-[dev-dependencies]
-tempfile.workspace = true

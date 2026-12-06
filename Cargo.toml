@@ -28,18 +28,6 @@ fontique = { version = "0.12", default-features = false, features = [
   "fontconfig-dlopen",
 ] }
 futures-util = { version = "0.3", default-features = false }
-gix = { version = "0.91", default-features = false, features = [
-  "attributes",
-  "blob-diff",
-  "dirwalk",
-  "excludes",
-  "index",
-  "parallel",
-  "revision",
-  "sha1",
-  "status",
-  "worktree-mutation",
-] }
 hex = "0.4"
 ignore = "0.4"
 infer = "0.22"
@@ -59,12 +47,6 @@ notify = "8"
 nucleo-matcher = "0.3"
 parking_lot = "0.12"
 percent-encoding = "2"
-process-wrap = { version = "11", default-features = false, features = [
-  "tokio1",
-  "kill-on-drop",
-  "process-group",
-  "job-object",
-] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }

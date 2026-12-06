@@ -1,29 +1,18 @@
 //! Branches and the linked worktree registry.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
-use gix::{
-    bstr::ByteSlice,
-    refs::{
-        Category, FullName,
-        transaction::{Change, PreviousValue, RefEdit, RefLog},
-    },
-    remote::Direction,
-    worktree::{add::Head, remove::Force},
-};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Repository, hooks::Hook, status::require_clean};
+use crate::{Error, Repository, command, run, run_optional, trim_newline};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
     pub name: String,
     pub remote: bool,
-    pub commit: String,
-    pub committed_at: i64,
     pub checked_out_elsewhere: bool,
     pub upstream: Option<String>,
 }
@@ -31,8 +20,7 @@ pub struct Branch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branches {
     pub entries: Vec<Branch>,
-    /// Cached remote default or the configured initial branch when present
-    /// locally.
+    /// Remote default, or the configured initial branch when present locally.
     pub default: Option<String>,
 }
 
@@ -40,9 +28,8 @@ pub struct Branches {
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: Option<String>,
-    pub commit: Option<String>,
-    pub locked: bool,
-    pub prunable: bool,
+    /// The main checkout (or the bare repository itself).
+    pub main: bool,
     pub bare: bool,
 }
 
@@ -53,350 +40,279 @@ pub enum WorktreeRemoval {
     Discard,
 }
 
-impl Repository {
-    /// List local and remote-tracking branches with upstream and checkout
-    /// information.
-    ///
-    /// # Errors
-    /// Returns an error if references or worktree metadata cannot be read.
-    pub async fn branches(&self, cancel: &CancellationToken) -> Result<Branches, Error> {
-        let current_checkout = self.identity().checkout.clone();
-        self.read(cancel, move |repo, cancel| {
-            let elsewhere: HashSet<_> = worktrees(repo)?
-                .into_iter()
-                .filter(|entry| {
-                    let entry_path = entry
-                        .path
-                        .canonicalize()
-                        .unwrap_or_else(|_| entry.path.clone());
-                    current_checkout
-                        .as_deref()
-                        .is_none_or(|cwd| cwd != entry_path)
-                })
-                .filter_map(|entry| entry.branch)
-                .collect();
-            let references = repo.references()?;
-            let mut entries = Vec::new();
-            for reference in references
-                .local_branches()?
-                .chain(references.remote_branches()?)
-            {
-                cancel.check()?;
-                let mut reference = reference.map_err(gix::Error::from_error)?;
-                if reference.target().try_name().is_some() {
-                    continue;
-                }
-                let remote = reference.name().category() == Some(Category::RemoteBranch);
-                let name = reference.name().shorten().to_str_lossy().into_owned();
-                let upstream = if remote {
-                    None
-                } else {
-                    upstream(repo, reference.name())?
-                };
-                let commit = reference.peel_to_commit()?;
-                entries.push(Branch {
-                    checked_out_elsewhere: !remote && elsewhere.contains(&name),
-                    name,
-                    remote,
-                    upstream,
-                    commit: commit.id.to_string(),
-                    committed_at: commit.time()?.seconds,
-                });
-            }
-            entries.sort_by(|a, b| (a.remote, &a.name).cmp(&(b.remote, &b.name)));
-            let mut remotes: Vec<_> = repo
-                .remote_names()
-                .into_iter()
-                .map(|name| name.to_str_lossy().into_owned())
-                .collect();
-            remotes.sort_by(|a, b| (a != "origin", a).cmp(&(b != "origin", b)));
-            let default = remotes.iter().find_map(|remote| {
-                let reference = repo
-                    .try_find_reference(format!("refs/remotes/{remote}/HEAD").as_str())
-                    .ok()??;
-                let target = reference.target().try_name()?.as_bstr().to_owned();
-                target
-                    .strip_prefix(format!("refs/remotes/{remote}/").as_bytes())
-                    .map(|branch| branch.to_str_lossy().into_owned())
-            });
-            let default = default.or_else(|| {
-                let name = repo
-                    .config_snapshot()
-                    .string("init.defaultBranch")?
-                    .to_str_lossy()
-                    .into_owned();
-                entries
-                    .iter()
-                    .any(|branch| !branch.remote && branch.name == name)
-                    .then_some(name)
-            });
-            Ok(Branches { entries, default })
-        })
-        .await
-    }
+#[derive(Debug, Default)]
+struct Refs {
+    branches: Vec<Branch>,
+    default_heads: HashMap<String, String>,
+}
 
-    /// List the main checkout and registered linked worktrees.
-    ///
-    /// # Errors
-    /// Returns an error if the registered worktrees cannot be read.
-    pub async fn worktrees(&self, cancel: &CancellationToken) -> Result<Vec<Worktree>, Error> {
-        self.read(cancel, |repo, _| worktrees(repo)).await
+pub async fn branches(repo: &Repository, cancel: &CancellationToken) -> Result<Branches, Error> {
+    let refs = for_each_ref(repo, cancel).await?;
+    let worktrees = worktrees(repo, cancel).await?;
+    let configured = configured_default(repo, cancel).await?;
+    let current = repo.identity.checkout.as_deref();
+    let elsewhere = worktrees
+        .iter()
+        .filter(|entry| current != Some(normalized(&entry.path).as_path()))
+        .filter_map(|entry| entry.branch.clone())
+        .collect::<HashSet<_>>();
+    let Refs {
+        mut branches,
+        default_heads,
+    } = refs;
+    for branch in &mut branches {
+        branch.checked_out_elsewhere = !branch.remote && elsewhere.contains(&branch.name);
     }
+    let default = default_branch(&default_heads, configured, &branches);
+    Ok(Branches {
+        entries: branches,
+        default,
+    })
+}
 
-    /// Create a linked worktree and a new branch without setting an upstream,
-    /// then run the `post-checkout` hook as Git does. If the worktree can't be
-    /// added or the hook fails, the branch and any worktree are removed again.
-    ///
-    /// # Errors
-    /// Returns an error for an invalid path, branch or base, a branch or path
-    /// already in use, or a failing hook.
-    pub async fn add_worktree_from(
-        &self,
-        path: &Path,
-        branch: &str,
-        base: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        validate_branch(branch)?;
-        if !path.is_absolute() {
-            return Err(Error::Invalid("absolute worktree path"));
-        }
-        let (target, base) = (path.to_owned(), base.to_owned());
-        let name = branch_ref(branch)?;
-        let hook = self
-            .read(cancel, move |repo, cancel| {
-                let path = target;
-                let commit = repo
-                    .rev_parse_single(base.as_str())?
-                    .object()?
-                    .peel_to_commit()?
-                    .id;
-                create_branch(
-                    repo,
-                    name.clone(),
-                    commit,
-                    format!("branch: Created from {base}"),
-                )?;
-                match repo.add_worktree(
-                    &path,
-                    Head::Attached(name.clone()),
-                    gix::progress::Discard,
-                    cancel.flag(),
-                ) {
-                    Ok((worktree, _)) => Hook::post_checkout(&worktree, commit),
-                    Err(error) => {
-                        let _ = delete_branch(repo, name);
-                        Err(error.into())
-                    }
-                }
-            })
-            .await?;
-        if let Some(hook) = hook
-            && let Err(error) = hook.run(cancel).await
-        {
-            let rollback = CancellationToken::new();
-            if self
-                .remove_worktree_with(path, WorktreeRemoval::Discard, &rollback)
-                .await
-                .is_ok()
-            {
-                let _ = self.discard_branch(branch, &rollback).await;
-            }
-            return Err(error);
-        }
-        Ok(())
+pub async fn worktrees(
+    repo: &Repository,
+    cancel: &CancellationToken,
+) -> Result<Vec<Worktree>, Error> {
+    let mut git = command(repo.open_path());
+    git.args(["worktree", "list", "--porcelain", "-z"]);
+    let output = run(git, cancel).await?;
+    Ok(parse_worktrees(&output))
+}
+
+pub async fn add_worktree_from(
+    repo: &Repository,
+    path: &Path,
+    branch: &str,
+    base: &str,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    validate_branch(repo, branch, cancel).await?;
+    if !path.is_absolute() {
+        return Err(Error::Invalid("absolute worktree path"));
     }
-
-    /// Delete an unused branch, for rolling back an abandoned checkout
-    /// creation. A branch checked out in any worktree is kept.
-    ///
-    /// # Errors
-    /// Returns an error if the branch is missing or checked out.
-    pub async fn discard_branch(
-        &self,
-        branch: &str,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        validate_branch(branch)?;
-        let name = branch_ref(branch)?;
-        let branch = branch.to_owned();
-        self.read(cancel, move |repo, _| {
-            if worktrees(repo)?
-                .iter()
-                .any(|worktree| worktree.branch.as_deref() == Some(branch.as_str()))
-            {
-                return Err(Error::Invalid("branch checked out in a worktree"));
-            }
-            delete_branch(repo, name)
-        })
-        .await
+    if branch_exists(repo, branch, cancel).await? {
+        return Err(Error::Invalid("branch already exists"));
     }
-
-    /// Remove a clean linked checkout belonging to this repository.
-    ///
-    /// # Errors
-    /// Returns an error for dirty, locked or unrelated worktrees, or failed
-    /// removal.
-    pub async fn remove_worktree(
-        &self,
-        path: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        self.remove_worktree_with(path, WorktreeRemoval::Clean, cancel)
-            .await
+    let mut git = command(repo.open_path());
+    git.args(["worktree", "add", "-b", branch, "--"])
+        .arg(path)
+        .arg(base);
+    if let Err(error) = run(git, cancel).await {
+        rollback(repo, path, branch).await;
+        return Err(error);
     }
+    Ok(())
+}
 
-    /// Remove a linked worktree using the specified cleanliness policy. A
-    /// locked worktree is always kept.
-    ///
-    /// # Errors
-    /// Returns an error if the worktree belongs to another repository, or is
-    /// locked, or dirty under [`WorktreeRemoval::Clean`].
-    pub async fn remove_worktree_with(
-        &self,
-        path: impl AsRef<Path>,
-        mode: WorktreeRemoval,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
-        let path = path.as_ref().to_owned();
-        self.read(cancel, move |repo, cancel| {
-            let canonical = path.canonicalize()?;
-            let target = gix::open(&canonical)?;
-            let target_workdir = target.workdir().map(Path::canonicalize).transpose()?;
-            if target.kind() != gix::repository::Kind::LinkedWorkTree
-                || target.common_dir().canonicalize()? != repo.common_dir().canonicalize()?
-                || target_workdir.as_deref() != Some(canonical.as_path())
-            {
-                return Err(Error::Invalid("linked worktree"));
-            }
-            let force = match mode {
-                WorktreeRemoval::Clean => {
-                    require_clean(&target, cancel)?;
-                    Force::Never
-                }
-                WorktreeRemoval::Discard => Force::DiscardChanges,
-            };
-            cancel.check()?;
-            drop(target);
-            repo.prepare_remove_worktree(&canonical)?
-                .remove(force, gix::progress::Discard)?;
-            Ok(())
-        })
-        .await
+pub async fn discard_branch(
+    repo: &Repository,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let worktrees = worktrees(repo, cancel).await?;
+    if worktrees
+        .iter()
+        .any(|worktree| worktree.branch.as_deref() == Some(branch))
+    {
+        return Err(Error::Invalid("branch checked out in a worktree"));
+    }
+    let mut git = command(repo.open_path());
+    git.args(["branch", "-D", "--", branch]);
+    run(git, cancel).await?;
+    Ok(())
+}
+
+pub async fn remove_worktree_with(
+    repo: &Repository,
+    path: &Path,
+    mode: WorktreeRemoval,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let path = tokio::fs::canonicalize(path).await?;
+    let target = Repository::discover(&path, cancel).await?;
+    let identity = target.identity();
+    if !identity.linked
+        || identity.common_dir != repo.identity.common_dir
+        || identity.checkout.as_deref() != Some(path.as_path())
+    {
+        return Err(Error::Invalid("linked worktree"));
+    }
+    if mode == WorktreeRemoval::Clean {
+        target.require_clean(cancel).await?;
+    }
+    let mut git = command(repo.open_path());
+    git.args(["worktree", "remove"]);
+    if mode == WorktreeRemoval::Discard {
+        git.arg("--force");
+    }
+    git.arg("--").arg(&path);
+    run(git, cancel).await?;
+    Ok(())
+}
+
+async fn validate_branch(
+    repo: &Repository,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let mut git = command(repo.open_path());
+    git.args(["check-ref-format", "--branch", branch]);
+    match run(git, cancel).await {
+        Ok(_) => Ok(()),
+        Err(Error::Git { .. }) => Err(Error::Invalid("branch name")),
+        Err(error) => Err(error),
     }
 }
 
-/// The main checkout (or bare repository) first, then each linked worktree.
-fn worktrees(repo: &gix::Repository) -> Result<Vec<Worktree>, Error> {
-    let main = repo.main_repo()?;
-    let (branch, commit) = head(&main)?;
-    let mut out = vec![Worktree {
-        path: main.workdir().unwrap_or_else(|| main.git_dir()).to_owned(),
-        branch,
-        commit,
-        locked: false,
-        prunable: false,
-        bare: main.is_bare(),
-    }];
-    for proxy in main.worktrees()? {
-        let path = proxy.base()?;
-        let (locked, prunable) = (proxy.is_locked(), proxy.is_prunable());
-        let (branch, commit) = head(&proxy.into_repo_with_possibly_inaccessible_worktree()?)?;
-        out.push(Worktree {
-            path,
-            branch,
-            commit,
-            locked,
-            prunable,
-            bare: false,
+async fn branch_exists(
+    repo: &Repository,
+    branch: &str,
+    cancel: &CancellationToken,
+) -> Result<bool, Error> {
+    let reference = format!("refs/heads/{branch}");
+    let mut git = command(repo.open_path());
+    git.args(["show-ref", "--verify", "--quiet", &reference]);
+    Ok(run_optional(git, cancel).await?.is_some())
+}
+
+async fn rollback(repo: &Repository, path: &Path, branch: &str) {
+    let cancel = CancellationToken::new();
+    let mut remove = command(repo.open_path());
+    remove
+        .args(["worktree", "remove", "--force", "--"])
+        .arg(path);
+    if let Err(error) = run(remove, &cancel).await {
+        tracing::warn!(path = %path.display(), %error, "rolling back a failed worktree add");
+    }
+    let mut delete = command(repo.open_path());
+    delete.args(["branch", "-D", "--", branch]);
+    if let Err(error) = run(delete, &cancel).await {
+        tracing::warn!(%branch, %error, "rolling back a failed worktree branch");
+    }
+}
+
+async fn for_each_ref(repo: &Repository, cancel: &CancellationToken) -> Result<Refs, Error> {
+    let mut git = command(repo.open_path());
+    git.args([
+        "-c",
+        "core.quotePath=false",
+        "for-each-ref",
+        "--format=%(refname)%00%(refname:short)%00%(upstream:short)%00%(symref)",
+        "refs/heads",
+        "refs/remotes",
+    ]);
+    let output = run(git, cancel).await?;
+    parse_refs(&output)
+}
+
+fn parse_refs(output: &[u8]) -> Result<Refs, Error> {
+    let mut refs = Refs::default();
+    for line in output.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let fields = trim_newline(line)
+            .split(|byte| *byte == 0)
+            .collect::<Vec<_>>();
+        let [name, short, upstream, symref] = fields.as_slice() else {
+            return Err(Error::Invalid("git for-each-ref output"));
+        };
+        if !symref.is_empty() {
+            record_default(&mut refs.default_heads, name, symref);
+            continue;
+        }
+        let remote = name.starts_with(b"refs/remotes/");
+        if !remote && !name.starts_with(b"refs/heads/") {
+            continue;
+        }
+        let upstream = (!remote && !upstream.is_empty())
+            .then(|| String::from_utf8_lossy(upstream).into_owned());
+        refs.branches.push(Branch {
+            name: String::from_utf8_lossy(short).into_owned(),
+            remote,
+            checked_out_elsewhere: false,
+            upstream,
         });
     }
-    Ok(out)
+    refs.branches
+        .sort_by(|a, b| (a.remote, &a.name).cmp(&(b.remote, &b.name)));
+    Ok(refs)
 }
 
-/// The branch `HEAD` is on, if any, and the commit it points to, if any.
-fn head(repo: &gix::Repository) -> Result<(Option<String>, Option<String>), Error> {
-    let head = repo.head()?;
-    let branch = head.referent_name().and_then(|name| {
-        name.as_bstr()
-            .strip_prefix(b"refs/heads/")
-            .map(|branch| branch.to_str_lossy().into_owned())
-    });
-    Ok((branch, head.id().map(|id| id.to_string())))
-}
-
-/// The remote-tracking branch `branch` pulls from, if configured and present.
-fn upstream(
-    repo: &gix::Repository,
-    branch: &gix::refs::FullNameRef,
-) -> Result<Option<String>, Error> {
-    let Some(name) = repo
-        .branch_remote_tracking_ref_name(branch, Direction::Fetch)
-        .transpose()?
+fn record_default(defaults: &mut HashMap<String, String>, name: &[u8], symref: &[u8]) {
+    let Some(remote) = name
+        .strip_prefix(b"refs/remotes/")
+        .and_then(|name| name.strip_suffix(b"/HEAD"))
     else {
-        return Ok(None);
+        return;
     };
-    Ok(repo
-        .try_find_reference(name.as_ref())?
-        .map(|_| name.shorten().to_str_lossy().into_owned()))
-}
-
-fn branch_ref(branch: &str) -> Result<FullName, Error> {
-    format!("refs/heads/{branch}")
-        .try_into()
-        .map_err(|_| Error::Invalid("branch name"))
-}
-
-fn create_branch(
-    repo: &gix::Repository,
-    name: FullName,
-    commit: gix::ObjectId,
-    message: String,
-) -> Result<(), Error> {
-    if repo.try_find_reference(name.as_ref())?.is_some() {
-        return Err(Error::Invalid("branch already exists"));
+    let remote = String::from_utf8_lossy(remote).into_owned();
+    let prefix = format!("refs/remotes/{remote}/");
+    if let Some(branch) = symref.strip_prefix(prefix.as_bytes()) {
+        defaults.insert(remote, String::from_utf8_lossy(branch).into_owned());
     }
-    let edits = repo.edit_reference(RefEdit::update(
-        name,
-        commit,
-        PreviousValue::MustNotExist,
-        message,
-    ))?;
-    // `gix-ref` treats `MustNotExist` as a no-op when the reference already
-    // points to `commit`, overwriting `expected` with its prior value.
-    let created = edits.first().is_some_and(|edit| {
-        matches!(
-            edit.change,
-            Change::Update {
-                expected: PreviousValue::MustNotExist,
-                ..
+}
+
+fn default_branch(
+    default_heads: &HashMap<String, String>,
+    configured: Option<String>,
+    branches: &[Branch],
+) -> Option<String> {
+    default_heads
+        .iter()
+        .min_by_key(|(remote, _)| (remote.as_str() != "origin", remote.as_str()))
+        .map(|(_, branch)| branch.clone())
+        .or_else(|| {
+            configured.filter(|name| {
+                branches
+                    .iter()
+                    .any(|branch| !branch.remote && &branch.name == name)
+            })
+        })
+}
+
+async fn configured_default(
+    repo: &Repository,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, Error> {
+    let mut git = command(repo.open_path());
+    git.args(["config", "--get", "--default", "", "init.defaultBranch"]);
+    let output = run(git, cancel).await?;
+    let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+    Ok((!name.is_empty()).then_some(name))
+}
+
+fn parse_worktrees(output: &[u8]) -> Vec<Worktree> {
+    let mut entries = Vec::new();
+    let mut current: Option<Worktree> = None;
+    for field in output.split(|byte| *byte == 0) {
+        if let Some(path) = field.strip_prefix(b"worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
             }
-        )
-    });
-    if !created {
-        return Err(Error::Invalid("branch already exists"));
+            current = Some(Worktree {
+                path: crate::bytes_path(path),
+                branch: None,
+                main: entries.is_empty(),
+                bare: false,
+            });
+        } else if let Some(entry) = &mut current
+            && field == b"bare"
+        {
+            entry.bare = true;
+        } else if let Some(entry) = &mut current
+            && let Some(branch) = field.strip_prefix(b"branch refs/heads/")
+        {
+            entry.branch = Some(String::from_utf8_lossy(branch).into_owned());
+        }
     }
-    Ok(())
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    entries
 }
 
-fn delete_branch(repo: &gix::Repository, name: FullName) -> Result<(), Error> {
-    repo.edit_reference(RefEdit {
-        change: Change::Delete {
-            expected: PreviousValue::MustExist,
-            log: RefLog::AndReference,
-        },
-        name,
-        deref: false,
-    })?;
-    Ok(())
-}
-
-fn validate_branch(name: &str) -> Result<(), Error> {
-    if name.starts_with('-')
-        || name == "HEAD"
-        || gix::validate::reference::name(format!("refs/heads/{name}").as_str().into()).is_err()
-    {
-        return Err(Error::Invalid("branch name"));
-    }
-    Ok(())
+fn normalized(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

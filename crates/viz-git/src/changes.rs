@@ -1,44 +1,26 @@
-//! Bounded working-tree change summaries and patches, including staged and
-//! untracked files.
+//! Bounded change summaries and patches, with staged and unstaged sides
+//! reported separately.
 
 use std::{
-    collections::HashSet,
-    io,
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
-pub use gix::diff::blob::unified_diff::{DiffLineKind, HunkHeader};
-use gix::{
-    ObjectId,
-    bstr::{BStr, BString, ByteSlice},
-    diff::{
-        Rewrites,
-        blob::{
-            self, Platform, ResourceKind, UnifiedDiff,
-            pipeline::{Mode, WorktreeRoots},
-            platform::prepare_diff::Operation,
-            unified_diff::{ConsumeHunk, ContextSize},
-        },
-        index::ChangeRef,
-    },
-    objs::tree::EntryKind,
-    status::{
-        Item, UntrackedFiles, index_worktree,
-        plumbing::index_as_worktree::{Change, EntryStatus},
-        tree_index::TrackRenames,
-    },
-};
+use tokio::{io::AsyncReadExt as _, process::Command};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Cancel, Error, Repository, path_bytes};
+use crate::{Error, Repository, bytes_path, command, run, run_limited, trim_newline};
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SUMMARY_BYTES: u64 = 16 * MAX_FILE_BYTES;
 const MAX_FILES: usize = 1_000;
 const MAX_PATH_BYTES: usize = 128 * 1024;
-const MAX_RENAME_CANDIDATES: usize = 200;
-/// Unchanged lines shown around each change in a patch, as Git does.
-const PATCH_CONTEXT: u32 = 3;
+/// Bytes reserved for a file's JSON keys, modes, stats, and separators.
+const FILE_COST: usize = 192;
+/// Bytes reserved for a hunk's JSON keys and ranges.
+const HUNK_COST: usize = 112;
+/// Bytes reserved per diff line for its kind, quotes, and separators.
+const LINE_COST: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
@@ -59,7 +41,7 @@ pub struct LineStats {
     pub removed: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
     pub staged: Vec<ChangedFile>,
     pub unstaged: Vec<ChangedFile>,
@@ -97,6 +79,14 @@ pub struct Hunk {
     pub lines: Vec<(DiffLineKind, String)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HunkHeader {
+    pub before_hunk_start: u32,
+    pub before_hunk_len: u32,
+    pub after_hunk_start: u32,
+    pub after_hunk_len: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedFile {
     pub old_path: Option<PathBuf>,
@@ -106,607 +96,67 @@ pub struct ChangedFile {
     pub stats: Option<LineStats>,
 }
 
-impl Repository {
-    /// Returns the current branch, if HEAD is attached.
-    ///
-    /// # Errors
-    /// Returns an error if the repository or HEAD cannot be read.
-    pub async fn branch(&self, cancel: &CancellationToken) -> Result<Option<String>, Error> {
-        self.read(cancel, |repo, _| {
-            Ok(repo.head_name()?.and_then(|name| {
-                name.as_bstr()
-                    .strip_prefix(b"refs/heads/")
-                    .map(|branch| branch.to_str_lossy().into_owned())
-            }))
-        })
-        .await
-    }
-
-    /// Summarizes staged (HEAD vs index) and unstaged (index vs working tree,
-    /// including untracked files) changes separately within bounded budgets.
-    ///
-    /// # Errors
-    /// Returns an error when the repository cannot be read.
-    pub async fn changes(&self, cancel: &CancellationToken) -> Result<Changes, Error> {
-        self.read(cancel, |repo, cancel| {
-            let deltas = Deltas::read(repo, cancel)?;
-            let mut caches = Caches::new(repo)?;
-            let mut budget = SummaryBudget::new();
-            let staged = budget.summarize(repo, &mut caches.staged, &deltas.staged, cancel)?;
-            let unstaged =
-                budget.summarize(repo, &mut caches.unstaged, &deltas.unstaged, cancel)?;
-            Ok(Changes {
-                staged,
-                unstaged,
-                stats: budget.stats,
-                incomplete: budget.incomplete,
-            })
-        })
-        .await
-    }
-
-    /// Collects staged and unstaged hunks within a shared response budget.
-    /// # Errors
-    /// Returns an error when the repository cannot be read.
-    pub async fn diff(&self, max_bytes: usize, cancel: &CancellationToken) -> Result<Diff, Error> {
-        self.read(cancel, move |repo, cancel| {
-            let deltas = Deltas::read(repo, cancel)?;
-            let mut caches = Caches::new(repo)?;
-            let mut budget = max_bytes;
-            let (staged, staged_complete) = collect_diffs(
-                repo,
-                &deltas.staged,
-                &mut caches.staged,
-                &mut budget,
-                cancel,
-            )?;
-            let (unstaged, unstaged_complete) = if staged_complete {
-                collect_diffs(
-                    repo,
-                    &deltas.unstaged,
-                    &mut caches.unstaged,
-                    &mut budget,
-                    cancel,
-                )?
-            } else {
-                (Vec::new(), false)
-            };
-            Ok(Diff {
-                staged,
-                unstaged,
-                truncated: !unstaged_complete,
-            })
-        })
-        .await
-    }
-}
-
-/// A stopped response retains only whole hunks and marks the last file partial.
-fn collect_diffs(
-    repo: &gix::Repository,
-    deltas: &[Delta],
-    cache: &mut Platform,
-    budget: &mut usize,
-    cancel: &Cancel,
-) -> Result<(Vec<FileDiff>, bool), Error> {
-    let mut files = Vec::new();
-    for delta in deltas {
-        cancel.check()?;
-        // Upper bound for JSON keys, modes, stats, and separators plus both
-        // paths.
-        let cost = 192
-            + [&delta.old, &delta.new]
-                .into_iter()
-                .flatten()
-                .map(|side| escaped_len(&side.path.to_str_lossy()))
-                .sum::<usize>();
-        let Some(left) = budget.checked_sub(cost) else {
-            return Ok((files, false));
-        };
-        *budget = left;
-        let mut hunks = Vec::new();
-        let result = delta.diff(
-            repo,
-            cache,
-            Some(HunkCollector {
-                hunks: &mut hunks,
-                budget,
-            }),
-        )?;
-        let stats = match result {
-            Some(LineDiff::Text(stats)) => Some(stats),
-            _ => None,
-        };
-        let content = match result {
-            Some(LineDiff::Binary) => DiffContent::Binary,
-            Some(LineDiff::Submodule) => DiffContent::Submodule,
-            Some(LineDiff::Unavailable) => DiffContent::Unavailable,
-            Some(LineDiff::Text(_)) | None => DiffContent::Text(hunks),
-        };
-        files.push(FileDiff {
-            file: delta.changed_file(result.is_none(), stats),
-            old_mode: delta.old.as_ref().map(|side| side.mode as u16),
-            new_mode: delta.new.as_ref().map(|side| side.mode as u16),
-            content,
-        });
-        if result.is_none() {
-            return Ok((files, false));
-        }
-    }
-    Ok((files, true))
-}
-
-/// Where one side of a change is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Object(ObjectId),
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Index,
     Worktree,
 }
 
-/// One side of a change.
-#[derive(Debug, Clone)]
-struct Side {
-    path: BString,
-    mode: EntryKind,
-    source: Source,
-}
-
-impl Side {
-    const fn object(path: BString, mode: EntryKind, id: ObjectId) -> Self {
-        Self {
-            path,
-            mode,
-            source: Source::Object(id),
-        }
-    }
-
-    const fn worktree(path: BString, mode: EntryKind) -> Self {
-        Self {
-            path,
-            mode,
-            source: Source::Worktree,
-        }
-    }
-
-    /// Its size in bytes, without reading the content.
-    fn size(&self, repo: &gix::Repository) -> Result<u64, Error> {
-        if matches!(self.mode, EntryKind::Commit | EntryKind::Tree) {
-            return Ok(0);
-        }
-        match self.source {
-            Source::Object(id) => Ok(repo.find_header(id)?.size()),
-            Source::Worktree => {
-                let root = repo.workdir().ok_or(Error::Bare)?;
-                let path = root.join(path_bytes(&self.path));
-                Ok(std::fs::symlink_metadata(path).map_or(0, |meta| meta.len()))
-            }
-        }
-    }
-}
-
-/// A changed file and how to read each side of it.
-#[derive(Debug, Clone)]
-struct Delta {
-    kind: FileKind,
-    old: Option<Side>,
-    new: Option<Side>,
-}
-
-/// The checkout's changes, each list sorted by path.
-struct Deltas {
+#[derive(Debug, Default)]
+struct Status {
     staged: Vec<Delta>,
     unstaged: Vec<Delta>,
 }
 
-impl Deltas {
-    fn read(repo: &gix::Repository, cancel: &Cancel) -> Result<Self, Error> {
-        let rewrites = Rewrites {
-            limit: MAX_RENAME_CANDIDATES,
-            ..Rewrites::default()
-        };
-        let items = repo
-            .status(gix::progress::Discard)?
-            .untracked_files(UntrackedFiles::Files)
-            .index_worktree_submodules(None)
-            .index_worktree_rewrites(rewrites)
-            .tree_index_track_renames(TrackRenames::Given(rewrites))
-            .should_interrupt_owned(cancel.shared_flag())
-            .into_iter(None)?;
-        let mut staged = Vec::new();
-        let mut unstaged = Vec::new();
-        let mut conflicts = HashSet::new();
-        for item in items {
-            cancel.check()?;
-            match item? {
-                Item::TreeIndex(change) => staged.push(tree_index(&change)),
-                Item::IndexWorktree(item) => {
-                    if let Some(delta) = index_worktree(item, &mut conflicts) {
-                        unstaged.push(delta);
-                    }
-                }
-            }
-        }
-        // Unresolved merge conflicts belong with the unstaged changes alone.
-        staged.retain(|delta| {
-            delta
-                .new
-                .as_ref()
-                .or(delta.old.as_ref())
-                .is_none_or(|side| !conflicts.contains(&side.path))
-        });
-        let path = |delta: &Delta| {
-            delta
-                .new
-                .as_ref()
-                .or(delta.old.as_ref())
-                .map(|side| side.path.clone())
-        };
-        staged.sort_by_key(path);
-        unstaged.sort_by_key(path);
-        Ok(Self { staged, unstaged })
+impl Status {
+    const fn is_empty(&self) -> bool {
+        self.staged.is_empty() && self.unstaged.is_empty()
+    }
+
+    fn push(&mut self, staged: Option<Delta>, unstaged: Option<Delta>) {
+        self.staged.extend(staged);
+        self.unstaged.extend(unstaged);
     }
 }
 
-fn entry_kind(mode: gix::index::entry::Mode) -> EntryKind {
-    mode.to_tree_entry_mode()
-        .map_or(EntryKind::Blob, |mode| mode.kind())
-}
+type Split = (Option<Delta>, Option<Delta>);
 
-/// A change between `HEAD` and the index.
-fn tree_index(change: &ChangeRef<'_, '_>) -> Delta {
-    match change {
-        ChangeRef::Addition {
-            location,
-            entry_mode,
-            id,
-            ..
-        } => Delta {
-            kind: FileKind::Added,
-            old: None,
-            new: Some(Side::object(
-                location.as_ref().to_owned(),
-                entry_kind(*entry_mode),
-                id.clone().into_owned(),
-            )),
-        },
-        ChangeRef::Deletion {
-            location,
-            entry_mode,
-            id,
-            ..
-        } => Delta {
-            kind: FileKind::Deleted,
-            old: Some(Side::object(
-                location.as_ref().to_owned(),
-                entry_kind(*entry_mode),
-                id.clone().into_owned(),
-            )),
-            new: None,
-        },
-        ChangeRef::Modification {
-            location,
-            previous_entry_mode,
-            previous_id,
-            entry_mode,
-            id,
-            ..
-        } => {
-            let (before, after) = (entry_kind(*previous_entry_mode), entry_kind(*entry_mode));
-            Delta {
-                kind: if type_changed(before, after) {
-                    FileKind::TypeChanged
-                } else {
-                    FileKind::Modified
-                },
-                old: Some(Side::object(
-                    location.as_ref().to_owned(),
-                    before,
-                    previous_id.clone().into_owned(),
-                )),
-                new: Some(Side::object(
-                    location.as_ref().to_owned(),
-                    after,
-                    id.clone().into_owned(),
-                )),
-            }
-        }
-        ChangeRef::Rewrite {
-            source_location,
-            source_entry_mode,
-            source_id,
-            location,
-            entry_mode,
-            id,
-            copy,
-            ..
-        } => Delta {
-            kind: if *copy {
-                FileKind::Copied
-            } else {
-                FileKind::Renamed
-            },
-            old: Some(Side::object(
-                source_location.as_ref().to_owned(),
-                entry_kind(*source_entry_mode),
-                source_id.clone().into_owned(),
-            )),
-            new: Some(Side::object(
-                location.as_ref().to_owned(),
-                entry_kind(*entry_mode),
-                id.clone().into_owned(),
-            )),
-        },
-    }
-}
-
-/// Whether a mode change turns the file into another kind of thing, as
-/// opposed to toggling its executable bit.
-fn type_changed(before: EntryKind, after: EntryKind) -> bool {
-    let blob = |kind| matches!(kind, EntryKind::Blob | EntryKind::BlobExecutable);
-    before != after && !(blob(before) && blob(after))
-}
-
-/// A change between the index and the working tree; `None` for one that only
-/// refreshes file metadata. Conflicted paths are reported once and recorded in
-/// `conflicts`.
-fn index_worktree(item: index_worktree::Item, conflicts: &mut HashSet<BString>) -> Option<Delta> {
-    match item {
-        index_worktree::Item::Modification {
-            entry,
-            rela_path,
-            status,
-            ..
-        } => index_worktree_modification(
-            entry.id,
-            entry_kind(entry.mode),
-            rela_path,
-            &status,
-            conflicts,
-        ),
-        index_worktree::Item::DirectoryContents { entry, .. } => {
-            let file = matches!(
-                entry.disk_kind,
-                Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink)
-            );
-            (entry.status == gix::dir::entry::Status::Untracked && file).then(|| Delta {
-                kind: FileKind::Untracked,
-                old: None,
-                new: Some(Side::worktree(
-                    entry.rela_path,
-                    if entry.disk_kind == Some(gix::dir::entry::Kind::Symlink) {
-                        EntryKind::Link
-                    } else {
-                        EntryKind::Blob
-                    },
-                )),
-            })
-        }
-        index_worktree::Item::Rewrite {
-            source,
-            dirwalk_entry,
-            copy,
-            ..
-        } => {
-            let old = match source {
-                index_worktree::RewriteSource::RewriteFromIndex {
-                    source_entry,
-                    source_rela_path,
-                    ..
-                } => Side::object(
-                    source_rela_path,
-                    entry_kind(source_entry.mode),
-                    source_entry.id,
-                ),
-                index_worktree::RewriteSource::CopyFromDirectoryEntry {
-                    source_dirwalk_entry,
-                    ..
-                } => Side::worktree(source_dirwalk_entry.rela_path, EntryKind::Blob),
-            };
-            Some(Delta {
-                kind: if copy {
-                    FileKind::Copied
-                } else {
-                    FileKind::Renamed
-                },
-                old: Some(old),
-                new: Some(Side::worktree(dirwalk_entry.rela_path, EntryKind::Blob)),
-            })
-        }
-    }
-}
-
-fn index_worktree_modification<T, U>(
-    id: ObjectId,
-    mode: EntryKind,
-    rela_path: BString,
-    status: &EntryStatus<T, U>,
-    conflicts: &mut HashSet<BString>,
-) -> Option<Delta> {
-    let old = Side::object(rela_path.clone(), mode, id);
-    let (kind, new) = match status {
-        EntryStatus::Conflict { .. } => {
-            if !conflicts.insert(rela_path.clone()) {
-                return None;
-            }
-            return Some(Delta {
-                kind: FileKind::Conflicted,
-                old: None,
-                new: Some(Side::worktree(rela_path, mode)),
-            });
-        }
-        EntryStatus::Change(Change::Removed) => (FileKind::Deleted, None),
-        EntryStatus::Change(Change::Type { worktree_mode }) => (
-            FileKind::TypeChanged,
-            Some(Side::worktree(
-                rela_path,
-                worktree_mode
-                    .to_tree_entry_mode()
-                    .map_or(EntryKind::Blob, |mode| mode.kind()),
-            )),
-        ),
-        EntryStatus::Change(Change::Modification {
-            executable_bit_changed,
-            ..
-        }) => {
-            let new_mode = if *executable_bit_changed {
-                match mode {
-                    EntryKind::Blob => EntryKind::BlobExecutable,
-                    EntryKind::BlobExecutable => EntryKind::Blob,
-                    other => other,
-                }
-            } else {
-                mode
-            };
-            (
-                FileKind::Modified,
-                Some(Side::worktree(rela_path, new_mode)),
-            )
-        }
-        EntryStatus::Change(Change::SubmoduleModification(_)) => {
-            (FileKind::Modified, Some(Side::worktree(rela_path, mode)))
-        }
-        EntryStatus::IntentToAdd => {
-            return Some(Delta {
-                kind: FileKind::Added,
-                old: None,
-                new: Some(Side::worktree(rela_path, mode)),
-            });
-        }
-        EntryStatus::NeedsUpdate(_) => return None,
-    };
-    Some(Delta {
-        kind,
-        old: Some(old),
-        new,
-    })
-}
-
-/// Diff caches: staged changes compare objects only, while unstaged ones read
-/// their new side from the working tree. A cache with a worktree root reads
-/// that side from disk even for an object, so the two can't be shared.
-struct Caches {
-    staged: Platform,
-    unstaged: Platform,
-}
-
-impl Caches {
-    fn new(repo: &gix::Repository) -> Result<Self, Error> {
-        let mode = Mode::ToGitUnlessBinaryToTextIsPresent;
-        let mut staged = repo.diff_resource_cache(mode, WorktreeRoots::default())?;
-        let mut unstaged = repo.diff_resource_cache(
-            mode,
-            WorktreeRoots {
-                old_root: None,
-                new_root: repo.workdir().map(Path::to_owned),
-            },
-        )?;
-        for cache in [&mut staged, &mut unstaged] {
-            cache.filter.options.large_file_threshold_bytes = MAX_FILE_BYTES;
-        }
-        Ok(Self { staged, unstaged })
-    }
-}
-
-/// What a line diff of a change found.
-enum LineDiff {
-    Text(LineStats),
-    /// Binary or over the size limit.
-    Binary,
-    Submodule,
-    Unavailable,
+#[derive(Debug, Clone)]
+struct Delta {
+    old_path: Option<PathBuf>,
+    new_path: Option<PathBuf>,
+    kind: FileKind,
+    old_mode: Option<u16>,
+    new_mode: Option<u16>,
 }
 
 impl Delta {
-    fn path(&self) -> &BStr {
-        self.new
-            .as_ref()
-            .or(self.old.as_ref())
-            .map_or_else(|| BStr::new(""), |side| side.path.as_ref())
+    fn key(&self) -> &Path {
+        self.new_path
+            .as_deref()
+            .or(self.old_path.as_deref())
+            .expect("a change has a path")
     }
 
-    /// Diffs the two sides, writing hunks to `out` if given. Returns `None`
-    /// when `out` ran out of room.
-    fn diff(
-        &self,
-        repo: &gix::Repository,
-        cache: &mut Platform,
-        out: Option<HunkCollector<'_>>,
-    ) -> Result<Option<LineDiff>, Error> {
-        let submodule = |side: &Option<Side>| {
-            side.as_ref()
-                .is_some_and(|side| side.mode == EntryKind::Commit)
-        };
-        if self.kind == FileKind::Conflicted {
-            return Ok(Some(LineDiff::Unavailable));
-        }
-        if submodule(&self.old) || submodule(&self.new) {
-            return Ok(Some(LineDiff::Submodule));
-        }
-        let path = self.path().to_owned();
-        for (side, kind) in [
-            (&self.old, ResourceKind::OldOrSource),
-            (&self.new, ResourceKind::NewOrDestination),
-        ] {
-            let (id, mode, rela_path) = match side {
-                Some(Side {
-                    path,
-                    mode,
-                    source: Source::Object(id),
-                }) => (Some(*id), *mode, path.as_ref()),
-                // A null id with a worktree root reads the file from disk.
-                Some(Side {
-                    path,
-                    mode,
-                    source: Source::Worktree,
-                }) => (Some(repo.object_hash().null()), *mode, path.as_ref()),
-                None => (None, EntryKind::Blob, path.as_ref()),
-            };
-            cache.set_resource(id, mode, rela_path, kind, &repo.objects)?;
-        }
-        let result = match cache.prepare_diff()?.operation {
-            Operation::InternalDiff { algorithm, change } => {
-                let (old, new) = change.patch_data();
-                let input = blob::InternedInput::new(old, new);
-                let diff = blob::Diff::compute(algorithm, &input);
-                let stats = LineStats {
-                    added: diff.count_additions() as usize,
-                    removed: diff.count_removals() as usize,
-                };
-                match out {
-                    Some(out) => {
-                        match UnifiedDiff::new(
-                            &diff,
-                            &input,
-                            out,
-                            ContextSize::symmetrical(PATCH_CONTEXT),
-                        )
-                        .consume()
-                        {
-                            Ok(()) => Some(LineDiff::Text(stats)),
-                            Err(error) if error.kind() == io::ErrorKind::StorageFull => None,
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    None => Some(LineDiff::Text(stats)),
-                }
-            }
-            Operation::SourceOrDestinationIsBinary | Operation::ExternalCommand { .. } => {
-                Some(LineDiff::Binary)
-            }
-            Operation::NeitherExists => Some(LineDiff::Unavailable),
-        };
-        cache.clear_resource_cache_keep_allocation();
-        Ok(result)
+    fn is_submodule(&self) -> bool {
+        self.old_mode == Some(0o160_000) || self.new_mode == Some(0o160_000)
     }
 
-    fn changed_file(&self, incomplete: bool, stats: Option<LineStats>) -> ChangedFile {
-        let path = |side: &Option<Side>| {
-            side.as_ref()
-                .map(|side| PathBuf::from(path_bytes(&side.path)))
-        };
+    fn is_special(&self) -> bool {
+        matches!(self.kind, FileKind::Conflicted | FileKind::Untracked) || self.is_submodule()
+    }
+
+    fn into_changed(self, stats: Option<LineStats>, incomplete: bool) -> ChangedFile {
         ChangedFile {
-            old_path: path(&self.old),
-            new_path: path(&self.new),
+            old_path: self.old_path,
+            new_path: self.new_path,
             kind: self.kind,
             incomplete,
             stats,
@@ -714,60 +164,321 @@ impl Delta {
     }
 }
 
-/// Length of the JSON string content, including escapes for control bytes.
-fn escaped_len(text: &str) -> usize {
-    text.bytes()
-        .map(|byte| match byte {
-            b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 8 | 12 => 2,
-            0..=31 => 6,
-            _ => 1,
-        })
-        .sum()
-}
-
-struct HunkCollector<'a> {
-    hunks: &'a mut Vec<Hunk>,
-    budget: &'a mut usize,
-}
-
-impl ConsumeHunk for HunkCollector<'_> {
-    type Out = ();
-
-    fn consume_hunk(
-        &mut self,
-        header: HunkHeader,
-        lines: &[(DiffLineKind, &[u8])],
-    ) -> io::Result<()> {
-        // Reserve the keys and ranges and the kind, quotes, and separators of
-        // every line.
-        let mut remaining = self
-            .budget
-            .checked_sub(112)
-            .ok_or(io::ErrorKind::StorageFull)?;
-        let mut collected = Vec::new();
-        for (kind, text) in lines {
-            let text = text.to_str_lossy();
-            remaining = remaining
-                .checked_sub(16 + escaped_len(&text))
-                .ok_or(io::ErrorKind::StorageFull)?;
-            collected.push((*kind, text.into_owned()));
-        }
-        *self.budget = remaining;
-        self.hunks.push(Hunk {
-            header,
-            lines: collected,
-        });
-        Ok(())
+pub async fn changes(repo: &Repository, cancel: &CancellationToken) -> Result<Changes, Error> {
+    let status = status(repo, cancel).await?;
+    if status.is_empty() {
+        return Ok(Changes::default());
     }
-
-    fn finish(self) -> Self::Out {}
+    let staged_stats = numstat(repo, Stage::Index, cancel).await?;
+    let unstaged_stats = numstat(repo, Stage::Worktree, cancel).await?;
+    let mut budget = SummaryBudget::new();
+    let staged = summarize(repo, &status.staged, &staged_stats, &mut budget).await?;
+    let unstaged = summarize(repo, &status.unstaged, &unstaged_stats, &mut budget).await?;
+    Ok(Changes {
+        staged,
+        unstaged,
+        stats: budget.stats,
+        incomplete: budget.incomplete,
+    })
 }
 
-/// The summary's shared limits on files, path bytes, and bytes diffed.
+pub async fn diff(
+    repo: &Repository,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<Diff, Error> {
+    let status = status(repo, cancel).await?;
+    if status.is_empty() {
+        return Ok(Diff::default());
+    }
+    let staged_stats = numstat(repo, Stage::Index, cancel).await?;
+    let unstaged_stats = numstat(repo, Stage::Worktree, cancel).await?;
+    let (staged_patch, staged_truncated) = patch(repo, Stage::Index, max_bytes, cancel).await?;
+    let (unstaged_patch, unstaged_truncated) =
+        patch(repo, Stage::Worktree, max_bytes, cancel).await?;
+    let mut budget = DiffBudget::new(max_bytes);
+    budget.truncated = staged_truncated || unstaged_truncated;
+    let staged = build_diffs(
+        repo,
+        Side {
+            deltas: &status.staged,
+            stats: &staged_stats,
+            patches: &staged_patch,
+            truncated: staged_truncated,
+        },
+        &mut budget,
+        cancel,
+    )
+    .await?;
+    let unstaged = build_diffs(
+        repo,
+        Side {
+            deltas: &status.unstaged,
+            stats: &unstaged_stats,
+            patches: &unstaged_patch,
+            truncated: unstaged_truncated,
+        },
+        &mut budget,
+        cancel,
+    )
+    .await?;
+    Ok(Diff {
+        staged,
+        unstaged,
+        truncated: budget.truncated,
+    })
+}
+
+async fn status(repo: &Repository, cancel: &CancellationToken) -> Result<Status, Error> {
+    let mut git = command(repo.open_path());
+    git.args([
+        "-c",
+        "status.renames=true",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+    ]);
+    parse_status(&run(git, cancel).await?)
+}
+
+fn parse_status(output: &[u8]) -> Result<Status, Error> {
+    let fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
+    let mut status = Status::default();
+    let mut index = 0;
+    while index < fields.len() {
+        index += parse_entry(&fields, index, &mut status)?;
+    }
+    Ok(status)
+}
+
+fn parse_entry(fields: &[&[u8]], index: usize, status: &mut Status) -> Result<usize, Error> {
+    let entry = fields[index];
+    let Some(&tag) = entry.first() else {
+        return Ok(1);
+    };
+    match tag {
+        b'#' | b'!' => Ok(1),
+        b'1' => {
+            let (staged, unstaged) = ordinary(entry)?;
+            status.push(staged, unstaged);
+            Ok(1)
+        }
+        b'2' => {
+            let original = fields
+                .get(index + 1)
+                .ok_or(Error::Invalid("git status rename"))?;
+            let (staged, unstaged) = renamed(entry, original)?;
+            status.push(staged, unstaged);
+            Ok(2)
+        }
+        b'u' => {
+            status.unstaged.push(conflicted(entry)?);
+            Ok(1)
+        }
+        b'?' => {
+            status.unstaged.push(untracked(entry)?);
+            Ok(1)
+        }
+        _ => Err(Error::Invalid("git status entry")),
+    }
+}
+
+fn ordinary(entry: &[u8]) -> Result<Split, Error> {
+    let fields = split(entry, 9)?;
+    let (x, y) = pair(fields[1])?;
+    let path = bytes_path(fields[8]);
+    let old_mode = mode(fields[3])?;
+    let index_mode = mode(fields[4])?;
+    let worktree_mode = mode(fields[5])?;
+    Ok((
+        delta(x, &path, old_mode, index_mode),
+        delta(y, &path, index_mode, worktree_mode),
+    ))
+}
+
+fn renamed(entry: &[u8], original: &[u8]) -> Result<Split, Error> {
+    let fields = split(entry, 10)?;
+    let (x, y) = pair(fields[1])?;
+    let path = bytes_path(fields[9]);
+    let original = bytes_path(original);
+    let old_mode = mode(fields[3])?;
+    let index_mode = mode(fields[4])?;
+    let worktree_mode = mode(fields[5])?;
+    Ok((
+        rename_delta(x, &original, &path, old_mode, index_mode),
+        rename_delta(y, &original, &path, index_mode, worktree_mode),
+    ))
+}
+
+fn conflicted(entry: &[u8]) -> Result<Delta, Error> {
+    let fields = split(entry, 11)?;
+    Ok(Delta {
+        old_path: None,
+        new_path: Some(bytes_path(fields[10])),
+        kind: FileKind::Conflicted,
+        old_mode: None,
+        new_mode: mode(fields[6])?,
+    })
+}
+
+fn untracked(entry: &[u8]) -> Result<Delta, Error> {
+    let path = entry
+        .get(2..)
+        .ok_or(Error::Invalid("git status untracked"))?;
+    Ok(Delta {
+        old_path: None,
+        new_path: Some(bytes_path(path)),
+        kind: FileKind::Untracked,
+        old_mode: None,
+        new_mode: None,
+    })
+}
+
+fn delta(code: u8, path: &Path, old_mode: Option<u16>, new_mode: Option<u16>) -> Option<Delta> {
+    if code == b'.' {
+        return None;
+    }
+    let (old_path, new_path) = match code {
+        b'A' => (None, Some(path.to_path_buf())),
+        b'D' => (Some(path.to_path_buf()), None),
+        _ => (Some(path.to_path_buf()), Some(path.to_path_buf())),
+    };
+    Some(Delta {
+        old_path,
+        new_path,
+        kind: kind(code),
+        old_mode,
+        new_mode,
+    })
+}
+
+fn rename_delta(
+    code: u8,
+    original: &Path,
+    path: &Path,
+    old_mode: Option<u16>,
+    new_mode: Option<u16>,
+) -> Option<Delta> {
+    if code == b'.' {
+        return None;
+    }
+    let kind = match code {
+        b'R' => FileKind::Renamed,
+        b'C' => FileKind::Copied,
+        other => kind(other),
+    };
+    Some(Delta {
+        old_path: Some(original.to_path_buf()),
+        new_path: Some(path.to_path_buf()),
+        kind,
+        old_mode,
+        new_mode,
+    })
+}
+
+const fn kind(code: u8) -> FileKind {
+    match code {
+        b'A' => FileKind::Added,
+        b'D' => FileKind::Deleted,
+        b'M' => FileKind::Modified,
+        b'R' => FileKind::Renamed,
+        b'C' => FileKind::Copied,
+        b'T' => FileKind::TypeChanged,
+        _ => FileKind::Other,
+    }
+}
+
+fn split(entry: &[u8], count: usize) -> Result<Vec<&[u8]>, Error> {
+    let fields = entry
+        .splitn(count, |byte| *byte == b' ')
+        .collect::<Vec<_>>();
+    if fields.len() != count {
+        return Err(Error::Invalid("git status fields"));
+    }
+    Ok(fields)
+}
+
+const fn pair(xy: &[u8]) -> Result<(u8, u8), Error> {
+    if xy.len() != 2 {
+        return Err(Error::Invalid("git status pair"));
+    }
+    Ok((xy[0], xy[1]))
+}
+
+fn mode(bytes: &[u8]) -> Result<Option<u16>, Error> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(Error::Invalid("git status mode"));
+    };
+    let Ok(value) = u16::from_str_radix(text, 8) else {
+        return Err(Error::Invalid("git status mode"));
+    };
+    Ok((value != 0).then_some(value))
+}
+
+async fn numstat(
+    repo: &Repository,
+    stage: Stage,
+    cancel: &CancellationToken,
+) -> Result<HashMap<PathBuf, Option<LineStats>>, Error> {
+    let mut git = diff_command(repo, stage);
+    git.args(["--numstat", "-z"]);
+    parse_numstat(&run(git, cancel).await?)
+}
+
+fn parse_numstat(output: &[u8]) -> Result<HashMap<PathBuf, Option<LineStats>>, Error> {
+    let fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
+    let mut stats = HashMap::new();
+    let mut index = 0;
+    while index < fields.len() {
+        let entry = fields[index];
+        index += 1;
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.splitn(3, |byte| *byte == b'\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Error::Invalid("git numstat entry"));
+        };
+        let path = if path.is_empty() {
+            let Some(new) = fields.get(index + 1) else {
+                return Err(Error::Invalid("git numstat rename"));
+            };
+            index += 2;
+            bytes_path(new)
+        } else {
+            bytes_path(path)
+        };
+        stats.insert(path, line_stats(added, removed)?);
+    }
+    Ok(stats)
+}
+
+fn line_stats(added: &[u8], removed: &[u8]) -> Result<Option<LineStats>, Error> {
+    if added == b"-" {
+        return Ok(None);
+    }
+    Ok(Some(LineStats {
+        added: number(added)?,
+        removed: number(removed)?,
+    }))
+}
+
+fn number(bytes: &[u8]) -> Result<usize, Error> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(Error::Invalid("git numstat number"));
+    };
+    let Ok(value) = text.parse() else {
+        return Err(Error::Invalid("git numstat number"));
+    };
+    Ok(value)
+}
+
 struct SummaryBudget {
-    files_remaining: usize,
+    files: usize,
     path_bytes: usize,
-    summary_bytes: u64,
+    bytes: u64,
     stats: LineStats,
     incomplete: bool,
 }
@@ -775,9 +486,9 @@ struct SummaryBudget {
 impl SummaryBudget {
     const fn new() -> Self {
         Self {
-            files_remaining: MAX_FILES,
+            files: MAX_FILES,
             path_bytes: MAX_PATH_BYTES,
-            summary_bytes: MAX_SUMMARY_BYTES,
+            bytes: MAX_SUMMARY_BYTES,
             stats: LineStats {
                 added: 0,
                 removed: 0,
@@ -786,228 +497,547 @@ impl SummaryBudget {
         }
     }
 
-    fn summarize(
-        &mut self,
-        repo: &gix::Repository,
-        cache: &mut Platform,
-        deltas: &[Delta],
-        cancel: &Cancel,
-    ) -> Result<Vec<ChangedFile>, Error> {
-        let mut files = Vec::new();
-        for delta in deltas {
-            cancel.check()?;
-            if self.files_remaining == 0 {
-                self.incomplete = true;
-                break;
-            }
-            let path_len = delta.old.as_ref().map_or(0, |side| side.path.len())
-                + delta.new.as_ref().map_or(0, |side| side.path.len());
-            if path_len > self.path_bytes {
-                self.incomplete = true;
-                break;
-            }
-            self.files_remaining -= 1;
-            self.path_bytes -= path_len;
-
-            let size = |side: &Option<Side>| side.as_ref().map_or(Ok(0), |side| side.size(repo));
-            let (old_bytes, new_bytes) = (size(&delta.old)?, size(&delta.new)?);
-            let bytes = old_bytes.saturating_add(new_bytes);
-            let limited = old_bytes.max(new_bytes) > MAX_FILE_BYTES || bytes > self.summary_bytes;
-            let stats = if limited || delta.kind == FileKind::Conflicted {
-                None
-            } else {
-                self.summary_bytes -= bytes;
-                match delta.diff(repo, cache, None)? {
-                    Some(LineDiff::Text(stats)) => {
-                        self.stats.added += stats.added;
-                        self.stats.removed += stats.removed;
-                        Some(stats)
-                    }
-                    Some(LineDiff::Binary | LineDiff::Submodule | LineDiff::Unavailable) | None => {
-                        Some(LineStats::default())
-                    }
-                }
-            };
-            self.incomplete |= limited;
-            files.push(delta.changed_file(limited, stats));
+    fn take(&mut self, delta: &Delta) -> bool {
+        let path_bytes = [&delta.old_path, &delta.new_path]
+            .into_iter()
+            .flatten()
+            .map(|path| path.as_os_str().len())
+            .sum::<usize>();
+        if self.files == 0 || path_bytes > self.path_bytes {
+            self.incomplete = true;
+            return false;
         }
-        Ok(files)
+        self.files -= 1;
+        self.path_bytes -= path_bytes;
+        true
+    }
+
+    const fn add(&mut self, stats: LineStats) {
+        self.stats.added += stats.added;
+        self.stats.removed += stats.removed;
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{fs, path::Path, process::Command};
-
-    use tempfile::tempdir;
-
-    use super::*;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
+async fn summarize(
+    repo: &Repository,
+    deltas: &[Delta],
+    stats: &HashMap<PathBuf, Option<LineStats>>,
+    budget: &mut SummaryBudget,
+) -> Result<Vec<ChangedFile>, Error> {
+    let mut files = Vec::new();
+    for delta in deltas {
+        if !budget.take(delta) {
+            break;
+        }
+        let (stats, incomplete) = summary_stats(repo, delta, stats, budget).await?;
+        if let Some(stats) = stats {
+            budget.add(stats);
+        }
+        files.push(delta.clone().into_changed(stats, incomplete));
     }
+    Ok(files)
+}
 
-    fn init_repo(dir: &Path) {
-        git(dir, &["init", "-b", "main"]);
-        git(dir, &["config", "user.name", "Test"]);
-        git(dir, &["config", "user.email", "test@example.com"]);
+async fn summary_stats(
+    repo: &Repository,
+    delta: &Delta,
+    stats: &HashMap<PathBuf, Option<LineStats>>,
+    budget: &mut SummaryBudget,
+) -> Result<(Option<LineStats>, bool), Error> {
+    if delta.kind == FileKind::Conflicted {
+        return Ok((None, false));
     }
-
-    fn commit_all(dir: &Path, message: &str) {
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-m", message]);
-    }
-
-    #[tokio::test]
-    async fn diff_keeps_complete_hunks_within_budget() {
-        let dir = tempdir().expect("tempdir");
-        init_repo(dir.path());
-        fs::write(dir.path().join("a.txt"), "one\n").expect("write a");
-        commit_all(dir.path(), "initial");
-        fs::write(dir.path().join("a.txt"), "one\ntwo\n").expect("modify a");
-        git(dir.path(), &["add", "a.txt"]);
-        fs::write(dir.path().join("b.txt"), "new\n").expect("write b");
-
-        let cancel = CancellationToken::new();
-        let repo = Repository::discover(dir.path(), &cancel)
-            .await
-            .expect("discover");
-        let diff = repo.diff(64 * 1024, &cancel).await.expect("diff");
-        assert!(!diff.truncated);
-        let DiffContent::Text(staged) = &diff.staged[0].content else {
-            panic!("expected staged text diff");
-        };
-        let DiffContent::Text(unstaged) = &diff.unstaged[0].content else {
-            panic!("expected unstaged text diff");
-        };
-        assert_eq!(
-            staged[0].lines,
-            [
-                (DiffLineKind::Context, "one\n".into()),
-                (DiffLineKind::Add, "two\n".into())
-            ]
-        );
-        assert_eq!(unstaged[0].lines, [(DiffLineKind::Add, "new\n".into())]);
-        assert_eq!(unstaged[0].header.before_hunk_len, 0);
-
-        let cut = repo.diff(337, &cancel).await.expect("diff");
-        assert!(cut.truncated);
-        assert_eq!(cut.unstaged, []);
-        assert!(cut.staged[0].file.incomplete);
-        assert_eq!(cut.staged[0].content, DiffContent::Text(Vec::new()));
-    }
-
-    #[tokio::test]
-    async fn separates_staged_unstaged_and_untracked_changes() {
-        let dir = tempdir().expect("tempdir");
-        init_repo(dir.path());
-        fs::write(dir.path().join("tracked.txt"), "one\ntwo\n").expect("write tracked");
-        fs::write(dir.path().join("both.txt"), "alpha\nbeta\n").expect("write both");
-        commit_all(dir.path(), "initial");
-
-        // Stage a modification to tracked.txt
-        fs::write(dir.path().join("tracked.txt"), "one\ntwo\nthree\n").expect("modify tracked");
-        // Stage a modification to both.txt, then edit it again in workdir
-        fs::write(dir.path().join("both.txt"), "alpha\nbeta\ngamma\n").expect("modify both");
-        git(dir.path(), &["add", "tracked.txt", "both.txt"]);
-        fs::write(dir.path().join("both.txt"), "alpha\nbeta\ngamma\ndelta\n")
-            .expect("re-modify both");
-
-        // Add an untracked file
-        fs::write(dir.path().join("notes.md"), "hello\nworld\n").expect("write untracked");
-
-        let cancel = CancellationToken::new();
-        let repo = Repository::discover(dir.path(), &cancel)
-            .await
-            .expect("discover");
-        let changes = repo.changes(&cancel).await.expect("changes");
-
-        assert_eq!(changes.staged.len(), 2);
-        assert!(changes.staged.iter().any(|f| {
-            f.new_path.as_deref() == Some(Path::new("tracked.txt"))
-                && f.kind == FileKind::Modified
-                && f.stats
-                    == Some(LineStats {
-                        added: 1,
-                        removed: 0,
-                    })
-        }));
-        assert!(changes.staged.iter().any(|f| {
-            f.new_path.as_deref() == Some(Path::new("both.txt"))
-                && f.kind == FileKind::Modified
-                && f.stats
-                    == Some(LineStats {
-                        added: 1,
-                        removed: 0,
-                    })
-        }));
-
-        assert_eq!(changes.unstaged.len(), 2);
-        assert!(changes.unstaged.iter().any(|f| {
-            f.new_path.as_deref() == Some(Path::new("both.txt"))
-                && f.kind == FileKind::Modified
-                && f.stats
-                    == Some(LineStats {
-                        added: 1,
-                        removed: 0,
-                    })
-        }));
-        assert!(changes.unstaged.iter().any(|f| {
-            f.new_path.as_deref() == Some(Path::new("notes.md"))
-                && f.kind == FileKind::Untracked
-                && f.stats
-                    == Some(LineStats {
-                        added: 2,
-                        removed: 0,
-                    })
-        }));
-        assert_eq!(
-            changes.stats,
-            LineStats {
-                added: 5,
-                removed: 0
+    if delta.kind == FileKind::Untracked {
+        let root = repo.checkout_path()?;
+        let untracked = read_untracked(
+            root,
+            delta.key(),
+            usize::try_from(budget.bytes).unwrap_or(usize::MAX),
+        )
+        .await?;
+        budget.bytes = budget.bytes.saturating_sub(untracked.bytes as u64);
+        let incomplete = untracked.limited || untracked.truncated;
+        if incomplete {
+            budget.incomplete = true;
+            return Ok((None, true));
+        }
+        let stats = match untracked.content {
+            DiffContent::Text(_) => untracked.stats,
+            DiffContent::Binary | DiffContent::Submodule | DiffContent::Unavailable => {
+                Some(LineStats::default())
             }
-        );
-        assert!(!changes.incomplete);
+        };
+        return Ok((stats, false));
+    }
+    let stats = match stats.get(delta.key()) {
+        Some(Some(stats)) => Some(*stats),
+        Some(None) | None => Some(LineStats::default()),
+    };
+    Ok((stats, false))
+}
+
+fn diff_command(repo: &Repository, stage: Stage) -> Command {
+    let mut git = command(repo.open_path());
+    git.args([
+        "-c",
+        "diff.renames=true",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
+    if stage == Stage::Index {
+        git.arg("--cached");
+    }
+    git
+}
+
+async fn patch(
+    repo: &Repository,
+    stage: Stage,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<(HashMap<PathBuf, Vec<Hunk>>, bool), Error> {
+    let mut git = diff_command(repo, stage);
+    git.args(["-U3", "--src-prefix=a/", "--dst-prefix=b/"]);
+    let (bytes, truncated) = run_limited(git, limit, cancel).await?;
+    let mut parser = PatchParser::default();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        parser.line(line);
+    }
+    if truncated {
+        parser.hunk = None;
+    }
+    parser.finish();
+    Ok((parser.files, truncated))
+}
+
+#[derive(Debug, Default)]
+struct PatchParser {
+    files: HashMap<PathBuf, Vec<Hunk>>,
+    old: Option<PathBuf>,
+    new: Option<PathBuf>,
+    hunk: Option<Hunk>,
+    hunks: Vec<Hunk>,
+}
+
+impl PatchParser {
+    fn line(&mut self, line: &[u8]) {
+        if line.starts_with(b"diff --git ") || line.starts_with(b"diff --cc ") {
+            self.finish();
+            return;
+        }
+        if line.starts_with(b"@@") {
+            self.start_hunk(line);
+            return;
+        }
+        if line.starts_with(b"\\ No newline") {
+            self.strip_newline();
+            return;
+        }
+        if let Some(hunk) = &mut self.hunk {
+            let Some(&prefix) = line.first() else {
+                return;
+            };
+            let kind = match prefix {
+                b'+' => DiffLineKind::Add,
+                b'-' => DiffLineKind::Remove,
+                b' ' => DiffLineKind::Context,
+                _ => return,
+            };
+            hunk.lines
+                .push((kind, String::from_utf8_lossy(&line[1..]).into_owned()));
+            return;
+        }
+        if let Some(path) = line.strip_prefix(b"--- ") {
+            self.old = side(path, b"a/");
+        } else if let Some(path) = line.strip_prefix(b"+++ ") {
+            self.new = side(path, b"b/");
+        }
     }
 
-    #[tokio::test]
-    async fn handles_unborn_head_with_staged_and_untracked_files() {
-        let dir = tempdir().expect("tempdir");
-        init_repo(dir.path());
-        fs::write(dir.path().join("staged.rs"), "fn main() {}\n").expect("write staged");
-        fs::write(dir.path().join("untracked.rs"), "pub fn hi() {}\n").expect("write untracked");
-        git(dir.path(), &["add", "staged.rs"]);
-
-        let cancel = CancellationToken::new();
-        let repo = Repository::discover(dir.path(), &cancel)
-            .await
-            .expect("discover");
-        let changes = repo.changes(&cancel).await.expect("changes");
-
-        assert_eq!(changes.staged.len(), 1);
-        assert_eq!(changes.staged[0].kind, FileKind::Added);
-        assert_eq!(
-            changes.staged[0].new_path.as_deref(),
-            Some(Path::new("staged.rs"))
-        );
-        assert_eq!(changes.unstaged.len(), 1);
-        assert_eq!(changes.unstaged[0].kind, FileKind::Untracked);
-        assert_eq!(
-            changes.unstaged[0].new_path.as_deref(),
-            Some(Path::new("untracked.rs"))
-        );
+    fn start_hunk(&mut self, line: &[u8]) {
+        self.finish_hunk();
+        if let Some(header) = parse_hunk_header(line) {
+            self.hunk = Some(Hunk {
+                header,
+                lines: Vec::new(),
+            });
+        }
     }
+
+    fn finish_hunk(&mut self) {
+        if let Some(hunk) = self.hunk.take() {
+            self.hunks.push(hunk);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finish_hunk();
+        if !self.hunks.is_empty()
+            && let Some(path) = self.new.take().or_else(|| self.old.take())
+        {
+            self.files.insert(path, std::mem::take(&mut self.hunks));
+        }
+        self.old = None;
+        self.new = None;
+        self.hunks.clear();
+    }
+
+    fn strip_newline(&mut self) {
+        let Some(hunk) = &mut self.hunk else {
+            return;
+        };
+        let Some((_, text)) = hunk.lines.last_mut() else {
+            return;
+        };
+        if text.ends_with('\n') {
+            text.truncate(text.len() - 1);
+        }
+    }
+}
+
+fn side(line: &[u8], prefix: &[u8]) -> Option<PathBuf> {
+    let line = trim_newline(line);
+    let line = line.strip_suffix(b"\t").unwrap_or(line);
+    if line == b"/dev/null" {
+        return None;
+    }
+    let path = unquote(line);
+    let path = path.strip_prefix(prefix).unwrap_or(&path);
+    Some(bytes_path(path))
+}
+
+fn unquote(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return bytes.to_vec();
+    }
+    let mut result = Vec::new();
+    let mut index = 1;
+    while index + 1 < bytes.len() {
+        let byte = bytes[index];
+        index += 1;
+        if byte != b'\\' {
+            result.push(byte);
+            continue;
+        }
+        let escaped = bytes[index];
+        index += 1;
+        match escaped {
+            b'a' => result.push(0x07),
+            b'b' => result.push(0x08),
+            b'f' => result.push(0x0c),
+            b'n' => result.push(b'\n'),
+            b'r' => result.push(b'\r'),
+            b't' => result.push(b'\t'),
+            b'v' => result.push(0x0b),
+            b'\\' | b'"' => result.push(escaped),
+            b'0'..=b'7' => {
+                let value = (u32::from(escaped - b'0') << 6)
+                    | (u32::from(bytes[index] - b'0') << 3)
+                    | u32::from(bytes[index + 1] - b'0');
+                index += 2;
+                let Ok(value) = u8::try_from(value) else {
+                    continue;
+                };
+                result.push(value);
+            }
+            other => result.push(other),
+        }
+    }
+    result
+}
+
+fn parse_hunk_header(line: &[u8]) -> Option<HunkHeader> {
+    let text = std::str::from_utf8(line).ok()?;
+    let mut parts = text.strip_prefix("@@ -")?.split(' ');
+    let (before_hunk_start, before_hunk_len) = range(parts.next()?)?;
+    let (after_hunk_start, after_hunk_len) = range(parts.next()?.strip_prefix('+')?)?;
+    Some(HunkHeader {
+        before_hunk_start,
+        before_hunk_len,
+        after_hunk_start,
+        after_hunk_len,
+    })
+}
+
+fn range(text: &str) -> Option<(u32, u32)> {
+    let (start, len) = text.split_once(',').unwrap_or((text, "1"));
+    Some((start.parse().ok()?, len.parse().ok()?))
+}
+
+struct DiffBudget {
+    remaining: usize,
+    files: usize,
+    truncated: bool,
+}
+
+impl DiffBudget {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            remaining: max_bytes,
+            files: MAX_FILES,
+            truncated: false,
+        }
+    }
+
+    fn reserve(&mut self, delta: &Delta) -> bool {
+        let paths = [&delta.old_path, &delta.new_path]
+            .into_iter()
+            .flatten()
+            .map(|path| escaped_len(&path.to_string_lossy()))
+            .sum::<usize>();
+        if self.files == 0 || FILE_COST + paths > self.remaining {
+            self.truncated = true;
+            return false;
+        }
+        self.files -= 1;
+        self.remaining -= FILE_COST + paths;
+        true
+    }
+
+    fn content(&mut self, content: &mut DiffContent, incomplete: &mut bool) -> bool {
+        let DiffContent::Text(hunks) = content else {
+            return true;
+        };
+        let mut used = 0;
+        for (index, hunk) in hunks.iter().enumerate() {
+            let cost = hunk_cost(hunk);
+            if used + cost > self.remaining {
+                hunks.truncate(index);
+                self.remaining -= used;
+                *incomplete = true;
+                self.truncated = true;
+                return false;
+            }
+            used += cost;
+        }
+        self.remaining -= used;
+        true
+    }
+}
+
+struct Side<'a> {
+    deltas: &'a [Delta],
+    stats: &'a HashMap<PathBuf, Option<LineStats>>,
+    patches: &'a HashMap<PathBuf, Vec<Hunk>>,
+    truncated: bool,
+}
+
+async fn build_diffs(
+    repo: &Repository,
+    side: Side<'_>,
+    budget: &mut DiffBudget,
+    cancel: &CancellationToken,
+) -> Result<Vec<FileDiff>, Error> {
+    let mut files = Vec::new();
+    for delta in side.deltas {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if side.truncated
+            && !delta.is_special()
+            && !side.patches.contains_key(delta.key())
+            && side.stats.get(delta.key()) != Some(&None)
+        {
+            budget.truncated = true;
+            continue;
+        }
+        if !budget.reserve(delta) {
+            break;
+        }
+        let mut file = file_diff(repo, delta, side.stats, side.patches, budget.remaining).await?;
+        if !budget.content(&mut file.content, &mut file.file.incomplete) {
+            files.push(file);
+            break;
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+async fn file_diff(
+    repo: &Repository,
+    delta: &Delta,
+    stats: &HashMap<PathBuf, Option<LineStats>>,
+    patches: &HashMap<PathBuf, Vec<Hunk>>,
+    limit: usize,
+) -> Result<FileDiff, Error> {
+    let (old_mode, new_mode, content, diff_stats, incomplete) =
+        if delta.kind == FileKind::Conflicted {
+            (
+                delta.old_mode,
+                delta.new_mode,
+                DiffContent::Unavailable,
+                None,
+                false,
+            )
+        } else if delta.kind == FileKind::Untracked {
+            let untracked = read_untracked(repo.checkout_path()?, delta.key(), limit).await?;
+            (
+                None,
+                Some(untracked.mode),
+                untracked.content,
+                untracked.stats,
+                untracked.truncated,
+            )
+        } else if delta.is_submodule() {
+            (
+                delta.old_mode,
+                delta.new_mode,
+                DiffContent::Submodule,
+                None,
+                false,
+            )
+        } else if stats.get(delta.key()) == Some(&None) {
+            (
+                delta.old_mode,
+                delta.new_mode,
+                DiffContent::Binary,
+                None,
+                false,
+            )
+        } else {
+            let hunks = patches.get(delta.key()).cloned().unwrap_or_default();
+            let stats = stats.get(delta.key()).and_then(|stats| *stats);
+            (
+                delta.old_mode,
+                delta.new_mode,
+                DiffContent::Text(hunks),
+                stats,
+                false,
+            )
+        };
+    Ok(FileDiff {
+        file: delta.clone().into_changed(diff_stats, incomplete),
+        old_mode,
+        new_mode,
+        content,
+    })
+}
+
+struct Untracked {
+    mode: u16,
+    content: DiffContent,
+    stats: Option<LineStats>,
+    limited: bool,
+    truncated: bool,
+    bytes: usize,
+}
+
+impl Untracked {
+    const fn binary(mode: u16, limited: bool, bytes: usize) -> Self {
+        Self {
+            mode,
+            content: DiffContent::Binary,
+            stats: None,
+            limited,
+            truncated: false,
+            bytes,
+        }
+    }
+}
+
+async fn read_untracked(root: &Path, path: &Path, limit: usize) -> Result<Untracked, Error> {
+    let absolute = root.join(path);
+    let metadata = tokio::fs::symlink_metadata(&absolute).await?;
+    if metadata.file_type().is_symlink() {
+        let target = tokio::fs::read_link(&absolute).await?;
+        let line = target.to_string_lossy().into_owned();
+        return Ok(Untracked {
+            mode: 0o120_000,
+            content: text_hunk(vec![line]),
+            stats: Some(LineStats {
+                added: 1,
+                removed: 0,
+            }),
+            limited: false,
+            truncated: false,
+            bytes: 0,
+        });
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Ok(Untracked::binary(0o100_644, true, 0));
+    }
+    let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    let read = size.min(limit);
+    let mut bytes = Vec::new();
+    let file = tokio::fs::File::open(&absolute).await?;
+    file.take(read as u64).read_to_end(&mut bytes).await?;
+    let truncated = read < size;
+    if truncated {
+        bytes = complete_lines(&bytes);
+    }
+    if bytes.contains(&0) {
+        return Ok(Untracked::binary(0o100_644, false, read));
+    }
+    let lines = lines(&bytes);
+    let stats = (!truncated).then_some(LineStats {
+        added: lines.len(),
+        removed: 0,
+    });
+    Ok(Untracked {
+        mode: 0o100_644,
+        content: text_hunk(lines),
+        stats,
+        limited: false,
+        truncated,
+        bytes: read,
+    })
+}
+
+fn complete_lines(bytes: &[u8]) -> Vec<u8> {
+    let Some(last) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+        return Vec::new();
+    };
+    bytes[..=last].to_vec()
+}
+
+fn lines(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect()
+}
+
+fn text_hunk(lines: Vec<String>) -> DiffContent {
+    if lines.is_empty() {
+        return DiffContent::Text(Vec::new());
+    }
+    DiffContent::Text(vec![Hunk {
+        header: HunkHeader {
+            before_hunk_start: 0,
+            before_hunk_len: 0,
+            after_hunk_start: 1,
+            after_hunk_len: u32::try_from(lines.len()).unwrap_or(u32::MAX),
+        },
+        lines: lines
+            .into_iter()
+            .map(|line| (DiffLineKind::Add, line))
+            .collect(),
+    }])
+}
+
+fn hunk_cost(hunk: &Hunk) -> usize {
+    HUNK_COST
+        + hunk
+            .lines
+            .iter()
+            .map(|(_, line)| LINE_COST + escaped_len(line))
+            .sum::<usize>()
+}
+
+fn escaped_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 8 | 12 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+        .sum()
 }
