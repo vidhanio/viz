@@ -1,15 +1,9 @@
 //! ACP client handle and initialization handshake.
 
-use std::{
-    fmt,
-    future::Future,
-    path::Path,
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::{fmt, future::Future, path::Path, sync::Arc, time::Duration};
 
 use agent_client_protocol::{JsonRpcRequest, schema::ProtocolVersion};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
@@ -17,15 +11,14 @@ use crate::{
     capabilities::Capabilities,
     connection::{Connection, OUTGOING_CAPACITY, UpdateSink},
     error::Result,
-    interaction::{self, ClientEvents},
+    interaction::{ClientEvents, Incoming},
     local_io::Host,
     process::Harnesses,
-    schema::{CancelNotification, Implementation, InitializeRequest},
+    schema::{Implementation, InitializeRequest},
 };
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
-const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A running, initialized ACP harness. Dropping it shuts the process down.
 pub struct Client {
@@ -73,29 +66,18 @@ impl Client {
         let host = Host::new(events.terminals, cwd, harnesses.exits()).await?;
         let (outgoing, lines) = mpsc::channel(OUTGOING_CAPACITY);
         let capabilities = events.capabilities();
-        let connection = Arc::new(Connection::new(
-            outgoing,
-            interaction::Incoming::new(events, host),
-        ));
+        let (connection, actor) = Connection::new(outgoing, Incoming::new(events), host, updates);
+        let connection = Arc::new(connection);
         let stop = CancellationToken::new();
         let shutdown = stop.clone().drop_guard();
         let dead = harnesses
-            .launch(
-                config,
-                cwd,
-                env,
-                Arc::clone(&connection),
-                lines,
-                updates,
-                stop.clone(),
-            )
+            .launch(config, cwd, env, actor, lines, stop.clone())
             .await?;
 
         let hello = connection.request(
             InitializeRequest::new(ProtocolVersion::V1)
                 .client_capabilities(capabilities)
                 .client_info(Implementation::new("viz", env!("CARGO_PKG_VERSION")).title("viz")),
-            None,
         );
         let hello = match tokio::time::timeout(INITIALIZE_TIMEOUT, hello).await {
             Ok(Ok(hello)) if hello.protocol_version == ProtocolVersion::V1 => Ok(hello),
@@ -134,18 +116,12 @@ impl Client {
     /// Whether the ACP reader has terminated.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.stop.is_cancelled()
-            || self.connection.closed.is_cancelled()
-            || self.connection.failed.is_cancelled()
+        self.stop.is_cancelled() || self.connection.closed.is_closed()
     }
 
     /// Resolves after stdout has been drained or the connection fails.
     pub fn closed(&self) -> impl Future<Output = String> + Send + 'static {
-        let connection = Arc::clone(&self.connection);
-        async move {
-            connection.closed.cancelled().await;
-            connection.reason()
-        }
+        self.connection.closed.clone().reason()
     }
 
     /// Sends a typed ACP request. Dropping the future sends `$/cancel_request`.
@@ -154,7 +130,7 @@ impl Client {
     /// Returns transport, protocol, or decoding errors.
     pub async fn request<R: JsonRpcRequest>(&self, request: R) -> Result<R::Response> {
         let method = request.method().to_owned();
-        self.with_deadline(method, self.connection.request(request, None))
+        self.with_deadline(method, self.connection.request(request))
             .await
     }
 
@@ -177,26 +153,13 @@ impl Client {
         self.dead.cancelled().await;
     }
 
-    pub(super) fn prompt_with_boundary(
+    pub(super) fn prompt_request(
         &self,
         request: crate::schema::PromptRequest,
-        on_response: impl FnOnce() + Send + 'static,
-        queued: Arc<AtomicBool>,
+        queued: oneshot::Sender<()>,
     ) -> impl Future<Output = Result<crate::schema::PromptResponse>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
-        async move {
-            connection
-                .request_tracked(request, Some(Box::new(on_response)), queued)
-                .await
-        }
-    }
-
-    pub(super) fn terminal_output(
-        &self,
-        session: &crate::schema::SessionId,
-        terminal: &crate::schema::TerminalId,
-    ) -> Option<crate::schema::TerminalOutputResponse> {
-        self.connection.incoming.host.tool_output(session, terminal)
+        async move { connection.prompt(request, queued).await }
     }
 
     /// Cancels the active turn and pending permission requests for that
@@ -205,20 +168,12 @@ impl Client {
     /// # Errors
     /// Returns an error when the notification cannot be sent.
     pub async fn cancel(&self, session: &str) -> Result<()> {
-        self.connection.incoming.cancel_session(session);
-        self.connection
-            .notify(
-                &CancelNotification::new(session.to_owned()),
-                CANCEL_WRITE_TIMEOUT,
-            )
-            .await
+        self.connection.cancel(session).await
     }
 
     /// Best-effort synchronous cancellation for `Drop` guards.
     pub fn try_cancel(&self, session: &str) {
-        self.connection.incoming.cancel_session(session);
-        self.connection
-            .try_notify(&CancelNotification::new(session.to_owned()));
+        self.connection.try_cancel(session);
     }
 }
 

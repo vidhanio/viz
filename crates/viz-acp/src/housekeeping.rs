@@ -4,7 +4,6 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -146,9 +145,6 @@ pub struct LoadedTurn {
 ///
 /// # Errors
 /// When the harness fails to start, refuses to load, or times out.
-///
-/// # Panics
-/// Panics if the replay buffer lock is poisoned.
 pub async fn load_history(
     harnesses: &Harnesses,
     config: &HarnessConfig,
@@ -156,10 +152,12 @@ pub async fn load_history(
     id: &str,
     turn_key: &str,
 ) -> Result<Option<Vec<LoadedTurn>>> {
-    let replay = Arc::new(Mutex::new((0usize, Vec::new())));
+    let (completed, replay) = tokio::sync::oneshot::channel();
     let sink = UpdateSink::Replay {
         session: id.to_owned(),
-        buffer: Arc::clone(&replay),
+        bytes: 0,
+        updates: Vec::new(),
+        completed,
     };
     let loaded = with_agent(harnesses, config, cwd, TIMEOUT, sink, async |agent| {
         if !agent.capabilities().load {
@@ -169,7 +167,9 @@ pub async fn load_history(
         Ok(true)
     })
     .await?;
-    let updates = std::mem::take(&mut replay.lock().expect("ACP replay buffer poisoned").1);
+    let updates = replay
+        .await
+        .map_err(|_| Error::Closed("the ACP history replay stopped".to_owned()))?;
     Ok(loaded.then(|| fold_history(updates, turn_key)))
 }
 

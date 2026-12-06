@@ -5,25 +5,22 @@ use std::{
     future::{Future, Ready},
     mem,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Instant,
 };
 
-use tokio::time::sleep_until;
+use tokio::{sync::oneshot, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{ContextUsage, ToolCallStatus, TurnTokens, TurnUsage, UsageCost};
 
 use super::{
-    Session, SessionSnapshot,
-    state::{UPDATE_CAPACITY, UpdateReceiver, UpdateSender, lock, update_channel},
+    Session, SessionCommand, SessionSnapshot,
+    state::{QueueKind, State},
 };
 use crate::{
     Body, Client, Error, LiveTurn, ObservedUpdate, Output, StoredAttachment, ToolCall, Transcript,
     error::Result,
     failure::PromptProgress,
+    local_io::Host,
     prompt::{build_prompt, load_attachments},
     schema::{ContentBlock, PromptRequest, PromptResponse, StopReason},
     turn::{Action, IdleEnd, Signal, Turn},
@@ -183,14 +180,18 @@ impl Session {
         Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let pending = self.idle_updates();
+        let (pending, usage) = self
+            .agent
+            .connection
+            .session(|reply| SessionCommand::Begin(QueueKind::Idle, reply))
+            .await;
         let turn = Turn::idle(Instant::now(), !pending.is_empty());
-        let mut transcript = Transcript::new(input.turn).with_usage(self.latest_usage());
+        let mut transcript = Transcript::new(input.turn).with_usage(usage);
         let ran = self
             .run_turn(
                 turn,
                 &mut transcript,
-                &self.idle,
+                QueueKind::Idle,
                 pending,
                 None::<Pin<&mut Ready<Result<PromptResponse>>>>,
                 (&input.cancel, &input.steer),
@@ -238,30 +239,28 @@ impl Session {
         Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let mut transcript = Transcript::new(input.turn).with_usage(self.latest_usage());
-        let (sender, receiver) = update_channel();
-        let pending = self.begin_prompt(sender);
-        let state = Arc::clone(&self.state);
-        let queued = Arc::new(AtomicBool::new(false));
-        let response = self.agent.prompt_with_boundary(
-            PromptRequest::new(self.id.clone(), blocks),
-            move || {
-                lock(&state).turn = None;
-            },
-            Arc::clone(&queued),
-        );
-        tokio::pin!(response);
         let mut guard = ActivePrompt {
             agent: &self.agent,
             id: &self.id,
             settled: false,
         };
+        let (pending, usage) = self
+            .agent
+            .connection
+            .session(|reply| SessionCommand::Begin(QueueKind::Prompt, reply))
+            .await;
+        let mut transcript = Transcript::new(input.turn).with_usage(usage);
+        let (accepted, mut queued) = oneshot::channel();
+        let response = self
+            .agent
+            .prompt_request(PromptRequest::new(self.id.clone(), blocks), accepted);
+        tokio::pin!(response);
         let turn = Turn::prompt(Instant::now(), !pending.is_empty());
         let ran = self
             .run_turn(
                 turn,
                 &mut transcript,
-                &receiver,
+                QueueKind::Prompt,
                 pending,
                 Some(response.as_mut()),
                 (&input.cancel, &input.steer),
@@ -278,11 +277,11 @@ impl Session {
         };
         let settled = guard.settled;
         drop(guard);
-        let usage = {
-            let mut state = lock(&self.state);
-            state.turn = None;
-            state.turn_usage.take()
-        };
+        let usage = self
+            .agent
+            .connection
+            .session(SessionCommand::EndPrompt)
+            .await;
         self.prompted |= ran.saw_update || result.is_ok();
         let answer = transcript.answer().to_owned();
         let prose = transcript.last_prose().to_owned();
@@ -297,7 +296,7 @@ impl Session {
                 PromptResponse::new(StopReason::Cancelled)
             }
             Err(error) => {
-                let progress = if queued.load(Ordering::Acquire) {
+                let progress = if queued.try_recv().is_ok() {
                     PromptProgress::Queued
                 } else {
                     PromptProgress::Unqueued
@@ -336,7 +335,7 @@ impl Session {
         &self,
         mut turn: Turn,
         transcript: &mut Transcript,
-        source: &UpdateReceiver,
+        source: QueueKind,
         mut pending: Vec<ObservedUpdate>,
         mut response: Option<Pin<&mut R>>,
         (cancel, steer): (&CancellationToken, &CancellationToken),
@@ -348,7 +347,8 @@ impl Session {
         E: std::error::Error + Send + Sync + 'static,
         R: Future<Output = Result<PromptResponse>>,
     {
-        let idle = response.is_none();
+        let idle = matches!(source, QueueKind::Idle);
+        let mut ready = self.updates.clone();
         // Calls an earlier turn opened that this turn reported on and that are
         // still open.
         let mut reopened = HashSet::new();
@@ -363,10 +363,14 @@ impl Session {
                 () = steer.cancelled(), if turn.accepts_steer() => Signal::Steer,
                 () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
                 () = wait_until(turn.idle_deadline()) => Signal::IdleExpired,
-                Some(update) = source.recv() => {
+                Ok(()) = ready.changed() => {
+                    let updates = self.drain(source).await;
+                    if updates.is_empty() {
+                        continue;
+                    }
                     saw_update = true;
-                    pending.push(update);
-                    if pending.len() >= UPDATE_CAPACITY {
+                    pending.extend(updates);
+                    if pending.len() >= super::state::UPDATE_CAPACITY {
                         Signal::BatchReady
                     } else {
                         Signal::Update
@@ -377,12 +381,15 @@ impl Session {
             let action = match turn.advance(signal, Instant::now()) {
                 Action::Publish => {
                     let before = pending.len();
-                    source.drain(&mut pending);
+                    pending.extend(self.drain(source).await);
                     saw_update |= pending.len() > before;
                     if !pending.is_empty() {
                         let entries = transcript.apply(mem::take(&mut pending));
-                        self.track_tools(&entries, &mut reopened);
-                        let publishing = self.publish_batch(entries, transcript.live(), updates);
+                        let batch = self
+                            .prepare(entries, Some(transcript.live()), reopened)
+                            .await;
+                        reopened = batch.reopened;
+                        let publishing = updates(batch.entries, batch.live, batch.snapshot);
                         match self
                             .publish_during_turn(publishing, cancel, &mut turn, idle)
                             .await
@@ -408,33 +415,43 @@ impl Session {
             }
         };
         let before = pending.len();
-        source.drain(&mut pending);
+        pending.extend(self.drain(source).await);
         saw_update |= pending.len() > before;
         let mut entries = transcript.apply(pending);
         entries.extend(transcript.finish());
-        self.track_tools(&entries, &mut reopened);
-        self.fill_terminals(&mut entries);
+        let batch = self.prepare(entries, None, reopened).await;
         Ran {
             ended,
             cancelling: turn.cancelling(),
             saw_update,
-            entries,
-            snapshot: self.take_snapshot(),
+            entries: batch.entries,
+            snapshot: batch.snapshot,
         }
     }
 
-    fn publish_batch<Fut, E>(
+    async fn drain(&self, kind: QueueKind) -> Vec<ObservedUpdate> {
+        self.agent
+            .connection
+            .session(|reply| SessionCommand::Drain(kind, reply))
+            .await
+    }
+
+    async fn prepare(
         &self,
-        mut entries: Vec<Output>,
-        mut live: LiveTurn,
-        updates: &mut impl FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut,
-    ) -> Fut
-    where
-        Fut: Future<Output = std::result::Result<(), E>>,
-    {
-        self.fill_terminals(&mut entries);
-        self.fill_live_terminals(&mut live);
-        updates(entries, Some(live), self.take_snapshot())
+        entries: Vec<Output>,
+        live: Option<LiveTurn>,
+        reopened: HashSet<String>,
+    ) -> Batch {
+        let batch = Batch {
+            entries,
+            live,
+            reopened,
+            snapshot: None,
+        };
+        self.agent
+            .connection
+            .session(|reply| SessionCommand::Prepare(Box::new(batch), reply))
+            .await
     }
 
     /// Keeps the publication ordered while delivering a prompt's cancellation
@@ -462,45 +479,32 @@ impl Session {
         };
         result.map_err(|error| Error::Publish(Box::new(error)))
     }
+}
 
-    fn fill_live_terminals(&self, live: &mut LiveTurn) {
-        for entry in &mut live.entries {
-            if let Body::Tool(tool) = &mut entry.body {
-                self.fill_tool_terminals(tool);
-            }
-        }
-    }
+pub struct Batch {
+    entries: Vec<Output>,
+    live: Option<LiveTurn>,
+    reopened: HashSet<String>,
+    pub(super) snapshot: Option<SessionSnapshot>,
+}
 
-    fn fill_terminals(&self, entries: &mut [Output]) {
-        for entry in entries {
+impl State {
+    pub(super) fn prepare(&mut self, batch: &mut Batch, host: &Host) {
+        self.track_tools(&batch.entries, &mut batch.reopened);
+        let session = crate::schema::SessionId::new(self.session_id().to_owned());
+        for entry in &mut batch.entries {
             if let Output::Entry(entry) = entry
                 && let Body::Tool(tool) = &mut entry.body
             {
-                self.fill_tool_terminals(tool);
+                fill_tool_terminals(host, &session, tool);
             }
         }
-    }
-
-    fn fill_tool_terminals(&self, tool: &mut ToolCall) {
-        if tool.terminals.is_empty() {
-            return;
-        }
-        let session = crate::schema::SessionId::new(self.id.clone());
-        let mut updated = false;
-        for terminal in &mut tool.terminals {
-            if let Some(output) = self.agent.terminal_output(
-                &session,
-                &crate::schema::TerminalId::new(terminal.id.clone()),
-            ) {
-                updated = true;
-                crate::tool::host_output(terminal, output);
-                if terminal.exit.is_some() {
-                    tool.exit.clone_from(&terminal.exit);
+        if let Some(live) = &mut batch.live {
+            for entry in &mut live.entries {
+                if let Body::Tool(tool) = &mut entry.body {
+                    fill_tool_terminals(host, &session, tool);
                 }
             }
-        }
-        if updated {
-            crate::tool::normalize_output(tool);
         }
     }
 
@@ -508,20 +512,19 @@ impl Session {
     /// keeps `reopened` to the calls from earlier turns that this turn reported
     /// on and that are still open. A report without a status leaves a call as
     /// it was.
-    fn track_tools(&self, entries: &[Output], reopened: &mut HashSet<String>) {
-        let mut state = lock(&self.state);
+    fn track_tools(&mut self, entries: &[Output], reopened: &mut HashSet<String>) {
         for output in entries {
             match output {
                 Output::Entry(entry) => {
                     if let Body::Tool(tool) = &entry.body {
-                        state.set_tool_open(&tool.id, is_open(tool.status));
+                        self.set_tool_open(&tool.id, is_open(tool.status));
                     }
                 }
                 Output::ToolPatch(patch) => {
                     if let Some(status) = patch.status() {
-                        state.set_tool_open(&patch.id, is_open(status));
+                        self.set_tool_open(&patch.id, is_open(status));
                     }
-                    if state.is_tool_open(&patch.id) {
+                    if self.is_tool_open(&patch.id) {
                         reopened.insert(patch.id.clone());
                     } else {
                         reopened.remove(&patch.id);
@@ -530,15 +533,27 @@ impl Session {
             }
         }
     }
+}
 
-    fn begin_prompt(&self, sender: UpdateSender) -> Vec<ObservedUpdate> {
-        let mut state = lock(&self.state);
-        state.turn = Some(sender);
-        state.turn_usage = None;
-        drop(state);
-        self.idle_updates()
+fn fill_tool_terminals(host: &Host, session: &crate::schema::SessionId, tool: &mut ToolCall) {
+    let mut updated = false;
+    for terminal in &mut tool.terminals {
+        if let Some(output) = host.tool_output(
+            session,
+            &crate::schema::TerminalId::new(terminal.id.clone()),
+        ) {
+            updated = true;
+            crate::tool::host_output(terminal, output);
+            if terminal.exit.is_some() {
+                tool.exit.clone_from(&terminal.exit);
+            }
+        }
+    }
+    if updated {
+        crate::tool::normalize_output(tool);
     }
 }
+
 struct ActivePrompt<'a> {
     agent: &'a Client,
     id: &'a str,

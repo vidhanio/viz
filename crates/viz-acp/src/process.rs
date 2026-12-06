@@ -2,10 +2,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fmt,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -13,25 +11,69 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::{Child, Command},
     sync::{mpsc, oneshot},
-    task::{AbortHandle, JoinSet},
+    task::JoinSet,
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 
 use crate::{
     Error, HarnessConfig,
-    connection::{self, Connection, UpdateSink},
+    connection::{self, Actor},
     error::Result,
 };
 
 /// Maximum time to wait for a killed process and its host resources.
 pub const REAP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Owns harness shutdown for one workspace.
-#[derive(Debug, Default)]
+/// Handle to the workspace task that admits launches and waits for cleanup.
+#[derive(Debug)]
 pub struct Harnesses {
+    launches: mpsc::Sender<Launch>,
     closing: CancellationToken,
-    actors: Mutex<TaskTracker>,
+    closed: CancellationToken,
     exits: ExitWatcher,
+    _shutdown: DropGuard,
+}
+
+impl Default for Harnesses {
+    fn default() -> Self {
+        let (launches, mailbox) = mpsc::channel(32);
+        let closing = CancellationToken::new();
+        let closed = CancellationToken::new();
+        let (exits, registrations) = mpsc::unbounded_channel();
+        let exits = ExitWatcher(exits);
+        tokio::spawn(supervisor(
+            mailbox,
+            exits.clone(),
+            registrations,
+            closing.clone(),
+            closed.clone(),
+        ));
+        Self {
+            launches,
+            exits,
+            closed,
+            _shutdown: closing.clone().drop_guard(),
+            closing,
+        }
+    }
+}
+
+struct Launch {
+    config: HarnessConfig,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+    secrets: BTreeMap<String, viz_config::SecretString>,
+    actor: Actor,
+    lines: mpsc::Receiver<String>,
+    stop: CancellationToken,
+    reply: oneshot::Sender<Result<CancellationToken>>,
+}
+
+fn workspace_closed() -> Error {
+    Error::Closed("the workspace is shutting down".to_owned())
 }
 
 impl Harnesses {
@@ -39,18 +81,13 @@ impl Harnesses {
         self.exits.clone()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a launch takes the harness, its place, and its transport ends"
-    )]
     pub(crate) async fn launch(
         &self,
         config: &HarnessConfig,
         cwd: &Path,
         env: &[(String, String)],
-        connection: Arc<Connection>,
+        actor: Actor,
         lines: mpsc::Receiver<String>,
-        updates: UpdateSink,
         stop: CancellationToken,
     ) -> Result<CancellationToken> {
         let env_specs = config.env.clone();
@@ -60,46 +97,88 @@ impl Harnesses {
                 command: config.command.clone(),
                 source: std::io::Error::other(source),
             })??;
-        let actors = self.actors.lock().expect("ACP actor registry poisoned");
-        if actors.is_closed() {
-            return Err(Error::Closed("the workspace is shutting down".to_owned()));
-        }
-        let harness = spawn(config, cwd, env, &secrets, self.exits.clone())?;
-        drop(secrets);
-        let dead = CancellationToken::new();
-        actors.spawn(supervise(
-            harness,
-            connection,
-            lines,
-            updates,
-            stop,
-            self.closing.clone(),
-            dead.clone(),
-            config.command.clone(),
-        ));
-        drop(actors);
-        Ok(dead)
+        let (reply, result) = oneshot::channel();
+        self.launches
+            .send(Launch {
+                config: config.clone(),
+                cwd: cwd.to_owned(),
+                env: env.to_vec(),
+                secrets,
+                actor,
+                lines,
+                stop,
+                reply,
+            })
+            .await
+            .map_err(|_| workspace_closed())?;
+        result.await.map_err(|_| workspace_closed())?
     }
 
     /// Requests shutdown for every harness and waits for bounded cleanup.
-    ///
-    /// # Panics
-    /// Panics if the actor registry lock is poisoned.
     pub async fn shutdown(&self) {
-        let tracker = {
-            let actors = self.actors.lock().expect("ACP actor registry poisoned");
-            actors.close();
-            self.closing.cancel();
-            actors.clone()
-        };
-        if tokio::time::timeout(REAP_TIMEOUT + Duration::from_secs(1), tracker.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!("ACP actors did not all exit during shutdown");
-        }
-        self.exits.shutdown();
+        self.closing.cancel();
+        self.closed.cancelled().await;
     }
+}
+
+async fn supervisor(
+    mut launches: mpsc::Receiver<Launch>,
+    exits: ExitWatcher,
+    registrations: mpsc::UnboundedReceiver<Registration>,
+    closing: CancellationToken,
+    closed: CancellationToken,
+) {
+    let _closed = closed.drop_guard();
+    let driver = tokio::spawn(watch_exits(registrations));
+    let actors = TaskTracker::new();
+    loop {
+        let launch = tokio::select! {
+            biased;
+            () = closing.cancelled() => break,
+            launch = launches.recv() => {
+                let Some(launch) = launch else { break };
+                launch
+            },
+        };
+        let Launch {
+            config,
+            cwd,
+            env,
+            secrets,
+            actor,
+            lines,
+            stop,
+            reply,
+        } = launch;
+        if reply.is_closed() {
+            continue;
+        }
+        let result = spawn(&config, &cwd, &env, &secrets, exits.clone()).map(|harness| {
+            let dead = CancellationToken::new();
+            let live = actors.token();
+            let workspace = closing.clone();
+            let stopped = dead.clone().drop_guard();
+            tokio::spawn(async move {
+                let actor = supervise(harness, actor, lines, stop, workspace, config.command).await;
+                drop(stopped);
+                drop(live);
+                actor.settle().await;
+            });
+            dead
+        });
+        let _ = reply.send(result);
+    }
+    closing.cancel();
+    drop(launches);
+    actors.close();
+    if tokio::time::timeout(REAP_TIMEOUT + Duration::from_secs(1), actors.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("ACP actors did not all exit during shutdown");
+    }
+    driver.abort();
+    let _ = driver.await;
 }
 
 /// Keeps the harness usable without inheriting provider tokens, viz config
@@ -216,43 +295,17 @@ pub fn runtime_env() -> impl Iterator<Item = (String, String)> {
     })
 }
 
-enum TaskExit {
-    Reader(String),
-    Pipe(String),
-    Stderr,
-    Request,
-}
-
-/// Grace period for `connection::read` to drain buffered stdout frames after
-/// `SIGCHLD` arrives (a harness often writes a final JSON-RPC error or chunk
-/// immediately before exiting).
+/// Drains buffered final replies or updates after the child exits.
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
-async fn drain_reader(tasks: &mut JoinSet<TaskExit>) {
-    let drain = async {
-        while let Some(task) = tasks.join_next().await {
-            if matches!(task, Ok(TaskExit::Reader(_))) {
-                break;
-            }
-        }
-    };
-    let _ = tokio::time::timeout(EXIT_DRAIN_GRACE, drain).await;
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the actor owns its process and channels"
-)]
 async fn supervise(
     harness: Harness,
-    connection: Arc<Connection>,
+    mut actor: Actor,
     lines: mpsc::Receiver<String>,
-    updates: UpdateSink,
     stop: CancellationToken,
     workspace: CancellationToken,
-    dead: CancellationToken,
     label: String,
-) {
+) -> Actor {
     let Harness {
         mut child,
         mut group,
@@ -260,195 +313,89 @@ async fn supervise(
         stdout,
         stderr,
     } = harness;
-    let _dead = dead.drop_guard();
-    let (jobs, mut incoming) = mpsc::channel(connection::MAX_INCOMING_REQUESTS);
-    let mut tasks = JoinSet::new();
-    let reader = Arc::clone(&connection);
-    tasks.spawn(
-        async move { TaskExit::Reader(connection::read(stdout, reader, updates, jobs).await) },
-    );
-    tasks.spawn(async move { TaskExit::Pipe(connection::write(stdin, lines).await) });
-    tasks.spawn(async move {
+    let mut pipes = JoinSet::new();
+    pipes.spawn(async move { Some(connection::write(stdin, lines).await) });
+    pipes.spawn(async move {
         log(stderr, &label).await;
-        TaskExit::Stderr
+        None
     });
     let mut reaped = None;
-    let mut reader_done = false;
-    let mut child_exited = false;
     let reason = {
+        let served = actor.serve(stdout);
         let exited = group.wait_for_exit();
-        tokio::pin!(exited);
-        let mut fallback_wait = false;
-        loop {
+        tokio::pin!(served, exited);
+        let mut direct_wait = false;
+        let reason = loop {
             tokio::select! {
-                () = stop.cancelled() => break "the client closed the harness".to_owned(),
-                () = workspace.cancelled() => break "the workspace is shutting down".to_owned(),
-                () = connection.failed.cancelled() => break connection.reason(),
-                result = &mut exited, if !fallback_wait => match result {
-                    Ok(()) => {
-                        child_exited = true;
-                        break "the harness process exited".to_owned();
-                    }
+                () = stop.cancelled() => break Some("the client closed the harness".to_owned()),
+                () = workspace.cancelled() => break Some("the workspace is shutting down".to_owned()),
+                reason = &mut served => break Some(reason),
+                result = &mut exited, if !direct_wait => match result {
+                    Ok(()) => break None,
                     Err(error) => {
                         tracing::debug!(error = &error as &dyn std::error::Error, "falling back to direct harness wait");
-                        fallback_wait = true;
+                        direct_wait = true;
                     }
                 },
-                status = child.wait(), if fallback_wait => {
+                status = child.wait(), if direct_wait => {
                     group.disarm();
                     reaped = Some(status);
-                    child_exited = true;
-                    break "the harness process exited".to_owned();
+                    break None;
                 }
-                Some(job) = incoming.recv() => {
-                    let connection = Arc::clone(&connection);
-                    tasks.spawn(async move {
-                        connection.answer(job).await;
-                        TaskExit::Request
-                    });
-                }
-                Some(task) = tasks.join_next() => match task {
-                    Ok(TaskExit::Request | TaskExit::Stderr) => {}
-                    Ok(TaskExit::Reader(reason)) => {
-                        reader_done = true;
-                        break reason;
-                    }
-                    Ok(TaskExit::Pipe(reason)) => break reason,
-                    Err(error) => break format!("ACP task failed: {error}"),
+                Some(pipe) = pipes.join_next() => match pipe {
+                    Ok(None) => {}
+                    Ok(Some(reason)) => break Some(reason),
+                    Err(error) => break Some(format!("ACP pipe task failed: {error}")),
                 },
             }
+        };
+        if let Some(reason) = reason {
+            reason
+        } else {
+            if reaped.is_none() {
+                group.kill();
+            }
+            tokio::time::timeout(EXIT_DRAIN_GRACE, served)
+                .await
+                .unwrap_or_else(|_| "the harness process exited".to_owned())
         }
     };
-    if child_exited && !reader_done {
-        if reaped.is_none() {
-            group.kill();
-        }
-        drain_reader(&mut tasks).await;
-    }
-    connection.close(reason);
-    connection.incoming.host.shutdown();
+    actor.close(reason);
     if reaped.is_none() {
         group.kill();
     }
-    incoming.close();
-    tasks.abort_all();
+    pipes.abort_all();
     let cleanup = async {
-        let status = match reaped {
-            Some(status) => status,
-            None => child.wait().await,
+        let process = async {
+            let status = match reaped {
+                Some(status) => status,
+                None => child.wait().await,
+            };
+            while pipes.join_next().await.is_some() {}
+            tracing::debug!(?status, "ACP process exited");
         };
-        while tasks.join_next().await.is_some() {}
-        connection.incoming.host.wait().await;
-        tracing::debug!(?status, "ACP process exited");
+        tokio::join!(process, actor.stop_terminals());
     };
     if tokio::time::timeout(REAP_TIMEOUT, cleanup).await.is_err() {
+        actor.abandon_terminal_events();
         tracing::warn!("ACP process cleanup timed out");
     }
+    actor
 }
 
-/// Shared `SIGCHLD` dispatcher for one workspace so child exits wake only the
-/// matching waiter instead of one signal stream per process.
-#[derive(Default, Clone)]
-pub struct ExitWatcher {
-    inner: Arc<ExitWatcherInner>,
-}
+#[derive(Debug, Clone)]
+pub struct ExitWatcher(mpsc::UnboundedSender<Registration>);
 
-impl fmt::Debug for ExitWatcher {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExitWatcher").finish_non_exhaustive()
-    }
-}
+type ExitReply = oneshot::Sender<std::io::Result<()>>;
 
-#[derive(Default)]
-struct ExitWatcherInner {
-    waiters: Mutex<HashMap<rustix::process::Pid, oneshot::Sender<std::io::Result<()>>>>,
-    driver: Mutex<Option<AbortHandle>>,
-}
-
-impl Drop for ExitWatcherInner {
-    fn drop(&mut self) {
-        if let Some(driver) = self
-            .driver
-            .get_mut()
-            .expect("SIGCHLD driver lock poisoned")
-            .take()
-        {
-            driver.abort();
-        }
-    }
-}
-
-impl ExitWatcherInner {
-    fn poll_waiters(&self) {
-        let mut waiters = self.waiters.lock().expect("SIGCHLD waiters lock poisoned");
-        let mut done = Vec::new();
-        for (&pid, sender) in &*waiters {
-            if sender.is_closed() {
-                done.push((pid, None));
-                continue;
-            }
-            match waitid_exited(pid) {
-                Ok(true) => done.push((pid, Some(Ok(())))),
-                Ok(false) => {}
-                Err(error) => done.push((pid, Some(Err(error)))),
-            }
-        }
-        for (pid, outcome) in done {
-            if let Some(sender) = waiters.remove(&pid)
-                && let Some(outcome) = outcome
-            {
-                let _ = sender.send(outcome);
-            }
-        }
-    }
+enum Registration {
+    Wait(rustix::process::Pid, ExitReply),
+    Remove(rustix::process::Pid),
 }
 
 impl ExitWatcher {
-    fn ensure_started(&self) -> std::io::Result<()> {
-        let mut driver = self
-            .inner
-            .driver
-            .lock()
-            .expect("SIGCHLD driver lock poisoned");
-        if driver.as_ref().is_some_and(|handle| !handle.is_finished()) {
-            return Ok(());
-        }
-        let mut signals = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-        let weak = Arc::downgrade(&self.inner);
-        let task = tokio::spawn(async move {
-            while signals.recv().await.is_some() {
-                let Some(inner) = weak.upgrade() else { break };
-                inner.poll_waiters();
-            }
-        });
-        *driver = Some(task.abort_handle());
-        drop(driver);
-        Ok(())
-    }
-
     fn remove(&self, pid: rustix::process::Pid) {
-        self.inner
-            .waiters
-            .lock()
-            .expect("SIGCHLD waiters lock poisoned")
-            .remove(&pid);
-    }
-
-    fn shutdown(&self) {
-        let driver = self
-            .inner
-            .driver
-            .lock()
-            .expect("SIGCHLD driver lock poisoned")
-            .take();
-        if let Some(driver) = driver {
-            driver.abort();
-        }
-        self.inner
-            .waiters
-            .lock()
-            .expect("SIGCHLD waiters lock poisoned")
-            .clear();
+        let _ = self.0.send(Registration::Remove(pid));
     }
 
     /// Registers `SIGCHLD` before checking for an exited leader to cover exits
@@ -456,39 +403,59 @@ impl ExitWatcher {
     fn wait(&self, pid: rustix::process::Pid) -> impl Future<Output = std::io::Result<()>> + use<> {
         let watcher = self.clone();
         async move {
-            watcher.ensure_started()?;
-            let rx = {
-                let mut waiters = watcher
-                    .inner
-                    .waiters
-                    .lock()
-                    .expect("SIGCHLD waiters lock poisoned");
-                let (tx, rx) = oneshot::channel();
-                waiters.insert(pid, tx);
-                let exited = waitid_exited(pid);
-                if !matches!(exited, Ok(false)) {
-                    waiters.remove(&pid);
-                    drop(waiters);
-                    return exited.map(|_| ());
-                }
-                drop(waiters);
-                rx
-            };
-            let _guard = WaitGuard { watcher, pid };
-            rx.await
-                .unwrap_or_else(|_| Err(std::io::Error::other("SIGCHLD watcher stopped")))
+            let (reply, result) = oneshot::channel();
+            let stopped = || std::io::Error::other("SIGCHLD watcher stopped");
+            watcher
+                .0
+                .send(Registration::Wait(pid, reply))
+                .map_err(|_| stopped())?;
+            result.await.map_err(|_| stopped())?
         }
     }
 }
 
-struct WaitGuard {
-    watcher: ExitWatcher,
-    pid: rustix::process::Pid,
+async fn watch_exits(mut registrations: mpsc::UnboundedReceiver<Registration>) {
+    let mut signals = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) {
+        Ok(signals) => signals,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not watch ACP child exits"
+            );
+            return;
+        }
+    };
+    let mut waiters = HashMap::<_, ExitReply>::new();
+    loop {
+        tokio::select! {
+            registration = registrations.recv() => match registration {
+                Some(Registration::Wait(pid, reply)) => {
+                    if let Some(outcome) = exit_outcome(pid) {
+                        let _ = reply.send(outcome);
+                    } else {
+                        waiters.insert(pid, reply);
+                    }
+                }
+                Some(Registration::Remove(pid)) => { waiters.remove(&pid); }
+                None => break,
+            },
+            _ = signals.recv() => {
+                let settled: Vec<_> = waiters.keys()
+                    .filter_map(|&pid| exit_outcome(pid).map(|outcome| (pid, outcome)))
+                    .collect();
+                for (pid, outcome) in settled {
+                    let reply = waiters.remove(&pid).expect("settled exit was registered");
+                    let _ = reply.send(outcome);
+                }
+            }
+        }
+    }
 }
 
-impl Drop for WaitGuard {
-    fn drop(&mut self) {
-        self.watcher.remove(self.pid);
+fn exit_outcome(pid: rustix::process::Pid) -> Option<std::io::Result<()>> {
+    match waitid_exited(pid) {
+        Ok(false) => None,
+        outcome => Some(outcome.map(|_| ())),
     }
 }
 

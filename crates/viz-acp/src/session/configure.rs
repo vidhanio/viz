@@ -2,16 +2,14 @@
 
 use viz_protocol::{ConfigOption, OptionValue};
 
-use super::{
-    Session,
-    state::{lock, options_with_mode, set_options},
-};
+use super::{Session, SessionCommand};
 use crate::{
     Error,
     error::Result,
     options::{
         Desired, LEGACY_MODE, Selection, defaults, model_option, reconcile, thinking_option,
     },
+    schema::{ConfigOptionUpdate, CurrentModeUpdate, SessionInfoUpdate, SessionUpdate},
 };
 
 impl Session {
@@ -32,7 +30,7 @@ impl Session {
         let mut base = if self.restored() {
             Desired::new()
         } else {
-            defaults(&self.config, default_model, &self.options())
+            defaults(&self.config, default_model, &self.options().await)
         };
         base.extend(
             desired
@@ -42,7 +40,7 @@ impl Session {
         let model = selection.and_then(|selection| selection.model.as_deref());
         let thinking = selection.and_then(|selection| selection.thinking.as_deref());
         let mut preferred = base.clone();
-        let mut model_id = model_option(&self.options()).map(|option| option.id.clone());
+        let mut model_id = model_option(&self.options().await).map(|option| option.id.clone());
         if let Some(model) = model {
             let id = self.set_exact(model_option, "Model", model).await?;
             preferred.insert(id.clone(), OptionValue::Select(model.to_owned()));
@@ -53,12 +51,15 @@ impl Session {
             self.set_option(id, value).await?;
         }
         if !self.restored() {
-            let mut with_defaults = defaults(&self.config, default_model, &self.options());
+            let mut with_defaults = defaults(&self.config, default_model, &self.options().await);
             with_defaults.extend(preferred);
             preferred = with_defaults;
         }
-        let thinking_id =
-            thinking.and_then(|_| thinking_option(&self.options()).map(|option| option.id.clone()));
+        let thinking_id = if thinking.is_some() {
+            thinking_option(&self.options().await).map(|option| option.id.clone())
+        } else {
+            None
+        };
         for (id, value) in &preferred {
             if Some(id) != model_id.as_ref() && Some(id) != thinking_id.as_ref() {
                 self.set_option(id, value).await?;
@@ -71,13 +72,13 @@ impl Session {
             preferred.insert(id, OptionValue::Select(thinking.to_owned()));
         }
         if let Some(model) = model {
-            let retained = model_option(&self.options())
+            let retained = model_option(&self.options().await)
                 .is_some_and(|option| option.value == OptionValue::Select(model.to_owned()));
             if !retained {
                 return Err(Error::Selection(format!("model {model:?}")));
             }
         }
-        Ok(reconcile(&self.options(), &preferred))
+        Ok(reconcile(&self.options().await, &preferred))
     }
 
     /// Sets option `id`, reapplying the preferred effort after a model change.
@@ -92,7 +93,7 @@ impl Session {
         value: OptionValue,
         desired: &Desired,
     ) -> Result<Desired> {
-        let options = self.options();
+        let options = self.options().await;
         let setting = options
             .iter()
             .find(|option| option.id == id)
@@ -105,7 +106,8 @@ impl Session {
         desired.insert(id.to_owned(), value.clone());
         self.set_option(id, &value).await?;
         if is_model
-            && let Some(thinking) = thinking_option(&self.options()).map(|option| option.id.clone())
+            && let Some(thinking) =
+                thinking_option(&self.options().await).map(|option| option.id.clone())
         {
             let preferred = desired
                 .get(&thinking)
@@ -115,7 +117,7 @@ impl Session {
                 self.set_option(&thinking, &preferred).await?;
             }
         }
-        Ok(reconcile(&self.options(), &desired))
+        Ok(reconcile(&self.options().await, &desired))
     }
 
     /// Sets a mode from the latest mode catalog.
@@ -123,7 +125,7 @@ impl Session {
     /// # Errors
     /// Returns an error for an unavailable mode or a failed ACP request.
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
-        let offered = lock(&self.state).modes.as_ref().is_some_and(|modes| {
+        let offered = self.snapshot().await.modes.as_ref().is_some_and(|modes| {
             modes
                 .available_modes
                 .iter()
@@ -133,13 +135,10 @@ impl Session {
             return Err(Error::Unavailable(format!("mode {mode:?}")));
         }
         self.agent.set_mode(&self.id, mode).await?;
-        let mut state = lock(&self.state);
-        if let Some(modes) = &mut state.modes {
-            modes.current_mode_id = crate::schema::SessionModeId::new(mode.to_owned());
-        }
-        state.dirty = true;
-        drop(state);
-        self.changes.send_replace(());
+        self.report(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
+            mode.to_owned(),
+        )))
+        .await;
         Ok(())
     }
 
@@ -154,22 +153,30 @@ impl Session {
             .set_title(&self.id, title)
             .await?
             .map_or_else(|| title.to_owned(), |response| response.title);
-        let mut state = lock(&self.state);
-        state.title = Some(title.clone());
-        state.dirty = true;
-        drop(state);
-        self.changes.send_replace(());
+        self.report(SessionUpdate::SessionInfoUpdate(
+            SessionInfoUpdate::new().title(title.clone()),
+        ))
+        .await;
         Ok(title)
     }
 
-    fn options(&self) -> Vec<ConfigOption> {
-        options_with_mode(&lock(&self.state))
+    async fn options(&self) -> Vec<ConfigOption> {
+        self.agent.connection.session(SessionCommand::Options).await
+    }
+
+    async fn report(&self, update: SessionUpdate) {
+        self.agent
+            .connection
+            .session(|reply| SessionCommand::Report(Box::new(update), reply))
+            .await;
     }
 
     async fn set_option(&self, id: &str, value: &OptionValue) -> Result<()> {
         if id == LEGACY_MODE {
             if let OptionValue::Select(mode) = value {
-                let active = lock(&self.state)
+                let active = self
+                    .snapshot()
+                    .await
                     .modes
                     .as_ref()
                     .is_some_and(|modes| modes.current_mode_id.0.as_ref() == mode.as_str());
@@ -179,8 +186,9 @@ impl Session {
             }
             return Ok(());
         }
-        let unchanged = lock(&self.state)
-            .options
+        let unchanged = self
+            .options()
+            .await
             .iter()
             .find(|option| option.id == id)
             .is_none_or(|option| option.value == *value || !option.accepts(value));
@@ -188,11 +196,10 @@ impl Session {
             return Ok(());
         }
         let response = self.agent.set_option(&self.id, id, value).await?;
-        let mut state = lock(&self.state);
-        set_options(&mut state, response.config_options);
-        state.dirty = true;
-        drop(state);
-        self.changes.send_replace(());
+        self.report(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+            response.config_options,
+        )))
+        .await;
         Ok(())
     }
 
@@ -204,12 +211,12 @@ impl Session {
         value: &str,
     ) -> Result<String> {
         let wanted = OptionValue::Select(value.to_owned());
-        let id = find(&self.options())
+        let id = find(&self.options().await)
             .filter(|option| option.accepts(&wanted))
             .map(|option| option.id.clone())
             .ok_or_else(|| Error::Unavailable(format!("{label} {value:?}")))?;
         self.set_option(&id, &wanted).await?;
-        let options = self.options();
+        let options = self.options().await;
         match find(&options) {
             Some(applied) if applied.value == wanted => Ok(applied.id.clone()),
             _ => Err(Error::Selection(format!(

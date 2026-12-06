@@ -130,7 +130,9 @@ impl Workspace {
                 desired: session.desired,
             });
         }
-        if slot.current.as_ref().is_some_and(Session::has_idle_updates) {
+        if let Some(session) = &slot.current
+            && session.has_idle_updates().await
+        {
             return Err(Error::unavailable(
                 "ACP output must settle before reopening the session",
             ));
@@ -257,7 +259,7 @@ impl Workspace {
         session: &Session,
         desired: &Desired,
     ) -> Result<(), Error> {
-        let snapshot = session.snapshot();
+        let snapshot = session.snapshot().await;
         let harness = harness.to_owned();
         let desired = desired.clone();
         let ws = Arc::clone(self);
@@ -300,7 +302,7 @@ impl Workspace {
         let Some(session) = slot.current.as_ref() else {
             return Ok(());
         };
-        let snapshot = session.snapshot();
+        let snapshot = session.snapshot().await;
         let ws = Arc::clone(self);
         self.db
             .write(move |tx| {

@@ -4,27 +4,22 @@ mod configure;
 mod drive;
 mod state;
 
-use std::{
-    fmt,
-    sync::{Arc, Mutex},
-};
+use std::fmt;
 
 pub use drive::{FinalOutput, Finished, Follow, Outcome, Prompt, stop_reason_name};
-pub use state::{SessionSink, SessionSnapshot, is_replay_agent_update};
-use state::{State, UpdateReceiver, lock, update_sink};
+pub use state::{SessionCommand, SessionSink, SessionSnapshot, is_replay_agent_update};
 use tokio::sync::watch;
 
 use crate::{
-    Client, ClientEvents, HarnessConfig, Harnesses, OpenSession, SessionSetup, error::Result,
-    lifecycle::SessionOrigin, schema::ContentBlock,
+    Client, ClientEvents, HarnessConfig, Harnesses, OpenSession, SessionSetup, UpdateSink,
+    error::Result, lifecycle::SessionOrigin, schema::ContentBlock,
 };
 
 /// A thread's open ACP session. Dropping it stops the harness.
 pub struct Session {
     agent: Client,
-    state: Arc<Mutex<State>>,
-    changes: Arc<watch::Sender<()>>,
-    idle: UpdateReceiver,
+    changes: watch::Receiver<()>,
+    updates: watch::Receiver<()>,
     id: String,
     config: HarnessConfig,
     origin: SessionOrigin,
@@ -56,14 +51,14 @@ impl Session {
         env: &[(String, String)],
         events: ClientEvents,
     ) -> Result<Self> {
-        let state = Arc::new(Mutex::new(State::default()));
-        let changes = Arc::new(watch::channel(()).0);
+        let (changes, subscriptions) = watch::channel(());
+        let (updates, ready) = watch::channel(());
         let agent = Client::start_with_env(
             harnesses,
             config,
             &setup.cwd,
             env,
-            update_sink(&state, &changes),
+            UpdateSink::Session(Box::new(SessionSink::new(changes, updates))),
             events,
         )
         .await?;
@@ -96,22 +91,46 @@ impl Session {
             }
         };
         let session_id = opened.id.0.to_string();
-        let idle = lock(&state).bind(&session_id, opened.modes, opened.options);
+        let origin = opened.origin;
+        agent
+            .connection
+            .session(|reply| {
+                SessionCommand::Bind(Box::new(opened), agent.capabilities().image, reply)
+            })
+            .await;
         // A restored session already saw them in its history.
-        let instructions =
-            instructions.filter(|_| !matches!(opened.origin, SessionOrigin::Restored));
+        let instructions = instructions.filter(|_| !matches!(origin, SessionOrigin::Restored));
         Ok(Self {
             agent,
-            state,
-            changes,
-            idle,
+            changes: subscriptions,
+            updates: ready,
             id: session_id,
             config: config.clone(),
-            origin: opened.origin,
+            origin,
             prompted: false,
             instructions,
             broken: false,
         })
+    }
+
+    pub async fn snapshot(&self) -> SessionSnapshot {
+        self.agent
+            .connection
+            .session(SessionCommand::Snapshot)
+            .await
+    }
+
+    /// Signals session-level changes and queued idle transcript content.
+    #[must_use]
+    pub fn watch(&self) -> watch::Receiver<()> {
+        let mut changes = self.changes.clone();
+        changes.borrow_and_update();
+        changes
+    }
+
+    /// Whether unsolicited transcript updates are buffered.
+    pub async fn has_idle_updates(&self) -> bool {
+        self.agent.connection.session(SessionCommand::HasIdle).await
     }
 
     /// Whether stopping the harness now loses nothing: the harness can

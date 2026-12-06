@@ -102,6 +102,3 @@ These are the known gaps, roughly in the order they should close.
 - **Branch changes are not journaled.** Projections read a checkout's branch from Git, so
   snapshots are right, but a `git switch` alone does not notify clients until another change
   touches the thread. The git watcher should commit the branch it observes (rule 5).
-- **viz-acp's session state behind a mutex.** The ACP session's state, terminals, and pending
-  tables are shared between the connection reader and callers. The session becomes one task
-  owning its state, with callers sending it commands (rule 2).

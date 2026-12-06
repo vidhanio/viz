@@ -3,30 +3,31 @@
 mod terminals;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque, hash_map::Entry},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
 };
 
 use agent_client_protocol::{Error, JsonRpcResponse as _};
 use serde_json::Value;
-use tokio::{process::Command, sync::watch};
+use tokio::{
+    process::Command,
+    sync::{mpsc, watch},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use self::terminals::{
-    Completion, Output, Terminal, TerminalHistory, run_terminal, terminal_snapshot,
-};
+use self::terminals::{Event, Output, run_terminal};
 use crate::{
     process::{ExitWatcher, ProcessGroup, runtime_env},
     schema::{
         AgentRequest, CreateTerminalRequest, CreateTerminalResponse, KillTerminalResponse,
-        ReleaseTerminalResponse, SessionId, TerminalId, TerminalOutputResponse,
+        ReleaseTerminalResponse, SessionId, TerminalExitStatus, TerminalId, TerminalOutputResponse,
         WaitForTerminalExitResponse,
     },
 };
 
+const TERMINAL_HISTORY: usize = 16;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const OUTPUT_DEFAULT: u64 = 64 * 1024;
 
@@ -45,10 +46,41 @@ pub struct Host {
     cwd: PathBuf,
     root: Option<PathBuf>,
     exits: ExitWatcher,
-    terminals: Mutex<HashMap<TerminalId, Terminal>>,
-    history: Arc<TerminalHistory>,
+    terminals: HashMap<TerminalId, Terminal>,
+    recent: VecDeque<(SessionId, TerminalId, TerminalOutputResponse)>,
+    events: mpsc::Sender<(TerminalId, Event)>,
+    receiver: mpsc::Receiver<(TerminalId, Event)>,
     shutdown: CancellationToken,
     processes: TaskTracker,
+}
+
+struct Terminal {
+    session: SessionId,
+    output: Output,
+    state: TerminalState,
+}
+
+enum TerminalState {
+    Running {
+        // A released terminal keeps receiving output through process exit.
+        released: bool,
+        status: watch::Sender<Option<TerminalExitStatus>>,
+        cancel: CancellationToken,
+    },
+    Exited(Option<TerminalExitStatus>),
+}
+
+impl Terminal {
+    fn visible_to(&self, session: &SessionId) -> bool {
+        &self.session == session
+            && !matches!(self.state, TerminalState::Running { released: true, .. })
+    }
+
+    fn cancel(&self) {
+        if let TerminalState::Running { cancel, .. } = &self.state {
+            cancel.cancel();
+        }
+    }
 }
 
 impl Host {
@@ -74,21 +106,22 @@ impl Host {
         } else {
             None
         };
+        let (events, receiver) = mpsc::channel(32);
         Ok(Self {
             access,
             cwd: cwd.to_owned(),
             root,
             exits,
-            terminals: Mutex::default(),
+            terminals: HashMap::new(),
             shutdown: CancellationToken::new(),
             processes: TaskTracker::new(),
-            history: Arc::new(TerminalHistory {
-                recent: Mutex::default(),
-            }),
+            recent: VecDeque::new(),
+            events,
+            receiver,
         })
     }
 
-    pub async fn handle(&self, request: &AgentRequest, method: &str) -> Result<Value, Error> {
+    pub async fn handle(&mut self, request: &AgentRequest, method: &str) -> Result<Value, Error> {
         match request {
             AgentRequest::CreateTerminalRequest(request)
                 if self.access == TerminalAccess::Local =>
@@ -99,42 +132,65 @@ impl Host {
                 .output(&request.session_id, &request.terminal_id)
                 .ok_or_else(unknown_terminal)?
                 .into_json(method),
-            AgentRequest::WaitForTerminalExitRequest(request) => {
-                let mut status =
-                    self.terminal(&request.session_id, &request.terminal_id, |terminal| {
-                        terminal.status.clone()
-                    })?;
-                let status = status
-                    .wait_for(Option::is_some)
-                    .await
-                    .map_err(Error::into_internal_error)?
-                    .clone();
-                WaitForTerminalExitResponse::new(status.ok_or_else(unknown_terminal)?)
-                    .into_json(method)
-            }
             AgentRequest::KillTerminalRequest(request) => {
-                self.terminal(&request.session_id, &request.terminal_id, |terminal| {
-                    terminal.cancel.cancel();
-                })?;
+                self.terminal(&request.session_id, &request.terminal_id)?
+                    .cancel();
                 KillTerminalResponse::new().into_json(method)
             }
             AgentRequest::ReleaseTerminalRequest(request) => {
-                let mut terminals = self.terminals.lock().expect("ACP terminals lock poisoned");
-                let terminal = terminals
-                    .get(&request.terminal_id)
-                    .ok_or_else(unknown_terminal)?;
-                if terminal.session != request.session_id {
+                let Entry::Occupied(mut entry) = self.terminals.entry(request.terminal_id.clone())
+                else {
+                    return Err(unknown_terminal());
+                };
+                if !entry.get().visible_to(&request.session_id) {
                     return Err(unknown_terminal());
                 }
-                terminals.remove(&request.terminal_id);
-                drop(terminals);
+                match &mut entry.get_mut().state {
+                    TerminalState::Running {
+                        released, cancel, ..
+                    } => {
+                        *released = true;
+                        cancel.cancel();
+                    }
+                    TerminalState::Exited(_) => {
+                        entry.remove();
+                    }
+                }
                 ReleaseTerminalResponse::new().into_json(method)
             }
             _ => Err(Error::method_not_found()),
         }
     }
 
-    async fn create(&self, request: CreateTerminalRequest) -> Result<TerminalId, Error> {
+    pub fn wait_for_exit(
+        &self,
+        session: &SessionId,
+        id: &TerminalId,
+    ) -> impl Future<Output = Result<WaitForTerminalExitResponse, Error>> + use<> {
+        let terminal = self
+            .terminal(session, id)
+            .map(|terminal| match &terminal.state {
+                TerminalState::Running { status, .. } => (Some(status.subscribe()), None),
+                TerminalState::Exited(exit) => (None, exit.clone()),
+            });
+        async move {
+            let (status, exit) = terminal?;
+            let exit = if let Some(mut status) = status {
+                status
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(Error::into_internal_error)?
+                    .clone()
+            } else {
+                exit
+            };
+            Ok(WaitForTerminalExitResponse::new(exit.ok_or_else(|| {
+                Error::internal_error().data("terminal wait failed")
+            })?))
+        }
+    }
+
+    async fn create(&mut self, request: CreateTerminalRequest) -> Result<TerminalId, Error> {
         let requested = match request.cwd.as_deref() {
             Some(path) if path.is_absolute() => std::borrow::Cow::Borrowed(path),
             Some(path) => std::borrow::Cow::Owned(self.cwd.join(path)),
@@ -172,61 +228,41 @@ impl Host {
             .unwrap_or(OUTPUT_LIMIT)
             .min(OUTPUT_LIMIT);
         let cancel = self.shutdown.child_token();
-        let output = Arc::new(Mutex::new(Output {
-            limit,
-            bytes: Vec::new(),
-            truncated: false,
-        }));
-        let (status_sender, status) = watch::channel(None);
         let id = TerminalId::new(Uuid::new_v4().simple().to_string());
-        let session = request.session_id;
         let terminal = Terminal {
-            session: session.clone(),
-            output: Arc::clone(&output),
-            status,
-            cancel: cancel.clone(),
+            session: request.session_id,
+            output: Output::new(limit),
+            state: TerminalState::Running {
+                released: false,
+                status: watch::channel(None).0,
+                cancel: cancel.clone(),
+            },
         };
-        self.terminals
-            .lock()
-            .expect("ACP terminals lock poisoned")
-            .insert(id.clone(), terminal);
+        self.terminals.insert(id.clone(), terminal);
         self.processes.spawn(run_terminal(
             child,
             group,
-            output,
-            status_sender,
+            self.events.clone(),
+            id.clone(),
             cancel,
-            Completion {
-                history: Arc::clone(&self.history),
-                session,
-                id: id.clone(),
-            },
         ));
         Ok(id)
     }
 
-    fn terminal<T>(
-        &self,
-        session: &SessionId,
-        id: &TerminalId,
-        use_terminal: impl FnOnce(&Terminal) -> T,
-    ) -> Result<T, Error> {
-        let terminals = self.terminals.lock().expect("ACP terminals lock poisoned");
-        let terminal = terminals
+    fn terminal(&self, session: &SessionId, id: &TerminalId) -> Result<&Terminal, Error> {
+        self.terminals
             .get(id)
-            .filter(|terminal| &terminal.session == session)
-            .ok_or_else(unknown_terminal)?;
-        let value = use_terminal(terminal);
-        drop(terminals);
-        Ok(value)
+            .filter(|terminal| terminal.visible_to(session))
+            .ok_or_else(unknown_terminal)
     }
 
     fn output(&self, session: &SessionId, id: &TerminalId) -> Option<TerminalOutputResponse> {
-        self.terminal(session, id, |terminal| {
-            let status = terminal.status.borrow().clone();
-            terminal_snapshot(&terminal.output, status)
-        })
-        .ok()
+        let terminal = self.terminal(session, id).ok()?;
+        let exit = match &terminal.state {
+            TerminalState::Running { .. } => None,
+            TerminalState::Exited(exit) => exit.clone(),
+        };
+        Some(terminal.output.snapshot(exit))
     }
 
     pub fn tool_output(
@@ -235,36 +271,87 @@ impl Host {
         id: &TerminalId,
     ) -> Option<TerminalOutputResponse> {
         self.output(session, id).or_else(|| {
-            let recent = self
-                .history
-                .recent
-                .lock()
-                .expect("ACP terminal history lock poisoned");
-            recent
+            self.recent
                 .iter()
                 .find(|(owner, terminal, _)| owner == session && terminal == id)
                 .map(|(_, _, output)| output.clone())
         })
     }
 
-    pub fn shutdown(&self) {
-        self.shutdown.cancel();
+    pub async fn update(&mut self) {
+        let (id, event) = self
+            .receiver
+            .recv()
+            .await
+            .expect("host owns a terminal sender");
+        self.apply(&id, event);
     }
 
-    pub async fn wait(&self) {
+    /// Makes already-delivered pipe events visible to a terminal query or
+    /// transcript batch. Bound the work even while the terminal keeps writing.
+    pub fn flush(&mut self) {
+        for _ in 0..self.receiver.len() {
+            let (id, event) = self
+                .receiver
+                .try_recv()
+                .expect("terminal event has one consumer");
+            self.apply(&id, event);
+        }
+    }
+
+    pub fn close_events(&mut self) {
+        self.receiver.close();
+    }
+
+    fn apply(&mut self, id: &TerminalId, event: Event) {
+        let terminal = self
+            .terminals
+            .get_mut(id)
+            .expect("terminal retained through exit");
+        match event {
+            Event::Output(bytes) => terminal.output.push(&bytes),
+            Event::Exit(exit) => {
+                let TerminalState::Running {
+                    released, status, ..
+                } = std::mem::replace(&mut terminal.state, TerminalState::Exited(exit.clone()))
+                else {
+                    unreachable!("each terminal sends one exit event");
+                };
+                if let Some(exit) = exit {
+                    let output = terminal.output.snapshot(Some(exit.clone()));
+                    self.recent
+                        .push_back((terminal.session.clone(), id.clone(), output));
+                    if self.recent.len() > TERMINAL_HISTORY {
+                        self.recent.pop_front();
+                    }
+                    status.send_replace(Some(exit));
+                }
+                if released {
+                    self.terminals.remove(id);
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(&mut self) {
+        self.shutdown.cancel();
         self.processes.close();
-        self.processes.wait().await;
+        let processes = self.processes.clone();
+        loop {
+            tokio::select! {
+                biased;
+                (id, event) = async { self.receiver.recv().await.expect("host owns a terminal sender") } => {
+                    self.apply(&id, event);
+                }
+                () = processes.wait() => break,
+            }
+        }
     }
 
     pub fn cancel_session(&self, session: &str) {
-        for terminal in self
-            .terminals
-            .lock()
-            .expect("ACP terminals lock poisoned")
-            .values()
-        {
+        for terminal in self.terminals.values() {
             if terminal.session.0.as_ref() == session {
-                terminal.cancel.cancel();
+                terminal.cancel();
             }
         }
     }

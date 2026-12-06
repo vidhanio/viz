@@ -42,7 +42,7 @@ impl Workspace {
         driver: &Arc<Driver>,
         session: &Session,
     ) -> Result<(), Error> {
-        if !session.has_idle_updates() || driver.lifetime.is_cancelled() {
+        if !session.has_idle_updates().await || driver.lifetime.is_cancelled() {
             return Ok(());
         }
         // The harness already produced this work, so admission must not drop

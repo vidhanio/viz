@@ -4,16 +4,15 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
-    sync::{Arc, Mutex, MutexGuard},
 };
 
 use agent_client_protocol::schema::MaybeUndefined;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{oneshot, watch};
 use viz_protocol::ConfigOption;
 
-use super::Session;
 use crate::{
-    ObservedUpdate, UpdateSink,
+    ObservedUpdate,
+    lifecycle::OpenedSession,
     options::{Desired, normalize, with_legacy_modes},
     schema::{
         AvailableCommand, AvailableCommandInput, ContentBlock, SessionConfigOption,
@@ -47,166 +46,29 @@ pub(super) const UPDATE_CAPACITY: usize = 256;
 const COALESCE_TEXT_BYTES: usize = 4096;
 const OPENING_BYTES: usize = 32 * 1024 * 1024;
 
-struct QueueState {
-    items: VecDeque<ObservedUpdate>,
-    senders: usize,
-    receiver_closed: bool,
-}
+#[derive(Default)]
+struct Queue(VecDeque<ObservedUpdate>);
 
-struct QueueInner {
-    state: Mutex<QueueState>,
-    not_empty: Notify,
-    not_full: Notify,
-}
-
-impl QueueInner {
-    fn lock(&self) -> MutexGuard<'_, QueueState> {
-        self.state.lock().expect("ACP update queue lock poisoned")
-    }
-}
-
-pub(super) struct UpdateSender {
-    inner: Arc<QueueInner>,
-}
-
-impl Clone for UpdateSender {
-    fn clone(&self) -> Self {
-        self.inner.lock().senders += 1;
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-impl Drop for UpdateSender {
-    fn drop(&mut self) {
-        let notify = {
-            let mut state = self.inner.lock();
-            state.senders -= 1;
-            state.senders == 0
-        };
-        if notify {
-            self.inner.not_empty.notify_waiters();
-        }
-    }
-}
-
-impl UpdateSender {
-    async fn send(&self, mut update: ObservedUpdate) {
-        loop {
-            let notified = self.inner.not_full.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match self.enqueue(update, false) {
-                None => return,
-                Some(pending) => update = pending,
-            }
-            notified.await;
-        }
-    }
-
-    /// Idle updates share stdout with control replies. The worker awaiting a
-    /// reply cannot drain this queue, so a full idle queue replaces its oldest
-    /// update after attempting to coalesce the new update into its tail.
-    fn send_idle(&self, update: ObservedUpdate) {
-        let _ = self.enqueue(update, true);
-    }
-
-    fn enqueue(&self, mut update: ObservedUpdate, replace_oldest: bool) -> Option<ObservedUpdate> {
-        let mut state = self.inner.lock();
-        if state.receiver_closed {
-            return None;
-        }
-        if let Some(last) = state.items.back_mut()
+impl Queue {
+    fn push(&mut self, mut update: ObservedUpdate) {
+        if let Some(last) = self.0.back_mut()
             && try_coalesce(last, &mut update)
         {
-            return None;
+            return;
         }
-        if state.items.len() == UPDATE_CAPACITY {
-            if !replace_oldest {
-                return Some(update);
-            }
-            state.items.pop_front();
+        if self.full() {
+            self.0.pop_front();
         }
-        state.items.push_back(update);
-        drop(state);
-        self.inner.not_empty.notify_one();
-        None
-    }
-}
-
-pub(super) struct UpdateReceiver {
-    inner: Arc<QueueInner>,
-}
-
-impl Drop for UpdateReceiver {
-    fn drop(&mut self) {
-        {
-            let mut state = self.inner.lock();
-            state.receiver_closed = true;
-            state.items.clear();
-        }
-        self.inner.not_full.notify_waiters();
-    }
-}
-
-impl UpdateReceiver {
-    pub(super) fn is_empty(&self) -> bool {
-        self.inner.lock().items.is_empty()
+        self.0.push_back(update);
     }
 
-    pub(super) fn drain(&self, into: &mut Vec<ObservedUpdate>) {
-        let drained = {
-            let mut state = self.inner.lock();
-            if state.items.is_empty() {
-                false
-            } else {
-                into.extend(state.items.drain(..));
-                true
-            }
-        };
-        if drained {
-            self.inner.not_full.notify_waiters();
-        }
+    fn full(&self) -> bool {
+        self.0.len() == UPDATE_CAPACITY
     }
 
-    pub(super) async fn recv(&self) -> Option<ObservedUpdate> {
-        loop {
-            let notified = self.inner.not_empty.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut state = self.inner.lock();
-                if let Some(item) = state.items.pop_front() {
-                    drop(state);
-                    self.inner.not_full.notify_one();
-                    return Some(item);
-                }
-                if state.senders == 0 {
-                    return None;
-                }
-            }
-            notified.await;
-        }
+    fn drain(&mut self) -> Vec<ObservedUpdate> {
+        self.0.drain(..).collect()
     }
-}
-
-pub(super) fn update_channel() -> (UpdateSender, UpdateReceiver) {
-    let inner = Arc::new(QueueInner {
-        state: Mutex::new(QueueState {
-            items: VecDeque::new(),
-            senders: 1,
-            receiver_closed: false,
-        }),
-        not_empty: Notify::new(),
-        not_full: Notify::new(),
-    });
-    (
-        UpdateSender {
-            inner: Arc::clone(&inner),
-        },
-        UpdateReceiver { inner },
-    )
 }
 
 fn try_coalesce(last: &mut ObservedUpdate, next: &mut ObservedUpdate) -> bool {
@@ -250,22 +112,180 @@ pub(super) struct State {
     session_id: Option<String>,
     opening: HashMap<String, Vec<SessionUpdate>>,
     opening_bytes: usize,
-    pub(super) options: Vec<ConfigOption>,
+    options: Vec<ConfigOption>,
     opened: Option<Desired>,
-    pub(super) modes: Option<SessionModeState>,
+    modes: Option<SessionModeState>,
     mode_update: Option<crate::schema::SessionModeId>,
     commands: Vec<Command>,
     usage: Option<UsageUpdate>,
-    pub(super) turn_usage: Option<UsageUpdate>,
-    pub(super) title: Option<String>,
+    turn_usage: Option<UsageUpdate>,
+    title: Option<String>,
     /// Session-level state changed since the running turn last published.
-    pub(super) dirty: bool,
-    pub(super) turn: Option<UpdateSender>,
-    /// Installed after opening so session/load replay is discarded.
-    idle: Option<UpdateSender>,
+    dirty: bool,
+    prompting: bool,
+    prompt: Queue,
+    idle: Queue,
     /// Tool calls whose last report left them pending or in progress. A turn
     /// can report on a call an earlier turn opened.
     open_tools: HashSet<String>,
+}
+
+pub enum SessionCommand {
+    Bind(Box<OpenedSession>, bool, oneshot::Sender<()>),
+    Snapshot(oneshot::Sender<SessionSnapshot>),
+    Options(oneshot::Sender<Vec<ConfigOption>>),
+    HasIdle(oneshot::Sender<bool>),
+    Begin(
+        QueueKind,
+        oneshot::Sender<(Vec<ObservedUpdate>, Option<u64>)>,
+    ),
+    Drain(QueueKind, oneshot::Sender<Vec<ObservedUpdate>>),
+    EndPrompt(oneshot::Sender<Option<UsageUpdate>>),
+    Report(Box<SessionUpdate>, oneshot::Sender<()>),
+    Prepare(
+        Box<super::drive::Batch>,
+        oneshot::Sender<super::drive::Batch>,
+    ),
+}
+
+#[derive(Clone, Copy)]
+pub enum QueueKind {
+    Idle,
+    Prompt,
+}
+
+pub struct SessionSink {
+    state: State,
+    images: bool,
+    changes: watch::Sender<()>,
+    updates: watch::Sender<()>,
+}
+
+impl SessionSink {
+    pub fn new(changes: watch::Sender<()>, updates: watch::Sender<()>) -> Self {
+        Self {
+            state: State::default(),
+            images: false,
+            changes,
+            updates,
+        }
+    }
+
+    pub fn command(&mut self, command: SessionCommand, host: &crate::local_io::Host) {
+        let state = &mut self.state;
+        match command {
+            SessionCommand::Bind(opened, images, reply) => {
+                state.bind(*opened);
+                self.images = images;
+                let _ = reply.send(());
+            }
+            SessionCommand::Snapshot(reply) => {
+                let _ = reply.send(state.snapshot(self.images));
+            }
+            SessionCommand::Options(reply) => {
+                let _ = reply.send(state.options());
+            }
+            SessionCommand::HasIdle(reply) => {
+                let _ = reply.send(!state.idle.0.is_empty());
+            }
+            SessionCommand::Begin(kind, reply) => {
+                if matches!(kind, QueueKind::Prompt) {
+                    state.prompting = true;
+                    state.turn_usage = None;
+                }
+                let _ = reply.send((
+                    state.idle.drain(),
+                    state.usage.as_ref().map(|usage| usage.used),
+                ));
+            }
+            SessionCommand::Drain(kind, reply) => {
+                let _ = reply.send(match kind {
+                    QueueKind::Idle => state.idle.drain(),
+                    QueueKind::Prompt => state.prompt.drain(),
+                });
+            }
+            SessionCommand::EndPrompt(reply) => {
+                state.prompting = false;
+                let _ = reply.send(state.turn_usage.take());
+            }
+            SessionCommand::Report(report, reply) => {
+                state.apply_report(*report);
+                state.dirty = true;
+                self.changes.send_replace(());
+                let _ = reply.send(());
+            }
+            SessionCommand::Prepare(batch, reply) => {
+                let mut batch = *batch;
+                state.prepare(&mut batch, host);
+                batch.snapshot = mem::take(&mut state.dirty).then(|| state.snapshot(self.images));
+                let _ = reply.send(batch);
+            }
+        }
+    }
+
+    pub const fn prompt_boundary(&mut self) {
+        self.state.prompting = false;
+    }
+
+    pub fn can_read(&self) -> bool {
+        !self.state.prompting || !self.state.prompt.full()
+    }
+
+    pub fn deliver(
+        &mut self,
+        notification: SessionNotification,
+        observed_at: i64,
+        frame_bytes: usize,
+    ) -> bool {
+        let state = &mut self.state;
+        let (report, delivery) = classify(&notification.update);
+        match &state.session_id {
+            Some(id) if id.as_str() != notification.session_id.0.as_ref() => return true,
+            None => {
+                if report {
+                    state.opening_bytes += frame_bytes;
+                    if state.opening_bytes > OPENING_BYTES {
+                        return false;
+                    }
+                    state
+                        .opening
+                        .entry(notification.session_id.0.to_string())
+                        .or_default()
+                        .push(notification.update);
+                }
+                return true;
+            }
+            Some(_) => {}
+        }
+        if report {
+            state.dirty |= state.apply_report(notification.update.clone());
+        }
+        let mut signal = state.dirty && report;
+        let queue = match (delivery, state.prompting) {
+            (TurnDelivery::ActiveOrIdle | TurnDelivery::ActiveTurnOnly, true) => {
+                Some(&mut state.prompt)
+            }
+            (TurnDelivery::ActiveOrIdle, false) => {
+                signal = true;
+                Some(&mut state.idle)
+            }
+            _ => None,
+        };
+        if let Some(queue) = queue {
+            let was_empty = queue.0.is_empty();
+            queue.push(ObservedUpdate {
+                update: notification.update,
+                observed_at,
+            });
+            if was_empty {
+                self.updates.send_replace(());
+            }
+        }
+        if signal {
+            self.changes.send_replace(());
+        }
+        true
+    }
 }
 
 impl State {
@@ -281,179 +301,45 @@ impl State {
         self.open_tools.contains(id)
     }
 
-    pub(super) fn bind(
-        &mut self,
-        session_id: &str,
-        modes: Option<SessionModeState>,
-        options: Option<Vec<SessionConfigOption>>,
-    ) -> UpdateReceiver {
-        self.session_id = Some(session_id.to_owned());
-        self.opening_bytes = 0;
-        let mut opening = mem::take(&mut self.opening);
-        if let Some(updates) = opening.remove(session_id) {
+    pub(super) fn session_id(&self) -> &str {
+        self.session_id.as_deref().expect("bound ACP session")
+    }
+
+    fn bind(&mut self, opened: OpenedSession) {
+        let session_id = opened.id.0.to_string();
+        if let Some(updates) = mem::take(&mut self.opening).remove(&session_id) {
             for update in updates {
-                let _ = self.apply_report(update);
+                self.apply_report(update);
             }
         }
-        let (sender, idle) = update_channel();
-        self.idle = Some(sender);
-        if let Some(mut modes) = modes {
+        self.session_id = Some(session_id);
+        if let Some(mut modes) = opened.modes {
             if let Some(current_id) = self.mode_update.take() {
                 modes.current_mode_id = current_id;
             }
             self.modes = Some(modes);
         }
-        if let Some(options) = options {
+        if let Some(options) = opened.options {
             set_options(self, options);
         }
-        idle
     }
-}
 
-impl Session {
-    #[must_use]
-    pub fn snapshot(&self) -> SessionSnapshot {
-        let state = lock(&self.state);
+    fn options(&self) -> Vec<ConfigOption> {
+        with_legacy_modes(self.options.clone(), self.modes.as_ref())
+    }
+
+    fn snapshot(&self, images: bool) -> SessionSnapshot {
         SessionSnapshot {
-            session_id: self.id.clone(),
-            options: options_with_mode(&state),
-            commands: state.commands.clone(),
-            modes: state.modes.clone(),
-            images: self.agent.capabilities().image,
-            usage: state.usage.clone(),
-            title: state.title.clone(),
-            opened: state.opened.clone().unwrap_or_default(),
+            session_id: self.session_id().to_owned(),
+            options: self.options(),
+            commands: self.commands.clone(),
+            modes: self.modes.clone(),
+            images,
+            usage: self.usage.clone(),
+            title: self.title.clone(),
+            opened: self.opened.clone().unwrap_or_default(),
         }
     }
-
-    /// Signals session-level changes and queued idle transcript content.
-    #[must_use]
-    pub fn watch(&self) -> watch::Receiver<()> {
-        self.changes.subscribe()
-    }
-
-    /// Whether unsolicited transcript updates are buffered.
-    #[must_use]
-    pub fn has_idle_updates(&self) -> bool {
-        !self.idle.is_empty()
-    }
-
-    #[must_use]
-    pub fn idle_updates(&self) -> Vec<ObservedUpdate> {
-        let mut updates = Vec::new();
-        self.idle.drain(&mut updates);
-        updates
-    }
-
-    pub async fn next_idle_update(&self) -> Option<ObservedUpdate> {
-        tokio::select! {
-            biased;
-            update = self.idle.recv() => update,
-            _ = self.agent.closed() => None,
-        }
-    }
-
-    /// Latest reported context-window usage (`used` tokens) for seeding
-    /// compaction deltas at turn start.
-    #[must_use]
-    pub fn latest_usage(&self) -> Option<u64> {
-        lock(&self.state).usage.as_ref().map(|usage| usage.used)
-    }
-
-    /// The snapshot for a publish: `Some` when session state changed since the
-    /// last one.
-    #[must_use]
-    pub fn take_snapshot(&self) -> Option<SessionSnapshot> {
-        let dirty = mem::take(&mut lock(&self.state).dirty);
-        dirty.then(|| self.snapshot())
-    }
-}
-
-pub struct SessionSink {
-    state: Arc<Mutex<State>>,
-    changes: Arc<watch::Sender<()>>,
-}
-
-impl SessionSink {
-    pub(crate) async fn deliver(
-        &self,
-        notification: SessionNotification,
-        observed_at: i64,
-        frame_bytes: usize,
-    ) -> bool {
-        let (target, signal) = {
-            let mut state = lock(&self.state);
-            let (report, delivery) = classify(&notification.update);
-            match &state.session_id {
-                Some(id) if id.as_str() != notification.session_id.0.as_ref() => return true,
-                None => {
-                    if report {
-                        state.opening_bytes += frame_bytes;
-                        if state.opening_bytes > OPENING_BYTES {
-                            return false;
-                        }
-                        state
-                            .opening
-                            .entry(notification.session_id.0.to_string())
-                            .or_default()
-                            .push(notification.update);
-                    }
-                    return true;
-                }
-                Some(_) => {}
-            }
-            if report {
-                state.dirty |= state.apply_report(notification.update.clone());
-            }
-            let mut signal = state.dirty && report;
-            let mut target = None;
-            match delivery {
-                TurnDelivery::None => {}
-                TurnDelivery::ActiveTurnOnly => {
-                    if let Some(turn) = &state.turn {
-                        target = Some((
-                            turn.clone(),
-                            ObservedUpdate {
-                                update: notification.update,
-                                observed_at,
-                            },
-                        ));
-                    }
-                }
-                TurnDelivery::ActiveOrIdle => {
-                    let update = ObservedUpdate {
-                        update: notification.update,
-                        observed_at,
-                    };
-                    if let Some(turn) = &state.turn {
-                        target = Some((turn.clone(), update));
-                    } else if let Some(idle) = &state.idle {
-                        idle.send_idle(update);
-                        signal = true;
-                    }
-                }
-            }
-            drop(state);
-            (target, signal)
-        };
-        if signal {
-            self.changes.send_replace(());
-        }
-        if let Some((sender, update)) = target {
-            sender.send(update).await;
-        }
-        true
-    }
-}
-
-pub(super) fn update_sink(
-    state: &Arc<Mutex<State>>,
-    changes: &Arc<watch::Sender<()>>,
-) -> UpdateSink {
-    UpdateSink::Session(SessionSink {
-        state: Arc::clone(state),
-        changes: Arc::clone(changes),
-    })
 }
 
 /// How an ACP session notification routes into turn transcripts.
@@ -515,7 +401,7 @@ impl State {
                 }
             }
             SessionUpdate::UsageUpdate(update) => {
-                if self.turn.is_some() {
+                if self.prompting {
                     self.turn_usage = Some(update.clone());
                 }
                 self.usage = Some(update);
@@ -534,11 +420,7 @@ fn patch<T>(value: &mut Option<T>, update: MaybeUndefined<T>) {
     }
 }
 
-pub(super) fn options_with_mode(state: &State) -> Vec<ConfigOption> {
-    with_legacy_modes(state.options.clone(), state.modes.as_ref())
-}
-
-pub(super) fn set_options(state: &mut State, options: Vec<SessionConfigOption>) {
+fn set_options(state: &mut State, options: Vec<SessionConfigOption>) {
     let options = normalize(options);
     state.opened.get_or_insert_with(|| {
         options
@@ -573,8 +455,4 @@ fn command(command: AvailableCommand) -> Command {
         description: command.description,
         hint,
     }
-}
-
-pub(super) fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().expect("ACP session state lock poisoned")
 }

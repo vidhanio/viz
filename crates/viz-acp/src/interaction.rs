@@ -2,13 +2,15 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    future::Future,
+    pin::Pin,
 };
 
 use agent_client_protocol::{
     Error, JsonRpcMessage, JsonRpcResponse, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams,
     RawJsonRpcRequest,
 };
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -18,13 +20,12 @@ use crate::{
     local_io::{Host, TerminalAccess},
     schema::{
         AgentRequest, BooleanConfigOptionCapabilities, ClientCapabilities,
-        ClientSessionCapabilities, CompactionCapabilities, CreateElicitationRequest,
-        CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
-        ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
-        ElicitationMode, ElicitationScope, PermissionOptionId, PermissionOptionKind,
-        PlanCapabilities, RequestPermissionOutcome, RequestPermissionRequest,
-        RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOptionsCapabilities,
-        SessionId,
+        ClientSessionCapabilities, CompactionCapabilities, CreateElicitationResponse,
+        ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
+        ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
+        PermissionOptionId, PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+        SessionConfigOptionsCapabilities, SessionId,
     },
 };
 
@@ -69,8 +70,8 @@ impl ClientEvents {
 
 pub struct Incoming {
     events: ClientEvents,
-    pub host: Host,
-    pending: Mutex<HashMap<RawJsonRpcId, Pending>>,
+    pending: HashMap<RawJsonRpcId, Pending>,
+    replies: FuturesUnordered<Reply>,
 }
 
 struct Pending {
@@ -78,64 +79,114 @@ struct Pending {
     cancel: CancellationToken,
 }
 
+type Reply = Pin<Box<dyn Future<Output = (RawJsonRpcId, Result<Value, Error>)> + Send>>;
+
 impl Incoming {
-    pub fn new(events: ClientEvents, host: Host) -> Self {
+    pub fn new(events: ClientEvents) -> Self {
         Self {
             events,
-            host,
-            pending: Mutex::default(),
+            pending: HashMap::new(),
+            replies: FuturesUnordered::new(),
         }
     }
 
-    pub fn prepare(self: &Arc<Self>, request: RawJsonRpcRequest) -> Job {
-        let method = request.method;
-        let params = request
-            .params
-            .map_or(Value::Null, RawJsonRpcParams::into_value);
-        let work = Work::parse(&method, &params);
+    pub async fn dispatch(
+        &mut self,
+        host: &mut Host,
+        request: RawJsonRpcRequest,
+        limit: usize,
+    ) -> Option<RawJsonRpcMessage> {
+        let RawJsonRpcRequest {
+            id, method, params, ..
+        } = request;
+        if self.pending.len() == limit {
+            tracing::warn!(%method, "ACP incoming request concurrency limit reached");
+            return Some(RawJsonRpcMessage::response(
+                id,
+                Err(Error::internal_error().data("too many concurrent ACP requests")),
+            ));
+        }
+        if self.pending.contains_key(&id) {
+            return Some(RawJsonRpcMessage::response(
+                id,
+                Err(Error::invalid_request()),
+            ));
+        }
+        let params = params.map_or(Value::Null, RawJsonRpcParams::into_value);
+        let work = match Work::parse(&method, &params) {
+            Ok(work) => work,
+            Err(error) => return Some(RawJsonRpcMessage::response(id, Err(error))),
+        };
         let cancel = CancellationToken::new();
-        if let Ok(work) = &work {
-            let mut pending = self.pending.lock().expect("ACP incoming lock poisoned");
-            if pending.contains_key(&request.id) {
-                return Job {
-                    incoming: Arc::clone(self),
-                    id: request.id,
-                    method,
-                    work: Err(Error::invalid_request()),
-                    cancel,
-                    _guard: None,
-                };
+        let session = work.session();
+        match work {
+            Work::Permission(request) => {
+                let result = permission_response(auto_approve_option(&request)).into_json(&method);
+                Some(RawJsonRpcMessage::response(id, result))
             }
-            pending.insert(
-                request.id.clone(),
-                Pending {
-                    session: work.session(),
-                    cancel: cancel.clone(),
-                },
-            );
+            Work::Host(request) => {
+                host.flush();
+                if let AgentRequest::WaitForTerminalExitRequest(request) = *request {
+                    let wait = host.wait_for_exit(&request.session_id, &request.terminal_id);
+                    self.pending.insert(
+                        id.clone(),
+                        Pending {
+                            session,
+                            cancel: cancel.clone(),
+                        },
+                    );
+                    self.replies.push(Box::pin(async move {
+                        let result = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => Err(Error::request_cancelled()),
+                            result = wait => result.and_then(|reply| reply.into_json(&method)),
+                        };
+                        (id, result)
+                    }));
+                    None
+                } else {
+                    let result = host.handle(&request, &method).await;
+                    Some(RawJsonRpcMessage::response(id, result))
+                }
+            }
+            Work::Elicitation { body, .. } => {
+                let events = self.events.requests.clone();
+                self.pending.insert(
+                    id.clone(),
+                    Pending {
+                        session,
+                        cancel: cancel.clone(),
+                    },
+                );
+                self.replies.push(Box::pin(async move {
+                    let action = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => ElicitationAction::Cancel,
+                        answer = ask(events, body) => {
+                            answer.map_or(ElicitationAction::Cancel, elicitation_action)
+                        }
+                    };
+                    (
+                        id,
+                        CreateElicitationResponse::new(action).into_json(&method),
+                    )
+                }));
+                None
+            }
         }
-        let guard = work.is_ok().then(|| Registration {
-            incoming: Arc::clone(self),
-            id: request.id.clone(),
-        });
-        Job {
-            incoming: Arc::clone(self),
-            id: request.id,
-            method,
-            work,
-            cancel,
-            _guard: guard,
+    }
+
+    pub async fn answer(&mut self) -> RawJsonRpcMessage {
+        if self.replies.is_empty() {
+            return std::future::pending().await;
         }
+        let (id, result) = self.replies.next().await.expect("pending incoming replies");
+        self.pending.remove(&id);
+        RawJsonRpcMessage::response(id, result)
     }
 
     pub fn cancel_session(&self, session: &str) {
-        self.host.cancel_session(session);
-        for pending in self
-            .pending
-            .lock()
-            .expect("ACP incoming lock poisoned")
-            .values()
-        {
+        for pending in self.pending.values() {
             if pending
                 .session
                 .as_ref()
@@ -147,59 +198,23 @@ impl Incoming {
     }
 
     pub fn cancel_request(&self, id: &RawJsonRpcId) {
-        if let Some(pending) = self
-            .pending
-            .lock()
-            .expect("ACP incoming lock poisoned")
-            .get(id)
-        {
+        if let Some(pending) = self.pending.get(id) {
             pending.cancel.cancel();
         }
     }
-}
 
-pub struct Job {
-    incoming: Arc<Incoming>,
-    id: RawJsonRpcId,
-    method: Arc<str>,
-    work: Result<Work, Error>,
-    cancel: CancellationToken,
-    _guard: Option<Registration>,
-}
-
-impl Job {
-    pub async fn answer(self, closed: &CancellationToken) -> RawJsonRpcMessage {
-        let result = match self.work {
-            Ok(work) => tokio::select! {
-                biased;
-                () = closed.cancelled() => work.cancelled(&self.method),
-                () = self.cancel.cancelled() => work.cancelled(&self.method),
-                result = work.answer(&self.incoming, &self.method) => result,
-            },
-            Err(error) => Err(error),
-        };
-        RawJsonRpcMessage::response(self.id, result)
-    }
-}
-
-struct Registration {
-    incoming: Arc<Incoming>,
-    id: RawJsonRpcId,
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        self.incoming
-            .pending
-            .lock()
-            .expect("ACP incoming lock poisoned")
-            .remove(&self.id);
+    pub fn close(&mut self) {
+        self.replies.clear();
+        self.pending.clear();
     }
 }
 
 enum Work {
     Permission(Box<RequestPermissionRequest>),
-    Elicitation(Box<CreateElicitationRequest>),
+    Elicitation {
+        body: RequestBody,
+        session: Option<SessionId>,
+    },
     Host(Box<AgentRequest>),
 }
 
@@ -209,10 +224,23 @@ impl Work {
             AgentRequest::RequestPermissionRequest(request) => {
                 Ok(Self::Permission(Box::new(request)))
             }
-            AgentRequest::CreateElicitationRequest(request)
-                if matches!(request.mode, ElicitationMode::Form(_)) =>
-            {
-                Ok(Self::Elicitation(Box::new(request)))
+            AgentRequest::CreateElicitationRequest(request) => {
+                let ElicitationMode::Form(form) = request.mode else {
+                    return Err(Error::method_not_found());
+                };
+                let session = match form.scope {
+                    ElicitationScope::Session(scope) => Some(scope.session_id),
+                    _ => None,
+                };
+                let schema = serde_json::to_value(&form.requested_schema)
+                    .map_err(Error::into_internal_error)?;
+                Ok(Self::Elicitation {
+                    body: RequestBody::Question {
+                        message: request.message,
+                        schema,
+                    },
+                    session,
+                })
             }
             request @ (AgentRequest::CreateTerminalRequest(_)
             | AgentRequest::TerminalOutputRequest(_)
@@ -226,63 +254,19 @@ impl Work {
     fn session(&self) -> Option<SessionId> {
         match self {
             Self::Permission(request) => Some(request.session_id.clone()),
-            Self::Elicitation(request) => match &request.mode {
-                ElicitationMode::Form(form) => match &form.scope {
-                    ElicitationScope::Session(scope) => Some(scope.session_id.clone()),
-                    _ => None,
-                },
-                _ => None,
-            },
+            Self::Elicitation { session, .. } => session.clone(),
             Self::Host(request) => Some(host_session(request)?.clone()),
-        }
-    }
-
-    fn cancelled(&self, method: &str) -> Result<Value, Error> {
-        match self {
-            Self::Permission(_) => permission_response(None).into_json(method),
-            Self::Elicitation(_) => {
-                CreateElicitationResponse::new(ElicitationAction::Cancel).into_json(method)
-            }
-            Self::Host(_) => Err(Error::request_cancelled()),
-        }
-    }
-
-    async fn answer(&self, incoming: &Incoming, method: &str) -> Result<Value, Error> {
-        let events = &incoming.events;
-        match self {
-            Self::Permission(request) => {
-                let choice = auto_approve_option(request);
-                permission_response(choice).into_json(method)
-            }
-            Self::Elicitation(request) => {
-                let ElicitationMode::Form(form) = &request.mode else {
-                    return Err(Error::invalid_params());
-                };
-                let schema = serde_json::to_value(&form.requested_schema)
-                    .map_err(Error::into_internal_error)?;
-                let action = ask(events, |reply| ClientRequest {
-                    body: RequestBody::Question {
-                        message: request.message.clone(),
-                        schema,
-                    },
-                    reply,
-                })
-                .await
-                .map_or(ElicitationAction::Cancel, elicitation_action);
-                CreateElicitationResponse::new(action).into_json(method)
-            }
-            Self::Host(request) => incoming.host.handle(request, method).await,
         }
     }
 }
 
 async fn ask(
-    events: &ClientEvents,
-    request: impl FnOnce(oneshot::Sender<RequestAnswer>) -> ClientRequest,
+    sender: Option<mpsc::Sender<ClientRequest>>,
+    body: RequestBody,
 ) -> Option<RequestAnswer> {
-    let sender = events.requests.as_ref()?;
+    let sender = sender?;
     let (reply, answer) = oneshot::channel();
-    sender.send(request(reply)).await.ok()?;
+    sender.send(ClientRequest { body, reply }).await.ok()?;
     answer.await.ok()
 }
 
