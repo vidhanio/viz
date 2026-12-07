@@ -25,6 +25,13 @@ pub const MAX_LINE_BYTES: usize = (ATTACHMENT_TOTAL_BYTES.div_ceil(3) * 4) + 64 
 /// prompt; it is also the cap a save refuses to exceed.
 pub const ATTACHMENT_TOTAL_BYTES: usize = 20 * MIB;
 
+/// Maximum serialized bytes in one prompt (`MAX_MESSAGE_BYTES - 128 KiB`).
+///
+/// A prompt, and the transcript entry that records it, always fits in one
+/// ordinary message; steering input merged into a queued prompt is held to
+/// the same bound.
+pub const PROMPT_WIRE_BYTES: usize = MAX_MESSAGE_BYTES - 128 * KIB;
+
 /// Maximum serialized entry bytes returned in one transcript page
 /// (`MAX_MESSAGE_BYTES - 128 KiB`).
 ///

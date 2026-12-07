@@ -221,6 +221,22 @@ impl Prompt {
         self.refs.extend(other.refs.iter().cloned());
     }
 
+    /// This prompt with `other` appended, if both keep their meaning: every
+    /// reference of each still parses, in order, as the same link to the
+    /// same target. `None` when Markdown in this prompt would swallow some of
+    /// `other`'s references, as an unclosed code fence does.
+    #[must_use]
+    pub fn joined(&self, other: &Self) -> Option<Self> {
+        let mut joined = self.clone();
+        joined.append(other);
+        let expected = self.anchors().chain(other.anchors());
+        joined
+            .anchors()
+            .map(|anchor| (anchor.label, anchor.target.clone()))
+            .eq(expected.map(|anchor| (anchor.label, anchor.target.clone())))
+            .then_some(joined)
+    }
+
     /// What [`Prompt::append`] added to `base` to make this prompt, if this
     /// prompt is exactly `base` with another prompt appended.
     #[must_use]
@@ -303,6 +319,25 @@ mod tests {
             }
             prompt
         })
+    }
+
+    /// A fence left open by the first prompt would hide the second one's
+    /// reference, so the two do not join.
+    #[test]
+    fn an_open_fence_refuses_to_join() {
+        let first = Prompt::new("```\nfn main() {}");
+        let mut second = Prompt::new("see ");
+        let link = second.reference(
+            "a.rs",
+            PromptRef::File {
+                path: "a.rs".into(),
+                directory: false,
+            },
+        );
+        second.text.push_str(&link);
+        assert_eq!(first.joined(&second), None);
+        let closed = Prompt::new("```\nfn main() {}\n```");
+        assert!(closed.joined(&second).is_some());
     }
 
     proptest! {

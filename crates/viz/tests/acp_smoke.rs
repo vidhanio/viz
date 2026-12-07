@@ -3141,6 +3141,59 @@ async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &str) -
     result.context("stop-to-draft test timed out")?
 }
 
+/// Steering input merges into the queued prompt only if the merged prompt
+/// keeps every reference: a queued prompt ending in an open code fence would
+/// swallow the input's link, so that send is refused and the queued prompt
+/// is left as it was.
+#[tokio::test]
+async fn a_merge_that_would_hide_a_reference_is_refused() -> Result<()> {
+    use viz_client::protocol::PromptRef;
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let held = send(&client, thread, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let queued = send(&client, thread, "```\nfn main() {}").await?;
+        let mut linked = Prompt::new("see ");
+        let link = linked.reference(
+            "a.rs",
+            PromptRef::File {
+                path: "a.rs".into(),
+                directory: false,
+            },
+        );
+        linked.text.push_str(&link);
+        let refused = client
+            .request(&SendInput {
+                thread,
+                prompt: Some(linked),
+                request_id: None,
+            })
+            .await;
+        ensure!(refused.is_err(), "the merge was accepted: {refused:?}");
+        fs::write(&release, "")?;
+        let answer = wait_answer(&client, thread, queued).await?;
+        ensure!(
+            answer.contains("fn main() {}") && !answer.contains("a.rs"),
+            "the queued prompt changed: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("refused merge test timed out")?
+}
+
 /// A stop committed while the harness is still working wins the run. The
 /// response that arrives afterwards stays in the transcript as evidence, and
 /// the cancellation reaches the harness while that response is outstanding.

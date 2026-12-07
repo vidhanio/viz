@@ -249,8 +249,13 @@ pub(super) async fn enqueue_user_input(
         .await;
     };
     let id = RunId::from_stored(&row.id)?;
-    let mut merged: Prompt = super::from_json(&row.prompt)?;
-    merged.append(prompt);
+    let queued: Prompt = super::from_json(&row.prompt)?;
+    let merged = queued.joined(prompt).ok_or_else(|| {
+        Error::invalid(
+            "this input would change the queued prompt's references; send it after the queued prompt starts",
+        )
+    })?;
+    super::blobs::validate_prompt(db, &merged).await?;
     let prompt_json = super::json(&merged)?;
     let steers_key = steers.map(StoredId::stored);
     let request_namespace = request.map(RequestKey::namespace);
