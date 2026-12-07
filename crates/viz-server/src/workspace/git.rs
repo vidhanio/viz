@@ -16,7 +16,7 @@ use viz_protocol::{
     GitHunk, GitLineStats, GitStatus, ThreadId, limits,
 };
 
-use super::{Workspace, store, worktree};
+use super::{Workspace, projects, store, worktree};
 use crate::{
     error::Error,
     workspace::{StoredId, decisions::placement::Checkout},
@@ -180,7 +180,7 @@ impl Workspace {
             repo.changes(limits::GIT_DIFF_BYTES, &self.closing),
         )?;
         Ok(GitStatus {
-            checkout: store::path_text(checkout)?.to_owned(),
+            checkout: projects::path_text(checkout)?.to_owned(),
             branch,
             changes: wire_changes(changes),
         })

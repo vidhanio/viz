@@ -147,7 +147,13 @@
                 nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
                   pkgs.makeWrapper
                   pkgs.installShellFiles
+                  pkgs.sqlx-cli
                 ];
+                preBuild = ''
+                  export DATABASE_URL="sqlite:$TMPDIR/sqlx-build.sqlite3"
+                  sqlx database create
+                  sqlx migrate run --source crates/viz-server/migrations
+                '';
                 # Each registration calls back into `viz` at completion time, so
                 # ids come live from the server.
                 postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
@@ -201,6 +207,12 @@
               // {
                 cargoArtifacts = workspaceArtifacts;
                 cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.sqlx-cli ];
+                preBuild = ''
+                  export DATABASE_URL="sqlite:$TMPDIR/sqlx-build.sqlite3"
+                  sqlx database create
+                  sqlx migrate run --source crates/viz-server/migrations
+                '';
               }
             );
           };
@@ -225,6 +237,14 @@
             RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
+            shellHook = ''
+              export DATABASE_URL="sqlite:$PWD/target/sqlx-check.sqlite3"
+              if [ ! -f target/sqlx-check.sqlite3 ]; then
+                mkdir -p target
+                sqlx database create
+                sqlx migrate run --source crates/viz-server/migrations
+              fi
+            '';
           };
 
           treefmt = {

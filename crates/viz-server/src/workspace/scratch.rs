@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use sqlx::SqliteConnection;
 use tokio_util::sync::CancellationToken;
 
-use super::{OpenError, Workspace, canonical, store};
+use super::{OpenError, Workspace, canonical, projects, store};
 use crate::{error::Error, workspace::decisions::placement};
 
 /// A directory awaiting a thread row. Dropped attempts expire through GC.
@@ -60,7 +60,7 @@ impl Workspace {
         let path = self
             .scratch
             .join(placement::scratch_name(&date, title, &suffix[..8]));
-        let cwd = store::path_text(&path)?.to_owned();
+        let cwd = projects::path_text(&path)?.to_owned();
         let cwd = self
             .db
             .write(async move |tx| {

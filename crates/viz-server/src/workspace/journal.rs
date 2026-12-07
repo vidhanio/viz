@@ -14,7 +14,7 @@ use viz_protocol::{
     WorkspaceChange, limits,
 };
 
-use super::{Change, StoredId, delegations, drafts, store};
+use super::{Change, StoredId, delegations, drafts, projects, store};
 use crate::{config::HarnessConfig, error::Error};
 
 const MAX_ROWS: u64 = 8192;
@@ -245,10 +245,10 @@ impl Journal {
         let directory = match kind {
             "project" => {
                 let path = String::from_utf8(key.to_vec()).map_err(Error::corrupt)?;
-                Some(store::StoredProject::find(db, &path).await?.map_or(
+                Some(projects::StoredProject::find(db, &path).await?.map_or(
                     WorkspaceChange::ProjectRemoved { project: path },
                     |project| WorkspaceChange::ProjectUpsert {
-                        project: Box::new(super::project_wire::preview(project.into_project())),
+                        project: Box::new(super::projects::preview(project.into_project())),
                     },
                 ))
             }
@@ -348,13 +348,11 @@ impl Journal {
         &self,
         db: &mut SqliteConnection,
     ) -> Result<Vec<WorkspaceChange>, Error> {
-        let projects =
-            store::project_rows(db)
-                .await?
-                .into_iter()
-                .map(|row| WorkspaceChange::ProjectUpsert {
-                    project: Box::new(super::project_wire::preview(row)),
-                });
+        let projects = projects::project_rows(db).await?.into_iter().map(|row| {
+            WorkspaceChange::ProjectUpsert {
+                project: Box::new(super::projects::preview(row)),
+            }
+        });
         let threads = store::thread_rows(db, None, None)
             .await?
             .into_iter()

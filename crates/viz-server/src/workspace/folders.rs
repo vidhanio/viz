@@ -10,7 +10,7 @@ use viz_protocol::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 
 use super::{
     Workspace,
-    store::{self, StoredProject},
+    projects::{self, StoredProject},
 };
 use crate::error::Error;
 
@@ -48,7 +48,7 @@ impl Workspace {
         let canonical = tokio::fs::canonicalize(&directory)
             .await
             .unwrap_or(directory);
-        let path = store::path_text(&canonical)?.to_owned();
+        let path = projects::path_text(&canonical)?.to_owned();
         let mut response = FolderEntries {
             project: projects.contains(&path),
             path,
@@ -93,7 +93,7 @@ impl Workspace {
                 _ => continue,
             };
             let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
-            let text = store::path_text(&path)?.to_owned();
+            let text = projects::path_text(&path)?.to_owned();
             response.entries.push(FolderEntry {
                 project: projects.contains(&text),
                 git: error.is_none() && self.is_git(&path).await,

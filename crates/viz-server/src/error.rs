@@ -8,10 +8,11 @@ use viz_protocol::{RunId, ThreadId};
 use crate::workspace::{
     FileError,
     decisions::{
-        lifecycle, placement, projects, requests,
+        lifecycle, placement, requests,
         runs::{Busy, NotQueued},
         threads,
     },
+    projects,
 };
 
 #[derive(Debug, thiserror::Error)]

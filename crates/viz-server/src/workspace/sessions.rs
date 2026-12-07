@@ -14,7 +14,7 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, runs,
+    Workspace, projects, runs,
     store::{self, Binding, Configuration, Handoff, SavedSession, StoredThread},
 };
 use crate::{
@@ -240,7 +240,9 @@ impl Workspace {
             let prefs = self
                 .db
                 .read(async move |db| {
-                    Ok(store::StoredProject::require(db, &project).await?.settings)
+                    Ok(projects::StoredProject::require(db, &project)
+                        .await?
+                        .settings)
                 })
                 .await?;
             setup.additional_directories = prefs

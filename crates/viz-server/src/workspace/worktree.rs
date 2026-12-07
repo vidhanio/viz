@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 use viz_git::{Repository, WorktreeRemoval};
 
-use super::store;
+use super::projects;
 use crate::{
     error::Error,
     workspace::decisions::placement::{self, Checkout},
@@ -42,7 +42,7 @@ pub(super) async fn list(dir: &Path) -> Result<Vec<Listed>, Error> {
         .filter(|entry| !entry.bare)
         .map(|entry| {
             Ok(Listed {
-                path: store::path_text(&entry.path)?.to_owned(),
+                path: projects::path_text(&entry.path)?.to_owned(),
                 branch: entry.branch,
                 main: entry.main,
             })
@@ -52,9 +52,9 @@ pub(super) async fn list(dir: &Path) -> Result<Vec<Listed>, Error> {
 
 pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Error> {
     let cancel = CancellationToken::new();
-    let source_path = store::directory(source).await?;
+    let source_path = projects::directory(source).await?;
     let source = discover(&source_path, &cancel).await?;
-    let requested = store::directory(Path::new(path)).await?;
+    let requested = projects::directory(Path::new(path)).await?;
     let target = discover(&requested, &cancel).await?;
     if target.identity().checkout.as_ref() != Some(&requested)
         || target.identity().common_dir != source.identity().common_dir
@@ -67,11 +67,11 @@ pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Err
     let cwd = worktree_cwd(&requested, prefix).await?;
     Ok(Placement {
         checkout: Checkout {
-            cwd: store::path_text(&cwd)?.to_owned(),
+            cwd: projects::path_text(&cwd)?.to_owned(),
             worktree: target
                 .identity()
                 .linked
-                .then(|| store::path_text(&requested).map(str::to_owned))
+                .then(|| projects::path_text(&requested).map(str::to_owned))
                 .transpose()?,
         },
         created: None,
@@ -87,7 +87,7 @@ pub(super) async fn create(
     title: &str,
 ) -> Result<Placement, Error> {
     let cancel = CancellationToken::new();
-    let source = store::directory(source).await?;
+    let source = projects::directory(source).await?;
     let repo = discover(&source, &cancel).await?;
     let top = repo
         .identity()
@@ -119,12 +119,12 @@ pub(super) async fn create(
             .map(|branch| branch.name.as_str()),
     );
     let path = vacant(&parent, &branch).await?;
-    let path_text = store::path_text(&path)?.to_owned();
+    let path_text = projects::path_text(&path)?.to_owned();
     repo.add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
         .await?;
     let prepared = async {
         let cwd = worktree_cwd(&path, prefix).await?;
-        let cwd = store::path_text(&cwd)?.to_owned();
+        let cwd = projects::path_text(&cwd)?.to_owned();
         mark(root, &path, &cancel).await?;
         Ok::<_, Error>(cwd)
     }
@@ -162,7 +162,7 @@ pub(super) async fn create(
 }
 
 async fn worktree_cwd(root: &Path, prefix: &Path) -> Result<PathBuf, Error> {
-    let cwd = store::directory(&root.join(prefix)).await?;
+    let cwd = projects::directory(&root.join(prefix)).await?;
     if !cwd.starts_with(root) {
         return Err(Error::invalid("directory is outside the target worktree"));
     }
@@ -186,7 +186,7 @@ async fn mark(root: &Path, path: &Path, cancel: &CancellationToken) -> Result<()
     let repo = discover(path, cancel).await?;
     tokio::fs::write(
         repo.identity().git_dir.join(OWNER_MARKER),
-        store::path_text(root)?,
+        projects::path_text(root)?,
     )
     .await?;
     Ok(())

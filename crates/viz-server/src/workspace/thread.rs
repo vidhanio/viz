@@ -10,7 +10,7 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, attachments, delegations, git, receipts,
+    Workspace, attachments, delegations, git, projects, receipts,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
@@ -150,16 +150,20 @@ impl Workspace {
     }
 
     /// Applies the named project's defaults to `args`; see
-    /// [`launch_defaults`](crate::workspace::decisions::projects::launch_defaults).
+    /// [`launch_defaults`](crate::workspace::projects::launch_defaults).
     async fn project_defaults(&self, args: &mut LaunchThread) -> Result<Option<String>, Error> {
         let Some(project) = args.placement.project.clone() else {
             return Ok(None);
         };
         let preferences = self
             .db
-            .read(async move |db| Ok(store::StoredProject::require(db, &project).await?.settings))
+            .read(async move |db| {
+                Ok(projects::StoredProject::require(db, &project)
+                    .await?
+                    .settings)
+            })
             .await?;
-        Ok(crate::workspace::decisions::projects::launch_defaults(
+        Ok(crate::workspace::projects::launch_defaults(
             args,
             preferences,
         ))
@@ -217,10 +221,10 @@ impl Workspace {
                     },
                     (None, None) => {
                         let cwd = if let Some(project) = args.placement.project.as_deref() {
-                            store::StoredProject::require(tx, project).await?;
+                            projects::StoredProject::require(tx, project).await?;
                             project.to_owned()
                         } else {
-                            store::path_text(ws.default_cwd())?.to_owned()
+                            projects::path_text(ws.default_cwd())?.to_owned()
                         };
                         placement::Checkout {
                             cwd,
@@ -548,7 +552,7 @@ impl Workspace {
                 let in_worktree = record.worktree.is_some();
                 let current = record.metadata();
                 if let Patch::Set(project) = &changes.project {
-                    store::StoredProject::require(tx, project).await?;
+                    projects::StoredProject::require(tx, project).await?;
                 }
                 let harness = record.saved_session().title;
                 let prompt = match changes.title {

@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use viz_protocol::{MoveThread, Moved, ThreadId, Worktree, WorktreeList, WorktreeTarget};
 
 use super::{
-    Workspace, git, runs,
+    Workspace, git, projects, runs,
     store::{self, Handoff, StoredThread},
     worker::{ThreadMsg, worker_closed},
     worktree::{self, Placement},
@@ -63,7 +63,7 @@ impl Workspace {
         let owned = project.to_owned();
         let settings = self
             .db
-            .read(async move |db| Ok(store::StoredProject::require(db, &owned).await?.settings))
+            .read(async move |db| Ok(projects::StoredProject::require(db, &owned).await?.settings))
             .await?;
         match settings.checkout(target) {
             WorktreeTarget::Local => Ok(Placement {
@@ -93,7 +93,7 @@ impl Workspace {
         let (project, filed) = self
             .db
             .read(async move |db| {
-                let project = store::StoredProject::require(db, &project).await?.path;
+                let project = projects::StoredProject::require(db, &project).await?.path;
                 let __sqlx_arg9_0 = project.clone();
                 let rows = sqlx::query!(
                     "SELECT id, cwd FROM threads

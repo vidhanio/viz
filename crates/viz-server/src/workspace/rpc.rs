@@ -16,7 +16,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     files::{FileError, LineWindowSpec, RegularFile, sniff_mime},
-    runs, store,
+    projects, runs, store,
 };
 use crate::{error::Error, rpc::handlers};
 
@@ -48,7 +48,7 @@ handlers! {
                     workspace.db.read(async move |db| store::thread_cwd(db, thread).await).await?
                 }
                 FileRoot::Project { project } => {
-                    workspace.db.read(async move |db| Ok(store::StoredProject::require(db, &project).await?.path)).await?
+                    workspace.db.read(async move |db| Ok(projects::StoredProject::require(db, &project).await?.path)).await?
                 }
             };
             let files = viz_git::find_files(
@@ -95,7 +95,7 @@ handlers! {
         ListBranches, |workspace, ListBranches { project, query, offset, limit }| {
             let project = workspace
                 .db
-                .read(async move |db| Ok(store::StoredProject::require(db, &project).await?.path))
+                .read(async move |db| Ok(projects::StoredProject::require(db, &project).await?.path))
                 .await?;
             let query = query.unwrap_or_default().to_lowercase();
             let offset = offset.unwrap_or_default();

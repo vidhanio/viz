@@ -19,8 +19,7 @@ mod import;
 pub(crate) mod journal;
 mod notifications;
 mod previews;
-mod project_wire;
-mod projects;
+pub(crate) mod projects;
 mod receipts;
 mod reconcile;
 mod requests;
@@ -42,7 +41,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{sync::Notify, time};
@@ -56,6 +55,23 @@ pub(crate) use self::{
     ids::StoredId,
     notifications::{Change, LiveUpdate, WatchLease},
 };
+use serde::{Serialize, de::DeserializeOwned};
+
+pub(crate) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    Ok(serde_json::to_string(value)?)
+}
+
+pub(crate) fn from_json<T: DeserializeOwned>(value: &str) -> Result<T, Error> {
+    serde_json::from_str(value).map_err(Error::corrupt)
+}
+
+pub(crate) fn now() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+}
+
 use crate::{
     config::{Config, HarnessConfig},
     error::Error,
@@ -272,7 +288,7 @@ impl Workspace {
             .read(async move |db| {
                 Ok((
                     journal.cursor(db).await?.seq,
-                    store::project_rows(db).await?,
+                    projects::project_rows(db).await?,
                 ))
             })
             .await?;
@@ -300,7 +316,7 @@ impl Workspace {
         let path = path.to_owned();
         self.db
             .read(async move |db| {
-                Ok(store::StoredProject::require(db, &path)
+                Ok(projects::StoredProject::require(db, &path)
                     .await?
                     .into_project())
             })
@@ -587,7 +603,7 @@ impl Workspace {
             Some(viz_protocol::FileRoot::Project { project }) => Some(
                 self.db
                     .read(async move |db| {
-                        Ok(store::StoredProject::require(db, &project).await?.path)
+                        Ok(projects::StoredProject::require(db, &project).await?.path)
                     })
                     .await?,
             ),
@@ -684,8 +700,8 @@ impl Workspace {
         project: Option<&str>,
     ) -> Result<Checkout, Error> {
         let cwd = match project {
-            Some(project) => store::StoredProject::require(db, project).await?.path,
-            None => store::path_text(&self.cwd)?.to_owned(),
+            Some(project) => projects::StoredProject::require(db, project).await?.path,
+            None => projects::path_text(&self.cwd)?.to_owned(),
         };
         Ok(Checkout {
             cwd,
