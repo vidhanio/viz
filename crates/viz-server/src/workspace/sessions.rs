@@ -1,26 +1,38 @@
-//! Open and configure the worker's ACP session and persist its latest view.
-//! Session notifications are read by the worker that owns the process.
+//! ACP sessions: open, configure, persist, import, and agent environment.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    ffi::OsString,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use crate::workspace::StoredId;
 use sqlx::SqliteConnection;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use viz_acp::schema::{ContentBlock, SystemPrompt};
 use viz_protocol::{
-    ConfigOption, OptionChange, OptionRole, OptionValue, RunFailureReason, SetupFailure,
+    ConfigOption, HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions,
+    OptionChange, OptionRole, OptionValue, Prompt, RunFailureReason, SetupFailure,
     SetupFailureReason, ThreadId,
 };
 
 use super::{
     Workspace, projects, runs,
-    store::{self, Binding, Configuration, Handoff, SavedSession, StoredThread},
+    store::{self, Binding, Configuration, Handoff, NewThread, SavedSession, StoredThread},
+    transcript,
+    transcript::{PreparedEntry, Publication, Publisher},
 };
 use crate::{
-    acp::{Catalog, Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
+    acp::{self, Catalog, Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
     error::Error,
-    workspace::decisions::{lifecycle::on_run_end, options::Labels, titles},
+    wire::NewEntry,
+    workspace::{
+        StoredId,
+        decisions::runs::Settlement,
+        decisions::{lifecycle::on_run_end, options::Labels, titles},
+    },
 };
 
 pub(super) struct SessionSlot {
@@ -716,4 +728,327 @@ fn setup_failure(error: &Error) -> SetupFailure {
         reason,
         detail: viz_rpc::report(error),
     }
+}
+
+impl Workspace {
+    pub(super) async fn harness_sessions(
+        self: &Arc<Self>,
+        input: ListHarnessSessions,
+    ) -> Result<HarnessSessions, Error> {
+        let (harness, config) = self.harness(Some(&input.harness))?;
+        let harness = harness.to_owned();
+        let project = input.project.clone();
+        let ws = Arc::clone(self);
+        let checkout = self
+            .db
+            .read(async move |db| ws.checkout_for(db, project.as_deref()).await)
+            .await?;
+        let Some((saved, next)) = acp::saved_sessions(
+            &self.harness_processes,
+            config,
+            Path::new(&checkout.cwd),
+            input.cursor,
+        )
+        .await?
+        else {
+            return Ok(HarnessSessions {
+                supported: false,
+                sessions: Vec::new(),
+                next: None,
+            });
+        };
+        let sessions = self
+            .db
+            .read(async move |db| {
+                let mut sessions = Vec::with_capacity(saved.len());
+                for session in saved {
+                    sessions.push(HarnessSession {
+                        thread: bound(db, &harness, &session.id).await?,
+                        cwd: session.cwd.display().to_string(),
+                        id: session.id,
+                        title: session.title,
+                        updated_at: session.updated_at,
+                    });
+                }
+                Ok(sessions)
+            })
+            .await?;
+        Ok(HarnessSessions {
+            supported: true,
+            sessions,
+            next,
+        })
+    }
+
+    /// Imports a session, or returns the thread already bound to it.
+    pub(super) async fn import(self: &Arc<Self>, input: ImportSession) -> Result<Launched, Error> {
+        let (harness, config) = self.harness(Some(&input.harness))?;
+        let harness_name = harness.to_owned();
+        let session_id = input.session.clone();
+        let project = input.project.clone();
+        let ws = Arc::clone(self);
+        let precheck = self
+            .db
+            .read(async move |db| {
+                if let Some(thread) = bound(db, &harness_name, &session_id).await? {
+                    return Ok(Err(Launched { thread, run: None }));
+                }
+                Ok(Ok(ws.checkout_for(db, project.as_deref()).await?))
+            })
+            .await?;
+        let checkout = match precheck {
+            Ok(checkout) => checkout,
+            Err(launched) => return Ok(launched),
+        };
+        let mut turns = acp::load_history(
+            &self.harness_processes,
+            config,
+            Path::new(&checkout.cwd),
+            &input.session,
+            "import",
+        )
+        .await?
+        .unwrap_or_default();
+        let mut extracted = Vec::new();
+        for turn in &mut turns {
+            extracted
+                .extend(super::blobs::extract_media_blobs(self, &mut turn.entries, None).await?);
+        }
+        self.record_import(input, harness.to_owned(), checkout, turns, extracted)
+            .await
+    }
+
+    async fn record_import(
+        self: &Arc<Self>,
+        input: ImportSession,
+        harness_name: String,
+        checkout: super::decisions::placement::Checkout,
+        turns: Vec<viz_acp::LoadedTurn>,
+        extracted: Vec<super::blobs::ExtractedMedia>,
+    ) -> Result<Launched, Error> {
+        let derived_title = if input.title.is_none() {
+            turns
+                .first()
+                .map(|turn| super::decisions::titles::from_prompt(&turn.prompt))
+                .filter(|title| !title.is_empty())
+        } else {
+            None
+        };
+        let turns = prepare_turns(self, &input.session, turns).await?;
+        let ws = Arc::clone(self);
+        let thread = self
+            .db
+            .write(async move |tx| {
+                if let Some(thread) = bound(tx, &harness_name, &input.session).await? {
+                    return Ok(thread);
+                }
+                let thread = store::create_thread_record(
+                    tx,
+                    &NewThread {
+                        id: None,
+                        harness: &harness_name,
+                        checkout: &checkout,
+                        project: input.project.as_deref(),
+                        parent: None,
+                        parent_environment: None,
+                        title: input.title.as_deref(),
+                        session: SavedSession {
+                            session_id: Some(input.session.clone()),
+                            ..SavedSession::default()
+                        },
+                    },
+                )
+                .await?;
+                if let Some(title) = derived_title.as_deref() {
+                    store::set_title(tx, thread, title).await?;
+                }
+                super::blobs::link_media_blobs(tx, thread, &extracted).await?;
+                persist_turns(tx, thread, &input.session, &turns).await?;
+                tx.after(move || {
+                    drop((turns, extracted));
+                    ws.relist(thread);
+                    ws.prepare(thread);
+                });
+                Ok(thread)
+            })
+            .await?;
+        Ok(Launched { thread, run: None })
+    }
+}
+
+struct ImportedTurn {
+    prompt: Prompt,
+    start: (NewEntry, PreparedEntry),
+    /// This turn's publications in [`ImportedTurns::entries`].
+    entries: Range<usize>,
+    end: (Settlement, PreparedEntry),
+}
+
+struct ImportedTurns {
+    turns: Vec<ImportedTurn>,
+    entries: Vec<Publication>,
+}
+
+async fn prepare_turns(
+    ws: &Workspace,
+    session: &str,
+    turns: Vec<viz_acp::LoadedTurn>,
+) -> Result<ImportedTurns, Error> {
+    let mut publisher = Publisher::default();
+    let mut prepared = Vec::with_capacity(turns.len());
+    for turn in turns {
+        let prompt = Prompt::new(turn.prompt);
+        let start = NewEntry::Prompt {
+            prompt: prompt.clone(),
+        };
+        let end = Settlement::imported(turn.answer);
+        let start_payload = PreparedEntry::stage(&ws.blobs, &start).await?;
+        let end_payload = PreparedEntry::stage(&ws.blobs, &NewEntry::Run(end.end.clone())).await?;
+        let first = publisher.len();
+        for output in turn.entries {
+            publisher.push(ws, None, session, output).await?;
+        }
+        prepared.push(ImportedTurn {
+            prompt,
+            start: (start, start_payload),
+            entries: first..publisher.len(),
+            end: (end, end_payload),
+        });
+    }
+    Ok(ImportedTurns {
+        turns: prepared,
+        entries: publisher.finish(),
+    })
+}
+
+async fn persist_turns(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    session: &str,
+    imported: &ImportedTurns,
+) -> Result<(), Error> {
+    for turn in &imported.turns {
+        let prompt = transcript::append_entry(db, thread, &turn.start.0, &turn.start.1).await?;
+        for entry in &imported.entries[turn.entries.clone()] {
+            entry.publish(db, thread, session).await?;
+        }
+        let (settlement, prepared) = &turn.end;
+        runs::record_finished(
+            db,
+            thread,
+            &turn.prompt,
+            prompt,
+            settlement.clone(),
+            prepared,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The thread already bound to a harness's saved session.
+async fn bound(
+    db: &mut SqliteConnection,
+    harness: &str,
+    session: &str,
+) -> Result<Option<ThreadId>, Error> {
+    let id: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT id FROM threads
+         WHERE json_extract(session, '$.session_id') = ?2 AND harness = ?1 LIMIT 1",
+    )
+    .bind(harness)
+    .bind(session)
+    .fetch_optional(db)
+    .await?;
+    match id {
+        Some(id) => Ok(Some(ThreadId::from_stored(&id)?)),
+        None => Ok(None),
+    }
+}
+
+/// The thread the harness runs for.
+pub(crate) const THREAD_ENV: &str = "VIZ_THREAD";
+/// The server socket the CLI should use.
+pub(crate) const SOCKET_ENV: &str = "VIZ_SOCKET";
+/// The environment the thread runs in.
+pub(crate) const ENVIRONMENT_ENV: &str = "VIZ_ENVIRONMENT";
+
+/// What every harness process of this workspace shares.
+#[derive(Debug, Clone)]
+pub(super) struct AgentContext {
+    environment: String,
+    socket: PathBuf,
+    /// `PATH` with the running `viz` executable's directory first, so the
+    /// agent's shell finds the same binary as the server.
+    path: Option<OsString>,
+}
+
+impl AgentContext {
+    pub(super) fn new(environment: &str, socket: &Path) -> Self {
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned));
+        let path = dir.and_then(|dir| {
+            let rest = std::env::var_os("PATH").unwrap_or_default();
+            std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&rest))).ok()
+        });
+        Self {
+            environment: environment.to_owned(),
+            socket: socket.to_owned(),
+            path,
+        }
+    }
+
+    /// The variables a harness for `thread` starts with.
+    pub(super) fn env(&self, thread: ThreadId) -> Vec<(String, String)> {
+        let mut env = vec![
+            (THREAD_ENV.to_owned(), thread.to_string()),
+            (ENVIRONMENT_ENV.to_owned(), self.environment.clone()),
+            (
+                SOCKET_ENV.to_owned(),
+                self.socket.to_string_lossy().into_owned(),
+            ),
+        ];
+        if let Some(path) = &self.path {
+            env.push(("PATH".to_owned(), path.to_string_lossy().into_owned()));
+        }
+        env
+    }
+
+    /// System instructions for `thread`, appended to the harness's own.
+    pub(super) fn system_prompt(&self, thread: ThreadId) -> SystemPrompt {
+        let text = instructions(thread, &self.environment);
+        SystemPrompt::new(vec![ContentBlock::from(text)])
+    }
+}
+
+fn instructions(thread: ThreadId, environment: &str) -> String {
+    format!(
+        "\
+You are running inside viz, which keeps this conversation as thread {thread} \
+in environment {environment}. The `viz` command line talks to it; your shell \
+already has VIZ_THREAD set, so commands act on your behalf without you \
+passing your own thread id.
+
+Delegate self-contained work to subagents, which run as child threads of \
+yours, possibly with another harness or model, in a new worktree, or on \
+another environment:
+
+- `viz agent spawn \"<task>\"` starts a subagent and prints its thread id. It \
+sees only the text you give it. Options: `--title`, `--worktree` (isolate its \
+changes), `--harness`, `--model`, `--env <environment>`, `--to <thread>` (give \
+an existing subagent another task), `--wait`.
+- Subagents run while you keep working; nothing about them is sent to you. \
+`viz agent wait <thread>` blocks until one finishes and prints its result, or \
+stops early if it is waiting on a question. `viz agent list` shows your \
+subagents with their status and results.
+- `viz agent show <thread>` shows one, with the question it is waiting on; \
+`viz agent answer <thread> <answer>` answers it; `viz agent cancel <thread>` \
+stops it.
+
+Other commands: `viz thread list`, `viz thread read <thread>`, \
+`viz thread send <thread> <message>`, `viz harness list`, `viz env list`, \
+`viz project list`. Every command takes `--json` for machine-readable output, \
+and `viz help <command>` explains it."
+    )
 }

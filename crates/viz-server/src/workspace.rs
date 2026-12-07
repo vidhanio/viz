@@ -2,7 +2,6 @@
 //! transcript.
 
 mod admission;
-mod agent;
 mod blobs;
 pub(crate) mod db;
 pub(crate) mod decisions;
@@ -12,7 +11,6 @@ mod files;
 mod git;
 mod harnesses;
 mod ids;
-mod import;
 pub(crate) mod journal;
 pub(crate) mod projects;
 mod receipts;
@@ -100,7 +98,7 @@ pub(crate) struct Workspace {
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
     pub(crate) delegations: Arc<Notify>,
-    agent: agent::AgentContext,
+    agent: sessions::AgentContext,
     closing: CancellationToken,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
@@ -236,7 +234,7 @@ impl Workspace {
             supervisor,
             checks,
             delegations: Arc::new(Notify::new()),
-            agent: agent::AgentContext::new(&config.environment, &config.socket),
+            agent: sessions::AgentContext::new(&config.environment, &config.socket),
             closing,
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
