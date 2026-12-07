@@ -5,8 +5,8 @@ use ratatui::{
 use viz_client::{
     commands::CommandId,
     protocol::{
-        GitChanges, GitChangesFile, GitDiff, GitFileKind, Patch, ReadGitDiff, SendInput,
-        TriageAction, TriageThread, UpdateThread,
+        GitChanges, GitChangesFile, GitCheckout, GitDiff, GitFileKind, Patch, ReadGitDiff,
+        SendInput, TriageAction, TriageThread, UpdateThread,
     },
 };
 
@@ -148,7 +148,11 @@ pub(super) fn diff(app: &mut App) {
     app.say_lines(diff_lines(&git.changes));
     if let Some(thread) = app.thread {
         app.fetch("read the diff", move |client| async move {
-            let diff = client.request(&ReadGitDiff { thread }).await?;
+            let diff = client
+                .request(&ReadGitDiff {
+                    checkout: GitCheckout::Thread { thread },
+                })
+                .await?;
             Ok(Update::Diff { thread, diff })
         });
     }

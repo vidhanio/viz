@@ -20,8 +20,8 @@ use viz_protocol::{
     CancelDelivery, ConfigOption, DeliveryCancelled, HarnessRequestId, LaunchThread, Launched,
     Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBody, RequestBodyView,
     RunId, RunRequest, RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped,
-    ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated, ThreadWorktree,
-    TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
+    ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
+    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
 
 use super::{
@@ -452,7 +452,7 @@ impl Workspace {
         self: &Arc<Self>,
         thread: ThreadId,
         remove_worktree: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<ThreadDeleted, Error> {
         let workspace = Arc::clone(self);
         self.jobs
             .spawn(async move { workspace.delete_now(thread, remove_worktree).await })
@@ -460,11 +460,13 @@ impl Workspace {
             .map_err(viz_git::Error::from)?
     }
 
+    /// Deletes the thread; a worktree removal that fails after the commit is
+    /// reported, not raised, since the deletion itself stands.
     async fn delete_now(
         self: &Arc<Self>,
         thread: ThreadId,
         remove_worktree: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<ThreadDeleted, Error> {
         let removal = if remove_worktree {
             Some(self.prepare_deletion(thread).await?)
         } else {
@@ -482,16 +484,23 @@ impl Workspace {
         {
             tracing::warn!(%thread, error = &error as &dyn std::error::Error, "removing materialized thread attachments");
         }
-        if let Some(removal) = removal
-            && let Err(error) = git::remove(&self.worktrees, &removal.path, false).await
-        {
-            tracing::warn!(
-                path = %removal.path,
-                error = &error as &dyn std::error::Error,
-                "removing a deleted thread's worktree"
-            );
+        let Some(removal) = removal else {
+            return Ok(ThreadDeleted::Kept);
+        };
+        match git::remove(&self.worktrees, &removal.path, false).await {
+            Ok(()) => Ok(ThreadDeleted::Removed { path: removal.path }),
+            Err(error) => {
+                tracing::warn!(
+                    path = %removal.path,
+                    error = &error as &dyn std::error::Error,
+                    "removing a deleted thread's worktree"
+                );
+                Ok(ThreadDeleted::RemovalFailed {
+                    path: removal.path,
+                    error: viz_rpc::report(&error),
+                })
+            }
         }
-        Ok(())
     }
 
     /// Stops the harness and checks a managed worktree before its deletion

@@ -16,10 +16,10 @@ use viz_protocol::{
     ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListProjects,
     ListRequests, ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob,
     ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff,
-    ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup,
-    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
-    TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace,
-    limits,
+    ReadGitStatus, ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject,
+    RetrySetup, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread,
+    ThreadStateResult, TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch,
+    WatchGit, WatchWorkspace, limits,
 };
 
 use crate::{
@@ -466,10 +466,17 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 })
             })
         })),
+        ReadGitStatus::NAME => Some(Route::Service(|server, ctx, raw| {
+            Box::pin(async move {
+                let input = ctx.params::<ReadGitStatus>(raw)?;
+                let repo = server.workspace.checkout_repository(input.checkout).await?;
+                encode_response::<ReadGitStatus>(server.workspace.git_status(&repo).await?)
+            })
+        })),
         ReadGitDiff::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadGitDiff>(raw)?;
-                encode_response::<ReadGitDiff>(server.workspace.git_diff(input.thread).await?)
+                encode_response::<ReadGitDiff>(server.workspace.git_diff(input.checkout).await?)
             })
         })),
         ListWorktrees::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -569,11 +576,12 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         DeleteThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<DeleteThread>(raw)?;
-                server
-                    .workspace
-                    .delete(input.thread, input.remove_worktree)
-                    .await?;
-                encode_response::<DeleteThread>(Empty {})
+                encode_response::<DeleteThread>(
+                    server
+                        .workspace
+                        .delete(input.thread, input.remove_worktree)
+                        .await?,
+                )
             })
         })),
         AnswerRequest::NAME => Some(Route::Service(|server, ctx, raw| {

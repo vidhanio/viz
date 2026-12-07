@@ -18,9 +18,9 @@ use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use viz_git::{Repository, WorktreeRemoval};
 use viz_protocol::{
-    GitChanges, GitChangesFile, GitDiff, GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind,
-    GitHunk, GitLineStats, GitStatus, MoveThread, Moved, ThreadId, Worktree, WorktreeList,
-    WorktreeTarget, limits,
+    GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent, GitDiffLineKind, GitFileDiff,
+    GitFileKind, GitHunk, GitLineStats, GitStatus, MoveThread, Moved, ThreadId, Worktree,
+    WorktreeList, WorktreeTarget, limits,
 };
 
 use super::{
@@ -203,8 +203,8 @@ fn desired_watch_dirs(paths: Vec<PathBuf>) -> HashSet<PathBuf> {
 }
 
 impl Workspace {
-    pub(crate) async fn git_diff(&self, thread: ThreadId) -> Result<GitDiff, Error> {
-        let repo = self.git_repository(thread).await?;
+    pub(crate) async fn git_diff(&self, checkout: GitCheckout) -> Result<GitDiff, Error> {
+        let repo = self.checkout_repository(checkout).await?;
         let diff = repo.diff(limits::GIT_DIFF_BYTES, &self.closing).await?;
         Ok(GitDiff {
             staged: diff.staged.into_iter().map(wire_diff).collect(),
@@ -215,6 +215,30 @@ impl Workspace {
 
     pub(crate) async fn git_repository(&self, thread: ThreadId) -> Result<Repository, Error> {
         self.git_binding(thread).await.map(|(_, repo)| repo)
+    }
+
+    /// The repository checked out where `checkout` points. A project
+    /// worktree must belong to the project's own repository.
+    pub(crate) async fn checkout_repository(
+        &self,
+        checkout: GitCheckout,
+    ) -> Result<Repository, Error> {
+        let (project, worktree) = match checkout {
+            GitCheckout::Thread { thread } => return self.git_repository(thread).await,
+            GitCheckout::Project { project, worktree } => (project, worktree),
+        };
+        let path = self
+            .db
+            .read(async move |db| Ok(projects::StoredProject::require(db, &project).await?.path))
+            .await?;
+        let source = discover(Path::new(&path), &self.closing).await?;
+        match worktree {
+            None => Ok(source),
+            Some(worktree) => {
+                let (_, target) = sibling_worktree(&source, &worktree, &self.closing).await?;
+                Ok(target)
+            }
+        }
     }
 
     pub(crate) async fn git_binding(
@@ -435,14 +459,15 @@ pub(super) async fn list(dir: &Path) -> Result<Vec<Listed>, Error> {
         .collect()
 }
 
-/// Resolves an existing worktree of `source`'s repository, and the directory
-/// in it that mirrors `source`'s place in its own checkout.
-async fn existing(source: &Path, path: &str) -> Result<Checkout, Error> {
-    let cancel = CancellationToken::new();
-    let source_path = projects::directory(source).await?;
-    let source = discover(&source_path, &cancel).await?;
+/// The root of the worktree at `path` and its repository, which must be a
+/// worktree of `source`'s repository.
+async fn sibling_worktree(
+    source: &Repository,
+    path: &str,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, Repository), Error> {
     let requested = projects::directory(Path::new(path)).await?;
-    let target = discover(&requested, &cancel).await?;
+    let target = discover(&requested, cancel).await?;
     if target.identity().checkout.as_ref() != Some(&requested)
         || target.identity().common_dir != source.identity().common_dir
     {
@@ -450,6 +475,16 @@ async fn existing(source: &Path, path: &str) -> Result<Checkout, Error> {
             "not a worktree of this project's repository",
         ));
     }
+    Ok((requested, target))
+}
+
+/// Resolves an existing worktree of `source`'s repository, and the directory
+/// in it that mirrors `source`'s place in its own checkout.
+async fn existing(source: &Path, path: &str) -> Result<Checkout, Error> {
+    let cancel = CancellationToken::new();
+    let source_path = projects::directory(source).await?;
+    let source = discover(&source_path, &cancel).await?;
+    let (requested, target) = sibling_worktree(&source, path, &cancel).await?;
     let prefix = prefix(&source, &source_path)?;
     let cwd = worktree_cwd(&requested, prefix).await?;
     Ok(Checkout {

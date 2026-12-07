@@ -4,7 +4,8 @@
 use rune::Tx;
 use viz_client::{
     protocol::{
-        DeleteThread, Patch, ThreadId, TriageAction, TriageThread, UpdateThread, WorktreeTarget,
+        DeleteThread, Patch, ThreadDeleted, ThreadId, TriageAction, TriageThread, UpdateThread,
+        WorktreeTarget,
     },
     triage::{Shelf, ThreadTriage as _},
 };
@@ -420,14 +421,30 @@ impl Desktop {
             SidebarEdit::DeleteThread(thread) => (thread, false),
             SidebarEdit::DeleteWithWorktree(thread) => (thread, true),
         };
-        self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-            live.client
-                .request(&DeleteThread {
-                    thread,
-                    remove_worktree,
-                })
-                .await
-        });
+        let sent = self.spawn_rpc(
+            move |live| async move {
+                live.client
+                    .request(&DeleteThread {
+                        thread,
+                        remove_worktree,
+                    })
+                    .await
+            },
+            |desktop, tx, result| {
+                let (title, detail) = match result {
+                    Ok(ThreadDeleted::Kept | ThreadDeleted::Removed { .. })
+                    | Err(viz_client::Error::Closed(_)) => return,
+                    Ok(ThreadDeleted::RemovalFailed { path, error }) => {
+                        ("Worktree kept", format!("{path}: {error}"))
+                    }
+                    Err(error) => ("Request failed", viz_client::report(&error)),
+                };
+                desktop.show_toast(tx, title, Some(detail), crate::ui::Tone::Warning);
+            },
+        );
+        if !sent {
+            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
+        }
         self.finish_mutation(Some(tx), false);
     }
 

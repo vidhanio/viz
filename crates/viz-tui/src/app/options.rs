@@ -6,8 +6,8 @@ use viz_client::{
     protocol::{
         ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness, HarnessOptions,
         HarnessSession, ImportSession, MoveThread, OptionChange, OptionChoice, OptionKind,
-        OptionValue, RemoveWorktree, SearchHit, ThreadStatus, ThreadSummary, Worktree,
-        WorktreeTarget,
+        OptionValue, RemoveWorktree, SearchHit, ThreadDeleted, ThreadStatus, ThreadSummary,
+        Worktree, WorktreeTarget,
     },
     triage::{Attention, Shelf, ThreadTriage as _},
 };
@@ -1180,13 +1180,21 @@ fn choose_detach(app: &mut App, index: Option<usize>) {
 }
 
 fn choose_delete(app: &mut App, thread: viz_client::protocol::ThreadId) {
-    app.done_request(
-        "delete the thread",
-        DeleteThread {
-            thread,
-            remove_worktree: true,
-        },
-    );
+    app.fetch("delete the thread", move |client| async move {
+        let deleted = client
+            .request(&DeleteThread {
+                thread,
+                remove_worktree: true,
+            })
+            .await?;
+        Ok(match deleted {
+            ThreadDeleted::Kept | ThreadDeleted::Removed { .. } => Update::Done,
+            ThreadDeleted::RemovalFailed { path, error } => Update::Failed {
+                action: "remove the deleted thread's worktree",
+                error: format!("{path}: {error}"),
+            },
+        })
+    });
     super::command::start_new(app, "── deleted; new thread ──");
 }
 

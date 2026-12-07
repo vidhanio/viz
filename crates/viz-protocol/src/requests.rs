@@ -153,6 +153,20 @@ pub struct DeleteThread {
     pub remove_worktree: bool,
 }
 
+/// `thread.delete` result. The thread is deleted in every case; only the
+/// worktree's fate differs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "worktree", rename_all = "snake_case")]
+pub enum ThreadDeleted {
+    /// No worktree removal was asked for.
+    Kept,
+    /// The thread's worktree was removed; its branch is kept.
+    Removed { path: String },
+    /// Removing the worktree failed after the deletion committed. Git still
+    /// lists it, so `worktree.remove` can retry.
+    RemovalFailed { path: String, error: String },
+}
+
 /// Move an idle thread to another checkout of its project's repository. The
 /// harness reopens its session there, or starts a new one primed with the
 /// transcript when it cannot.
@@ -296,7 +310,7 @@ pub struct ProjectResult {
 /// Remove a project directory from the project list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveProject {
-    /// Project id.
+    /// Project path.
     pub project: String,
 }
 

@@ -47,8 +47,9 @@ pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField, question_fields};
 pub use git::{
-    GitChanges, GitChangesFile, GitDiff, GitDiffContent, GitDiffLineKind, GitFailure, GitFileDiff,
-    GitFileKind, GitHunk, GitLineStats, GitStatus, ReadGitDiff, UnwatchGit, WatchGit,
+    GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent, GitDiffLineKind, GitFailure,
+    GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitStatus, ReadGitDiff, ReadGitStatus,
+    UnwatchGit, WatchGit,
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
@@ -73,8 +74,8 @@ pub use requests::{
     ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread, Moved,
     OptionChange, Patch, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadEntry, ReadFile,
     ReadFileBytes, ReadRequestBody, RemoveProject, RemoveWorktree, RenameProject, RequestPage,
-    RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread, Stopped, UpdateThread,
-    Worktree, WorktreeList,
+    RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread, Stopped, ThreadDeleted,
+    UpdateThread, Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -217,7 +218,7 @@ macro_rules! with_methods {
             workspace $crate::StopThread => "thread.stop", Stopped, OP_PEER;
             workspace $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER;
             workspace $crate::RetrySetup => "thread.retrySetup", Empty, OP;
-            workspace $crate::DeleteThread => "thread.delete", Empty, OP;
+            workspace $crate::DeleteThread => "thread.delete", ThreadDeleted, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
             workspace $crate::ReadDraft => "draft.read", Option<DraftBody>, OP;
             workspace $crate::SaveDraft => "draft.save", DraftWritten, OP, revisioned;
@@ -227,6 +228,7 @@ macro_rules! with_methods {
             workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;
             checkout $crate::WatchGit => "git.watch", GitSnapshot, OP;
             checkout $crate::UnwatchGit => "git.unwatch", Empty, OP;
+            workspace $crate::ReadGitStatus => "git.status", GitStatus, OP;
             workspace $crate::ReadGitDiff => "git.diff", GitDiff, OP;
             workspace $crate::RemoveProject => "project.remove", Empty, OP_PEER;
             workspace $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
