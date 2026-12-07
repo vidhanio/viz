@@ -11,7 +11,7 @@ use viz_transcript::present::{format_clock_hm, format_cost, format_duration};
 use super::user_row::copy_morph_button;
 use crate::{
     app::Desktop,
-    state::TurnView,
+    state::{ProjectedTurn, TurnProgress},
     theme::{
         CHAT_CONTENT_MAX_WIDTH, CHAT_LANE_PADDING_X, HAIRLINE, ICON_MD, RADIUS_CONTROL, S2, S4, S6,
         S12, Size, Theme,
@@ -71,11 +71,12 @@ pub fn prose(
 /// turn: always visible on the trailing turn, hover-revealed on earlier turns.
 pub fn turn_footer(
     desktop: &Desktop,
-    turn: &TurnView<'_>,
+    turn: &ProjectedTurn,
     is_latest: bool,
     theme: &Theme,
 ) -> Option<El> {
-    let end = turn.end?;
+    let end = turn.end_row(desktop.model.transcript()?)?;
+    let interrupted = turn.progress == TurnProgress::Interrupted;
     let answer = &end.answer;
     let cost = end
         .end
@@ -83,7 +84,7 @@ pub fn turn_footer(
         .as_ref()
         .and_then(|usage| usage.cost.as_ref())
         .and_then(format_cost);
-    if answer.is_empty() && cost.is_none() && !turn.interrupted {
+    if answer.is_empty() && cost.is_none() && !interrupted {
         return None;
     }
 
@@ -150,7 +151,7 @@ pub fn turn_footer(
             .px(S4)
             .gap(S6)
             .center_y()
-            .children(turn.interrupted.then(|| interrupted_mark(theme)))
+            .children(interrupted.then(|| interrupted_mark(theme)))
             .child(bar),
     )
 }
@@ -174,7 +175,7 @@ fn interrupted_mark(theme: &Theme) -> El {
         )
 }
 
-fn build_meta_parts(desktop: &Desktop, turn: &TurnView<'_>, cost: Option<String>) -> Vec<String> {
+fn build_meta_parts(desktop: &Desktop, turn: &ProjectedTurn, cost: Option<String>) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(summary) = desktop
         .model
@@ -191,13 +192,13 @@ fn build_meta_parts(desktop: &Desktop, turn: &TurnView<'_>, cost: Option<String>
             parts.push(label.to_owned());
         }
     }
-    if let Some(ms) = turn.duration_ms().filter(|&ms| ms > 0) {
+    if let Some(ms) = turn.span.duration_ms().filter(|&ms| ms > 0) {
         parts.push(format_duration(ms));
     }
     if let Some(cost) = cost {
         parts.push(cost);
     }
-    if let Some(clock) = turn.ended_at.and_then(format_clock_hm) {
+    if let Some(clock) = turn.span.ended_at.and_then(format_clock_hm) {
         parts.push(clock);
     }
     parts

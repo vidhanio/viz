@@ -10,8 +10,10 @@ use super::{file_preview, inspector, lane, subagents};
 use crate::{
     app::Desktop,
     motion,
-    state::{TimelineItem, ToolBadge, ToolRow, WorkGroup, subagent_call},
-    theme::{self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S16, S24, S32, Theme},
+    state::{TimeSpan, TimelineItem, ToolBadge, ToolRow, WorkGroup, subagent_call},
+    theme::{
+        self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S12, S16, S24, S32, Theme,
+    },
     ui,
 };
 
@@ -28,32 +30,161 @@ pub enum EntryDetail {
     ThoughtPreview,
 }
 
-/// Returns the optional detail row variant for a work-log entry when its
-/// inspector is expanded or when a streaming thought shows its live preview.
-pub fn entry_detail(
-    desktop: &Desktop,
-    item: &TimelineItem,
-    streaming: bool,
-) -> Option<EntryDetail> {
-    match item {
-        TimelineItem::Thinking {
-            key, text: body, ..
-        } => {
-            let expandable = !body.trim().is_empty();
-            if expandable && desktop.model.is_fold_open(key, false) {
-                Some(EntryDetail::ThoughtInspector)
-            } else if streaming && expandable {
-                Some(EntryDetail::ThoughtPreview)
-            } else {
-                None
+/// Whether a work-log row expands into an inspector, and whether it is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expansion {
+    Fixed,
+    Collapsed,
+    Expanded,
+}
+
+impl Expansion {
+    fn of(expandable: bool, desktop: &Desktop, key: &str) -> Self {
+        if !expandable {
+            Self::Fixed
+        } else if desktop.model.is_fold_open(key, false) {
+            Self::Expanded
+        } else {
+            Self::Collapsed
+        }
+    }
+}
+
+/// A work-log entry: one reasoning trace or tool call inside a work burst.
+#[derive(Debug, Clone, Copy)]
+pub enum WorkEntry<'a> {
+    Thought {
+        key: &'a str,
+        /// The trimmed reasoning text (empty when redacted).
+        body: &'a str,
+        span: TimeSpan,
+    },
+    Tool(&'a ToolRow),
+}
+
+impl<'a> WorkEntry<'a> {
+    /// The work-log view of `item`, if it is a thought or tool call.
+    pub fn of(item: &'a TimelineItem) -> Option<Self> {
+        if let TimelineItem::Thinking {
+            key,
+            text,
+            started_at,
+            ended_at,
+            ..
+        } = item
+        {
+            Some(Self::Thought {
+                key,
+                body: text.trim(),
+                span: TimeSpan {
+                    started_at: *started_at,
+                    ended_at: *ended_at,
+                },
+            })
+        } else if let TimelineItem::Tool(tool) = item {
+            Some(Self::Tool(tool))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the entry is still actively streaming or running.
+    pub const fn is_live(self, streaming: bool) -> bool {
+        streaming
+            || matches!(self, Self::Tool(tool) if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running))
+    }
+
+    /// The detail row shown beneath the entry: its inspector when expanded, or
+    /// a live preview while a collapsed thought streams.
+    pub fn detail(self, desktop: &Desktop, streaming: bool) -> Option<EntryDetail> {
+        match self {
+            Self::Thought { key, body, .. } => {
+                match Expansion::of(!body.is_empty(), desktop, key) {
+                    Expansion::Expanded => Some(EntryDetail::ThoughtInspector),
+                    Expansion::Collapsed if streaming => Some(EntryDetail::ThoughtPreview),
+                    Expansion::Collapsed | Expansion::Fixed => None,
+                }
+            }
+            Self::Tool(tool) => {
+                let subagent = subagent_call(tool).is_some() && tool.status != ToolBadge::Failed;
+                let expansion = Expansion::of(inspector::has_inspector(tool), desktop, &tool.key);
+                (!subagent && expansion == Expansion::Expanded)
+                    .then_some(EntryDetail::ToolInspector)
             }
         }
-        TimelineItem::Tool(tool) => match subagent_call(tool) {
-            Some(_) if tool.status != ToolBadge::Failed => None,
-            _ => (inspector::has_inspector(tool) && desktop.model.is_fold_open(&tool.key, false))
-                .then_some(EntryDetail::ToolInspector),
-        },
-        _ => None,
+    }
+
+    /// The indented `WorkLogRow` header as a direct row of the timeline's flat
+    /// growth stack.
+    pub fn header_row(self, desktop: &Desktop, streaming: bool, theme: &Theme) -> El {
+        match self {
+            Self::Thought { key, body, span } => {
+                let duration_ms = span.duration_ms().or_else(|| {
+                    streaming
+                        .then(|| span.elapsed_ms(desktop.model.disclosure.tool_clock))
+                        .flatten()
+                });
+                let header = ThoughtHeader {
+                    key,
+                    label: format_thought_label(duration_ms, streaming),
+                    ended_at: span.ended_at,
+                    streaming,
+                    expansion: Expansion::of(!body.is_empty(), desktop, key),
+                };
+                lane(
+                    col()
+                        .key(key.to_owned())
+                        .w_full()
+                        .pb(S2)
+                        .child(header.build(theme)),
+                )
+            }
+            Self::Tool(tool) => match subagent_call(tool) {
+                Some(call) if tool.status != ToolBadge::Failed => {
+                    lane(col().key(tool.key.clone()).w_full().pl(S32).pb(S2).child(
+                        subagents::subagent_interaction_row(desktop, tool, call, theme),
+                    ))
+                }
+                Some(_) | None => {
+                    let expansion =
+                        Expansion::of(inspector::has_inspector(tool), desktop, &tool.key);
+                    lane(
+                        col()
+                            .key(tool.key.clone())
+                            .w_full()
+                            .pb(S2)
+                            .child(tool_header(desktop, tool, expansion, theme)),
+                    )
+                }
+            },
+        }
+    }
+
+    /// The expanded tool or reasoning inspector as a fold-gliding row.
+    pub fn inspector_row(self, desktop: &Desktop, streaming: bool, theme: &Theme) -> El {
+        let inspector = match self {
+            Self::Thought { key, body, .. } => {
+                inspector::thought_inspector(desktop, key, body, streaming, theme)
+            }
+            Self::Tool(tool) => inspector::tool_inspector(desktop, tool, theme),
+        };
+        motion::fold_row(lane(inspector))
+    }
+
+    /// The compact streaming preview beneath a collapsed live thought; empty
+    /// for tool calls.
+    pub fn preview_row(self, theme: &Theme) -> El {
+        let Self::Thought { key, body, .. } = self else {
+            return rune::el();
+        };
+        lane(
+            col()
+                .key(format!("{key}-live-preview"))
+                .w_full()
+                .pl(S32 + S12)
+                .pb(S4)
+                .child(inspector::thought_preview(body, theme)),
+        )
     }
 }
 
@@ -63,7 +194,6 @@ pub fn work_group_header_row(
     desktop: &Desktop,
     group: &WorkGroup,
     default_open: bool,
-    in_fold: bool,
     theme: &Theme,
 ) -> El {
     let open = desktop.model.is_fold_open(&group.key, default_open);
@@ -123,201 +253,88 @@ pub fn work_group_header_row(
         );
     }
 
-    let row_el = lane(col().key(group.key.clone()).w_full().pb(S2).child(trigger));
-    if in_fold {
-        motion::fold_row(row_el)
-    } else {
-        row_el
-    }
+    lane(col().key(group.key.clone()).w_full().pb(S2).child(trigger))
 }
 
-/// Renders one indented `WorkLogRow` header as a direct row of the timeline's
-/// flat growth stack.
-pub fn entry_header_row(
-    desktop: &Desktop,
-    item: &TimelineItem,
-    streaming: bool,
-    in_fold: bool,
-    theme: &Theme,
-) -> El {
-    let row_el = match item {
-        TimelineItem::Thinking {
-            key,
-            text: body,
-            started_at,
-            ended_at,
-            ..
-        } => {
-            let trimmed = body.trim();
-            let expandable = !trimmed.is_empty();
-            let open = expandable && desktop.model.is_fold_open(key, false);
-            let duration_ms = match (*started_at, *ended_at) {
-                (Some(start), Some(end)) if end >= start => Some(end - start),
-                (Some(start), None) if streaming => Some(
-                    desktop
-                        .model
-                        .disclosure
-                        .tool_clock
-                        .saturating_sub(start)
-                        .max(0),
-                ),
-                _ => None,
-            };
-            lane(
-                col()
-                    .key(key.to_owned())
-                    .w_full()
-                    .pb(S2)
-                    .child(thinking_header(
-                        key,
-                        duration_ms,
-                        *ended_at,
-                        streaming,
-                        expandable,
-                        open,
-                        theme,
-                    )),
-            )
-        }
-        TimelineItem::Tool(tool) => match subagent_call(tool) {
-            Some(call) if tool.status != ToolBadge::Failed => {
-                lane(col().key(tool.key.clone()).w_full().pl(S32).pb(S2).child(
-                    subagents::subagent_interaction_row(desktop, tool, call, theme),
-                ))
-            }
-            _ => {
-                let expandable = inspector::has_inspector(tool);
-                let open = expandable && desktop.model.is_fold_open(&tool.key, false);
-                lane(
-                    col()
-                        .key(tool.key.clone())
-                        .w_full()
-                        .pb(S2)
-                        .child(tool_header(desktop, tool, expandable, open, theme)),
-                )
-            }
-        },
-        _ => unreachable!("only thinking and tool items have work-log rows"),
-    };
-    if in_fold {
-        motion::fold_row(row_el)
-    } else {
-        row_el.arrives_whole()
-    }
-}
-
-/// Renders an expanded tool or reasoning inspector as a direct fold-gliding
-/// row of the timeline's flat growth stack.
-pub fn entry_inspector_row(
-    desktop: &Desktop,
-    item: &TimelineItem,
-    streaming: bool,
-    theme: &Theme,
-) -> El {
-    match item {
-        TimelineItem::Thinking {
-            key, text: body, ..
-        } => motion::fold_row(lane(inspector::thought_inspector(
-            desktop,
-            key,
-            body.trim(),
-            streaming,
-            theme,
-        ))),
-        TimelineItem::Tool(tool) => {
-            motion::fold_row(lane(inspector::tool_inspector(desktop, tool, theme)))
-        }
-        _ => unreachable!("only thinking and tool items have inspectors"),
-    }
-}
-
-/// Renders the compact streaming preview row beneath a collapsed live thought.
-pub fn thought_live_preview_row(item: &TimelineItem, theme: &Theme) -> El {
-    let TimelineItem::Thinking {
-        key, text: body, ..
-    } = item
-    else {
-        unreachable!("only thinking items have live previews");
-    };
-    lane(
-        col()
-            .key(format!("{key}-live-preview"))
-            .w_full()
-            .pl(S32 + S12_INDENT)
-            .pb(S4)
-            .child(inspector::thought_preview(body.trim(), theme)),
-    )
-}
-
-const S12_INDENT: f32 = 12.0;
-
-fn thinking_header(
-    key: &str,
-    duration_ms: Option<i64>,
+/// A reasoning trace's work-log header (`Thought for 11s`).
+struct ThoughtHeader<'a> {
+    key: &'a str,
+    label: String,
     ended_at: Option<i64>,
     streaming: bool,
-    expandable: bool,
-    open: bool,
-    theme: &Theme,
-) -> El {
-    let label_text = format_thought_label(duration_ms, streaming);
-    let header_key = format!("{key}-row");
-    let mut lead = row()
-        .gap(S6)
-        .center_y()
-        .shrink()
-        .min_w(0.0)
-        .child(
-            icon(&ui::BRAIN, ICON_MD)
-                .color(if streaming { theme.muted } else { theme.faint })
-                .group_color(theme.text)
-                .a11y_hidden(),
-        )
-        .child(
-            text(label_text.clone())
-                .font(theme.ui)
-                .color(if expandable || streaming {
-                    theme.muted
-                } else {
-                    theme.faint
-                })
-                .group_color(theme.text)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    if expandable {
-        lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, theme));
-    }
+    expansion: Expansion,
+}
 
-    let mut head = row()
-        .key(header_key.clone())
-        .w_full()
-        .min_h(S24)
-        .pl(S32)
-        .pr(S4)
-        .py(S2)
-        .gap(S6)
-        .center_y()
-        .radius(RADIUS_SM)
-        .child(lead)
-        .child(rune::spacer());
+impl ThoughtHeader<'_> {
+    fn build(self, theme: &Theme) -> El {
+        let expandable = self.expansion != Expansion::Fixed;
+        let header_key = format!("{}-row", self.key);
+        let mut lead = row()
+            .gap(S6)
+            .center_y()
+            .shrink()
+            .min_w(0.0)
+            .child(
+                icon(&ui::BRAIN, ICON_MD)
+                    .color(if self.streaming {
+                        theme.muted
+                    } else {
+                        theme.faint
+                    })
+                    .group_color(theme.text)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(self.label.clone())
+                    .font(theme.ui)
+                    .color(if expandable || self.streaming {
+                        theme.muted
+                    } else {
+                        theme.faint
+                    })
+                    .group_color(theme.text)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if expandable {
+            let open = self.expansion == Expansion::Expanded;
+            lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, theme));
+        }
 
-    if let Some(clock) = ended_at.and_then(format_clock_hm) {
-        head = head.child(
-            text(clock)
-                .font(theme.micro)
-                .color(theme.faint)
-                .group_opacity(0.0, 1.0),
-        );
+        let mut head = row()
+            .key(header_key.clone())
+            .w_full()
+            .min_h(S24)
+            .pl(S32)
+            .pr(S4)
+            .py(S2)
+            .gap(S6)
+            .center_y()
+            .radius(RADIUS_SM)
+            .child(lead)
+            .child(rune::spacer());
+
+        if let Some(clock) = self.ended_at.and_then(format_clock_hm) {
+            head = head.child(
+                text(clock)
+                    .font(theme.micro)
+                    .color(theme.faint)
+                    .group_opacity(0.0, 1.0),
+            );
+        }
+        if expandable {
+            head = ui::disclosure(head, self.expansion == Expansion::Expanded, theme)
+                .hover(rune::Color::TRANSPARENT)
+                .label(self.label)
+                .on_press_tx(super::toggle_fold(
+                    self.key.to_owned(),
+                    false,
+                    Some(header_key),
+                ));
+        }
+        head
     }
-    if expandable {
-        head = ui::disclosure(head, open, theme)
-            .hover(rune::Color::TRANSPARENT)
-            .label(label_text)
-            .on_press_tx(super::toggle_fold(key.to_owned(), false, Some(header_key)));
-    }
-    head
 }
 
 fn action_icon(action: ToolAction) -> &'static Icon {
@@ -336,8 +353,7 @@ fn tool_lead(
     tool: &ToolRow,
     pres: &viz_transcript::present::ToolPresentation,
     full_label: &str,
-    diff_totals: Option<(u32, u32)>,
-    disclosure: Option<bool>,
+    expansion: Expansion,
     theme: &Theme,
 ) -> El {
     let failed = tool.status == ToolBadge::Failed;
@@ -410,44 +426,28 @@ fn tool_lead(
                 .color(theme.faint),
         );
     }
-    if let Some((add, del)) = diff_totals {
-        lead = lead.child(ui::diff_stat(add, del, theme));
+    if tool.record.diffs().next().is_some() {
+        let mut added = 0_u32;
+        let mut removed = 0_u32;
+        for diff in tool.record.diffs() {
+            added = added.saturating_add(diff.added);
+            removed = removed.saturating_add(diff.removed);
+        }
+        lead = lead.child(ui::diff_stat(added, removed, theme));
     }
-    if let Some(open) = disclosure {
+    if expansion != Expansion::Fixed {
+        let open = expansion == Expansion::Expanded;
         lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
     lead
 }
 
-fn tool_header(
-    desktop: &Desktop,
-    tool: &ToolRow,
-    expandable: bool,
-    open: bool,
-    theme: &Theme,
-) -> El {
-    let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
+fn tool_header(desktop: &Desktop, tool: &ToolRow, expansion: Expansion, theme: &Theme) -> El {
+    let cwd = desktop.model.thread_state().map(|state| state.cwd.as_str());
     let pres = describe_tool(&tool.record, cwd);
     let full_label = pres.label();
-    let diff_totals = (tool.record.diffs().next().is_some()).then(|| {
-        tool.record
-            .diffs()
-            .fold((0_u32, 0_u32), |(added, removed), diff| {
-                (
-                    added.saturating_add(diff.added),
-                    removed.saturating_add(diff.removed),
-                )
-            })
-    });
     let header_key = format!("{}-row", tool.key);
-    let lead = tool_lead(
-        tool,
-        &pres,
-        &full_label,
-        diff_totals,
-        expandable.then_some(open),
-        theme,
-    );
+    let lead = tool_lead(tool, &pres, &full_label, expansion, theme);
 
     let mut head = row()
         .key(header_key.clone())
@@ -479,8 +479,8 @@ fn tool_header(
                 .group_opacity(0.0, 1.0),
         );
     }
-    if expandable {
-        head = ui::disclosure(head, open, theme)
+    if expansion != Expansion::Fixed {
+        head = ui::disclosure(head, expansion == Expansion::Expanded, theme)
             .hover(rune::Color::TRANSPARENT)
             .label(full_label)
             .on_press_tx(super::toggle_fold(

@@ -389,7 +389,7 @@ impl Desktop {
         self.sync_open_thread_media();
         crate::requests::sync(self);
         self.decode_draft_attachments();
-        crate::timeline::sync_rows(self);
+        crate::timeline::TimelineRows::sync(self);
         if !skip_sidebar || selection_changed {
             self.sync_sidebar_outline();
         }

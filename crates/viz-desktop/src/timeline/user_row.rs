@@ -55,6 +55,19 @@ pub enum StackPos {
 }
 
 impl StackPos {
+    /// The position of the `nth` (1-based) of `count` consecutive prompts.
+    pub const fn of(nth: usize, count: usize) -> Self {
+        if count <= 1 {
+            Self::Single
+        } else if nth == 1 {
+            Self::First
+        } else if nth == count {
+            Self::Last
+        } else {
+            Self::Middle
+        }
+    }
+
     const fn corners(self) -> [f32; 4] {
         match self {
             Self::Single => [RADIUS_SURFACE; 4],

@@ -2,32 +2,23 @@
 //! (`"Worked for 22m ∨"`).
 
 use rune::{El, col, el, row, text};
-use viz_transcript::present::{WorkedState, format_clock_hm, format_duration, format_worked_label};
+use viz_transcript::present::{format_clock_hm, format_duration, format_worked_label};
 
 use super::lane;
 use crate::{
     app::Desktop,
     motion,
-    state::{TimelineItem, ToolBadge, TurnView},
+    state::ProjectedTurn,
     theme::{ICON_SMALL, RADIUS_SM, S2, S4, S6, S8, S12, Theme},
     ui,
 };
 
-/// Whether a work-log entry is still actively streaming or running.
-pub const fn is_live_work_item(item: &TimelineItem, streaming: bool) -> bool {
-    streaming
-        || matches!(
-            item,
-            TimelineItem::Tool(tool) if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
-        )
-}
-
 /// Renders the live Working header (`"● Working for 14s"`) as a direct row of
 /// the timeline's flat growth stack.
-pub fn live_working_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme) -> El {
+pub fn live_working_header(desktop: &Desktop, turn: &ProjectedTurn, theme: &Theme) -> El {
     let now = desktop.model.disclosure.tool_clock;
     let compacting = turn.compaction == Some(viz_client::protocol::CompactionStatus::InProgress);
-    let elapsed_ms = turn.elapsed_ms(now);
+    let elapsed_ms = turn.span.elapsed_ms(now);
     let prefix = if compacting {
         "Compacting for "
     } else if elapsed_ms.is_some() {
@@ -51,7 +42,7 @@ pub fn live_working_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme
                 .child(text(prefix).font(theme.ui).color(theme.muted))
                 .child(
                     motion::RollingCount::new(
-                        format!("{}-elapsed", turn.key),
+                        format!("{}-elapsed", turn.spec.key),
                         label,
                         value,
                         theme.ui,
@@ -63,7 +54,7 @@ pub fn live_working_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme
     );
 
     let header_row = row()
-        .key(format!("{}-working-head", turn.key))
+        .key(format!("{}-working-head", turn.spec.key))
         .role("status")
         .label(if compacting { "Compacting" } else { "Working" })
         .w_full()
@@ -83,7 +74,7 @@ pub fn live_working_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme
 
     lane(
         col()
-            .key(format!("{}-working", turn.key))
+            .key(format!("{}-working", turn.spec.key))
             .w_full()
             .pb(S2)
             .child(header_row),
@@ -92,23 +83,16 @@ pub fn live_working_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme
 
 /// Renders the Completed Turn Fold (`"Worked for 22m ∨"`) header as a direct
 /// row of the timeline's flat growth stack.
-pub fn completed_fold_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme) -> El {
-    let model = &desktop.model;
+pub fn completed_fold_header(desktop: &Desktop, turn: &ProjectedTurn, theme: &Theme) -> El {
     let fold_key = turn.fold_key();
-    let default_open = turn.interrupted || turn.work.failures > 0;
-    let open = model.is_fold_open(&fold_key, default_open);
-
-    let state = if turn.interrupted {
-        WorkedState::Interrupted
-    } else if turn.continued {
-        WorkedState::Continued
-    } else if turn.work.only_thought {
-        WorkedState::Thought
-    } else {
-        WorkedState::Worked
-    };
-    let label = format_worked_label(turn.duration_ms(), turn.work.total_steps, state);
-    let clock = turn.ended_at.and_then(format_clock_hm);
+    let default_open = turn.fold_default_open();
+    let open = desktop.model.is_fold_open(&fold_key, default_open);
+    let label = format_worked_label(
+        turn.span.duration_ms(),
+        turn.work.total_steps,
+        turn.worked_state(),
+    );
+    let clock = turn.span.ended_at.and_then(format_clock_hm);
 
     let header_key = format!("{fold_key}-header");
     let toggle_key = fold_key.clone();

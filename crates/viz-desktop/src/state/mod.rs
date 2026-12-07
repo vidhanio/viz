@@ -94,8 +94,8 @@ pub use self::{
         TimelineItem, ToolBadge, ToolRow, Transcript, User,
     },
     turns::{
-        MessageTarget, ProjectedTurn, TurnSegment, TurnView, WorkGroup, item_by_index, message_row,
-        turn_items, turn_specs_from,
+        MessageTarget, ProjectedTurn, StreamItem, TimeSpan, TurnProgress, TurnSegment, WorkGroup,
+        item_by_index, message_row, stream_items, stream_len, turn_specs_from,
     },
 };
 
