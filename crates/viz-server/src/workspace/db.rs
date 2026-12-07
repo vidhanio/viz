@@ -217,6 +217,12 @@ impl Database {
                 path: path.to_owned(),
                 source,
             })?;
+        // Seed SQLite query-planner statistics once at startup per SQLite's
+        // `PRAGMA optimize` guidance for long-lived connections.
+        sqlx::query("PRAGMA optimize = 0x10002")
+            .execute(&mut writer)
+            .await
+            .map_err(opening)?;
         let (views, live) = watch::channel(Arc::new(LiveViews::new(0)));
         let (jobs, inbox) = mpsc::unbounded_channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -360,6 +366,12 @@ async fn run_writer(
                 }
             }
             WriterMessage::Close(reply) => {
+                if let Err(error) = sqlx::query("PRAGMA optimize")
+                    .execute(&mut connection)
+                    .await
+                {
+                    tracing::debug!(%error, "PRAGMA optimize failed on database shutdown");
+                }
                 drop(connection);
                 if reply.send(()).is_err() {
                     tracing::debug!("shutdown caller stopped waiting");
@@ -496,6 +508,8 @@ fn writer_options(path: &Path) -> SqliteConnectOptions {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-16384")
         .busy_timeout(BUSY_TIMEOUT)
 }
 
@@ -505,6 +519,8 @@ fn reader_options(path: &Path) -> SqliteConnectOptions {
         .filename(path)
         .read_only(true)
         .pragma("query_only", "true")
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-16384")
         .busy_timeout(BUSY_TIMEOUT)
 }
 

@@ -10,7 +10,7 @@ use tokio::{
     net::UnixStream,
     sync::{Semaphore, mpsc},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
     HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello,
     rpc::{ErrorCode, Id, IncomingRequest, RpcError},
@@ -102,13 +102,17 @@ impl Server {
             "viz listening"
         );
         crate::daemon::ready(&format!("Listening on unix://{}", config.socket.display()))?;
-        loop {
+        let connections = TaskTracker::new();
+        let outcome = loop {
             let stream = tokio::select! {
-                () = self.stop.cancelled() => return Ok(()),
-                accepted = unix.accept() => accepted.map_err(crate::Failure::Serve)?,
+                () = self.stop.cancelled() => break Ok(()),
+                accepted = unix.accept() => match accepted {
+                    Ok(stream) => stream,
+                    Err(error) => break Err(crate::Failure::Serve(error)),
+                },
             };
             let server = Arc::clone(self);
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 if let Err(error) = server.connection(stream).await {
                     tracing::debug!(
                         error = &error as &dyn std::error::Error,
@@ -116,14 +120,17 @@ impl Server {
                     );
                 }
             });
-        }
+        };
+        connections.close();
+        connections.wait().await;
+        outcome
     }
 
     /// Reads one hello line, answers it, and hands the connection to either a
     /// local session or a peer proxy.
     async fn connection(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
         let mut lines = viz_rpc::Lines::new(stream);
-        let Some((id, hello)) = read_hello(&mut lines).await? else {
+        let Some((id, hello)) = read_hello(&mut lines, &self.stop).await? else {
             return Ok(());
         };
         if hello.protocol != PROTOCOL_VERSION {
@@ -343,11 +350,15 @@ fn dial_failure(error: &viz_rpc::Error, target: &str) -> DialFailure {
 /// for a reply, so both return `None` without writing.
 async fn read_hello(
     lines: &mut viz_rpc::Lines<UnixStream>,
+    stop: &CancellationToken,
 ) -> Result<Option<(Id<'static>, HelloRequest)>> {
-    let line = match tokio::time::timeout(HELLO_TIMEOUT, lines.next()).await {
-        Ok(Ok(Some(line))) => line,
-        Ok(Ok(None)) | Err(_) => return Ok(None),
-        Ok(Err(error)) => return Err(error.into()),
+    let line = tokio::select! {
+        () = stop.cancelled() => return Ok(None),
+        result = tokio::time::timeout(HELLO_TIMEOUT, lines.next()) => match result {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Err(_) => return Ok(None),
+            Ok(Err(error)) => return Err(error.into()),
+        },
     };
     let request = match parse_request(line.as_bytes()) {
         Ok(request) => request,

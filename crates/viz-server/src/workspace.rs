@@ -83,8 +83,7 @@ pub(crate) struct DirectoryBaseline {
 }
 
 pub(crate) struct Workspace {
-    /// Concurrent WAL reader pool paired with a serialized synchronous SQLite
-    /// writer thread.
+    /// Concurrent WAL reader pool paired with a serialized SQLite writer task.
     pub(crate) db: Arc<Database>,
     pub(crate) broadcast: Arc<broadcast::Publication>,
     /// The lock on the state directory, held for the server's lifetime.

@@ -21,6 +21,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 use viz_client::{Client, Endpoint};
 use viz_config::Component;
 
@@ -67,9 +68,17 @@ enum Command {
         args: Vec<String>,
     },
     /// Print the config file location and the effective server connection.
-    Config,
+    Config {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Connect to the server and print its identity and protocol.
-    Status,
+    Status {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Delegate to subagents and manage them. Agents viz runs use this to
     /// spawn their own subagents, passing their own thread as `--parent`.
     Agent {
@@ -171,11 +180,11 @@ impl Setup {
                 viz_desktop::run(self.config.as_deref(), args);
                 Ok(Exit::Success)
             }
-            Command::Config => self.print_config(),
-            Command::Status => {
+            Command::Config { json } => self.print_config(json),
+            Command::Status { json } => {
                 Self::logging("viz_client=warn");
                 let endpoint = self.endpoint()?;
-                Self::runtime()?.block_on(Self::status(&endpoint))
+                Self::runtime()?.block_on(Self::status(&endpoint, json))
             }
             Command::Agent { command, options } => {
                 self.connect(&options, async |context| command.run(context).await)
@@ -282,7 +291,7 @@ impl Setup {
         Ok(Exit::Success)
     }
 
-    fn print_config(&self) -> Result<Exit> {
+    fn print_config(&self, json: bool) -> Result<Exit> {
         let path = viz_config::config_path(self.config.as_deref())?;
         let exists = path.try_exists().map_err(|source| Error::Check {
             path: path.clone(),
@@ -290,6 +299,12 @@ impl Setup {
         })?;
         let endpoint = self.endpoint()?;
         let mut out = io::stdout().lock();
+        if json {
+            let view = ConfigView::new(path, exists, &endpoint);
+            serde_json::to_writer_pretty(&mut out, &view)?;
+            writeln!(out)?;
+            return Ok(Exit::Success);
+        }
         let state = if exists { "exists" } else { "missing" };
         writeln!(out, "config: {} ({state})", path.display())?;
         writeln!(out, "\n[client.server]")?;
@@ -307,15 +322,28 @@ impl Setup {
         Ok(Exit::Success)
     }
 
-    async fn status(endpoint: &Endpoint) -> Result<Exit> {
+    async fn status(endpoint: &Endpoint, json: bool) -> Result<Exit> {
         let connection = Client::connect(endpoint, None).await?;
         let hello = &connection.hello;
+        let mut out = io::stdout().lock();
+        if json {
+            serde_json::to_writer_pretty(
+                &mut out,
+                &StatusView {
+                    endpoint: endpoint.to_string(),
+                    version: &hello.version,
+                    protocol: hello.protocol,
+                    environment: &hello.environment,
+                    host: hello.host.as_str(),
+                },
+            )?;
+            writeln!(out)?;
+            return Ok(Exit::Success);
+        }
         writeln!(
-            io::stdout().lock(),
+            out,
             "{endpoint}: viz {} (protocol {}), environment {}",
-            hello.version,
-            hello.protocol,
-            hello.environment
+            hello.version, hello.protocol, hello.environment
         )?;
         Ok(Exit::Success)
     }
@@ -329,4 +357,53 @@ impl Setup {
             .with_writer(io::stderr)
             .init();
     }
+}
+
+#[derive(Serialize)]
+struct ConfigView {
+    config: PathBuf,
+    exists: bool,
+    endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+}
+
+impl ConfigView {
+    fn new(config: PathBuf, exists: bool, endpoint: &Endpoint) -> Self {
+        let (socket, ssh, command) = match endpoint {
+            Endpoint::Unix { path } => (Some(path.clone()), None, None),
+            Endpoint::Ssh {
+                destination,
+                command,
+            } => (
+                None,
+                Some(destination.clone()),
+                Some(format!(
+                    "{} server stdio",
+                    command.as_deref().unwrap_or("viz")
+                )),
+            ),
+        };
+        Self {
+            config,
+            exists,
+            endpoint: endpoint.to_string(),
+            socket,
+            ssh,
+            command,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StatusView<'a> {
+    endpoint: String,
+    version: &'a str,
+    protocol: u32,
+    environment: &'a str,
+    host: &'a str,
 }
