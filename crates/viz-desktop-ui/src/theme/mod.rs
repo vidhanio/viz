@@ -194,7 +194,7 @@ pub fn install(config: &ThemeConfig, scene_theme: Option<&str>) -> Option<String
     if let Some(name) = scene_theme {
         match Scheme::builtin(name) {
             Ok(scheme) => {
-                _ = THEMES.set((Theme::new(&scheme), None));
+                _ = THEMES.set((Theme::from_scheme(&scheme), None));
                 return None;
             }
             Err(error) => return Some(format!("VIZ_SCENE_THEME: {error}")),
@@ -210,42 +210,15 @@ pub fn install(config: &ThemeConfig, scene_theme: Option<&str>) -> Option<String
         config
             .0
             .get(key)
-            .map_or_else(|| Ok(builtin(default)), resolve)
+            .map_or_else(|| Ok(builtin(default)), Scheme::from_config)
             .unwrap_or_else(|e| {
                 errors.push(format!("theme.{key}: {e}"));
                 builtin(default)
             })
     };
     let [dark, light] = [side("dark", DEFAULT_DARK), side("light", DEFAULT_LIGHT)];
-    _ = THEMES.set((Theme::new(&dark), Some(Theme::new(&light))));
+    _ = THEMES.set((Theme::from_scheme(&dark), Some(Theme::from_scheme(&light))));
     (!errors.is_empty()).then(|| errors.join("\n"))
-}
-
-fn resolve(value: &toml::Value) -> Result<Scheme, String> {
-    let table = match value {
-        toml::Value::String(name) => return Scheme::builtin(name),
-        toml::Value::Table(table) => table,
-        _ => return Err("expected a scheme name, or a table with colors or file".into()),
-    };
-    if let Some(key) = table
-        .keys()
-        .find(|key| !matches!(key.as_str(), "colors" | "file"))
-    {
-        return Err(format!("unknown key \"{key}\"; expected colors or file"));
-    }
-    match (table.get("colors"), table.get("file")) {
-        (Some(colors), None) => Scheme::from_colors(
-            &colors
-                .clone()
-                .try_into()
-                .map_err(|_| "colors: expected base00 to base0F as \"#rrggbb\" strings")?,
-        )
-        .map_err(|e| format!("colors: {e}")),
-        (None, Some(toml::Value::String(path))) => Scheme::from_file(path),
-        (None, Some(_)) => Err("file: expected a path".into()),
-        (Some(_), Some(_)) => Err("set colors or file, not both".into()),
-        (None, None) => Err("expected colors or file".into()),
-    }
 }
 
 fn builtin(name: &str) -> Scheme {
@@ -257,8 +230,8 @@ impl Theme {
     pub fn get(dark: bool) -> &'static Self {
         let (night, day) = THEMES.get_or_init(|| {
             (
-                Self::new(&builtin(DEFAULT_DARK)),
-                Some(Self::new(&builtin(DEFAULT_LIGHT))),
+                Self::from_scheme(&builtin(DEFAULT_DARK)),
+                Some(Self::from_scheme(&builtin(DEFAULT_LIGHT))),
             )
         });
         if dark {
@@ -266,10 +239,6 @@ impl Theme {
         } else {
             day.as_ref().unwrap_or(night)
         }
-    }
-
-    fn new(scheme: &Scheme) -> Self {
-        palette::build_theme(scheme)
     }
 
     /// Flat base16 tooltip appearance built via `rune_kit::TooltipStyle` for

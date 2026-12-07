@@ -88,6 +88,39 @@ impl Scheme {
         Self::from_yaml(&yaml).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Parses a built-in scheme name, or an inline `{ colors }` or
+    /// `{ file }` table from `config.toml`.
+    ///
+    /// # Errors
+    /// Returns a message when the value has an unknown shape, both `colors`
+    /// and `file`, or a scheme that cannot be parsed.
+    pub(super) fn from_config(value: &toml::Value) -> Result<Self, String> {
+        let table = match value {
+            toml::Value::String(name) => return Self::builtin(name),
+            toml::Value::Table(table) => table,
+            _ => return Err("expected a scheme name, or a table with colors or file".into()),
+        };
+        if let Some(key) = table
+            .keys()
+            .find(|key| !matches!(key.as_str(), "colors" | "file"))
+        {
+            return Err(format!("unknown key \"{key}\"; expected colors or file"));
+        }
+        match (table.get("colors"), table.get("file")) {
+            (Some(colors), None) => Self::from_colors(
+                &colors
+                    .clone()
+                    .try_into()
+                    .map_err(|_| "colors: expected base00 to base0F as \"#rrggbb\" strings")?,
+            )
+            .map_err(|e| format!("colors: {e}")),
+            (None, Some(toml::Value::String(path))) => Self::from_file(path),
+            (None, Some(_)) => Err("file: expected a path".into()),
+            (Some(_), Some(_)) => Err("set colors or file, not both".into()),
+            (None, None) => Err("expected colors or file".into()),
+        }
+    }
+
     fn from_yaml(yaml: &str) -> Result<Self, String> {
         let file: SchemeFile = serde_saphyr::from_str(yaml).map_err(|e| e.to_string())?;
         if let Some(system) = file.system
