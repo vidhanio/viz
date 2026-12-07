@@ -32,6 +32,62 @@ impl RowDensity {
     }
 }
 
+/// How prominently a row is marked as chosen or keyboard-highlighted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Emphasis {
+    #[default]
+    Rest,
+    Selected,
+    Highlighted,
+    Both,
+}
+
+impl Emphasis {
+    const fn is_selected(self) -> bool {
+        matches!(self, Self::Selected | Self::Both)
+    }
+
+    const fn is_highlighted(self) -> bool {
+        matches!(self, Self::Highlighted | Self::Both)
+    }
+
+    const fn is_active(self) -> bool {
+        !matches!(self, Self::Rest)
+    }
+
+    const fn with_selected(self) -> Self {
+        if self.is_highlighted() {
+            Self::Both
+        } else {
+            Self::Selected
+        }
+    }
+
+    const fn without_selected(self) -> Self {
+        if self.is_highlighted() {
+            Self::Highlighted
+        } else {
+            Self::Rest
+        }
+    }
+
+    const fn with_highlighted(self) -> Self {
+        if self.is_selected() {
+            Self::Both
+        } else {
+            Self::Highlighted
+        }
+    }
+
+    const fn without_highlighted(self) -> Self {
+        if self.is_selected() {
+            Self::Selected
+        } else {
+            Self::Rest
+        }
+    }
+}
+
 /// Interactive list item for menus, comboboxes, command palette, and sidebar
 /// lists.
 ///
@@ -53,8 +109,7 @@ pub struct ListRow {
     leading_icon: Option<&'static Icon>,
     trailing: Option<El>,
     detail: Option<String>,
-    selected: bool,
-    highlighted: bool,
+    emphasis: Emphasis,
     disabled: bool,
     focus_for: Option<String>,
     press: Option<ElHook>,
@@ -72,8 +127,7 @@ pub fn list_row(key: impl Into<String>, title: impl Into<String>) -> ListRow {
         leading_icon: None,
         trailing: None,
         detail: None,
-        selected: false,
-        highlighted: false,
+        emphasis: Emphasis::Rest,
         disabled: false,
         focus_for: None,
         press: None,
@@ -81,14 +135,14 @@ pub fn list_row(key: impl Into<String>, title: impl Into<String>) -> ListRow {
 }
 
 /// Standard `24pt` section header row for grouped listboxes and pickers.
-pub fn list_header(key: impl Into<String>, label: &str, t: &Theme) -> El {
+pub fn list_header(key: impl Into<String>, label: &str, theme: &Theme) -> El {
     row()
         .key(key)
         .w_full()
         .h(S24)
         .px(S8)
         .center_y()
-        .child(section(label, t))
+        .child(section(label, theme))
 }
 
 impl ListRow {
@@ -138,23 +192,32 @@ impl ListRow {
         self
     }
 
-    /// Places quiet right-aligned metadata text (`t.mono_micro`, `t.faint`).
+    /// Places quiet right-aligned metadata text (`theme.mono_micro`,
+    /// `theme.faint`).
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
     }
 
-    /// Marks the row as the chosen/current item: `t.selected_subtle` fill,
+    /// Marks the row as the chosen/current item: `theme.selected_subtle` fill,
     /// strong ink, and the standard trailing check mark.
     pub const fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
+        self.emphasis = if selected {
+            self.emphasis.with_selected()
+        } else {
+            self.emphasis.without_selected()
+        };
         self
     }
 
-    /// Marks the row as keyboard-highlighted (`t.selected` fill, e.g., active
-    /// descendant in a combobox or palette).
+    /// Marks the row as keyboard-highlighted (`theme.selected` fill, e.g.,
+    /// active descendant in a combobox or palette).
     pub const fn highlighted(mut self, highlighted: bool) -> Self {
-        self.highlighted = highlighted;
+        self.emphasis = if highlighted {
+            self.emphasis.with_highlighted()
+        } else {
+            self.emphasis.without_highlighted()
+        };
         self
     }
 
@@ -178,27 +241,28 @@ impl ListRow {
     }
 
     /// Title and optional subtitle column, taking any custom subtitle element.
-    fn labels(&mut self, active: bool, t: &Theme) -> El {
+    fn labels(&mut self, theme: &Theme) -> El {
+        let active = self.emphasis.is_active();
         let title_color = if self.disabled {
-            t.faint
+            theme.faint
         } else if active {
-            t.text_strong
+            theme.text_strong
         } else {
-            t.text
+            theme.text
         };
         let mut title = text(&self.title)
             .font(if self.density == RowDensity::Compact {
-                t.panel_row
+                theme.panel_row
             } else if active {
-                t.ui_medium
+                theme.ui_medium
             } else {
-                t.ui
+                theme.ui
             })
             .color(title_color)
             .truncate()
             .help_when_truncated(&self.title);
         if !self.disabled {
-            title = title.group_color(t.text_strong);
+            title = title.group_color(theme.text_strong);
         }
 
         let labels = col()
@@ -211,8 +275,8 @@ impl ListRow {
         if let Some(subtitle) = &self.subtitle {
             labels.child(
                 text(subtitle)
-                    .font(t.small)
-                    .color(t.muted)
+                    .font(theme.small)
+                    .color(theme.muted)
                     .truncate()
                     .help_when_truncated(subtitle),
             )
@@ -221,27 +285,20 @@ impl ListRow {
         }
     }
 
-    /// Builds the list row element against `t`.
-    ///
-    /// A row without a press handler gets no hover wash or focus stop: it
-    /// looked and tabbed like a control that then did nothing.
-    pub fn build(mut self, t: &Theme) -> El {
-        let active = self.selected || self.highlighted;
-        let fill = if self.highlighted {
-            t.selected
-        } else if self.selected {
-            t.selected_subtle
+    /// The row frame, hover wash, and focus stop shared by every state.
+    fn frame(&self, theme: &Theme) -> El {
+        let fill = if self.emphasis.is_highlighted() {
+            theme.selected
+        } else if self.emphasis.is_selected() {
+            theme.selected_subtle
         } else {
             Color::TRANSPARENT
         };
-        let icon_color = if active { t.text } else { t.icon_muted };
-        let labels = self.labels(active, t);
-
         let mut item = row()
             .key(&self.key)
             .role("option")
             .label(&self.title)
-            .focus_selected(self.selected)
+            .focus_selected(self.emphasis.is_selected())
             .w_full()
             .h(self.density.height())
             .px(S8)
@@ -254,63 +311,86 @@ impl ListRow {
         if let Some(subtitle) = &self.subtitle {
             item = item.description(subtitle);
         }
-        if !self.disabled && self.press.is_some() {
-            item = item.hover_group();
-            if !self.highlighted {
-                item = item.hover(t.hover_wash).press(t.pressed_wash);
-            }
-            if let Some(input_key) = self.focus_for {
-                item = item.focusable(false).preserve_focus_on_press(true);
-                if self.highlighted {
-                    item = item.focus_ring_for(input_key, HAIRLINE, -HAIRLINE, t.accent);
-                }
-            } else {
-                item = item
-                    .focusable(true)
-                    .focus_ring(HAIRLINE, -HAIRLINE, t.accent);
-            }
+        if self.disabled || self.press.is_none() {
+            return item;
         }
-        let leading = self.leading.or_else(|| {
+        item = item.hover_group();
+        if !self.emphasis.is_highlighted() {
+            item = item.hover(theme.hover_wash).press(theme.pressed_wash);
+        }
+        if let Some(input_key) = self.focus_for.as_deref() {
+            item = item.focusable(false).preserve_focus_on_press(true);
+            if self.emphasis.is_highlighted() {
+                item = item.focus_ring_for(input_key, HAIRLINE, -HAIRLINE, theme.accent);
+            }
+        } else {
+            item = item
+                .focusable(true)
+                .focus_ring(HAIRLINE, -HAIRLINE, theme.accent);
+        }
+        item
+    }
+
+    /// Appends the leading mark, detail, check, and trailing slot, then applies
+    /// disabled opacity or the press handler.
+    fn decorate(mut self, mut item: El, theme: &Theme) -> El {
+        let icon_color = if self.emphasis.is_active() {
+            theme.text
+        } else {
+            theme.icon_muted
+        };
+        let leading = self.leading.take().or_else(|| {
             self.leading_icon.map(|glyph| {
                 let mark = icon(glyph, ICON).color(icon_color);
                 if self.disabled {
                     mark
                 } else {
-                    mark.group_color(t.text)
+                    mark.group_color(theme.text)
                 }
             })
         });
-        // The check comes and goes with selection; keys keep the trailing
-        // slot after it from taking over its identity.
-        item = item.children(leading.map(El::a11y_hidden)).child(labels);
-        if let Some(detail) = self.detail {
+        item = item.children(leading.map(El::a11y_hidden));
+        if let Some(detail) = self.detail.take() {
             item = item.child(
                 text(detail)
                     .key("detail")
-                    .font(t.mono_micro)
-                    .color(t.faint)
+                    .font(theme.mono_micro)
+                    .color(theme.faint)
                     .a11y_hidden(),
             );
         }
-        if self.selected {
+        // The check comes and goes with selection; keys keep the trailing
+        // slot after it from taking over its identity.
+        if self.emphasis.is_selected() {
             item = item.child(
                 icon(&CHECK, ICON_SMALL)
                     .key("check")
-                    .color(t.accent_text)
+                    .color(theme.accent_text)
                     .a11y_hidden(),
             );
         }
-        if let Some(mut trailing) = self.trailing {
+        if let Some(mut trailing) = self.trailing.take() {
             if trailing.key_ref().is_none() {
                 trailing.set_key("trailing");
             }
             item = item.child(trailing);
         }
         if self.disabled {
-            item = item.layer_opacity(0.50);
-        } else if let Some(press) = self.press {
-            item = press(item);
+            item.layer_opacity(0.50)
+        } else if let Some(press) = self.press.take() {
+            press(item)
+        } else {
+            item
         }
-        item
+    }
+
+    /// Builds the list row element against `theme`.
+    ///
+    /// A row without a press handler gets no hover wash or focus stop: it
+    /// looked and tabbed like a control that then did nothing.
+    pub fn build(mut self, theme: &Theme) -> El {
+        let labels = self.labels(theme);
+        let item = self.frame(theme).child(labels);
+        self.decorate(item, theme)
     }
 }
