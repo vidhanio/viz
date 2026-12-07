@@ -7,7 +7,7 @@
 //! shortcuts are blocked. Adding an overlay means adding a variant here, a
 //! row in [`Model::overlays`], and a case in [`Model::close_overlay`].
 
-use super::{Model, Picker};
+use super::{FooterMenu, Model, Picker};
 
 /// An open overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,10 +27,8 @@ pub enum Overlay {
     SidebarEdit,
     /// A thread card's context menu.
     ContextMenu,
-    /// The environment menu in the sidebar footer.
-    EnvMenu,
-    /// The info menu in the sidebar footer.
-    InfoMenu,
+    /// A sidebar footer popover.
+    FooterMenu(FooterMenu),
     /// A plan card's overflow menu.
     PlanMenu,
     /// The sidebar project filter combobox.
@@ -70,8 +68,7 @@ impl Model {
             self.git.popup.map(|_| Overlay::GitPopup),
             self.composer.open_picker.map(Overlay::Picker),
             sidebar.menu.as_ref().map(|_| Overlay::ContextMenu),
-            sidebar.env_menu.then_some(Overlay::EnvMenu),
-            sidebar.info_menu.then_some(Overlay::InfoMenu),
+            sidebar.footer_menu.map(Overlay::FooterMenu),
             self.timeline
                 .open_plan_menu
                 .as_ref()
@@ -125,14 +122,16 @@ impl Model {
                         self.composer.home_project.query.clear();
                         self.composer.home_project.highlighted = 0;
                     }
-                    _ => {}
+                    Picker::HomeEnv
+                    | Picker::DraftCheckout
+                    | Picker::DraftBranch
+                    | Picker::ThreadCheckout => {}
                 }
             }
             Overlay::GitPopup => self.git.popup = None,
             Overlay::SidebarEdit => sidebar.edit = None,
             Overlay::ContextMenu => sidebar.menu = None,
-            Overlay::EnvMenu => sidebar.env_menu = false,
-            Overlay::InfoMenu => sidebar.info_menu = false,
+            Overlay::FooterMenu(_) => sidebar.footer_menu = None,
             Overlay::PlanMenu => self.timeline.open_plan_menu = None,
             Overlay::ProjectFilter => {
                 sidebar.filter_open = false;
@@ -156,8 +155,7 @@ mod tests {
         model.palette.open = true;
         model.composer.lightbox = Some(0);
         model.composer.open_picker = Some(Picker::Model);
-        model.sidebar.env_menu = true;
-        model.sidebar.info_menu = true;
+        model.sidebar.footer_menu = Some(FooterMenu::Info);
         model.sidebar.filter_open = true;
         model.sidebar.hover_card = Some(viz_client::protocol::ThreadId::from_u128(1));
         let open = model.overlays(false);

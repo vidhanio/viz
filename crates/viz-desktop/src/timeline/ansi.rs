@@ -302,9 +302,9 @@ fn apply_sgr(params: &Params, state: &mut SgrState) {
                 }
             }
             39 => state.color = None,
-            48 | 58 => {
-                let _ = parse_extended_color(param, &mut iter);
-            }
+            // Background and underline colors are not rendered, but their
+            // parameters must still be consumed.
+            48 | 58 => drop(parse_extended_color(param, &mut iter)),
             _ => {}
         }
     }

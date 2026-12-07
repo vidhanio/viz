@@ -2,7 +2,7 @@
 //! canonical `viz://` entity URIs), and click handlers used across user
 //! bubbles, assistant prose, plans, task results, and tool inspectors.
 
-use std::{borrow::Cow, collections::HashMap, fmt::Write as _, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{LinkPaint, Span, Tx};
@@ -331,9 +331,7 @@ fn format_entity_link(
     tooltips
         .entry(uri_str.clone())
         .or_insert_with(|| resolve_viz_tooltip(uri, model));
-    let mut link = String::with_capacity(escaped.len() + uri_str.len() + 4);
-    let _ = write!(link, "[{escaped}]({uri_str})");
-    link
+    format!("[{escaped}]({uri_str})")
 }
 
 fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {

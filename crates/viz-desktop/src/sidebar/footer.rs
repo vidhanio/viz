@@ -9,7 +9,7 @@ use viz_client::protocol::EnvironmentStatus;
 use crate::{
     app::Desktop,
     keymap::Bind,
-    state::Status,
+    state::{FooterMenu, Status},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S12, Size, Theme},
     ui,
 };
@@ -67,7 +67,7 @@ pub(super) fn footer(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
 
 fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
-    let open = model.sidebar.env_menu;
+    let open = model.sidebar.footer_menu == Some(FooterMenu::Environments);
     let (dot_color, label, detail) = connection_summary(desktop, theme);
     let current = model.active_env_key();
     let display = if model.connected() { current } else { label };
@@ -97,7 +97,9 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
         .press(theme.pressed_wash)
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-        .on_press(|desktop: &mut Desktop| desktop.sidebar_toggle_env_menu())
+        .on_press(|desktop: &mut Desktop| {
+            desktop.sidebar_toggle_footer_menu(FooterMenu::Environments, None)
+        })
         .child(ui::dot(dot_color))
         .child(
             icon(machine, ICON_SMALL + 1.0)
@@ -121,7 +123,7 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
         .placement(Placement::TopStart)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|desktop: &mut Desktop| desktop.sidebar_close_env_menu())
+        .on_close(|desktop: &mut Desktop| desktop.sidebar_close_footer_menu())
         .trigger(trigger);
     if open {
         let mut item = MenuItem::new(current)
@@ -134,7 +136,7 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
                 MenuItem::new("Reconnect")
                     .icon(&ui::REFRESH_CW)
                     .on_select_tx(|desktop: &mut Desktop, tx| {
-                        desktop.sidebar_close_env_menu();
+                        desktop.sidebar_close_footer_menu();
                         desktop.reconnect(tx);
                     }),
             );
@@ -145,7 +147,7 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
 
 fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
-    let open = model.sidebar.env_menu;
+    let open = model.sidebar.footer_menu == Some(FooterMenu::Environments);
     let current = model
         .connection
         .environment
@@ -215,7 +217,9 @@ fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -
         .gap(S6)
         .center_y()
         .radius(RADIUS_CONTROL)
-        .on_press(|desktop: &mut Desktop| desktop.sidebar_toggle_env_menu())
+        .on_press(|desktop: &mut Desktop| {
+            desktop.sidebar_toggle_footer_menu(FooterMenu::Environments, None)
+        })
         .child(ui::dot(color))
         .child(
             icon(machine, ICON_SMALL + 1.0)
@@ -250,7 +254,7 @@ fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -
         .placement(Placement::TopStart)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|desktop: &mut Desktop| desktop.sidebar_close_env_menu())
+        .on_close(|desktop: &mut Desktop| desktop.sidebar_close_footer_menu())
         .trigger(trigger);
     if open {
         menu = ui::menu_items(menu, environment_items(desktop, theme));
@@ -295,20 +299,22 @@ fn environment_items<'a>(
 }
 
 fn info_button(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
-    let open = desktop.model.sidebar.info_menu;
+    let open = desktop.model.sidebar.footer_menu == Some(FooterMenu::Info);
     let trigger = rune_kit::IconButton::new(&ui::SETTINGS)
         .help("Shortcuts & config")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .expanded(open)
-        .on_press_tx(|desktop: &mut Desktop, tx| desktop.sidebar_toggle_info_menu(tx))
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.sidebar_toggle_footer_menu(FooterMenu::Info, Some(tx))
+        })
         .build(&theme.kit)
         .key(INFO_TRIGGER_KEY);
 
     if !open {
         return trigger;
     }
-    let close = |desktop: &mut Desktop| desktop.sidebar_close_info_menu();
+    let close = |desktop: &mut Desktop| desktop.sidebar_close_footer_menu();
     let shortcuts = [
         ("Command palette", Bind::Palette),
         ("Toggle sidebar", Bind::Sidebar),

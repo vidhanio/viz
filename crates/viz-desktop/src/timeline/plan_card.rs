@@ -93,7 +93,7 @@ pub fn mount_menu(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     {
         let copy_text = serialize_plan(&plan.content);
         let copy_id = format!("copy-{}", plan.key);
-        let _ = Menu::new(plan_menu_key(&plan.key))
+        Menu::new(plan_menu_key(&plan.key))
             .placement(Placement::BottomEnd)
             .min_width(164.0)
             .open(true)
@@ -104,7 +104,7 @@ pub fn mount_menu(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
                     desktop.timeline_copy_with_feedback(copy_id.clone(), copy_text.clone(), tx);
                 },
             ))
-            .build(&theme.overlay, layer);
+            .build_overlay(&theme.overlay, layer);
     }
 }
 

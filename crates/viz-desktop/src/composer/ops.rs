@@ -542,7 +542,7 @@ impl Desktop {
                         open.state = None;
                         open.loading = true;
                         open.history = None;
-                        open.cancel_history();
+                        open.pending_history = None;
                         tx.focus("draft", false);
                         self.request_watch(thread, Some(tx));
                     }
@@ -566,7 +566,7 @@ impl Desktop {
         };
         let request = self.model.ticket();
         self.model.composer.completion.request = Some(request);
-        let _ = self.spawn_rpc(
+        let sent = self.spawn_rpc(
             move |live| async move {
                 live.client
                     .request(&SearchFiles {
@@ -591,6 +591,9 @@ impl Desktop {
                 }
             },
         );
+        if !sent {
+            self.model.composer.completion.request = None;
+        }
     }
 
     fn apply_completion_choice(

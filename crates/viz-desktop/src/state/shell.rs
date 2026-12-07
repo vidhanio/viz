@@ -203,6 +203,24 @@ pub const MAX_CONCURRENT_MEDIA_FETCHES: usize = 4;
 /// Maximum concurrent content-plane entry hydration downloads per session.
 pub const MAX_CONCURRENT_ENTRY_FETCHES: usize = 2;
 
+/// One content-plane download of a trimmed transcript entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFetch {
+    pub thread: ThreadId,
+    pub entry: EntryId,
+    /// The timeline item key the entry renders under.
+    pub key: String,
+    pub ticket: super::Ticket,
+}
+
+/// One inline attachment preview download.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MediaFetch {
+    pub thread: ThreadId,
+    /// The attachment id.
+    pub id: String,
+}
+
 /// Ephemeral per-connection session state cleared atomically whenever the
 /// connection drops or switches environments.
 #[derive(Debug, Clone, Default)]
@@ -218,11 +236,11 @@ pub struct LiveSession {
     /// In-flight content-plane entry hydrations keyed by `(thread, entry)`.
     pub pending_entries: HashMap<(ThreadId, EntryId), super::Ticket>,
     /// Queued entry hydrations waiting for a concurrency slot.
-    pub queued_entries: VecDeque<(ThreadId, String, EntryId, super::Ticket)>,
-    /// In-flight inline attachment preview fetches `(thread, attachment_id)`.
-    pub pending_media: HashSet<(ThreadId, String)>,
+    pub queued_entries: VecDeque<EntryFetch>,
+    /// In-flight inline attachment preview fetches.
+    pub pending_media: HashSet<MediaFetch>,
     /// Queued inline attachment preview fetches waiting for a concurrency slot.
-    pub queued_media: VecDeque<(ThreadId, String)>,
+    pub queued_media: VecDeque<MediaFetch>,
     /// In-flight local attachment reads preventing overlapping reads on one
     /// composer target.
     pub attachment_reads: HashSet<AttachmentTarget>,
@@ -245,29 +263,22 @@ impl LiveSession {
             || self
                 .queued_entries
                 .iter()
-                .any(|(pending_thread, _, pending_entry, _)| {
-                    *pending_thread == thread && *pending_entry == entry
-                })
+                .any(|queued| queued.thread == thread && queued.entry == entry)
     }
 
     /// Enqueues or starts an entry hydration up to
     /// [`MAX_CONCURRENT_ENTRY_FETCHES`], returning `true` if it should dispatch
     /// immediately.
-    pub fn request_entry(
-        &mut self,
-        thread: ThreadId,
-        key: String,
-        entry: EntryId,
-        ticket: super::Ticket,
-    ) -> bool {
-        if self.has_entry_fetch(thread, entry) {
+    pub fn request_entry(&mut self, fetch: EntryFetch) -> bool {
+        if self.has_entry_fetch(fetch.thread, fetch.entry) {
             return false;
         }
         if self.pending_entries.len() < MAX_CONCURRENT_ENTRY_FETCHES {
-            self.pending_entries.insert((thread, entry), ticket);
+            self.pending_entries
+                .insert((fetch.thread, fetch.entry), fetch.ticket);
             true
         } else {
-            self.queued_entries.push_back((thread, key, entry, ticket));
+            self.queued_entries.push_back(fetch);
             false
         }
     }
@@ -279,20 +290,17 @@ impl LiveSession {
         thread: ThreadId,
         entry: EntryId,
         active_thread: Option<ThreadId>,
-    ) -> Option<(ThreadId, String, EntryId, super::Ticket)> {
+    ) -> Option<EntryFetch> {
         self.pending_entries.remove(&(thread, entry));
         if self.pending_entries.len() >= MAX_CONCURRENT_ENTRY_FETCHES {
             return None;
         }
-        while let Some((next_thread, next_key, next_entry, next_ticket)) =
-            self.queued_entries.pop_front()
-        {
-            if active_thread != Some(next_thread) {
-                continue;
+        while let Some(next) = self.queued_entries.pop_front() {
+            if active_thread == Some(next.thread) {
+                self.pending_entries
+                    .insert((next.thread, next.entry), next.ticket);
+                return Some(next);
             }
-            self.pending_entries
-                .insert((next_thread, next_entry), next_ticket);
-            return Some((next_thread, next_key, next_entry, next_ticket));
         }
         None
     }
@@ -300,38 +308,35 @@ impl LiveSession {
     /// Enqueues or starts an inline media fetch up to
     /// [`MAX_CONCURRENT_MEDIA_FETCHES`], returning `true` if it should dispatch
     /// immediately.
-    pub fn request_media(&mut self, thread: ThreadId, id: String) -> bool {
-        let pair = (thread, id);
-        if self.pending_media.contains(&pair) || self.queued_media.contains(&pair) {
+    pub fn request_media(&mut self, fetch: MediaFetch) -> bool {
+        if self.pending_media.contains(&fetch) || self.queued_media.contains(&fetch) {
             return false;
         }
         if self.pending_media.len() < MAX_CONCURRENT_MEDIA_FETCHES {
-            self.pending_media.insert(pair);
+            self.pending_media.insert(fetch);
             true
         } else {
-            self.queued_media.push_back(pair);
+            self.queued_media.push_back(fetch);
             false
         }
     }
 
-    /// Marks `(thread, id)` complete and promotes the next queued inline media
-    /// fetch for `active_thread`, if any.
+    /// Marks `fetch` complete and promotes the next queued inline media fetch
+    /// for `active_thread`, if any.
     pub fn finish_media(
         &mut self,
-        thread: ThreadId,
-        id: &str,
+        fetch: &MediaFetch,
         active_thread: Option<ThreadId>,
-    ) -> Option<(ThreadId, String)> {
-        self.pending_media.remove(&(thread, id.to_owned()));
+    ) -> Option<MediaFetch> {
+        self.pending_media.remove(fetch);
         if self.pending_media.len() >= MAX_CONCURRENT_MEDIA_FETCHES {
             return None;
         }
-        while let Some((next_thread, next_id)) = self.queued_media.pop_front() {
-            if active_thread != Some(next_thread) {
-                continue;
+        while let Some(next) = self.queued_media.pop_front() {
+            if active_thread == Some(next.thread) {
+                self.pending_media.insert(next.clone());
+                return Some(next);
             }
-            self.pending_media.insert((next_thread, next_id.clone()));
-            return Some((next_thread, next_id));
         }
         None
     }
@@ -434,7 +439,7 @@ impl SelectionState {
     pub const fn selected(&self) -> Option<ThreadId> {
         match self.target {
             ActiveTarget::Thread(thread) => Some(thread),
-            _ => None,
+            ActiveTarget::Home | ActiveTarget::Draft(_) => None,
         }
     }
 
@@ -442,14 +447,14 @@ impl SelectionState {
     pub fn new_thread(&self) -> Option<&NewThread> {
         match &self.target {
             ActiveTarget::Draft(draft) => Some(draft),
-            _ => None,
+            ActiveTarget::Home | ActiveTarget::Thread(_) => None,
         }
     }
 
     pub fn new_thread_mut(&mut self) -> Option<&mut NewThread> {
         match &mut self.target {
             ActiveTarget::Draft(draft) => Some(draft),
-            _ => None,
+            ActiveTarget::Home | ActiveTarget::Thread(_) => None,
         }
     }
 }
@@ -506,6 +511,15 @@ pub enum SidebarEdit {
     DeleteWithWorktree(ThreadId),
 }
 
+/// A sidebar footer popover; at most one is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FooterMenu {
+    /// The environment switcher.
+    Environments,
+    /// The read-only workspace and shortcuts popover.
+    Info,
+}
+
 /// Pure sidebar UI state: project filter, triage shelf collapses, hover card,
 /// inline rename, popovers, menus, and dialogs.
 #[derive(Debug, Clone)]
@@ -528,10 +542,8 @@ pub struct SidebarState {
     pub hover_card: Option<ThreadId>,
     /// Active inline title rename state on a thread card.
     pub inline_rename: Option<InlineRename>,
-    /// Whether the footer environment switcher menu is open.
-    pub env_menu: bool,
-    /// Whether the footer read-only workspace/shortcuts popover is open.
-    pub info_menu: bool,
+    /// The open footer popover, if any.
+    pub footer_menu: Option<FooterMenu>,
     /// Open row context menu, if any.
     pub menu: Option<ContextMenu>,
     /// Active delete confirmation dialog, if any.
@@ -549,8 +561,7 @@ impl Default for SidebarState {
             settled_limit: SETTLED_PAGE_SIZE,
             hover_card: None,
             inline_rename: None,
-            env_menu: false,
-            info_menu: false,
+            footer_menu: None,
             menu: None,
             edit: None,
         }
@@ -579,8 +590,7 @@ impl SidebarState {
         self.filter_active = 0;
         self.hover_card = None;
         self.inline_rename = None;
-        self.env_menu = false;
-        self.info_menu = false;
+        self.footer_menu = None;
         self.menu = None;
         self.edit = None;
     }

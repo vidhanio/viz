@@ -405,7 +405,7 @@ fn prepare_user_markdown(
         if let Some(url) = target {
             let prefix = if image { "!" } else { "" };
             let label = timeline_md::escape_link_label(&anchor.label);
-            let _ = write!(md, "{prefix}[{label}](<{url}>)");
+            write!(md, "{prefix}[{label}](<{url}>)").expect("writing to a String cannot fail");
         } else {
             md.push_str(&anchor.label);
         }

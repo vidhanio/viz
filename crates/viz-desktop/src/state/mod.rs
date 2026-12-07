@@ -43,7 +43,10 @@ use viz_client::protocol::{
 };
 
 pub use self::{
-    cache::{Checkouts, EnvState, EnvironmentView, HistoryWindow, OpenThread},
+    cache::{
+        Checkouts, EnvState, EnvironmentView, HistoryRequest, HistoryWindow, OpenThread,
+        PendingHistory,
+    },
     completion::{
         CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
         ThreadMentionKind, completion_choice_at, completion_count, completion_model_choice,
@@ -72,8 +75,9 @@ pub use self::{
     },
     prefs::Prefs,
     shell::{
-        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, NewThread, PaneSwitch,
-        SelectionState, SessionId, SidebarEdit, SidebarState, Status, WINDOW_SIZE,
+        ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, EntryFetch, FooterMenu,
+        MediaFetch, NewThread, PaneSwitch, SelectionState, SessionId, SidebarEdit, SidebarState,
+        Status, WINDOW_SIZE,
     },
     sidebar::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED, UndoTriage,
@@ -343,9 +347,8 @@ impl Model {
     /// Whether an older page of entries is currently being fetched.
     #[must_use]
     pub fn history_request(&self) -> Option<viz_client::protocol::EntryAnchor> {
-        self.open_thread()?
-            .pending_history()
-            .map(cache::PendingHistory::anchor)
+        let pending = self.open_thread()?.pending_history.as_ref()?;
+        Some(pending.request.anchor)
     }
 
     /// Whether the viewport is showing a detached search window.

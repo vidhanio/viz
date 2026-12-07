@@ -575,7 +575,7 @@ impl Desktop {
         if reset {
             let cache = self.model.cache_mut();
             if let Some(open) = cache.open_thread_existing_mut(thread) {
-                open.cancel_history();
+                open.pending_history = None;
             }
             cache.retain_open_thread(thread);
         }

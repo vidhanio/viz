@@ -29,7 +29,21 @@ impl Desktop {
             Overlay::Picker(Picker::Model) => self.widgets.model_query.clear(),
             Overlay::Picker(Picker::HomeProject) => self.widgets.home_project_query.clear(),
             Overlay::ProjectFilter => self.widgets.project_filter_query.clear(),
-            _ => {}
+            Overlay::Lightbox
+            | Overlay::Picker(
+                Picker::HomeEnv
+                | Picker::DraftCheckout
+                | Picker::DraftBranch
+                | Picker::ThreadCheckout,
+            )
+            | Overlay::GitPopup
+            | Overlay::SidebarEdit
+            | Overlay::ContextMenu
+            | Overlay::FooterMenu(_)
+            | Overlay::PlanMenu
+            | Overlay::Completion
+            | Overlay::InlineRename
+            | Overlay::HoverCard => {}
         }
         self.model.close_overlay(overlay);
     }

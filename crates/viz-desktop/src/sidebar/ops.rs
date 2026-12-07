@@ -9,9 +9,9 @@ use viz_client::protocol::{
 use crate::{
     app::Desktop,
     state::{
-        ContextMenu, ContextMenuTarget, ContextSubmenu, InlineRename, NewThread, ProjectFilter,
-        SETTLED_PAGE_SIZE, SidebarEdit, UndoTriage, project_filter_options, step_index,
-        thread_title,
+        ContextMenu, ContextMenuTarget, ContextSubmenu, FooterMenu, InlineRename, NewThread,
+        ProjectFilter, SETTLED_PAGE_SIZE, SidebarEdit, UndoTriage, project_filter_options,
+        step_index, thread_title,
     },
     ui::NavKey,
 };
@@ -154,27 +154,15 @@ impl Desktop {
         self.finish_mutation(tx, true);
     }
 
-    pub fn sidebar_toggle_env_menu(&mut self) {
-        let open = !self.model.sidebar.env_menu;
-        self.model.sidebar.info_menu = false;
-        self.model.sidebar.env_menu = open;
-        self.finish_mutation(None, true);
+    /// Opens `menu`, or closes it when it is already open.
+    pub fn sidebar_toggle_footer_menu(&mut self, menu: FooterMenu, tx: Option<&mut Tx>) {
+        let footer_menu = &mut self.model.sidebar.footer_menu;
+        *footer_menu = (*footer_menu != Some(menu)).then_some(menu);
+        self.finish_mutation(tx, true);
     }
 
-    pub fn sidebar_close_env_menu(&mut self) {
-        self.model.sidebar.env_menu = false;
-        self.finish_mutation(None, true);
-    }
-
-    pub fn sidebar_toggle_info_menu(&mut self, tx: &mut Tx) {
-        let open = !self.model.sidebar.info_menu;
-        self.model.sidebar.env_menu = false;
-        self.model.sidebar.info_menu = open;
-        self.finish_mutation(Some(tx), true);
-    }
-
-    pub fn sidebar_close_info_menu(&mut self) {
-        self.model.sidebar.info_menu = false;
+    pub fn sidebar_close_footer_menu(&mut self) {
+        self.model.sidebar.footer_menu = None;
         self.finish_mutation(None, true);
     }
 

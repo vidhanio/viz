@@ -35,7 +35,7 @@ pub struct OpenThread {
     /// Detached search window while the watched transcript continues updating.
     pub history: Option<HistoryWindow>,
     /// Outstanding viewport request and the entries observed while waiting.
-    pending_history: Option<PendingHistory>,
+    pub pending_history: Option<PendingHistory>,
     /// Per-attachment inline preview fetch lifecycle, keyed by attachment id.
     ///
     /// Decoded GPU textures live outside the pure model in `ShellWidgets`,
@@ -44,22 +44,6 @@ pub struct OpenThread {
 }
 
 impl OpenThread {
-    /// Starts retaining observed entries for a history page request.
-    pub fn begin_history(&mut self, anchor: EntryAnchor, ticket: Ticket) {
-        self.pending_history = Some(PendingHistory::new(anchor, ticket));
-    }
-
-    /// The outstanding history page request, if any.
-    #[must_use]
-    pub const fn pending_history(&self) -> Option<&PendingHistory> {
-        self.pending_history.as_ref()
-    }
-
-    /// Drops the outstanding request.
-    pub fn cancel_history(&mut self) {
-        self.pending_history = None;
-    }
-
     /// Retains entries delivered by the watch while a history page is pending.
     pub fn observe_entries(&mut self, entries: &[Entry]) {
         if let Some(pending) = &mut self.pending_history {
@@ -76,36 +60,29 @@ impl OpenThread {
     }
 }
 
+/// One history page read: the page position and the ticket identifying its
+/// reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryRequest {
+    pub anchor: EntryAnchor,
+    pub ticket: Ticket,
+}
+
 /// One outstanding history page request and the entries observed while it was
 /// in flight.
 #[derive(Debug, Clone)]
 pub struct PendingHistory {
-    anchor: EntryAnchor,
-    ticket: Ticket,
+    pub request: HistoryRequest,
     observed: HashMap<EntryId, Entry>,
 }
 
 impl PendingHistory {
-    /// Starts a request for `anchor` identified by `ticket`.
     #[must_use]
-    pub fn new(anchor: EntryAnchor, ticket: Ticket) -> Self {
+    pub fn new(request: HistoryRequest) -> Self {
         Self {
-            anchor,
-            ticket,
+            request,
             observed: HashMap::new(),
         }
-    }
-
-    /// The page position this request is waiting for.
-    #[must_use]
-    pub const fn anchor(&self) -> EntryAnchor {
-        self.anchor
-    }
-
-    /// Whether a completion belongs to this request.
-    #[must_use]
-    pub fn matches(&self, anchor: EntryAnchor, ticket: Ticket) -> bool {
-        self.anchor == anchor && self.ticket == ticket
     }
 
     /// Retains the newest revision of every entry delivered while waiting.
@@ -122,19 +99,14 @@ impl PendingHistory {
     }
 
     /// Replaces page rows that are older than an observed revision.
-    ///
-    /// Returns whether any row was replaced.
-    pub fn reconcile(&self, entries: &mut [Entry]) -> bool {
-        let mut replaced = false;
+    pub fn reconcile(&self, entries: &mut [Entry]) {
         for entry in entries.iter_mut() {
             if let Some(newer) = self.observed.get(&entry.id)
                 && newer.rev > entry.rev
             {
                 *entry = newer.clone();
-                replaced = true;
             }
         }
-        replaced
     }
 }
 
@@ -222,7 +194,7 @@ impl EnvState {
     /// Cancels the open thread's outstanding history page request.
     pub fn cancel_pending_history(&mut self) {
         if let Some((_, open)) = &mut self.open_thread {
-            open.cancel_history();
+            open.pending_history = None;
         }
     }
 

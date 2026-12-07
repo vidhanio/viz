@@ -6,6 +6,7 @@ use std::{mem, ops::Range, path::PathBuf};
 use rune::Tx;
 use viz_client::{
     Client,
+    content::DownloadedContent,
     protocol::{
         CancelChild, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
         FileContent, FileRoot, LineWindow, ListEntries, ReadFile, SendInput, ThreadId, VizUri,
@@ -17,8 +18,9 @@ use super::file_preview::{FilePreview, FilePreviewBody, PreviewFile, PreviewLine
 use crate::{
     app::Desktop,
     state::{
-        AsyncSlot, EntryAction, HistoryWindow, MessageTarget, Model, Ticket, TimelineItem,
-        Transcript, timeline::AttachmentRead,
+        AsyncSlot, EntryAction, EntryFetch, HistoryRequest, HistoryWindow, MediaFetch,
+        MessageTarget, Model, PendingHistory, Ticket, TimelineItem, Transcript,
+        timeline::AttachmentRead,
     },
     ui::Tone,
 };
@@ -119,7 +121,7 @@ impl Desktop {
         {
             let open = self.model.cache_mut().open_thread_mut(thread);
             open.history = None;
-            open.cancel_history();
+            open.pending_history = None;
             self.model.timeline.bump_fold_rev();
             self.end_history_recall();
         }
@@ -210,8 +212,11 @@ impl Desktop {
         if self.model.selection.watch.live() != Some(thread) {
             return;
         }
-        let ticket = self.model.ticket();
-        self.begin_history_request(thread, anchor, ticket);
+        let request = HistoryRequest {
+            anchor,
+            ticket: self.model.ticket(),
+        };
+        self.begin_history_request(thread, request);
         let sent = self.spawn_rpc(
             move |live| async move {
                 live.client
@@ -222,14 +227,13 @@ impl Desktop {
                     })
                     .await
             },
-            move |desktop, tx, res| {
+            move |desktop, tx, page| {
                 if desktop.model.selection.watch.live() != Some(thread)
                     || desktop.model.selection.selected() != Some(thread)
                 {
                     return;
                 }
-                let page = res.ok();
-                desktop.apply_history_loaded_direct(thread, anchor, ticket, page, tx);
+                desktop.apply_history_loaded_direct(thread, request, page, tx);
             },
         );
         if !sent {
@@ -239,112 +243,119 @@ impl Desktop {
 
     /// Records an outstanding history read and retains every revision the
     /// thread watch delivers until that page is installed.
-    fn begin_history_request(&mut self, thread: ThreadId, anchor: EntryAnchor, ticket: Ticket) {
+    fn begin_history_request(&mut self, thread: ThreadId, request: HistoryRequest) {
         self.model
             .cache_mut()
             .open_thread_mut(thread)
-            .begin_history(anchor, ticket);
+            .pending_history = Some(PendingHistory::new(request));
     }
 
     /// Drops the outstanding request.
     fn finish_history_request(&mut self, thread: ThreadId) {
-        let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) else {
-            return;
-        };
-        open.cancel_history();
+        if let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) {
+            open.pending_history = None;
+        }
     }
 
+    /// Installs a history page if it answers the outstanding `request`.
     fn apply_history_loaded_direct(
         &mut self,
         thread: ThreadId,
-        anchor: EntryAnchor,
-        ticket: Ticket,
-        page: Option<EntryPage>,
+        request: HistoryRequest,
+        page: viz_client::Result<EntryPage>,
         tx: &mut Tx,
     ) {
-        let matches = self
+        let outstanding = self
             .model
             .open_thread()
-            .and_then(|open| open.pending_history())
-            .is_some_and(|pending| pending.matches(anchor, ticket));
-        if self.model.selection.selected() != Some(thread) || !matches {
+            .and_then(|open| open.pending_history.as_ref())
+            .is_some_and(|pending| pending.request == request);
+        if self.model.selection.selected() != Some(thread) || !outstanding {
             return;
         }
-        let Some(mut page) = page else {
-            self.finish_history_request(thread);
-            self.show_toast(tx, "Couldn’t load message history", None, Tone::Danger);
+        let mut page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                self.finish_history_request(thread);
+                let detail = Some(viz_client::report(&error));
+                self.show_toast(tx, "Couldn’t load message history", detail, Tone::Danger);
+                return;
+            }
+        };
+        // The page and the live watch travel over different streams, so the
+        // page may carry a row older than a revision the watch already
+        // applied. Reconcile before any anchor path builds a window from it.
+        let open = self.model.cache_mut().open_thread_mut(thread);
+        open.reconcile_page(&mut page.entries);
+        open.pending_history = None;
+        match request.anchor {
+            EntryAnchor::Before { entry } => self.install_earlier_page(thread, entry, &page),
+            EntryAnchor::Around { entry } => self.install_page_around(thread, entry, &page, tx),
+            EntryAnchor::After { .. } => self.install_later_page(thread, &page, tx),
+            EntryAnchor::Latest => {}
+        }
+    }
+
+    /// Prepends an older page; a detached window parked at its bottom keeps
+    /// reading forward.
+    fn install_earlier_page(&mut self, thread: ThreadId, before: EntryId, page: &EntryPage) {
+        let open = self.model.cache_mut().open_thread_mut(thread);
+        let transcript = open
+            .history
+            .as_mut()
+            .map_or(&mut open.transcript, |window| &mut window.transcript);
+        transcript.prepend(page);
+        if page.before == Some(before) {
+            transcript.before = None;
+        }
+        let next_after = open
+            .history
+            .as_ref()
+            .filter(|window| window.at_bottom == Some(true))
+            .and_then(|window| window.after);
+        if let Some(entry) = next_after {
+            self.request_history_direct(thread, EntryAnchor::After { entry });
+        }
+    }
+
+    /// Opens a detached window centered on `entry` and reveals it.
+    fn install_page_around(
+        &mut self,
+        thread: ThreadId,
+        entry: EntryId,
+        page: &EntryPage,
+        tx: &mut Tx,
+    ) {
+        let transcript = Transcript::from_entries(&page.entries, page.before);
+        let Some(target) = crate::state::message_row(&transcript, entry) else {
+            self.show_toast(tx, "Message is no longer available", None, Tone::Warning);
             return;
         };
-        {
-            // The page and the live watch travel over different streams, so the
-            // page may carry a row older than a revision the watch already
-            // applied. Reconcile before any anchor path builds a window from
-            // it.
-            let open = self.model.cache_mut().open_thread_mut(thread);
-            open.reconcile_page(&mut page.entries);
-            open.cancel_history();
-        }
-        match anchor {
-            EntryAnchor::Before { entry } => {
-                let next_after = {
-                    let open = self.model.cache_mut().open_thread_mut(thread);
-                    let transcript = open
-                        .history
-                        .as_mut()
-                        .map_or(&mut open.transcript, |window| &mut window.transcript);
-                    transcript.prepend(&page);
-                    if page.before == Some(entry) {
-                        transcript.before = None;
-                    }
-                    open.history
-                        .as_ref()
-                        .filter(|window| window.at_bottom == Some(true))
-                        .and_then(|window| window.after)
-                };
-                if let Some(after_entry) = next_after {
-                    self.request_history_direct(thread, EntryAnchor::After { entry: after_entry });
-                }
-            }
-            EntryAnchor::Around { entry } => {
-                let transcript = Transcript::from_entries(&page.entries, page.before);
-                let target = crate::state::message_row(&transcript, entry);
-                if target.is_some() {
-                    self.model.cache_mut().open_thread_mut(thread).history = Some(HistoryWindow {
-                        transcript,
-                        after: page.after,
-                        at_bottom: None,
-                    });
-                }
-                if let Some(target) = target {
-                    self.model.timeline.far_from_bottom = false;
-                    self.model.timeline.bump_fold_rev();
-                    self.end_history_recall();
-                    self.reveal_message_direct(thread, target, Some(tx));
-                } else {
-                    self.show_toast(tx, "Message is no longer available", None, Tone::Warning);
-                }
-            }
-            EntryAnchor::After { .. } => {
-                let reached_tail = {
-                    let open = self.model.cache_mut().open_thread_mut(thread);
-                    if let Some(window) = &mut open.history {
-                        window.transcript.append(&page.entries);
-                        window.after = page.after;
-                        window.after.is_none()
-                    } else {
-                        false
-                    }
-                };
-                if reached_tail {
-                    self.model.cache_mut().open_thread_mut(thread).history = None;
-                }
-                if reached_tail {
-                    self.model.timeline.bump_fold_rev();
-                    self.end_history_recall();
-                    tx.scroll_to_bottom(self.model.timeline_page_key());
-                }
-            }
-            EntryAnchor::Latest => {}
+        self.model.cache_mut().open_thread_mut(thread).history = Some(HistoryWindow {
+            transcript,
+            after: page.after,
+            at_bottom: None,
+        });
+        self.model.timeline.far_from_bottom = false;
+        self.model.timeline.bump_fold_rev();
+        self.end_history_recall();
+        self.reveal_message_direct(thread, target, Some(tx));
+    }
+
+    /// Appends a newer page to the detached window, reattaching to the live
+    /// transcript once the window reaches its tail.
+    fn install_later_page(&mut self, thread: ThreadId, page: &EntryPage, tx: &mut Tx) {
+        let open = self.model.cache_mut().open_thread_mut(thread);
+        let Some(window) = &mut open.history else {
+            return;
+        };
+        window.transcript.append(&page.entries);
+        window.after = page.after;
+        if window.after.is_none() {
+            open.history = None;
+            self.model.timeline.bump_fold_rev();
+            self.end_history_recall();
+            tx.scroll_to_bottom(self.model.timeline_page_key());
         }
     }
 
@@ -395,8 +406,9 @@ impl Desktop {
                 AsyncSlot::Idle => {}
             }
             let started = slot.begin(ticket);
-            if started && self.model.connection.live.request_media(thread, id.clone()) {
-                self.spawn_read_attachment(thread, id, AttachmentRead::Inline(ticket));
+            let fetch = MediaFetch { thread, id };
+            if started && self.model.connection.live.request_media(fetch.clone()) {
+                self.spawn_read_attachment(fetch, AttachmentRead::Inline(ticket));
             }
         }
         self.finish_mutation(None, true);
@@ -501,8 +513,13 @@ impl Desktop {
             self.open_viz_uri(uri, tx);
         } else if let Some((path, lines)) = crate::timeline::file_preview::parse_file_link(url) {
             self.timeline_open_file_preview(path, lines, tx);
-        } else {
-            let _ = tx.open_url(url);
+        } else if let Err(error) = tx.open_url(url) {
+            self.show_toast(
+                tx,
+                "Couldn’t open link",
+                Some(error.to_string()),
+                Tone::Warning,
+            );
         }
     }
 
@@ -556,33 +573,25 @@ impl Desktop {
         if rows.is_empty() || active_preview_file(self, request).is_none() {
             return;
         }
-        let next = {
-            let Some(preview) = self.widgets.file_preview.as_mut() else {
-                return;
+        let next = self.widgets.file_preview.as_mut().and_then(|preview| {
+            let FilePreviewBody::Text { lines, .. } = &mut preview.body else {
+                return None;
             };
-            if let FilePreviewBody::Text { lines, .. } = &mut preview.body {
-                if lines.pending {
-                    lines.visible_while_pending = Some(rows);
-                    None
-                } else if let Some(start) = lines.next_start(&rows) {
-                    lines.pending = true;
-                    preview.source.as_ref().map(|file| {
-                        (
-                            preview.request,
-                            file.root.clone(),
-                            preview.path.clone(),
-                            start,
-                        )
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
+            if lines.pending {
+                lines.visible_while_pending = Some(rows);
+                return None;
             }
-        };
-        if let Some((req, root, path, start)) = next {
-            self.spawn_read_preview_window(req, root, path, start);
+            let start = lines.next_start(&rows)?;
+            let file = preview.source.as_ref()?;
+            lines.pending = true;
+            Some(PreviewWindow {
+                root: file.root.clone(),
+                path: preview.path.clone(),
+                start,
+            })
+        });
+        if let Some(window) = next {
+            self.spawn_read_preview_window(request, window);
         }
         self.finish_mutation(None, true);
     }
@@ -604,11 +613,14 @@ impl Desktop {
         };
         let fetch = match resolve_preview_file(&self.model, &preview.path) {
             Ok((path, source)) => {
-                let start = lines.map_or(0, |(start, _)| start.saturating_sub(13));
-                let root = source.root.clone();
-                preview.path.clone_from(&path);
+                let window = PreviewWindow {
+                    root: source.root.clone(),
+                    path: path.clone(),
+                    start: lines.map_or(0, |(start, _)| start.saturating_sub(13)),
+                };
+                preview.path = path;
                 preview.source = Some(source);
-                Some((root, path, start))
+                Some(window)
             }
             Err(error) => {
                 preview.body = FilePreviewBody::Error(error.into());
@@ -616,8 +628,8 @@ impl Desktop {
             }
         };
         self.widgets.file_preview = Some(preview);
-        if let Some((root, path, start)) = fetch {
-            self.spawn_read_preview_window(request, root, path, start);
+        if let Some(window) = fetch {
+            self.spawn_read_preview_window(request, window);
         }
         self.finish_mutation(Some(tx), true);
     }
@@ -645,7 +657,7 @@ impl Desktop {
             self.finish_mutation(Some(tx), true);
             return;
         }
-        self.spawn_read_attachment(thread, id, AttachmentRead::Preview(request));
+        self.spawn_read_attachment(MediaFetch { thread, id }, AttachmentRead::Preview(request));
         self.finish_mutation(Some(tx), true);
     }
 
@@ -688,9 +700,7 @@ impl Desktop {
             VizUri::Thread {
                 thread,
                 entry: None,
-            } => {
-                self.open_delegated_thread(thread, tx);
-            }
+            } => self.open_delegated_thread(thread, tx),
             VizUri::Thread {
                 thread,
                 entry: Some(entry),
@@ -699,65 +709,48 @@ impl Desktop {
                 if self.model.selection.selected() != Some(thread) {
                     self.select_thread(thread, Some(tx));
                 }
-                self.model.palette.message_jump = Some((thread, entry));
-                self.continue_message_jump(Some(tx));
-                self.finish_mutation(Some(tx), false);
+                self.jump_to_message(thread, entry, tx);
+            }
+            VizUri::Entry { entry } => {
+                if let Some(thread) = self.model.selection.selected() {
+                    self.jump_to_message(thread, entry, tx);
+                } else {
+                    let detail = Some(entry.short());
+                    let title = "Open a thread to jump to this entry";
+                    self.show_toast(tx, title, detail, Tone::Neutral);
+                }
             }
             VizUri::Task { task } => {
-                if let Some(child) = self
+                let child = self
                     .model
                     .delegated()
                     .iter()
                     .find(|child| child.legacy_task_ids.contains(&task))
-                    .map(|child| child.id)
-                {
+                    .map(|child| child.id);
+                if let Some(child) = child {
                     self.open_delegated_thread(child, tx);
                 } else {
-                    self.show_toast(
-                        tx,
-                        "Historical subagent is unavailable",
-                        Some(task.short()),
-                        Tone::Neutral,
-                    );
-                }
-            }
-            VizUri::Entry { entry } => {
-                if let Some(thread) = self.model.selection.selected() {
-                    self.model.palette.message_jump = Some((thread, entry));
-                    self.continue_message_jump(Some(tx));
-                    self.finish_mutation(Some(tx), true);
-                } else {
-                    self.show_toast(
-                        tx,
-                        "Open a thread to jump to this entry",
-                        Some(entry.short()),
-                        Tone::Neutral,
-                    );
+                    let detail = Some(task.short());
+                    let title = "Historical subagent is unavailable";
+                    self.show_toast(tx, title, detail, Tone::Neutral);
                 }
             }
             VizUri::Project { project } => self.open_viz_project_uri(project, tx),
             VizUri::File { path, lines } => {
-                self.timeline_open_file_preview(
-                    path,
-                    lines.map(|(start, end)| (start.get() as usize, end.get() as usize)),
-                    tx,
-                );
+                let lines = lines.map(|(start, end)| (start.get() as usize, end.get() as usize));
+                self.timeline_open_file_preview(path, lines, tx);
             }
             VizUri::Attachment { thread, id } => {
-                let (name, _mime) = lookup_attachment_meta(&self.model, thread, &id);
+                let name = attachment_name(&self.model, thread, &id);
                 self.timeline_open_attachment_preview(thread, id, name, tx);
             }
             VizUri::Model {
                 harness,
-                model: model_value,
+                model,
                 thinking,
             } => {
-                let detail = match (harness, thinking) {
-                    (Some(harness), Some(level)) => format!("{harness} · {model_value} · {level}"),
-                    (Some(harness), None) => format!("{harness} · {model_value}"),
-                    (None, Some(level)) => format!("{model_value} · {level}"),
-                    (None, None) => model_value,
-                };
+                let detail = [harness, Some(model), thinking].into_iter().flatten();
+                let detail = detail.collect::<Vec<_>>().join(" · ");
                 self.show_toast(tx, "Model reference", Some(detail), Tone::Neutral);
             }
             VizUri::Run { run } => {
@@ -769,6 +762,14 @@ impl Desktop {
             }
             VizUri::Skill { name } => self.show_toast(tx, "Skill", Some(name), Tone::Neutral),
         }
+    }
+
+    /// Reveals `entry` in `thread`, fetching a page around it when it is not
+    /// in the current window.
+    fn jump_to_message(&mut self, thread: ThreadId, entry: EntryId, tx: &mut Tx) {
+        self.model.palette.message_jump = Some((thread, entry));
+        self.continue_message_jump(Some(tx));
+        self.finish_mutation(Some(tx), false);
     }
 
     fn open_delegated_thread(&mut self, thread: ThreadId, tx: &mut Tx) {
@@ -829,30 +830,31 @@ impl Desktop {
         else {
             return;
         };
-        let ticket = self.model.ticket();
-        if self
-            .model
-            .connection
-            .live
-            .request_entry(thread, key.clone(), entry, ticket)
-        {
-            self.spawn_read_entry(ticket, thread, key, entry);
+        let fetch = EntryFetch {
+            thread,
+            entry,
+            key,
+            ticket: self.model.ticket(),
+        };
+        if self.model.connection.live.request_entry(fetch.clone()) {
+            self.spawn_read_entry(fetch);
         }
     }
 
-    fn spawn_read_entry(&mut self, ticket: Ticket, thread: ThreadId, key: String, entry: EntryId) {
+    fn spawn_read_entry(&mut self, fetch: EntryFetch) {
+        let thread = fetch.thread;
+        let entry = fetch.entry;
         let sent = self.spawn_rpc(
             move |live| async move { fetch_entry(&live.client, thread, entry).await },
             move |desktop, tx, result| {
-                if desktop
+                let pending = desktop
                     .model
                     .connection
                     .live
                     .pending_entries
-                    .get(&(thread, entry))
-                    == Some(&ticket)
-                {
-                    desktop.apply_entry_loaded_direct(thread, &key, entry, result, tx);
+                    .get(&(thread, entry));
+                if pending == Some(&fetch.ticket) {
+                    desktop.apply_entry_loaded_direct(&fetch, result, tx);
                 }
             },
         );
@@ -868,95 +870,97 @@ impl Desktop {
 
     fn apply_entry_loaded_direct(
         &mut self,
-        thread: ThreadId,
-        key: &str,
-        entry: EntryId,
-        result: Result<(u64, Box<EntryData>), String>,
+        fetch: &EntryFetch,
+        result: Result<HydratedEntry, String>,
         tx: &mut Tx,
     ) {
+        let thread = fetch.thread;
+        let entry = fetch.entry;
         let next =
             self.model
                 .connection
                 .live
                 .finish_entry(thread, entry, self.model.selection.selected());
         let action = self.model.timeline.entry_actions.remove(&(thread, entry));
+        if let Some(EntryAction::Preview(request)) = action {
+            self.show_entry_preview(request, result);
+        } else {
+            match result {
+                Ok(hydrated) => {
+                    if matches!(action, Some(EntryAction::CopyPrompt))
+                        && let EntryData::Prompt { prompt, .. } = hydrated.data.as_ref()
+                    {
+                        self.model.timeline.copied_key = Some(format!("copy-{}", fetch.key));
+                        tx.copy(prompt.display_text());
+                    }
+                    self.install_hydrated_entry(thread, entry, hydrated);
+                }
+                Err(error) => {
+                    self.show_toast(tx, "Couldn’t load full entry", Some(error), Tone::Danger);
+                }
+            }
+        }
+        if let Some(next) = next
+            && self.model.connected()
+        {
+            self.spawn_read_entry(next);
+        }
+    }
+
+    /// Shows a downloaded entry in the preview modal opened for `request`.
+    fn show_entry_preview(&mut self, request: Ticket, result: Result<HydratedEntry, String>) {
+        let Some(preview) = self
+            .widgets
+            .file_preview
+            .as_mut()
+            .filter(|preview| preview.request == request)
+        else {
+            return;
+        };
+        preview.body = match result {
+            Ok(hydrated) => entry_preview_text(&hydrated.data).map_or_else(
+                || FilePreviewBody::Error("The entry has no displayable output.".into()),
+                FilePreviewBody::entry_text,
+            ),
+            Err(error) => FilePreviewBody::Error(error),
+        };
+    }
+
+    /// Replaces a trimmed entry in the open transcript and any detached
+    /// window. Entries above the auto-hydration limit stay trimmed and are
+    /// only ever shown in the preview modal.
+    fn install_hydrated_entry(
+        &mut self,
+        thread: ThreadId,
+        entry: EntryId,
+        hydrated: HydratedEntry,
+    ) {
         let oversized = self.model.selection.selected() == Some(thread)
             && self
                 .model
                 .transcript()
                 .into_iter()
                 .flat_map(|transcript| &transcript.items)
-                .any(|item| {
-                    item.partial_entry().is_some_and(|(id, size)| {
-                        id == entry && size > limits::AUTO_HYDRATE_ENTRY_BYTES
-                    })
-                });
-        match result {
-            Ok((rev, loaded)) => {
-                if let Some(EntryAction::Preview(request)) = action {
-                    if let Some(preview) = self
-                        .widgets
-                        .file_preview
-                        .as_mut()
-                        .filter(|pending| pending.request == request)
-                    {
-                        preview.body = entry_preview_text(&loaded).map_or_else(
-                            || {
-                                FilePreviewBody::Error(
-                                    "The entry has no displayable output.".into(),
-                                )
-                            },
-                            FilePreviewBody::entry_text,
-                        );
-                    }
-                } else {
-                    if let EntryData::Prompt { prompt, .. } = loaded.as_ref()
-                        && matches!(action, Some(EntryAction::CopyPrompt))
-                    {
-                        self.model.timeline.copied_key = Some(format!("copy-{key}"));
-                        tx.copy(prompt.display_text());
-                    }
-                    if !oversized
-                        && let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread)
-                    {
-                        if let Some(window) = &mut open.history {
-                            window
-                                .transcript
-                                .apply_hydration(entry, rev, (*loaded).clone());
-                        }
-                        open.transcript.apply_hydration(entry, rev, *loaded);
-                    }
-                }
-            }
-            Err(error) => {
-                if let Some(EntryAction::Preview(request)) = action
-                    && let Some(preview) = self
-                        .widgets
-                        .file_preview
-                        .as_mut()
-                        .filter(|pending| pending.request == request)
-                {
-                    preview.body = FilePreviewBody::Error(error);
-                } else {
-                    self.show_toast(tx, "Couldn’t load full entry", Some(error), Tone::Danger);
-                }
-            }
+                .filter_map(TimelineItem::partial_entry)
+                .any(|(id, size)| id == entry && size > limits::AUTO_HYDRATE_ENTRY_BYTES);
+        if oversized {
+            return;
         }
-        if let Some((next_thread, next_key, next_entry, ticket)) = next
-            && self.model.connected()
-        {
-            self.spawn_read_entry(ticket, next_thread, next_key, next_entry);
+        let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) else {
+            return;
+        };
+        let HydratedEntry { rev, data } = hydrated;
+        if let Some(window) = &mut open.history {
+            window
+                .transcript
+                .apply_hydration(entry, rev, (*data).clone());
         }
+        open.transcript.apply_hydration(entry, rev, *data);
     }
 
-    fn spawn_read_preview_window(
-        &mut self,
-        request: Ticket,
-        root: Option<FileRoot>,
-        path: String,
-        start: usize,
-    ) {
-        let window = LineWindow {
+    fn spawn_read_preview_window(&mut self, request: Ticket, window: PreviewWindow) {
+        let PreviewWindow { root, path, start } = window;
+        let lines = LineWindow {
             start: u32::try_from(start.saturating_add(1)).unwrap_or(u32::MAX),
             count: FILE_PREVIEW_WINDOW,
         };
@@ -967,11 +971,11 @@ impl Desktop {
                     .request(&ReadFile {
                         root: root.clone(),
                         path: path.clone(),
-                        window: Some(window),
+                        window: Some(lines),
                     })
                     .await
                     .map_err(|error| viz_client::report(&error))?;
-                if matches!(file.body, FileBody::Image) {
+                let image = if matches!(file.body, FileBody::Image) {
                     let payload = viz_client::content::file(
                         &live.client,
                         root,
@@ -981,10 +985,11 @@ impl Desktop {
                     )
                     .await
                     .map_err(|error| viz_client::report(&error))?;
-                    Ok((file, Some(payload.bytes)))
+                    Some(payload.bytes)
                 } else {
-                    Ok((file, None))
-                }
+                    None
+                };
+                Ok(PreviewRead { file, image })
             },
             move |desktop, tx, result| {
                 desktop.apply_file_preview_loaded_direct(request, result, tx);
@@ -1001,223 +1006,264 @@ impl Desktop {
     fn apply_file_preview_loaded_direct(
         &mut self,
         request: Ticket,
-        result: Result<(FileContent, Option<Vec<u8>>), String>,
+        result: Result<PreviewRead, String>,
         tx: &mut Tx,
     ) {
-        let Some(preview) = self.widgets.file_preview.as_mut() else {
+        let Some(preview) = self
+            .widgets
+            .file_preview
+            .as_mut()
+            .filter(|preview| preview.request == request)
+        else {
             return;
         };
-        if preview.request != request {
-            return;
-        }
-        match result {
-            Ok((content, image_bytes)) => {
-                preview.path.clone_from(&content.path);
-                match content.body {
-                    FileBody::Text {
-                        text,
-                        start_line,
-                        line_count,
-                        total_lines,
-                        ..
-                    } => {
-                        let start = start_line.saturating_sub(1) as usize;
-                        let (known_count, visible) = match &mut preview.body {
-                            FilePreviewBody::Text { lines, .. } => {
-                                (lines.count, lines.visible_while_pending.take())
-                            }
-                            _ => (0, None),
-                        };
-                        let count = total_lines.map_or_else(
-                            || known_count.max(start + line_count as usize + 64),
-                            |total| total as usize,
-                        );
-                        if line_count == 0 && count > 0 && start >= count {
-                            if let Some(file) = preview.source.as_ref() {
-                                let root = file.root.clone();
-                                let path = preview.path.clone();
-                                self.spawn_read_preview_window(
-                                    request,
-                                    root,
-                                    path,
-                                    count.saturating_sub(32),
-                                );
-                            }
-                            return;
-                        }
-                        let initial = matches!(preview.body, FilePreviewBody::Loading);
-                        preview.body = FilePreviewBody::Text {
-                            lines: PreviewLines::new(&preview.path, &text, start, count),
-                            size: content.size,
-                        };
-                        if initial
-                            && let Some(target) = preview
-                                .lines
-                                .map(|(line, _)| line.saturating_sub(1))
-                                .filter(|&line| line > 0)
-                        {
-                            crate::timeline::file_preview::scroll_to_line_tx(target, tx);
-                        }
-                        if let Some(visible) = visible {
-                            self.timeline_file_preview_visible(request, visible);
-                        }
-                    }
-                    FileBody::Image => {
-                        if let Some(bytes) = image_bytes {
-                            preview.body = FilePreviewBody::Image { size: content.size };
-                            self.decode_preview_image(&content.mime, bytes);
-                        } else {
-                            preview.body =
-                                FilePreviewBody::Error("Couldn’t download preview image".into());
-                        }
-                    }
-                    FileBody::Binary { .. } => {
-                        preview.body = FilePreviewBody::Binary {
-                            mime: content.mime,
-                            size: content.size,
-                        };
-                    }
-                }
-            }
+        let PreviewRead { file, image } = match result {
+            Ok(read) => read,
             Err(error) => {
                 preview.body = FilePreviewBody::Error(error);
+                return;
+            }
+        };
+        preview.path.clone_from(&file.path);
+        match file.body {
+            FileBody::Text {
+                text,
+                start_line,
+                line_count,
+                total_lines,
+                ..
+            } => {
+                let window = PreviewText {
+                    text,
+                    start: start_line.saturating_sub(1) as usize,
+                    line_count: line_count as usize,
+                    total_lines: total_lines.map(|total| total as usize),
+                    size: file.size,
+                };
+                self.show_preview_text(request, window, tx);
+            }
+            FileBody::Image => {
+                if let Some(bytes) = image {
+                    preview.body = FilePreviewBody::Image { size: file.size };
+                    self.decode_preview_image(&file.mime, bytes);
+                } else {
+                    preview.body = FilePreviewBody::Error("Couldn’t download preview image".into());
+                }
+            }
+            FileBody::Binary { .. } => {
+                preview.body = FilePreviewBody::Binary {
+                    mime: file.mime,
+                    size: file.size,
+                };
             }
         }
     }
 
-    fn spawn_read_attachment(
-        &mut self,
-        thread: ThreadId,
-        id: String,
-        preview_request: AttachmentRead,
-    ) {
-        let id_req = id.clone();
-        let id_failed = id.clone();
+    /// Installs one window of a text file preview, scrolling to the requested
+    /// line on first load. A window past the end of a file that shrank is
+    /// re-read near its new end.
+    fn show_preview_text(&mut self, request: Ticket, window: PreviewText, tx: &mut Tx) {
+        let Some(preview) = self.widgets.file_preview.as_mut() else {
+            return;
+        };
+        let (known_count, visible) = if let FilePreviewBody::Text { lines, .. } = &mut preview.body
+        {
+            (lines.count, lines.visible_while_pending.take())
+        } else {
+            (0, None)
+        };
+        let count = window
+            .total_lines
+            .unwrap_or_else(|| known_count.max(window.start + window.line_count + 64));
+        if window.line_count == 0 && count > 0 && window.start >= count {
+            if let Some(file) = &preview.source {
+                let retry = PreviewWindow {
+                    root: file.root.clone(),
+                    path: preview.path.clone(),
+                    start: count.saturating_sub(32),
+                };
+                self.spawn_read_preview_window(request, retry);
+            }
+            return;
+        }
+        let initial = matches!(preview.body, FilePreviewBody::Loading);
+        preview.body = FilePreviewBody::Text {
+            lines: PreviewLines::new(&preview.path, &window.text, window.start, count),
+            size: window.size,
+        };
+        if initial
+            && let Some(target) = preview
+                .lines
+                .map(|(line, _)| line.saturating_sub(1))
+                .filter(|&line| line > 0)
+        {
+            crate::timeline::file_preview::scroll_to_line_tx(target, tx);
+        }
+        if let Some(visible) = visible {
+            self.timeline_file_preview_visible(request, visible);
+        }
+    }
+
+    fn spawn_read_attachment(&mut self, fetch: MediaFetch, read: AttachmentRead) {
+        let thread = fetch.thread;
+        let id = fetch.id.clone();
+        let variant = match read {
+            AttachmentRead::Preview(_) => ContentVariant::Original,
+            AttachmentRead::Inline(_) => ContentVariant::Preview {
+                max_px: limits::ATTACHMENT_PREVIEW_PX,
+            },
+        };
+        let on_done_fetch = fetch.clone();
         let sent = self.spawn_rpc(
             move |live| async move {
-                let variant = if matches!(preview_request, AttachmentRead::Preview(_)) {
-                    ContentVariant::Original
-                } else {
-                    ContentVariant::Preview {
-                        max_px: limits::ATTACHMENT_PREVIEW_PX,
-                    }
-                };
                 viz_client::content::attachment(
                     &live.client,
                     thread,
-                    &id_req,
+                    &id,
                     variant,
                     limits::ATTACHMENT_TOTAL_BYTES,
                 )
                 .await
-                .map(|payload| (payload.mime, payload.bytes))
                 .map_err(|error| viz_client::report(&error))
             },
             move |desktop, _tx, result| {
-                desktop.apply_thread_attachment_loaded_direct(thread, id, preview_request, result);
+                desktop.apply_attachment_loaded(on_done_fetch, read, result)
             },
         );
         if !sent {
-            self.apply_thread_attachment_loaded_direct(
-                thread,
-                id_failed,
-                preview_request,
-                Err("Server disconnected".into()),
-            );
+            self.apply_attachment_loaded(fetch, read, Err("Server disconnected".into()));
         }
     }
 
-    fn apply_thread_attachment_loaded_direct(
+    fn apply_attachment_loaded(
         &mut self,
-        thread: ThreadId,
-        id: String,
-        preview_request: AttachmentRead,
-        result: Result<(String, Vec<u8>), String>,
+        fetch: MediaFetch,
+        read: AttachmentRead,
+        result: Result<DownloadedContent, String>,
     ) {
-        if let AttachmentRead::Preview(req) = preview_request {
-            let Some(preview) = self.widgets.file_preview.as_mut() else {
-                return;
-            };
-            if preview.request != req {
-                return;
-            }
-            match result {
-                Ok((mime, bytes)) => {
-                    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    if mime.starts_with("image/") {
-                        preview.body = FilePreviewBody::Image { size };
-                        self.decode_preview_image(&mime, bytes);
-                    } else if let Ok(text) = String::from_utf8(bytes) {
-                        preview.body = FilePreviewBody::Text {
-                            lines: PreviewLines::new(
-                                &preview.path,
-                                &text,
-                                0,
-                                text.split_terminator('\n').count(),
-                            ),
-                            size,
-                        };
-                    } else {
-                        preview.body = FilePreviewBody::Binary { mime, size };
-                    }
-                }
-                Err(error) => {
-                    preview.body = FilePreviewBody::Error(error);
-                }
-            }
-            return;
+        match read {
+            AttachmentRead::Preview(request) => self.show_attachment_preview(request, result),
+            AttachmentRead::Inline(ticket) => self.install_inline_attachment(fetch, ticket, result),
         }
+    }
 
-        let AttachmentRead::Inline(ticket) = preview_request else {
+    /// Shows a downloaded attachment in the preview modal opened for
+    /// `request`.
+    fn show_attachment_preview(
+        &mut self,
+        request: Ticket,
+        result: Result<DownloadedContent, String>,
+    ) {
+        let Some(preview) = self
+            .widgets
+            .file_preview
+            .as_mut()
+            .filter(|preview| preview.request == request)
+        else {
             return;
         };
-        if self
+        let DownloadedContent { bytes, mime } = match result {
+            Ok(content) => content,
+            Err(error) => {
+                preview.body = FilePreviewBody::Error(error);
+                return;
+            }
+        };
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if mime.starts_with("image/") {
+            preview.body = FilePreviewBody::Image { size };
+            self.decode_preview_image(&mime, bytes);
+        } else if let Ok(text) = String::from_utf8(bytes) {
+            let count = text.split_terminator('\n').count();
+            preview.body = FilePreviewBody::Text {
+                lines: PreviewLines::new(&preview.path, &text, 0, count),
+                size,
+            };
+        } else {
+            preview.body = FilePreviewBody::Binary { mime, size };
+        }
+    }
+
+    /// Records an inline prompt image download and decodes it, then starts
+    /// the next queued download for the open thread.
+    fn install_inline_attachment(
+        &mut self,
+        fetch: MediaFetch,
+        ticket: Ticket,
+        result: Result<DownloadedContent, String>,
+    ) {
+        let current = self
             .model
             .open_thread()
-            .and_then(|open| open.media_slots.get(&id))
-            .and_then(AsyncSlot::ticket)
-            != Some(ticket)
-        {
+            .and_then(|open| open.media_slots.get(&fetch.id))
+            .and_then(AsyncSlot::ticket);
+        if current != Some(ticket) {
             return;
         }
         let env = self.model.active_env_key().to_owned();
-        let next =
-            self.model
-                .connection
-                .live
-                .finish_media(thread, &id, self.model.selection.selected());
-        match result {
-            Ok((mime, bytes)) => {
-                let decodable = mime.starts_with("image/") && !bytes.is_empty();
-                if let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) {
-                    let slot = open.media_slots.entry(id.clone()).or_default();
-                    if decodable {
-                        slot.set_ready(());
-                    } else {
-                        slot.set_error("Attachment has no image preview");
-                    }
-                }
-                if decodable {
-                    self.decode_thread_attachment_image(&env, thread, id, &mime, bytes);
-                }
-            }
-            Err(error) => {
-                if let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) {
-                    open.media_slots.entry(id).or_default().set_error(error);
-                }
+        let next = self
+            .model
+            .connection
+            .live
+            .finish_media(&fetch, self.model.selection.selected());
+        let MediaFetch { thread, id } = fetch;
+        let decodable = matches!(
+            &result,
+            Ok(content) if content.mime.starts_with("image/") && !content.bytes.is_empty()
+        );
+        if let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) {
+            let slot = open.media_slots.entry(id.clone()).or_default();
+            match &result {
+                Ok(_) if decodable => slot.set_ready(()),
+                Ok(_) => slot.set_error("Attachment has no image preview"),
+                Err(error) => slot.set_error(error.clone()),
             }
         }
-        if let Some((next_thread, next_id)) = next
+        if decodable && let Ok(content) = result {
+            self.decode_thread_attachment_image(&env, thread, id, &content.mime, content.bytes);
+        }
+        if let Some(next) = next
             && self.model.connected()
             && let Some(ticket) = self
                 .model
                 .open_thread()
-                .and_then(|open| open.media_slots.get(&next_id))
+                .and_then(|open| open.media_slots.get(&next.id))
                 .and_then(AsyncSlot::ticket)
         {
-            self.spawn_read_attachment(next_thread, next_id, AttachmentRead::Inline(ticket));
+            self.spawn_read_attachment(next, AttachmentRead::Inline(ticket));
         }
     }
+}
+
+/// A window of lines to read from a previewed file.
+struct PreviewWindow {
+    root: Option<FileRoot>,
+    path: String,
+    /// The first 0-based line.
+    start: usize,
+}
+
+/// A previewed file's metadata, plus its downscaled bytes when it is an image.
+struct PreviewRead {
+    file: FileContent,
+    image: Option<Vec<u8>>,
+}
+
+/// One decoded text window of a previewed file.
+struct PreviewText {
+    text: String,
+    /// The window's first 0-based line.
+    start: usize,
+    line_count: usize,
+    /// Lines in the whole file, when the server reports it.
+    total_lines: Option<usize>,
+    size: u64,
+}
+
+/// A downloaded entry at its revision.
+struct HydratedEntry {
+    rev: u64,
+    data: Box<EntryData>,
 }
 
 fn quote_excerpt(source: &str) -> String {
@@ -1266,7 +1312,7 @@ fn entry_preview_text(entry: &EntryData) -> Option<String> {
         let mut output = String::new();
         for diff in tool.diffs() {
             use std::fmt::Write as _;
-            let _ = writeln!(output, "{}", diff.path);
+            writeln!(output, "{}", diff.path).expect("writing to a String cannot fail");
             output.push_str(&diff.new_text);
             output.push('\n');
         }
@@ -1316,20 +1362,23 @@ fn active_preview_file(desktop: &Desktop, request: Ticket) -> Option<&FilePrevie
     })
 }
 
-fn lookup_attachment_meta(model: &Model, thread: ThreadId, id: &str) -> (String, String) {
-    if let Some(open) = model.cache().open_thread(thread) {
-        for item in &open.transcript.items {
-            if let TimelineItem::User(user) = item
-                && let Some(att) = user
-                    .prompt
-                    .attachments()
-                    .find(|attachment| attachment.id == id)
-            {
-                return (att.name, att.mime);
-            }
+/// An attachment's file name from the open transcript, or its id when the
+/// prompt that carried it is not loaded.
+fn attachment_name(model: &Model, thread: ThreadId, id: &str) -> String {
+    let Some(open) = model.cache().open_thread(thread) else {
+        return id.to_owned();
+    };
+    for item in &open.transcript.items {
+        if let TimelineItem::User(user) = item
+            && let Some(attachment) = user
+                .prompt
+                .attachments()
+                .find(|attachment| attachment.id == id)
+        {
+            return attachment.name;
         }
     }
-    (id.to_owned(), "application/octet-stream".into())
+    id.to_owned()
 }
 
 async fn save_file(content: &Client, root: Option<FileRoot>, path: &str) -> Result<(), String> {
@@ -1364,7 +1413,7 @@ async fn fetch_entry(
     content: &Client,
     thread: ThreadId,
     entry: EntryId,
-) -> Result<(u64, Box<EntryData>), String> {
+) -> Result<HydratedEntry, String> {
     let (rev, bytes) = viz_client::content::entry_revisioned(
         content,
         thread,
@@ -1375,7 +1424,10 @@ async fn fetch_entry(
     .map_err(|error| viz_client::report(&error))?;
     tokio::task::spawn_blocking(move || {
         serde_json::from_slice::<EntryData>(&bytes)
-            .map(|data| (rev, Box::new(data)))
+            .map(|data| HydratedEntry {
+                rev,
+                data: Box::new(data),
+            })
             .map_err(|error| viz_client::report(&error))
     })
     .await
@@ -1399,7 +1451,7 @@ mod tests {
     use crate::{
         app::Desktop,
         state::{
-            SessionId,
+            HistoryRequest, SessionId,
             shell::{ActiveTarget, WatchState},
         },
     };
@@ -1433,9 +1485,11 @@ mod tests {
             request: viz_client::WatchId::default(),
             thread: THREAD,
         };
-        let anchor = EntryAnchor::Around { entry: ENTRY };
-        let ticket = desktop.model.ticket();
-        desktop.begin_history_request(THREAD, anchor, ticket);
+        let request = HistoryRequest {
+            anchor: EntryAnchor::Around { entry: ENTRY },
+            ticket: desktop.model.ticket(),
+        };
+        desktop.begin_history_request(THREAD, request);
         desktop.handle_session_event(
             SessionEvent::Change {
                 session: SessionId(1),
@@ -1449,9 +1503,8 @@ mod tests {
         );
         desktop.apply_history_loaded_direct(
             THREAD,
-            anchor,
-            ticket,
-            Some(EntryPage {
+            request,
+            Ok(EntryPage {
                 entries: vec![entry(0, "old")],
                 before: None,
                 after: None,
@@ -1477,9 +1530,11 @@ mod tests {
             request: viz_client::WatchId::default(),
             thread: THREAD,
         };
-        let anchor = EntryAnchor::Around { entry: ENTRY };
-        let ticket = desktop.model.ticket();
-        desktop.begin_history_request(THREAD, anchor, ticket);
+        let request = HistoryRequest {
+            anchor: EntryAnchor::Around { entry: ENTRY },
+            ticket: desktop.model.ticket(),
+        };
+        desktop.begin_history_request(THREAD, request);
 
         desktop.handle_session_event(
             SessionEvent::Disconnected {
@@ -1512,9 +1567,11 @@ mod tests {
             },
             None,
         );
-        let anchor = EntryAnchor::Around { entry: ENTRY };
-        let ticket = desktop.model.ticket();
-        desktop.begin_history_request(THREAD, anchor, ticket);
+        let request = HistoryRequest {
+            anchor: EntryAnchor::Around { entry: ENTRY },
+            ticket: desktop.model.ticket(),
+        };
+        desktop.begin_history_request(THREAD, request);
         // This row is outside the installed transcript, so only the pending
         // page request observes its newer revision.
         desktop.handle_session_event(
@@ -1530,9 +1587,8 @@ mod tests {
         );
         desktop.apply_history_loaded_direct(
             THREAD,
-            anchor,
-            ticket,
-            Some(EntryPage {
+            request,
+            Ok(EntryPage {
                 entries: vec![entry(0, "anchor"), entry_with(TOOL, 0, "old tool")],
                 before: None,
                 after: None,

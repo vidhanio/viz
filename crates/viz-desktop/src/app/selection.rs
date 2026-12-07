@@ -415,7 +415,7 @@ impl Desktop {
         thread: Option<ThreadId>,
         tx: Option<&mut Tx>,
     ) {
-        self.model.sidebar.env_menu = false;
+        self.model.sidebar.footer_menu = None;
         if self.model.connection.environment.as_deref() == Some(environment.as_str()) {
             if let Some(thread) = thread {
                 self.select_thread(thread, tx);
