@@ -54,6 +54,174 @@ impl TurnFailure {
             retry_at: self.retry_at,
         }
     }
+
+    fn from_protocol(
+        source: &agent_client_protocol::Error,
+        prose: &str,
+        certainty: RunFailureCertainty,
+    ) -> Self {
+        let detail = source
+            .data
+            .as_ref()
+            .and_then(error_detail)
+            .unwrap_or(&source.message);
+        if let Some(failure) = source
+            .data
+            .as_ref()
+            .and_then(|data| Self::from_provider(data, detail, certainty))
+        {
+            return failure;
+        }
+        if source.code == ErrorCode::AUTH_REQUIRED {
+            return Self {
+                reason: RunFailureReason::Auth,
+                certainty,
+                retry_at: None,
+                detail: detail.to_owned(),
+            };
+        }
+        if let Some(failure) = Self::from_text(source, prose, detail, certainty) {
+            return failure;
+        }
+        let reason = match source.code {
+            ErrorCode::INTERNAL_ERROR => RunFailureReason::Transient,
+            ErrorCode::REQUEST_CANCELLED => RunFailureReason::Refused,
+            _ => RunFailureReason::Invalid,
+        };
+        Self {
+            reason,
+            certainty,
+            retry_at: None,
+            detail: if detail.eq_ignore_ascii_case("internal error") {
+                "the harness returned an internal error without further details".to_owned()
+            } else {
+                detail.to_owned()
+            },
+        }
+    }
+
+    /// Reads provider failure data, which is authoritative over message text.
+    fn from_provider(data: &Value, detail: &str, certainty: RunFailureCertainty) -> Option<Self> {
+        Self::from_claude(data, detail, certainty)
+            .or_else(|| Self::from_codex(data, detail, certainty))
+    }
+
+    /// Reads `claude-agent-acp`'s `errorKind` data.
+    fn from_claude(data: &Value, detail: &str, certainty: RunFailureCertainty) -> Option<Self> {
+        let reason = claude_kind(data.get("errorKind")?.as_str()?)?;
+        let retry_at = (reason == RunFailureReason::RateLimited)
+            .then(|| {
+                data.get("rateLimit")
+                    .and_then(|limit| limit.get("resetsAt"))
+                    .and_then(epoch_ms)
+            })
+            .flatten();
+        Some(Self {
+            reason,
+            certainty,
+            retry_at,
+            detail: detail.to_owned(),
+        })
+    }
+
+    /// Reads `codex-acp`'s `codexErrorInfo` data. It is either a category
+    /// string or a single-key object describing a transport failure.
+    fn from_codex(data: &Value, detail: &str, certainty: RunFailureCertainty) -> Option<Self> {
+        let (reason, status) = match data.get("codexErrorInfo")? {
+            Value::String(kind) => (codex_string_kind(kind)?, None),
+            Value::Object(categories) => {
+                let (kind, body) = categories.iter().next()?;
+                let reason = codex_object_kind(kind)?;
+                let status = body.get("httpStatusCode").and_then(Value::as_i64);
+                (reason, status)
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => return None,
+        };
+        let reason = match status {
+            Some(429) => RunFailureReason::RateLimited,
+            Some(401 | 403) => RunFailureReason::Auth,
+            _ => reason,
+        };
+        Some(Self {
+            reason,
+            certainty,
+            retry_at: None,
+            detail: detail.to_owned(),
+        })
+    }
+
+    /// Recognizes provider usage-limit prose when no structured kind was sent.
+    fn from_text(
+        source: &agent_client_protocol::Error,
+        prose: &str,
+        detail: &str,
+        certainty: RunFailureCertainty,
+    ) -> Option<Self> {
+        let texts = [source.message.as_str(), detail, prose];
+        if let Some(failure) = texts
+            .into_iter()
+            .find_map(|text| Self::usage_limit(text, certainty))
+        {
+            return Some(failure);
+        }
+        let message = texts.into_iter().find(|text| {
+            let text = text.to_ascii_lowercase();
+            [
+                "authentication required",
+                "authentication failed",
+                "please log in",
+                "invalid api key",
+                "unauthorized",
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase))
+        })?;
+        Some(Self {
+            reason: RunFailureReason::Auth,
+            certainty,
+            retry_at: None,
+            detail: message.trim().to_owned(),
+        })
+    }
+
+    fn usage_limit(text: &str, certainty: RunFailureCertainty) -> Option<Self> {
+        let message = text.lines().map(str::trim).find(|line| {
+            let line = line.to_ascii_lowercase();
+            let Some((_, limit)) = line
+                .split_once("you've hit your ")
+                .or_else(|| line.split_once("you’ve hit your "))
+            else {
+                return false;
+            };
+            limit.starts_with("usage limit")
+                || limit.split_once("-hour limit").is_some_and(|(hours, _)| {
+                    !hours.is_empty() && hours.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })?;
+        let lower = text.to_ascii_lowercase();
+        let reset = ["try again at ", "resets "]
+            .iter()
+            .find_map(|hint| lower.find(hint))
+            .and_then(|index| text[index..].lines().next())
+            .map(str::trim)
+            .map(str::to_owned);
+        let mut detail = message
+            .strip_prefix("Internal error: ")
+            .unwrap_or(message)
+            .to_owned();
+        if let Some(reset) = &reset
+            && !detail.contains(reset.as_str())
+        {
+            detail.push(' ');
+            detail.push_str(reset);
+        }
+        Some(Self {
+            reason: RunFailureReason::RateLimited,
+            certainty,
+            retry_at: None,
+            detail,
+        })
+    }
 }
 
 impl std::fmt::Display for TurnFailure {
@@ -80,7 +248,9 @@ pub fn classify(error: Error, prose: &str, progress: PromptProgress) -> Error {
             retry_at: None,
             detail: format!("ACP harness exited before completing the turn: {message}"),
         }),
-        Error::Protocol { source, .. } => Error::Turn(protocol_failure(&source, prose, certainty)),
+        Error::Protocol { source, .. } => {
+            Error::Turn(TurnFailure::from_protocol(&source, prose, certainty))
+        }
         Error::CancelTimeout => Error::Turn(TurnFailure {
             reason: RunFailureReason::HarnessLost,
             certainty: RunFailureCertainty::PossiblyExecuted,
@@ -125,7 +295,7 @@ pub fn run_failure(error: &Error) -> RunFailure {
     match error {
         Error::Turn(failure) => failure.failure(),
         Error::Protocol { source, .. } => {
-            protocol_failure(source, "", RunFailureCertainty::PossiblyExecuted).failure()
+            TurnFailure::from_protocol(source, "", RunFailureCertainty::PossiblyExecuted).failure()
         }
         Error::FrameTooLarge
         | Error::Json(_)
@@ -158,82 +328,6 @@ pub fn run_failure(error: &Error) -> RunFailure {
     }
 }
 
-fn protocol_failure(
-    source: &agent_client_protocol::Error,
-    prose: &str,
-    certainty: RunFailureCertainty,
-) -> TurnFailure {
-    let detail = source
-        .data
-        .as_ref()
-        .and_then(error_detail)
-        .unwrap_or(&source.message);
-    if let Some(failure) = source
-        .data
-        .as_ref()
-        .and_then(|data| provider_failure(data, detail, certainty))
-    {
-        return failure;
-    }
-    if source.code == ErrorCode::AUTH_REQUIRED {
-        return TurnFailure {
-            reason: RunFailureReason::Auth,
-            certainty,
-            retry_at: None,
-            detail: detail.to_owned(),
-        };
-    }
-    if let Some(failure) = text_failure(source, prose, detail, certainty) {
-        return failure;
-    }
-    let reason = match source.code {
-        ErrorCode::INTERNAL_ERROR => RunFailureReason::Transient,
-        ErrorCode::REQUEST_CANCELLED => RunFailureReason::Refused,
-        _ => RunFailureReason::Invalid,
-    };
-    TurnFailure {
-        reason,
-        certainty,
-        retry_at: None,
-        detail: if detail.eq_ignore_ascii_case("internal error") {
-            "the harness returned an internal error without further details".to_owned()
-        } else {
-            detail.to_owned()
-        },
-    }
-}
-
-/// Reads provider failure data, which is authoritative over message text.
-fn provider_failure(
-    data: &Value,
-    detail: &str,
-    certainty: RunFailureCertainty,
-) -> Option<TurnFailure> {
-    claude_failure(data, detail, certainty).or_else(|| codex_failure(data, detail, certainty))
-}
-
-/// Reads `claude-agent-acp`'s `errorKind` data.
-fn claude_failure(
-    data: &Value,
-    detail: &str,
-    certainty: RunFailureCertainty,
-) -> Option<TurnFailure> {
-    let reason = claude_kind(data.get("errorKind")?.as_str()?)?;
-    let retry_at = (reason == RunFailureReason::RateLimited)
-        .then(|| {
-            data.get("rateLimit")
-                .and_then(|limit| limit.get("resetsAt"))
-                .and_then(epoch_ms)
-        })
-        .flatten();
-    Some(TurnFailure {
-        reason,
-        certainty,
-        retry_at,
-        detail: detail.to_owned(),
-    })
-}
-
 /// The categories `claude-agent-acp` reports. Codex-only categories are
 /// deliberately absent, so another adapter's field cannot be read as Claude's.
 fn claude_kind(kind: &str) -> Option<RunFailureReason> {
@@ -249,36 +343,6 @@ fn claude_kind(kind: &str) -> Option<RunFailureReason> {
         "invalid_request" | "model_not_found" => RunFailureReason::Invalid,
         "overloaded" | "server_error" | "unknown" => RunFailureReason::Transient,
         _ => return None,
-    })
-}
-
-/// Reads `codex-acp`'s `codexErrorInfo` data. It is either a category string
-/// or a single-key object describing a transport failure.
-fn codex_failure(
-    data: &Value,
-    detail: &str,
-    certainty: RunFailureCertainty,
-) -> Option<TurnFailure> {
-    let (reason, status) = match data.get("codexErrorInfo")? {
-        Value::String(kind) => (codex_string_kind(kind)?, None),
-        Value::Object(categories) => {
-            let (kind, body) = categories.iter().next()?;
-            let reason = codex_object_kind(kind)?;
-            let status = body.get("httpStatusCode").and_then(Value::as_i64);
-            (reason, status)
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => return None,
-    };
-    let reason = match status {
-        Some(429) => RunFailureReason::RateLimited,
-        Some(401 | 403) => RunFailureReason::Auth,
-        _ => reason,
-    };
-    Some(TurnFailure {
-        reason,
-        certainty,
-        retry_at: None,
-        detail: detail.to_owned(),
     })
 }
 
@@ -333,79 +397,6 @@ fn epoch_ms(value: &Value) -> Option<i64> {
     value.as_i64()?.checked_mul(1_000)
 }
 
-/// Recognizes provider usage-limit prose when no structured kind was sent.
-fn text_failure(
-    source: &agent_client_protocol::Error,
-    prose: &str,
-    detail: &str,
-    certainty: RunFailureCertainty,
-) -> Option<TurnFailure> {
-    let texts = [source.message.as_str(), detail, prose];
-    if let Some(failure) = texts
-        .into_iter()
-        .find_map(|text| usage_limit(text, certainty))
-    {
-        return Some(failure);
-    }
-    let message = texts.into_iter().find(|text| {
-        let text = text.to_ascii_lowercase();
-        [
-            "authentication required",
-            "authentication failed",
-            "please log in",
-            "invalid api key",
-            "unauthorized",
-        ]
-        .iter()
-        .any(|phrase| text.contains(phrase))
-    })?;
-    Some(TurnFailure {
-        reason: RunFailureReason::Auth,
-        certainty,
-        retry_at: None,
-        detail: message.trim().to_owned(),
-    })
-}
-
-fn usage_limit(text: &str, certainty: RunFailureCertainty) -> Option<TurnFailure> {
-    let message = text.lines().map(str::trim).find(|line| {
-        let line = line.to_ascii_lowercase();
-        let Some((_, limit)) = line
-            .split_once("you've hit your ")
-            .or_else(|| line.split_once("you’ve hit your "))
-        else {
-            return false;
-        };
-        limit.starts_with("usage limit")
-            || limit.split_once("-hour limit").is_some_and(|(hours, _)| {
-                !hours.is_empty() && hours.bytes().all(|byte| byte.is_ascii_digit())
-            })
-    })?;
-    let lower = text.to_ascii_lowercase();
-    let reset = ["try again at ", "resets "]
-        .iter()
-        .find_map(|hint| lower.find(hint))
-        .and_then(|index| text[index..].lines().next())
-        .map(str::trim)
-        .map(str::to_owned);
-    let mut detail = message
-        .strip_prefix("Internal error: ")
-        .unwrap_or(message)
-        .to_owned();
-    if let Some(reset) = &reset
-        && !detail.contains(reset.as_str())
-    {
-        detail.push(' ');
-        detail.push_str(reset);
-    }
-    Some(TurnFailure {
-        reason: RunFailureReason::RateLimited,
-        certainty,
-        retry_at: None,
-        detail,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +413,7 @@ mod tests {
         data: Value,
         certainty: RunFailureCertainty,
     ) -> TurnFailure {
-        protocol_failure(&source(code, message, data), "", certainty)
+        TurnFailure::from_protocol(&source(code, message, data), "", certainty)
     }
 
     #[test]
@@ -503,7 +494,7 @@ mod tests {
     #[test]
     fn unknown_codex_object_category_does_not_use_http_status() {
         assert!(
-            provider_failure(
+            TurnFailure::from_provider(
                 &serde_json::json!({
                     "codexErrorInfo": { "unknownCategory": { "httpStatusCode": 429 } },
                 }),
@@ -523,7 +514,8 @@ mod tests {
             serde_json::json!({ "codexErrorInfo": "invalid_request" }),
         ] {
             assert!(
-                provider_failure(&data, "", RunFailureCertainty::PossiblyExecuted).is_none(),
+                TurnFailure::from_provider(&data, "", RunFailureCertainty::PossiblyExecuted)
+                    .is_none(),
                 "{data}"
             );
         }

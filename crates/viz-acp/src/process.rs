@@ -84,10 +84,6 @@ struct Launch {
     reply: oneshot::Sender<Result<CancellationToken>>,
 }
 
-fn workspace_closed() -> Error {
-    Error::Closed("the workspace is shutting down".to_owned())
-}
-
 impl Harnesses {
     pub(crate) fn exits(&self) -> ExitWatcher {
         self.exits.clone()
@@ -122,8 +118,8 @@ impl Harnesses {
                 reply,
             })
             .await
-            .map_err(|_error| workspace_closed())?;
-        result.await.map_err(|_error| workspace_closed())?
+            .map_err(|_error| Error::workspace_closed())?;
+        result.await.map_err(|_error| Error::workspace_closed())?
     }
 
     /// Requests shutdown for every harness and waits for bounded cleanup.
@@ -165,7 +161,7 @@ async fn supervisor(
         if reply.is_closed() {
             continue;
         }
-        let result = spawn(&config, &cwd, &env, &secrets, exits.clone()).map(|harness| {
+        let result = Harness::spawn(&config, &cwd, &env, &secrets, exits.clone()).map(|harness| {
             let dead = CancellationToken::new();
             let live = actors.token();
             let workspace = closing.clone();
@@ -254,57 +250,59 @@ struct Harness {
     pub stderr: tokio::process::ChildStderr,
 }
 
-/// Starts the harness with the runtime environment, `env` (viz's own
-/// variables, which win over the runtime's), and its configured secrets.
-fn spawn(
-    config: &HarnessConfig,
-    cwd: &Path,
-    env: &[(String, String)],
-    secrets: &BTreeMap<String, viz_config::SecretString>,
-    exits: ExitWatcher,
-) -> Result<Harness> {
-    let label = &config.command;
-    let mut command = Command::new(&config.command);
-    command
-        .args(&config.args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(runtime_env())
-        .envs(env.iter().map(|(name, value)| (name, value)));
-    for (name, value) in secrets {
-        command.env(name, viz_config::ExposeSecret::expose_secret(value));
+impl Harness {
+    /// Starts the harness with the runtime environment, `env` (viz's own
+    /// variables, which win over the runtime's), and its configured secrets.
+    fn spawn(
+        config: &HarnessConfig,
+        cwd: &Path,
+        env: &[(String, String)],
+        secrets: &BTreeMap<String, viz_config::SecretString>,
+        exits: ExitWatcher,
+    ) -> Result<Self> {
+        let label = &config.command;
+        let mut command = Command::new(&config.command);
+        command
+            .args(&config.args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(runtime_env())
+            .envs(env.iter().map(|(name, value)| (name, value)));
+        for (name, value) in secrets {
+            command.env(name, viz_config::ExposeSecret::expose_secret(value));
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|source| Error::Spawn {
+                command: label.clone(),
+                source,
+            })?;
+        let group = ProcessGroup::new(&child, exits);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::MissingPipe(label.clone()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::MissingPipe(label.clone()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::MissingPipe(label.clone()))?;
+        Ok(Self {
+            child,
+            group,
+            stdin,
+            stdout,
+            stderr,
+        })
     }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|source| Error::Spawn {
-            command: label.clone(),
-            source,
-        })?;
-    let group = ProcessGroup::new(&child, exits);
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::MissingPipe(label.clone()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::MissingPipe(label.clone()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| Error::MissingPipe(label.clone()))?;
-    Ok(Harness {
-        child,
-        group,
-        stdin,
-        stdout,
-        stderr,
-    })
 }
 
 fn resolve_secrets(

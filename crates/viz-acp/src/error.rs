@@ -1,5 +1,6 @@
 use std::{io, path::PathBuf};
 
+use agent_client_protocol::ErrorCode;
 use thiserror::Error;
 
 /// ACP transport, lifecycle, and turn errors.
@@ -68,5 +69,33 @@ impl Error {
             method: method.to_owned(),
             source: Box::new(source),
         }
+    }
+
+    /// Whether the harness reported that it does not implement the method.
+    #[must_use]
+    pub(crate) fn is_method_missing(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol { source, .. } if source.code == ErrorCode::METHOD_NOT_FOUND
+        )
+    }
+
+    /// Harnesses that drop or never persisted a session report missing-resource
+    /// or invalid-params on restore; we then fall back to a fresh session with
+    /// durable history instead of wedging the thread.
+    #[must_use]
+    pub(crate) fn is_session_missing(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol { source, .. }
+                if source.code == ErrorCode::RESOURCE_NOT_FOUND
+                    || source.code == ErrorCode::INVALID_PARAMS
+        )
+    }
+
+    /// The error for a launch racing workspace shutdown.
+    #[must_use]
+    pub(crate) fn workspace_closed() -> Self {
+        Self::Closed("the workspace is shutting down".to_owned())
     }
 }

@@ -15,9 +15,7 @@ use viz_protocol::{
 };
 
 use crate::{
-    Client, Error, Harnesses, SessionSetup, UpdateSink,
-    client::{Disposable, method_missing, with_agent},
-    error::Result,
+    Client, Error, Harnesses, SessionSetup, UpdateSink, client::Disposable, error::Result,
 };
 
 /// Harness launch configuration.
@@ -151,7 +149,7 @@ impl Catalog {
         options: &[ConfigOption],
         opened: &Desired,
     ) -> Option<Self> {
-        let profile = model_profile(
+        let profile = ModelProfile::from_options(
             options,
             previous.map_or(&[][..], |catalog| catalog.profiles.as_slice()),
         );
@@ -472,42 +470,44 @@ fn choice(
     }
 }
 
-/// The current model's thinking levels; a value learned on first observation is
-/// kept unless the runner no longer allows it.
-fn model_profile(options: &[ConfigOption], previous: &[ModelProfile]) -> Option<ModelProfile> {
-    let OptionValue::Select(model) = &model_option(options)?.value else {
-        return None;
-    };
-    let Some(option) = thinking_option(options) else {
-        return Some(ModelProfile {
+impl ModelProfile {
+    /// The current model's thinking levels; a value learned on first
+    /// observation is kept unless the runner no longer allows it.
+    fn from_options(options: &[ConfigOption], previous: &[Self]) -> Option<Self> {
+        let OptionValue::Select(model) = &model_option(options)?.value else {
+            return None;
+        };
+        let Some(option) = thinking_option(options) else {
+            return Some(Self {
+                model: model.clone(),
+                thinking: None,
+            });
+        };
+        let prior = previous
+            .iter()
+            .find(|profile| profile.model == *model)
+            .and_then(|profile| profile.thinking.as_ref())
+            .map(|thinking| &thinking.value)
+            .filter(|value| option.accepts(value));
+        Some(Self {
             model: model.clone(),
-            thinking: None,
-        });
-    };
-    let prior = previous
-        .iter()
-        .find(|profile| profile.model == *model)
-        .and_then(|profile| profile.thinking.as_ref())
-        .map(|thinking| &thinking.value)
-        .filter(|value| option.accepts(value));
-    Some(ModelProfile {
-        model: model.clone(),
-        thinking: Some(DependentOption {
-            id: option.id.clone(),
-            name: option.name.clone(),
-            description: option.description.clone(),
-            value: prior.unwrap_or(&option.value).clone(),
-            choices: option
-                .choices
-                .iter()
-                .map(|choice| DependentChoice {
-                    value: choice.value.clone(),
-                    name: choice.name.clone(),
-                    description: choice.description.clone(),
-                })
-                .collect(),
-        }),
-    })
+            thinking: Some(DependentOption {
+                id: option.id.clone(),
+                name: option.name.clone(),
+                description: option.description.clone(),
+                value: prior.unwrap_or(&option.value).clone(),
+                choices: option
+                    .choices
+                    .iter()
+                    .map(|choice| DependentChoice {
+                        value: choice.value.clone(),
+                        name: choice.name.clone(),
+                        description: choice.description.clone(),
+                    })
+                    .collect(),
+            }),
+        })
+    }
 }
 
 /// Model choices annotated with their thinking levels, at the configured effort
@@ -666,43 +666,41 @@ async fn probe(
 ) -> Result<bool> {
     let (send, reported) = tokio::sync::watch::channel(None);
     let sink = UpdateSink::Options(send);
-    with_agent(
-        Disposable {
-            harnesses,
-            config,
-            cwd,
-            timeout: PROBE_TIMEOUT,
-            updates: sink,
-        },
-        async |agent| {
-            if model.is_none()
-                && let Some(options) = agent.session_options(cwd).await?
-            {
-                return Ok(merge(
-                    catalog,
-                    &with_legacy_modes(
-                        normalize(options.config_options.unwrap_or_default()),
-                        options.modes.as_ref(),
-                    ),
-                ));
-            }
-            let response = agent.new_session(&SessionSetup::new(cwd)).await?;
-            let session = response.session_id.0.to_string();
-            let options = response.config_options.map_or_else(
-                || reported.borrow().clone().map_or_else(Vec::new, normalize),
-                normalize,
-            );
-            let options = with_legacy_modes(options, response.modes.as_ref());
-            let result = select_model(agent, &session, options, model, catalog).await;
-            if agent.capabilities().delete
-                && let Err(error) = agent.delete_session(&session).await
-                && !method_missing(&error)
-            {
-                tracing::warn!("ACP {} catalog cleanup: {error:#}", agent.label());
-            }
-            result
-        },
-    )
+    Disposable {
+        harnesses,
+        config,
+        cwd,
+        timeout: PROBE_TIMEOUT,
+        updates: sink,
+    }
+    .run(async |agent| {
+        if model.is_none()
+            && let Some(options) = agent.session_options(cwd).await?
+        {
+            return Ok(merge(
+                catalog,
+                &with_legacy_modes(
+                    normalize(options.config_options.unwrap_or_default()),
+                    options.modes.as_ref(),
+                ),
+            ));
+        }
+        let response = agent.new_session(&SessionSetup::new(cwd)).await?;
+        let session = response.session_id.0.to_string();
+        let options = response.config_options.map_or_else(
+            || reported.borrow().clone().map_or_else(Vec::new, normalize),
+            normalize,
+        );
+        let options = with_legacy_modes(options, response.modes.as_ref());
+        let result = select_model(agent, &session, options, model, catalog).await;
+        if agent.capabilities().delete
+            && let Err(error) = agent.delete_session(&session).await
+            && !error.is_method_missing()
+        {
+            tracing::warn!("ACP {} catalog cleanup: {error:#}", agent.label());
+        }
+        result
+    })
     .await
 }
 

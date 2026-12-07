@@ -106,6 +106,43 @@ impl ToolFields {
     }
 }
 
+/// Field application and report/payload normalization for a call as reports
+/// arrive.
+///
+/// [`ToolCall`] and [`Terminal`] are defined by `viz-protocol`, so this crate
+/// cannot add inherent methods to them. The trait keeps the ingestion behavior
+/// method-shaped beside the call it mutates without widening the wire crate.
+pub trait ToolCallExt {
+    fn report(&mut self, fields: ToolFields, observed_at: i64);
+    fn input_changed(&self, fields: &ToolFields) -> bool;
+    fn output_changed(&self, fields: &ToolFields, input_changed: bool) -> bool;
+    fn apply_fields(&mut self, fields: ToolFields, observed_at: i64);
+    fn set_status(&mut self, status: ToolCallStatus, observed_at: i64);
+    fn apply_raw_output(&mut self, output: Value);
+    fn replace_content(&mut self, content: Vec<ToolCallContent>);
+    fn apply_locations(&mut self, locations: Vec<ToolCallLocation>);
+    fn ensure_terminal(&mut self, id: &str) -> &mut Terminal;
+    fn read_meta(&mut self, meta: Meta);
+    fn read_streams(&mut self, chunks: [Option<Value>; 2]);
+    fn read_exit(&mut self, status: &Value);
+    fn read_review(&mut self);
+    fn normalize_input(&mut self);
+    fn tool_payload(&self, category: &str, arguments: &Arguments<'_>) -> ToolPayload;
+    fn execute_payload(&self, arguments: &Arguments<'_>) -> ToolPayload;
+    fn edit_payload(&self, arguments: &Arguments<'_>, operation: FileOperation) -> ToolPayload;
+    fn targets(&self, arguments: &Arguments<'_>) -> Vec<FileTarget>;
+    fn append_diff_targets(&self, targets: &mut Vec<FileTarget>);
+    fn normalize_output(&mut self);
+    fn output_head(&self) -> Option<&str>;
+    fn output_source(&self) -> (String, bool);
+    fn search_matches(&self, body: &str) -> Vec<SearchMatch>;
+}
+
+/// Applies a terminal output report to the terminal it belongs to.
+pub trait TerminalExt {
+    fn host_output(&mut self, response: schema::TerminalOutputResponse);
+}
+
 impl From<schema::ToolCall> for ToolFields {
     fn from(call: schema::ToolCall) -> Self {
         Self {
@@ -161,207 +198,449 @@ impl ToolPatch {
     /// The stored call with this report applied.
     #[must_use]
     pub fn apply(self, mut call: ToolCall) -> ToolCall {
-        report(&mut call, self.fields, self.observed_at);
+        call.report(self.fields, self.observed_at);
         call
     }
 }
 
-/// Applies one report.
-pub fn report(call: &mut ToolCall, fields: ToolFields, observed_at: i64) {
-    let input_changed = input_changed(call, &fields);
-    let output_changed = output_changed(call, &fields, input_changed);
-    apply_fields(call, fields, observed_at);
-    read_review(call);
-    if input_changed {
-        normalize_input(call);
+impl ToolCallExt for ToolCall {
+    fn report(&mut self, fields: ToolFields, observed_at: i64) {
+        let input_changed = self.input_changed(&fields);
+        let output_changed = self.output_changed(&fields, input_changed);
+        self.apply_fields(fields, observed_at);
+        self.read_review();
+        if input_changed {
+            self.normalize_input();
+        }
+        if output_changed {
+            self.normalize_output();
+        }
     }
-    if output_changed {
-        normalize_output(call);
+
+    fn input_changed(&self, fields: &ToolFields) -> bool {
+        fields.title.is_some()
+            || fields.name.is_some()
+            || fields.kind.is_some()
+            || fields.raw_input.is_some()
+            || fields.locations.is_some()
+            || fields.content.as_ref().is_some_and(|content| {
+                self.diffs().next().is_some()
+                    || content
+                        .iter()
+                        .any(|item| matches!(item, ToolCallContent::Diff(_)))
+            })
+    }
+
+    fn output_changed(&self, fields: &ToolFields, input_changed: bool) -> bool {
+        input_changed
+            || fields.content.is_some()
+            || fields.raw_output.is_some()
+            || fields
+                .meta
+                .as_ref()
+                .is_some_and(|meta| TERMINAL_META.iter().any(|key| meta.contains_key(*key)))
+            || (fields.status.is_some() && self.display_output.is_some())
+    }
+
+    fn apply_fields(&mut self, fields: ToolFields, observed_at: i64) {
+        if let Some(title) = fields.title {
+            self.title = title;
+        }
+        if let Some(name) = fields.name {
+            self.name = Some(name);
+        }
+        if let Some(kind) = fields.kind {
+            self.kind = kind_name(kind);
+        }
+        if let Some(status) = fields.status {
+            self.set_status(tool_status(status), observed_at);
+        }
+        self.started_at.get_or_insert(observed_at);
+        if let Some(input) = fields.raw_input {
+            self.raw_input = Some(input);
+        }
+        if let Some(output) = fields.raw_output {
+            self.apply_raw_output(output);
+        }
+        if let Some(content) = fields.content {
+            self.replace_content(content);
+        }
+        if let Some(meta) = fields.meta {
+            self.read_meta(meta);
+        }
+        if let Some(locations) = fields.locations {
+            self.apply_locations(locations);
+        }
+    }
+
+    fn set_status(&mut self, status: ToolCallStatus, observed_at: i64) {
+        if status == ToolCallStatus::InProgress && self.status == ToolCallStatus::Pending {
+            self.started_at = Some(observed_at);
+        }
+        if status.is_settled() {
+            self.ended_at.get_or_insert(observed_at);
+        } else {
+            self.ended_at = None;
+        }
+        self.status = status;
+    }
+
+    fn apply_raw_output(&mut self, output: Value) {
+        if let Some(code) = exit_code(&output) {
+            self.exit = Some(Exit {
+                code: Some(code),
+                signal: None,
+            });
+        }
+        self.raw_output = Some(bound_raw_output(output));
+    }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+    )]
+    fn replace_content(&mut self, content: Vec<ToolCallContent>) {
+        self.content.clear();
+        for item in content {
+            let item = match item {
+                ToolCallContent::Diff(diff) => ToolContent::Diff(ToolDiff::new(
+                    diff.path.to_string_lossy().into_owned(),
+                    diff.old_text,
+                    diff.new_text,
+                )),
+                ToolCallContent::Content(content) => {
+                    ToolContent::Block(Box::new(block(content.content)))
+                }
+                ToolCallContent::Terminal(terminal) => {
+                    self.ensure_terminal(&terminal.terminal_id.0);
+                    ToolContent::Terminal(terminal.terminal_id.0.to_string())
+                }
+                // A session content block has no terminal or diff payload to
+                // show.
+                _ => continue,
+            };
+            self.content.push(item);
+        }
+        bound_content(&mut self.content);
+    }
+
+    fn apply_locations(&mut self, locations: Vec<ToolCallLocation>) {
+        self.locations = locations
+            .into_iter()
+            .map(|location| FileTarget {
+                path: location.path.to_string_lossy().into_owned(),
+                location: line_range(location.line, None),
+            })
+            .collect();
+    }
+
+    fn ensure_terminal(&mut self, id: &str) -> &mut Terminal {
+        let index = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.id == *id)
+            .unwrap_or_else(|| {
+                self.terminals.push(Terminal {
+                    id: id.to_owned(),
+                    output: String::new(),
+                    truncated: false,
+                    exit: None,
+                });
+                self.terminals.len() - 1
+            });
+        &mut self.terminals[index]
+    }
+
+    /// Keeps `meta`, reading the terminal stream that harnesses send there
+    /// (`terminal_output` for a shown terminal, `terminal_output_delta` for
+    /// other commands).
+    fn read_meta(&mut self, mut meta: Meta) {
+        let [info, output, delta, exit] = TERMINAL_META.map(|key| meta.remove(key));
+        if let Some(id) = info.as_ref().and_then(terminal_id) {
+            self.ensure_terminal(id);
+        }
+        self.read_streams([output, delta]);
+        if let Some(status) = exit {
+            self.read_exit(&status);
+        }
+        if !meta.is_empty() {
+            self.meta.get_or_insert_with(Meta::new).extend(meta);
+        }
+    }
+
+    fn read_streams(&mut self, chunks: [Option<Value>; 2]) {
+        for chunk in chunks.into_iter().flatten() {
+            let Some(data) = chunk.get("data").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(id) = terminal_id(&chunk) {
+                let terminal = self.ensure_terminal(id);
+                terminal.output.push_str(data);
+                terminal.truncated |= retain_tail(&mut terminal.output, TOOL_OUTPUT_BYTES);
+            }
+        }
+    }
+
+    fn read_exit(&mut self, status: &Value) {
+        let Some(id) = terminal_id(status) else {
+            return;
+        };
+        let exit = Exit {
+            code: status.get("exit_code").and_then(Value::as_i64),
+            signal: status
+                .get("signal")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        };
+        self.ensure_terminal(id).exit = Some(exit.clone());
+        self.exit = Some(exit);
+    }
+
+    /// Reads the review out of the raw event codex-acp attaches.
+    fn read_review(&mut self) {
+        if !self.id.starts_with(REVIEW_PREFIX) {
+            return;
+        }
+        let event = self.raw_output.as_ref().or(self.raw_input.as_ref());
+        let text = |value: Option<&Value>| {
+            value
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let verdict = event.and_then(|event| event.get("review"));
+        let review = Review {
+            target: text(event.and_then(|event| event.get("targetItemId"))),
+            action: event
+                .and_then(|event| event.get("action"))
+                .and_then(action_text),
+            verdict: text(verdict.and_then(|review| review.get("status"))),
+            risk: text(verdict.and_then(|review| review.get("riskLevel"))),
+            authorization: text(verdict.and_then(|review| review.get("userAuthorization"))),
+            rationale: text(verdict.and_then(|review| review.get("rationale"))),
+        };
+        if let Some(action) = &review.action {
+            self.title = format!(
+                "Review: {}",
+                action.chars().take(REVIEW_TITLE_LIMIT).collect::<String>()
+            );
+        }
+        self.review = Some(review);
+    }
+
+    /// Normalizes runner-specific tool arguments at ingestion.
+    fn normalize_input(&mut self) {
+        let arguments = Arguments::new(self);
+        let name = self.name.as_deref().unwrap_or_default();
+        let category = tool_category(name, self.kind.as_deref());
+        let normalized = self.tool_payload(category, &arguments);
+        let arguments_text = arguments
+            .object()
+            .and_then(|value| serde_json::to_string_pretty(value).ok())
+            .map(|text| cap(&text, ARGUMENT_CHARS));
+        self.payload = normalized;
+        self.arguments = arguments_text;
+    }
+
+    fn tool_payload(&self, category: &str, arguments: &Arguments<'_>) -> ToolPayload {
+        match category {
+            "bash" | "execute" | "shell" | "terminal" => self.execute_payload(arguments),
+            "read" | "read_file" => ToolPayload::Read {
+                targets: self.targets(arguments),
+            },
+            "write" | "create" | "write_file" => self.edit_payload(arguments, FileOperation::Write),
+            "edit" | "edit_file" | "apply_patch" => {
+                self.edit_payload(arguments, FileOperation::Edit)
+            }
+            "delete" => self.edit_payload(arguments, FileOperation::Delete),
+            "move" => self.edit_payload(arguments, FileOperation::Move),
+            "search" | "grep" | "glob" | "web_search" => ToolPayload::Search {
+                query: search_query(arguments),
+                matches: Vec::new(),
+            },
+            "fetch" | "web_fetch" => ToolPayload::Fetch {
+                url: fetch_url(arguments),
+                matches: Vec::new(),
+            },
+            _ if self.diffs().next().is_some() => self.edit_payload(arguments, FileOperation::Edit),
+            _ if self
+                .name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("mcp__")) =>
+            {
+                ToolPayload::Mcp {
+                    summary: summary(arguments),
+                }
+            }
+            _ => ToolPayload::Other {
+                summary: summary(arguments),
+            },
+        }
+    }
+
+    fn execute_payload(&self, arguments: &Arguments<'_>) -> ToolPayload {
+        let command = arguments
+            .text(&COMMAND_KEYS)
+            .or_else(|| arguments.parsed_text())
+            .or_else(|| {
+                arguments.plain.filter(|text| {
+                    arguments.object().is_none() && !text.trim_start().starts_with(['{', '['])
+                })
+            })
+            .or_else(|| self.title.strip_prefix("$ "))
+            .map(|text| cap(text, INPUT_CHARS));
+        let timeout_ms = arguments.number(&["timeout_ms", "timeoutMs"]).or_else(|| {
+            arguments
+                .number(&["timeout"])
+                .and_then(|seconds| seconds.checked_mul(1_000))
+        });
+        ToolPayload::Execute {
+            command,
+            timeout_ms,
+        }
+    }
+
+    fn edit_payload(&self, arguments: &Arguments<'_>, operation: FileOperation) -> ToolPayload {
+        ToolPayload::Edit {
+            operation,
+            targets: self.targets(arguments),
+        }
+    }
+
+    fn targets(&self, arguments: &Arguments<'_>) -> Vec<FileTarget> {
+        let path = arguments.text(&PATH_KEYS);
+        let start = arguments.line(&START_KEYS);
+        let offset = arguments.line(&OFFSET_KEYS);
+        let end = arguments.line(&END_KEYS).or_else(|| {
+            if start.is_some() {
+                return None;
+            }
+            offset.map(|line| line.saturating_add(arguments.line_limit()))
+        });
+        let mut targets = self.locations.clone();
+        if let Some(path) = path {
+            merge_target(&mut targets, file_target(path, start.or(offset), end));
+        } else if let [target] = targets.as_mut_slice() {
+            target.location = line_range(
+                target.location.line.or(start).or(offset),
+                end.or(target.location.end_line),
+            );
+        }
+        self.append_diff_targets(&mut targets);
+        targets
+    }
+
+    fn append_diff_targets(&self, targets: &mut Vec<FileTarget>) {
+        for diff in self.diffs() {
+            let target = file_target(&diff.path, None, None);
+            if targets.iter().all(|item| item.path != target.path) {
+                targets.push(target);
+            }
+        }
+    }
+
+    /// Normalizes runner-specific tool results at ingestion.
+    fn normalize_output(&mut self) {
+        let command = matches!(self.payload, ToolPayload::Execute { .. });
+        let search = matches!(
+            self.payload,
+            ToolPayload::Search { .. } | ToolPayload::Fetch { .. }
+        );
+        let preserve = command
+            || matches!(
+                self.payload,
+                ToolPayload::Read { .. } | ToolPayload::Search { .. }
+            );
+        if let Some(head) = self.output_head()
+            && !head.is_empty()
+            && !search
+            && !(command && head.starts_with("Created At: "))
+            && (preserve || !head.starts_with(['{', '[']))
+        {
+            self.display_output = None;
+            return;
+        }
+        let (source, fallback) = self.output_source();
+        let envelope = if command {
+            antigravity_output(&source, self.status)
+        } else {
+            None
+        };
+        let (body, exit) = envelope.unwrap_or((source.as_str(), None));
+        let body = readable_output(body, preserve);
+        let hits = self.search_matches(&body);
+        let display = (fallback || body.as_ref() != source.as_str()).then(|| body.into_owned());
+        if self.exit.is_none()
+            && let Some(code) = exit
+        {
+            self.exit = Some(Exit {
+                code: Some(i64::from(code)),
+                signal: None,
+            });
+        }
+        match &mut self.payload {
+            ToolPayload::Search { matches, .. } | ToolPayload::Fetch { matches, .. } => {
+                *matches = hits;
+            }
+            ToolPayload::Execute { .. }
+            | ToolPayload::Read { .. }
+            | ToolPayload::Edit { .. }
+            | ToolPayload::Mcp { .. }
+            | ToolPayload::Other { .. } => {}
+        }
+        self.display_output = display;
+    }
+
+    fn output_head(&self) -> Option<&str> {
+        let block = self.content.iter().find_map(|item| match item {
+            ToolContent::Block(block) if block.kind == ContentKind::Text => block
+                .payload
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty()),
+            ToolContent::Block(_) | ToolContent::Diff(_) | ToolContent::Terminal(_) => None,
+        });
+        let terminal = self
+            .terminals
+            .iter()
+            .map(|terminal| terminal.output.as_str())
+            .find(|text| !text.trim().is_empty());
+        block.or(terminal).map(|text| self.trim_output(text))
+    }
+
+    fn output_source(&self) -> (String, bool) {
+        let structured = self.structured_output_text();
+        let fallback = structured.is_none();
+        let source = structured
+            .or_else(|| {
+                self.raw_output.as_ref().map(|raw| {
+                    raw_text(raw, 0)
+                        .unwrap_or_else(|| serde_json::to_string_pretty(raw).unwrap_or_default())
+                })
+            })
+            .unwrap_or_default();
+        (self.trim_output(&source).to_owned(), fallback)
+    }
+
+    fn search_matches(&self, body: &str) -> Vec<SearchMatch> {
+        match &self.payload {
+            ToolPayload::Search { .. } => {
+                parse_search_matches(body, self.name.as_deref() == Some("web_search"))
+            }
+            ToolPayload::Fetch { .. } => parse_search_matches(body, true),
+            ToolPayload::Execute { .. }
+            | ToolPayload::Read { .. }
+            | ToolPayload::Edit { .. }
+            | ToolPayload::Mcp { .. }
+            | ToolPayload::Other { .. } => Vec::new(),
+        }
     }
 }
-
-fn input_changed(call: &ToolCall, fields: &ToolFields) -> bool {
-    fields.title.is_some()
-        || fields.name.is_some()
-        || fields.kind.is_some()
-        || fields.raw_input.is_some()
-        || fields.locations.is_some()
-        || fields.content.as_ref().is_some_and(|content| {
-            call.diffs().next().is_some()
-                || content
-                    .iter()
-                    .any(|item| matches!(item, ToolCallContent::Diff(_)))
-        })
-}
-
-fn output_changed(call: &ToolCall, fields: &ToolFields, input_changed: bool) -> bool {
-    input_changed
-        || fields.content.is_some()
-        || fields.raw_output.is_some()
-        || fields
-            .meta
-            .as_ref()
-            .is_some_and(|meta| TERMINAL_META.iter().any(|key| meta.contains_key(*key)))
-        || (fields.status.is_some() && call.display_output.is_some())
-}
-
-fn apply_fields(call: &mut ToolCall, fields: ToolFields, observed_at: i64) {
-    if let Some(title) = fields.title {
-        call.title = title;
-    }
-    if let Some(name) = fields.name {
-        call.name = Some(name);
-    }
-    if let Some(kind) = fields.kind {
-        call.kind = kind_name(kind);
-    }
-    if let Some(status) = fields.status {
-        set_status(call, tool_status(status), observed_at);
-    }
-    call.started_at.get_or_insert(observed_at);
-    if let Some(input) = fields.raw_input {
-        call.raw_input = Some(input);
-    }
-    if let Some(output) = fields.raw_output {
-        apply_raw_output(call, output);
-    }
-    if let Some(content) = fields.content {
-        replace_content(call, content);
-    }
-    if let Some(meta) = fields.meta {
-        read_meta(call, meta);
-    }
-    if let Some(locations) = fields.locations {
-        apply_locations(call, locations);
-    }
-}
-
 fn kind_name(kind: ToolKind) -> Option<String> {
     serde_json::to_value(kind)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
-}
-
-fn set_status(call: &mut ToolCall, status: ToolCallStatus, observed_at: i64) {
-    if status == ToolCallStatus::InProgress && call.status == ToolCallStatus::Pending {
-        call.started_at = Some(observed_at);
-    }
-    if status.is_settled() {
-        call.ended_at.get_or_insert(observed_at);
-    } else {
-        call.ended_at = None;
-    }
-    call.status = status;
-}
-
-fn apply_raw_output(call: &mut ToolCall, output: Value) {
-    if let Some(code) = exit_code(&output) {
-        call.exit = Some(Exit {
-            code: Some(code),
-            signal: None,
-        });
-    }
-    call.raw_output = Some(bound_raw_output(output));
-}
-
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
-)]
-fn replace_content(call: &mut ToolCall, content: Vec<ToolCallContent>) {
-    call.content.clear();
-    for item in content {
-        let item = match item {
-            ToolCallContent::Diff(diff) => ToolContent::Diff(ToolDiff::new(
-                diff.path.to_string_lossy().into_owned(),
-                diff.old_text,
-                diff.new_text,
-            )),
-            ToolCallContent::Content(content) => {
-                ToolContent::Block(Box::new(block(content.content)))
-            }
-            ToolCallContent::Terminal(terminal) => {
-                ensure_terminal(call, &terminal.terminal_id.0);
-                ToolContent::Terminal(terminal.terminal_id.0.to_string())
-            }
-            // A session content block has no terminal or diff payload to show.
-            _ => continue,
-        };
-        call.content.push(item);
-    }
-    bound_content(&mut call.content);
-}
-
-fn apply_locations(call: &mut ToolCall, locations: Vec<ToolCallLocation>) {
-    call.locations = locations
-        .into_iter()
-        .map(|location| FileTarget {
-            path: location.path.to_string_lossy().into_owned(),
-            location: line_range(location.line, None),
-        })
-        .collect();
-}
-
-fn ensure_terminal<'a>(call: &'a mut ToolCall, id: &str) -> &'a mut Terminal {
-    let index = call
-        .terminals
-        .iter()
-        .position(|terminal| terminal.id == *id)
-        .unwrap_or_else(|| {
-            call.terminals.push(Terminal {
-                id: id.to_owned(),
-                output: String::new(),
-                truncated: false,
-                exit: None,
-            });
-            call.terminals.len() - 1
-        });
-    &mut call.terminals[index]
-}
-
-/// Keeps `meta`, reading the terminal stream that harnesses send there
-/// (`terminal_output` for a shown terminal, `terminal_output_delta` for
-/// other commands).
-fn read_meta(call: &mut ToolCall, mut meta: Meta) {
-    let [info, output, delta, exit] = TERMINAL_META.map(|key| meta.remove(key));
-    if let Some(id) = info.as_ref().and_then(terminal_id) {
-        ensure_terminal(call, id);
-    }
-    read_streams(call, [output, delta]);
-    if let Some(status) = exit {
-        read_exit(call, &status);
-    }
-    if !meta.is_empty() {
-        call.meta.get_or_insert_with(Meta::new).extend(meta);
-    }
-}
-
-fn read_streams(call: &mut ToolCall, chunks: [Option<Value>; 2]) {
-    for chunk in chunks.into_iter().flatten() {
-        let Some(data) = chunk.get("data").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(id) = terminal_id(&chunk) {
-            let terminal = ensure_terminal(call, id);
-            terminal.output.push_str(data);
-            terminal.truncated |= retain_tail(&mut terminal.output, TOOL_OUTPUT_BYTES);
-        }
-    }
-}
-
-fn read_exit(call: &mut ToolCall, status: &Value) {
-    let Some(id) = terminal_id(status) else {
-        return;
-    };
-    let exit = Exit {
-        code: status.get("exit_code").and_then(Value::as_i64),
-        signal: status
-            .get("signal")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    };
-    ensure_terminal(call, id).exit = Some(exit.clone());
-    call.exit = Some(exit);
 }
 
 fn retain_tail(text: &mut String, limit: usize) -> bool {
@@ -474,7 +753,7 @@ const fn tool_status(status: AcpStatus) -> ToolCallStatus {
 }
 
 /// The parsed and raw forms of one call's arguments.
-struct Arguments<'a> {
+pub struct Arguments<'a> {
     plain: Option<&'a str>,
     parsed: Option<Value>,
     raw: Option<&'a Value>,
@@ -526,88 +805,11 @@ impl<'a> Arguments<'a> {
     }
 }
 
-/// Normalizes runner-specific tool arguments at ingestion.
-pub fn normalize_input(call: &mut ToolCall) {
-    let arguments = Arguments::new(call);
-    let name = call.name.as_deref().unwrap_or_default();
-    let category = tool_category(name, call.kind.as_deref());
-    let normalized = tool_payload(call, category, &arguments);
-    let arguments_text = arguments
-        .object()
-        .and_then(|value| serde_json::to_string_pretty(value).ok())
-        .map(|text| cap(&text, ARGUMENT_CHARS));
-    call.payload = normalized;
-    call.arguments = arguments_text;
-}
-
 fn tool_category<'a>(name: &'a str, kind: Option<&'a str>) -> &'a str {
     match name {
         "bash" | "read" | "read_file" | "write" | "write_file" | "edit" | "edit_file"
         | "apply_patch" | "grep" | "glob" | "web_search" | "web_fetch" => name,
         _ => kind.filter(|kind| *kind != "other").unwrap_or(name),
-    }
-}
-
-fn tool_payload(call: &ToolCall, category: &str, arguments: &Arguments) -> ToolPayload {
-    match category {
-        "bash" | "execute" | "shell" | "terminal" => execute_payload(call, arguments),
-        "read" | "read_file" => ToolPayload::Read {
-            targets: targets(call, arguments),
-        },
-        "write" | "create" | "write_file" => edit_payload(call, arguments, FileOperation::Write),
-        "edit" | "edit_file" | "apply_patch" => edit_payload(call, arguments, FileOperation::Edit),
-        "delete" => edit_payload(call, arguments, FileOperation::Delete),
-        "move" => edit_payload(call, arguments, FileOperation::Move),
-        "search" | "grep" | "glob" | "web_search" => ToolPayload::Search {
-            query: search_query(arguments),
-            matches: Vec::new(),
-        },
-        "fetch" | "web_fetch" => ToolPayload::Fetch {
-            url: fetch_url(arguments),
-            matches: Vec::new(),
-        },
-        _ if call.diffs().next().is_some() => edit_payload(call, arguments, FileOperation::Edit),
-        _ if call
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with("mcp__")) =>
-        {
-            ToolPayload::Mcp {
-                summary: summary(arguments),
-            }
-        }
-        _ => ToolPayload::Other {
-            summary: summary(arguments),
-        },
-    }
-}
-
-fn execute_payload(call: &ToolCall, arguments: &Arguments) -> ToolPayload {
-    let command = arguments
-        .text(&COMMAND_KEYS)
-        .or_else(|| arguments.parsed_text())
-        .or_else(|| {
-            arguments.plain.filter(|text| {
-                arguments.object().is_none() && !text.trim_start().starts_with(['{', '['])
-            })
-        })
-        .or_else(|| call.title.strip_prefix("$ "))
-        .map(|text| cap(text, INPUT_CHARS));
-    let timeout_ms = arguments.number(&["timeout_ms", "timeoutMs"]).or_else(|| {
-        arguments
-            .number(&["timeout"])
-            .and_then(|seconds| seconds.checked_mul(1_000))
-    });
-    ToolPayload::Execute {
-        command,
-        timeout_ms,
-    }
-}
-
-fn edit_payload(call: &ToolCall, arguments: &Arguments, operation: FileOperation) -> ToolPayload {
-    ToolPayload::Edit {
-        operation,
-        targets: targets(call, arguments),
     }
 }
 
@@ -632,29 +834,6 @@ fn summary(arguments: &Arguments) -> Option<String> {
         .map(|text| cap(text, INPUT_CHARS))
 }
 
-fn targets(call: &ToolCall, arguments: &Arguments) -> Vec<FileTarget> {
-    let path = arguments.text(&PATH_KEYS);
-    let start = arguments.line(&START_KEYS);
-    let offset = arguments.line(&OFFSET_KEYS);
-    let end = arguments.line(&END_KEYS).or_else(|| {
-        if start.is_some() {
-            return None;
-        }
-        offset.map(|line| line.saturating_add(arguments.line_limit()))
-    });
-    let mut targets = call.locations.clone();
-    if let Some(path) = path {
-        merge_target(&mut targets, file_target(path, start.or(offset), end));
-    } else if let [target] = targets.as_mut_slice() {
-        target.location = line_range(
-            target.location.line.or(start).or(offset),
-            end.or(target.location.end_line),
-        );
-    }
-    append_diff_targets(call, &mut targets);
-    targets
-}
-
 fn merge_target(targets: &mut Vec<FileTarget>, target: FileTarget) {
     if let Some(existing) = targets
         .iter_mut()
@@ -665,15 +844,6 @@ fn merge_target(targets: &mut Vec<FileTarget>, target: FileTarget) {
         existing.location = line_range(line, end);
     } else if targets.is_empty() {
         targets.push(target);
-    }
-}
-
-fn append_diff_targets(call: &ToolCall, targets: &mut Vec<FileTarget>) {
-    for diff in call.diffs() {
-        let target = file_target(&diff.path, None, None);
-        if targets.iter().all(|item| item.path != target.path) {
-            targets.push(target);
-        }
     }
 }
 
@@ -700,101 +870,6 @@ fn cap(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_owned(),
-    }
-}
-
-/// Normalizes runner-specific tool results at ingestion.
-pub fn normalize_output(call: &mut ToolCall) {
-    let command = matches!(call.payload, ToolPayload::Execute { .. });
-    let search = matches!(
-        call.payload,
-        ToolPayload::Search { .. } | ToolPayload::Fetch { .. }
-    );
-    let preserve = command
-        || matches!(
-            call.payload,
-            ToolPayload::Read { .. } | ToolPayload::Search { .. }
-        );
-    if let Some(head) = output_head(call)
-        && !head.is_empty()
-        && !search
-        && !(command && head.starts_with("Created At: "))
-        && (preserve || !head.starts_with(['{', '[']))
-    {
-        call.display_output = None;
-        return;
-    }
-    let (source, fallback) = output_source(call);
-    let envelope = if command {
-        antigravity_output(&source, call.status)
-    } else {
-        None
-    };
-    let (body, exit) = envelope.unwrap_or((source.as_str(), None));
-    let body = readable_output(body, preserve);
-    let hits = search_matches(call, &body);
-    let display = (fallback || body.as_ref() != source.as_str()).then(|| body.into_owned());
-    if call.exit.is_none()
-        && let Some(code) = exit
-    {
-        call.exit = Some(Exit {
-            code: Some(i64::from(code)),
-            signal: None,
-        });
-    }
-    match &mut call.payload {
-        ToolPayload::Search { matches, .. } | ToolPayload::Fetch { matches, .. } => *matches = hits,
-        ToolPayload::Execute { .. }
-        | ToolPayload::Read { .. }
-        | ToolPayload::Edit { .. }
-        | ToolPayload::Mcp { .. }
-        | ToolPayload::Other { .. } => {}
-    }
-    call.display_output = display;
-}
-
-fn output_head(call: &ToolCall) -> Option<&str> {
-    let block = call.content.iter().find_map(|item| match item {
-        ToolContent::Block(block) if block.kind == ContentKind::Text => block
-            .payload
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty()),
-        ToolContent::Block(_) | ToolContent::Diff(_) | ToolContent::Terminal(_) => None,
-    });
-    let terminal = call
-        .terminals
-        .iter()
-        .map(|terminal| terminal.output.as_str())
-        .find(|text| !text.trim().is_empty());
-    block.or(terminal).map(|text| call.trim_output(text))
-}
-
-fn output_source(call: &ToolCall) -> (String, bool) {
-    let structured = call.structured_output_text();
-    let fallback = structured.is_none();
-    let source = structured
-        .or_else(|| {
-            call.raw_output.as_ref().map(|raw| {
-                raw_text(raw, 0)
-                    .unwrap_or_else(|| serde_json::to_string_pretty(raw).unwrap_or_default())
-            })
-        })
-        .unwrap_or_default();
-    (call.trim_output(&source).to_owned(), fallback)
-}
-
-fn search_matches(call: &ToolCall, body: &str) -> Vec<SearchMatch> {
-    match &call.payload {
-        ToolPayload::Search { .. } => {
-            parse_search_matches(body, call.name.as_deref() == Some("web_search"))
-        }
-        ToolPayload::Fetch { .. } => parse_search_matches(body, true),
-        ToolPayload::Execute { .. }
-        | ToolPayload::Read { .. }
-        | ToolPayload::Edit { .. }
-        | ToolPayload::Mcp { .. }
-        | ToolPayload::Other { .. } => Vec::new(),
     }
 }
 
@@ -1007,39 +1082,6 @@ fn raw_text(value: &Value, depth: u8) -> Option<String> {
     }
 }
 
-/// Reads the review out of the raw event codex-acp attaches.
-fn read_review(call: &mut ToolCall) {
-    if !call.id.starts_with(REVIEW_PREFIX) {
-        return;
-    }
-    let event = call.raw_output.as_ref().or(call.raw_input.as_ref());
-    let text = |value: Option<&Value>| {
-        value
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    let verdict = event.and_then(|event| event.get("review"));
-    let review = Review {
-        target: text(event.and_then(|event| event.get("targetItemId"))),
-        action: event
-            .and_then(|event| event.get("action"))
-            .and_then(action_text),
-        verdict: text(verdict.and_then(|review| review.get("status"))),
-        risk: text(verdict.and_then(|review| review.get("riskLevel"))),
-        authorization: text(verdict.and_then(|review| review.get("userAuthorization"))),
-        rationale: text(verdict.and_then(|review| review.get("rationale"))),
-    };
-    if let Some(action) = &review.action {
-        call.title = format!(
-            "Review: {}",
-            action.chars().take(REVIEW_TITLE_LIMIT).collect::<String>()
-        );
-    }
-    call.review = Some(review);
-}
-
 fn action_text(action: &Value) -> Option<String> {
     let field = |name: &str| action.get(name).and_then(Value::as_str).map(str::to_owned);
     let list = |name: &str| {
@@ -1086,11 +1128,13 @@ pub fn block(content: schema::ContentBlock) -> ContentBlock {
     ContentBlock { kind, payload }
 }
 
-pub fn host_output(terminal: &mut Terminal, response: schema::TerminalOutputResponse) {
-    terminal.output = response.output;
-    terminal.truncated = response.truncated;
-    terminal.exit = response.exit_status.map(|status| Exit {
-        code: status.exit_code.map(i64::from),
-        signal: status.signal,
-    });
+impl TerminalExt for Terminal {
+    fn host_output(&mut self, response: schema::TerminalOutputResponse) {
+        self.output = response.output;
+        self.truncated = response.truncated;
+        self.exit = response.exit_status.map(|status| Exit {
+            code: status.exit_code.map(i64::from),
+            signal: status.signal,
+        });
+    }
 }

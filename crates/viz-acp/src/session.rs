@@ -23,7 +23,7 @@ use viz_protocol::{
 
 use crate::{
     Body, Client, ClientEvents, Error, HarnessConfig, Harnesses, LiveTurn, ObservedUpdate,
-    OpenSession, Output, SessionSetup, StoredAttachment, ToolCall, Transcript, UpdateSink,
+    OpenSession, Output, SessionSetup, StoredAttachment, Transcript, UpdateSink,
     client::{OpenedSession, SessionOrigin, Startup},
     error::Result,
     failure::PromptProgress,
@@ -187,7 +187,7 @@ impl Session {
         let instructions = if agent.capabilities().system_prompt {
             None
         } else {
-            instruction_text(&mut setup)
+            setup.take_instruction_text()
         };
         if !agent.capabilities().additional_directories {
             setup.additional_directories.clear();
@@ -1035,27 +1035,6 @@ fn send_reply<T>(reply: oneshot::Sender<T>, value: T) {
     }
 }
 
-/// Joins a system prompt's text for harnesses that only accept instructions
-/// as prompt text.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
-)]
-fn instruction_text(setup: &mut SessionSetup) -> Option<String> {
-    setup.system_prompt.take().map(|prompt| {
-        prompt
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
-                // System instructions only take text blocks.
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    })
-}
-
 /// Classifies a prompt failure with whether more input was already queued.
 fn prompt_error(error: Error, prose: &str, queued: &mut oneshot::Receiver<()>) -> Error {
     let progress = if queued.try_recv().is_ok() {
@@ -1394,13 +1373,13 @@ impl State {
             if let Output::Entry(entry) = entry
                 && let Body::Tool(tool) = &mut entry.body
             {
-                fill_tool_terminals(host, &session, tool);
+                host.fill_tool_terminals(&session, tool);
             }
         }
         if let Some(live) = &mut batch.live {
             for entry in &mut live.entries {
                 if let Body::Tool(tool) = &mut entry.body {
-                    fill_tool_terminals(host, &session, tool);
+                    host.fill_tool_terminals(&session, tool);
                 }
             }
         }
@@ -1463,7 +1442,7 @@ impl State {
             self.modes = Some(modes);
         }
         if let Some(options) = opened.options {
-            set_options(self, options);
+            self.set_options(options);
         }
     }
 
@@ -1490,7 +1469,7 @@ impl State {
     )]
     fn apply_report(&mut self, update: SessionUpdate) -> bool {
         match update {
-            SessionUpdate::ConfigOptionUpdate(update) => set_options(self, update.config_options),
+            SessionUpdate::ConfigOptionUpdate(update) => self.set_options(update.config_options),
             SessionUpdate::AvailableCommandsUpdate(update) => {
                 self.commands = update.available_commands.into_iter().map(command).collect();
             }
@@ -1517,6 +1496,17 @@ impl State {
         }
         true
     }
+
+    fn set_options(&mut self, options: Vec<SessionConfigOption>) {
+        let options = normalize(options);
+        self.opened.get_or_insert_with(|| {
+            options
+                .iter()
+                .map(|option| (option.id.clone(), option.value.clone()))
+                .collect()
+        });
+        self.options = options;
+    }
 }
 
 fn patch<T>(value: &mut Option<T>, update: MaybeUndefined<T>) {
@@ -1525,17 +1515,6 @@ fn patch<T>(value: &mut Option<T>, update: MaybeUndefined<T>) {
         MaybeUndefined::Null => *value = None,
         MaybeUndefined::Undefined => {}
     }
-}
-
-fn set_options(state: &mut State, options: Vec<SessionConfigOption>) {
-    let options = normalize(options);
-    state.opened.get_or_insert_with(|| {
-        options
-            .iter()
-            .map(|option| (option.id.clone(), option.value.clone()))
-            .collect()
-    });
-    state.options = options;
 }
 
 fn command(command: AvailableCommand) -> SlashCommand {
@@ -1571,25 +1550,6 @@ pub struct Batch {
     live: Option<LiveTurn>,
     reopened: HashSet<String>,
     pub(super) snapshot: Option<SessionSnapshot>,
-}
-
-fn fill_tool_terminals(host: &Host, session: &crate::schema::SessionId, tool: &mut ToolCall) {
-    let mut updated = false;
-    for terminal in &mut tool.terminals {
-        if let Some(output) = host.tool_output(
-            session,
-            &crate::schema::TerminalId::new(terminal.id.clone()),
-        ) {
-            updated = true;
-            crate::tool::host_output(terminal, output);
-            if terminal.exit.is_some() {
-                tool.exit.clone_from(&terminal.exit);
-            }
-        }
-    }
-    if updated {
-        crate::tool::normalize_output(tool);
-    }
 }
 
 struct ActivePrompt<'a> {

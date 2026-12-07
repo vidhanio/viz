@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     Error, HarnessConfig, Harnesses, ObservedUpdate, Output, SessionSetup, Transcript, UpdateSink,
-    client::{Disposable, with_agent},
+    client::Disposable,
     error::Result,
     schema::{ContentBlock, ListSessionsRequest, SessionUpdate},
 };
@@ -38,33 +38,29 @@ pub async fn housekeep(
     id: &str,
     command: Housekeeping,
 ) -> Result<bool> {
-    with_agent(
-        Disposable {
-            harnesses,
-            config,
-            cwd,
-            timeout: TIMEOUT,
-            updates: UpdateSink::Ignore,
-        },
-        async |agent| {
-            let capabilities = agent.capabilities();
-            match command {
-                Housekeeping::Delete if capabilities.delete => {
-                    agent.delete_session(id).await.map(drop)
-                }
-                Housekeeping::Archive if capabilities.archive => {
-                    agent.archive_session(id).await.map(drop)
-                }
-                Housekeeping::Unarchive if capabilities.archive => {
-                    agent.unarchive_session(id).await.map(drop)
-                }
-                Housekeeping::Delete | Housekeeping::Archive | Housekeeping::Unarchive => {
-                    return Ok(false);
-                }
-            }?;
-            Ok(true)
-        },
-    )
+    Disposable {
+        harnesses,
+        config,
+        cwd,
+        timeout: TIMEOUT,
+        updates: UpdateSink::Ignore,
+    }
+    .run(async |agent| {
+        let capabilities = agent.capabilities();
+        match command {
+            Housekeeping::Delete if capabilities.delete => agent.delete_session(id).await.map(drop),
+            Housekeeping::Archive if capabilities.archive => {
+                agent.archive_session(id).await.map(drop)
+            }
+            Housekeeping::Unarchive if capabilities.archive => {
+                agent.unarchive_session(id).await.map(drop)
+            }
+            Housekeeping::Delete | Housekeeping::Archive | Housekeeping::Unarchive => {
+                return Ok(false);
+            }
+        }?;
+        Ok(true)
+    })
     .await
 }
 
@@ -89,48 +85,46 @@ pub async fn saved_sessions(
     cwd: &Path,
     cursor: Option<String>,
 ) -> Result<Option<(Vec<SavedSession>, Option<String>)>> {
-    with_agent(
-        Disposable {
-            harnesses,
-            config,
-            cwd,
-            timeout: TIMEOUT,
-            updates: UpdateSink::Ignore,
-        },
-        async |agent| {
-            if !agent.capabilities().list {
-                return Ok(None);
+    Disposable {
+        harnesses,
+        config,
+        cwd,
+        timeout: TIMEOUT,
+        updates: UpdateSink::Ignore,
+    }
+    .run(async |agent| {
+        if !agent.capabilities().list {
+            return Ok(None);
+        }
+        let mut sessions = Vec::new();
+        let mut cursor = cursor;
+        let mut seen = HashSet::new();
+        for _ in 0..8 {
+            if !seen.insert(cursor.clone()) {
+                return Err(Error::Unavailable(
+                    "ACP session list returned a repeated cursor".to_owned(),
+                ));
             }
-            let mut sessions = Vec::new();
-            let mut cursor = cursor;
-            let mut seen = HashSet::new();
-            for _ in 0..8 {
-                if !seen.insert(cursor.clone()) {
-                    return Err(Error::Unavailable(
-                        "ACP session list returned a repeated cursor".to_owned(),
-                    ));
-                }
-                let response = agent
-                    .list_sessions(
-                        ListSessionsRequest::new()
-                            .cwd(cwd.to_owned())
-                            .cursor(cursor),
-                    )
-                    .await?;
-                sessions.extend(response.sessions.into_iter().map(|session| SavedSession {
-                    id: session.session_id.0.to_string(),
-                    cwd: session.cwd,
-                    title: session.title,
-                    updated_at: session.updated_at,
-                }));
-                cursor = response.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
+            let response = agent
+                .list_sessions(
+                    ListSessionsRequest::new()
+                        .cwd(cwd.to_owned())
+                        .cursor(cursor),
+                )
+                .await?;
+            sessions.extend(response.sessions.into_iter().map(|session| SavedSession {
+                id: session.session_id.0.to_string(),
+                cwd: session.cwd,
+                title: session.title,
+                updated_at: session.updated_at,
+            }));
+            cursor = response.next_cursor;
+            if cursor.is_none() {
+                break;
             }
-            Ok(Some((sessions, cursor)))
-        },
-    )
+        }
+        Ok(Some((sessions, cursor)))
+    })
     .await
 }
 
@@ -163,22 +157,20 @@ pub async fn load_history(
         updates: Vec::new(),
         completed,
     };
-    let loaded = with_agent(
-        Disposable {
-            harnesses,
-            config,
-            cwd,
-            timeout: TIMEOUT,
-            updates: sink,
-        },
-        async |agent| {
-            if !agent.capabilities().load {
-                return Ok(false);
-            }
-            agent.load_session(id, &SessionSetup::new(cwd)).await?;
-            Ok(true)
-        },
-    )
+    let loaded = Disposable {
+        harnesses,
+        config,
+        cwd,
+        timeout: TIMEOUT,
+        updates: sink,
+    }
+    .run(async |agent| {
+        if !agent.capabilities().load {
+            return Ok(false);
+        }
+        agent.load_session(id, &SessionSetup::new(cwd)).await?;
+        Ok(true)
+    })
     .await?;
     let updates = replay
         .await

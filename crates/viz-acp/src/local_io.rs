@@ -21,6 +21,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
+use viz_protocol::ToolCall;
 
 use crate::{
     process::{ExitWatcher, ProcessGroup, runtime_env},
@@ -29,6 +30,7 @@ use crate::{
         ReleaseTerminalRequest, ReleaseTerminalResponse, SessionId, TerminalExitStatus, TerminalId,
         TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitResponse,
     },
+    tool::{TerminalExt, ToolCallExt},
 };
 
 const TERMINAL_HISTORY: usize = 16;
@@ -375,6 +377,24 @@ impl Host {
                 }
                 () = processes.wait() => break,
             }
+        }
+    }
+
+    /// Fills a call's terminals with the output this host retained for the
+    /// session and renormalizes the call when anything changed.
+    pub(crate) fn fill_tool_terminals(&self, session: &SessionId, tool: &mut ToolCall) {
+        let mut updated = false;
+        for terminal in &mut tool.terminals {
+            if let Some(output) = self.tool_output(session, &TerminalId::new(terminal.id.clone())) {
+                updated = true;
+                terminal.host_output(output);
+                if terminal.exit.is_some() {
+                    tool.exit.clone_from(&terminal.exit);
+                }
+            }
+        }
+        if updated {
+            tool.normalize_output();
         }
     }
 

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use agent_client_protocol::{ErrorCode, JsonRpcRequest, schema::ProtocolVersion};
+use agent_client_protocol::{JsonRpcRequest, schema::ProtocolVersion};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use viz_protocol::OptionValue;
@@ -23,11 +23,11 @@ use crate::{
     process::{Harnesses, LaunchRequest},
     schema::{
         ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
-        DeleteSessionRequest, DeleteSessionResponse, Implementation, InitialSessionConfigOption,
-        InitializeRequest, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-        LoadSessionResponse, NewSessionRequest, NewSessionResponse, ResumeSessionRequest,
-        ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue, SessionId,
-        SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
+        ContentBlock, DeleteSessionRequest, DeleteSessionResponse, Implementation,
+        InitialSessionConfigOption, InitializeRequest, ListSessionsRequest, ListSessionsResponse,
+        LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
+        ResumeSessionRequest, ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue,
+        SessionId, SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
         SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
         SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt,
         SystemPromptMode, UnarchiveSessionRequest, UnarchiveSessionResponse,
@@ -70,6 +70,27 @@ impl SessionSetup {
             config_options: Vec::new(),
         }
     }
+
+    /// Joins a system prompt's text for harnesses that only accept
+    /// instructions as prompt text, consuming the prompt.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+    )]
+    pub(crate) fn take_instruction_text(&mut self) -> Option<String> {
+        self.system_prompt.take().map(|prompt| {
+            prompt
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.text.as_str()),
+                    // System instructions only take text blocks.
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+    }
 }
 
 impl fmt::Debug for SessionSetup {
@@ -100,6 +121,22 @@ pub struct OpenedSession {
     pub options: Option<Vec<SessionConfigOption>>,
     /// Whether the harness resumed or loaded it, or `New`/`Fallback`.
     pub origin: SessionOrigin,
+}
+
+impl OpenedSession {
+    /// A session the harness reopened with its own retained history.
+    fn restored(
+        id: &str,
+        modes: Option<SessionModeState>,
+        options: Option<Vec<SessionConfigOption>>,
+    ) -> Self {
+        Self {
+            id: SessionId::new(id.to_owned()),
+            modes,
+            options,
+            origin: SessionOrigin::Restored,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -295,18 +332,26 @@ impl Client {
         if self.capabilities().resume {
             match self.resume_session(id, setup).await {
                 Ok(response) => {
-                    return Ok(Some(restored(id, response.modes, response.config_options)));
+                    return Ok(Some(OpenedSession::restored(
+                        id,
+                        response.modes,
+                        response.config_options,
+                    )));
                 }
-                Err(error) if method_missing(&error) || session_missing(&error) => {}
+                Err(error) if error.is_method_missing() || error.is_session_missing() => {}
                 Err(error) => return Err(error),
             }
         }
         if self.capabilities().load {
             match self.load_session(id, setup).await {
                 Ok(response) => {
-                    return Ok(Some(restored(id, response.modes, response.config_options)));
+                    return Ok(Some(OpenedSession::restored(
+                        id,
+                        response.modes,
+                        response.config_options,
+                    )));
                 }
-                Err(error) if method_missing(&error) || session_missing(&error) => {}
+                Err(error) if error.is_method_missing() || error.is_session_missing() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -374,7 +419,7 @@ impl Client {
         validate_path(cwd)?;
         match self.request(SessionOptionsRequest::new(cwd)).await {
             Ok(response) => Ok(Some(response)),
-            Err(error) if method_missing(&error) => Ok(None),
+            Err(error) if error.is_method_missing() => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -448,7 +493,7 @@ impl Client {
             .await
         {
             Ok(response) => Ok(Some(response)),
-            Err(error) if method_missing(&error) => Ok(None),
+            Err(error) if error.is_method_missing() => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -516,38 +561,6 @@ impl Client {
     }
 }
 
-/// Runs one disposable harness operation within a shared startup and RPC
-/// budget.
-pub async fn with_agent<T>(
-    launch: Disposable<'_>,
-    work: impl AsyncFnOnce(&Client) -> Result<T>,
-) -> Result<T> {
-    let Disposable {
-        harnesses,
-        config,
-        cwd,
-        timeout,
-        updates,
-    } = launch;
-    let deadline = tokio::time::Instant::now() + timeout;
-    let timed_out = || Error::Timeout(format!("{} disposable operation", config.command));
-    let startup = Startup {
-        harnesses,
-        config,
-        cwd,
-        env: &[],
-        updates,
-        session: None,
-        events: ClientEvents::default(),
-    };
-    let agent = tokio::time::timeout_at(deadline, Client::start(startup))
-        .await
-        .map_err(|_error| timed_out())??;
-    let result = tokio::time::timeout_at(deadline, work(&agent)).await;
-    agent.close().await;
-    result.map_err(|_error| timed_out())?
-}
-
 /// Inputs for one disposable harness operation.
 pub struct Disposable<'a> {
     pub harnesses: &'a Harnesses,
@@ -557,16 +570,34 @@ pub struct Disposable<'a> {
     pub updates: UpdateSink,
 }
 
-fn restored(
-    id: &str,
-    modes: Option<SessionModeState>,
-    options: Option<Vec<SessionConfigOption>>,
-) -> OpenedSession {
-    OpenedSession {
-        id: SessionId::new(id.to_owned()),
-        modes,
-        options,
-        origin: SessionOrigin::Restored,
+impl Disposable<'_> {
+    /// Runs one disposable harness operation within a shared startup and RPC
+    /// budget.
+    pub async fn run<T>(self, work: impl AsyncFnOnce(&Client) -> Result<T>) -> Result<T> {
+        let Disposable {
+            harnesses,
+            config,
+            cwd,
+            timeout,
+            updates,
+        } = self;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timed_out = || Error::Timeout(format!("{} disposable operation", config.command));
+        let startup = Startup {
+            harnesses,
+            config,
+            cwd,
+            env: &[],
+            updates,
+            session: None,
+            events: ClientEvents::default(),
+        };
+        let agent = tokio::time::timeout_at(deadline, Client::start(startup))
+            .await
+            .map_err(|_error| timed_out())??;
+        let result = tokio::time::timeout_at(deadline, work(&agent)).await;
+        agent.close().await;
+        result.map_err(|_error| timed_out())?
     }
 }
 
@@ -576,22 +607,6 @@ const fn require(supported: bool, capability: &'static str) -> Result<()> {
     } else {
         Err(Error::Unsupported(capability))
     }
-}
-
-pub fn method_missing(error: &Error) -> bool {
-    matches!(error, Error::Protocol { source, .. } if source.code == ErrorCode::METHOD_NOT_FOUND)
-}
-
-/// Harnesses that drop or never persisted a session report missing-resource or
-/// invalid-params on restore; we then fall back to a
-/// fresh session with durable history instead of wedging the thread.
-fn session_missing(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Protocol { source, .. }
-            if source.code == ErrorCode::RESOURCE_NOT_FOUND
-                || source.code == ErrorCode::INVALID_PARAMS
-    )
 }
 
 fn validate_path(path: &Path) -> Result<()> {
