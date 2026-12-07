@@ -924,11 +924,17 @@ mod tests {
         assert_eq!(desktop.model.selection.watch.requested(), Some(PARENT));
         assert_eq!(desktop.model.selection.watch.live(), None);
 
+        let request = desktop
+            .model
+            .selection
+            .watch
+            .requested_id()
+            .expect("the parent watch was requested");
         desktop.handle_session_event(
             SessionEvent::Change {
                 session: SessionId(1),
                 change: Change::ThreadSnapshot {
-                    request: WatchId::default(),
+                    request,
                     thread: PARENT,
                     state: snapshot(),
                 },

@@ -8,6 +8,10 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -287,6 +291,65 @@ impl TestClient {
         }
     }
 
+    async fn wait_for_tool(&mut self, thread: ThreadId, title: &str) -> Result<()> {
+        loop {
+            if self
+                .session
+                .as_ref()
+                .and_then(|session| session.thread.as_ref())
+                .is_some_and(|baseline| {
+                    baseline.thread == thread && has_tool_title(&baseline.state.page.entries, title)
+                })
+            {
+                return Ok(());
+            }
+            let event = self
+                .session
+                .as_mut()
+                .context("the test session disappeared")?
+                .next_event()
+                .await
+                .context("the test session ended before the fixture reached its marker")?;
+            match event {
+                SessionEvent::Change {
+                    change:
+                        Change::Thread {
+                            thread: changed,
+                            change: ThreadChange::Upsert(entries),
+                            ..
+                        },
+                    ..
+                } if changed == thread && has_tool_title(&entries, title) => return Ok(()),
+                SessionEvent::Disconnected { error, .. } => return Err(error.into()),
+                SessionEvent::Fatal(detail) => bail!("the test session failed: {detail}"),
+                _ => {}
+            }
+        }
+    }
+
+    async fn wait_disconnected(&mut self) -> Result<()> {
+        loop {
+            let event = self
+                .session
+                .as_mut()
+                .context("the test session disappeared")?
+                .next_event()
+                .await
+                .context("the test session ended before reporting a disconnect")?;
+            match event {
+                SessionEvent::Disconnected { was_connected, .. } => {
+                    ensure!(
+                        was_connected,
+                        "the session was not connected when it dropped"
+                    );
+                    return Ok(());
+                }
+                SessionEvent::Fatal(detail) => bail!("the test session failed: {detail}"),
+                _ => {}
+            }
+        }
+    }
+
     async fn watch_workspace(
         &mut self,
     ) -> Result<viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>> {
@@ -299,7 +362,8 @@ impl TestClient {
 
     async fn watch_thread(&mut self, thread: ThreadId) -> Result<Option<Change>> {
         self.ensure_session().await?;
-        self.session
+        let request = self
+            .session
             .as_ref()
             .context("the test session disappeared")?
             .handle
@@ -316,14 +380,14 @@ impl TestClient {
                 SessionEvent::Change {
                     change:
                         Change::ThreadSnapshot {
-                            request,
+                            request: answered,
                             thread: watched,
                             state,
                         },
                     ..
-                } if watched == thread => {
+                } if answered == request && watched == thread => {
                     return Ok(Some(Change::ThreadSnapshot {
-                        request,
+                        request: answered,
                         thread: watched,
                         state,
                     }));
@@ -378,20 +442,20 @@ impl TestSession {
                 self.connected = true;
             }
             SessionEvent::Disconnected { .. } | SessionEvent::Fatal(_) => self.connected = false,
-            SessionEvent::Change { change, .. } => match change {
-                Change::ThreadSnapshot {
+            SessionEvent::Change { change, .. } => {
+                if let Change::ThreadSnapshot {
                     request,
                     thread,
                     state,
-                } => {
+                } = change
+                {
                     self.thread = Some(viz_client::ConnectedThread {
                         request: *request,
                         thread: *thread,
                         state: state.clone(),
                     });
                 }
-                _ => {}
-            },
+            }
             SessionEvent::Endpoint(_)
             | SessionEvent::WatchThreadFailed { .. }
             | SessionEvent::WatchGitFailed { .. } => {}
@@ -414,6 +478,59 @@ impl TestSession {
 struct RestoredWatches {
     workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
     thread: Option<viz_client::ConnectedThread>,
+}
+
+/// A session whose first `Connected` callback stalls. Holding the connection
+/// task still while another connection commits enough changes overflows the
+/// real notification inbox and exercises the session's own reconnect path.
+struct SlowSession {
+    _handle: SessionHandle,
+    events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+}
+
+impl SlowSession {
+    fn start(endpoint: &Endpoint, selected: Option<ThreadId>) -> (Self, Arc<AtomicBool>) {
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(AtomicBool::new(false));
+        let callback_gate = Arc::clone(&gate);
+        let delayed = Arc::new(AtomicBool::new(false));
+        let callback_delayed = Arc::clone(&delayed);
+        let handle = SessionHandle::start(Ok(endpoint.clone()), selected, move |event| {
+            let connected = matches!(&event, SessionEvent::Connected { .. });
+            let _ = events.send(event);
+            if connected && !callback_delayed.swap(true, Ordering::SeqCst) {
+                while !callback_gate.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        (
+            Self {
+                _handle: handle,
+                events: receiver,
+            },
+            gate,
+        )
+    }
+
+    async fn wait_connected(&mut self) -> Result<SessionEvent> {
+        loop {
+            let event = self
+                .events
+                .recv()
+                .await
+                .context("the slow session ended before connecting")?;
+            match event {
+                SessionEvent::Connected { .. } => return Ok(event),
+                SessionEvent::Fatal(detail) => bail!("the slow session failed: {detail}"),
+                SessionEvent::Disconnected { .. }
+                | SessionEvent::Endpoint(_)
+                | SessionEvent::Change { .. }
+                | SessionEvent::WatchThreadFailed { .. }
+                | SessionEvent::WatchGitFailed { .. } => {}
+            }
+        }
+    }
 }
 
 /// Retries until the daemon accepts connections, failing if it exits first.
@@ -4340,68 +4457,115 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
 
 #[tokio::test]
 async fn a_reconnected_thread_matches_fresh_history_after_a_multipage_outage() -> Result<()> {
-    use viz_client::protocol::{StreamId, Watch, WatchPage, limits};
     use viz_transcript::Transcript;
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(40), async {
-        let writer = connect(&mut server, &daemon.endpoint()).await?;
+        let mut writer = connect(&mut server, &daemon.endpoint()).await?;
         let release = daemon.root.path().join("journal-release");
-        let launched = writer.request(&LaunchThread {
-            prompt: Some(Prompt::new(format!("journal {}", release.display()))),
-            ..LaunchThread::default()
-        }).await?;
+        let launched = writer
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new(format!("journal {}", release.display()))),
+                ..LaunchThread::default()
+            })
+            .await?;
         let thread = launched.thread;
-        let watch = Watch { thread, stream: StreamId(91), since: None };
-        let cursor = loop {
-            let WatchPage::Baseline { cursor, state, .. } = writer.request(&watch).await? else {
-                bail!("missing raw thread baseline");
-            };
-            if state.page.entries.iter().any(|entry| matches!(&entry.data,
-                EntryData::Transcript(entry) if matches!(&entry.body, Body::Tool(call) if call.title == "before disconnect")
-            )) {
-                break cursor;
-            }
-            time::sleep(Duration::from_millis(10)).await;
-        };
-        fs::write(&release, "")?;
-        let settled = writer.request(&WaitThread { thread, run: launched.run, timeout_ms: Some(20_000) }).await?;
-        ensure!(settled.run.is_some_and(|run| run.state.status().is_settled()));
 
-        let WatchPage::Replay { more: true, .. } = writer.request(&Watch { since: Some(cursor), ..watch }).await? else {
-            bail!("fixture did not span more than one replay page");
-        };
-        let mut reconnected = TestClient::connect(&daemon.endpoint(), None).await?;
-        let Some(Change::ThreadSnapshot { state, .. }) = reconnected.watch_thread(thread).await? else {
-            bail!("missing reconnected thread state");
-        };
-        ensure!(!state.resumed, "reconnecting used a replay instead of a full snapshot");
-        let transcript = Transcript::from_entries(&state.page.entries, state.page.before);
+        // Attach one owning session before the outage. Its reconnect baseline
+        // must be bounded; older pages are fetched on demand from the daemon.
+        writer.start_session(Some(thread)).await?;
+        writer.wait_for_tool(thread, "before disconnect").await?;
+
+        writer.live_client()?.close();
+        writer.wait_disconnected().await?;
+        fs::write(&release, "")?;
+        let settled = writer
+            .request(&WaitThread {
+                thread,
+                run: launched.run,
+                timeout_ms: Some(20_000),
+            })
+            .await?;
+        ensure!(
+            settled
+                .run
+                .is_some_and(|run| run.state.status().is_settled())
+        );
+
+        // The same SessionHandle reconnects on its own and replaces the
+        // transcript with a new baseline, not a replay of the old one.
+        writer.wait_connected().await?;
+        let reconnected = writer
+            .session
+            .as_ref()
+            .and_then(|session| session.thread.clone())
+            .context("the session lost its reconnected thread baseline")?;
+        ensure!(
+            !reconnected.state.resumed,
+            "reconnecting used a replay instead of a full snapshot"
+        );
+        ensure!(
+            reconnected.state.page.before.is_some(),
+            "the reconnect baseline was not bounded; it returned full history"
+        );
+
+        let mut loaded_entries = reconnected.state.page.entries.clone();
+        let mut before = reconnected.state.page.before;
+        while let Some(entry) = before {
+            let page = writer
+                .request(&ListEntries {
+                    thread,
+                    anchor: EntryAnchor::Before { entry },
+                    limit: Some(limits::MAX_PAGE_LIMIT),
+                })
+                .await?;
+            loaded_entries.splice(0..0, page.entries);
+            before = page.before;
+        }
+        let loaded = Transcript::from_entries(&loaded_entries, None);
 
         let mut fresh = Transcript::default();
         let mut anchor = EntryAnchor::default();
         let mut pages = Vec::new();
         loop {
-            let page = writer.request(&ListEntries {
-                thread, anchor, limit: Some(limits::MAX_PAGE_LIMIT),
-            }).await?;
+            let page = writer
+                .request(&ListEntries {
+                    thread,
+                    anchor,
+                    limit: Some(limits::MAX_PAGE_LIMIT),
+                })
+                .await?;
             let before = page.before;
             pages.push(page);
             let Some(entry) = before else { break };
             anchor = EntryAnchor::Before { entry };
         }
-        ensure!(pages.len() > 1);
+        ensure!(pages.len() > 1, "the fixture did not span multiple pages");
         for page in pages.iter().rev() {
             fresh.append(&page.entries);
         }
-        ensure!(transcript.items.len() == fresh.items.len(), "reconnected history has a gap");
-        for (reconnected, fresh) in transcript.items.iter().zip(&fresh.items) {
-            ensure!(format!("{reconnected:?}") == format!("{fresh:?}"), "row {} differs after reconnect", fresh.key());
-        }
+        ensure!(
+            loaded.items == fresh.items,
+            "the bounded reconnect baseline plus older pages did not match a fresh fold"
+        );
         Ok::<_, anyhow::Error>(())
-    }).await.context("reconnected thread snapshot test timed out")??;
+    })
+    .await
+    .context("reconnected thread snapshot test timed out")??;
     stop(&mut server).await
+}
+
+fn has_tool_title(entries: &[Entry], title: &str) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            EntryData::Transcript(TranscriptEntry {
+                body: Body::Tool(call),
+                ..
+            }) if call.title == title
+        )
+    })
 }
 
 #[tokio::test]
@@ -4503,12 +4667,13 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
             loop {
                 match connection.notifications.recv().await {
                     Some(Notification::ThreadDelta(delta)) if delta.stream == stream => {
-                        ensure!(
-                            matches!(delta.change, ThreadChange::Reset),
-                            "deletion did not reset watch {}",
-                            cycle + 1
-                        );
-                        break;
+                        match delta.change {
+                            // Watermarks may advance before the deletion is
+                            // journaled; only the reset releases the slot.
+                            ThreadChange::Cursor => {}
+                            ThreadChange::Reset => break,
+                            other => bail!("deletion did not reset watch {}: {other:?}", cycle + 1),
+                        }
                     }
                     Some(_) => {}
                     None => bail!("socket closed before the deletion reset"),
@@ -4649,43 +4814,22 @@ async fn two_editors_follow_one_draft() -> Result<()> {
     stop(&mut server).await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Result<()> {
-    use viz_client::protocol::{
-        Draft, DraftId, DraftTarget, SaveDraft, StreamId, WatchPage, WatchWorkspace,
-    };
+    use viz_client::protocol::{Draft, DraftId, DraftTarget, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
-    time::timeout(Duration::from_secs(30), async {
+    time::timeout(Duration::from_secs(40), async {
         let endpoint = daemon.endpoint();
-        let driver = connect(&mut server, &endpoint).await?;
-        let watch = WatchWorkspace {
-            stream: StreamId(1),
-            since: None,
-            next: false,
-        };
-        let WatchPage::Baseline { cursor, .. } = driver.request(&watch).await? else {
-            bail!("workspace watch did not return a baseline");
-        };
-        // Open the live subscription from the baseline cursor so journal
-        // changes reach this connection.
-        ensure!(
-            matches!(
-                driver
-                    .request(&WatchWorkspace {
-                        since: Some(cursor),
-                        ..watch
-                    })
-                    .await?,
-                WatchPage::Replay { more: false, .. }
-            ),
-            "workspace watch did not open a live subscription"
-        );
+        let writer = connect(&mut server, &endpoint).await?;
+        let (mut session, gate) = SlowSession::start(&endpoint, None);
+        session.wait_connected().await?;
+
         let id = DraftId::new();
         let mut latest = 0;
         for updated_at in 1..=1100 {
-            if driver
+            if writer
                 .request(&SaveDraft {
                     draft: Draft {
                         id,
@@ -4702,25 +4846,21 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
             latest = updated_at;
         }
         ensure!(latest > 0, "no draft save was acknowledged");
-        let reason = driver
-            .requests()
-            .close_reason()
-            .context("overflow did not close the connection")?;
-        ensure!(
-            reason.contains("notification queue overflowed"),
-            "unexpected close reason: {reason}"
-        );
-        let mut resumed = connect(&mut server, &endpoint).await?;
-        let snapshot = resumed.watch_workspace().await?;
+        gate.store(true, Ordering::Release);
+
+        let resumed = session.wait_connected().await?;
+        let SessionEvent::Connected { workspace, .. } = resumed else {
+            bail!("the automatic reconnect did not publish Connected");
+        };
         // A save committed just before the overflow may have lost its reply, so
         // the baseline can be newer than the last acknowledged draft.
         ensure!(
-            snapshot
+            workspace
                 .state
                 .draft_summaries
                 .iter()
                 .any(|draft| draft.id == id && draft.updated_at >= latest),
-            "the reconnect baseline did not contain the latest draft"
+            "the automatic reconnect baseline did not contain the latest draft"
         );
         Ok::<_, anyhow::Error>(())
     })
@@ -4729,31 +4869,22 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
     stop(&mut server).await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines() -> Result<()> {
-    use viz_client::protocol::{StreamId, Watch, WatchPage};
-
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(60), async {
         let endpoint = daemon.endpoint();
-        let mut connection = connect(&mut server, &endpoint).await?;
-        let thread = connection.request(&LaunchThread::default()).await?.thread;
-        let baseline = connection
-            .request(&Watch {
-                thread,
-                stream: StreamId(1),
-                since: None,
-            })
-            .await?;
-        ensure!(
-            matches!(baseline, WatchPage::Baseline { .. }),
-            "first watch did not return a baseline"
-        );
-        // The subscriber stops reading while the watched thread changes often
-        // enough to overflow the 1024-note inbox.
+        let writer = connect(&mut server, &endpoint).await?;
+        let thread = writer.request(&LaunchThread::default()).await?.thread;
+        let (mut session, gate) = SlowSession::start(&endpoint, Some(thread));
+        session.wait_connected().await?;
+
+        // The session callback is stalled, so its inbox overflows while this
+        // separate connection keeps committing thread updates.
+        let mut latest = 0;
         for title in 0..1100_u32 {
-            if connection
+            if writer
                 .request(&UpdateThread {
                     thread,
                     title: Patch::Set(format!("title {title}")),
@@ -4764,35 +4895,39 @@ async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines()
             {
                 break;
             }
+            latest = title;
         }
-        while connection.recv().await.is_some() {}
-        let reason = connection
-            .requests()
-            .close_reason()
-            .context("overflow did not close the connection")?;
-        ensure!(
-            reason.contains("notification queue overflowed"),
-            "unexpected close reason: {reason}"
-        );
+        ensure!(latest > 0, "no thread update was acknowledged");
+        gate.store(true, Ordering::Release);
 
-        // A reconnect asks for fresh baselines rather than replaying notes
-        // queued on the closed stream.
-        let mut resumed = connect(&mut server, &endpoint).await?;
-        let replacement = resumed.watch_thread(thread).await?;
+        let resumed = session.wait_connected().await?;
+        let SessionEvent::Connected {
+            workspace,
+            thread: Some(baseline),
+            ..
+        } = resumed
+        else {
+            bail!("the reconnect did not return the selected thread baseline");
+        };
         ensure!(
-            matches!(
-                replacement,
-                Some(Change::ThreadSnapshot { thread: watched, .. }) if watched == thread
-            ),
-            "reconnect did not re-snapshot the watch"
+            baseline.thread == thread,
+            "the reconnect baseline covered a different thread"
         );
-        resumed
-            .request(&UpdateThread {
-                thread,
-                title: Patch::Set("fresh".into()),
-                project: Patch::Keep,
-            })
-            .await?;
+        let title = workspace
+            .state
+            .threads
+            .iter()
+            .find(|summary| summary.id == thread)
+            .map(|summary| summary.title.as_str())
+            .context("the reconnect baseline lost the selected thread summary")?;
+        let observed = title
+            .strip_prefix("title ")
+            .and_then(|value| value.parse::<u32>().ok())
+            .context("the reconnect baseline carried a stale title")?;
+        ensure!(
+            observed >= latest,
+            "the reconnect baseline preceded the last acknowledged update"
+        );
         Ok::<_, anyhow::Error>(())
     })
     .await

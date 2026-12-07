@@ -1734,6 +1734,53 @@ mod tests {
         entries
     }
 
+    struct ToolRevisions<'a> {
+        authoritative: &'a mut [Entry],
+        parts: &'a [CommittedPart],
+        texts: &'a [String],
+        revised: HashSet<usize>,
+    }
+
+    impl ToolRevisions<'_> {
+        fn apply(&mut self, transcript: &mut Transcript, appended_through: usize) {
+            for (part_index, part) in self.parts.iter().enumerate() {
+                let entry_index = part_index + 1;
+                if entry_index >= appended_through
+                    || !matches!(part, CommittedPart::Tool)
+                    || !self.revised.insert(part_index)
+                {
+                    continue;
+                }
+                let Some(text) = self.texts.get(part_index).cloned() else {
+                    continue;
+                };
+                let Some(original) = self.authoritative.get(entry_index) else {
+                    continue;
+                };
+                let mut entry = original.clone();
+                entry.rev = original.rev + 1;
+                if let EntryData::Transcript(TranscriptEntry {
+                    body: Body::Tool(record),
+                    ..
+                }) = &mut entry.data
+                {
+                    record.status = ToolCallStatus::Completed;
+                    record.display_output = Some(text);
+                }
+                transcript.append([&entry]);
+                if let Some(slot) = self.authoritative.get_mut(entry_index) {
+                    *slot = entry;
+                }
+            }
+        }
+
+        fn append_remaining(&self, transcript: &mut Transcript, from: usize) {
+            if let Some(entries) = self.authoritative.get(from..) {
+                transcript.append(entries);
+            }
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 64,
@@ -1742,23 +1789,24 @@ mod tests {
 
         #[test]
         fn committed_fold_and_live_deltas_match_fresh_fold(
-            parts in prop::collection::vec(committed_part_strategy(), 0..5),
-            seed in "[a-z]{1,4}",
-            extras in prop::collection::vec(
+            parts in prop::collection::vec(committed_part_strategy(), 0..8),
+            cut in 0usize..=8,
+            append_sizes in prop::collection::vec(0usize..=3, 5),
+            revision_texts in prop::collection::vec("[a-z]{1,6}", 8),
+            live_snapshots in prop::collection::vec(
                 prop::collection::vec(live_extra_strategy(), 0..3),
-                1..4,
+                5,
             ),
+            seed in "[a-z]{1,4}",
         ) {
             let committed = committed_entries(&parts);
-            let mut snapshot = Transcript::default();
-            for committed_entry in &committed {
-                snapshot.append([committed_entry]);
-            }
-            let mut fresh = Transcript::from_entries(&committed, None);
+            let cut = cut.min(committed.len());
+            let mut authoritative = committed.clone();
+            let mut incremental = Transcript::from_entries(&committed[..cut], None);
 
             let turn = id(1).to_string();
             let base_index = parts.len();
-            let live_turns: Vec<LiveTurn> = extras
+            let live_turns: Vec<LiveTurn> = live_snapshots
                 .iter()
                 .enumerate()
                 .map(|(index, extra_parts)| LiveTurn {
@@ -1766,29 +1814,41 @@ mod tests {
                     entries: live_entries(&turn, base_index, index, &seed, extra_parts),
                 })
                 .collect();
-            let mut previous: Option<LiveTurn> = None;
-            let mut deltas = Vec::with_capacity(live_turns.len());
-            for next in &live_turns {
-                deltas.push(LiveDelta::between(previous.as_ref(), Some(next)));
-                previous = Some(next.clone());
+            let mut previous_live: Option<LiveTurn> = None;
+            let mut next = cut;
+            {
+                let mut revisions = ToolRevisions {
+                    authoritative: &mut authoritative,
+                    parts: &parts,
+                    texts: &revision_texts,
+                    revised: HashSet::new(),
+                };
+                for (stage, size) in append_sizes.iter().enumerate() {
+                    if let Some(live) = live_turns.get(stage) {
+                        incremental.apply_live_delta(LiveDelta::between(
+                            previous_live.as_ref(),
+                            Some(live),
+                        ));
+                        previous_live = Some(live.clone());
+                    }
+                    let end = next.saturating_add(*size).min(revisions.authoritative.len());
+                    incremental.append(&revisions.authoritative[next..end]);
+                    next = end;
+                    revisions.apply(&mut incremental, next);
+                }
+
+                revisions.append_remaining(&mut incremental, next);
+                let total = revisions.authoritative.len();
+                revisions.apply(&mut incremental, total);
             }
 
-            for delta in &deltas {
-                snapshot.apply_live_delta(delta.clone());
-                fresh.apply_live_delta(delta.clone());
+            let mut fresh = Transcript::from_entries(&authoritative, None);
+            if let Some(final_live) = live_turns.last() {
+                fresh.sync_acp(Some(final_live));
             }
-            prop_assert_eq!(&snapshot.items, &fresh.items);
-            prop_assert_eq!(&snapshot.acp_partial, &fresh.acp_partial);
-            prop_assert_eq!(snapshot.displayed_history(), fresh.displayed_history());
-
-            let Some(final_live) = live_turns.last() else {
-                panic!("generated at least one live snapshot");
-            };
-            let mut oracle = Transcript::from_entries(&committed, None);
-            oracle.sync_acp(Some(final_live));
-            prop_assert_eq!(&snapshot.items, &oracle.items);
-            prop_assert_eq!(&snapshot.acp_partial, &oracle.acp_partial);
-            prop_assert_eq!(snapshot.displayed_history(), oracle.displayed_history());
+            prop_assert_eq!(&incremental.items, &fresh.items);
+            prop_assert_eq!(&incremental.acp_partial, &fresh.acp_partial);
+            prop_assert_eq!(incremental.displayed_history(), fresh.displayed_history());
         }
     }
 
