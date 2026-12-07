@@ -54,8 +54,8 @@ pub(super) struct StagedBlob {
 
 impl StagedBlob {
     pub(super) async fn adopt(&self, db: &mut SqliteConnection, mime: &str) -> Result<(), Error> {
-        let removed = sqlx::query("DELETE FROM blob_stages WHERE id = ?1")
-            .bind(&self.stage)
+        let stage = self.stage.as_str();
+        let removed = sqlx::query!("DELETE FROM blob_stages WHERE id = ?1", stage)
             .execute(&mut *db)
             .await?
             .rows_affected();
@@ -141,17 +141,17 @@ impl BlobStore {
         self.db
             .write(async move |transaction| {
                 require_available_digest(transaction, &blob).await?;
-                let __sqlx_arg5_0 = stage.clone();
-                let __sqlx_arg5_1 = blob;
-                let __sqlx_arg5_2 = super::now();
-                let __sqlx_arg5_3 = principal;
+                let stage_id = stage.clone();
+                let blob_value = blob;
+                let now_value = super::now();
+                let principal_value = principal;
                 sqlx::query!(
                     "INSERT INTO blob_stages \
                      (id, blob, created_at, principal) VALUES (?1, ?2, ?3, ?4)",
-                    __sqlx_arg5_0,
-                    __sqlx_arg5_1,
-                    __sqlx_arg5_2,
-                    __sqlx_arg5_3,
+                    stage_id,
+                    blob_value,
+                    now_value,
+                    principal_value,
                 )
                 .execute(&mut **transaction)
                 .await?;
@@ -236,22 +236,22 @@ impl BlobStore {
         let mime = mime.to_owned();
         self.db
             .write(async move |transaction| {
-                let __sqlx_arg6_0 = blob.id.clone();
-                let __sqlx_arg6_1 = blob.stage.clone();
+                let blob_id_2 = blob.id.clone();
+                let stage_id_2 = blob.stage.clone();
                 sqlx::query!(
                     "DELETE FROM blob_stages WHERE blob = ?1 AND ready = 1
                      AND principal = (SELECT principal FROM blob_stages WHERE id = ?2)",
-                    __sqlx_arg6_0,
-                    __sqlx_arg6_1,
+                    blob_id_2,
+                    stage_id_2,
                 )
                 .execute(&mut **transaction)
                 .await?;
-                let __sqlx_arg7_0 = blob.stage.clone();
-                let __sqlx_arg7_1 = super::now();
+                let stage_id_3 = blob.stage.clone();
+                let now_value_2 = super::now();
                 let updated = sqlx::query!(
                     "UPDATE blob_stages SET ready = 1, created_at = ?2 WHERE id = ?1",
-                    __sqlx_arg7_0,
-                    __sqlx_arg7_1,
+                    stage_id_3,
+                    now_value_2,
                 )
                 .execute(&mut **transaction)
                 .await?
@@ -273,8 +273,7 @@ impl BlobStore {
         let result = self
             .db
             .write(async move |transaction| {
-                sqlx::query("DELETE FROM blob_stages WHERE id = ?1")
-                    .bind(failed_stage)
+                sqlx::query!("DELETE FROM blob_stages WHERE id = ?1", failed_stage)
                     .execute(&mut **transaction)
                     .await?;
                 Ok(())
@@ -344,10 +343,10 @@ pub(crate) fn blob_path(root: &Path, blob_id: &str) -> Result<PathBuf, Error> {
 }
 
 async fn require_available_digest(db: &mut SqliteConnection, id: &str) -> Result<(), Error> {
-    let __sqlx_arg8_0 = id;
+    let id_value = id;
     let collecting = sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM blob_collections WHERE id = ?1) != 0",
-        __sqlx_arg8_0,
+        id_value,
     )
     .fetch_one(db)
     .await?;
@@ -438,16 +437,16 @@ pub(super) async fn record_blob(
     let Ok(size) = i64::try_from(size) else {
         return Err(too_large());
     };
-    let __sqlx_arg0_0 = id;
-    let __sqlx_arg0_1 = size;
-    let __sqlx_arg0_2 = mime;
-    let __sqlx_arg0_3 = created_at;
+    let id_value_2 = id;
+    let size_value = size;
+    let mime_value = mime;
+    let created_at_value = created_at;
     sqlx::query!(
         "INSERT OR IGNORE INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)",
-        __sqlx_arg0_0,
-        __sqlx_arg0_1,
-        __sqlx_arg0_2,
-        __sqlx_arg0_3,
+        id_value_2,
+        size_value,
+        mime_value,
+        created_at_value,
     )
     .execute(&mut *db)
     .await?;
@@ -510,15 +509,15 @@ async fn claim_staged(
     let mut attachments = Vec::with_capacity(staged.len() + stored_ids.len());
     for item in staged {
         validate_name(&item.name)?;
-        let __sqlx_arg1_0 = item.blob.as_str();
-        let __sqlx_arg1_1 = principal_key;
-        let __sqlx_arg1_2 = super::reconcile::stage_cutoff();
+        let blob_id_3 = item.blob.as_str();
+        let principal_key_value = principal_key;
+        let stage_cutoff_2 = super::reconcile::stage_cutoff();
         let authorized = sqlx::query!(
             "DELETE FROM blob_stages WHERE blob = ?1 AND principal = ?2 AND ready = 1
                AND created_at >= ?3",
-            __sqlx_arg1_0,
-            __sqlx_arg1_1,
-            __sqlx_arg1_2,
+            blob_id_3,
+            principal_key_value,
+            stage_cutoff_2,
         )
         .execute(&mut *db)
         .await?
@@ -696,17 +695,17 @@ pub(super) async fn link_media_blobs(
 ) -> Result<(), Error> {
     for ExtractedMedia { blob, mime } in items {
         blob.adopt(db, mime).await?;
-        let __sqlx_arg2_0 = thread.stored();
-        let __sqlx_arg2_1 = blob.id.clone();
-        let __sqlx_arg2_2 = format!("media-{}", &blob.id[..8]);
-        let __sqlx_arg2_3 = mime;
+        let thread_key = thread.stored();
+        let blob_id_4 = blob.id.clone();
+        let media_name = format!("media-{}", &blob.id[..8]);
+        let mime_value_2 = mime;
         sqlx::query!(
             "INSERT OR IGNORE INTO thread_attachments (thread, id, blob, name, mime)
              VALUES (?1, ?2, ?2, ?3, ?4)",
-            __sqlx_arg2_0,
-            __sqlx_arg2_1,
-            __sqlx_arg2_2,
-            __sqlx_arg2_3,
+            thread_key,
+            blob_id_4,
+            media_name,
+            mime_value_2,
         )
         .execute(&mut *db)
         .await?;
@@ -767,17 +766,17 @@ async fn link_attachment(
     name: &str,
     mime: &str,
 ) -> Result<(), Error> {
-    let __sqlx_arg3_0 = thread.stored();
-    let __sqlx_arg3_1 = blob;
-    let __sqlx_arg3_2 = name;
-    let __sqlx_arg3_3 = mime;
+    let thread_key_2 = thread.stored();
+    let blob_value_2 = blob;
+    let name_value = name;
+    let mime_value_3 = mime;
     sqlx::query!(
         "INSERT INTO thread_attachments (thread, id, blob, name, mime) VALUES (?1, ?2, ?2, ?3, ?4)
          ON CONFLICT (thread, id) DO UPDATE SET name = excluded.name, mime = excluded.mime",
-        __sqlx_arg3_0,
-        __sqlx_arg3_1,
-        __sqlx_arg3_2,
-        __sqlx_arg3_3,
+        thread_key_2,
+        blob_value_2,
+        name_value,
+        mime_value_3,
     )
     .execute(&mut *db)
     .await?;
@@ -785,8 +784,7 @@ async fn link_attachment(
 }
 
 async fn blob_size(db: &mut SqliteConnection, blob: &str) -> Result<Option<u64>, Error> {
-    let size: Option<i64> = sqlx::query_scalar("SELECT size FROM blobs WHERE id = ?1")
-        .bind(blob)
+    let size: Option<i64> = sqlx::query_scalar!("SELECT size FROM blobs WHERE id = ?1", blob)
         .fetch_optional(db)
         .await?;
     size.map(|size| u64::try_from(size).map_err(Error::corrupt))
@@ -867,13 +865,13 @@ async fn lookup(
     thread: ThreadId,
     id: &str,
 ) -> Result<Option<BlobInfo>, Error> {
-    let __sqlx_arg4_0 = thread.stored();
-    let __sqlx_arg4_1 = id;
+    let thread_key_3 = thread.stored();
+    let id_value_3 = id;
     let row = sqlx::query!(
         "SELECT a.blob, a.name, a.mime, b.size FROM thread_attachments AS a
          JOIN blobs AS b ON b.id = a.blob WHERE a.thread = ?1 AND a.id = ?2",
-        __sqlx_arg4_0,
-        __sqlx_arg4_1,
+        thread_key_3,
+        id_value_3,
     )
     .fetch_optional(db)
     .await?;

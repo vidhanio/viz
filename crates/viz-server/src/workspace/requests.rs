@@ -51,14 +51,14 @@ pub(in crate::workspace) async fn read_request(
     thread: ThreadId,
     id: HarnessRequestId,
 ) -> Result<Option<RunRequest>, Error> {
-    let __sqlx_arg103_0 = id.stored();
-    let __sqlx_arg103_1 = thread.stored();
+    let id_key = id.stored();
+    let thread_key = thread.stored();
     let row = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body, state FROM run_requests
          WHERE id = ?1 AND thread = ?2",
-        __sqlx_arg103_0,
-        __sqlx_arg103_1,
+        id_key,
+        thread_key,
     )
     .fetch_optional(db)
     .await?;
@@ -70,12 +70,15 @@ pub(in crate::workspace) async fn request_state(
     thread: ThreadId,
     id: HarnessRequestId,
 ) -> Result<Option<RequestState>, Error> {
-    let state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM run_requests WHERE id = ?1 AND thread = ?2")
-            .bind(id.stored())
-            .bind(thread.stored())
-            .fetch_optional(db)
-            .await?;
+    let id_key = id.stored();
+    let thread_key = thread.stored();
+    let state: Option<String> = sqlx::query_scalar!(
+        "SELECT state FROM run_requests WHERE id = ?1 AND thread = ?2",
+        id_key,
+        thread_key,
+    )
+    .fetch_optional(db)
+    .await?;
     state.as_deref().map(from_json).transpose()
 }
 
@@ -91,18 +94,18 @@ pub(in crate::workspace) async fn withdraw_gone(
         at: now(),
         reason: Withdrawal::Harness,
     };
-    let __sqlx_arg104_0 = id.stored();
-    let __sqlx_arg104_1 = thread.stored();
-    let __sqlx_arg104_2 = json(&gone)?;
-    let __sqlx_arg104_3 = include_pending;
+    let id_key_2 = id.stored();
+    let thread_key_2 = thread.stored();
+    let gone_json = json(&gone)?;
+    let include_pending_value = include_pending;
     sqlx::query!(
         "UPDATE run_requests SET state = ?3, pending = 0
          WHERE id = ?1 AND thread = ?2
            AND (json_extract(state, '$.type') = 'answered' OR (?4 AND pending = 1))",
-        __sqlx_arg104_0,
-        __sqlx_arg104_1,
-        __sqlx_arg104_2,
-        __sqlx_arg104_3,
+        id_key_2,
+        thread_key_2,
+        gone_json,
+        include_pending_value,
     )
     .execute(db)
     .await?;
@@ -113,12 +116,12 @@ pub(in crate::workspace) async fn pending_requests(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Vec<RunRequest>, Error> {
-    let __sqlx_arg105_0 = thread.stored();
+    let thread_key_3 = thread.stored();
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body, state FROM run_requests
          WHERE thread = ?1 AND pending = 1 ORDER BY id",
-        __sqlx_arg105_0,
+        thread_key_3,
     )
     .fetch_all(db)
     .await?;
@@ -136,17 +139,17 @@ pub(in crate::workspace) async fn pending_requests_after(
 ) -> Result<Vec<RunRequest>, Error> {
     threads::require_thread(db, thread).await?;
     let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let __sqlx_arg106_0 = thread.stored();
-    let __sqlx_arg106_1 = after.map(StoredId::stored);
-    let __sqlx_arg106_2 = limit;
+    let thread_key_4 = thread.stored();
+    let after_key = after.map(StoredId::stored);
+    let limit_value = limit;
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body, state FROM run_requests
          WHERE thread = ?1 AND pending = 1 AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3",
-        __sqlx_arg106_0,
-        __sqlx_arg106_1,
-        __sqlx_arg106_2,
+        thread_key_4,
+        after_key,
+        limit_value,
     )
     .fetch_all(db)
     .await?;
@@ -157,14 +160,14 @@ pub(in crate::workspace) async fn save_request_state(
     db: &mut SqliteConnection,
     request: &RunRequest,
 ) -> Result<(), Error> {
-    let __sqlx_arg107_0 = request.id.stored();
-    let __sqlx_arg107_1 = json(&request.state)?;
-    let __sqlx_arg107_2 = matches!(request.state, RequestState::Pending);
+    let request_key = request.id.stored();
+    let state_json = json(&request.state)?;
+    let is_pending = matches!(request.state, RequestState::Pending);
     sqlx::query!(
         "UPDATE run_requests SET state = ?2, pending = ?3 WHERE id = ?1",
-        __sqlx_arg107_0,
-        __sqlx_arg107_1,
-        __sqlx_arg107_2,
+        request_key,
+        state_json,
+        is_pending,
     )
     .execute(db)
     .await?;
@@ -186,21 +189,21 @@ pub(in crate::workspace) async fn insert_request(
         state: RequestState::Pending,
     };
     let body = inline_body(&request)?;
-    let __sqlx_arg108_0 = request.id.stored();
-    let __sqlx_arg108_1 = thread.stored();
-    let __sqlx_arg108_2 = run.stored();
-    let __sqlx_arg108_3 = request.created_at;
-    let __sqlx_arg108_4 = json(body)?;
-    let __sqlx_arg108_5 = json(&request.state)?;
+    let request_key_2 = request.id.stored();
+    let thread_key_5 = thread.stored();
+    let run_key = run.stored();
+    let request_created_at = request.created_at;
+    let body_json = json(body)?;
+    let state_json_2 = json(&request.state)?;
     sqlx::query!(
         "INSERT INTO run_requests (id, thread, run, created_at, body, state, pending)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-        __sqlx_arg108_0,
-        __sqlx_arg108_1,
-        __sqlx_arg108_2,
-        __sqlx_arg108_3,
-        __sqlx_arg108_4,
-        __sqlx_arg108_5,
+        request_key_2,
+        thread_key_5,
+        run_key,
+        request_created_at,
+        body_json,
+        state_json_2,
     )
     .execute(db)
     .await?;
@@ -214,12 +217,12 @@ pub(in crate::workspace) async fn withdraw_pending(
     run: Option<RunId>,
     reason: Withdrawal,
 ) -> Result<Vec<ThreadId>, Error> {
-    let __sqlx_arg109_0 = run.map(StoredId::stored);
+    let run_key_2 = run.map(StoredId::stored);
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body, state FROM run_requests
          WHERE pending = 1 AND (?1 IS NULL OR run = ?1)",
-        __sqlx_arg109_0,
+        run_key_2,
     )
     .fetch_all(&mut *db)
     .await?;
@@ -254,16 +257,16 @@ pub(in crate::workspace) async fn read_request_body(
     limit: usize,
 ) -> Result<Option<(Vec<u8>, u64)>, Error> {
     let limit = i64::try_from(limit).map_err(Error::corrupt)?;
-    let __sqlx_arg110_0 = id.stored();
-    let __sqlx_arg110_1 = thread.stored();
-    let __sqlx_arg110_2 = limit;
+    let id_key_3 = id.stored();
+    let thread_key_6 = thread.stored();
+    let limit_value_2 = limit;
     let row = sqlx::query!(
         "SELECT COALESCE(length(CAST(body AS BLOB)), 0) AS \"total!: i64\",
                 COALESCE(substr(CAST(body AS BLOB), 1, ?3), X'') AS \"bytes!: Vec<u8>\"
          FROM run_requests WHERE id = ?1 AND thread = ?2",
-        __sqlx_arg110_0,
-        __sqlx_arg110_1,
-        __sqlx_arg110_2,
+        id_key_3,
+        thread_key_6,
+        limit_value_2,
     )
     .fetch_optional(db)
     .await?;
@@ -418,7 +421,9 @@ impl Replies {
             match state {
                 Some(RequestState::Pending) => {}
                 Some(RequestState::Answered { answer, .. }) => {
-                    let reply = self.0.remove(&id).expect("reply owned by this turn");
+                    let Some(reply) = self.0.remove(&id) else {
+                        continue;
+                    };
                     if reply.send(answer).is_err() {
                         ws.db
                             .write(async move |tx| withdraw_gone(tx, thread, id, false).await)
@@ -535,12 +540,10 @@ impl Workspace {
                         .parent
                         .filter(|_| binding.parent_environment == from),
                 };
+                let body = inline_body(&request)?;
                 request.state = decide(
                     &request.state,
-                    request
-                        .body
-                        .inline()
-                        .expect("a request read from storage is inline"),
+                    body,
                     asker,
                     Command::Answer { by, answer },
                     now(),

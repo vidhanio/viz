@@ -86,7 +86,7 @@ CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
 -- Work a thread has under way: running, or queued and not a user input held
 -- by an interrupt.
 CREATE VIEW pending_runs AS
-    SELECT r.thread
+    SELECT r.id, r.thread
     FROM runs AS r
     JOIN threads AS t ON t.id = r.thread
     WHERE r.status = 'running'
@@ -166,7 +166,7 @@ CREATE TABLE blob_stages (
     created_at INTEGER NOT NULL,
     principal TEXT,
     ready INTEGER NOT NULL DEFAULT 0
-        CHECK (ready = 0 OR (blob IS NOT NULL AND principal IS NOT NULL))
+        CHECK (ready = 0 OR (ready = 1 AND blob IS NOT NULL AND principal IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX blob_stages_blob ON blob_stages(blob);

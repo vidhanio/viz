@@ -357,15 +357,6 @@ impl Workspace {
                     submission.record(tx, thread, &sent).await?;
                 }
                 if let Some(active) = steer {
-                    let __sqlx_arg50_0 = run.stored();
-                    let __sqlx_arg50_1 = active.stored();
-                    sqlx::query!(
-                        "UPDATE runs SET steers = ?2 WHERE id = ?1",
-                        __sqlx_arg50_0,
-                        __sqlx_arg50_1,
-                    )
-                    .execute(&mut **tx)
-                    .await?;
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
                 }
                 tx.after(move || {
@@ -421,15 +412,15 @@ impl Workspace {
                 } else {
                     None
                 };
-                let __sqlx_arg51_0 = namespace;
-                let __sqlx_arg51_1 = input.thread.stored();
-                let __sqlx_arg51_2 = key.as_str();
+                let namespace_value = namespace;
+                let thread_key = input.thread.stored();
+                let key_text = key.as_str();
                 sqlx::query!(
                     "INSERT OR IGNORE INTO cancelled_deliveries (namespace, child, request_id)
                      VALUES (?1, ?2, ?3)",
-                    __sqlx_arg51_0,
-                    __sqlx_arg51_1,
-                    __sqlx_arg51_2,
+                    namespace_value,
+                    thread_key,
+                    key_text,
                 )
                 .execute(&mut **tx)
                 .await?;
@@ -738,8 +729,8 @@ impl Workspace {
                     Some(run) => runs::released(tx, run).await?,
                     None => Vec::new(),
                 };
-                let __sqlx_arg52_0 = thread.stored();
-                sqlx::query!("DELETE FROM threads WHERE id = ?1", __sqlx_arg52_0,)
+                let thread_key_2 = thread.stored();
+                sqlx::query!("DELETE FROM threads WHERE id = ?1", thread_key_2,)
                     .execute(&mut **tx)
                     .await?;
                 if let Some(group) = waiting {
@@ -899,16 +890,16 @@ pub(in crate::workspace) async fn save_metadata(
         Title::Derived(title) => (title, false),
         Title::User(title) => (title, true),
     };
-    let __sqlx_arg91_0 = thread.stored();
-    let __sqlx_arg91_1 = title;
-    let __sqlx_arg91_2 = user;
-    let __sqlx_arg91_3 = metadata.project.as_deref();
+    let thread_key_3 = thread.stored();
+    let title_value = title;
+    let user_value = user;
+    let metadata_project = metadata.project.as_deref();
     sqlx::query!(
         "UPDATE threads SET title = ?2, user_title = ?3, project = ?4 WHERE id = ?1",
-        __sqlx_arg91_0,
-        __sqlx_arg91_1,
-        __sqlx_arg91_2,
-        __sqlx_arg91_3,
+        thread_key_3,
+        title_value,
+        user_value,
+        metadata_project,
     )
     .execute(db)
     .await?;
@@ -1006,7 +997,7 @@ impl StoredThread {
         db: &mut SqliteConnection,
         id: ThreadId,
     ) -> Result<Option<Self>, Error> {
-        let __sqlx_arg92_0 = id.stored();
+        let id_key = id.stored();
         let row = sqlx::query_as!(
             ThreadRow,
             "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
@@ -1014,7 +1005,7 @@ impl StoredThread {
                     settled_at, last_input_at, setup_failure, capacity_group,
                     (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
              FROM threads WHERE id = ?1",
-            __sqlx_arg92_0,
+            id_key,
         )
         .fetch_optional(db)
         .await?;
@@ -1154,10 +1145,10 @@ pub(in crate::workspace) async fn thread_exists(
     db: &mut SqliteConnection,
     id: ThreadId,
 ) -> Result<bool, Error> {
-    let __sqlx_arg93_0 = id.stored();
+    let id_key_2 = id.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1) != 0",
-        __sqlx_arg93_0,
+        id_key_2,
     )
     .fetch_one(db)
     .await?
@@ -1177,12 +1168,12 @@ pub(in crate::workspace) async fn save_session(
     thread: ThreadId,
     session: &SavedSession,
 ) -> Result<(), Error> {
-    let __sqlx_arg94_0 = thread.stored();
-    let __sqlx_arg94_1 = json(session)?;
+    let thread_key_4 = thread.stored();
+    let session_json = json(session)?;
     sqlx::query!(
         "UPDATE threads SET session = ?2 WHERE id = ?1",
-        __sqlx_arg94_0,
-        __sqlx_arg94_1,
+        thread_key_4,
+        session_json,
     )
     .execute(db)
     .await?;
@@ -1197,12 +1188,12 @@ pub(in crate::workspace) async fn touch(
 ) -> Result<(), Error> {
     let current = StoredThread::require(db, thread).await?.lifecycle();
     save_lifecycle(db, thread, &change(&current)).await?;
-    let __sqlx_arg95_0 = thread.stored();
-    let __sqlx_arg95_1 = now();
+    let thread_key_5 = thread.stored();
+    let now_value = now();
     sqlx::query!(
         "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
-        __sqlx_arg95_0,
-        __sqlx_arg95_1,
+        thread_key_5,
+        now_value,
     )
     .execute(db)
     .await?;
@@ -1218,16 +1209,16 @@ pub(in crate::workspace) async fn save_lifecycle(
         Standing::Open => None,
         Standing::Settled { at } => Some(at),
     };
-    let __sqlx_arg96_0 = thread.stored();
-    let __sqlx_arg96_1 = settled_at;
-    let __sqlx_arg96_2 = lifecycle.archived;
-    let __sqlx_arg96_3 = lifecycle.unread;
+    let thread_key_6 = thread.stored();
+    let settled_at_value = settled_at;
+    let archived_value = lifecycle.archived;
+    let unread_value = lifecycle.unread;
     sqlx::query!(
         "UPDATE threads SET settled_at = ?2, archived = ?3, unread = ?4 WHERE id = ?1",
-        __sqlx_arg96_0,
-        __sqlx_arg96_1,
-        __sqlx_arg96_2,
-        __sqlx_arg96_3,
+        thread_key_6,
+        settled_at_value,
+        archived_value,
+        unread_value,
     )
     .execute(db)
     .await?;
@@ -1239,12 +1230,12 @@ pub(in crate::workspace) async fn set_title(
     thread: ThreadId,
     title: &str,
 ) -> Result<(), Error> {
-    let __sqlx_arg97_0 = thread.stored();
-    let __sqlx_arg97_1 = title;
+    let thread_key_7 = thread.stored();
+    let title_value_2 = title;
     sqlx::query!(
         "UPDATE threads SET title = ?2 WHERE id = ?1",
-        __sqlx_arg97_0,
-        __sqlx_arg97_1,
+        thread_key_7,
+        title_value_2,
     )
     .execute(db)
     .await?;
@@ -1258,12 +1249,12 @@ pub(in crate::workspace) async fn record_setup_failure(
     thread: ThreadId,
     failure: &SetupFailure,
 ) -> Result<(), Error> {
-    let __sqlx_arg98_0 = thread.stored();
-    let __sqlx_arg98_1 = json(failure)?;
+    let thread_key_8 = thread.stored();
+    let failure_json = json(failure)?;
     sqlx::query!(
         "UPDATE threads SET setup_failure = ?2 WHERE id = ?1",
-        __sqlx_arg98_0,
-        __sqlx_arg98_1,
+        thread_key_8,
+        failure_json,
     )
     .execute(db)
     .await?;
@@ -1276,10 +1267,10 @@ pub(in crate::workspace) async fn mark_read(
     thread: ThreadId,
 ) -> Result<bool, Error> {
     require_thread(db, thread).await?;
-    let __sqlx_arg99_0 = thread.stored();
+    let thread_key_9 = thread.stored();
     Ok(sqlx::query!(
         "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
-        __sqlx_arg99_0,
+        thread_key_9,
     )
     .execute(db)
     .await?
@@ -1291,8 +1282,8 @@ pub(crate) async fn thread_cwd(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<String, Error> {
-    let __sqlx_arg100_0 = thread.stored();
-    sqlx::query_scalar!("SELECT cwd FROM threads WHERE id = ?1", __sqlx_arg100_0,)
+    let thread_key_10 = thread.stored();
+    sqlx::query_scalar!("SELECT cwd FROM threads WHERE id = ?1", thread_key_10,)
         .fetch_optional(db)
         .await?
         .ok_or(Error::NoThread(thread))
@@ -1315,32 +1306,32 @@ pub(in crate::workspace) async fn create_thread_record(
 ) -> Result<ThreadId, Error> {
     git::admit_checkout(db, new.checkout).await?;
     let id = new.id.unwrap_or_else(ThreadId::new);
-    let __sqlx_arg101_0 = id.stored();
-    let __sqlx_arg101_1 = new.title.unwrap_or_default();
-    let __sqlx_arg101_2 = new.title.is_some();
-    let __sqlx_arg101_3 = new.harness;
-    let __sqlx_arg101_4 = new.checkout.cwd.as_str();
-    let __sqlx_arg101_5 = new.project;
-    let __sqlx_arg101_6 = new.checkout.worktree.as_deref();
-    let __sqlx_arg101_7 = new.parent.map(StoredId::stored);
-    let __sqlx_arg101_8 = new.parent_environment;
-    let __sqlx_arg101_9 = json(&new.session)?;
-    let __sqlx_arg101_10 = now();
+    let id_key_3 = id.stored();
+    let title_value_3 = new.title.unwrap_or_default();
+    let has_title = new.title.is_some();
+    let harness_value = new.harness;
+    let cwd_text = new.checkout.cwd.as_str();
+    let project_value = new.project;
+    let worktree_value = new.checkout.worktree.as_deref();
+    let parent_key = new.parent.map(StoredId::stored);
+    let parent_environment_value = new.parent_environment;
+    let session_json_2 = json(&new.session)?;
+    let now_value_2 = now();
     sqlx::query!(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
             parent_environment, session, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        __sqlx_arg101_0,
-        __sqlx_arg101_1,
-        __sqlx_arg101_2,
-        __sqlx_arg101_3,
-        __sqlx_arg101_4,
-        __sqlx_arg101_5,
-        __sqlx_arg101_6,
-        __sqlx_arg101_7,
-        __sqlx_arg101_8,
-        __sqlx_arg101_9,
-        __sqlx_arg101_10,
+        id_key_3,
+        title_value_3,
+        has_title,
+        harness_value,
+        cwd_text,
+        project_value,
+        worktree_value,
+        parent_key,
+        parent_environment_value,
+        session_json_2,
+        now_value_2,
     )
     .execute(db)
     .await?;
@@ -1359,8 +1350,8 @@ pub(in crate::workspace) async fn thread_rows(
     project: Option<&str>,
 ) -> Result<Vec<ThreadRecord>, Error> {
     let mut activities = activities(db, None, archived, project).await?;
-    let __sqlx_arg102_0 = archived;
-    let __sqlx_arg102_1 = project;
+    let archived_value_2 = archived;
+    let project_value_2 = project;
     let rows = sqlx::query_as!(
         ThreadRow,
         "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
@@ -1369,8 +1360,8 @@ pub(in crate::workspace) async fn thread_rows(
                 (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
          FROM threads
          WHERE (?1 IS NULL OR archived = ?1) AND (?2 IS NULL OR project = ?2)",
-        __sqlx_arg102_0,
-        __sqlx_arg102_1,
+        archived_value_2,
+        project_value_2,
     )
     .fetch_all(db)
     .await?;
@@ -1468,9 +1459,9 @@ pub(super) async fn activities(
     archived: Option<bool>,
     project: Option<&str>,
 ) -> Result<HashMap<ThreadId, StoredActivity>, Error> {
-    let __sqlx_arg90_0 = thread.map(StoredId::stored);
-    let __sqlx_arg90_1 = archived;
-    let __sqlx_arg90_2 = project;
+    let thread_key_11 = thread.map(StoredId::stored);
+    let archived_value_3 = archived;
+    let project_value_3 = project;
     let rows = sqlx::query!(
         "SELECT t.id,
             EXISTS (SELECT 1 FROM pending_runs AS p WHERE p.thread = t.id)
@@ -1486,9 +1477,9 @@ pub(super) async fn activities(
          WHERE (?1 IS NULL OR t.id = ?1)
            AND (?2 IS NULL OR t.archived = ?2)
            AND (?3 IS NULL OR t.project = ?3)",
-        __sqlx_arg90_0,
-        __sqlx_arg90_1,
-        __sqlx_arg90_2,
+        thread_key_11,
+        archived_value_3,
+        project_value_3,
     )
     .fetch_all(db)
     .await?;
@@ -2256,8 +2247,8 @@ pub(super) struct PreparedScratch(String);
 
 impl PreparedScratch {
     pub(super) async fn adopt(self, db: &mut SqliteConnection) -> Result<String, Error> {
-        let removed = sqlx::query("DELETE FROM scratch_stages WHERE path = ?1")
-            .bind(&self.0)
+        let path = self.0.as_str();
+        let removed = sqlx::query!("DELETE FROM scratch_stages WHERE path = ?1", path)
             .execute(db)
             .await?
             .rows_affected();
@@ -2308,12 +2299,12 @@ impl Workspace {
             .db
             .write(async move |tx| {
                 let now = now();
-                let __sqlx_arg28_0 = cwd.clone();
-                let __sqlx_arg28_1 = now;
+                let cwd_value = cwd.clone();
+                let now_value_3 = now;
                 sqlx::query!(
                     "INSERT INTO scratch_stages (path, created_at) VALUES (?1, ?2)",
-                    __sqlx_arg28_0,
-                    __sqlx_arg28_1,
+                    cwd_value,
+                    now_value_3,
                 )
                 .execute(&mut **tx)
                 .await?;

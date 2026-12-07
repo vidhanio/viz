@@ -83,7 +83,7 @@ impl StoredProject {
         db: &mut SqliteConnection,
         path: &str,
     ) -> Result<Option<Self>, Error> {
-        let __sqlx_arg87_0 = path;
+        let path_value = path;
         let row = sqlx::query_as!(
             ProjectRow,
             "SELECT id, path, name, created_at, settings,
@@ -91,7 +91,7 @@ impl StoredProject {
                         AS \"git!: i64\",
                     (SELECT branch FROM checkouts WHERE path = projects.path) AS branch
              FROM projects WHERE path = ?1",
-            __sqlx_arg87_0,
+            path_value,
         )
         .fetch_optional(db)
         .await?;
@@ -119,19 +119,19 @@ impl StoredProject {
             git: false,
             branch: None,
         };
-        let __sqlx_arg88_0 = project.id.stored();
-        let __sqlx_arg88_1 = project.path.clone();
-        let __sqlx_arg88_2 = project.name.clone();
-        let __sqlx_arg88_3 = project.created_at;
-        let __sqlx_arg88_4 = json(&project.settings)?;
+        let project_key = project.id.stored();
+        let project_path = project.path.clone();
+        let project_name = project.name.clone();
+        let project_created_at = project.created_at;
+        let project_settings_json = json(&project.settings)?;
         sqlx::query!(
             "INSERT INTO projects (id, path, name, created_at, settings)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            __sqlx_arg88_0,
-            __sqlx_arg88_1,
-            __sqlx_arg88_2,
-            __sqlx_arg88_3,
-            __sqlx_arg88_4,
+            project_key,
+            project_path,
+            project_name,
+            project_created_at,
+            project_settings_json,
         )
         .execute(db)
         .await?;
@@ -139,14 +139,14 @@ impl StoredProject {
     }
 
     pub(in crate::workspace) async fn save(&self, db: &mut SqliteConnection) -> Result<(), Error> {
-        let __sqlx_arg89_0 = self.path.as_str();
-        let __sqlx_arg89_1 = self.name.as_str();
-        let __sqlx_arg89_2 = json(&self.settings)?;
+        let path_text_2 = self.path.as_str();
+        let name_text = self.name.as_str();
+        let settings_json = json(&self.settings)?;
         sqlx::query!(
             "UPDATE projects SET name = ?2, settings = ?3 WHERE path = ?1",
-            __sqlx_arg89_0,
-            __sqlx_arg89_1,
-            __sqlx_arg89_2,
+            path_text_2,
+            name_text,
+            settings_json,
         )
         .execute(db)
         .await?;
@@ -455,8 +455,8 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 StoredProject::require(tx, &project).await?;
-                sqlx::query("DELETE FROM projects WHERE path = ?1")
-                    .bind(&project)
+                let project_key = project.as_str();
+                sqlx::query!("DELETE FROM projects WHERE path = ?1", project_key)
                     .execute(&mut **tx)
                     .await?;
                 Ok(())

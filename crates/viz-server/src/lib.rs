@@ -5,10 +5,6 @@
     clippy::redundant_pub_crate,
     reason = "modules use pub(crate) explicitly for APIs shared across the crate"
 )]
-#![expect(
-    clippy::multiple_inherent_impl,
-    reason = "each collapsed feature module adds the Workspace methods that serve its rows"
-)]
 
 mod acp;
 mod config;

@@ -178,7 +178,7 @@ async fn select(
 ) -> Result<Vec<DelegatedRun>, Error> {
     let rows = match selection {
         Selection::Id(id) => {
-            let __sqlx_arg29_0 = id.stored();
+            let id_key = id.stored();
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
@@ -187,7 +187,7 @@ async fn select(
                      WHERE previous.child = delegated_runs.child
                        AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
                     dispatched
-             FROM delegated_runs WHERE id = ?1 ORDER BY seq", __sqlx_arg29_0,)
+             FROM delegated_runs WHERE id = ?1 ORDER BY seq", id_key,)
             .fetch_all(&mut *db)
             .await?
         }
@@ -211,7 +211,7 @@ async fn select(
             .await?
         }
         Selection::ChildLatest(child) => {
-            let __sqlx_arg30_0 = child.stored();
+            let child_key = child.stored();
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
@@ -225,12 +225,12 @@ async fn select(
                  SELECT max(latest.seq) FROM delegated_runs AS latest
                  WHERE latest.child = delegated_runs.child
              ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
-             ORDER BY seq", __sqlx_arg30_0,)
+             ORDER BY seq", child_key,)
             .fetch_all(&mut *db)
             .await?
         }
         Selection::ParentLatest(parent) => {
-            let __sqlx_arg31_0 = parent.map(StoredId::stored);
+            let parent_key = parent.map(StoredId::stored);
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
@@ -244,13 +244,13 @@ async fn select(
                  SELECT max(latest.seq) FROM delegated_runs AS latest
                  WHERE latest.child = delegated_runs.child
              ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
-             ORDER BY seq", __sqlx_arg31_0,)
+             ORDER BY seq", parent_key,)
             .fetch_all(&mut *db)
             .await?
         }
         Selection::ParentRequest(parent, request) => {
-            let __sqlx_arg32_0 = parent.stored();
-            let __sqlx_arg32_1 = request;
+            let parent_key_2 = parent.stored();
+            let request_value = request;
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
@@ -259,13 +259,13 @@ async fn select(
                      WHERE previous.child = delegated_runs.child
                        AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
                     dispatched
-             FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq", __sqlx_arg32_0, __sqlx_arg32_1,)
+             FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq", parent_key_2, request_value,)
         .fetch_all(&mut *db)
         .await?
         }
         Selection::ChildRun(child, run) => {
-            let __sqlx_arg33_0 = child.stored();
-            let __sqlx_arg33_1 = run.stored();
+            let child_key_2 = child.stored();
+            let run_key = run.stored();
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
@@ -274,9 +274,9 @@ async fn select(
                      WHERE previous.child = delegated_runs.child
                        AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
                     dispatched
-             FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq", __sqlx_arg33_0, __sqlx_arg33_1,)
-        .fetch_all(&mut *db)
-        .await?
+             FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq", child_key_2, run_key,)
+            .fetch_all(&mut *db)
+            .await?
         }
         Selection::Unfinished => {
             sqlx::query_as!(
@@ -317,11 +317,11 @@ pub(super) async fn stop_delegations_of(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<bool, Error> {
-    let __sqlx_arg34_0 = thread.stored();
+    let thread_key = thread.stored();
     Ok(sqlx::query!(
         "UPDATE delegated_runs SET stop = 1
          WHERE parent = ?1 AND status IN ('pending', 'running')",
-        __sqlx_arg34_0,
+        thread_key,
     )
     .execute(&mut *db)
     .await?
@@ -336,11 +336,11 @@ pub(super) async fn release_delegations_of(
     thread: ThreadId,
 ) -> Result<(), Error> {
     stop_delegations_of(db, thread).await?;
-    let __sqlx_arg35_0 = thread.stored();
+    let thread_key_2 = thread.stored();
     sqlx::query!(
         "DELETE FROM delegated_runs
          WHERE parent = ?1 AND status NOT IN ('pending', 'running')",
-        __sqlx_arg35_0,
+        thread_key_2,
     )
     .execute(db)
     .await?;
@@ -385,26 +385,26 @@ impl Workspace {
                 }
                 let id = RunId::new();
                 let child = delegation.thread.unwrap_or_else(ThreadId::new);
-                let __sqlx_arg36_0 = id.stored();
-                let __sqlx_arg36_1 = parent.stored();
-                let __sqlx_arg36_2 = environment;
-                let __sqlx_arg36_3 = request_id;
-                let __sqlx_arg36_4 = title;
-                let __sqlx_arg36_5 = super::json(&delegation)?;
-                let __sqlx_arg36_6 = child.stored();
-                let __sqlx_arg36_7 = delegation.thread.is_some();
+                let id_key_2 = id.stored();
+                let parent_key_3 = parent.stored();
+                let environment_value = environment;
+                let request_id_value = request_id;
+                let title_value = title;
+                let delegation_json = super::json(&delegation)?;
+                let child_key_3 = child.stored();
+                let has_delegation_thread = delegation.thread.is_some();
                 sqlx::query!(
                     "INSERT INTO delegated_runs
                      (id, parent, environment, request_id, title, input, status, child, started)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
-                    __sqlx_arg36_0,
-                    __sqlx_arg36_1,
-                    __sqlx_arg36_2,
-                    __sqlx_arg36_3,
-                    __sqlx_arg36_4,
-                    __sqlx_arg36_5,
-                    __sqlx_arg36_6,
-                    __sqlx_arg36_7,
+                    id_key_2,
+                    parent_key_3,
+                    environment_value,
+                    request_id_value,
+                    title_value,
+                    delegation_json,
+                    child_key_3,
+                    has_delegation_thread,
                 )
                 .execute(&mut **tx)
                 .await?;
@@ -463,27 +463,27 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 if reachable {
-                    let __sqlx_arg37_0 = environment.clone();
+                    let environment_value_2 = environment.clone();
                     sqlx::query!(
                         "INSERT OR IGNORE INTO change_links VALUES (?1)",
-                        __sqlx_arg37_0,
+                        environment_value_2,
                     )
                     .execute(&mut **tx)
                     .await?;
                 } else {
-                    let __sqlx_arg38_0 = environment.clone();
+                    let environment_value_3 = environment.clone();
                     sqlx::query!(
                         "DELETE FROM change_links WHERE environment = ?1",
-                        __sqlx_arg38_0,
+                        environment_value_3,
                     )
                     .execute(&mut **tx)
                     .await?;
                 }
-                let __sqlx_arg39_0 = environment.clone();
+                let environment_value_4 = environment.clone();
                 sqlx::query!(
                     "INSERT OR IGNORE INTO change_keys
                      SELECT 'child', child FROM delegated_runs WHERE environment = ?1",
-                    __sqlx_arg39_0,
+                    environment_value_4,
                 )
                 .execute(&mut **tx)
                 .await?;
@@ -503,11 +503,11 @@ impl Workspace {
     pub(crate) async fn begin_delivery(&self, id: RunId) -> Result<bool, Error> {
         self.db
             .write(async move |tx| {
-                let __sqlx_arg40_0 = id.stored();
+                let id_key_3 = id.stored();
                 Ok(sqlx::query!(
                     "UPDATE delegated_runs SET dispatched = 1
                      WHERE id = ?1 AND status = 'pending' AND stop = 0",
-                    __sqlx_arg40_0,
+                    id_key_3,
                 )
                 .execute(&mut **tx)
                 .await?
@@ -534,16 +534,16 @@ impl Workspace {
                         "delegated launch returned a different thread id",
                     ));
                 }
-                let __sqlx_arg41_0 = id.stored();
-                let __sqlx_arg41_1 = launched.thread.stored();
-                let __sqlx_arg41_2 = launched.run.map(StoredId::stored);
+                let id_key_4 = id.stored();
+                let launched_thread_key = launched.thread.stored();
+                let launched_run_key = launched.run.map(StoredId::stored);
                 sqlx::query!(
                     "UPDATE delegated_runs SET child = ?2, started = 1, run = ?3,
                      status = 'running', input = NULL
                      WHERE id = ?1 AND status = 'pending'",
-                    __sqlx_arg41_0,
-                    __sqlx_arg41_1,
-                    __sqlx_arg41_2,
+                    id_key_4,
+                    launched_thread_key,
+                    launched_run_key,
                 )
                 .execute(&mut **tx)
                 .await?;
@@ -564,27 +564,27 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                let __sqlx_arg42_0 = id.stored();
-                let __sqlx_arg42_1 = encode(outcome.status);
-                let __sqlx_arg42_2 = outcome.result;
-                let __sqlx_arg42_3 = outcome.error;
+                let id_key_5 = id.stored();
+                let outcome_status = encode(outcome.status);
+                let outcome_result = outcome.result;
+                let outcome_error = outcome.error;
                 let ended = sqlx::query!(
                     "UPDATE delegated_runs
                      SET status = ?2, result = ?3, error = ?4, input = NULL
                      WHERE id = ?1 AND status IN ('pending', 'running')
                      RETURNING parent, child",
-                    __sqlx_arg42_0,
-                    __sqlx_arg42_1,
-                    __sqlx_arg42_2,
-                    __sqlx_arg42_3,
+                    id_key_5,
+                    outcome_status,
+                    outcome_result,
+                    outcome_error,
                 )
                 .fetch_optional(&mut **tx)
                 .await?;
                 if let Some(ended) = ended {
                     let parent = ThreadId::from_stored(&ended.parent)?;
                     if !threads::thread_exists(tx, parent).await? {
-                        let __sqlx_arg43_0 = id.stored();
-                        sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", __sqlx_arg43_0,)
+                        let id_key_6 = id.stored();
+                        sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", id_key_6,)
                             .execute(&mut **tx)
                             .await?;
                     }
@@ -611,11 +611,11 @@ impl Workspace {
                 if task.status.is_settled() || task.stop {
                     return Ok(task);
                 }
-                let __sqlx_arg44_0 = id.stored();
+                let id_key_7 = id.stored();
                 sqlx::query!(
                     "UPDATE delegated_runs SET stop = 1
                      WHERE child = ?1 AND status IN ('pending', 'running')",
-                    __sqlx_arg44_0,
+                    id_key_7,
                 )
                 .execute(&mut **tx)
                 .await?;
@@ -636,8 +636,8 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 if let Some(previous) = read(tx, id).await? {
-                    let __sqlx_arg45_0 = id.stored();
-                    sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", __sqlx_arg45_0,)
+                    let id_key_8 = id.stored();
+                    sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", id_key_8,)
                         .execute(&mut **tx)
                         .await?;
                     tx.after(move || ws.relist(previous.parent));

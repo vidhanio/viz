@@ -14,8 +14,10 @@
 //! opens.
 
 use std::{
+    any::Any,
     future::Future,
     ops::{Deref, DerefMut},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -23,8 +25,9 @@ use std::{
     time::Duration,
 };
 
+use futures_util::FutureExt as _;
 use sqlx::{
-    ConnectOptions as _, Connection as _, Sqlite, SqliteConnection, SqlitePool, Transaction,
+    ConnectOptions as _, SqliteConnection, SqlitePool,
     migrate::MigrateError,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
@@ -59,7 +62,7 @@ pub(crate) struct Database {
 /// A write transaction. It derefs to the connection for queries; work that
 /// must happen only once it commits goes in [`Tx::after`].
 pub(crate) struct Tx<'a> {
-    transaction: Transaction<'a, Sqlite>,
+    connection: &'a mut SqliteConnection,
     after: Vec<Hook>,
     views: &'a mut Views,
 }
@@ -68,13 +71,13 @@ impl Deref for Tx<'_> {
     type Target = SqliteConnection;
 
     fn deref(&self) -> &SqliteConnection {
-        &self.transaction
+        self.connection
     }
 }
 
 impl DerefMut for Tx<'_> {
     fn deref_mut(&mut self) -> &mut SqliteConnection {
-        &mut self.transaction
+        self.connection
     }
 }
 
@@ -117,10 +120,58 @@ pub enum DatabaseError {
         #[source]
         source: MigrateError,
     },
+    #[error(
+        "the database at {path} predates this version's sqlx schema (found table `{table}`); \
+         stop viz, move {directory} aside (for example, `mv {directory} {directory}.pre-sqlx`), \
+         and start viz again"
+    )]
+    Legacy {
+        path: PathBuf,
+        directory: PathBuf,
+        table: String,
+    },
     #[error("initializing the change journal")]
     Journal(#[source] Error),
     #[error("starting the database writer")]
     Writer(#[source] std::io::Error),
+}
+
+/// Rejects a pre-sqlx state database before migrations touch it.
+async fn check_legacy(database: &mut SqliteConnection, path: &Path) -> Result<(), DatabaseError> {
+    let opening = |source| DatabaseError::Open {
+        path: path.to_owned(),
+        source,
+    };
+    let has_migrations: i64 = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM sqlite_master
+               WHERE type = 'table' AND name = '_sqlx_migrations'
+           ) AS "present!: i64""#
+    )
+    .fetch_one(&mut *database)
+    .await
+    .map_err(opening)?;
+    if has_migrations != 0 {
+        return Ok(());
+    }
+    let legacy_table: Option<String> = sqlx::query_scalar!(
+        r#"SELECT name AS "name!: String" FROM sqlite_master
+           WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%'
+             AND name <> '_sqlx_migrations'
+           ORDER BY name LIMIT 1"#
+    )
+    .fetch_optional(&mut *database)
+    .await
+    .map_err(opening)?;
+    let Some(table) = legacy_table else {
+        return Ok(());
+    };
+    Err(DatabaseError::Legacy {
+        path: path.to_owned(),
+        directory: path.parent().unwrap_or_else(|| Path::new(".")).to_owned(),
+        table,
+    })
 }
 
 impl Database {
@@ -133,6 +184,7 @@ impl Database {
         };
         let writer_options = writer_options(path);
         let mut writer = writer_options.connect().await.map_err(opening)?;
+        check_legacy(&mut writer, path).await?;
         sqlx::migrate!("./migrations")
             .run(&mut writer)
             .await
@@ -195,7 +247,20 @@ impl Database {
         let (reply, result) = oneshot::channel();
         let job: Job = Box::new(move |connection, journal, views| {
             Box::pin(async move {
-                let outcome = transact(connection, journal, views, write).await;
+                let outcome = AssertUnwindSafe(transact(connection, journal, views, write))
+                    .catch_unwind()
+                    .await;
+                let outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(payload) => {
+                        tracing::error!(
+                            panic = panic_message(payload.as_ref()),
+                            "a database write panicked"
+                        );
+                        rollback(connection, "panicked write").await;
+                        Err(Error::WriterPanicked)
+                    }
+                };
                 if reply.send(outcome).is_err() {
                     tracing::debug!("write caller stopped waiting");
                 }
@@ -222,7 +287,11 @@ impl Database {
     /// Releases one app's watch on `thread`.
     pub(super) fn close_watch(&self, thread: viz_protocol::ThreadId) {
         let job: Job = Box::new(move |_connection, _journal, views| {
-            Box::pin(async move { views.close_watch(thread) })
+            Box::pin(async move {
+                if !views.close_watch(thread) {
+                    tracing::warn!(%thread, "closing an unregistered live watch");
+                }
+            })
         });
         if self.writer.send(WriterMessage::Job(job)).is_err() {
             tracing::debug!(%thread, "the writer stopped before closing its watch");
@@ -255,7 +324,16 @@ async fn run_writer(
     let mut views = Views::new(live);
     while let Some(message) = inbox.recv().await {
         match message {
-            WriterMessage::Job(job) => job(&mut connection, &journal, &mut views).await,
+            WriterMessage::Job(job) => {
+                let outcome =
+                    AssertUnwindSafe(job(&mut connection, &journal, &mut views)).catch_unwind();
+                if let Err(payload) = outcome.await {
+                    tracing::error!(
+                        panic = panic_message(payload.as_ref()),
+                        "a database writer job panicked"
+                    );
+                }
+            }
             WriterMessage::Close(reply) => {
                 drop(connection);
                 if reply.send(()).is_err() {
@@ -277,39 +355,81 @@ where
     T: Send,
     F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
 {
-    let transaction = connection.begin().await?;
+    connection.begin_with("BEGIN IMMEDIATE").await?;
     let mut tx = Tx {
-        transaction,
+        connection,
         after: Vec::new(),
         views,
     };
-    let value = write(&mut tx).await?;
-    let paths_changed = sqlx::query("DELETE FROM change_keys WHERE kind = 'checkout_paths'")
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-        != 0;
-    if paths_changed {
-        super::git::sync_checkout_paths(&mut tx).await?;
+    let outcome = async {
+        let value = write(&mut tx).await?;
+        let paths_changed = sqlx::query!("DELETE FROM change_keys WHERE kind = 'checkout_paths'")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            != 0;
+        if paths_changed {
+            super::git::sync_checkout_paths(&mut tx).await?;
+        }
+        let changes = journal.record(&mut tx).await?;
+        Ok((value, changes, paths_changed))
     }
-    let changes = journal.record(&mut tx).await?;
+    .await;
     let Tx {
-        transaction,
+        connection,
         after,
         views,
     } = tx;
-    transaction.commit().await?;
-    if let Some(last) = changes.last() {
-        views.commit(last.seq);
+    match outcome {
+        Ok((value, changes, paths_changed)) => {
+            if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
+                rollback(connection, "write whose commit failed").await;
+                return Err(error.into());
+            }
+            if let Some(last) = changes.last() {
+                views.commit(last.seq);
+            }
+            journal.publish(changes);
+            if paths_changed {
+                journal.checkout_paths.notify_one();
+            }
+            for hook in after {
+                hook(views);
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            rollback(connection, "failed write").await;
+            Err(error)
+        }
     }
-    journal.publish(changes);
-    if paths_changed {
-        journal.checkout_paths.notify_one();
+}
+
+/// Rolls back a transaction after a failed or panicked write.
+async fn rollback(connection: &mut SqliteConnection, context: &'static str) {
+    if let Err(error) = sqlx::query("ROLLBACK").execute(&mut *connection).await {
+        tracing::warn!(%error, context, "rolling back a write");
     }
-    for hook in after {
-        hook(views);
+}
+
+/// Starts a write transaction with SQLite's immediate lock, so contention is
+/// visible before the caller starts composing the write.
+trait BeginImmediate {
+    async fn begin_with(&mut self, statement: &'static str) -> Result<(), sqlx::Error>;
+}
+
+impl BeginImmediate for SqliteConnection {
+    async fn begin_with(&mut self, statement: &'static str) -> Result<(), sqlx::Error> {
+        sqlx::query(statement).execute(self).await.map(|_| ())
     }
-    Ok(value)
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic")
 }
 
 /// The writer serializes commits and enables WAL; a successful RPC can rely

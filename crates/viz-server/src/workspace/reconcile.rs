@@ -46,20 +46,21 @@ async fn plan_collection(
     on_disk: &[String],
 ) -> Result<Vec<String>, Error> {
     let cutoff = stage_cutoff();
-    sqlx::query("DELETE FROM blob_stages WHERE created_at < ?1")
-        .bind(cutoff)
+    sqlx::query!("DELETE FROM blob_stages WHERE created_at < ?1", cutoff)
         .execute(&mut *db)
         .await?;
-    sqlx::query("DELETE FROM scratch_stages WHERE created_at < ?1")
-        .bind(cutoff)
+    sqlx::query!("DELETE FROM scratch_stages WHERE created_at < ?1", cutoff)
         .execute(&mut *db)
         .await?;
-    sqlx::query("DELETE FROM previews WHERE source_file IS NOT NULL AND created_at < ?1")
-        .bind(super::now() - FILE_PREVIEW_TTL_MS)
-        .execute(&mut *db)
-        .await?;
+    let preview_cutoff = super::now() - FILE_PREVIEW_TTL_MS;
+    sqlx::query!(
+        "DELETE FROM previews WHERE source_file IS NOT NULL AND created_at < ?1",
+        preview_cutoff,
+    )
+    .execute(&mut *db)
+    .await?;
     loop {
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<String> = sqlx::query_scalar!(
             "DELETE FROM blobs
              WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
                AND NOT EXISTS (SELECT 1 FROM previews WHERE previews.blob = blobs.id)
@@ -73,26 +74,23 @@ async fn plan_collection(
             break;
         }
         for id in ids {
-            let __sqlx_arg25_0 = id;
-            sqlx::query!(
-                "INSERT INTO blob_collections (id) VALUES (?1)",
-                __sqlx_arg25_0,
-            )
-            .execute(&mut *db)
-            .await?;
+            let id_value = id;
+            sqlx::query!("INSERT INTO blob_collections (id) VALUES (?1)", id_value,)
+                .execute(&mut *db)
+                .await?;
         }
     }
-    let __sqlx_arg26_0 = super::json(on_disk)?;
+    let on_disk_json = super::json(on_disk)?;
     sqlx::query!(
         "INSERT OR IGNORE INTO blob_collections (id)
          SELECT value FROM json_each(?1) AS disk
          WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id = disk.value)
            AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = disk.value)",
-        __sqlx_arg26_0,
+        on_disk_json,
     )
     .execute(&mut *db)
     .await?;
-    Ok(sqlx::query_scalar("SELECT id FROM blob_collections")
+    Ok(sqlx::query_scalar!("SELECT id FROM blob_collections")
         .fetch_all(db)
         .await?)
 }
@@ -102,7 +100,7 @@ async fn live_workspace_paths(
 ) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
     let mut live_threads = HashSet::new();
     let paths: Vec<String> =
-        sqlx::query_scalar("SELECT path FROM projects UNION SELECT path FROM scratch_stages")
+        sqlx::query_scalar!("SELECT path FROM projects UNION SELECT path FROM scratch_stages")
             .fetch_all(&mut *db)
             .await?;
     let mut live_paths: HashSet<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
@@ -219,7 +217,7 @@ async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
 
     let (stages, live_threads, live_paths) = db
         .read(async |db| {
-            let stages: HashSet<String> = sqlx::query_scalar("SELECT id FROM blob_stages")
+            let stages: HashSet<String> = sqlx::query_scalar!("SELECT id FROM blob_stages")
                 .fetch_all(&mut *db)
                 .await?
                 .into_iter()
@@ -275,11 +273,11 @@ async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> 
     .map_err(Error::worker("blob collection"))??;
     if !completed.is_empty() {
         db.write(async move |tx| {
-            let __sqlx_arg27_0 = super::json(&completed)?;
+            let completed_json = super::json(&completed)?;
             sqlx::query!(
                 "DELETE FROM blob_collections
                  WHERE id IN (SELECT value FROM json_each(?1))",
-                __sqlx_arg27_0,
+                completed_json,
             )
             .execute(&mut **tx)
             .await?;

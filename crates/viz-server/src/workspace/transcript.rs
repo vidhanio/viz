@@ -129,27 +129,27 @@ async fn insert(
         | NewEntry::Resumed
         | NewEntry::TaskResult { .. } => None,
     };
-    let __sqlx_arg111_0 = id.stored();
-    let __sqlx_arg111_1 = thread.stored();
-    let __sqlx_arg111_2 = prepared.data.as_str();
-    let __sqlx_arg111_3 = kind(data);
-    let __sqlx_arg111_4 = session.filter(|_| tool.is_some());
-    let __sqlx_arg111_5 = tool;
-    let __sqlx_arg111_6 = blob;
-    let __sqlx_arg111_7 = size;
+    let id_key = id.stored();
+    let thread_key = thread.stored();
+    let prepared_data = prepared.data.as_str();
+    let kind_value = kind(data);
+    let tool_session_2 = session.filter(|_| tool.is_some());
+    let tool_value = tool;
+    let blob_value = blob;
+    let size_value = size;
     Ok(sqlx::query_scalar!(
         "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
             payload_bytes)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          RETURNING seq AS \"seq!: i64\"",
-        __sqlx_arg111_0,
-        __sqlx_arg111_1,
-        __sqlx_arg111_2,
-        __sqlx_arg111_3,
-        __sqlx_arg111_4,
-        __sqlx_arg111_5,
-        __sqlx_arg111_6,
-        __sqlx_arg111_7,
+        id_key,
+        thread_key,
+        prepared_data,
+        kind_value,
+        tool_session_2,
+        tool_value,
+        blob_value,
+        size_value,
     )
     .fetch_one(db)
     .await?)
@@ -194,13 +194,13 @@ pub(super) async fn entry_payload(
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<EntryPayload, Error> {
-    let __sqlx_arg112_0 = entry.stored();
-    let __sqlx_arg112_1 = thread.stored();
+    let entry_key = entry.stored();
+    let thread_key_2 = thread.stored();
     let row = sqlx::query!(
         "SELECT data, payload_blob, payload_bytes, rev FROM entries
          WHERE id = ?1 AND thread = ?2",
-        __sqlx_arg112_0,
-        __sqlx_arg112_1,
+        entry_key,
+        thread_key_2,
     )
     .fetch_optional(db)
     .await?
@@ -378,16 +378,16 @@ async fn stored_tool(
     let previous = workspace
         .db
         .read(async move |db| {
-            let __sqlx_arg113_0 = thread.stored();
-            let __sqlx_arg113_1 = session;
-            let __sqlx_arg113_2 = call;
+            let thread_key_3 = thread.stored();
+            let session_value = session;
+            let call_value = call;
             let prior = sqlx::query!(
                 "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
                  WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
                  ORDER BY id DESC LIMIT 1",
-                __sqlx_arg113_0,
-                __sqlx_arg113_1,
-                __sqlx_arg113_2,
+                thread_key_3,
+                session_value,
+                call_value,
             )
             .fetch_optional(&mut *db)
             .await?;
@@ -440,25 +440,24 @@ impl Publication {
         }) = &self.revision
         {
             let (blob, bytes) = prepared.record_blob(db).await?;
-            let __sqlx_arg114_0 = id.stored();
-            let __sqlx_arg114_1 = prepared.data.as_str();
-            let __sqlx_arg114_2 = blob;
-            let __sqlx_arg114_3 = bytes;
+            let id_key_2 = id.stored();
+            let prepared_data_2 = prepared.data.as_str();
+            let blob_value_2 = blob;
+            let bytes_value = bytes;
             let seq = sqlx::query_scalar!(
                 "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
                     rev = rev + 1
                  WHERE id = ?1 RETURNING seq AS \"seq!: i64\"",
-                __sqlx_arg114_0,
-                __sqlx_arg114_1,
-                __sqlx_arg114_2,
-                __sqlx_arg114_3,
+                id_key_2,
+                prepared_data_2,
+                blob_value_2,
+                bytes_value,
             )
             .fetch_optional(&mut *db)
             .await?
             .ok_or_else(|| Error::corrupt("missing tool entry"))?;
             if let Some(title) = title {
-                sqlx::query("DELETE FROM search_entries WHERE rowid = ?1")
-                    .bind(seq)
+                sqlx::query!("DELETE FROM search_entries WHERE rowid = ?1", seq)
                     .execute(&mut *db)
                     .await?;
                 index(db, seq, title).await?;
@@ -503,12 +502,12 @@ fn indexed_text(data: &NewEntry) -> Option<&str> {
 /// to `entries`.
 async fn index(db: &mut SqliteConnection, rowid: i64, text: &str) -> Result<(), Error> {
     if !text.trim().is_empty() {
-        let __sqlx_arg115_0 = rowid;
-        let __sqlx_arg115_1 = text.replace(['\0', '\u{1}', '\u{2}'], " ");
+        let rowid_value = rowid;
+        let sanitized_text = text.replace(['\0', '\u{1}', '\u{2}'], " ");
         sqlx::query!(
             "INSERT INTO search_entries (rowid, text) VALUES (?1, ?2)",
-            __sqlx_arg115_0,
-            __sqlx_arg115_1,
+            rowid_value,
+            sanitized_text,
         )
         .execute(db)
         .await?;
@@ -594,10 +593,10 @@ pub(in crate::workspace) async fn changed_entry(
     db: &mut SqliteConnection,
     id: EntryId,
 ) -> Result<Option<(ThreadId, Entry)>, Error> {
-    let __sqlx_arg116_0 = id.stored();
+    let id_key_3 = id.stored();
     let row = sqlx::query!(
         "SELECT id, data, payload_bytes, rev, thread FROM entries WHERE id = ?1",
-        __sqlx_arg116_0,
+        id_key_3,
     )
     .fetch_optional(db)
     .await?;
@@ -758,15 +757,15 @@ async fn page_around(
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let __sqlx_arg117_0 = thread.stored();
-    let __sqlx_arg117_1 = target.stored();
+    let thread_key_4 = thread.stored();
+    let target_key = target.stored();
     let turn_start: Option<Vec<u8>> = sqlx::query_scalar!(
         "SELECT id FROM entries
          WHERE thread = ?1 AND id <= ?2
            AND kind IN ('prompt', 'continued', 'resumed', 'task_result')
          ORDER BY id DESC LIMIT 1",
-        __sqlx_arg117_0,
-        __sqlx_arg117_1,
+        thread_key_4,
+        target_key,
     )
     .fetch_optional(&mut *db)
     .await?;
@@ -860,16 +859,16 @@ pub(crate) async fn search(
     let Ok(limit) = i64::try_from(limit) else {
         return Err(Error::invalid("search limit exceeds SQLite range"));
     };
-    let __sqlx_arg118_0 = terms;
-    let __sqlx_arg118_1 = limit;
+    let terms_value = terms;
+    let limit_value = limit;
     let rows = sqlx::query!(
         "SELECT e.thread, e.id,
                 COALESCE(snippet(search_entries, 0, char(1), char(2), '…', 32), '')
                     AS \"snippet!: String\"
          FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
          WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.id DESC LIMIT ?2",
-        __sqlx_arg118_0,
-        __sqlx_arg118_1,
+        terms_value,
+        limit_value,
     )
     .fetch_all(db)
     .await?;

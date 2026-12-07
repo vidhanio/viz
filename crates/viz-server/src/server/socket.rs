@@ -795,9 +795,7 @@ impl Subscriptions {
         }
         Ok(())
     }
-}
 
-impl Subscriptions {
     pub(crate) async fn watch(
         &mut self,
         _: &CallCtx,
@@ -935,9 +933,7 @@ impl CheckoutWatches {
             pending: None,
         }
     }
-}
 
-impl CheckoutWatches {
     pub(crate) async fn watch_git(
         &mut self,
         _: &CallCtx,
@@ -966,9 +962,7 @@ impl CheckoutWatches {
         });
         Ok(snapshot)
     }
-}
 
-impl CheckoutWatches {
     pub(crate) fn unwatch_git(&mut self, _: &CallCtx, UnwatchGit { thread }: UnwatchGit) -> Empty {
         if let Some(handle) = self.watches.remove(&thread) {
             handle.abort();

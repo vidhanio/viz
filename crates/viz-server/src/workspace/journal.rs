@@ -71,7 +71,7 @@ impl Journal {
     }
 
     pub(super) async fn initialize(db: &mut SqliteConnection) -> Result<(), Error> {
-        sqlx::query("DELETE FROM change_links").execute(db).await?;
+        sqlx::query!("DELETE FROM change_links").execute(db).await?;
         Ok(())
     }
 
@@ -107,7 +107,7 @@ impl Journal {
         thread: Option<ThreadId>,
     ) -> Result<Option<(JournalCursor, Vec<Payload>, bool)>, Error> {
         let mut cursor = self.cursor(db).await?;
-        let earliest: Option<i64> = sqlx::query_scalar("SELECT min(seq) FROM changes")
+        let earliest: Option<i64> = sqlx::query_scalar!("SELECT min(seq) FROM changes")
             .fetch_one(&mut *db)
             .await?;
         if since.epoch != cursor.epoch
@@ -116,13 +116,13 @@ impl Journal {
         {
             return Ok(None);
         }
-        let __sqlx_arg56_0 = since.seq.cast_signed();
-        let __sqlx_arg56_1 = thread.map(StoredId::stored);
+        let since_seq = since.seq.cast_signed();
+        let thread_key = thread.map(StoredId::stored);
         let rows = sqlx::query!(
             "SELECT seq, payload, bytes FROM changes
              WHERE seq > ?1 AND thread IS ?2 ORDER BY seq",
-            __sqlx_arg56_0,
-            __sqlx_arg56_1,
+            since_seq,
+            thread_key,
         )
         .fetch_all(&mut *db)
         .await?;
@@ -168,7 +168,7 @@ impl Journal {
         .fetch_all(&mut *db)
         .await?;
         let mut records = Vec::new();
-        let mut total: i64 = sqlx::query_scalar(
+        let mut total: i64 = sqlx::query_scalar!(
             "SELECT coalesce((SELECT total_bytes FROM changes ORDER BY seq DESC LIMIT 1), 0)",
         )
         .fetch_one(&mut *db)
@@ -199,13 +199,13 @@ impl Journal {
                 };
                 let bytes = i64::try_from(change.get().len()).map_err(Error::corrupt)?;
                 total += bytes;
-                let __sqlx_arg57_0 = thread.map(StoredId::stored);
-                let __sqlx_arg57_1 = change.get();
-                let __sqlx_arg57_2 = bytes;
-                let __sqlx_arg57_3 = total;
+                let thread_key_2 = thread.map(StoredId::stored);
+                let change_value = change.get();
+                let bytes_value = bytes;
+                let total_value = total;
                 let seq = sqlx::query_scalar!(
                     "INSERT INTO changes (thread, payload, bytes, total_bytes) VALUES (?1, ?2, ?3, ?4)
-                     RETURNING seq", __sqlx_arg57_0, __sqlx_arg57_1, __sqlx_arg57_2, __sqlx_arg57_3,)
+                     RETURNING seq", thread_key_2, change_value, bytes_value, total_value,)
                 .fetch_one(&mut *db)
                 .await?
                 .cast_unsigned();
@@ -220,7 +220,7 @@ impl Journal {
         if let Some(last) = records.last() {
             Self::prune(db, last.seq, total).await?;
         }
-        sqlx::query("DELETE FROM change_keys")
+        sqlx::query!("DELETE FROM change_keys")
             .execute(&mut *db)
             .await?;
         Ok(records)
@@ -235,12 +235,13 @@ impl Journal {
         } else {
             i64::MAX
         };
-        sqlx::query(
+        let max_rows = last.saturating_sub(MAX_ROWS).cast_signed();
+        sqlx::query!(
             "DELETE FROM changes WHERE seq <= max(?1, coalesce(
                 (SELECT min(seq) FROM changes WHERE total_bytes >= ?2), 0))",
+            max_rows,
+            cutoff,
         )
-        .bind(last.saturating_sub(MAX_ROWS).cast_signed())
-        .bind(cutoff)
         .execute(db)
         .await?;
         Ok(())
@@ -346,13 +347,15 @@ impl Journal {
         db: &mut SqliteConnection,
         task: &super::DelegatedRun,
     ) -> Result<viz_protocol::ChildThread, Error> {
+        let environment = task.environment.as_str();
         let reachable = task.environment == self.environment
-            || sqlx::query_scalar(
+            || sqlx::query_scalar!(
                 "SELECT EXISTS (SELECT 1 FROM change_links WHERE environment = ?1) != 0",
+                environment,
             )
-            .bind(&task.environment)
             .fetch_one(&mut *db)
-            .await?;
+            .await?
+                != 0;
         let mut child = task.wire(reachable);
         for text in [&mut child.result, &mut child.error].into_iter().flatten() {
             text.truncate(text.floor_char_boundary(16 * limits::KIB));
@@ -399,10 +402,11 @@ impl Journal {
 }
 
 async fn head(db: &mut SqliteConnection) -> Result<u64, Error> {
-    let seq: Option<i64> =
-        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'changes'")
-            .fetch_optional(db)
-            .await?;
+    let seq: Option<i64> = sqlx::query_scalar!(
+        r#"SELECT seq AS "seq!: i64" FROM sqlite_sequence WHERE name = 'changes'"#,
+    )
+    .fetch_optional(db)
+    .await?;
     Ok(seq.unwrap_or(0).cast_unsigned())
 }
 
@@ -618,12 +622,15 @@ impl Views {
         *self.watches.entry(thread).or_default() += 1;
     }
 
-    pub(super) fn close_watch(&mut self, thread: ThreadId) {
-        let entry = self.watches.get_mut(&thread).expect("registered watch");
+    pub(super) fn close_watch(&mut self, thread: ThreadId) -> bool {
+        let Some(entry) = self.watches.get_mut(&thread) else {
+            return false;
+        };
         *entry -= 1;
         if *entry == 0 {
             self.watches.remove(&thread);
         }
+        true
     }
 
     pub(super) fn is_watched(&self, thread: ThreadId) -> bool {

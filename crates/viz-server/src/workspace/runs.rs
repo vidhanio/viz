@@ -121,20 +121,21 @@ pub(super) fn decode_status(value: &str) -> Result<RunStatus, Error> {
 
 /// Whether the thread's queued user inputs are held by an interrupt.
 pub(super) async fn is_held(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
-    let held: Option<i64> = sqlx::query_scalar("SELECT queue_held FROM threads WHERE id = ?1")
-        .bind(thread.stored())
-        .fetch_optional(db)
-        .await?;
+    let thread_key = thread.stored();
+    let held: Option<i64> =
+        sqlx::query_scalar!("SELECT queue_held FROM threads WHERE id = ?1", thread_key,)
+            .fetch_optional(db)
+            .await?;
     Ok(held.is_some_and(|held| held != 0))
 }
 
 async fn set_held(db: &mut SqliteConnection, thread: ThreadId, held: bool) -> Result<(), Error> {
-    let __sqlx_arg65_0 = thread.stored();
-    let __sqlx_arg65_1 = held;
+    let thread_key = thread.stored();
+    let held_value = held;
     sqlx::query!(
         "UPDATE threads SET queue_held = ?2 WHERE id = ?1",
-        __sqlx_arg65_0,
-        __sqlx_arg65_1,
+        thread_key,
+        held_value,
     )
     .execute(db)
     .await?;
@@ -158,11 +159,11 @@ pub(super) async fn take_held(
         return Ok(Vec::new());
     }
     set_held(db, thread, false).await?;
-    let __sqlx_arg66_0 = thread.stored();
+    let thread_key_2 = thread.stored();
     let held = sqlx::query!(
         "SELECT id, prompt FROM runs
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt' ORDER BY id",
-        __sqlx_arg66_0,
+        thread_key_2,
     )
     .fetch_all(&mut *db)
     .await?;
@@ -188,11 +189,12 @@ pub(super) async fn read_status(
     let last = if working || setup_failed {
         None
     } else {
-        let status: Option<String> = sqlx::query_scalar(
+        let thread_key = thread.stored();
+        let status: Option<String> = sqlx::query_scalar!(
             "SELECT status FROM runs WHERE thread = ?1 AND end_entry IS NOT NULL
              ORDER BY end_entry DESC LIMIT 1",
+            thread_key,
         )
-        .bind(thread.stored())
         .fetch_optional(db)
         .await?;
         status.as_deref().map(decode_status).transpose()?
@@ -202,10 +204,10 @@ pub(super) async fn read_status(
 
 /// Whether a run is queued or running.
 pub(super) async fn is_working(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
-    let __sqlx_arg67_0 = thread.stored();
+    let thread_key_3 = thread.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM pending_runs WHERE thread = ?1) != 0",
-        __sqlx_arg67_0,
+        thread_key_3,
     )
     .fetch_one(db)
     .await?
@@ -242,17 +244,17 @@ async fn queue_rows(
     let limit = limit.map_or(i64::MAX, |limit| {
         i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
     });
-    let __sqlx_arg68_0 = thread.stored();
-    let __sqlx_arg68_1 = after.map(StoredId::stored);
-    let __sqlx_arg68_2 = limit;
+    let thread_key_4 = thread.stored();
+    let after_key = after.map(StoredId::stored);
+    let limit_value = limit;
     let rows = sqlx::query!(
         "SELECT id, prompt FROM runs
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
            AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3",
-        __sqlx_arg68_0,
-        __sqlx_arg68_1,
-        __sqlx_arg68_2,
+        thread_key_4,
+        after_key,
+        limit_value,
     )
     .fetch_all(db)
     .await?;
@@ -305,16 +307,16 @@ pub(crate) async fn read_run(
     if run.is_none() {
         threads::require_thread(db, thread).await?;
     }
-    let __sqlx_arg69_0 = thread.stored();
-    let __sqlx_arg69_1 = run.map(StoredId::stored);
+    let thread_key_5 = thread.stored();
+    let run_key = run.map(StoredId::stored);
     let row = sqlx::query_as!(
         RunRow,
         "SELECT id, kind, status, answer, error, usage, failure_reason, failure_certainty,
                 retry_at
          FROM runs WHERE thread = ?1 AND (?2 IS NULL OR id = ?2)
          ORDER BY id DESC LIMIT 1",
-        __sqlx_arg69_0,
-        __sqlx_arg69_1,
+        thread_key_5,
+        run_key,
     )
     .fetch_optional(db)
     .await?;
@@ -349,21 +351,21 @@ pub(super) async fn enqueue(
     new: NewRun<'_>,
 ) -> Result<RunId, Error> {
     let id = RunId::new();
-    let __sqlx_arg70_0 = id.stored();
-    let __sqlx_arg70_1 = thread.stored();
-    let __sqlx_arg70_2 = new.origin.as_str();
-    let __sqlx_arg70_3 = super::json(new.prompt)?;
-    let __sqlx_arg70_4 = new.existing_entry.map(StoredId::stored);
-    let __sqlx_arg70_5 = new.steers.map(StoredId::stored);
+    let id_key = id.stored();
+    let thread_key_6 = thread.stored();
+    let origin_text = new.origin.as_str();
+    let prompt_json = super::json(new.prompt)?;
+    let prompt_entry_key = new.existing_entry.map(StoredId::stored);
+    let steers_key = new.steers.map(StoredId::stored);
     sqlx::query!(
         "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry, steers)
          VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
-        __sqlx_arg70_0,
-        __sqlx_arg70_1,
-        __sqlx_arg70_2,
-        __sqlx_arg70_3,
-        __sqlx_arg70_4,
-        __sqlx_arg70_5,
+        id_key,
+        thread_key_6,
+        origin_text,
+        prompt_json,
+        prompt_entry_key,
+        steers_key,
     )
     .execute(&mut *db)
     .await?;
@@ -372,10 +374,10 @@ pub(super) async fn enqueue(
     threads::set_title(db, thread, &title).await?;
     if new.origin == Origin::Prompt {
         threads::touch(db, thread, threads::on_input).await?;
-        let __sqlx_arg71_0 = thread.stored();
+        let thread_key_7 = thread.stored();
         sqlx::query!(
             "UPDATE threads SET last_input_at = updated_at WHERE id = ?1",
-            __sqlx_arg71_0,
+            thread_key_7,
         )
         .execute(&mut *db)
         .await?;
@@ -394,11 +396,13 @@ pub(crate) async fn active_run_from(
 }
 
 async fn active_run(db: &mut SqliteConnection, thread: ThreadId) -> Result<Option<RunId>, Error> {
-    let id: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT id FROM runs WHERE thread = ?1 AND status = 'running'")
-            .bind(thread.stored())
-            .fetch_optional(db)
-            .await?;
+    let thread_key = thread.stored();
+    let id: Option<Vec<u8>> = sqlx::query_scalar!(
+        "SELECT id FROM runs WHERE thread = ?1 AND status = 'running'",
+        thread_key,
+    )
+    .fetch_optional(db)
+    .await?;
     match id {
         Some(id) => Ok(Some(RunId::from_stored(&id)?)),
         None => Ok(None),
@@ -421,12 +425,15 @@ pub(super) async fn status(
     thread: ThreadId,
     run: RunId,
 ) -> Result<Option<RunStatus>, Error> {
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM runs WHERE id = ?1 AND thread = ?2")
-            .bind(run.stored())
-            .bind(thread.stored())
-            .fetch_optional(db)
-            .await?;
+    let run_key = run.stored();
+    let thread_key = thread.stored();
+    let status: Option<String> = sqlx::query_scalar!(
+        "SELECT status FROM runs WHERE id = ?1 AND thread = ?2",
+        run_key,
+        thread_key
+    )
+    .fetch_optional(db)
+    .await?;
     status.as_deref().map(decode_status).transpose()
 }
 
@@ -443,24 +450,24 @@ pub(super) async fn replay_prompts(
     finished: bool,
 ) -> Result<Vec<ReplayPrompt>, Error> {
     let rows = if finished {
-        let __sqlx_arg72_0 = thread.stored();
+        let thread_key_8 = thread.stored();
         sqlx::query_as!(
             ReplayRow,
             "SELECT prompt, answer FROM runs
              WHERE thread = ?1 AND kind = 'prompt'
                AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
              ORDER BY id DESC",
-            __sqlx_arg72_0,
+            thread_key_8,
         )
         .fetch_all(&mut *db)
         .await?
     } else {
-        let __sqlx_arg73_0 = thread.stored();
+        let thread_key_9 = thread.stored();
         sqlx::query_as!(
             ReplayRow,
             "SELECT prompt, answer FROM runs WHERE thread = ?1 AND kind = 'prompt'
              ORDER BY id DESC LIMIT 1",
-            __sqlx_arg73_0,
+            thread_key_9,
         )
         .fetch_all(&mut *db)
         .await?
@@ -502,14 +509,14 @@ pub(super) async fn next(
     thread: ThreadId,
 ) -> Result<(Claim, Option<Head>), Error> {
     let active = active_run(db, thread).await?;
-    let __sqlx_arg74_0 = thread.stored();
+    let thread_key_10 = thread.stored();
     let head = sqlx::query!(
         "SELECT r.id, r.kind, r.prompt, r.prompt_entry
          FROM runs AS r
          WHERE r.thread = ?1 AND r.status = 'queued'
-           AND r.thread IN (SELECT thread FROM pending_runs)
+           AND r.id IN (SELECT id FROM pending_runs)
          ORDER BY r.kind <> 'prompt', r.id LIMIT 1",
-        __sqlx_arg74_0,
+        thread_key_10,
     )
     .fetch_optional(&mut *db)
     .await?;
@@ -573,9 +580,9 @@ impl Head {
                 transcript::append_entry(db, thread, data, staged).await?
             }
             (None, _) => {
+                let run_key = self.id.stored();
                 let entry: Option<Vec<u8>> =
-                    sqlx::query_scalar("SELECT prompt_entry FROM runs WHERE id = ?1")
-                        .bind(self.id.stored())
+                    sqlx::query_scalar!("SELECT prompt_entry FROM runs WHERE id = ?1", run_key,)
                         .fetch_one(&mut *db)
                         .await?;
                 entry
@@ -586,15 +593,15 @@ impl Head {
             }
             (Some(_), None) => return Err(Error::corrupt("start entry was not staged")),
         };
-        let __sqlx_arg75_0 = self.id.stored();
-        let __sqlx_arg75_1 = entry.stored();
-        let __sqlx_arg75_2 = grant.group();
+        let id_key_2 = self.id.stored();
+        let entry_key = entry.stored();
+        let quota_group_2 = grant.group();
         sqlx::query!(
             "UPDATE runs SET status = 'running', prompt_entry = ?2, quota_group = ?3
              WHERE id = ?1",
-            __sqlx_arg75_0,
-            __sqlx_arg75_1,
-            __sqlx_arg75_2,
+            id_key_2,
+            entry_key,
+            quota_group_2,
         )
         .execute(&mut *db)
         .await?;
@@ -618,17 +625,17 @@ pub(super) async fn begin_unprompted(
     let data = NewEntry::Continued;
     let entry = transcript::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?).await?;
     let run = RunId::new();
-    let __sqlx_arg76_0 = run.stored();
-    let __sqlx_arg76_1 = thread.stored();
-    let __sqlx_arg76_2 = super::json(&Prompt::default())?;
-    let __sqlx_arg76_3 = entry.stored();
+    let run_key_2 = run.stored();
+    let thread_key_11 = thread.stored();
+    let default_prompt_json = super::json(&Prompt::default())?;
+    let entry_key_2 = entry.stored();
     sqlx::query!(
         "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
          VALUES (?1, ?2, 'unprompted', 'running', ?3, ?4)",
-        __sqlx_arg76_0,
-        __sqlx_arg76_1,
-        __sqlx_arg76_2,
-        __sqlx_arg76_3,
+        run_key_2,
+        thread_key_11,
+        default_prompt_json,
+        entry_key_2,
     )
     .execute(&mut *db)
     .await?;
@@ -652,17 +659,17 @@ pub(super) async fn record_finished(
     prepared: &PreparedEntry,
 ) -> Result<RunId, Error> {
     let run = RunId::new();
-    let __sqlx_arg77_0 = run.stored();
-    let __sqlx_arg77_1 = thread.stored();
-    let __sqlx_arg77_2 = super::json(prompt)?;
-    let __sqlx_arg77_3 = prompt_entry.stored();
+    let run_key_3 = run.stored();
+    let thread_key_12 = thread.stored();
+    let prompt_json_2 = super::json(prompt)?;
+    let prompt_entry_key_2 = prompt_entry.stored();
     sqlx::query!(
         "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
          VALUES (?1, ?2, 'prompt', 'running', ?3, ?4)",
-        __sqlx_arg77_0,
-        __sqlx_arg77_1,
-        __sqlx_arg77_2,
-        __sqlx_arg77_3,
+        run_key_3,
+        thread_key_12,
+        prompt_json_2,
+        prompt_entry_key_2,
     )
     .execute(&mut *db)
     .await?;
@@ -671,10 +678,10 @@ pub(super) async fn record_finished(
 }
 
 pub(super) async fn has_queue(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
-    let __sqlx_arg78_0 = thread.stored();
+    let thread_key_13 = thread.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM runs WHERE thread = ?1 AND status = 'queued') != 0",
-        __sqlx_arg78_0,
+        thread_key_13,
     )
     .fetch_one(db)
     .await?
@@ -743,12 +750,12 @@ fn decode_failure(
 /// Records the stop intent for a running run. It is written in the same
 /// transaction that withdraws the run's requests and signals its worker.
 pub(super) async fn request_stop(db: &mut SqliteConnection, run: RunId) -> Result<(), Error> {
-    let __sqlx_arg79_0 = run.stored();
-    let __sqlx_arg79_1 = super::now();
+    let run_key_4 = run.stored();
+    let now_value = super::now();
     sqlx::query!(
         "UPDATE runs SET stop_requested_at = ?2 WHERE id = ?1 AND status = 'running'",
-        __sqlx_arg79_0,
-        __sqlx_arg79_1,
+        run_key_4,
+        now_value,
     )
     .execute(&mut *db)
     .await?;
@@ -757,12 +764,12 @@ pub(super) async fn request_stop(db: &mut SqliteConnection, run: RunId) -> Resul
 
 /// Whether a stop intent committed before this transaction.
 pub(super) async fn stop_requested(db: &mut SqliteConnection, run: RunId) -> Result<bool, Error> {
-    let __sqlx_arg80_0 = run.stored();
+    let run_key_5 = run.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (
              SELECT 1 FROM runs WHERE id = ?1 AND stop_requested_at IS NOT NULL
          )",
-        __sqlx_arg80_0,
+        run_key_5,
     )
     .fetch_one(&mut *db)
     .await?
@@ -770,10 +777,10 @@ pub(super) async fn stop_requested(db: &mut SqliteConnection, run: RunId) -> Res
 }
 
 pub(super) async fn steer_requested(db: &mut SqliteConnection, run: RunId) -> Result<bool, Error> {
-    let __sqlx_arg81_0 = run.stored();
+    let run_key_6 = run.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM runs WHERE steers = ?1) != 0",
-        __sqlx_arg81_0,
+        run_key_6,
     )
     .fetch_one(db)
     .await?
@@ -905,30 +912,30 @@ async fn settle(
     let ended: RunStatus = status.into();
     let entry = transcript::append_entry(db, thread, &NewEntry::Run(end.clone()), prepared).await?;
     let failure = end.failure.as_ref();
-    let __sqlx_arg82_0 = run.stored();
-    let __sqlx_arg82_1 = encode_status(ended);
-    let __sqlx_arg82_2 = end.answer;
-    let __sqlx_arg82_3 = end.error;
-    let __sqlx_arg82_4 = entry.stored();
-    let __sqlx_arg82_5 = end.usage.as_ref().map(super::json).transpose()?;
-    let __sqlx_arg82_6 = failure.map(|failure| failure_name(failure.reason));
-    let __sqlx_arg82_7 = failure.map(|failure| certainty_name(failure.certainty));
-    let __sqlx_arg82_8 = failure.and_then(|failure| failure.retry_at);
-    let __sqlx_arg82_9 = late_outcome.as_ref().map(super::json).transpose()?;
+    let run_key = run.stored();
+    let ended_status = encode_status(ended);
+    let answer_value = end.answer;
+    let error_value = end.error;
+    let entry_key = entry.stored();
+    let usage_json = end.usage.as_ref().map(super::json).transpose()?;
+    let failure_reason = failure.map(|failure| failure_name(failure.reason));
+    let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
+    let retry_at = failure.and_then(|failure| failure.retry_at);
+    let late_outcome_json = late_outcome.as_ref().map(super::json).transpose()?;
     sqlx::query!(
         "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5, usage = ?6,
          failure_reason = ?7, failure_certainty = ?8, retry_at = ?9, late_outcome = ?10
          WHERE id = ?1",
-        __sqlx_arg82_0,
-        __sqlx_arg82_1,
-        __sqlx_arg82_2,
-        __sqlx_arg82_3,
-        __sqlx_arg82_4,
-        __sqlx_arg82_5,
-        __sqlx_arg82_6,
-        __sqlx_arg82_7,
-        __sqlx_arg82_8,
-        __sqlx_arg82_9,
+        run_key,
+        ended_status,
+        answer_value,
+        error_value,
+        entry_key,
+        usage_json,
+        failure_reason,
+        failure_certainty,
+        retry_at,
+        late_outcome_json,
     )
     .execute(&mut *db)
     .await?;
@@ -960,23 +967,23 @@ async fn release_without_entry(
     let RunEnd { error, failure, .. } = end;
     let ended: RunStatus = status.into();
     let failure = failure.as_ref();
-    let __sqlx_arg83_0 = run.stored();
-    let __sqlx_arg83_1 = encode_status(ended);
-    let __sqlx_arg83_2 = error;
-    let __sqlx_arg83_3 = failure.map(|failure| failure_name(failure.reason));
-    let __sqlx_arg83_4 = failure.map(|failure| certainty_name(failure.certainty));
-    let __sqlx_arg83_5 = failure.and_then(|failure| failure.retry_at);
+    let run_key_8 = run.stored();
+    let ended_status_2 = encode_status(ended);
+    let error_value_2 = error;
+    let failure_reason = failure.map(|failure| failure_name(failure.reason));
+    let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
+    let retry_at = failure.and_then(|failure| failure.retry_at);
     let changed = sqlx::query!(
         "UPDATE runs SET status = ?2, answer = NULL, error = ?3, end_entry = NULL,
          usage = NULL, failure_reason = ?4, failure_certainty = ?5, retry_at = ?6,
          late_outcome = NULL
          WHERE id = ?1 AND status = 'running'",
-        __sqlx_arg83_0,
-        __sqlx_arg83_1,
-        __sqlx_arg83_2,
-        __sqlx_arg83_3,
-        __sqlx_arg83_4,
-        __sqlx_arg83_5,
+        run_key_8,
+        ended_status_2,
+        error_value_2,
+        failure_reason,
+        failure_certainty,
+        retry_at,
     )
     .execute(&mut *db)
     .await?
@@ -1025,7 +1032,7 @@ pub(super) const RESUME_PROMPT: &str = "Continue from where you left off.";
 
 pub(super) async fn queued_threads(db: &mut SqliteConnection) -> Result<HashSet<ThreadId>, Error> {
     let threads: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT DISTINCT thread FROM runs WHERE status = 'queued'")
+        sqlx::query_scalar!("SELECT DISTINCT thread FROM runs WHERE status = 'queued'")
             .fetch_all(db)
             .await?;
     threads
@@ -1035,11 +1042,12 @@ pub(super) async fn queued_threads(db: &mut SqliteConnection) -> Result<HashSet<
 }
 
 async fn queue(db: &mut SqliteConnection, thread: ThreadId) -> Result<Vec<RunId>, Error> {
-    let runs: Vec<Vec<u8>> = sqlx::query_scalar(
+    let thread_key = thread.stored();
+    let runs: Vec<Vec<u8>> = sqlx::query_scalar!(
         "SELECT id FROM runs WHERE thread = ?1 AND status = 'queued'
          ORDER BY kind <> 'prompt', id",
+        thread_key,
     )
-    .bind(thread.stored())
     .fetch_all(db)
     .await?;
     runs.iter().map(|run| RunId::from_stored(run)).collect()
@@ -1051,13 +1059,13 @@ async fn cancel_queued(
     reason: &str,
 ) -> Result<(), Error> {
     for run in runs {
-        let __sqlx_arg84_0 = run.stored();
-        let __sqlx_arg84_1 = reason;
+        let run_key_9 = run.stored();
+        let reason_value = reason;
         sqlx::query!(
             "UPDATE runs SET status = 'cancelled', error = ?2
              WHERE id = ?1 AND status = 'queued'",
-            __sqlx_arg84_0,
-            __sqlx_arg84_1,
+            run_key_9,
+            reason_value,
         )
         .execute(&mut *db)
         .await?;
@@ -1075,12 +1083,14 @@ pub(crate) async fn remove(
     thread: ThreadId,
     run: RunId,
 ) -> Result<QueuedInput, Error> {
-    let prompt: String = sqlx::query_scalar(
+    let run_key = run.stored();
+    let thread_key = thread.stored();
+    let prompt: String = sqlx::query_scalar!(
         "SELECT prompt FROM runs
          WHERE id = ?1 AND thread = ?2 AND status = 'queued' AND kind = 'prompt'",
+        run_key,
+        thread_key,
     )
-    .bind(run.stored())
-    .bind(thread.stored())
     .fetch_optional(&mut *db)
     .await?
     .ok_or(NotQueued)?;
@@ -1126,13 +1136,13 @@ pub(super) async fn cancel(
 
 /// The wait belongs to the thread while it has runnable queued work.
 async fn prune_wait(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
-    let __sqlx_arg85_0 = thread.stored();
+    let thread_key_14 = thread.stored();
     sqlx::query!(
         "UPDATE threads AS t SET capacity_group = NULL, capacity_position = NULL
          WHERE t.id = ?1 AND t.capacity_group IS NOT NULL AND NOT EXISTS (
              SELECT 1 FROM pending_runs WHERE thread = t.id
          )",
-        __sqlx_arg85_0,
+        thread_key_14,
     )
     .execute(db)
     .await?;
@@ -1150,10 +1160,10 @@ pub(super) async fn has_history(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<bool, Error> {
-    let __sqlx_arg86_0 = thread.stored();
+    let thread_key_15 = thread.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM runs WHERE thread = ?1) != 0",
-        __sqlx_arg86_0,
+        thread_key_15,
     )
     .fetch_one(db)
     .await?
@@ -1186,10 +1196,10 @@ impl Workspace {
         if self.quota_groups.is_empty() {
             return Ok(Some(Grant::Ungrouped));
         }
-        let __sqlx_arg53_0 = thread.stored();
+        let thread_key_16 = thread.stored();
         let row = sqlx::query!(
             "SELECT harness, session FROM threads WHERE id = ?1",
-            __sqlx_arg53_0,
+            thread_key_16,
         )
         .fetch_one(&mut *db)
         .await?;
@@ -1213,8 +1223,8 @@ impl Workspace {
         {
             return Ok(Some(Grant::Grouped(group.clone())));
         }
-        let __sqlx_arg54_0 = thread.stored();
-        let __sqlx_arg54_1 = group;
+        let thread_key_17 = thread.stored();
+        let group_value = group;
         sqlx::query!(
             "UPDATE threads
              SET capacity_position = (
@@ -1222,8 +1232,8 @@ impl Workspace {
                  FROM threads WHERE capacity_group = ?2
              ), capacity_group = ?2
              WHERE id = ?1 AND capacity_group IS NOT ?2",
-            __sqlx_arg54_0,
-            __sqlx_arg54_1,
+            thread_key_17,
+            group_value,
         )
         .execute(&mut *db)
         .await?;
@@ -1243,10 +1253,10 @@ impl Workspace {
     }
 
     async fn quota_has_room(&self, db: &mut SqliteConnection, group: &str) -> Result<bool, Error> {
-        let active: i64 = sqlx::query_scalar(
+        let active: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM runs WHERE quota_group = ?1 AND status = 'running'",
+            group,
         )
-        .bind(group)
         .fetch_one(db)
         .await?;
         Ok(active < self.quota_groups[group])
@@ -1254,11 +1264,11 @@ impl Workspace {
 }
 
 async fn next_waiter(db: &mut SqliteConnection, group: &str) -> Result<Option<ThreadId>, Error> {
-    let id: Option<Vec<u8>> = sqlx::query_scalar(
+    let id: Option<Vec<u8>> = sqlx::query_scalar!(
         "SELECT id FROM threads WHERE capacity_group = ?1
          ORDER BY capacity_position LIMIT 1",
+        group,
     )
-    .bind(group)
     .fetch_optional(db)
     .await?;
     match id {
@@ -1271,13 +1281,14 @@ pub(crate) async fn waiting_group(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Option<String>, Error> {
-    Ok(
-        sqlx::query_scalar("SELECT capacity_group FROM threads WHERE id = ?1")
-            .bind(thread.stored())
-            .fetch_optional(db)
-            .await?
-            .flatten(),
+    let thread_key = thread.stored();
+    Ok(sqlx::query_scalar!(
+        "SELECT capacity_group FROM threads WHERE id = ?1",
+        thread_key,
     )
+    .fetch_optional(db)
+    .await?
+    .flatten())
 }
 
 /// The current waiters to wake after a slot release commits.
@@ -1285,11 +1296,12 @@ pub(super) async fn released(
     db: &mut SqliteConnection,
     run: RunId,
 ) -> Result<Vec<ThreadId>, Error> {
-    let ids: Vec<Vec<u8>> = sqlx::query_scalar(
+    let run_key = run.stored();
+    let ids: Vec<Vec<u8>> = sqlx::query_scalar!(
         "SELECT t.id FROM runs AS r JOIN threads AS t ON t.capacity_group = r.quota_group
          WHERE r.id = ?1",
+        run_key,
     )
-    .bind(run.stored())
     .fetch_all(db)
     .await?;
     ids.iter().map(|id| ThreadId::from_stored(id)).collect()
@@ -1297,11 +1309,11 @@ pub(super) async fn released(
 
 /// Ends a thread's wait after it started or lost its pending queue.
 pub(super) async fn clear_wait(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
-    let __sqlx_arg55_0 = thread.stored();
+    let thread_key_18 = thread.stored();
     sqlx::query!(
         "UPDATE threads SET capacity_group = NULL, capacity_position = NULL
          WHERE id = ?1 AND capacity_group IS NOT NULL",
-        __sqlx_arg55_0,
+        thread_key_18,
     )
     .execute(db)
     .await?;

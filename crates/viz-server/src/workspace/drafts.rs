@@ -44,9 +44,9 @@ pub(super) async fn thread_draft_id(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Option<DraftId>, Error> {
-    let __sqlx_arg58_0 = thread.stored();
+    let thread_key = thread.stored();
     let id: Option<Vec<u8>> =
-        sqlx::query_scalar!("SELECT id FROM drafts WHERE thread = ?1", __sqlx_arg58_0,)
+        sqlx::query_scalar!("SELECT id FROM drafts WHERE thread = ?1", thread_key,)
             .fetch_optional(db)
             .await?;
     match id {
@@ -59,10 +59,10 @@ pub(super) async fn read_draft(
     db: &mut SqliteConnection,
     draft: DraftId,
 ) -> Result<Option<DraftBody>, Error> {
-    let __sqlx_arg59_0 = draft.stored();
+    let draft_key = draft.stored();
     let row = sqlx::query!(
         "SELECT revision, prompt FROM drafts WHERE id = ?1",
-        __sqlx_arg59_0,
+        draft_key,
     )
     .fetch_optional(db)
     .await?;
@@ -90,11 +90,11 @@ pub(super) async fn summary(
     db: &mut SqliteConnection,
     draft: DraftId,
 ) -> Result<Option<DraftSummary>, Error> {
-    let __sqlx_arg60_0 = draft.stored();
+    let draft_key_2 = draft.stored();
     let row = sqlx::query_as!(
         DraftRow,
         "SELECT id, thread, launch, prompt, updated_at, revision FROM drafts WHERE id = ?1",
-        __sqlx_arg60_0,
+        draft_key_2,
     )
     .fetch_optional(db)
     .await?;
@@ -120,8 +120,8 @@ impl Workspace {
                             .await?
                             .filter(|previous| *previous != draft.id);
                         if let Some(previous) = replaced {
-                            sqlx::query("DELETE FROM drafts WHERE id = ?1")
-                                .bind(previous.stored())
+                            let previous_key = previous.stored();
+                            sqlx::query!("DELETE FROM drafts WHERE id = ?1", previous_key)
                                 .execute(&mut **tx)
                                 .await?;
                         }
@@ -129,11 +129,11 @@ impl Workspace {
                     }
                     DraftTarget::Launch(launch) => (None, Some(json(launch)?)),
                 };
-                let __sqlx_arg61_0 = draft.id.stored();
-                let __sqlx_arg61_1 = thread.map(StoredId::stored);
-                let __sqlx_arg61_2 = launch;
-                let __sqlx_arg61_3 = json(&draft.prompt)?;
-                let __sqlx_arg61_4 = draft.updated_at;
+                let draft_key_3 = draft.id.stored();
+                let thread_key_2 = thread.map(StoredId::stored);
+                let launch_value = launch;
+                let draft_prompt_json = json(&draft.prompt)?;
+                let draft_updated_at = draft.updated_at;
                 Ok(sqlx::query_scalar!(
                     "INSERT INTO drafts (id, thread, launch, prompt, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
@@ -141,11 +141,11 @@ impl Workspace {
                         launch = excluded.launch, prompt = excluded.prompt,
                         updated_at = excluded.updated_at, revision = revision + 1
                      RETURNING revision",
-                    __sqlx_arg61_0,
-                    __sqlx_arg61_1,
-                    __sqlx_arg61_2,
-                    __sqlx_arg61_3,
-                    __sqlx_arg61_4,
+                    draft_key_3,
+                    thread_key_2,
+                    launch_value,
+                    draft_prompt_json,
+                    draft_updated_at,
                 )
                 .fetch_one(&mut **tx)
                 .await?
@@ -157,8 +157,8 @@ impl Workspace {
     pub(crate) async fn delete_draft(&self, draft: DraftId) -> Result<(), Error> {
         self.db
             .write(async move |tx| {
-                sqlx::query("DELETE FROM drafts WHERE id = ?1")
-                    .bind(draft.stored())
+                let draft_key = draft.stored();
+                sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)
                     .execute(&mut **tx)
                     .await?;
                 Ok(())

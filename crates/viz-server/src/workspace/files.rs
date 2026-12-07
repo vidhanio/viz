@@ -846,18 +846,18 @@ impl Workspace {
         let blobs = self.blobs.clone();
         self.db
             .read(async move |db| {
-                let __sqlx_arg23_0 = source_blob;
-                let __sqlx_arg23_1 = source_file;
-                let __sqlx_arg23_2 = revision;
-                let __sqlx_arg23_3 = i64::from(max_px);
+                let source_blob_value = source_blob;
+                let source_file_value = source_file;
+                let revision_value = revision;
+                let max_px_value = i64::from(max_px);
                 let found = sqlx::query!(
                     "SELECT blob, mime FROM previews
                      WHERE source_blob IS ?1 AND source_file IS ?2
                        AND revision = ?3 AND max_px = ?4",
-                    __sqlx_arg23_0,
-                    __sqlx_arg23_1,
-                    __sqlx_arg23_2,
-                    __sqlx_arg23_3,
+                    source_blob_value,
+                    source_file_value,
+                    revision_value,
+                    max_px_value,
                 )
                 .fetch_optional(&mut *db)
                 .await?;
@@ -933,25 +933,25 @@ impl Workspace {
             .db
             .write(async move |tx| {
                 staged.adopt(tx, &kind).await?;
-                let __sqlx_arg24_0 = insert_blob;
-                let __sqlx_arg24_1 = insert_file;
-                let __sqlx_arg24_2 = revision;
-                let __sqlx_arg24_3 = i64::from(max_px);
-                let __sqlx_arg24_4 = staged.id;
-                let __sqlx_arg24_5 = kind.clone();
-                let __sqlx_arg24_6 = now;
+                let insert_blob_value = insert_blob;
+                let insert_file_value = insert_file;
+                let revision_value_2 = revision;
+                let max_px_value_2 = i64::from(max_px);
+                let staged_id = staged.id;
+                let kind_value = kind.clone();
+                let now_value = now;
                 sqlx::query!(
                     "INSERT OR IGNORE INTO previews
                      (source_blob, source_file, revision, max_px, blob, mime, created_at)
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
                      WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM blobs WHERE id = ?1)",
-                    __sqlx_arg24_0,
-                    __sqlx_arg24_1,
-                    __sqlx_arg24_2,
-                    __sqlx_arg24_3,
-                    __sqlx_arg24_4,
-                    __sqlx_arg24_5,
-                    __sqlx_arg24_6,
+                    insert_blob_value,
+                    insert_file_value,
+                    revision_value_2,
+                    max_px_value_2,
+                    staged_id,
+                    kind_value,
+                    now_value,
                 )
                 .execute(&mut **tx)
                 .await?;

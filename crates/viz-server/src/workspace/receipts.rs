@@ -69,15 +69,15 @@ impl<R: Serialize + DeserializeOwned> Operation<R> {
         namespace: &str,
         key: &IdempotencyKey,
     ) -> Result<Option<Stored<R>>, Error> {
-        let __sqlx_arg62_0 = namespace;
-        let __sqlx_arg62_1 = self.name;
-        let __sqlx_arg62_2 = key.as_str();
+        let namespace_value = namespace;
+        let name_value = self.name;
+        let key_text = key.as_str();
         let row = sqlx::query!(
             "SELECT thread, digest, response FROM receipts
              WHERE namespace = ?1 AND operation = ?2 AND key = ?3",
-            __sqlx_arg62_0,
-            __sqlx_arg62_1,
-            __sqlx_arg62_2,
+            namespace_value,
+            name_value,
+            key_text,
         )
         .fetch_optional(db)
         .await?;
@@ -173,21 +173,21 @@ impl<R: Serialize + DeserializeOwned> Submission<R> {
         thread: ThreadId,
         response: &R,
     ) -> Result<(), Error> {
-        let __sqlx_arg64_0 = self.namespace.clone();
-        let __sqlx_arg64_1 = self.operation.name;
-        let __sqlx_arg64_2 = self.key();
-        let __sqlx_arg64_3 = self.digest.as_slice();
-        let __sqlx_arg64_4 = thread.stored();
-        let __sqlx_arg64_5 = super::json(response)?;
+        let namespace_value_2 = self.namespace.clone();
+        let operation_name = self.operation.name;
+        let receipt_key = self.key();
+        let digest_value = self.digest.as_slice();
+        let thread_key = thread.stored();
+        let response_json = super::json(response)?;
         sqlx::query!(
             "INSERT INTO receipts (namespace, operation, key, digest, thread, response)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            __sqlx_arg64_0,
-            __sqlx_arg64_1,
-            __sqlx_arg64_2,
-            __sqlx_arg64_3,
-            __sqlx_arg64_4,
-            __sqlx_arg64_5,
+            namespace_value_2,
+            operation_name,
+            receipt_key,
+            digest_value,
+            thread_key,
+            response_json,
         )
         .execute(&mut **tx)
         .await?;

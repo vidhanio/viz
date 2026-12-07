@@ -26,7 +26,7 @@ use viz_protocol::{
 use crate::{
     error::{Error, RequestError},
     server::{Server, socket},
-    wire::encode,
+    wire::encode_response,
     workspace::{projects, runs, threads, transcript},
 };
 
@@ -148,7 +148,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ListEnvironments::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let _: ListEnvironments = ctx.params::<ListEnvironments>(raw)?;
-                encode(EnvironmentList {
+                encode_response::<ListEnvironments>(EnvironmentList {
                     environments: server.peers.list(),
                 })
             })
@@ -162,7 +162,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .read_attachment(input.thread, &input.attachment, input.variant, limit)
                     .await?;
                 whole("attachment", total, limit)?;
-                encode(AttachmentContent {
+                encode_response::<ReadAttachment>(AttachmentContent {
                     mime,
                     data: Base64Bytes(bytes),
                 })
@@ -177,7 +177,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .read_file(input.root, &input.path, input.variant, limit)
                     .await?;
                 whole("file", total, limit)?;
-                encode(FileBytes {
+                encode_response::<ReadFileBytes>(FileBytes {
                     mime,
                     data: Base64Bytes(bytes),
                 })
@@ -192,7 +192,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .read_entry(input.thread, input.entry, limit)
                     .await?;
                 whole("entry", total, limit)?;
-                encode(EntryContent {
+                encode_response::<ReadEntry>(EntryContent {
                     revision,
                     data: Base64Bytes(bytes),
                 })
@@ -201,7 +201,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ReadRequestBody::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadRequestBody>(raw)?;
-                encode(
+                encode_response::<ReadRequestBody>(
                     server
                         .read_request_body(input.thread, input.request, input.max_bytes)
                         .await?,
@@ -216,7 +216,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     input.data.0.len() as u64,
                     limits::ATTACHMENT_TOTAL_BYTES,
                 )?;
-                encode(
+                encode_response::<StageBlob>(
                     server
                         .workspace
                         .stage_blob(&ctx.principal.key(), input.name, input.mime, input.data.0)
@@ -227,7 +227,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         CancelChild::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<CancelChild>(raw)?;
-                encode(
+                encode_response::<CancelChild>(
                     server
                         .delegations
                         .cancel(input.thread, input.parent)
@@ -238,13 +238,13 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         DelegateThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<DelegateThread>(raw)?;
-                encode(server.delegations.delegate(input).await?)
+                encode_response::<DelegateThread>(server.delegations.delegate(input).await?)
             })
         })),
         ListChildren::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ListChildren>(raw)?;
-                encode(ChildThreads {
+                encode_response::<ListChildren>(ChildThreads {
                     children: server.delegations.list(input.parent).await?,
                 })
             })
@@ -252,13 +252,15 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ReadChild::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadChild>(raw)?;
-                encode(server.delegations.read(input.thread, input.run).await?)
+                encode_response::<ReadChild>(
+                    server.delegations.read(input.thread, input.run).await?,
+                )
             })
         })),
         ReadChildQuestion::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadChildQuestion>(raw)?;
-                encode(ChildQuestion {
+                encode_response::<ReadChildQuestion>(ChildQuestion {
                     question: server.delegations.question(input.thread, input.run).await?,
                 })
             })
@@ -266,13 +268,13 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         AnswerChild::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<AnswerChild>(raw)?;
-                encode(server.delegations.answer(input).await?)
+                encode_response::<AnswerChild>(server.delegations.answer(input).await?)
             })
         })),
         ListThreads::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ListThreads>(raw)?;
-                encode(
+                encode_response::<ListThreads>(
                     server
                         .workspace
                         .list_threads(input.archived, input.project.as_deref())
@@ -283,7 +285,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ListEntries::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ListEntries>(raw)?;
-                encode(
+                encode_response::<ListEntries>(
                     server
                         .workspace
                         .entries(
@@ -298,7 +300,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ReadThreadState::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadThreadState>(raw)?;
-                encode(ThreadStateResult {
+                encode_response::<ReadThreadState>(ThreadStateResult {
                     state: server.workspace.state(input.thread).await?,
                 })
             })
@@ -306,7 +308,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ListRequests::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ListRequests>(raw)?;
-                encode(
+                encode_response::<ListRequests>(
                     server
                         .workspace
                         .requests(input.thread, input.after, page_limit(input.limit, 50)?)
@@ -317,7 +319,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ListQueue::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ListQueue>(raw)?;
-                encode(
+                encode_response::<ListQueue>(
                     server
                         .workspace
                         .queue(input.thread, input.after, page_limit(input.limit, 50)?)
@@ -334,7 +336,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .db
                     .read(async move |db| transcript::search(db, &input.query, limit).await)
                     .await?;
-                encode(SearchHits { hits })
+                encode_response::<SearchThreads>(SearchHits { hits })
             })
         })),
         SearchFiles::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -376,25 +378,25 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     positions: found.positions,
                 })
                 .collect();
-                encode(FileList { files })
+                encode_response::<SearchFiles>(FileList { files })
             })
         })),
         ReadFile::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadFile>(raw)?;
-                encode(server.workspace.read_file_preview(input).await?)
+                encode_response::<ReadFile>(server.workspace.read_file_preview(input).await?)
             })
         })),
         ReadDraft::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadDraft>(raw)?;
-                encode(server.workspace.read_draft(input.draft).await?)
+                encode_response::<ReadDraft>(server.workspace.read_draft(input.draft).await?)
             })
         })),
         SaveDraft::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<SaveDraft>(raw)?;
-                encode(DraftSaved {
+                encode_response::<SaveDraft>(DraftSaved {
                     revision: server.workspace.save_draft(input.draft).await?,
                 })
             })
@@ -403,19 +405,19 @@ pub(crate) fn route(method: &str) -> Option<Route> {
             Box::pin(async move {
                 let input = ctx.params::<DeleteDraft>(raw)?;
                 server.workspace.delete_draft(input.draft).await?;
-                encode(Empty {})
+                encode_response::<DeleteDraft>(Empty {})
             })
         })),
         ListProjects::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let _: ListProjects = ctx.params::<ListProjects>(raw)?;
-                encode(server.workspace.list_projects().await?)
+                encode_response::<ListProjects>(server.workspace.list_projects().await?)
             })
         })),
         CreateProject::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<CreateProject>(raw)?;
-                encode(ProjectResult {
+                encode_response::<CreateProject>(ProjectResult {
                     project: server
                         .workspace
                         .create_project(&input.path, input.name)
@@ -434,7 +436,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                         input.changes.unwrap_or_default(),
                     )
                     .await?;
-                encode(ProjectResult {
+                encode_response::<UpdateProject>(ProjectResult {
                     project: server.workspace.read_project(&input.project).await?,
                 })
             })
@@ -442,14 +444,14 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         BrowseFolders::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<BrowseFolders>(raw)?;
-                encode(server.workspace.browse_folders(input).await?)
+                encode_response::<BrowseFolders>(server.workspace.browse_folders(input).await?)
             })
         })),
         RemoveProject::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<RemoveProject>(raw)?;
                 server.workspace.remove_project(&input.project).await?;
-                encode(Empty {})
+                encode_response::<RemoveProject>(Empty {})
             })
         })),
         ListBranches::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -486,7 +488,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .collect::<Vec<_>>();
                 let next = (branches.len() > limit).then(|| offset.saturating_add(limit));
                 branches.truncate(limit);
-                encode(BranchList {
+                encode_response::<ListBranches>(BranchList {
                     branches,
                     next,
                     default: all.default,
@@ -496,13 +498,15 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ReadGitDiff::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadGitDiff>(raw)?;
-                encode(server.workspace.git_diff(input.thread).await?)
+                encode_response::<ReadGitDiff>(server.workspace.git_diff(input.thread).await?)
             })
         })),
         ListWorktrees::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ListWorktrees>(raw)?;
-                encode(server.workspace.list_worktrees(&input.project).await?)
+                encode_response::<ListWorktrees>(
+                    server.workspace.list_worktrees(&input.project).await?,
+                )
             })
         })),
         RemoveWorktree::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -512,25 +516,25 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .workspace
                     .remove_worktree(&input.path, input.force)
                     .await?;
-                encode(Empty {})
+                encode_response::<RemoveWorktree>(Empty {})
             })
         })),
         MoveThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<MoveThread>(raw)?;
-                encode(server.workspace.move_thread(input).await?)
+                encode_response::<MoveThread>(server.workspace.move_thread(input).await?)
             })
         })),
         LaunchThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<LaunchThread>(raw)?;
-                encode(server.workspace.launch(ctx.clone(), input).await?)
+                encode_response::<LaunchThread>(server.workspace.launch(ctx.clone(), input).await?)
             })
         })),
         SendInput::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<SendInput>(raw)?;
-                encode(server.workspace.send(ctx, input).await?)
+                encode_response::<SendInput>(server.workspace.send(ctx, input).await?)
             })
         })),
         RemoveQueuedInput::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -553,7 +557,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                         Ok(removed)
                     })
                     .await?;
-                encode(removed)
+                encode_response::<RemoveQueuedInput>(removed)
             })
         })),
         WaitThread::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -563,7 +567,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 if timeout > 120_000 {
                     return Err(Error::invalid("timeoutMs must not exceed 120000"));
                 }
-                encode(
+                encode_response::<WaitThread>(
                     server
                         .workspace
                         .wait_run(input.thread, input.run, Duration::from_millis(timeout))
@@ -574,39 +578,41 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         CancelDelivery::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<CancelDelivery>(raw)?;
-                encode(server.workspace.cancel_delivery(ctx.clone(), input).await?)
+                encode_response::<CancelDelivery>(
+                    server.workspace.cancel_delivery(ctx.clone(), input).await?,
+                )
             })
         })),
         StopThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<StopThread>(raw)?;
-                encode(server.workspace.stop(ctx, input).await?)
+                encode_response::<StopThread>(server.workspace.stop(ctx, input).await?)
             })
         })),
         RetrySetup::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<RetrySetup>(raw)?;
                 server.workspace.retry_setup(input.thread).await?;
-                encode(Empty {})
+                encode_response::<RetrySetup>(Empty {})
             })
         })),
         ReleaseQueue::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReleaseQueue>(raw)?;
                 server.workspace.release_queue(input.thread).await?;
-                encode(Empty {})
+                encode_response::<ReleaseQueue>(Empty {})
             })
         })),
         UpdateThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<UpdateThread>(raw)?;
-                encode(server.workspace.update(input).await?)
+                encode_response::<UpdateThread>(server.workspace.update(input).await?)
             })
         })),
         TriageThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<TriageThread>(raw)?;
-                encode(server.workspace.triage(input).await?)
+                encode_response::<TriageThread>(server.workspace.triage(input).await?)
             })
         })),
         ConfigureThread::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -616,7 +622,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .workspace
                     .configure(input.thread, input.changes)
                     .await?;
-                encode(Empty {})
+                encode_response::<ConfigureThread>(Empty {})
             })
         })),
         DeleteThread::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -626,7 +632,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .workspace
                     .delete(input.thread, input.remove_worktree)
                     .await?;
-                encode(Empty {})
+                encode_response::<DeleteThread>(Empty {})
             })
         })),
         AnswerRequest::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -645,13 +651,13 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     }
                     (None, _) => (viz_protocol::AnsweredBy::User, None),
                 };
-                encode(server.workspace.answer(input, by, from).await?)
+                encode_response::<AnswerRequest>(server.workspace.answer(input, by, from).await?)
             })
         })),
         ListHarnesses::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let _: ListHarnesses = ctx.params::<ListHarnesses>(raw)?;
-                encode(HarnessList {
+                encode_response::<ListHarnesses>(HarnessList {
                     harnesses: server.workspace.list_harnesses().await?,
                 })
             })
@@ -659,13 +665,15 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ListHarnessSessions::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ListHarnessSessions>(raw)?;
-                encode(server.workspace.harness_sessions(input).await?)
+                encode_response::<ListHarnessSessions>(
+                    server.workspace.harness_sessions(input).await?,
+                )
             })
         })),
         ImportSession::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ImportSession>(raw)?;
-                encode(server.workspace.import(input).await?)
+                encode_response::<ImportSession>(server.workspace.import(input).await?)
             })
         })),
         HarnessOptions::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -675,37 +683,37 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .workspace
                     .probe_model(&input.harness, &input.model)
                     .await?;
-                encode(HarnessOptionsResult { harness })
+                encode_response::<HarnessOptions>(HarnessOptionsResult { harness })
             })
         })),
         Watch::NAME => Some(Route::Subscription(|state, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<Watch>(raw)?;
-                encode(state.watch(ctx, input).await?)
+                encode_response::<Watch>(state.watch(ctx, input).await?)
             })
         })),
         Unwatch::NAME => Some(Route::Subscription(|state, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<Unwatch>(raw)?;
-                encode(state.unwatch(ctx, input))
+                encode_response::<Unwatch>(state.unwatch(ctx, input))
             })
         })),
         WatchWorkspace::NAME => Some(Route::Subscription(|state, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<WatchWorkspace>(raw)?;
-                encode(state.watch_workspace(ctx, input).await?)
+                encode_response::<WatchWorkspace>(state.watch_workspace(ctx, input).await?)
             })
         })),
         WatchGit::NAME => Some(Route::Checkout(|state, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<WatchGit>(raw)?;
-                encode(state.watch_git(ctx, input).await?)
+                encode_response::<WatchGit>(state.watch_git(ctx, input).await?)
             })
         })),
         UnwatchGit::NAME => Some(Route::Checkout(|state, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<UnwatchGit>(raw)?;
-                encode(state.unwatch_git(ctx, input))
+                encode_response::<UnwatchGit>(state.unwatch_git(ctx, input))
             })
         })),
         _ => None,

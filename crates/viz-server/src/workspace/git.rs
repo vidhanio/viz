@@ -32,11 +32,12 @@ use crate::{error::Error, workspace::StoredId};
 /// Seeds new checkout rows before their project and thread changes are
 /// projected.
 pub(super) async fn sync_checkout_paths(db: &mut SqliteConnection) -> Result<(), Error> {
-    sqlx::query("DELETE FROM checkouts WHERE path NOT IN (SELECT path FROM checkout_paths)")
+    sqlx::query!("DELETE FROM checkouts WHERE path NOT IN (SELECT path FROM checkout_paths)")
         .execute(&mut *db)
         .await?;
-    let paths: Vec<String> = sqlx::query_scalar(
-        "SELECT path FROM checkout_paths WHERE path NOT IN (SELECT path FROM checkouts)",
+    let paths: Vec<String> = sqlx::query_scalar!(
+        r#"SELECT path AS "path!: String" FROM checkout_paths
+           WHERE path NOT IN (SELECT path FROM checkouts)"#,
     )
     .fetch_all(&mut *db)
     .await?;
@@ -46,17 +47,17 @@ pub(super) async fn sync_checkout_paths(db: &mut SqliteConnection) -> Result<(),
 async fn observe(db: &mut SqliteConnection, paths: &[String]) -> Result<(), Error> {
     for path in paths {
         let head = viz_git::fast_head_branch(Path::new(path));
-        let __sqlx_arg12_0 = path;
-        let __sqlx_arg12_1 = head.is_some();
-        let __sqlx_arg12_2 = head.flatten();
+        let path_value = path;
+        let has_head = head.is_some();
+        let head_entry = head.flatten();
         sqlx::query!(
             "INSERT INTO checkouts (path, is_git, branch) VALUES (?1, ?2, ?3)
              ON CONFLICT(path) DO UPDATE SET is_git = excluded.is_git, branch = excluded.branch
              WHERE checkouts.is_git IS NOT excluded.is_git
                 OR checkouts.branch IS NOT excluded.branch",
-            __sqlx_arg12_0,
-            __sqlx_arg12_1,
-            __sqlx_arg12_2,
+            path_value,
+            has_head,
+            head_entry,
         )
         .execute(&mut *db)
         .await?;
@@ -71,9 +72,11 @@ pub(super) async fn refresh_checkouts(db: &mut SqliteConnection) -> Result<(), E
 }
 
 async fn checkout_paths(db: &mut SqliteConnection) -> Result<Vec<String>, Error> {
-    Ok(sqlx::query_scalar("SELECT path FROM checkout_paths")
-        .fetch_all(db)
-        .await?)
+    Ok(
+        sqlx::query_scalar!(r#"SELECT path AS "path!: String" FROM checkout_paths"#)
+            .fetch_all(db)
+            .await?,
+    )
 }
 
 fn head_event(event: &Event) -> bool {
@@ -203,15 +206,15 @@ impl Workspace {
         let supervisor = self.supervisor.clone();
         self.db
             .write(async move |tx| {
-                sqlx::query("DELETE FROM worktree_removals WHERE path = ?1")
-                    .bind(&path)
+                let path_key = path.as_str();
+                sqlx::query!("DELETE FROM worktree_removals WHERE path = ?1", path_key)
                     .execute(&mut **tx)
                     .await?;
-                let __sqlx_arg13_0 = path;
+                let path_value_2 = path;
                 let rows = sqlx::query!(
                     "SELECT id FROM threads
                      WHERE worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')",
-                    __sqlx_arg13_0,
+                    path_value_2,
                 )
                 .fetch_all(&mut **tx)
                 .await?;
@@ -305,7 +308,7 @@ pub(super) async fn reserve_removal(
     path: &str,
     force: bool,
 ) -> Result<(), Error> {
-    let __sqlx_arg14_0 = path;
+    let path_value_3 = path;
     let busy = sqlx::query_scalar!(
         "SELECT EXISTS (
             SELECT 1 FROM worktree_removals AS r
@@ -316,19 +319,19 @@ pub(super) async fn reserve_removal(
             WHERE runs.status = 'running'
               AND (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
          ) != 0",
-        __sqlx_arg14_0,
+        path_value_3,
     )
     .fetch_one(&mut *db)
     .await?;
     if busy != 0 {
         return Err(viz_git::Error::Busy.into());
     }
-    let __sqlx_arg15_0 = path;
-    let __sqlx_arg15_1 = force;
+    let path_value_4 = path;
+    let force_value = force;
     sqlx::query!(
         "INSERT INTO worktree_removals (path, force) VALUES (?1, ?2)",
-        __sqlx_arg15_0,
-        __sqlx_arg15_1,
+        path_value_4,
+        force_value,
     )
     .execute(&mut *db)
     .await?;
@@ -340,12 +343,12 @@ pub(super) async fn arm_removal(
     path: &str,
     token: &str,
 ) -> Result<(), Error> {
-    let __sqlx_arg16_0 = path;
-    let __sqlx_arg16_1 = token;
+    let path_value_5 = path;
+    let token_value = token;
     sqlx::query!(
         "UPDATE worktree_removals SET token = ?2 WHERE path = ?1",
-        __sqlx_arg16_0,
-        __sqlx_arg16_1,
+        path_value_5,
+        token_value,
     )
     .execute(&mut *db)
     .await?;
@@ -356,7 +359,7 @@ pub(super) async fn thread_checkout_removing(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<bool, Error> {
-    let __sqlx_arg17_0 = thread.stored();
+    let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (
             SELECT 1 FROM threads AS t JOIN worktree_removals AS r
@@ -365,7 +368,7 @@ pub(super) async fn thread_checkout_removing(
                 OR (t.cwd >= r.path || '/' AND t.cwd < r.path || '0')
             )
         ) != 0",
-        __sqlx_arg17_0,
+        thread_key,
     )
     .fetch_one(&mut *db)
     .await?
@@ -376,14 +379,14 @@ pub(super) async fn admit_checkout(
     db: &mut SqliteConnection,
     checkout: &Checkout,
 ) -> Result<(), Error> {
-    let __sqlx_arg18_0 = checkout.cwd.clone();
-    let __sqlx_arg18_1 = checkout.worktree.clone();
+    let checkout_cwd = checkout.cwd.clone();
+    let checkout_worktree = checkout.worktree.clone();
     let removing = sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM worktree_removals AS r
          WHERE ?2 = r.path OR ?1 = r.path
            OR (?1 >= r.path || '/' AND ?1 < r.path || '0')) != 0",
-        __sqlx_arg18_0,
-        __sqlx_arg18_1,
+        checkout_cwd,
+        checkout_worktree,
     )
     .fetch_one(&mut *db)
     .await?;
@@ -849,11 +852,11 @@ impl Workspace {
             .db
             .read(async move |db| {
                 let project = projects::StoredProject::require(db, &project).await?.path;
-                let __sqlx_arg9_0 = project.clone();
+                let project_value = project.clone();
                 let rows = sqlx::query!(
                     "SELECT id, cwd FROM threads
                      WHERE project = ?1 OR worktree IS NOT NULL ORDER BY id",
-                    __sqlx_arg9_0,
+                    project_value,
                 )
                 .fetch_all(&mut *db)
                 .await?;
@@ -909,15 +912,15 @@ impl Workspace {
     ) -> Result<(), Error> {
         // `/` sorts just before `0`, so the range holds every path below
         // `path`.
-        let __sqlx_arg10_0 = path;
-        let __sqlx_arg10_1 = except.map(StoredId::stored);
+        let path_value_6 = path;
+        let except_key = except.map(StoredId::stored);
         let user: Option<Vec<u8>> = sqlx::query_scalar!(
             "SELECT id FROM threads
              WHERE (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
                AND (?2 IS NULL OR id <> ?2)
              LIMIT 1",
-            __sqlx_arg10_0,
-            __sqlx_arg10_1,
+            path_value_6,
+            except_key,
         )
         .fetch_optional(db)
         .await?;
@@ -1081,18 +1084,18 @@ impl Workspace {
                     from: current.checkout.cwd,
                 });
                 session.session_id = None;
-                let __sqlx_arg11_0 = thread.stored();
-                let __sqlx_arg11_1 = next_checkout.cwd;
-                let __sqlx_arg11_2 = next_checkout.worktree;
-                let __sqlx_arg11_3 = super::json(&session)?;
+                let thread_key_2 = thread.stored();
+                let next_cwd = next_checkout.cwd;
+                let next_worktree = next_checkout.worktree;
+                let session_json = super::json(&session)?;
                 sqlx::query!(
                     "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure = NULL,
                         session = ?4
                      WHERE id = ?1",
-                    __sqlx_arg11_0,
-                    __sqlx_arg11_1,
-                    __sqlx_arg11_2,
-                    __sqlx_arg11_3,
+                    thread_key_2,
+                    next_cwd,
+                    next_worktree,
+                    session_json,
                 )
                 .execute(&mut **tx)
                 .await?;

@@ -71,6 +71,14 @@ pub(crate) fn encode(value: impl Serialize) -> Result<Box<RawValue>, Error> {
     Ok(serde_json::value::to_raw_value(&value)?)
 }
 
+/// Encodes a method's declared response type, so a route returning any other
+/// type fails to compile at the call site.
+pub(crate) fn encode_response<M: viz_protocol::Method>(
+    response: M::Response,
+) -> Result<Box<RawValue>, Error> {
+    encode(response)
+}
+
 pub(crate) fn raw_params<'a>(request: &'a Request<'_>) -> &'a str {
     request.params.as_deref().map_or("{}", RawValue::get)
 }

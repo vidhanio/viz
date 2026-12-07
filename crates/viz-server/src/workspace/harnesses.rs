@@ -49,7 +49,7 @@ impl Workspace {
         let stored = self
             .db
             .read(async move |db| {
-                let __sqlx_arg19_0 = names;
+                let names_value = names;
                 let rows = sqlx::query!(
                     "SELECT CAST(names.value AS TEXT) AS \"name!: String\",
                             catalogs.data AS \"data: Option<String>\",
@@ -57,7 +57,7 @@ impl Workspace {
                             catalogs.checked_at AS checked_at, catalogs.failed_at AS failed_at
                      FROM json_each(?1) AS names
                      LEFT JOIN harness_catalogs AS catalogs ON catalogs.name = names.value",
-                    __sqlx_arg19_0,
+                    names_value,
                 )
                 .fetch_all(&mut *db)
                 .await?;
@@ -127,10 +127,10 @@ impl Workspace {
         let (due, stored) = self
             .db
             .read(async move |db| {
-                let __sqlx_arg20_0 = name_owned.clone();
+                let name_value = name_owned.clone();
                 let times = sqlx::query!(
                     "SELECT checked_at, failed_at FROM harness_catalogs WHERE name = ?1",
-                    __sqlx_arg20_0,
+                    name_value,
                 )
                 .fetch_optional(&mut *db)
                 .await?;
@@ -156,20 +156,20 @@ impl Workspace {
         self.db.write(async move |tx| {
             if let Ok(catalog) = &result {
                 save_catalog(tx, &name, catalog).await?;
-                let __sqlx_arg21_0 = name;
-                let __sqlx_arg21_1 = super::now();
+                let name_value_2 = name;
+                let now_value = super::now();
                 sqlx::query!(
-                    "UPDATE harness_catalogs SET checked_at = ?2, failed_at = NULL WHERE name = ?1", __sqlx_arg21_0, __sqlx_arg21_1,)
+                    "UPDATE harness_catalogs SET checked_at = ?2, failed_at = NULL WHERE name = ?1", name_value_2, now_value,)
                 .execute(&mut **tx)
                 .await?;
                 tx.after(move || ws.harnesses_changed());
             } else {
-                let __sqlx_arg22_0 = name;
-                let __sqlx_arg22_1 = "null";
-                let __sqlx_arg22_2 = super::now();
+                let name_value_3 = name;
+                let null_data = "null";
+                let now_value_2 = super::now();
                 sqlx::query!(
                     "INSERT INTO harness_catalogs (name, data, failed_at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(name) DO UPDATE SET failed_at = excluded.failed_at", __sqlx_arg22_0, __sqlx_arg22_1, __sqlx_arg22_2,)
+                     ON CONFLICT(name) DO UPDATE SET failed_at = excluded.failed_at", name_value_3, null_data, now_value_2,)
                 .execute(&mut **tx)
                 .await?;
             }

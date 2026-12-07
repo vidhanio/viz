@@ -462,8 +462,7 @@ pub(super) async fn load_catalog(
     name: &str,
 ) -> Result<Option<Catalog>, Error> {
     let data: Option<String> =
-        sqlx::query_scalar("SELECT data FROM harness_catalogs WHERE name = ?1")
-            .bind(name)
+        sqlx::query_scalar!("SELECT data FROM harness_catalogs WHERE name = ?1", name)
             .fetch_optional(db)
             .await?;
     Ok(data.and_then(|data| {
@@ -478,13 +477,13 @@ pub(super) async fn save_catalog(
     name: &str,
     data: &Catalog,
 ) -> Result<(), Error> {
-    let __sqlx_arg46_0 = name;
-    let __sqlx_arg46_1 = super::json(data)?;
+    let name_value = name;
+    let data_json = super::json(data)?;
     sqlx::query!(
         "INSERT INTO harness_catalogs (name, data) VALUES (?1, ?2)
          ON CONFLICT (name) DO UPDATE SET data = excluded.data",
-        __sqlx_arg46_0,
-        __sqlx_arg46_1,
+        name_value,
+        data_json,
     )
     .execute(db)
     .await?;
@@ -503,12 +502,12 @@ async fn update_catalog(
         save_catalog(db, name, &updated).await?;
     }
     if !snapshot.commands.is_empty() {
-        let __sqlx_arg47_0 = name;
-        let __sqlx_arg47_1 = super::json(&snapshot.commands)?;
+        let name_value_2 = name;
+        let commands_json = super::json(&snapshot.commands)?;
         sqlx::query!(
             "UPDATE harness_catalogs SET commands = ?2 WHERE name = ?1",
-            __sqlx_arg47_0,
-            __sqlx_arg47_1,
+            name_value_2,
+            commands_json,
         )
         .execute(db)
         .await?;
@@ -600,16 +599,16 @@ async fn write_configuration_queue(
     session: &SavedSession,
     Labels { model, thinking }: Labels<'_>,
 ) -> Result<bool, Error> {
-    let __sqlx_arg48_0 = record.id.stored();
-    let __sqlx_arg48_1 = super::json(session)?;
-    let __sqlx_arg48_2 = model;
-    let __sqlx_arg48_3 = thinking;
+    let record_key = record.id.stored();
+    let session_json = super::json(session)?;
+    let model_value = model;
+    let thinking_value = thinking;
     sqlx::query!(
         "UPDATE threads SET session = ?2, model = ?3, thinking = ?4 WHERE id = ?1",
-        __sqlx_arg48_0,
-        __sqlx_arg48_1,
-        __sqlx_arg48_2,
-        __sqlx_arg48_3,
+        record_key,
+        session_json,
+        model_value,
+        thinking_value,
     )
     .execute(db)
     .await?;
@@ -678,20 +677,20 @@ async fn save_snapshot(
         || model != record.model.as_deref()
         || thinking != record.thinking.as_deref()
         || record.setup_failed();
-    let __sqlx_arg49_0 = record.id.stored();
-    let __sqlx_arg49_1 = super::json(&session)?;
-    let __sqlx_arg49_2 = title;
-    let __sqlx_arg49_3 = model;
-    let __sqlx_arg49_4 = thinking;
+    let record_key_2 = record.id.stored();
+    let session_json_2 = super::json(&session)?;
+    let title_value = title;
+    let model_value_2 = model;
+    let thinking_value_2 = thinking;
     sqlx::query!(
         "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5,
             setup_failure = NULL
          WHERE id = ?1",
-        __sqlx_arg49_0,
-        __sqlx_arg49_1,
-        __sqlx_arg49_2,
-        __sqlx_arg49_3,
-        __sqlx_arg49_4,
+        record_key_2,
+        session_json_2,
+        title_value,
+        model_value_2,
+        thinking_value_2,
     )
     .execute(db)
     .await?;
@@ -978,12 +977,12 @@ async fn bound(
     harness: &str,
     session: &str,
 ) -> Result<Option<ThreadId>, Error> {
-    let id: Option<Vec<u8>> = sqlx::query_scalar(
+    let id: Option<Vec<u8>> = sqlx::query_scalar!(
         "SELECT id FROM threads
          WHERE json_extract(session, '$.session_id') = ?2 AND harness = ?1 LIMIT 1",
+        harness,
+        session,
     )
-    .bind(harness)
-    .bind(session)
     .fetch_optional(db)
     .await?;
     match id {

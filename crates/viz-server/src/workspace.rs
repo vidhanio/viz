@@ -1,5 +1,13 @@
 //! A local environment's ACP threads, durable run queue, project metadata, and
 //! transcript.
+//!
+//! Each feature module adds the [`Workspace`] methods that serve its rows, so
+//! the inherent implementation is deliberately spread across the module tree.
+
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "Workspace is implemented feature by feature across its child modules"
+)]
 
 mod blobs;
 pub(crate) mod db;
