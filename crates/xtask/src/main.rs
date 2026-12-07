@@ -1,15 +1,15 @@
 //! Workspace verification entrypoint (`cargo xtask verify`).
 
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
 
 /// Crates that must always pass the full strict Clippy ratchet.
 ///
-/// Once the remaining workspace crates (`viz-client`, `viz-server`,
-/// `viz-desktop`, `viz`) finish simplification, promote these lints directly
+/// Once the remaining workspace crates (`viz-client`, `viz-desktop`, `viz`)
+/// finish simplification, promote these lints directly
 /// into `[workspace.lints]` and delete the per-crate ratchet list.
 const RATCHETED_CRATES: &[&str] = &[
     "viz-acp",
@@ -18,9 +18,14 @@ const RATCHETED_CRATES: &[&str] = &[
     "viz-git",
     "viz-protocol",
     "viz-rpc",
+    "viz-server",
     "viz-tui",
     "xtask",
 ];
+
+/// The disposable database the `sqlx` macros inspect while compiling.
+const DATABASE_PATH: &str = "target/sqlx-check.sqlite3";
+const MIGRATIONS_DIR: &str = "crates/viz-server/migrations";
 
 const STRICT_LINTS: &[&str] = &[
     "allow_attributes",
@@ -49,12 +54,14 @@ const STRICT_LINTS: &[&str] = &[
 struct VerifyArgs {
     packages: Vec<String>,
     smoke: bool,
+    strict_clippy_only: bool,
 }
 
 impl VerifyArgs {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut packages = Vec::new();
         let mut smoke = false;
+        let mut strict_clippy_only = false;
         let mut index = 0;
         while index < args.len() {
             match args[index].as_str() {
@@ -69,10 +76,18 @@ impl VerifyArgs {
                     smoke = true;
                     index += 1;
                 }
+                "--strict-clippy-only" => {
+                    strict_clippy_only = true;
+                    index += 1;
+                }
                 flag => return Err(format!("unknown option `{flag}`")),
             }
         }
-        Ok(Self { packages, smoke })
+        Ok(Self {
+            packages,
+            smoke,
+            strict_clippy_only,
+        })
     }
 }
 
@@ -104,34 +119,95 @@ impl Workspace {
             args.packages.clone()
         };
 
-        if !self.run_step("treefmt", "treefmt", &["--fail-on-change"], &[]) {
+        if args.strict_clippy_only {
+            return if self.run_strict_clippy(&strict_packages, &[]) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+
+        let database_url = match self.prepare_database() {
+            Ok(url) => url,
+            Err(error) => {
+                eprintln!("FAILED: sqlite database setup: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let database_env = [("DATABASE_URL", database_url.as_str())];
+
+        if !self.run_step("treefmt", "treefmt", &["--fail-on-change"], &database_env) {
             return ExitCode::FAILURE;
         }
-        if !self.run_strict_clippy(&strict_packages) {
+        if !self.run_strict_clippy(&strict_packages, &database_env) {
             return ExitCode::FAILURE;
         }
-        if !self.run_step(
-            "workspace clippy",
-            "cargo",
-            &[
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            &[],
-        ) {
+        if !self.run_workspace_clippy(&strict_packages, &database_env) {
             return ExitCode::FAILURE;
         }
-        if !self.run_tests(&strict_packages, args.smoke) {
+        if !self.run_tests(&strict_packages, args.smoke, &database_env) {
             return ExitCode::FAILURE;
         }
         ExitCode::SUCCESS
     }
 
-    fn run_strict_clippy(&self, packages: &[String]) -> bool {
+    fn run_workspace_clippy(&self, strict_packages: &[String], extra_env: &[(&str, &str)]) -> bool {
+        let mut command = vec![
+            "clippy".to_owned(),
+            "--workspace".to_owned(),
+            "--all-targets".to_owned(),
+            "--no-deps".to_owned(),
+        ];
+        let mut excluded = RATCHETED_CRATES.to_vec();
+        for package in strict_packages {
+            if !excluded.contains(&package.as_str()) {
+                excluded.push(package);
+            }
+        }
+        for package in excluded {
+            command.push("--exclude".to_owned());
+            command.push(package.to_owned());
+        }
+        command.extend(["--".to_owned(), "-D".to_owned(), "warnings".to_owned()]);
+        let refs: Vec<&str> = command.iter().map(String::as_str).collect();
+        self.run_step("workspace clippy", "cargo", &refs, extra_env)
+    }
+
+    /// Recreates the disposable database the `sqlx` macros inspect.
+    ///
+    /// The database is deleted first: an applied migration's checksum changes
+    /// whenever the squashed schema is edited, and reusing the old file would
+    /// make every subsequent compile fail with a checksum mismatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the target directory cannot be created, or when
+    /// either `sqlx` command cannot be spawned or exits unsuccessfully.
+    fn prepare_database(&self) -> Result<String, String> {
+        let target = self.root.join("target");
+        fs::create_dir_all(&target)
+            .map_err(|error| format!("creating `{}`: {error}", target.display()))?;
+        let database = self.root.join(DATABASE_PATH);
+        for suffix in ["", "-shm", "-wal"] {
+            let path = PathBuf::from(format!("{}{suffix}", database.display()));
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("removing `{}`: {error}", path.display())),
+            }
+        }
+        let database_url = format!("sqlite:{}", database.display());
+        let extra_env = [("DATABASE_URL", database_url.as_str())];
+        run_sqlx(&self.root, &["database", "create"], &extra_env)?;
+        run_sqlx(
+            &self.root,
+            &["migrate", "run", "--source", MIGRATIONS_DIR],
+            &extra_env,
+        )?;
+        Ok(database_url)
+    }
+
+    fn run_strict_clippy(&self, packages: &[String], extra_env: &[(&str, &str)]) -> bool {
         let mut cmd_args: Vec<String> = vec!["clippy".to_owned()];
         for package in packages {
             cmd_args.push("-p".to_owned());
@@ -153,15 +229,12 @@ impl Workspace {
         let strict_dir = self.root.join("scripts/strict");
         let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
         let env_val = strict_dir.to_string_lossy();
-        self.run_step(
-            "strict clippy",
-            "cargo",
-            &refs,
-            &[("CLIPPY_CONF_DIR", env_val.as_ref())],
-        )
+        let mut env = extra_env.to_vec();
+        env.push(("CLIPPY_CONF_DIR", env_val.as_ref()));
+        self.run_step("strict clippy", "cargo", &refs, &env)
     }
 
-    fn run_tests(&self, packages: &[String], smoke: bool) -> bool {
+    fn run_tests(&self, packages: &[String], smoke: bool, extra_env: &[(&str, &str)]) -> bool {
         let test_runner: &[&str] = if has_nextest() {
             &[
                 "nextest",
@@ -178,7 +251,7 @@ impl Workspace {
 
         let mut arch_args = test_runner.to_vec();
         arch_args.extend(["-p", "viz", "--no-default-features", "--test", "arch"]);
-        if !self.run_step("arch invariants", "cargo", &arch_args, &[]) {
+        if !self.run_step("arch invariants", "cargo", &arch_args, extra_env) {
             return false;
         }
 
@@ -193,7 +266,7 @@ impl Workspace {
                 args.push("-p");
                 args.push(package);
             }
-            if !self.run_step("crate tests", "cargo", &args, &[]) {
+            if !self.run_step("crate tests", "cargo", &args, extra_env) {
                 return false;
             }
         }
@@ -201,7 +274,7 @@ impl Workspace {
         if smoke {
             let mut smoke_args = test_runner.to_vec();
             smoke_args.extend(["-p", "viz", "--no-default-features", "--test", "acp_smoke"]);
-            if !self.run_step("acp_smoke", "cargo", &smoke_args, &[]) {
+            if !self.run_step("acp_smoke", "cargo", &smoke_args, extra_env) {
                 return false;
             }
         }
@@ -235,6 +308,30 @@ impl Workspace {
     }
 }
 
+/// Runs one `sqlx` subcommand from the workspace root.
+///
+/// # Errors
+///
+/// Returns a message when `sqlx` cannot be spawned or exits unsuccessfully.
+fn run_sqlx(root: &Path, arguments: &[&str], extra_env: &[(&str, &str)]) -> Result<(), String> {
+    let mut command = Command::new("sqlx");
+    command.current_dir(root).args(arguments);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let status = command
+        .status()
+        .map_err(|error| format!("could not run `sqlx {}`: {error}", arguments.join(" ")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`sqlx {}` exited with {status}",
+            arguments.join(" ")
+        ))
+    }
+}
+
 /// Whether the nextest runner is installed; plain `cargo test` is the fallback.
 fn has_nextest() -> bool {
     Command::new("cargo")
@@ -265,7 +362,8 @@ fn main() -> ExitCode {
 }
 
 const fn usage() -> &'static str {
-    "Usage: cargo xtask verify [-p <crate> ...] [--smoke]\n\n\
+    "Usage: cargo xtask verify [-p <crate> ...] [--smoke] [--strict-clippy-only]\n\n\
      Runs treefmt, strict Clippy on ratcheted (or specified) crates, workspace Clippy,\n\
-     architectural invariant tests (tests/arch.rs), and crate tests."
+     architectural invariant tests (tests/arch.rs), and crate tests.\n\
+     --strict-clippy-only runs only the strict Clippy pass."
 }

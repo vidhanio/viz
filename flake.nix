@@ -89,6 +89,20 @@
               ./crates/viz-server/migrations
             ];
           };
+          # Keep this list in sync with `RATCHETED_CRATES` in
+          # `crates/xtask/src/main.rs`; the strict pass itself is delegated to
+          # xtask so the lint set has one source of truth.
+          ratchetedCrates = [
+            "viz-acp"
+            "viz-config"
+            "viz-draft-markdown"
+            "viz-git"
+            "viz-protocol"
+            "viz-rpc"
+            "viz-server"
+            "viz-tui"
+            "xtask"
+          ];
           commonArgs = {
             inherit src;
             strictDeps = true;
@@ -151,6 +165,7 @@
                 ];
                 preBuild = ''
                   export DATABASE_URL="sqlite:$TMPDIR/sqlx-build.sqlite3"
+                  rm -f "$TMPDIR/sqlx-build.sqlite3"*
                   sqlx database create
                   sqlx migrate run --source crates/viz-server/migrations
                 '';
@@ -206,13 +221,24 @@
               workspaceArgs
               // {
                 cargoArtifacts = workspaceArtifacts;
-                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+                # Match `cargo xtask verify`: debug assertions enable the
+                # desktop scene fixtures that `--all-targets` compiles.
+                CARGO_PROFILE = "dev";
+                cargoClippyExtraArgs =
+                  "--all-targets --no-deps "
+                  + lib.concatMapStringsSep " " (name: "--exclude ${name}") ratchetedCrates
+                  + " -- --deny warnings";
                 nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.sqlx-cli ];
                 preBuild = ''
                   export DATABASE_URL="sqlite:$TMPDIR/sqlx-build.sqlite3"
+                  rm -f "$TMPDIR/sqlx-build.sqlite3"*
                   sqlx database create
                   sqlx migrate run --source crates/viz-server/migrations
                 '';
+                # The default pass excluded every ratcheted crate above; run
+                # the strict pass with the same package list and lint set as
+                # `cargo xtask verify`.
+                postBuild = "cargo xtask verify --strict-clippy-only";
               }
             );
           };
@@ -240,6 +266,7 @@
             shellHook = ''
               export DATABASE_URL="sqlite:$PWD/target/sqlx-check.sqlite3"
               mkdir -p target
+              rm -f "$PWD/target/sqlx-check.sqlite3"*
               sqlx database create
               sqlx migrate run --source crates/viz-server/migrations
             '';
