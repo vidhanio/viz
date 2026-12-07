@@ -18,7 +18,7 @@ use viz_client::{
     protocol::{ListChildren, ListEnvironments, ListHarnesses, ListProjects, ListThreads},
 };
 
-use crate::{Cli, cli::THREAD_ENV};
+use crate::Cli;
 
 /// How long a completion waits for the server before offering nothing.
 const SERVER_TIMEOUT: Duration = Duration::from_millis(800);
@@ -46,13 +46,10 @@ pub fn threads() -> Vec<CompletionCandidate> {
     })
 }
 
-/// The current agent's subagents, or all subagents outside an agent.
+/// Every subagent this environment's threads started.
 pub fn subagents() -> Vec<CompletionCandidate> {
-    let parent = std::env::var(THREAD_ENV)
-        .ok()
-        .and_then(|id| id.parse().ok());
     query(async |client| {
-        let tasks = client.request(&ListChildren { parent }).await?.children;
+        let tasks = client.request(&ListChildren::default()).await?.children;
         Ok(tasks
             .into_iter()
             .map(|task| candidate(task.id.to_string(), &task.title))

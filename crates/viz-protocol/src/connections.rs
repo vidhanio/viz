@@ -323,9 +323,12 @@ pub struct ChildQuestion {
 }
 
 /// `thread.answerChild`: answer a task's child, as the thread that delegated
-/// it.
+/// it. The answer is attributed to `parent`, and refused unless `parent`
+/// delegated `thread`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerChild {
+    /// The delegating thread answering.
+    pub parent: ThreadId,
     pub thread: ThreadId,
     pub request: crate::HarnessRequestId,
     pub answer: crate::RequestAnswer,

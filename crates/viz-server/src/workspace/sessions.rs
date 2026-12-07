@@ -178,7 +178,7 @@ impl Workspace {
         let (_, config) = self.harness(Some(&harness))?;
         let mut setup = viz_acp::SessionSetup::new(&checkout.cwd);
         setup.system_prompt = Some(self.agent.system_prompt(thread));
-        let env = self.agent.env(thread);
+        let env = self.agent.env();
         let operation = session
             .session_id
             .as_deref()
@@ -903,14 +903,14 @@ async fn bound(
     }
 }
 
-/// The thread the harness runs for.
-pub(crate) const THREAD_ENV: &str = "VIZ_THREAD";
 /// The server socket the CLI should use.
-pub(crate) const SOCKET_ENV: &str = "VIZ_SOCKET";
+const SOCKET_ENV: &str = "VIZ_SOCKET";
 /// The environment the thread runs in.
-pub(crate) const ENVIRONMENT_ENV: &str = "VIZ_ENVIRONMENT";
+const ENVIRONMENT_ENV: &str = "VIZ_ENVIRONMENT";
 
-/// What every harness process of this workspace shares.
+/// What every harness process of this workspace shares. Nothing in it names
+/// a thread: an agent learns its own thread id from its system prompt and
+/// passes it to the CLI explicitly.
 #[derive(Debug, Clone)]
 pub(super) struct AgentContext {
     environment: String,
@@ -936,10 +936,10 @@ impl AgentContext {
         }
     }
 
-    /// The variables a harness for `thread` starts with.
-    pub(super) fn env(&self, thread: ThreadId) -> Vec<(String, String)> {
+    /// The variables every harness starts with: this environment's socket,
+    /// so the agent's `viz` reaches the server running it, and its name.
+    pub(super) fn env(&self) -> Vec<(String, String)> {
         let mut env = vec![
-            (THREAD_ENV.to_owned(), thread.to_string()),
             (ENVIRONMENT_ENV.to_owned(), self.environment.clone()),
             (
                 SOCKET_ENV.to_owned(),
@@ -962,30 +962,36 @@ impl AgentContext {
 fn instructions(thread: ThreadId, environment: &str) -> String {
     format!(
         "\
-You are running inside viz, which keeps this conversation as thread {thread} \
-in environment {environment}. The `viz` command line talks to it; your shell \
-already has VIZ_THREAD set, so commands act on your behalf without you \
-passing your own thread id.
+You are running inside viz as thread {thread} in environment {environment}. \
+The `viz` command line in your shell talks to environment {environment}'s \
+server, on whichever machine you run. viz never guesses which thread you \
+are: whenever a command acts as you, pass your own thread id, \
+`--parent {thread}`.
 
 Delegate self-contained work to subagents, which run as child threads of \
 yours, possibly with another harness or model, in a new worktree, or on \
 another environment:
 
-- `viz agent spawn \"<task>\"` starts a subagent and prints its thread id. It \
-sees only the text you give it. Options: `--title`, `--worktree` (isolate its \
-changes), `--harness`, `--model`, `--env <environment>`, `--to <thread>` (give \
-an existing subagent another task), `--wait`.
+- `viz agent spawn --parent {thread} \"<task>\"` starts a subagent and prints \
+its thread id. It sees only the text you give it. Options: `--title`, \
+`--worktree` (isolate its changes), `--harness`, `--model`, `--env \
+<environment>` (run it on another environment), `--to <subagent>` (give an \
+existing subagent another task), `--key <key>` (a retry with the same key \
+never starts it twice), `--wait`.
 - Subagents run while you keep working; nothing about them is sent to you. \
-`viz agent wait <thread>` blocks until one finishes and prints its result, or \
-stops early if it is waiting on a question. `viz agent list` shows your \
-subagents with their status and results.
-- `viz agent show <thread>` shows one, with the question it is waiting on; \
-`viz agent answer <thread> <answer>` answers it; `viz agent cancel <thread>` \
-stops it.
+`viz agent wait <subagent>` blocks until one finishes and prints its result, \
+or stops early if it is waiting on a question. `viz agent list --parent \
+{thread}` shows your subagents with their status and results.
+- `viz agent show <subagent>` shows one, with the question it is waiting on; \
+`viz agent answer --parent {thread} <subagent> <answer>` answers it as you; \
+`viz agent cancel <subagent>` stops it.
+- Environment {environment} records every subagent you start, so these \
+commands reach a subagent by its thread id wherever it runs.
 
-Other commands: `viz thread list`, `viz thread read <thread>`, \
-`viz thread send <thread> <message>`, `viz harness list`, `viz env list`, \
-`viz project list`. Every command takes `--json` for machine-readable output, \
-and `viz help <command>` explains it."
+Other commands: `viz thread list | show | read | send | wait`, \
+`viz project list | status | diff`, `viz harness list`, `viz env list`. \
+`--on <environment>` runs a command against a peer environment instead. \
+Every command takes `--json` for machine-readable output, and \
+`viz help <command>` explains it."
     )
 }

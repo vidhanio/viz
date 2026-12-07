@@ -1,6 +1,6 @@
 //! Commands that manage threads and subagents, for users and for agents that
-//! viz runs. An agent's shell has `VIZ_THREAD` set, so `viz agent` acts for
-//! its own thread without being told which one.
+//! viz runs. An agent names its own thread with `--parent` whenever a command
+//! acts as it.
 
 use std::{
     io::{self, Write as _},
@@ -27,9 +27,6 @@ use crate::{
     complete,
     error::{AnswerError, Error, Result, RunError},
 };
-
-/// The thread an agent runs for, set in its harness's environment.
-pub const THREAD_ENV: &str = "VIZ_THREAD";
 
 /// Output format shared by every command.
 #[derive(Debug, Clone, Copy, Default, Args)]
@@ -60,8 +57,11 @@ pub enum AgentCommand {
         #[arg(long)]
         timeout: Option<u64>,
     },
-    /// Answer the question a subagent is waiting on.
+    /// Answer the question a subagent is waiting on, as the thread that
+    /// delegated it.
     Answer {
+        #[command(flatten)]
+        parent: Parent,
         #[arg(add = ArgValueCandidates::new(complete::subagents))]
         thread: ThreadId,
         #[command(flatten)]
@@ -76,9 +76,9 @@ pub enum AgentCommand {
 
 #[derive(Debug, Args)]
 pub struct Parent {
-    /// The delegating thread. Defaults to `$VIZ_THREAD`.
-    #[arg(long, env = THREAD_ENV, add = ArgValueCandidates::new(complete::threads))]
-    parent: Option<ThreadId>,
+    /// The delegating thread: an agent's own thread id.
+    #[arg(long, add = ArgValueCandidates::new(complete::threads))]
+    parent: ThreadId,
 }
 
 #[derive(Debug, Args)]
@@ -225,7 +225,7 @@ pub async fn agent(
         AgentCommand::List(parent) => {
             let tasks = client
                 .request(&ListChildren {
-                    parent: parent.parent,
+                    parent: Some(parent.parent),
                 })
                 .await?
                 .children;
@@ -282,6 +282,7 @@ pub async fn agent(
             out.print(&task, |w| write_result(w, &task))
         }
         AgentCommand::Answer {
+            parent,
             thread: task,
             answer,
         } => {
@@ -291,6 +292,7 @@ pub async fn agent(
                 .ok_or(Error::ChildHasNoQuestion(task.id))?;
             let answered = client
                 .request(&AnswerChild {
+                    parent: parent.parent,
                     thread: task.id,
                     request: question.id,
                     answer: build_answer(&question, answer)?,
@@ -311,7 +313,7 @@ pub async fn agent(
 }
 
 async fn spawn(client: &Client, server_environment: &str, spawn: Spawn, out: Output) -> Result<()> {
-    let parent = spawn.parent.parent.ok_or(Error::NoParent)?;
+    let parent = spawn.parent.parent;
     let (thread, environment) = match spawn.to {
         Some(id) => {
             let task = find_child(client, id).await?;
@@ -707,9 +709,7 @@ async fn answer_thread(
             thread,
             request,
             answer,
-            on_behalf_of: std::env::var(THREAD_ENV)
-                .ok()
-                .and_then(|id| id.parse().ok()),
+            on_behalf_of: None,
         })
         .await?;
     out.print(&answered, |w| writeln!(w, "answered"))

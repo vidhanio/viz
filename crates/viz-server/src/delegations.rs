@@ -617,9 +617,13 @@ impl Delegations {
         }
     }
 
-    /// Answers the task's child as the thread that delegated it.
+    /// Answers the task's child as `input.parent`, which must have delegated
+    /// it.
     pub(crate) async fn answer(&self, input: AnswerChild) -> Result<AnsweredRequest, Error> {
         let (task, thread) = self.child(input.thread, None).await?;
+        if task.parent != input.parent {
+            return Err(Error::NoChild(input.thread));
+        }
         let answer = AnswerRequest {
             thread,
             request: input.request,

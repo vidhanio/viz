@@ -60,15 +60,13 @@ pub enum Error {
     #[error("lost the connection before the server confirmed the prompt; it may still run")]
     Unconfirmed,
 
-    #[error("no delegating thread: pass --parent, or run this from an agent viz started")]
-    NoParent,
     #[error("subagent {0} has not started")]
     NotStarted(ThreadId),
     #[error("subagent {task} is still {}", delegation_status(*status))]
     StillRunning { task: ThreadId, status: RunStatus },
     #[error(
         "subagent {task} is waiting on a question: {message}\n\
-         Answer it with `viz agent answer {task} <answer>`"
+         Answer it with `viz agent answer --parent <your thread> {task} <answer>`"
     )]
     ChildAsks { task: ThreadId, message: String },
     #[error("subagent {0} is not waiting on a question")]

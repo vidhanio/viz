@@ -1425,8 +1425,8 @@ async fn authentication_failure_is_recorded(client: &TestClient, thread: ThreadI
     Ok(())
 }
 
-/// A harness learns its thread from its environment and the `viz` CLI from
-/// its system prompt. Delegating twice through that CLI with one key makes
+/// A harness learns its thread and the `viz` CLI from its system prompt, not
+/// from its environment. Delegating twice through that CLI with one key makes
 /// one task, whose result the parent reads by waiting; nothing is pushed into
 /// the parent's conversation.
 #[tokio::test]
@@ -1440,7 +1440,7 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
         let run = send(&client, parent, "context").await?;
         let context = wait_answer(&client, parent, run).await?;
         ensure!(
-            context == format!("echo: thread={parent} told=True"),
+            context == format!("echo: thread={parent} told=True inherited=False"),
             "the harness was not told where it runs: {context:?}"
         );
         let run = send(&client, parent, "delegate").await?;
@@ -1884,7 +1884,16 @@ async fn verify_remote_follow_ups(
         String::from_utf8_lossy(&waited.stderr).contains("A large form"),
         "{waited:?}"
     );
-    origin.cli(&["agent", "answer", &task, "ok"]).await?;
+    origin
+        .cli(&[
+            "agent",
+            "answer",
+            "--parent",
+            &parent.to_string(),
+            &task,
+            "ok",
+        ])
+        .await?;
     ensure!(origin.cli(&["agent", "wait", &task]).await?.trim() == "echo: big-form ok");
     Ok(())
 }
@@ -2017,7 +2026,23 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
             .cli(&["agent", "list", "--parent", &parent.to_string()])
             .await?;
         ensure!(shown.contains("question"), "list hid the question: {shown}");
-        daemon.cli(&["agent", "answer", &task, "teal"]).await?;
+        let answered = daemon
+            .cli_status(&["agent", "answer", "--parent", &task, &task, "teal"])
+            .await?;
+        ensure!(
+            !answered.status.success(),
+            "a thread that did not delegate the task answered it"
+        );
+        daemon
+            .cli(&[
+                "agent",
+                "answer",
+                "--parent",
+                &parent.to_string(),
+                &task,
+                "teal",
+            ])
+            .await?;
         let result = daemon.cli(&["agent", "wait", &task]).await?;
         ensure!(
             result.trim() == "echo: colour teal",

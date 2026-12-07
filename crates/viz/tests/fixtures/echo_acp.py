@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -122,7 +123,8 @@ def dispatch(method, params):
             delegate()
         if prompt == "context":
             told = "viz agent spawn" in system_prompt
-            prompt = f"thread={os.environ.get('VIZ_THREAD')} told={told}"
+            inherited = "VIZ_THREAD" in os.environ
+            prompt = f"thread={own_thread()} told={told} inherited={inherited}"
         if prompt == "auth-required":
             raise AuthRequired("credentials must be renewed")
         if prompt == "ask":
@@ -237,13 +239,21 @@ def failure_tool(session_id):
     )
 
 
+def own_thread():
+    """The thread id the system prompt tells the agent to pass as --parent."""
+    found = re.search(r"--parent (thr_[0-9A-Za-z_-]+)", system_prompt)
+    return found.group(1) if found else None
+
+
 def delegate():
-    """Delegates the same task twice through the viz CLI on PATH; the shared
-    key makes the second call return the first task."""
+    """Delegates the same task twice through the viz CLI on PATH, as the
+    thread the system prompt names; the shared key makes the second call
+    return the first task."""
     for _ in range(2):
         subprocess.run(
             [
                 "viz", "agent", "spawn",
+                "--parent", own_thread(),
                 "--title", "Fixture child",
                 "--key", "668ebb2f-66a4-4b1a-9aeb-98687394bde8",
                 "fixture child",
