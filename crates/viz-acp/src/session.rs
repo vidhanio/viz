@@ -29,8 +29,8 @@ use crate::{
     failure::PromptProgress,
     local_io::Host,
     options::{
-        Desired, LEGACY_MODE, Selection, defaults, model_option, normalize, reconcile,
-        thinking_option, with_legacy_modes,
+        Desired, LEGACY_MODE, Selection, model_option, normalize, reconcile, thinking_option,
+        with_legacy_modes,
     },
     prompt::build_prompt,
     schema::{
@@ -317,7 +317,7 @@ impl Session {
         let mut base = if self.restored() {
             Desired::new()
         } else {
-            defaults(&self.config, default_model, &self.options().await)
+            self.config.defaults(default_model, &self.options().await)
         };
         base.extend(
             desired
@@ -338,7 +338,7 @@ impl Session {
             self.set_option(id, value).await?;
         }
         if !self.restored() {
-            let mut with_defaults = defaults(&self.config, default_model, &self.options().await);
+            let mut with_defaults = self.config.defaults(default_model, &self.options().await);
             with_defaults.extend(preferred);
             preferred = with_defaults;
         }

@@ -255,7 +255,7 @@ impl Catalog {
                 .and_then(|profile| profile.thinking.as_ref())
                 .map(thinking_config),
         );
-        let preferred = defaults(config, None, &options);
+        let preferred = config.defaults(None, &options);
         for option in &mut options {
             if option.category.as_deref() != Some(MODEL)
                 && let Some(value) = preferred.get(&option.id)
@@ -301,29 +301,28 @@ pub fn thinking_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
         .find(|option| option.role() == OptionRole::Thinking && option.kind == OptionKind::Select)
 }
 
-/// The configured `model` and `effort`, by the option each applies to, when
-/// that option offers it.
-pub fn defaults(config: &HarnessConfig, model: Option<&str>, options: &[ConfigOption]) -> Desired {
-    let mut result = Desired::new();
-    for (value, role, key) in [
-        (
-            model.or(config.model.as_deref()),
-            OptionRole::Model,
-            "model",
-        ),
-        (config.effort.as_deref(), OptionRole::Thinking, "effort"),
-    ] {
-        let Some(value) = value else { continue };
-        let option = options
-            .iter()
-            .find(|option| option.role() == role)
-            .or_else(|| options.iter().find(|option| option.id == key));
-        let value = OptionValue::Select(value.to_owned());
-        if let Some(option) = option.filter(|option| option.accepts(&value)) {
-            result.insert(option.id.clone(), value);
+impl HarnessConfig {
+    /// The configured `model` and `effort`, by the option each applies to, when
+    /// that option offers it.
+    #[must_use]
+    pub fn defaults(&self, model: Option<&str>, options: &[ConfigOption]) -> Desired {
+        let mut result = Desired::new();
+        for (value, role, key) in [
+            (model.or(self.model.as_deref()), OptionRole::Model, "model"),
+            (self.effort.as_deref(), OptionRole::Thinking, "effort"),
+        ] {
+            let Some(value) = value else { continue };
+            let option = options
+                .iter()
+                .find(|option| option.role() == role)
+                .or_else(|| options.iter().find(|option| option.id == key));
+            let value = OptionValue::Select(value.to_owned());
+            if let Some(option) = option.filter(|option| option.accepts(&value)) {
+                result.insert(option.id.clone(), value);
+            }
         }
+        result
     }
-    result
 }
 
 /// The settings in `requested` the runner still offers, at the runner's actual
