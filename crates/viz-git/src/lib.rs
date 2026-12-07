@@ -6,7 +6,7 @@
 
 #![expect(
     clippy::multiple_inherent_impl,
-    reason = "Repository methods live beside the module that implements each operation"
+    reason = "domain-type methods live beside the module that implements each operation"
 )]
 
 use std::{
