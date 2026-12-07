@@ -104,7 +104,7 @@ struct QuotaGroupFile {
 #[serde(deny_unknown_fields)]
 struct PeerFile {
     ssh: Option<String>,
-    command: Option<String>,
+    remote_socket: Option<PathBuf>,
 }
 
 fn check_quota_groups(server: &Server) -> Result<()> {
@@ -193,7 +193,8 @@ impl Config {
     }
 }
 
-/// Reads only the listening socket for the stdio bridge.
+/// Reads only the listening socket, for clients deciding whether to start
+/// this machine's server.
 pub(crate) fn load_socket(explicit: Option<&Path>) -> Result<PathBuf> {
     #[derive(Default, Deserialize)]
     struct SocketSettings {
@@ -225,7 +226,7 @@ fn load_peers(
         check(peer.ssh.is_some(), || ConfigError::PeerSsh(name.clone()))?;
         let endpoint = Endpoint::from_connection(&Connection {
             ssh: peer.ssh,
-            command: peer.command,
+            remote_socket: peer.remote_socket,
             ..Connection::default()
         })
         .map_err(|source| ConfigError::PeerConnection {

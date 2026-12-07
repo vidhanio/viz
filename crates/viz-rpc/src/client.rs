@@ -245,9 +245,9 @@ impl Opened {
             }
             Endpoint::Ssh {
                 destination,
-                command,
+                remote_socket,
             } => {
-                let (stream, process) = SshStream::spawn(destination, command.as_deref())?;
+                let (stream, process) = SshStream::spawn(destination, remote_socket)?;
                 (
                     Box::new(stream),
                     Some(SshDial {

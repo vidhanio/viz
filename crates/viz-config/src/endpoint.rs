@@ -1,6 +1,9 @@
 //! Validated server endpoints for Unix sockets and OpenSSH.
 
-use std::{fmt, path::PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use crate::{Connection, default_socket, validate_socket_path};
 
@@ -9,10 +12,12 @@ use crate::{Connection, default_socket, validate_socket_path};
 pub enum Endpoint {
     /// Local Unix domain socket authenticated by filesystem permissions.
     Unix { path: PathBuf },
-    /// OpenSSH destination running the remote server's stdio bridge.
+    /// A server socket on an OpenSSH host, reached by `sshd` forwarding the
+    /// connection straight to it: no remote shell or remote process.
     Ssh {
         destination: String,
-        command: Option<String>,
+        /// Absolute path of the server's Unix socket on `destination`.
+        remote_socket: PathBuf,
     },
 }
 
@@ -24,39 +29,42 @@ impl Endpoint {
     /// Returns an error for conflicting settings or an invalid transport
     /// address.
     pub fn from_connection(connection: &Connection) -> Result<Self, ResolveEndpointError> {
-        if let Some(destination) = &connection.ssh {
-            if connection.socket.is_some() {
-                return Err(ResolveEndpointError::SshConflict);
+        match (&connection.ssh, &connection.remote_socket) {
+            (Some(_), _) if connection.socket.is_some() => Err(ResolveEndpointError::SshConflict),
+            (Some(destination), Some(remote_socket)) => Self::ssh(destination, remote_socket),
+            (Some(_), None) => Err(ResolveEndpointError::MissingRemoteSocket),
+            (None, Some(_)) => Err(ResolveEndpointError::RemoteSocketWithoutSsh),
+            (None, None) => {
+                let path = match &connection.socket {
+                    Some(path) => {
+                        validate_socket_path(path)?;
+                        path.clone()
+                    }
+                    None => default_socket()?,
+                };
+                Ok(Self::Unix { path })
             }
-            if destination.is_empty()
-                || destination.starts_with('-')
-                || destination
-                    .chars()
-                    .any(|character| character.is_whitespace() || character.is_control())
-            {
-                return Err(ResolveEndpointError::InvalidSshDestination);
-            }
-            if connection.command.as_ref().is_some_and(|command| {
-                command.trim().is_empty() || command.chars().any(char::is_control)
-            }) {
-                return Err(ResolveEndpointError::InvalidSshCommand);
-            }
-            return Ok(Self::Ssh {
-                destination: destination.clone(),
-                command: connection.command.clone(),
-            });
         }
-        if connection.command.is_some() {
-            return Err(ResolveEndpointError::CommandWithoutSsh);
+    }
+
+    /// Validates an SSH destination and the server socket path on it.
+    fn ssh(destination: &str, remote_socket: &Path) -> Result<Self, ResolveEndpointError> {
+        if destination.is_empty()
+            || destination.starts_with('-')
+            || destination
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(ResolveEndpointError::InvalidSshDestination);
         }
-        let path = match &connection.socket {
-            Some(path) => {
-                validate_socket_path(path)?;
-                path.clone()
-            }
-            None => default_socket()?,
-        };
-        Ok(Self::Unix { path })
+        let text = remote_socket.to_string_lossy();
+        if !text.starts_with('/') || text.contains(':') || text.chars().any(char::is_control) {
+            return Err(ResolveEndpointError::InvalidRemoteSocket);
+        }
+        Ok(Self::Ssh {
+            destination: destination.to_owned(),
+            remote_socket: remote_socket.to_owned(),
+        })
     }
 }
 
@@ -78,18 +86,21 @@ impl fmt::Display for Endpoint {
 /// Why [`Endpoint::from_connection`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveEndpointError {
-    /// SSH cannot share its settings with another transport.
-    #[error("ssh cannot be combined with socket")]
+    /// `socket` names a local socket, which SSH does not use.
+    #[error("ssh cannot be combined with socket; set remote_socket instead")]
     SshConflict,
     /// The SSH destination is empty or contains invalid characters.
     #[error("ssh must be a nonempty destination without whitespace or a leading '-'")]
     InvalidSshDestination,
-    /// The remote executable is empty or contains control characters.
-    #[error("command must be a nonempty remote executable name or path")]
-    InvalidSshCommand,
-    /// Only SSH uses a remote executable.
-    #[error("command requires ssh")]
-    CommandWithoutSsh,
+    /// SSH needs to know which socket to reach on the remote host.
+    #[error("ssh requires remote_socket, the server's Unix socket path on that host")]
+    MissingRemoteSocket,
+    /// Only SSH uses a remote socket.
+    #[error("remote_socket requires ssh")]
+    RemoteSocketWithoutSsh,
+    /// `ssh -W` takes an absolute path, and reads `:` as a host:port separator.
+    #[error("remote_socket must be an absolute path without ':' or control characters")]
+    InvalidRemoteSocket,
     /// The default or configured Unix socket path is invalid.
     #[error(transparent)]
     Socket(#[from] crate::Error),

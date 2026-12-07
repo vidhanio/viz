@@ -14,7 +14,6 @@ mod environments;
 mod error;
 mod rpc;
 mod server;
-mod stdio;
 mod wire;
 mod workspace;
 
@@ -34,8 +33,8 @@ use crate::{
     workspace::{OpenError, Workspace},
 };
 
-/// Why the server, or its stdio bridge, stopped. Its [`source`] chain names
-/// each cause in turn: a config field, a socket path, a database file.
+/// Why the server stopped. Its [`source`] chain names each cause in turn: a
+/// config field, a socket path, a database file.
 ///
 /// [`source`]: std::error::Error::source
 #[derive(Debug, thiserror::Error)]
@@ -55,14 +54,6 @@ pub(crate) enum Failure {
     Workspace(#[from] OpenError),
     #[error("serving viz Unix RPC")]
     Serve(#[source] std::io::Error),
-    #[error("connecting to server socket {path}")]
-    Connect {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("bridging the server socket")]
-    Bridge(#[source] std::io::Error),
 }
 
 type Result<T, E = Failure> = std::result::Result<T, E>;
@@ -78,20 +69,6 @@ pub fn serve(config: Option<&Path>) -> Result<(), ServeError> {
     let activation = daemon::activated_listener().map_err(Failure::from)?;
     let host = viz_config::local_host_fingerprint();
     Ok(runtime()?.block_on(run(config, activation, host))?)
-}
-
-/// Bridges stdin and stdout to the server's Unix socket: the remote end of an
-/// SSH connection.
-///
-/// # Errors
-///
-/// Returns an error if the socket cannot be resolved or reached.
-pub fn stdio(config: Option<&Path>) -> Result<(), ServeError> {
-    let path = config::load_socket(config).map_err(Failure::from)?;
-    let runtime = runtime()?;
-    let result = runtime.block_on(stdio::bridge(&path));
-    runtime.shutdown_background();
-    Ok(result?)
 }
 
 /// The socket the server configured by `config` listens on.

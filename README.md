@@ -56,7 +56,7 @@ Status: early.
 ### Server and operations
 
 - One SQLite database per environment, with numbered migrations that upgrade existing databases.
-- Local clients use a private `0600` Unix socket, and remote clients tunnel over SSH. The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
+- Local clients use a private `0600` Unix socket, and remote clients reach that socket through `sshd` (`ssh -W`). The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
 - A Nix flake with a Home Manager module, plus a headless package without the desktop app or terminal client.
 - Secrets in the config can be inline, read from a file, or read from the environment.
 
@@ -75,7 +75,7 @@ nix run .#viz
 
 One file configures everything: see [`config.example.toml`](config.example.toml). `viz server` reads `[server]`; every client reads the shared `[client]`, and `viz desktop` also reads `[desktop]`. Override the path with `--config` or `VIZ_CONFIG`.
 
-Clients default to a private Unix socket. To connect across hosts, configure an OpenSSH destination; the remote runs `viz server stdio`. Link peer environments in both directions in their server configs.
+Clients default to a private Unix socket. To connect across hosts, configure an OpenSSH destination and the remote server's socket path (`ssh` and `remote_socket`); `sshd` forwards the connection straight to that socket (`ssh -W`) with no remote shell or `viz` process, so the remote server must already be running or socket-activated. Link peer environments in both directions in their server configs.
 
 The server runs in the foreground, supports `Type=notify`, and shuts down on SIGTERM. A systemd socket activation unit can pass in one Unix listener with mode `0600`. Otherwise, the server binds and secures its socket itself. Configuration changes take effect on restart.
 

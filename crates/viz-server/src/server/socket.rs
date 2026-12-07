@@ -384,7 +384,7 @@ async fn session(
 /// How a session stopped reading requests.
 #[derive(Clone, Copy)]
 enum Shutdown {
-    /// The stream ended, so a stdio bridge may expect queued replies.
+    /// The peer half-closed its stream and may still read queued replies.
     InputClosed,
     /// The connection was cancelled or failed; no reader is waiting.
     ConnectionClosed,

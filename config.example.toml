@@ -14,10 +14,14 @@
 # $TMPDIR/viz/rpc.sock on macOS, or <state_dir>/rpc.sock).
 # socket = "/run/user/1000/viz/rpc.sock"
 
-# For SSH, use a destination or host alias from your OpenSSH config.
-# Leave socket unset when using ssh.
+# For SSH, use a destination or host alias from your OpenSSH config, and set
+# remote_socket to the server's socket path on that host (its [server] socket).
+# sshd connects straight to that socket (`ssh -W`): it runs no remote shell or
+# viz process, so the remote server must already be running (or be
+# socket-activated), and sshd must allow stream-local forwarding (the default).
+# socket names a local socket only; leave it unset when using ssh.
 # ssh = "user@workstation"
-# command = "/path/to/viz" # Optional remote viz executable, run as `<command> server stdio`. Defaults to viz.
+# remote_socket = "/run/user/1000/viz/rpc.sock"
 
 [server]
 # Local clients connect over a private 0600 Unix socket by default
@@ -35,11 +39,11 @@
 # A sole harness is the implicit default. With several, set this or select per thread.
 # default_harness = "claude"
 
-# Configure a peer on the server that delegates to it.
-# SSH peers use the same private Unix socket bridge as SSH clients.
+# Configure a peer on the server that delegates to it. Peers are reached like
+# SSH clients reach a server: ssh plus the peer server's remote_socket.
 # [server.peers.studio]
 # ssh = "user@studio"
-# command = "/path/to/viz"
+# remote_socket = "/run/user/1000/viz/rpc.sock"
 
 # Trusted ACP runners run under the server account and own their model credentials.
 # viz does not add a sandbox or interactive permission policy.

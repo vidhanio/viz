@@ -2,6 +2,7 @@
 
 use std::{
     io,
+    path::Path,
     pin::Pin,
     process::Stdio,
     task::{Context, Poll},
@@ -43,19 +44,15 @@ pub struct SshProcess {
 }
 
 impl SshStream {
-    /// Starts `ssh destination executable server stdio`.
+    /// Starts `ssh -W remote_socket destination`: `sshd` connects the SSH
+    /// channel straight to the remote server's Unix socket, with no remote
+    /// shell or process.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Ssh`] when the executable cannot be quoted or the SSH
-    /// process cannot be started.
-    pub fn spawn(destination: &str, executable: Option<&str>) -> Result<(Self, SshProcess)> {
-        let executable =
-            shlex::try_quote(executable.unwrap_or("viz")).map_err(|error| Error::Ssh {
-                message: format!("invalid remote executable: {error}"),
-                permanent: true,
-            })?;
-        let mut child = Self::command(destination, &executable)
+    /// Returns [`Error::Ssh`] when the SSH process cannot be started.
+    pub fn spawn(destination: &str, remote_socket: &Path) -> Result<(Self, SshProcess)> {
+        let mut child = Self::command(destination, remote_socket)
             .spawn()
             .map_err(|error| Error::Ssh {
                 message: format!("starting ssh for {destination}: {error}"),
@@ -88,7 +85,7 @@ impl SshStream {
     }
 
     /// Builds the non-interactive SSH command used for every remote connection.
-    fn command(destination: &str, executable: &str) -> Command {
+    fn command(destination: &str, remote_socket: &Path) -> Command {
         let mut command = Command::new("ssh");
         command.args([
             "-T",
@@ -102,11 +99,12 @@ impl SshStream {
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
+            "-W",
         ]);
+        command.arg(remote_socket).args(["--", destination]);
         #[cfg(unix)]
         command.process_group(0);
         command
-            .args(["--", destination, &format!("{executable} server stdio")])
             .env("LC_ALL", "C")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -120,9 +118,9 @@ impl SshProcess {
     /// Explains a failed handshake with the SSH exit status and stderr tail.
     ///
     /// Kills the child first so a hung SSH process cannot delay the error. A
-    /// missing remote executable (exit 127), rejected host key, or failed
-    /// authentication is marked permanent; those need the user to fix the
-    /// remote configuration rather than retry.
+    /// rejected host key, failed authentication, or refused socket forward is
+    /// marked permanent; those need the user to fix the remote configuration
+    /// rather than retry. A missing socket is not: the server may be starting.
     pub async fn failure(self, destination: &str, detail: &str) -> Error {
         let (reply, response) = oneshot::channel();
         if self.commands.send(reply).await.is_err() {
@@ -135,19 +133,15 @@ impl SshProcess {
         let diagnostic = String::from_utf8_lossy(&stderr);
         let diagnostic = diagnostic.trim();
         let lower = diagnostic.to_ascii_lowercase();
-        let permanent = status.is_some_and(|status| status.code() == Some(127))
-            || [
-                "host key verification failed",
-                "permission denied",
-                "authentication failed",
-                "command not found",
-                "remote host identification has changed",
-            ]
-            .iter()
-            .any(|text| lower.contains(text))
-            || lower
-                .lines()
-                .any(|line| line.contains("command ") && line.contains(" not found"));
+        let permanent = [
+            "host key verification failed",
+            "permission denied",
+            "authentication failed",
+            "remote host identification has changed",
+            "administratively prohibited",
+        ]
+        .iter()
+        .any(|text| lower.contains(text));
         let message = if diagnostic.is_empty() {
             status.map_or_else(
                 || format!("{destination}: {detail}"),

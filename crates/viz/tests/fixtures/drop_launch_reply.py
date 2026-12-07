@@ -1,9 +1,11 @@
-"""SSH fixture that drops one successful launch reply, then allows reconnect."""
+"""Stands in for `ssh -W <socket>`, dropping one successful launch reply, then
+allowing reconnect."""
 import json
 import os
 from pathlib import Path
 import select
 import socket
+import sys
 
 dropped = Path(os.environ["VIZ_TEST_DROPPED"])
 resume = Path(os.environ["VIZ_TEST_RESUME"])
@@ -11,7 +13,7 @@ if dropped.exists() and not resume.exists():
     raise SystemExit(1)
 
 with socket.socket(socket.AF_UNIX) as peer:
-    peer.connect(os.environ["VIZ_TEST_PEER_SOCKET"])
+    peer.connect(sys.argv[sys.argv.index("-W") + 1])
     buffer = bytearray()
     while True:
         readable, _, _ = select.select([0, peer], [], [])

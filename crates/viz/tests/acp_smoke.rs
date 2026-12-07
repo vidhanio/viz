@@ -207,6 +207,39 @@ impl Daemon {
             .spawn()
             .context("starting isolated viz server")
     }
+
+    /// Installs `script` as the `ssh` this daemon's server runs, and returns
+    /// a `PATH` that finds it first.
+    fn fake_ssh(&self, script: &str) -> Result<std::ffi::OsString> {
+        let bin = self.root.path().join("bin");
+        fs::create_dir(&bin)?;
+        let ssh = bin.join("ssh");
+        fs::write(&ssh, script)?;
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+        let path = env::var_os("PATH").context("Python 3 must be on PATH")?;
+        let paths = std::iter::once(bin).chain(env::split_paths(&path));
+        Ok(env::join_paths(paths)?)
+    }
+
+    /// Links peer `name`, reached over SSH at `remote_socket` on its host.
+    fn link_peer(&self, name: &str, remote_socket: &Path) -> Result<()> {
+        let mut config = fs::read_to_string(&self.config)?;
+        write!(
+            config,
+            "\n[server.peers.{name}]\nssh = \"fixture@peer\"\nremote_socket = {}\n",
+            toml_string(remote_socket)?
+        )?;
+        fs::write(&self.config, config)?;
+        Ok(())
+    }
+}
+
+/// The shell command that stands in for `ssh -W <socket> -- <destination>`,
+/// forwarding the script's arguments.
+fn ssh_forward() -> String {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssh_forward.py");
+    let quoted = fixture.display().to_string().replace('\'', r"'\''");
+    format!("python3 '{quoted}' \"$@\"")
 }
 
 /// A test client: one direct RPC connection for commands, plus an optional
@@ -1061,96 +1094,34 @@ async fn an_unreadable_reply_fails_the_call() -> Result<()> {
     Ok(())
 }
 
-/// Closing stdin after pipelined requests drains their replies before the
-/// stdio bridge exits.
+/// Half-closing a connection after pipelined requests, as `ssh -W` does when
+/// its input ends, still drains their replies before the server closes it.
 #[tokio::test]
-async fn stdio_bridge_drains_replies_after_stdin_eof() -> Result<()> {
+async fn a_half_closed_connection_drains_its_replies() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut command = daemon.command()?;
-        command
-            .arg("stdio")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        let mut stdin = child.stdin.take().context("stdio child has no stdin")?;
+        drop(connect(&mut server, &daemon.endpoint()).await?);
+        let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
         let requests = format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
              \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
              {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"environments.list\",\
              \"params\":{{}}}}\n"
         );
-        stdin.write_all(requests.as_bytes()).await?;
-        drop(stdin);
-        let output = child.wait_with_output().await?;
+        stream.write_all(requests.as_bytes()).await?;
+        stream.shutdown().await?;
+        let mut replies = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut replies).await?;
         ensure!(
-            output.status.success(),
-            "stdio bridge failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        ensure!(
-            stdout.contains(r#""environment":"smoke""#) && stdout.contains(r#""environments""#),
-            "stdio bridge dropped a reply: {stdout:?}"
+            replies.contains(r#""environment":"smoke""#) && replies.contains(r#""environments""#),
+            "a half-closed connection dropped a reply: {replies:?}"
         );
         Ok::<_, anyhow::Error>(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("stdio bridge test timed out")?
-}
-
-/// A clean EOF keeps serving accepted work until it answers, so a slow wait
-/// still reaches its caller.
-#[tokio::test]
-async fn stdio_bridge_finishes_accepted_work_after_stdin_eof() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-    let result = time::timeout(Duration::from_secs(15), async {
-        let driver = connect(&mut server, &daemon.endpoint()).await?;
-        let thread = driver.request(&LaunchThread::default()).await?.thread;
-        let release = daemon.root.path().join("stdio-held");
-        let started = daemon.root.path().join("stdio-held.started");
-        send(&driver, thread, &format!("hold {}", release.display())).await?;
-        while !started.exists() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let mut command = daemon.command()?;
-        command
-            .arg("stdio")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        let mut stdin = child.stdin.take().context("stdio child has no stdin")?;
-        let requests = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
-             \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"thread.wait\",\
-             \"params\":{{\"thread\":\"{thread}\",\"timeout_ms\":3000}}}}\n"
-        );
-        stdin.write_all(requests.as_bytes()).await?;
-        drop(stdin);
-        let output = child.wait_with_output().await?;
-        fs::write(&release, "")?;
-        ensure!(
-            output.status.success(),
-            "stdio bridge failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        ensure!(
-            stdout.contains(r#""timed_out":true"#),
-            "an accepted wait did not answer after EOF: {stdout:?}"
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("stdio EOF work test timed out")?
+    result.context("half-closed connection test timed out")?
 }
 
 /// A whole blob upload and a download can overlap ordinary RPCs.
@@ -1546,24 +1517,10 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
 #[tokio::test]
 async fn peer_auth_failure_is_permanent_through_the_gateway() -> Result<()> {
     let origin = Daemon::new()?;
-    let bin = origin.root.path().join("bin");
-    fs::create_dir(&bin)?;
-    let ssh = bin.join("ssh");
-    fs::write(
-        &ssh,
-        "#!/bin/sh\nprintf 'Permission denied (publickey).\\n' >&2\nexit 255\n",
-    )?;
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-    let mut config = fs::read_to_string(&origin.config)?;
-    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
-    fs::write(&origin.config, config)?;
-    let paths = std::iter::once(bin)
-        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
-        .collect::<Vec<_>>();
-    let mut server = origin
-        .command()?
-        .env("PATH", env::join_paths(paths)?)
-        .spawn()?;
+    let path =
+        origin.fake_ssh("#!/bin/sh\nprintf 'Permission denied (publickey).\\n' >&2\nexit 255\n")?;
+    origin.link_peer("peer", Path::new("/run/viz/rpc.sock"))?;
+    let mut server = origin.command()?.env("PATH", path).spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         drop(connect(&mut server, &origin.endpoint()).await?);
         let error = Client::connect(&origin.endpoint(), Some("peer"))
@@ -1588,29 +1545,14 @@ async fn peer_auth_failure_is_permanent_through_the_gateway() -> Result<()> {
     result.context("peer authentication test timed out")?
 }
 
-/// A complete but malformed pre-handshake line means the remote command is
-/// misconfigured, so it is reported as permanent instead of retried.
+/// A complete but malformed pre-handshake line means the remote socket is not
+/// a viz server, so it is reported as permanent instead of retried.
 #[tokio::test]
 async fn malformed_ssh_handshake_is_permanent() -> Result<()> {
     let origin = Daemon::new()?;
-    let bin = origin.root.path().join("bin");
-    fs::create_dir(&bin)?;
-    let ssh = bin.join("ssh");
-    fs::write(
-        &ssh,
-        "#!/bin/sh\nprintf 'not a handshake reply\\n'\nsleep 30\n",
-    )?;
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-    let mut config = fs::read_to_string(&origin.config)?;
-    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
-    fs::write(&origin.config, config)?;
-    let paths = std::iter::once(bin)
-        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
-        .collect::<Vec<_>>();
-    let mut server = origin
-        .command()?
-        .env("PATH", env::join_paths(paths)?)
-        .spawn()?;
+    let path = origin.fake_ssh("#!/bin/sh\nprintf 'not a handshake reply\\n'\nsleep 30\n")?;
+    origin.link_peer("peer", Path::new("/run/viz/rpc.sock"))?;
+    let mut server = origin.command()?.env("PATH", path).spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         let gateway = connect(&mut server, &origin.endpoint()).await?;
         let error = Client::connect(&origin.endpoint(), Some("peer"))
@@ -1642,30 +1584,13 @@ async fn malformed_ssh_handshake_is_permanent() -> Result<()> {
 async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    let bin = origin.root.path().join("bin");
-    fs::create_dir(&bin)?;
-    let ssh = bin.join("ssh");
-    fs::write(
-        &ssh,
-        "#!/bin/sh\nexec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
-    )?;
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-    let mut config = fs::read_to_string(&origin.config)?;
-    config.push_str(
-        "\n[server.peers.peer]\nssh = \"fixture@peer\"\n\
-         [server.peers.alias]\nssh = \"fixture@peer\"\n",
-    );
-    fs::write(&origin.config, config)?;
-    let paths = std::iter::once(bin)
-        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
-        .collect::<Vec<_>>();
-    let mut server = origin
-        .command()?
-        .env("PATH", env::join_paths(paths)?)
-        .env("VIZ_TEST_BINARY", env!("CARGO_BIN_EXE_viz"))
-        .env("VIZ_TEST_PEER", &peer.config)
-        .spawn()?;
+    let path = origin.fake_ssh(&format!("#!/bin/sh\nexec {}\n", ssh_forward()))?;
+    origin.link_peer("peer", &peer.socket)?;
+    origin.link_peer("alias", &peer.socket)?;
+    let mut owner = peer.spawn()?;
+    let mut server = origin.command()?.env("PATH", path).spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
+        drop(connect(&mut owner, &peer.endpoint()).await?);
         let gateway = connect(&mut server, &origin.endpoint()).await?;
         let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
         ensure!(
@@ -1723,6 +1648,7 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
     })
     .await;
     stop(&mut server).await?;
+    stop(&mut owner).await?;
     result.context("gateway catalog test timed out")?
 }
 
@@ -1732,35 +1658,26 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
 async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    let bin = origin.root.path().join("bin");
-    fs::create_dir(&bin)?;
-    let ssh = bin.join("ssh");
     // Forward the handshake and traffic through a pipeline whose left side
     // records EOF. If shutdown leaves the SSH input owned, the marker never
     // appears even though the proxied client has closed.
-    fs::write(
-        &ssh,
+    let path = origin.fake_ssh(&format!(
         "#!/bin/sh\n\
-         { while IFS= read -r line; do printf '%s\\n' \"$line\"; done; \
-           : > \"$VIZ_TEST_EOF_MARKER\"; } | \
-         exec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
-    )?;
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-    let mut config = fs::read_to_string(&origin.config)?;
-    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
-    fs::write(&origin.config, config)?;
-    let paths = std::iter::once(bin)
-        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
-        .collect::<Vec<_>>();
+         {{ while IFS= read -r line; do printf '%s\\n' \"$line\"; done; \
+           : > \"$VIZ_TEST_EOF_MARKER\"; }} | \
+         exec {}\n",
+        ssh_forward()
+    ))?;
+    origin.link_peer("peer", &peer.socket)?;
     let marker = origin.root.path().join("ssh-eof");
+    let mut owner = peer.spawn()?;
     let mut server = origin
         .command()?
-        .env("PATH", env::join_paths(paths)?)
-        .env("VIZ_TEST_BINARY", env!("CARGO_BIN_EXE_viz"))
-        .env("VIZ_TEST_PEER", &peer.config)
+        .env("PATH", path)
         .env("VIZ_TEST_EOF_MARKER", &marker)
         .spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
+        drop(connect(&mut owner, &peer.endpoint()).await?);
         let gateway = connect(&mut server, &origin.endpoint()).await?;
         let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
         ensure!(
@@ -1782,6 +1699,7 @@ async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
     })
     .await;
     stop(&mut server).await?;
+    stop(&mut owner).await?;
     result.context("SSH proxy EOF test timed out")?
 }
 
@@ -1792,29 +1710,16 @@ async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
 async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    let bin = origin.root.path().join("bin");
-    fs::create_dir(&bin)?;
-    let ssh = bin.join("ssh");
-    fs::write(
-        &ssh,
-        // The peer host is unreachable until `up` exists, as ssh reports it.
-        "#!/bin/sh\n[ -e \"$VIZ_TEST_PEER_UP\" ] || exit 255\n\
-         exec \"$VIZ_TEST_BINARY\" server --config \"$VIZ_TEST_PEER\" stdio\n",
-    )?;
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    // The peer host is unreachable until `up` exists, as ssh reports it.
+    let path = origin.fake_ssh(&format!(
+        "#!/bin/sh\n[ -e \"$VIZ_TEST_PEER_UP\" ] || exit 255\nexec {}\n",
+        ssh_forward()
+    ))?;
     let up = peer.root.path().join("up");
-    let mut config = fs::read_to_string(&origin.config)?;
-    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
-    fs::write(&origin.config, config)?;
-
-    let paths = std::iter::once(bin)
-        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
-        .collect::<Vec<_>>();
+    origin.link_peer("peer", &peer.socket)?;
     let mut server = origin
         .command()?
-        .env("PATH", env::join_paths(paths)?)
-        .env("VIZ_TEST_BINARY", env!("CARGO_BIN_EXE_viz"))
-        .env("VIZ_TEST_PEER", &peer.config)
+        .env("PATH", path)
         .env("VIZ_TEST_PEER_UP", &up)
         .spawn()?;
 
@@ -1996,23 +1901,13 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
     let resume = origin.root.path().join("resume");
     let release = peer.root.path().join("release");
     let started = peer.root.path().join("release.started");
-    let bin = origin.root.path().join("bin");
-    fs::create_dir(&bin)?;
-    let ssh = bin.join("ssh");
-    fs::write(&ssh, "#!/bin/sh\nexec python3 \"$VIZ_TEST_BRIDGE\"\n")?;
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-    let mut config = fs::read_to_string(&origin.config)?;
-    config.push_str("\n[server.peers.peer]\nssh = \"fixture@peer\"\n");
-    fs::write(&origin.config, config)?;
-    let paths = std::iter::once(bin)
-        .chain(env::split_paths(&env::var_os("PATH").unwrap()))
-        .collect::<Vec<_>>();
+    let path = origin.fake_ssh("#!/bin/sh\nexec python3 \"$VIZ_TEST_BRIDGE\" \"$@\"\n")?;
+    origin.link_peer("peer", &peer.socket)?;
     let mut owner = peer.spawn()?;
     let mut server = origin
         .command()?
-        .env("PATH", env::join_paths(paths)?)
+        .env("PATH", path)
         .env("VIZ_TEST_BRIDGE", fixture)
-        .env("VIZ_TEST_PEER_SOCKET", &peer.socket)
         .env("VIZ_TEST_DROPPED", &dropped)
         .env("VIZ_TEST_RESUME", &resume)
         .spawn()?;

@@ -55,11 +55,8 @@ enum Command {
         #[command(flatten)]
         options: ClientOptions,
     },
-    /// Run the server in the foreground, or its SSH bridge.
-    Server {
-        #[command(subcommand)]
-        command: Option<ServerCommand>,
-    },
+    /// Run the server in the foreground.
+    Server,
     /// Open the desktop app. Other arguments go to Rune's tooling, such as
     /// `--snap out.png --scene <name>`.
     #[cfg(feature = "desktop")]
@@ -117,15 +114,6 @@ enum Command {
     },
 }
 
-#[derive(Debug, Clone, Copy, Subcommand)]
-enum ServerCommand {
-    /// Start the server (the default).
-    Serve,
-    /// Bridge stdin and stdout to the server's Unix socket, for SSH clients
-    /// and peers.
-    Stdio,
-}
-
 #[derive(Debug, Default, Args)]
 struct TuiArgs {
     #[command(flatten)]
@@ -172,7 +160,7 @@ impl Setup {
             Command::Send { args, options } => {
                 self.connect(&options, async |context| args.run(context).await)
             }
-            Command::Server { command } => self.serve(command.unwrap_or(ServerCommand::Serve)),
+            Command::Server => self.serve(),
             #[cfg(feature = "desktop")]
             Command::Desktop { args } => {
                 Self::logging("viz_desktop=warn,viz_client=warn");
@@ -241,19 +229,9 @@ impl Setup {
         })
     }
 
-    fn serve(&self, command: ServerCommand) -> Result<Exit> {
-        let config = self.config.as_deref();
-        match command {
-            ServerCommand::Serve => {
-                Self::logging("viz_server=info");
-                viz_server::serve(config)?;
-            }
-            ServerCommand::Stdio => {
-                let path = viz_server::socket(config)?;
-                autostart::ensure(config, &Endpoint::Unix { path })?;
-                viz_server::stdio(config)?;
-            }
-        }
+    fn serve(&self) -> Result<Exit> {
+        Self::logging("viz_server=info");
+        viz_server::serve(self.config.as_deref())?;
         Ok(Exit::Success)
     }
 
@@ -312,11 +290,10 @@ impl Setup {
             Endpoint::Unix { path } => writeln!(out, "socket: {}", path.display())?,
             Endpoint::Ssh {
                 destination,
-                command,
+                remote_socket,
             } => {
                 writeln!(out, "ssh: {destination}")?;
-                let command = command.as_deref().unwrap_or("viz");
-                writeln!(out, "command: {command} server stdio")?;
+                writeln!(out, "remote_socket: {}", remote_socket.display())?;
             }
         }
         Ok(Exit::Success)
@@ -369,24 +346,17 @@ struct ConfigView {
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
+    remote_socket: Option<PathBuf>,
 }
 
 impl ConfigView {
     fn new(config: PathBuf, exists: bool, endpoint: &Endpoint) -> Self {
-        let (socket, ssh, command) = match endpoint {
+        let (socket, ssh, remote_socket) = match endpoint {
             Endpoint::Unix { path } => (Some(path.clone()), None, None),
             Endpoint::Ssh {
                 destination,
-                command,
-            } => (
-                None,
-                Some(destination.clone()),
-                Some(format!(
-                    "{} server stdio",
-                    command.as_deref().unwrap_or("viz")
-                )),
-            ),
+                remote_socket,
+            } => (None, Some(destination.clone()), Some(remote_socket.clone())),
         };
         Self {
             config,
@@ -394,7 +364,7 @@ impl ConfigView {
             endpoint: endpoint.to_string(),
             socket,
             ssh,
-            command,
+            remote_socket,
         }
     }
 }
