@@ -459,7 +459,7 @@ impl Workspace {
                 {
                     return Err(Error::NoRun { thread, run });
                 }
-                let waiting = super::admission::waiting_group(tx, thread).await?;
+                let waiting = super::runs::waiting_group(tx, thread).await?;
                 let cancellation = runs::cancel(tx, thread, scope).await?;
                 if let Some(group) = waiting {
                     ws.wake_quota(tx, &group).await?;
@@ -695,9 +695,9 @@ impl Workspace {
                     return Err(viz_git::Error::Busy.into());
                 }
                 delegations::release_delegations_of(tx, thread).await?;
-                let waiting = super::admission::waiting_group(tx, thread).await?;
+                let waiting = super::runs::waiting_group(tx, thread).await?;
                 let waiters = match runs::active_run_from(tx, thread).await? {
-                    Some(run) => super::admission::released(tx, run).await?,
+                    Some(run) => super::runs::released(tx, run).await?,
                     None => Vec::new(),
                 };
                 let __sqlx_arg52_0 = thread.stored();

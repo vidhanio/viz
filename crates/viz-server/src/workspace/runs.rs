@@ -1,19 +1,23 @@
-//! Durable runs: a thread's queue, its single running slot, and how runs end.
+//! Durable runs: queueing, quota admission, the single running slot, and how
+//! runs end.
 //!
 //! A run's kind says who queued it. User inputs run before the server's own
-//! runs (task results and resumes), each group in the order queued.
+//! runs (task results and resumes), each group in the order queued. A quota
+//! group admits at most its configured number of concurrent attempts; SQLite
+//! is the authority, and a refused claim records its wait on the thread row.
 
 use std::collections::HashSet;
 
 use sqlx::SqliteConnection;
 use viz_protocol::{
     Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunEnd, RunFailure, RunFailureCertainty,
-    RunFailureReason, RunId, RunState, StopScope, ThreadId, ThreadStatus, limits,
+    RunFailureReason, RunId, RunState, RunStatus, StopScope, ThreadId, ThreadStatus, limits,
 };
 
 use super::{
     Workspace,
     blobs::ExtractedMedia,
+    db::Tx,
     requests,
     sessions::persist_snapshot,
     store::{self, StoredThread},
@@ -23,14 +27,10 @@ use super::{
 use crate::{
     acp::SessionSnapshot,
     error::Error,
-    wire::{EntryId, NewEntry, Run, RunKind, RunStatus},
+    wire::{EntryId, NewEntry, Run, RunKind},
     workspace::{
         StoredId,
-        decisions::{
-            lifecycle,
-            runs::{self as decisions, Claim, Settlement},
-            titles,
-        },
+        decisions::{lifecycle, titles},
     },
 };
 
@@ -524,7 +524,7 @@ pub(super) async fn next(
         .as_ref()
         .map(|row| RunId::from_stored(&row.id))
         .transpose()?;
-    let claim = decisions::claim(active, head_id);
+    let claim = claim(active, head_id);
     let head = match head {
         None => None,
         Some(row) => {
@@ -564,7 +564,7 @@ impl Head {
         thread: ThreadId,
         staged: Option<&PreparedEntry>,
         workspace: &Workspace,
-    ) -> Result<Option<(Claimed, super::admission::Grant)>, Error> {
+    ) -> Result<Option<(Claimed, Grant)>, Error> {
         let (claim, head) = next(db, thread).await?;
         if claim != Claim::Start(self.id)
             || head.is_none()
@@ -605,7 +605,7 @@ impl Head {
         )
         .execute(&mut *db)
         .await?;
-        super::admission::clear_wait(db, thread).await?;
+        clear_wait(db, thread).await?;
         Ok(Some((
             Claimed {
                 id: self.id,
@@ -1083,7 +1083,7 @@ pub(super) async fn remove(
     .bind(thread.stored())
     .fetch_optional(&mut *db)
     .await?
-    .ok_or(decisions::NotQueued)?;
+    .ok_or(NotQueued)?;
     cancel_queued(db, &[run], "removed from queue").await?;
     prune_wait(db, thread).await?;
     if read_queue(db, thread).await?.is_empty() {
@@ -1102,8 +1102,8 @@ pub(super) async fn cancel(
     db: &mut SqliteConnection,
     thread: ThreadId,
     scope: StopScope,
-) -> Result<decisions::Cancellation, Error> {
-    let cancellation = decisions::cancel(
+) -> Result<Cancellation, Error> {
+    let cancellation = decide_cancel(
         queue(db, thread).await?,
         active_run_from(db, thread).await?,
         scope,
@@ -1141,7 +1141,7 @@ async fn prune_wait(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), E
 
 pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
     if is_working(db, thread).await? {
-        return Err(decisions::Busy.into());
+        return Err(Busy.into());
     }
     Ok(())
 }
@@ -1158,4 +1158,494 @@ pub(super) async fn has_history(
     .fetch_one(db)
     .await?
         != 0)
+}
+
+/// The group a queued run may occupy.
+pub(super) enum Grant {
+    Ungrouped,
+    Grouped(String),
+}
+
+impl Grant {
+    pub(super) fn group(&self) -> Option<&str> {
+        match self {
+            Self::Ungrouped => None,
+            Self::Grouped(group) => Some(group),
+        }
+    }
+}
+
+impl Workspace {
+    /// Resolve and record admission in the transaction that starts the run.
+    /// Only the claimant's session is decoded.
+    pub(super) async fn admit_run(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<Option<Grant>, Error> {
+        if self.quota_groups.is_empty() {
+            return Ok(Some(Grant::Ungrouped));
+        }
+        let __sqlx_arg53_0 = thread.stored();
+        let row = sqlx::query!(
+            "SELECT harness, session FROM threads WHERE id = ?1",
+            __sqlx_arg53_0,
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        let (harness, session) = (row.harness, row.session);
+        let Some(harness) = self.harnesses.get(&harness) else {
+            return Ok(Some(Grant::Ungrouped));
+        };
+        let model = store::session_model(thread, &session);
+        let group = model
+            .as_deref()
+            .or(harness.model.as_deref())
+            .and_then(|model| harness.quota_models.get(model))
+            .or(harness.quota_group.as_ref());
+        let Some(group) = group else {
+            return Ok(Some(Grant::Ungrouped));
+        };
+        if self.quota_has_room(db, group).await?
+            && next_waiter(db, group)
+                .await?
+                .is_none_or(|first| first == thread)
+        {
+            return Ok(Some(Grant::Grouped(group.clone())));
+        }
+        let __sqlx_arg54_0 = thread.stored();
+        let __sqlx_arg54_1 = group;
+        sqlx::query!(
+            "UPDATE threads
+             SET capacity_position = (
+                 SELECT COALESCE(MAX(capacity_position), 0) + 1
+                 FROM threads WHERE capacity_group = ?2
+             ), capacity_group = ?2
+             WHERE id = ?1 AND capacity_group IS NOT ?2",
+            __sqlx_arg54_0,
+            __sqlx_arg54_1,
+        )
+        .execute(&mut *db)
+        .await?;
+        Ok(None)
+    }
+
+    /// Passes available capacity to the oldest remaining waiter after commit.
+    pub(super) async fn wake_quota(&self, tx: &mut Tx<'_>, group: &str) -> Result<(), Error> {
+        if self.quota_groups.contains_key(group)
+            && self.quota_has_room(tx, group).await?
+            && let Some(next) = next_waiter(tx, group).await?
+        {
+            let supervisor = self.supervisor.clone();
+            tx.after(move || super::worker::wake(&supervisor, next));
+        }
+        Ok(())
+    }
+
+    async fn quota_has_room(&self, db: &mut SqliteConnection, group: &str) -> Result<bool, Error> {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runs WHERE quota_group = ?1 AND status = 'running'",
+        )
+        .bind(group)
+        .fetch_one(db)
+        .await?;
+        Ok(active < self.quota_groups[group])
+    }
+}
+
+async fn next_waiter(db: &mut SqliteConnection, group: &str) -> Result<Option<ThreadId>, Error> {
+    let id: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT id FROM threads WHERE capacity_group = ?1
+         ORDER BY capacity_position LIMIT 1",
+    )
+    .bind(group)
+    .fetch_optional(db)
+    .await?;
+    match id {
+        Some(id) => Ok(Some(ThreadId::from_stored(&id)?)),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn waiting_group(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<Option<String>, Error> {
+    Ok(
+        sqlx::query_scalar("SELECT capacity_group FROM threads WHERE id = ?1")
+            .bind(thread.stored())
+            .fetch_optional(db)
+            .await?
+            .flatten(),
+    )
+}
+
+/// The current waiters to wake after a slot release commits.
+pub(super) async fn released(
+    db: &mut SqliteConnection,
+    run: RunId,
+) -> Result<Vec<ThreadId>, Error> {
+    let ids: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT t.id FROM runs AS r JOIN threads AS t ON t.capacity_group = r.quota_group
+         WHERE r.id = ?1",
+    )
+    .bind(run.stored())
+    .fetch_all(db)
+    .await?;
+    ids.iter().map(|id| ThreadId::from_stored(id)).collect()
+}
+
+/// Ends a thread's wait after it started or lost its pending queue.
+pub(super) async fn clear_wait(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
+    let __sqlx_arg55_0 = thread.stored();
+    sqlx::query!(
+        "UPDATE threads SET capacity_group = NULL, capacity_position = NULL
+         WHERE id = ?1 AND capacity_group IS NOT NULL",
+        __sqlx_arg55_0,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// What an idle worker does with its thread's runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Claim {
+    Nothing,
+    /// Take the queue's head.
+    Start(RunId),
+    /// End a run no worker is on: settling it failed. It holds the slot until
+    /// then.
+    Orphan(RunId),
+}
+
+/// Decide for a worker that is on no run itself.
+#[must_use]
+pub(super) const fn claim(active: Option<RunId>, next: Option<RunId>) -> Claim {
+    match (active, next) {
+        (Some(run), _) => Claim::Orphan(run),
+        (None, Some(run)) => Claim::Start(run),
+        (None, None) => Claim::Nothing,
+    }
+}
+
+/// What stopping a thread, or one of its runs, does.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Cancellation {
+    /// Queued inputs to cancel where they are.
+    pub(super) queued: Vec<RunId>,
+    /// The running run, for its worker to stop.
+    pub(super) active: Option<RunId>,
+}
+
+/// What a stop of `scope` cancels: the running run, and queued runs only
+/// when named or when stopping everything.
+#[must_use]
+pub(super) fn decide_cancel(
+    mut queued: Vec<RunId>,
+    active: Option<RunId>,
+    scope: StopScope,
+) -> Cancellation {
+    match scope {
+        StopScope::Turn => queued.clear(),
+        StopScope::Run { run } => queued.retain(|&queued| queued == run),
+        StopScope::All => {}
+    }
+    Cancellation {
+        queued,
+        active: active.filter(|&active| match scope {
+            StopScope::Run { run } => run == active,
+            StopScope::Turn | StopScope::All => true,
+        }),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the thread is working; stop it first")]
+pub(crate) struct Busy;
+
+/// The input already started, ended, or is not a user's queued input.
+#[derive(Debug, thiserror::Error)]
+#[error("input is no longer queued")]
+pub(crate) struct NotQueued;
+
+/// A terminal status is required wherever the shell persists a run end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl From<EndStatus> for RunStatus {
+    fn from(status: EndStatus) -> Self {
+        match status {
+            EndStatus::Completed => Self::Completed,
+            EndStatus::Failed => Self::Failed,
+            EndStatus::Cancelled => Self::Cancelled,
+            EndStatus::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+/// How the harness ended a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TurnEnd {
+    pub(super) answer: String,
+    pub(super) stop: Stop,
+    /// The harness's name for the reason; a continuation has none.
+    pub(super) reason: Option<viz_protocol::StopReason>,
+    pub(super) usage: Option<viz_protocol::TurnUsage>,
+}
+
+/// What the harness's stop reason means for the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stop {
+    Finished,
+    Cancelled,
+    Refused,
+}
+
+/// Why the shell may have ended the turn itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Signals {
+    /// A steering input was waiting.
+    pub(super) steered: bool,
+}
+
+/// A failed turn: the human-readable detail and the harness's structured
+/// reason and certainty.
+pub(super) struct RunError {
+    pub(super) message: String,
+    pub(super) failure: RunFailure,
+}
+
+/// Settle a run at the end of its turn. The shell's own reasons win over
+/// whatever the harness made of them, except that a turn which finished before
+/// steering reached it counts as finished. A user stop is not a signal: it is
+/// durable state read inside the settlement transaction, so a stop and a turn
+/// end cannot both be missed.
+#[must_use]
+pub(super) fn decide_settle(signals: Signals, turn: Result<TurnEnd, RunError>) -> Settlement {
+    let TurnEnd {
+        answer,
+        stop,
+        reason,
+        usage,
+    } = match turn {
+        Ok(end) => end,
+        Err(failure) => return Settlement::failed(failure.message, failure.failure),
+    };
+    let (status, error) = match stop {
+        Stop::Cancelled if signals.steered => {
+            let mut settlement = Settlement::stopped(
+                EndStatus::Cancelled,
+                viz_protocol::StopReason::Steered,
+                None,
+            );
+            settlement.end.usage = usage;
+            settlement.end.answer = Some(answer).filter(|answer| !answer.is_empty());
+            return settlement;
+        }
+        Stop::Finished => (EndStatus::Completed, None),
+        Stop::Cancelled => (EndStatus::Cancelled, None),
+        Stop::Refused => {
+            let mut settlement = Settlement::failed(
+                "ACP runner refused the prompt".into(),
+                RunFailure {
+                    reason: RunFailureReason::Refused,
+                    certainty: RunFailureCertainty::Completed,
+                    retry_at: None,
+                },
+            );
+            settlement.end.stop_reason = reason;
+            settlement.end.answer = Some(answer);
+            settlement.end.usage = usage;
+            return settlement;
+        }
+    };
+    Settlement {
+        status,
+        end: RunEnd {
+            stop_reason: reason,
+            answer: Some(answer),
+            error,
+            failure: None,
+            usage,
+        },
+        late_outcome: None,
+    }
+}
+
+/// A terminal state and the corresponding transcript entry.
+#[derive(Debug, Clone)]
+pub(super) struct Settlement {
+    pub(super) status: EndStatus,
+    pub(super) end: RunEnd,
+    /// The harness outcome that lost to a stop, kept as evidence. It is not
+    /// the run's outcome: the run was stopped, not answered.
+    pub(super) late_outcome: Option<RunEnd>,
+}
+
+impl Settlement {
+    /// Recover an in-flight run without resending the prompt.
+    #[must_use]
+    pub(super) fn interrupted() -> Self {
+        Self {
+            status: EndStatus::Interrupted,
+            end: RunEnd {
+                stop_reason: Some(viz_protocol::StopReason::Interrupted),
+                error: Some(
+                    "server was interrupted during the ACP turn; the prompt was not resent".into(),
+                ),
+                failure: Some(RunFailure {
+                    reason: RunFailureReason::HarnessLost,
+                    certainty: RunFailureCertainty::PossiblyExecuted,
+                    retry_at: None,
+                }),
+                answer: None,
+                usage: None,
+            },
+            late_outcome: None,
+        }
+    }
+
+    /// A turn that completed outside viz, with its answer.
+    #[must_use]
+    pub(super) const fn imported(answer: String) -> Self {
+        Self {
+            status: EndStatus::Completed,
+            end: RunEnd {
+                stop_reason: Some(viz_protocol::StopReason::EndTurn),
+                error: None,
+                failure: None,
+                answer: Some(answer),
+                usage: None,
+            },
+            late_outcome: None,
+        }
+    }
+
+    /// End a run whose settlement could not be stored in time.
+    #[must_use]
+    pub(super) fn orphaned() -> Self {
+        Self::failed(
+            "the run's outcome could not be stored".into(),
+            RunFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+            },
+        )
+    }
+
+    const fn failed(error: String, failure: RunFailure) -> Self {
+        Self {
+            status: EndStatus::Failed,
+            end: RunEnd {
+                stop_reason: Some(viz_protocol::StopReason::Error),
+                error: Some(error),
+                failure: Some(failure),
+                answer: None,
+                usage: None,
+            },
+            late_outcome: None,
+        }
+    }
+
+    /// End a running run whose settlement failed after its end entry could
+    /// not be written.
+    #[must_use]
+    pub(super) const fn unrecorded(error: String) -> Self {
+        Self::failed(
+            error,
+            RunFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+            },
+        )
+    }
+
+    /// End a run because a stop committed before its settlement, retaining
+    /// the harness outcome that arrived too late as evidence.
+    #[must_use]
+    pub(super) fn stopped_by_user(late_outcome: Option<RunEnd>) -> Self {
+        Self {
+            late_outcome,
+            ..Self::stopped(
+                EndStatus::Cancelled,
+                viz_protocol::StopReason::Cancelled,
+                None,
+            )
+        }
+    }
+
+    fn stopped(status: EndStatus, reason: viz_protocol::StopReason, error: Option<&str>) -> Self {
+        Self {
+            status,
+            end: RunEnd {
+                stop_reason: Some(reason),
+                error: error.map(str::to_owned),
+                failure: None,
+                answer: None,
+                usage: None,
+            },
+            late_outcome: None,
+        }
+    }
+}
+
+/// Queued and running runs are the two unsettled states.
+#[must_use]
+pub(super) const fn is_open(status: RunStatus) -> bool {
+    match status {
+        RunStatus::Queued | RunStatus::Running => true,
+        RunStatus::Completed
+        | RunStatus::Failed
+        | RunStatus::Cancelled
+        | RunStatus::Interrupted => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_preserves_the_harness_answer_usage_and_stop_reason() {
+        let usage = viz_protocol::TurnUsage {
+            context: None,
+            cost: None,
+            tokens: None,
+        };
+        let settlement = decide_settle(
+            Signals { steered: false },
+            Ok(TurnEnd {
+                answer: "I can't help with that.".into(),
+                stop: Stop::Refused,
+                reason: Some(viz_protocol::StopReason::Refusal),
+                usage: Some(usage.clone()),
+            }),
+        );
+
+        assert_eq!(settlement.status, EndStatus::Failed);
+        assert_eq!(
+            settlement.end.stop_reason,
+            Some(viz_protocol::StopReason::Refusal)
+        );
+        assert_eq!(
+            settlement.end.answer.as_deref(),
+            Some("I can't help with that.")
+        );
+        assert_eq!(settlement.end.usage, Some(usage));
+        let failure = settlement
+            .end
+            .failure
+            .as_ref()
+            .expect("a refusal has a structured failure");
+        assert_eq!(failure.reason, RunFailureReason::Refused);
+        assert_eq!(failure.certainty, RunFailureCertainty::Completed);
+    }
 }

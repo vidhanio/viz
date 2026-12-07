@@ -17,7 +17,7 @@ use viz_acp::{ClientRequest, TerminalAccess};
 use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
 
 use super::{
-    Workspace, admission, git,
+    Workspace, git,
     git::Placement,
     requests::Replies,
     runs,
@@ -28,7 +28,7 @@ use super::{
 use crate::{
     acp::Housekeeping,
     error::Error,
-    workspace::decisions::runs::{Claim, Settlement},
+    workspace::runs::{Claim, Settlement},
 };
 
 pub(super) enum ThreadMsg {
@@ -504,7 +504,7 @@ impl Workspace {
                 .write(async move |tx| {
                     if runs::status(tx, thread, run).await? == Some(RunStatus::Running) {
                         runs::settle_simple(tx, thread, run, Settlement::orphaned(), false).await?;
-                        let waiters = admission::released(tx, run).await?;
+                        let waiters = runs::released(tx, run).await?;
                         tx.after(move || {
                             ws.settled(thread);
                             for waiter in waiters {
@@ -578,10 +578,10 @@ impl Workspace {
                 if lifetime.is_cancelled() {
                     return Ok(None);
                 }
-                let previous_group = admission::waiting_group(tx, thread).await?;
+                let previous_group = runs::waiting_group(tx, thread).await?;
                 let started = head.start(tx, thread, staged.as_ref(), &ws).await?;
                 if let Some(group) = previous_group
-                    && admission::waiting_group(tx, thread).await?.as_ref() != Some(&group)
+                    && runs::waiting_group(tx, thread).await?.as_ref() != Some(&group)
                 {
                     ws.wake_quota(tx, &group).await?;
                 }

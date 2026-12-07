@@ -1,7 +1,6 @@
 //! A local environment's ACP threads, durable run queue, project metadata, and
 //! transcript.
 
-mod admission;
 mod blobs;
 pub(crate) mod db;
 pub(crate) mod decisions;
@@ -462,7 +461,7 @@ impl Workspace {
                     let done = match requested {
                         Some(_) => run
                             .as_ref()
-                            .is_none_or(|run| !decisions::runs::is_open(run.state.status())),
+                            .is_none_or(|run| !runs::is_open(run.state.status())),
                         None => !runs::is_working(db, thread).await?,
                     };
                     Ok((run, done))

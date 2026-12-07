@@ -8,9 +8,9 @@ use std::sync::Arc;
 use viz_protocol::ThreadId;
 
 use super::{
-    Workspace, admission, blobs,
+    Workspace, blobs,
     db::Tx,
-    runs::{self, Claimed},
+    runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
     sessions::{Bound, SessionSlot, persist_snapshot},
     store::{Handoff, StoredThread},
     transcript,
@@ -24,10 +24,7 @@ use crate::{
     },
     error::Error,
     wire::{NewEntry, RunId, RunStatus},
-    workspace::decisions::{
-        handoff::{self, Reason},
-        runs::{self as decisions, RunError, Settlement, Signals, Stop, TurnEnd},
-    },
+    workspace::decisions::handoff::{self, Reason},
 };
 
 impl Workspace {
@@ -136,7 +133,7 @@ impl Workspace {
             }
             return Ok(());
         }
-        let settlement = decisions::settle(
+        let settlement = runs::decide_settle(
             Signals {
                 steered: turn.steer.is_cancelled(),
             },
@@ -186,7 +183,7 @@ impl Workspace {
                     false
                 };
                 let waiters = if current {
-                    admission::released(tx, run).await?
+                    runs::released(tx, run).await?
                 } else {
                     Vec::new()
                 };
@@ -235,7 +232,7 @@ impl Workspace {
                 }
                 let watched = tx.is_watched(thread);
                 runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched).await?;
-                let waiters = admission::released(tx, run).await?;
+                let waiters = runs::released(tx, run).await?;
                 announce(tx, waiters);
                 Ok(())
             })
@@ -246,7 +243,7 @@ impl Workspace {
                 .db
                 .write(async move |tx| {
                     runs::mark_unsettled(tx, run, &message).await?;
-                    let waiters = admission::released(tx, run).await?;
+                    let waiters = runs::released(tx, run).await?;
                     fallback(tx, waiters);
                     Ok(())
                 })
@@ -439,7 +436,7 @@ mod tests {
         rpc::{CallCtx, Principal},
         wire::RunStatus,
         workspace::{
-            decisions::runs::{Stop, TurnEnd},
+            runs::{Stop, TurnEnd},
             store,
         },
     };
@@ -680,7 +677,7 @@ mod tests {
     }
 
     fn finished() -> Settlement {
-        decisions::settle(
+        runs::decide_settle(
             Signals { steered: false },
             Ok(TurnEnd {
                 answer: "the answer".to_owned(),
@@ -881,7 +878,7 @@ mod tests {
             certainty: RunFailureCertainty::PossiblyExecuted,
             retry_at: Some(1_800_000_000_000),
         };
-        let natural = decisions::settle(
+        let natural = runs::decide_settle(
             Signals { steered: false },
             Err(RunError {
                 message: "the harness hit its rate limit".to_owned(),

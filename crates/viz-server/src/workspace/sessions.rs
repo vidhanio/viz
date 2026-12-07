@@ -30,8 +30,8 @@ use crate::{
     wire::NewEntry,
     workspace::{
         StoredId,
-        decisions::runs::Settlement,
         decisions::{lifecycle::on_run_end, options::Labels, titles},
+        runs::Settlement,
     },
 };
 

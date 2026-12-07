@@ -137,7 +137,7 @@ handlers! {
                 .db
                 .write(async move |tx| {
                     store::require_thread(tx, thread).await?;
-                    let waiting = super::admission::waiting_group(tx, thread).await?;
+                    let waiting = super::runs::waiting_group(tx, thread).await?;
                     let removed = runs::remove(tx, thread, run).await?;
                     if let Some(group) = waiting {
                         ws.wake_quota(tx, &group).await?;
