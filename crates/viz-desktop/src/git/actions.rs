@@ -267,6 +267,10 @@ impl Desktop {
         }
         self.model.git.watch = None;
         self.model.git.status = None;
+        // The session keeps the previous checkout watch installed when the
+        // replacement is not found. The UI has abandoned that checkout, so
+        // release it explicitly instead of leaking a subscription.
+        self.session().unwatch_git();
         if let Some(tx) = tx {
             self.show_toast(
                 tx,
