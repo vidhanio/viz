@@ -94,26 +94,56 @@ impl Workspace {
             }
         }
         cmd_args.extend(["--all-targets", "--no-deps", "--", "-D", "warnings"]);
-        self.run_step("clippy", "cargo", &cmd_args, extra_env)
+        if !self.run_step("clippy", "cargo", &cmd_args, extra_env) {
+            return false;
+        }
+        // The headless build compiles `viz` without the desktop and TUI
+        // features, so its feature-gated code only shows up here.
+        if packages.is_empty() || packages.iter().any(|package| package == "viz") {
+            return self.run_step(
+                "headless clippy",
+                "cargo",
+                &[
+                    "clippy",
+                    "--locked",
+                    "-p",
+                    "viz",
+                    "--no-default-features",
+                    "--all-targets",
+                    "--no-deps",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                extra_env,
+            );
+        }
+        true
     }
 
+    /// Checks library targets across the workspace and the two binary-only
+    /// crates, `viz` and `xtask`, which `--lib` skips.
     fn run_unused_deps(&self, extra_env: &[(&str, &str)]) -> bool {
-        self.run_step(
-            "unused crate dependencies",
-            "cargo",
-            &[
-                "clippy",
-                "--workspace",
-                "--lib",
-                "--no-deps",
-                "--",
-                "-D",
-                "unused_crate_dependencies",
-                "-A",
-                "unfulfilled_lint_expectations",
-            ],
-            extra_env,
-        )
+        let lint = [
+            "--no-deps",
+            "--",
+            "-D",
+            "unused_crate_dependencies",
+            "-A",
+            "unfulfilled_lint_expectations",
+        ];
+        let targets: [&[&str]; 2] = [
+            &["clippy", "--workspace", "--lib"],
+            &["clippy", "-p", "viz", "-p", "xtask", "--bins"],
+        ];
+        for target in targets {
+            let mut args = target.to_vec();
+            args.extend(lint);
+            if !self.run_step("unused crate dependencies", "cargo", &args, extra_env) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Recreates the disposable database the `sqlx` macros inspect.
@@ -286,6 +316,7 @@ fn main() -> ExitCode {
 
 const fn usage() -> &'static str {
     "Usage: cargo xtask verify [-p <crate> ...] [--smoke]\n\n\
-     Runs treefmt, unified workspace Clippy, unused_crate_dependencies,\n\
-     architectural invariant tests (tests/arch.rs), and crate tests."
+     Runs treefmt, unified workspace Clippy, headless `viz` Clippy,\n\
+     unused_crate_dependencies for libraries and binaries, architectural\n\
+     invariant tests (tests/arch.rs), and crate tests."
 }

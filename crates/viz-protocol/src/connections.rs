@@ -257,7 +257,7 @@ pub enum DeliveryCancelled {
     Accepted { launched: crate::Launched },
 }
 
-/// `thread.cancelChild`: stop a delegated child and its descendants.
+/// `thread.cancel_child`: stop a delegated child and its descendants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelChild {
@@ -306,7 +306,7 @@ pub struct ReadChild {
     pub run: Option<RunId>,
 }
 
-/// `thread.childQuestion`: the question a task's child is waiting on, wherever
+/// `thread.child_question`: the question a task's child is waiting on, wherever
 /// it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadChildQuestion {
@@ -315,14 +315,14 @@ pub struct ReadChildQuestion {
     pub run: Option<RunId>,
 }
 
-/// `thread.childQuestion` result.
+/// `thread.child_question` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildQuestion {
     /// The child's pending question, if it has one.
     pub question: Option<crate::RunRequest>,
 }
 
-/// `thread.answerChild`: answer a task's child, as the thread that delegated
+/// `thread.answer_child`: answer a task's child, as the thread that delegated
 /// it. The answer is attributed to `parent`, and refused unless `parent`
 /// delegated `thread`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -439,9 +439,9 @@ impl App {
                 state,
             } if Some(request) == self.watch_id && Some(thread) == self.thread => {
                 let state = *state;
-                let ingested =
-                    self.transcript
-                        .baseline(state.page, state.state.live.as_ref(), state.resumed);
+                let ingested = self
+                    .transcript
+                    .baseline(state.page, state.state.live.as_ref());
                 self.set_state(state.state);
                 self.apply_ingested(ingested);
                 draft::load_draft(self, thread);
@@ -457,7 +457,7 @@ impl App {
                 }
                 ThreadChange::State(state) => self.set_state(*state),
                 ThreadChange::Live(delta) => self.transcript.live(delta),
-                ThreadChange::Reset | ThreadChange::Cursor => {}
+                ThreadChange::Reset => {}
             },
             Change::Git {
                 request,

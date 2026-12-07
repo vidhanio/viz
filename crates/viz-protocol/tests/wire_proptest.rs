@@ -48,8 +48,39 @@ fn assert_snake_case_keys(value: &Value, skip_map_keys: &[&str]) {
     }
 }
 
+/// Collects every wire method name from [`viz_protocol::with_methods`].
+macro_rules! method_names {
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
+        [$($name),*]
+    };
+}
+
+#[test]
+fn rpc_method_names_are_snake_case() {
+    for name in viz_protocol::with_methods!(method_names) {
+        assert!(
+            name.split('.').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            }),
+            "RPC method `{name}` is not dot-separated snake_case"
+        );
+    }
+}
+
 fn arb_thread_id() -> impl Strategy<Value = ThreadId> {
     any::<u128>().prop_map(ThreadId::from_u128)
+}
+
+/// A thread ID whose hex form has at least one `a`–`f` nibble, so
+/// uppercasing it changes the text.
+fn arb_lettered_thread_id() -> impl Strategy<Value = ThreadId> {
+    (any::<u128>(), 0..32_u32, 0xa..=0xf_u128).prop_map(|(bits, nibble, letter)| {
+        let shift = nibble * 4;
+        ThreadId::from_u128((bits & !(0xf << shift)) | (letter << shift))
+    })
 }
 
 fn arb_run_id() -> impl Strategy<Value = RunId> {
@@ -306,7 +337,7 @@ proptest! {
     #[test]
     fn rejects_malformed_prefixed_ids(
         raw in "[A-Za-z0-9_ -]{0,48}",
-        thread in arb_thread_id(),
+        thread in arb_lettered_thread_id(),
     ) {
         // Wrong prefix: a valid run_ string never parses as ThreadId or DraftId.
         let run_str = RunId::from_uuid(thread.as_uuid()).to_string();

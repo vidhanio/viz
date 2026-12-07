@@ -171,7 +171,7 @@ impl Desktop {
                         ThreadPage {
                             entries: &state.page.entries,
                             before: state.page.before,
-                            reset: !state.resumed,
+                            reset: true,
                         },
                         tx.as_deref_mut(),
                     );
@@ -188,7 +188,7 @@ impl Desktop {
                     return;
                 }
                 let hot = match change {
-                    ThreadChange::Reset | ThreadChange::Cursor => false,
+                    ThreadChange::Reset => false,
                     ThreadChange::State(state) => {
                         self.apply_thread_state(thread, *state, false, tx.as_deref_mut());
                         false
@@ -770,7 +770,6 @@ mod tests {
 
     fn snapshot() -> Box<ThreadSnapshot> {
         Box::new(ThreadSnapshot {
-            resumed: false,
             page: EntryPage {
                 entries: Vec::new(),
                 before: None,

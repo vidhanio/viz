@@ -1,10 +1,10 @@
 //! Deterministic barrier simulations for critical concurrency interleavings.
 //!
-//! Each scenario drives a real [`Workspace`] and SQLite database using
-//! `tokio::sync::Barrier` synchronization (no timing sleeps) and asserts exact
-//! observable outcomes: prompt content, execution count, readable bytes,
-//! retained draft text, terminal outcomes, FIFO quota order, and replica
-//! equality with a fresh snapshot.
+//! Each scenario drives a real [`Workspace`] and SQLite database, ordering the
+//! race with barriers and reservation gates rather than timing sleeps, and
+//! asserts exact observable outcomes: prompts the harness actually received,
+//! readable bytes, retained draft text, terminal outcomes, and the order a
+//! restarted supervisor admits quota-limited runs.
 
 #![expect(
     clippy::too_many_lines,
@@ -12,51 +12,58 @@
 )]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use tokio::sync::{Barrier, broadcast};
+use tokio::sync::Barrier;
 use viz_protocol::{
     CancelDelivery, DeleteDraft, DeliveryCancelled, Draft, DraftId, DraftTarget, DraftWritten,
     IdempotencyKey, LaunchThread, Launched, OptionChange, OptionValue, Prompt, RunId, RunStatus,
     SaveDraft, SendInput, StopScope, StopThread, ThreadId, WorkspaceChange,
 };
 
-use super::{
-    Change, StoredId, Workspace, blobs,
-    broadcast::BROADCAST_CAPACITY,
-    capacity::{Capacity, Decision},
-    reconcile, runs, threads,
-    transcript::PreparedEntry,
-};
+use super::{StoredId, Workspace, blobs, reconcile, reservations::Gated, runs, threads};
 use crate::{
     config::{Config, HarnessConfig},
     rpc::{CallCtx, Principal},
 };
 
+/// The file, under the simulation's directory, where the echo fixture logs
+/// every prompt it receives.
+const PROMPT_LOG: &str = "prompts.jsonl";
+
+/// How long a simulation waits for the real harness to finish its runs.
+const RUN_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct Sim {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     config: Config,
     ws: Arc<Workspace>,
 }
 
 impl Sim {
     async fn open() -> Self {
-        Self::open_with_quota(BTreeMap::new(), BTreeMap::new()).await
+        Self::open_with(|_| BTreeMap::new(), BTreeMap::new()).await
     }
 
-    async fn open_with_quota(
-        harnesses: BTreeMap<String, HarnessConfig>,
+    /// A simulation whose default harness is the real echo fixture.
+    async fn echo(quota_groups: BTreeMap<String, i64>) -> Self {
+        Self::open_with(Self::echo_harness, quota_groups).await
+    }
+
+    async fn open_with(
+        harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>,
         quota_groups: BTreeMap<String, i64>,
     ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = dir.path().join("state");
         let cwd = dir.path().join("cwd");
         fs::create_dir_all(&cwd).expect("cwd");
+        let harnesses = harnesses(dir.path());
         let default_harness = harnesses.keys().next().cloned();
         let config = Config {
             environment: "test".to_owned(),
@@ -69,27 +76,105 @@ impl Sim {
             quota_groups,
         };
         let (ws, _supervisor) = Workspace::open(&config).await.expect("open workspace");
-        Self {
-            _dir: dir,
-            config,
-            ws,
+        Self { dir, config, ws }
+    }
+
+    /// Shuts the workspace down and opens it again from its database, as a
+    /// server restart does. The returned supervisor runs once passed to
+    /// [`Workspace::resume`], so recovered rows stay still until then.
+    async fn restart(self) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let Self { dir, config, ws } = self;
+        ws.shutdown().await;
+        drop(ws);
+        let (ws, supervisor) = Workspace::open(&config).await.expect("reopen workspace");
+        (Self { dir, config, ws }, supervisor)
+    }
+
+    /// The real echo fixture as harness `echo`, logging each prompt it
+    /// receives under `dir`. Both of its models count against quota group
+    /// `gpu`.
+    fn echo_harness(dir: &Path) -> BTreeMap<String, HarnessConfig> {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz/tests/fixtures/echo_acp.py");
+        let log = serde_json::from_value(serde_json::Value::String(
+            dir.join(PROMPT_LOG).to_string_lossy().into_owned(),
+        ))
+        .expect("an inline secret");
+        let quota_models = ["echo", "deep"]
+            .into_iter()
+            .map(|model| (model.to_owned(), "gpu".to_owned()))
+            .collect();
+        BTreeMap::from([(
+            "echo".to_owned(),
+            HarnessConfig {
+                name: Some("Echo".to_owned()),
+                command: "python3".to_owned(),
+                args: vec![fixture.to_string_lossy().into_owned()],
+                env: BTreeMap::from([("ECHO_ACP_PROMPT_LOG".to_owned(), log)]),
+                model: Some("echo".to_owned()),
+                effort: None,
+                quota_group: None,
+                quota_models,
+            },
+        )])
+    }
+
+    /// Every prompt the harness has received, in order.
+    fn executed(&self) -> Vec<String> {
+        match fs::read_to_string(self.dir.path().join(PROMPT_LOG)) {
+            Ok(log) => log
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("a logged prompt"))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("reading the prompt log: {error}"),
         }
     }
 
-    async fn restart(self) -> Self {
-        let Self {
-            _dir: dir,
-            config,
-            ws,
-        } = self;
-        ws.shutdown().await;
-        drop(ws);
-        let (ws, _supervisor) = Workspace::open(&config).await.expect("reopen workspace");
-        Self {
-            _dir: dir,
-            config,
-            ws,
-        }
+    /// Waits for `thread` to go idle under the real supervisor.
+    async fn settle(&self, thread: ThreadId) {
+        let waited = self
+            .ws
+            .wait_run(thread, None, RUN_TIMEOUT)
+            .await
+            .expect("wait for the thread");
+        assert!(!waited.timed_out, "thread {thread} did not settle");
+    }
+
+    /// Runs one pass of the production collector.
+    fn collect(&self) -> tokio::task::JoinHandle<Result<(), crate::error::Error>> {
+        let ws = Arc::clone(&self.ws);
+        tokio::spawn(async move {
+            reconcile::Collection {
+                dir: &ws.dir,
+                scratch: &ws.scratch,
+                blobs: &ws.blobs,
+                db: &ws.db,
+                reservations: &ws.reservations,
+            }
+            .run()
+            .await
+        })
+    }
+
+    /// A scratch directory old enough for the collector to sweep.
+    fn stale_scratch(&self, name: &str) -> PathBuf {
+        let dir = self.ws.scratch.join(name);
+        fs::create_dir_all(&dir).expect("create stale scratch");
+        age_file(&dir);
+        dir
+    }
+
+    /// Registers `dir` as a project named `name`.
+    fn adopt(
+        &self,
+        dir: &Path,
+        name: &str,
+    ) -> tokio::task::JoinHandle<Result<crate::wire::Project, crate::error::Error>> {
+        let ws = Arc::clone(&self.ws);
+        let path = dir.to_string_lossy().into_owned();
+        let name = name.to_owned();
+        tokio::spawn(async move { ws.create_project(&path, Some(name)).await })
     }
 
     async fn seed_thread(&self, harness: &str, session: threads::SavedSession) -> ThreadId {
@@ -177,27 +262,6 @@ impl Sim {
             .expect("read prompt");
         super::from_json(&raw).expect("decode prompt")
     }
-
-    async fn claim_head(&self, thread: ThreadId) -> runs::Claimed {
-        let (_, head) = self
-            .ws
-            .db
-            .read(async move |db| runs::next(db, thread).await)
-            .await
-            .expect("next");
-        let head = head.expect("head exists");
-        let staged = head
-            .start_entry()
-            .map(PreparedEntry::inline)
-            .transpose()
-            .expect("stage start");
-        self.ws
-            .db
-            .write(async move |tx| head.start(tx, thread, staged.as_ref()).await)
-            .await
-            .expect("claim write")
-            .expect("claimed head")
-    }
 }
 
 fn age_file(path: &Path) {
@@ -207,31 +271,12 @@ fn age_file(path: &Path) {
         .expect("age path");
 }
 
-fn echo_harness() -> BTreeMap<String, HarnessConfig> {
-    let mut quota_models = BTreeMap::new();
-    quota_models.insert("m1".to_owned(), "gpu".to_owned());
-    let mut harnesses = BTreeMap::new();
-    harnesses.insert(
-        "echo".to_owned(),
-        HarnessConfig {
-            name: Some("Echo".to_owned()),
-            command: "echo".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            model: Some("m1".to_owned()),
-            effort: None,
-            quota_group: None,
-            quota_models,
-        },
-    );
-    harnesses
-}
-
 /// 1. Duplicate merged steering delivery before and after claim replays the
-/// exact merged run, never appends twice, and refuses key reuse with new text.
+/// exact merged run, the harness executes it exactly once, and key reuse with
+/// new text is refused.
 #[tokio::test]
 async fn merged_steering_delivery_before_and_after_claim() {
-    let sim = Sim::open().await;
+    let sim = Sim::echo(BTreeMap::new()).await;
     let thread = sim
         .seed_thread("echo", threads::SavedSession::default())
         .await;
@@ -250,7 +295,7 @@ async fn merged_steering_delivery_before_and_after_claim() {
         prompt: Some(Prompt::new("part two")),
         request_id: Some(key_b.clone()),
     };
-    let run_a = sim.ws.send(&ctx, send_a).await.expect("send A").run;
+    let run_a = sim.ws.send(&ctx, send_a.clone()).await.expect("send A").run;
     let run_b = sim.ws.send(&ctx, send_b.clone()).await.expect("send B").run;
     assert_eq!(run_a, run_b);
 
@@ -278,7 +323,8 @@ async fn merged_steering_delivery_before_and_after_claim() {
     );
     assert_eq!(sim.run_prompt(run_a).await.text, "part one\n\npart two");
 
-    // Settle active run and claim the merged steering run once.
+    // Settle the active run, then restart so the real supervisor claims and
+    // executes the merged run.
     sim.ws
         .db
         .write(async move |tx| {
@@ -293,11 +339,20 @@ async fn merged_steering_delivery_before_and_after_claim() {
         })
         .await
         .expect("finish active");
-    let claimed = sim.claim_head(thread).await;
-    assert_eq!(claimed.id, run_a);
-    assert_eq!(claimed.prompt.text, "part one\n\npart two");
+    let (sim, supervisor) = sim.restart().await;
+    sim.ws.resume(supervisor);
+    let finished = sim
+        .ws
+        .wait_run(thread, Some(run_a), RUN_TIMEOUT)
+        .await
+        .expect("wait for the merged run");
+    assert!(!finished.timed_out, "the merged run did not finish");
+    assert_eq!(
+        finished.run.map(|run| run.state.status()),
+        Some(RunStatus::Completed)
+    );
 
-    // Replay both keys AFTER claim: still returns run_a, zero extra runs.
+    // Replay both keys after the claim: still run A, and nothing executes.
     let after_b = sim
         .ws
         .send(&ctx, send_b)
@@ -306,18 +361,13 @@ async fn merged_steering_delivery_before_and_after_claim() {
     assert_eq!(after_b.run, run_a);
     let after_a = sim
         .ws
-        .send(
-            &ctx,
-            SendInput {
-                thread,
-                prompt: Some(Prompt::new("part one")),
-                request_id: Some(key_a),
-            },
-        )
+        .send(&ctx, send_a)
         .await
         .expect("replay A after claim");
     assert_eq!(after_a.run, run_a);
-    assert_eq!(sim.run_count(thread).await, 2, "execution count stays 1");
+    sim.settle(thread).await;
+    assert_eq!(sim.run_count(thread).await, 2);
+    assert_eq!(sim.executed(), ["part one\n\npart two"]);
 
     // Reusing key B with different content is refused.
     let mismatch = sim
@@ -522,8 +572,10 @@ async fn first_ever_stop_creates_visible_thread_draft() {
     sim.ws.shutdown().await;
 }
 
-/// 4. Blob GC racing same-digest `PutBlob` and scratch GC racing project root
-/// adoption both synchronize via reservations without data loss.
+/// 4. The production collector, paused at the gate right after it reserves a
+/// path, races a same-digest `PutBlob` and both orders of a project adopting
+/// a stale scratch directory: no bytes are lost and no project points at a
+/// deleted directory.
 #[tokio::test]
 async fn gc_races_same_digest_put_and_scratch_project_adoption() {
     let sim = Sim::open().await;
@@ -553,37 +605,22 @@ async fn gc_races_same_digest_put_and_scratch_project_adoption() {
         .expect("age row");
     age_file(&path);
 
-    // Hold the digest reservation as GC does; synchronize put_blob via Barrier.
-    let gc_guard = sim
-        .ws
-        .reservations
-        .try_acquire(path.clone())
-        .await
-        .expect("gc acquires digest");
-    let entered = Arc::new(Barrier::new(2));
+    // The collector owns the digest; the same-digest upload queues behind it,
+    // and publishes only after the collector's delete and unlink.
+    let mut gate = sim.ws.reservations.gate(path.clone());
+    let collector = sim.collect();
+    assert_eq!(gate.next().await, Gated::Granted);
     let putter = {
         let ws = Arc::clone(&sim.ws);
         let bytes = payload.clone();
-        let entered = Arc::clone(&entered);
         tokio::spawn(async move {
-            entered.wait().await;
             ws.put_blob("note.txt".to_owned(), "text/plain".to_owned(), bytes)
                 .await
         })
     };
-    entered.wait().await;
-    // Simulate GC deleting the aged row & unlinking while holding the guard.
-    sim.ws
-        .db
-        .write(async move |tx| {
-            sqlx::query("DELETE FROM blobs").execute(&mut **tx).await?;
-            Ok(())
-        })
-        .await
-        .expect("gc delete");
-    fs::remove_file(&path).expect("gc unlink");
-    drop(gc_guard);
-
+    assert_eq!(gate.next().await, Gated::Queued);
+    gate.open();
+    collector.await.expect("join gc").expect("gc pass");
     let republished = putter.await.expect("join put").expect("republish succeeds");
     assert_eq!(republished.reference.blob.as_str(), digest);
     let read_back = sim
@@ -593,75 +630,65 @@ async fn gc_races_same_digest_put_and_scratch_project_adoption() {
         .expect("readable after GC race");
     assert_eq!(read_back, payload);
 
-    // Start branch watcher so create_project observes checkout head.
+    // Branch watching settles a new project's checkout head.
     sim.ws.jobs.spawn(Arc::clone(&sim.ws).watch_branches());
-    // Scratch GC racing project root adoption on a stale scratch directory.
-    let stale_scratch = sim.ws.scratch.join("adopted-root");
-    fs::create_dir_all(&stale_scratch).expect("create stale scratch");
-    age_file(&stale_scratch);
-    let race = Arc::new(Barrier::new(2));
-    let gc_task = {
-        let ws = Arc::clone(&sim.ws);
-        let race = Arc::clone(&race);
-        tokio::spawn(async move {
-            race.wait().await;
-            reconcile::Collection {
-                dir: &ws.dir,
-                scratch: &ws.scratch,
-                blobs: &ws.blobs,
-                db: &ws.db,
-                reservations: &ws.reservations,
-            }
-            .run()
-            .await
-        })
-    };
-    let adopt_path = stale_scratch.to_string_lossy().into_owned();
-    race.wait().await;
-    let adopted = sim
-        .ws
-        .create_project(&adopt_path, Some("Adopted".to_owned()))
-        .await;
-    gc_task.await.expect("join gc").expect("gc pass");
 
-    // Either adoption won before GC (directory + project intact) or GC removed
-    // it cleanly before adoption validated existence — never a registered
-    // project pointing at a deleted directory!
-    if let Ok(project) = adopted {
-        assert!(
-            Path::new(&project.path).is_dir(),
-            "registered project lost its directory"
-        );
-        sim.ws.reconcile_periodic().await;
-        assert!(
-            Path::new(&project.path).is_dir(),
-            "subsequent GC removed adopted project root"
-        );
-        let stored = sim
-            .ws
-            .read_project(&project.path)
-            .await
-            .expect("project row");
-        assert_eq!(stored.name, "Adopted");
-    } else {
-        assert!(!stale_scratch.exists());
-    }
+    // The collector reserves a stale scratch directory first: the adoption
+    // queues behind it and then finds the directory swept.
+    let swept = sim.stale_scratch("swept-root");
+    let mut gate = sim.ws.reservations.gate(swept.clone());
+    let collector = sim.collect();
+    assert_eq!(gate.next().await, Gated::Granted);
+    let adoption = sim.adopt(&swept, "Swept");
+    assert_eq!(gate.next().await, Gated::Queued);
+    gate.open();
+    collector.await.expect("join gc").expect("gc pass");
+    adoption
+        .await
+        .expect("join adoption")
+        .expect_err("adopting a swept directory fails");
+    assert!(
+        !swept.exists(),
+        "the unreferenced scratch directory survived"
+    );
+    let projects = sim.ws.list_projects().await.expect("list projects");
+    assert!(projects.projects.is_empty(), "a project lost its directory");
+
+    // The adoption reserves the directory first: the collector skips it, and
+    // once the project commits its reference keeps the directory.
+    let adopted = sim.stale_scratch("adopted-root");
+    let mut gate = sim.ws.reservations.gate(adopted.clone());
+    let adoption = sim.adopt(&adopted, "Adopted");
+    assert_eq!(gate.next().await, Gated::Granted);
+    sim.collect().await.expect("join gc").expect("gc pass");
+    assert!(adopted.is_dir(), "a reserved scratch directory was swept");
+    gate.open();
+    let project = adoption
+        .await
+        .expect("join adoption")
+        .expect("adoption succeeds");
+    sim.collect().await.expect("join gc").expect("gc pass");
+    assert!(
+        adopted.is_dir(),
+        "collection removed an adopted project root"
+    );
+    assert_eq!(project.name, "Adopted");
+    assert_eq!(Path::new(&project.path), adopted);
     sim.ws.shutdown().await;
 }
 
 /// 5. Clean restart settles crashed runs, preserves pending configuration, and
-/// seeds quota FIFO lines in strict queued-run order before any worker runs.
+/// the restarted supervisor admits quota-limited runs in strict queued-run
+/// order, as the harness observes them.
 #[tokio::test]
 async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
-    let mut quota_groups = BTreeMap::new();
-    quota_groups.insert("gpu".to_owned(), 1);
-    let sim = Sim::open_with_quota(echo_harness(), quota_groups).await;
+    let sim = Sim::echo(BTreeMap::from([("gpu".to_owned(), 1)])).await;
 
     let pending_cfg = threads::Configuration {
         id: uuid::Uuid::now_v7(),
         changes: vec![OptionChange {
             option: "model".to_owned(),
-            value: OptionValue::Select("m1".to_owned()),
+            value: OptionValue::Select("deep".to_owned()),
         }],
     };
     let thread_a = sim
@@ -688,7 +715,7 @@ async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
     let _run_c = sim.seed_run(thread_c, "queued", "second").await;
     let _run_d = sim.seed_run(thread_d, "queued", "third").await;
 
-    let sim = sim.restart().await;
+    let (sim, supervisor) = sim.restart().await;
 
     // 1. Crashed run settled as Interrupted (releases quota slot).
     let crashed_status = sim
@@ -708,9 +735,8 @@ async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
         .expect("pending configs");
     assert_eq!(pending, vec![(thread_a, pending_cfg.id)]);
 
-    // 3. Queued threads restored in strict FIFO order: older queued runs
-    // [B, C, D] precede the recovery continuation queued for interrupted A,
-    // and Capacity enforces that exact order without jumping ahead.
+    // 3. The queue restored in strict FIFO order: older queued runs [B, C, D]
+    // precede the recovery continuation queued for interrupted A.
     let queued = sim
         .ws
         .db
@@ -719,33 +745,25 @@ async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
         .expect("queued threads");
     assert_eq!(queued, vec![thread_b, thread_c, thread_d, thread_a]);
 
-    let (mut capacity, _waits) = Capacity::new(BTreeMap::from([("gpu".to_owned(), 1)]));
-    for thread in &queued {
-        capacity.enqueue(*thread, "gpu".to_owned());
+    // 4. The restarted supervisor, holding one `gpu` slot, runs them in that
+    // order; A's continuation runs only after its configuration applies.
+    sim.ws.resume(supervisor);
+    for thread in [thread_a, thread_b, thread_c, thread_d] {
+        sim.settle(thread).await;
     }
-    assert_eq!(
-        capacity.admit(thread_a, Some("gpu".to_owned())),
-        Decision::StillQueued
+    let executed = sim.executed();
+    assert_eq!(executed.len(), 4, "every queued run executed once");
+    assert_eq!(executed[..3], ["first", "second", "third"]);
+    let pending = sim
+        .ws
+        .db
+        .read(async |db| threads::pending_configurations(db).await)
+        .await
+        .expect("pending configs");
+    assert!(
+        pending.is_empty(),
+        "the pending configuration never applied"
     );
-    assert_eq!(
-        capacity.admit(thread_d, Some("gpu".to_owned())),
-        Decision::StillQueued
-    );
-    assert_eq!(
-        capacity.admit(thread_c, Some("gpu".to_owned())),
-        Decision::StillQueued
-    );
-    let mut order = Vec::new();
-    for expected in [thread_b, thread_c, thread_d, thread_a] {
-        assert_eq!(
-            capacity.admit(expected, Some("gpu".to_owned())),
-            Decision::Admitted
-        );
-        capacity.confirm(expected);
-        order.push(expected);
-        capacity.release(expected);
-    }
-    assert_eq!(order, vec![thread_b, thread_c, thread_d, thread_a]);
     sim.ws.shutdown().await;
 }
 
@@ -753,7 +771,7 @@ async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
 /// cancel after accepted delivery returns that exact delivery and stops it.
 #[tokio::test]
 async fn late_remote_delivery_after_cancel_is_fenced() {
-    let sim = Sim::open_with_quota(echo_harness(), BTreeMap::new()).await;
+    let sim = Sim::echo(BTreeMap::new()).await;
     let peer = CallCtx::peer(Principal::Peer(Arc::from("origin")));
     let parent = ThreadId::new();
 
@@ -862,130 +880,4 @@ async fn late_remote_delivery_after_cancel_is_fenced() {
         Some(RunStatus::Cancelled)
     );
     sim.ws.shutdown().await;
-}
-
-/// 7. Broadcast lag during baseline paging forces a resync whose folded
-/// replica matches a fresh snapshot identically.
-#[tokio::test]
-async fn broadcast_lag_during_baseline_paging_resyncs_to_fresh_replica() {
-    let sim = Sim::open().await;
-    let initial = sim
-        .seed_thread("echo", threads::SavedSession::default())
-        .await;
-    let mut baseline = sim.ws.snapshot().await.expect("initial baseline");
-    assert!(baseline.changes.iter().any(
-        |change| matches!(change, WorkspaceChange::ThreadUpsert { thread } if thread.id == initial)
-    ));
-
-    // Pause baseline paging at a barrier while > BROADCAST_CAPACITY commits
-    // overflow the pinned broadcast receiver.
-    let barrier = Arc::new(Barrier::new(2));
-    let burst_ws = Arc::clone(&sim.ws);
-    let burst_barrier = Arc::clone(&barrier);
-    let writer = tokio::spawn(async move {
-        let mut created = Vec::new();
-        for index in 0..(BROADCAST_CAPACITY + 24) {
-            let thread = ThreadId::new();
-            let title = format!("burst-{index}");
-            let cwd = burst_ws.cwd.to_string_lossy().into_owned();
-            let session = super::json(&threads::SavedSession::default()).expect("session");
-            burst_ws
-                .db
-                .write(async move |tx| {
-                    let id = thread.stored();
-                    let now = super::now();
-                    sqlx::query!(
-                        "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, session)
-                         VALUES (?1, ?2, 1, 'echo', ?3, ?4, ?5)",
-                        id,
-                        title,
-                        cwd,
-                        now,
-                        session,
-                    )
-                    .execute(&mut **tx)
-                    .await?;
-                    Ok(())
-                })
-                .await
-                .expect("insert burst thread");
-            created.push(thread);
-        }
-        burst_barrier.wait().await;
-        created
-    });
-    barrier.wait().await;
-    let created = writer.await.expect("join burst");
-
-    // Receiver deterministically observes Lagged.
-    let lagged = loop {
-        match baseline.updates.recv().await {
-            Err(broadcast::error::RecvError::Lagged(skipped)) => break skipped,
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Closed) => panic!("broadcast closed unexpectedly"),
-        }
-    };
-    assert!(lagged > 0);
-
-    // Discard partial baseline, take a fresh baseline, apply one post-resync
-    // live delta, and verify exact replica equality with a fresh snapshot.
-    let mut resynced = sim.ws.snapshot().await.expect("resync baseline");
-    let mut replica_threads = collect_threads(resynced.changes);
-
-    let post_thread = sim
-        .seed_thread("echo", threads::SavedSession::default())
-        .await;
-    while let Ok(change) = resynced.updates.try_recv() {
-        apply_committed_change(&mut replica_threads, resynced.seq, change);
-    }
-
-    let fresh = sim.ws.snapshot().await.expect("fresh snapshot");
-    let fresh_threads = collect_threads(fresh.changes);
-
-    assert_eq!(replica_threads, fresh_threads);
-    let expected_ids: BTreeSet<ThreadId> =
-        created.into_iter().chain([initial, post_thread]).collect();
-    let actual_ids: BTreeSet<ThreadId> = replica_threads.keys().copied().collect();
-    assert_eq!(actual_ids, expected_ids);
-    sim.ws.shutdown().await;
-}
-
-fn collect_threads(changes: Vec<WorkspaceChange>) -> BTreeMap<ThreadId, String> {
-    let mut threads = BTreeMap::new();
-    for change in changes {
-        apply_workspace_change(&mut threads, change);
-    }
-    threads
-}
-
-fn apply_committed_change(threads: &mut BTreeMap<ThreadId, String>, base_seq: u64, change: Change) {
-    let Change::Committed(records) = change else {
-        return;
-    };
-    for record in records
-        .iter()
-        .filter(|rec| rec.seq > base_seq && rec.thread.is_none())
-    {
-        let change: WorkspaceChange =
-            serde_json::from_str(record.change.get()).expect("decode workspace change");
-        apply_workspace_change(threads, change);
-    }
-}
-
-fn apply_workspace_change(threads: &mut BTreeMap<ThreadId, String>, change: WorkspaceChange) {
-    match change {
-        WorkspaceChange::ThreadUpsert { thread } => {
-            threads.insert(thread.id, thread.title);
-        }
-        WorkspaceChange::ThreadRemoved { thread } => {
-            threads.remove(&thread);
-        }
-        WorkspaceChange::ProjectUpsert { .. }
-        | WorkspaceChange::ProjectRemoved { .. }
-        | WorkspaceChange::ChildUpsert { .. }
-        | WorkspaceChange::ChildRemoved { .. }
-        | WorkspaceChange::DraftSummaryUpsert { .. }
-        | WorkspaceChange::DraftRemoved { .. }
-        | WorkspaceChange::Resync => {}
-    }
 }

@@ -611,6 +611,78 @@ impl SlowSession {
     }
 }
 
+/// A Unix socket in front of the daemon whose first connection holds its
+/// request for a continuation page of the workspace baseline until released,
+/// so commits can overflow the baseline's pinned subscription between two
+/// real pages.
+struct PageHold {
+    endpoint: Endpoint,
+    held: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+type Hold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+impl PageHold {
+    fn start(listen: PathBuf, upstream: PathBuf) -> Result<Self> {
+        let listener = tokio::net::UnixListener::bind(&listen)?;
+        let (notify_held, held) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut first_connection = Some((notify_held, wait_for_release));
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(Self::forward(
+                    client,
+                    upstream.clone(),
+                    first_connection.take(),
+                ));
+            }
+        });
+        Ok(Self {
+            endpoint: Endpoint::Unix { path: listen },
+            held,
+            release,
+        })
+    }
+
+    /// Copies one connection both ways, pausing at the first continuation
+    /// page request when this connection carries the hold.
+    async fn forward(
+        client: tokio::net::UnixStream,
+        upstream: PathBuf,
+        mut hold: Option<Hold>,
+    ) -> Result<()> {
+        let server = tokio::net::UnixStream::connect(&upstream).await?;
+        let (client_read, mut client_write) = client.into_split();
+        let (mut server_read, mut server_write) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut server_read, &mut client_write).await });
+        let mut requests = BufReader::new(client_read);
+        let mut line = Vec::new();
+        while requests.read_until(b'\n', &mut line).await? > 0 {
+            if let Some((held, release)) = hold.take_if(|_| Self::requests_next_page(&line)) {
+                ensure!(
+                    held.send(()).is_ok(),
+                    "the test stopped waiting for the page"
+                );
+                release.await?;
+            }
+            server_write.write_all(&line).await?;
+            line.clear();
+        }
+        server_write.shutdown().await?;
+        Ok(())
+    }
+
+    fn requests_next_page(line: &[u8]) -> bool {
+        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|request| {
+            request["method"] == "workspace.watch" && request["params"]["next"] == true
+        })
+    }
+}
+
 /// Retries until the daemon accepts connections, failing if it exits first.
 async fn connect(server: &mut Child, endpoint: &Endpoint) -> Result<TestClient> {
     loop {
@@ -2006,7 +2078,7 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
         let waited = daemon.cli_status(&["agent", "wait", &task]).await?;
         ensure!(
             waited.status.code() == Some(EXIT_QUESTION)
-                && String::from_utf8_lossy(&waited.stderr).contains("Which colour?"),
+                && String::from_utf8_lossy(&waited.stderr).contains("Which color?"),
             "wait did not stop on the question: {waited:?}"
         );
         let shown = daemon
@@ -2032,7 +2104,7 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
             .await?;
         let result = daemon.cli(&["agent", "wait", &task]).await?;
         ensure!(
-            result.trim() == "echo: colour teal",
+            result.trim() == "echo: color teal",
             "the child did not get the answer: {result:?}"
         );
         Ok(())
@@ -2158,6 +2230,22 @@ async fn the_cli_drives_a_thread_with_keys_and_outcomes() -> Result<()> {
             waited["outcome"] == "completed" && waited["answer"] == "echo: hello",
             "the run did not complete: {waited}"
         );
+        // A run that does not exist, or that belongs to another thread, is not
+        // found rather than an idle thread.
+        let (_, other) = daemon
+            .cli_json(&["thread", "new", "--json", "other"])
+            .await?;
+        let other = other["thread"].as_str().context("no thread")?.to_owned();
+        let unknown = RunId::new().to_string();
+        for (target, missing) in [(&thread, &unknown), (&other, &run)] {
+            let (code, waited) = daemon
+                .cli_json(&["thread", "wait", "--json", target, "--run", missing])
+                .await?;
+            ensure!(
+                code == Some(EXIT_NOT_FOUND) && waited["outcome"] == "not_found",
+                "a missing run was not reported: {code:?} {waited}"
+            );
+        }
         manage_a_thread_through_the_cli(&daemon, &thread).await
     })
     .await;
@@ -2217,7 +2305,7 @@ async fn a_thread_wait_reports_questions_and_timeouts() -> Result<()> {
             .cli_json(&["thread", "wait", "--json", &thread])
             .await?;
         ensure!(
-            code == Some(EXIT_QUESTION) && asked["message"] == "Which colour?",
+            code == Some(EXIT_QUESTION) && asked["message"] == "Which color?",
             "the wait did not stop on the question: {asked}"
         );
         let request = asked["request"].as_str().context("no request ID")?;
@@ -2230,7 +2318,7 @@ async fn a_thread_wait_reports_questions_and_timeouts() -> Result<()> {
             .cli(&["thread", "answer", &thread, "--request", request, "teal"])
             .await?;
         let answered = daemon.cli(&["thread", "wait", &thread]).await?;
-        ensure!(answered.trim() == "echo: colour teal", "{answered:?}");
+        ensure!(answered.trim() == "echo: color teal", "{answered:?}");
         let release = daemon.root.path().join("release");
         let hold = format!("hold {}", release.display());
         daemon.cli(&["thread", "send", &thread, &hold]).await?;
@@ -2595,11 +2683,11 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
             .execute(&mut db)
             .await?;
         }
-        let answer = |colour: &str| AnswerRequest {
+        let answer = |color: &str| AnswerRequest {
             thread,
             request,
             answer: RequestAnswer::Accept {
-                fields: BTreeMap::from([("colour".into(), FormValue::Text(colour.into()))]),
+                fields: BTreeMap::from([("color".into(), FormValue::Text(color.into()))]),
             },
             on_behalf_of: None,
         };
@@ -2634,7 +2722,7 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
         }
         fs::write(release, "")?;
         ensure!(
-            wait_answer(&client, thread, run).await? == "echo: colour blue",
+            wait_answer(&client, thread, run).await? == "echo: color blue",
             "the harness should receive only the committed answer"
         );
         Ok(())
@@ -2661,7 +2749,7 @@ async fn an_answer_commits_while_the_harness_is_busy() -> Result<()> {
                 thread,
                 request: state.requests[0].id,
                 answer: RequestAnswer::Accept {
-                    fields: BTreeMap::from([("colour".into(), FormValue::Text("teal".into()))]),
+                    fields: BTreeMap::from([("color".into(), FormValue::Text("teal".into()))]),
                 },
                 on_behalf_of: None,
             })
@@ -2671,7 +2759,7 @@ async fn an_answer_commits_while_the_harness_is_busy() -> Result<()> {
             viz_client::protocol::RequestState::Answered { .. }
         ));
         fs::write(ready, "")?;
-        ensure!(wait_answer(&client, thread, run).await? == "echo: colour teal");
+        ensure!(wait_answer(&client, thread, run).await? == "echo: color teal");
         Ok(())
     })
     .await;
@@ -4347,10 +4435,6 @@ async fn a_reconnected_thread_matches_fresh_history_after_a_multipage_outage() -
             .and_then(|session| session.thread.clone())
             .context("the session lost its reconnected thread baseline")?;
         ensure!(
-            !reconnected.state.resumed,
-            "reconnecting used a replay instead of a full snapshot"
-        );
-        ensure!(
             reconnected.state.page.before.is_some(),
             "the reconnect baseline was not bounded; it returned full history"
         );
@@ -4564,6 +4648,77 @@ impl Editor {
     }
 }
 
+/// A rename's optimistic edit clears as soon as the revision its
+/// acknowledgment names arrives, even when the rename is the last write and
+/// its final record belongs to the watched thread rather than the workspace.
+#[tokio::test]
+async fn an_acknowledged_rename_clears_without_later_writes() -> Result<()> {
+    use viz_client::{Ticket, protocol::ThreadSummary, workspace::WorkspaceReplica};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(10), async {
+        let mut client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client
+            .request(&LaunchThread {
+                title: Some("Named".into()),
+                ..LaunchThread::default()
+            })
+            .await?
+            .thread;
+        // A finished turn leaves the thread with no background writes that
+        // could advance the revision on the rename's behalf.
+        complete(&client, thread, "settle").await?;
+        client.watch_thread(thread).await?;
+        let baseline = client.watch_workspace().await?;
+        let mut replica = WorkspaceReplica::from_snapshot(baseline.seq, baseline.state);
+        let current = replica
+            .summary(thread)
+            .context("the baseline lacks the thread")?
+            .clone();
+
+        // Clearing the title hands naming back to the prompt, with no
+        // follow-up write to the harness. The optimistic title differs from
+        // the one the server derives, so the summary shows which one the
+        // replica holds.
+        let ticket = Ticket::default().next();
+        replica.hold_thread_edit(
+            ticket,
+            ThreadSummary {
+                title: "Optimistic".into(),
+                ..current
+            },
+        );
+        let reply = client
+            .live_client()?
+            .request_revisioned(&UpdateThread {
+                thread,
+                title: Patch::Clear,
+                project: Patch::Keep,
+            })
+            .await?;
+        replica.acknowledge_thread_edit(ticket, reply.rev);
+        while replica.rev() < reply.rev {
+            let change = client.recv().await.context("the session ended")?;
+            if let Change::Workspace { seq, changes } = change {
+                replica.apply_batch(seq, changes);
+            }
+        }
+        let title = &replica
+            .summary(thread)
+            .context("the thread vanished")?
+            .title;
+        ensure!(
+            title == "settle",
+            "the acknowledged rename stayed pending as {title:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("rename acknowledgment test timed out")?
+}
+
 /// Two editors of one draft see each other's saves; an editor holding
 /// unsaved text keeps it; a reopened editor loads the last save.
 #[tokio::test]
@@ -4726,6 +4881,111 @@ async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines()
     })
     .await
     .context("thread notification overflow test timed out")??;
+    stop(&mut server).await
+}
+
+/// A workspace baseline whose pinned subscription overflows between two real
+/// pages makes the production session reconnect, and the replica it settles
+/// on equals a fresh one, revision included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_baseline_overflowing_between_pages_reconnects_to_a_fresh_replica() -> Result<()> {
+    use viz_client::protocol::{Draft, DraftId, DraftTarget, DraftWritten, SaveDraft};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(40), async {
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
+        for index in 0..34 {
+            let path = daemon.root.path().join(format!("project-{index}"));
+            fs::create_dir(&path)?;
+            writer
+                .request(&CreateProject {
+                    path: path.to_str().context("non-UTF-8 fixture path")?.to_owned(),
+                    name: Some(format!("{index}{}", "P".repeat(90_000))),
+                })
+                .await?;
+        }
+
+        let PageHold {
+            endpoint,
+            held,
+            release,
+        } = PageHold::start(
+            daemon.root.path().join("paging.sock"),
+            daemon.socket.clone(),
+        )?;
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let _session = SessionHandle::start(Ok(endpoint), None, move |event| {
+            if events.send(event).is_err() {
+                eprintln!("a session event arrived after the test stopped reading");
+            }
+        });
+
+        held.await
+            .context("the session never asked for a second baseline page")?;
+        let draft = DraftId::new();
+        let mut revision = None;
+        for updated_at in 1..=300 {
+            let saved = writer
+                .request(&SaveDraft {
+                    draft: Draft {
+                        id: draft,
+                        target: DraftTarget::Launch(Box::default()),
+                        prompt: Prompt::new(format!("draft {updated_at}")),
+                        updated_at,
+                    },
+                    expected_revision: revision,
+                })
+                .await?;
+            let DraftWritten::Saved { revision: saved } = saved else {
+                bail!("an uncontended draft save conflicted");
+            };
+            revision = Some(saved);
+        }
+        ensure!(release.send(()).is_ok(), "the paging proxy stopped");
+
+        let mut overflowed = false;
+        let resumed = loop {
+            match received
+                .recv()
+                .await
+                .context("the session ended before reconnecting")?
+            {
+                SessionEvent::Disconnected { was_connected, .. } => {
+                    ensure!(!was_connected, "the overflowed baseline was published");
+                    overflowed = true;
+                }
+                SessionEvent::Connected { workspace, .. } => break workspace,
+                SessionEvent::Fatal(detail) => bail!("the session failed: {detail}"),
+                SessionEvent::Endpoint(_)
+                | SessionEvent::Change { .. }
+                | SessionEvent::WatchThreadFailed { .. }
+                | SessionEvent::WatchGitFailed { .. } => {}
+            }
+        };
+        ensure!(
+            overflowed,
+            "the session published a baseline that overflowed"
+        );
+
+        let mut fresh = TestClient::connect(&daemon.endpoint(), None).await?;
+        let fresh = fresh.watch_workspace().await?;
+        ensure!(
+            resumed == fresh,
+            "the reconnected replica differs from a fresh baseline"
+        );
+        ensure!(
+            resumed
+                .state
+                .draft_summaries
+                .iter()
+                .any(|summary| summary.id == draft && summary.updated_at == 300),
+            "the reconnected replica lost the last draft save"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("baseline overflow test timed out")??;
     stop(&mut server).await
 }
 

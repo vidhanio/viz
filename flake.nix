@@ -127,6 +127,16 @@
             cargoExtraArgs = "--locked --workspace";
           };
           headlessArtifacts = craneLib.buildDepsOnly (headlessArgs // { doCheck = false; });
+
+          # The `sqlx` query macros check against a live SQLite database built
+          # from the migrations at `database`.
+          sqlxDatabase = database: ''
+            export DATABASE_URL="sqlite:${database}"
+            rm -f "${database}"*
+            sqlx database create
+            sqlx migrate run --source crates/viz-server/migrations
+          '';
+          sqlxPreBuild = sqlxDatabase "$TMPDIR/sqlx-build.sqlite3";
           desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });
           workspaceArtifacts = craneLib.buildDepsOnly (workspaceArgs // { doCheck = false; });
 
@@ -149,12 +159,7 @@
                   pkgs.installShellFiles
                   pkgs.sqlx-cli
                 ];
-                preBuild = ''
-                  export DATABASE_URL="sqlite:$TMPDIR/sqlx-build.sqlite3"
-                  rm -f "$TMPDIR/sqlx-build.sqlite3"*
-                  sqlx database create
-                  sqlx migrate run --source crates/viz-server/migrations
-                '';
+                preBuild = sqlxPreBuild;
                 # Each registration calls back into `viz` at completion time, so
                 # ids come live from the server.
                 postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
@@ -215,18 +220,16 @@
                   craneLib.clippy
                   pkgs.sqlx-cli
                 ];
-                preBuild = ''
-                  export DATABASE_URL="sqlite:$TMPDIR/sqlx-build.sqlite3"
-                  rm -f "$TMPDIR/sqlx-build.sqlite3"*
-                  sqlx database create
-                  sqlx migrate run --source crates/viz-server/migrations
-                '';
+                preBuild = sqlxPreBuild;
                 # Match `cargo xtask verify`: unified workspace Clippy with
-                # `[workspace.lints]` and root `clippy.toml`, plus unused crate
-                # dependency verification.
+                # `[workspace.lints]` and root `clippy.toml`, headless `viz`
+                # Clippy, and unused crate dependencies for library targets and
+                # the binary-only `viz` and `xtask`.
                 buildPhaseCargoCommand = ''
                   cargoWithProfile clippy --locked --workspace --all-targets --no-deps -- --deny warnings
+                  cargoWithProfile clippy --locked -p viz --no-default-features --all-targets --no-deps -- --deny warnings
                   cargoWithProfile clippy --locked --workspace --lib --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
+                  cargoWithProfile clippy --locked -p viz -p xtask --bins --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
                 '';
               }
             );
@@ -256,12 +259,9 @@
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
             shellHook = ''
-              export DATABASE_URL="sqlite:$PWD/target/sqlx-check.sqlite3"
               mkdir -p target
-              rm -f "$PWD/target/sqlx-check.sqlite3"*
-              sqlx database create
-              sqlx migrate run --source crates/viz-server/migrations
-            '';
+            ''
+            + sqlxDatabase "$PWD/target/sqlx-check.sqlite3";
           };
 
           treefmt = {

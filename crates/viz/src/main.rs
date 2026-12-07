@@ -156,7 +156,10 @@ fn main() -> ExitCode {
 impl Setup {
     fn run(&self, command: Command) -> Result<Exit> {
         match command {
+            #[cfg(feature = "tui")]
             Command::Tui(args) => self.tui(args),
+            #[cfg(not(feature = "tui"))]
+            Command::Tui(_) => Err(Error::NoTui),
             Command::Send { args, options } => {
                 self.connect(&options, async |context| args.run(context).await)
             }
@@ -233,11 +236,6 @@ impl Setup {
         Self::logging("viz_server=info");
         viz_server::serve(self.config.as_deref())?;
         Ok(Exit::Success)
-    }
-
-    #[cfg(not(feature = "tui"))]
-    fn tui(&self, _args: TuiArgs) -> Result<Exit> {
-        Err(Error::NoTui)
     }
 
     #[cfg(feature = "tui")]

@@ -41,9 +41,6 @@ pub struct Delta<T> {
 pub struct ThreadSnapshot {
     pub page: EntryPage,
     pub state: ThreadState,
-    /// The page contains upserts for the previously loaded window.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub resumed: bool,
 }
 
 /// Changes to the thread view and runtime. Entries are committed before the
@@ -55,8 +52,6 @@ pub enum ThreadChange {
     Reset,
     State(Box<ThreadState>),
     Live(LiveDelta),
-    /// Advances an idle watch past a commit affecting another scope.
-    Cursor,
 }
 
 /// Subscribe to the workspace directory.

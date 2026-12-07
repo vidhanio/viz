@@ -76,28 +76,15 @@ impl Transcript {
         self.notes.push(Note { after, lines });
     }
 
-    pub fn baseline(
-        &mut self,
-        page: EntryPage,
-        live: Option<&LiveTurn>,
-        resumed: bool,
-    ) -> Ingested {
-        if !resumed {
-            self.core = ClientTranscript::default();
-            self.requested_hydrates.clear();
-            self.history = History::Unknown;
-            self.older.clear();
-        }
+    /// Replaces the transcript with a fresh thread baseline.
+    pub fn baseline(&mut self, page: EntryPage, live: Option<&LiveTurn>) -> Ingested {
+        self.core = ClientTranscript::default();
+        self.requested_hydrates.clear();
+        self.older.clear();
         let mut ingested = self.append(page.entries);
         self.core.sync_acp(live);
-        match self.history {
-            History::Unknown => {
-                self.history = page.before.map_or(History::Complete, History::Loading);
-                ingested.older = page.before;
-            }
-            History::Loading(cursor) => ingested.older = Some(cursor),
-            History::Complete => {}
-        }
+        self.history = page.before.map_or(History::Complete, History::Loading);
+        ingested.older = page.before;
         ingested
     }
 

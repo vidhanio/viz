@@ -2,7 +2,7 @@
 
 pub(crate) mod socket;
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use serde::Serialize;
 use tokio::{
@@ -121,9 +121,25 @@ impl Server {
                 }
             });
         };
+        // Connections only end once told to: stop them before waiting, or a
+        // failed accept would wait on clients that never leave.
+        self.stop.cancel();
         connections.close();
         connections.wait().await;
         outcome
+    }
+
+    /// Runs request work a connection awaits inline, unless the server starts
+    /// shutting down first, so a slow call cannot hold up the shutdown drain.
+    pub(crate) async fn unless_stopping<T>(
+        &self,
+        work: impl Future<Output = std::result::Result<T, Error>>,
+    ) -> std::result::Result<T, Error> {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => Err(Error::unavailable("the server is shutting down")),
+            result = work => result,
+        }
     }
 
     /// Reads one hello line, answers it, and hands the connection to either a

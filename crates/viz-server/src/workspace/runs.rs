@@ -154,29 +154,52 @@ impl RunRow {
     }
 }
 
-/// Reads run `run` of `thread`, or its latest.
-pub(crate) async fn read_run(
+/// The thread's newest run, or `None` before its first.
+///
+/// # Errors
+/// [`Error::NoThread`] when `thread` does not exist.
+pub(crate) async fn latest_run(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    run: Option<RunId>,
 ) -> Result<Option<Run>, Error> {
-    if run.is_none() {
-        threads::require_thread(db, thread).await?;
-    }
+    threads::require_thread(db, thread).await?;
     let thread_key = thread.stored();
-    let run_key = run.map(StoredId::stored);
     let row = sqlx::query_as!(
         RunRow,
         "SELECT id, kind, status, answer, error, usage, failure_reason, failure_certainty,
                 retry_at
-         FROM runs WHERE thread = ?1 AND (?2 IS NULL OR id = ?2)
+         FROM runs WHERE thread = ?1
          ORDER BY id DESC LIMIT 1",
+        thread_key,
+    )
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| row.into_run(thread)).transpose()
+}
+
+/// Run `run` of `thread`.
+///
+/// # Errors
+/// [`Error::NoRun`] when `thread` has no run `run`, including when `run`
+/// belongs to another thread.
+pub(crate) async fn require_run(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<Run, Error> {
+    let thread_key = thread.stored();
+    let run_key = run.stored();
+    let row = sqlx::query_as!(
+        RunRow,
+        "SELECT id, kind, status, answer, error, usage, failure_reason, failure_certainty,
+                retry_at
+         FROM runs WHERE thread = ?1 AND id = ?2",
         thread_key,
         run_key,
     )
     .fetch_optional(db)
     .await?;
-    row.map(|row| row.into_run(thread)).transpose()
+    row.ok_or(Error::NoRun { thread, run })?.into_run(thread)
 }
 
 /// A run to queue.

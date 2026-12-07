@@ -105,17 +105,42 @@ fn head_event(event: &Event) -> bool {
         }) && !matches!(event.kind, EventKind::Access(_))
 }
 
+/// How often checkout HEADs are read again while filesystem notifications do
+/// not cover every checkout.
+const BRANCH_POLL: Duration = Duration::from_secs(1);
+/// How often HEADs are reread when notifications cover every checkout, in
+/// case one was missed.
+const BRANCH_RESCAN: Duration = Duration::from_secs(30);
+/// The longest wait between attempts to start the notification watcher.
+const WATCHER_RETRY_MAX: Duration = Duration::from_secs(30);
+
 impl Workspace {
-    /// Watches HEAD's parent because Git replaces HEAD with a rename.
-    /// Project bindings and linked worktrees share watches on the same path.
+    /// Records each checkout's HEAD, watching HEAD's parent because Git
+    /// replaces HEAD with a rename. Project bindings and linked worktrees
+    /// share watches on the same path.
+    ///
+    /// Every pass reads HEADs whether or not notifications work, so a new
+    /// checkout never stays [`CheckoutHead::Pending`]; while the watcher is
+    /// missing or incomplete, passes repeat every [`BRANCH_POLL`].
     pub(super) async fn watch_branches(self: Arc<Self>) {
         let dirty = Arc::new(Notify::new());
+        let mut watcher = None;
+        let mut watcher_retry = tokio::time::Instant::now();
+        let mut watcher_delay = BRANCH_POLL;
         loop {
-            let Some(mut watcher) = self.open_branch_watcher(&dirty).await else {
-                return;
+            if watcher.is_none() && tokio::time::Instant::now() >= watcher_retry {
+                watcher = Self::branch_watcher(&dirty);
+                if watcher.is_none() {
+                    watcher_retry = tokio::time::Instant::now() + watcher_delay;
+                    watcher_delay = (watcher_delay * 2).min(WATCHER_RETRY_MAX);
+                }
+            }
+            let result = self.sync_branch_watches(watcher.as_mut()).await;
+            let pause = if matches!(result, Ok(true)) {
+                BRANCH_RESCAN
+            } else {
+                BRANCH_POLL
             };
-            let result = self.sync_branch_watches(&mut watcher).await;
-            let retry = !matches!(result, Ok(true));
             if let Err(error) = result {
                 tracing::warn!(error = %viz_rpc::Report(&error), "recording checkout branches");
             }
@@ -123,50 +148,36 @@ impl Workspace {
                 () = self.closing.cancelled() => return,
                 () = self.broadcast.checkout_paths.notified() => {},
                 () = dirty.notified() => {},
-                () = tokio::time::sleep(if retry {Duration::from_secs(1)} else {Duration::from_secs(30)}) => {},
+                () = tokio::time::sleep(pause) => {},
             }
         }
     }
 
-    async fn open_branch_watcher(&self, dirty: &Arc<Notify>) -> Option<notify::RecommendedWatcher> {
-        let mut delay = Duration::from_secs(1);
-        loop {
-            let event = Arc::clone(dirty);
-            match notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-                Ok(change) if head_event(&change) => event.notify_one(),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "checkout branch watch");
-                    event.notify_one();
-                }
-            }) {
-                Ok(watcher) => return Some(watcher),
-                Err(error) => tracing::warn!(%error, "starting checkout branch watch"),
-            }
-            tokio::select! {
-                () = self.closing.cancelled() => return None,
-                () = tokio::time::sleep(delay) => {}
-            }
-            delay = (delay * 2).min(Duration::from_secs(30));
-        }
-    }
-
+    /// Watches every checkout's HEAD directory, when there is a watcher, then
+    /// records the HEADs that changed. Returns whether notifications now
+    /// cover every checkout.
     async fn sync_branch_watches(
         &self,
-        watcher: &mut notify::RecommendedWatcher,
+        watcher: Option<&mut notify::RecommendedWatcher>,
     ) -> Result<bool, Error> {
         let checkouts = Arc::clone(&self.broadcast.checkouts.borrow());
-        let paths = checkouts.keys().cloned().collect();
-        let desired = tokio::task::spawn_blocking(move || desired_watch_dirs(paths))
-            .await
-            .map_err(Error::worker("finding checkout HEAD paths"))?;
-        let mut complete = true;
-        for dir in desired {
-            if let Err(error) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                tracing::debug!(path = %dir.display(), %error, "watching checkout branches");
-                complete = false;
+        let complete = match watcher {
+            Some(watcher) => {
+                let paths = checkouts.keys().cloned().collect();
+                let desired = tokio::task::spawn_blocking(move || desired_watch_dirs(paths))
+                    .await
+                    .map_err(Error::worker("finding checkout HEAD paths"))?;
+                let mut complete = true;
+                for dir in desired {
+                    if let Err(error) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                        tracing::debug!(path = %dir.display(), %error, "watching checkout branches");
+                        complete = false;
+                    }
+                }
+                complete
             }
-        }
+            None => false,
+        };
         let observations = tokio::task::spawn_blocking(move || {
             checkouts
                 .iter()
@@ -186,6 +197,28 @@ impl Workspace {
                 .await?;
         }
         Ok(complete)
+    }
+
+    /// Starts the notification watcher that wakes [`Self::watch_branches`],
+    /// or `None` when the platform refuses one.
+    fn branch_watcher(dirty: &Arc<Notify>) -> Option<notify::RecommendedWatcher> {
+        let event = Arc::clone(dirty);
+        let watcher =
+            notify::recommended_watcher(move |result: notify::Result<Event>| match result {
+                Ok(change) if head_event(&change) => event.notify_one(),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "checkout branch watch");
+                    event.notify_one();
+                }
+            });
+        match watcher {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                tracing::warn!(%error, "starting checkout branch watch; polling HEADs instead");
+                None
+            }
+        }
     }
 }
 

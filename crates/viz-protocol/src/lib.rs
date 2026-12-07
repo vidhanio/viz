@@ -191,12 +191,12 @@ macro_rules! with_methods {
             server $crate::ReadEntry => "entry.read", EntryContent, OP_PEER;
             server $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER;
             server $crate::PutBlob => "blob.put", BlobInfo, OP_PEER;
-            delegations $crate::CancelChild => "thread.cancelChild", ChildThread, OP;
+            delegations $crate::CancelChild => "thread.cancel_child", ChildThread, OP;
             delegations $crate::DelegateThread => "thread.delegate", ChildThread, OP;
             delegations $crate::ListChildren => "threads.children", ChildThreads, OP;
             delegations $crate::ReadChild => "thread.child", ChildThread, OP;
-            delegations $crate::ReadChildQuestion => "thread.childQuestion", ChildQuestion, OP;
-            delegations $crate::AnswerChild => "thread.answerChild", AnsweredRequest, OP;
+            delegations $crate::ReadChildQuestion => "thread.child_question", ChildQuestion, OP;
+            delegations $crate::AnswerChild => "thread.answer_child", AnsweredRequest, OP;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ListRequests => "requests.list", RequestPage, OP_PEER;
@@ -206,7 +206,7 @@ macro_rules! with_methods {
             workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
             workspace $crate::StopThread => "thread.stop", Stopped, OP_PEER;
             workspace $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER;
-            workspace $crate::RetrySetup => "thread.retrySetup", Empty, OP;
+            workspace $crate::RetrySetup => "thread.retry_setup", Empty, OP;
             workspace $crate::DeleteThread => "thread.delete", ThreadDeleted, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
             workspace $crate::ReadDraft => "draft.read", Option<DraftBody>, OP;

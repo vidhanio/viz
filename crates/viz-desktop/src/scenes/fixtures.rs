@@ -161,7 +161,6 @@ pub(super) fn seed_workspace(desktop: &mut Desktop) {
         Some((
             THREAD,
             Box::new(ThreadSnapshot {
-                resumed: false,
                 page: empty_page(),
                 state: thread_state(),
             }),

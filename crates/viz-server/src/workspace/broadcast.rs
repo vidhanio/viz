@@ -58,9 +58,7 @@ impl Record {
                 let binding = match &change {
                     ThreadChange::State(state) => BindingChange::Directory(state.cwd.clone()),
                     ThreadChange::Reset => BindingChange::Removed,
-                    ThreadChange::Upsert(_) | ThreadChange::Live(_) | ThreadChange::Cursor => {
-                        BindingChange::Unchanged
-                    }
+                    ThreadChange::Upsert(_) | ThreadChange::Live(_) => BindingChange::Unchanged,
                 };
                 (to_raw_value(&change)?, binding)
             }
@@ -76,6 +74,9 @@ impl Record {
 
 type Scoped = (Option<ThreadId>, Payload);
 
+/// `threads.worktree`'s position in the STRICT table declaration.
+const THREAD_WORKTREE_COLUMN: i32 = 6;
+
 /// Projected identities touched by one SQLite transaction, including
 /// foreign-key actions.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -85,6 +86,10 @@ pub(super) enum Effect {
     Thread(ThreadId),
     Draft(DraftId),
     Child(ThreadId),
+    /// The set of checkout paths changed: a project was added or removed, or
+    /// a thread gained, lost, or moved its worktree. Publishes nothing by
+    /// itself; it tells the writer to reconcile checkout membership.
+    CheckoutPaths,
 }
 
 impl Effect {
@@ -103,6 +108,14 @@ impl Effect {
                 )));
             }
         };
+        let paths_changed = match row.table {
+            "projects" => !matches!(row.operation, SqliteOperation::Update),
+            "threads" => Self::moves_worktree(row)?,
+            _ => false,
+        };
+        if paths_changed {
+            effects.push(Self::CheckoutPaths);
+        }
         for &old in images {
             let column = |index| {
                 if old {
@@ -134,6 +147,29 @@ impl Effect {
             }
         }
         Ok(effects)
+    }
+
+    /// Whether a `threads` write adds, removes, or changes a worktree path.
+    fn moves_worktree(row: &PreupdateHookResult<'_>) -> Result<bool, Error> {
+        let worktree = |old: bool| {
+            let value = if old {
+                row.get_old_column_value(THREAD_WORKTREE_COLUMN)
+            } else {
+                row.get_new_column_value(THREAD_WORKTREE_COLUMN)
+            }
+            .map_err(Error::corrupt)?;
+            <Option<String> as Decode<Sqlite>>::decode(value).map_err(Error::corrupt)
+        };
+        Ok(match row.operation {
+            SqliteOperation::Insert => worktree(false)?.is_some(),
+            SqliteOperation::Delete => worktree(true)?.is_some(),
+            SqliteOperation::Update => worktree(true)? != worktree(false)?,
+            SqliteOperation::Unknown(code) => {
+                return Err(Error::corrupt(format!(
+                    "unknown SQLite write operation {code}"
+                )));
+            }
+        })
     }
 }
 
@@ -239,6 +275,7 @@ impl Publication {
                     child: Box::new(self.child(db, &task)),
                 },
             )),
+            Effect::CheckoutPaths => None,
         };
         Ok([
             directory.map(|change| (None, Payload::Directory(change))),

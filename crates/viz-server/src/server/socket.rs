@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     Delta, DirectoryPage, Empty, Method as _, PutBlob, ReadBlob, ReadEntry, ReadFileBytes,
     ReadRequestBody, Snapshot, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration,
-    WatchGit, WatchWorkspace, WorkspaceChange, limits,
+    WatchGit, WatchWorkspace, WorkspaceChange, limits, rpc::IncomingRequest,
 };
 
 use super::{Server, SessionError, parse_request};
@@ -230,10 +230,6 @@ impl SessionState {
     }
 
     /// Handles one request line, including reporting a parse failure.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the bulk permit is moved into the spawned PendingCall"
-    )]
     async fn dispatch(
         &mut self,
         line: &str,
@@ -252,12 +248,16 @@ impl SessionState {
         match route(request.method_name()) {
             Some(Route::Subscription(call)) => {
                 let raw = raw_params(&request).to_owned();
-                let result = call(&mut self.subscriptions, ctx, &raw).await;
+                let result = server
+                    .unless_stopping(call(&mut self.subscriptions, ctx, &raw))
+                    .await;
                 wire.send_response(id, result)?;
             }
             Some(Route::Checkout(call)) => {
                 let raw = raw_params(&request).to_owned();
-                let result = call(&mut self.checkout, ctx, &raw).await;
+                let result = server
+                    .unless_stopping(call(&mut self.checkout, ctx, &raw))
+                    .await;
                 wire.send_response(id, result)?;
                 self.start_git_watch(server, wire);
             }
@@ -265,34 +265,13 @@ impl SessionState {
                 wire.send_response(id, Err(Error::unavailable("too many requests in flight")))?;
             }
             Some(Route::Service(call)) => {
-                let bulk = if is_bulk(request.method_name()) {
-                    if let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() {
-                        Some(permit)
-                    } else {
-                        wire.send_response(
-                            id,
-                            Err(Error::unavailable("too many bulk transfers in flight")),
-                        )?;
-                        return Ok(());
-                    }
-                } else {
-                    None
-                };
-                // Reserve before cloning parameters or spawning: an accepted
-                // call owns a reply slot even when the peer stops reading.
-                let permit = wire.reserve_reply()?;
-                let raw = raw_params(&request).to_owned();
-                let pending = PendingCall {
-                    id,
-                    raw,
-                    call,
-                    permit,
-                    _bulk: bulk,
-                };
-                let server = Arc::clone(server);
-                let ctx = ctx.clone();
-                self.jobs
-                    .spawn(async move { client_call(&server, &ctx, pending).await });
+                let accepted = PendingCall::accept(server, wire, &request, id, call)?;
+                if let Some(pending) = accepted {
+                    let server = Arc::clone(server);
+                    let ctx = ctx.clone();
+                    self.jobs
+                        .spawn(async move { client_call(&server, &ctx, pending).await });
+                }
             }
             None => {
                 let error = unknown(request.method_name());
@@ -498,6 +477,42 @@ struct PendingCall {
     permit: mpsc::OwnedPermit<String>,
     /// Held for the whole transfer so bulk requests stay bounded.
     _bulk: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl PendingCall {
+    /// Accepts a service call with its reply slot and, for a bulk transfer,
+    /// its bulk permit, or answers at once that the server is saturated.
+    fn accept(
+        server: &Server,
+        wire: &Wire,
+        request: &IncomingRequest<'_>,
+        id: Id<'static>,
+        call: crate::rpc::ServiceCall<Server>,
+    ) -> Result<Option<Self>> {
+        let bulk = if is_bulk(request.method_name()) {
+            if let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() {
+                Some(permit)
+            } else {
+                wire.send_response(
+                    id,
+                    Err(Error::unavailable("too many bulk transfers in flight")),
+                )?;
+                return Ok(None);
+            }
+        } else {
+            None
+        };
+        // Reserve before cloning parameters: an accepted call owns a reply
+        // slot even when the peer stops reading.
+        let permit = wire.reserve_reply()?;
+        Ok(Some(Self {
+            id,
+            raw: raw_params(request).to_owned(),
+            call,
+            permit,
+            _bulk: bulk,
+        }))
+    }
 }
 
 async fn client_call(server: &Server, ctx: &CallCtx, pending: PendingCall) -> Result<()> {

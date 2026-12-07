@@ -37,6 +37,9 @@ after_response = []
 # Failed prompt invocations seen anywhere under this checkout, so a resend is
 # visible to the smoke test even if it reopens the session first.
 ATTEMPTS = os.path.join(os.getcwd(), ".echo-acp-attempts")
+# When set, every prompt the harness receives is appended here as one JSON
+# line, so a test can count executions rather than run rows.
+PROMPT_LOG = os.environ.get("ECHO_ACP_PROMPT_LOG")
 
 
 def config_options():
@@ -105,6 +108,9 @@ def dispatch(method, params):
         prompt = "".join(
             block["text"] for block in params["prompt"] if block["type"] == "text"
         )
+        if PROMPT_LOG:
+            with open(PROMPT_LOG, "a") as file:
+                file.write(json.dumps(prompt) + "\n")
         if prompt == "configured":
             prompt = f"{model}/{effort}" if model == "deep" else model
         if prompt == "delegate":
@@ -426,11 +432,11 @@ def ask(session_id, busy_until=None):
             "params": {
                 "mode": "form",
                 "sessionId": session_id,
-                "message": "Which colour?",
+                "message": "Which color?",
                 "requestedSchema": {
                     "type": "object",
-                    "properties": {"colour": {"type": "string", "title": "Colour"}},
-                    "required": ["colour"],
+                    "properties": {"color": {"type": "string", "title": "Color"}},
+                    "required": ["color"],
                 },
             },
         }
@@ -442,7 +448,7 @@ def ask(session_id, busy_until=None):
     result = reply.get("result", {})
     if result.get("action") != "accept":
         return f"declined {result.get('action')}"
-    return f"colour {result['content']['colour']}"
+    return f"color {result['content']['color']}"
 
 
 def big_form(session_id):

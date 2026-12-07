@@ -295,10 +295,8 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 require_thread(tx, thread).await?;
-                if let StopScope::Run { run } = scope
-                    && runs::read_run(tx, thread, Some(run)).await?.is_none()
-                {
-                    return Err(Error::NoRun { thread, run });
+                if let StopScope::Run { run } = scope {
+                    runs::require_run(tx, thread, run).await?;
                 }
                 let cancellation = runs::cancel(tx, thread, scope).await?;
                 if let Some(prompt) = &cancellation.returned_prompt {
@@ -316,8 +314,8 @@ impl Workspace {
                     StopScope::Turn | StopScope::All => active,
                 };
                 let addressed = match addressed {
-                    Some(run) => runs::read_run(tx, thread, Some(run)).await?,
-                    None => runs::read_run(tx, thread, None).await?,
+                    Some(run) => Some(runs::require_run(tx, thread, run).await?),
+                    None => runs::latest_run(tx, thread).await?,
                 };
                 let stopped = match addressed {
                     Some(run) => Stopped {

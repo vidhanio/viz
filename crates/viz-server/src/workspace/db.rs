@@ -463,11 +463,8 @@ where
     for effects in rows.try_iter() {
         tx.effects.extend(effects?);
     }
-    let paths_changed = tx
-        .effects
-        .iter()
-        .any(|key| matches!(key, Effect::Project(_) | Effect::Thread(_)))
-        && tx.reconcile_membership().await?;
+    let paths_changed =
+        tx.effects.contains(&Effect::CheckoutPaths) && tx.reconcile_membership().await?;
     let effects = std::mem::take(&mut tx.effects);
     let mut changes = broadcast.records(&mut tx, effects).await?;
     if let Some(mut live) = tx.live_change {

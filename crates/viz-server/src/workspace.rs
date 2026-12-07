@@ -444,11 +444,7 @@ impl Workspace {
                     viz_protocol::Snapshot {
                         stream,
                         seq: db.revision(),
-                        state: viz_protocol::ThreadSnapshot {
-                            page,
-                            state,
-                            resumed: false,
-                        },
+                        state: viz_protocol::ThreadSnapshot { page, state },
                     },
                 ))
             })
@@ -469,14 +465,14 @@ impl Workspace {
             let (run, done) = self
                 .db
                 .read(async move |db| {
-                    let run = runs::read_run(db, thread, requested).await?;
-                    let done = match requested {
-                        Some(_) => run
-                            .as_ref()
-                            .is_none_or(|run| run.state.status().is_settled()),
-                        None => !runs::is_working(db, thread).await?,
-                    };
-                    Ok((run, done))
+                    if let Some(requested) = requested {
+                        let run = runs::require_run(db, thread, requested).await?;
+                        let done = run.state.status().is_settled();
+                        Ok((Some(run), done))
+                    } else {
+                        let run = runs::latest_run(db, thread).await?;
+                        Ok((run, !runs::is_working(db, thread).await?))
+                    }
                 })
                 .await?;
             if done {

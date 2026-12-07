@@ -898,15 +898,16 @@ impl Session {
             )));
         }
         state.workspace_seq = delta.seq;
-        if !delta.change.is_empty() {
-            self.emit(SessionEvent::Change {
-                session: state.session,
-                change: Change::Workspace {
-                    seq: delta.seq,
-                    changes: delta.change,
-                },
-            });
-        }
+        // An empty delta still advances the revision: it acknowledges writes
+        // that changed only thread-scoped rows, such as a rename's own
+        // optimistic edit.
+        self.emit(SessionEvent::Change {
+            session: state.session,
+            change: Change::Workspace {
+                seq: delta.seq,
+                changes: delta.change,
+            },
+        });
         Ok(())
     }
 
@@ -934,10 +935,6 @@ impl Session {
                         change: ThreadChange::Live(update),
                     },
                 });
-            }
-            ThreadChange::Cursor => {
-                watched.advance(delta.stream, delta.base, delta.seq)?;
-                state.thread = Some(watched);
             }
             ThreadChange::Reset => {
                 return Err(Ended::Lost(Error::Closed(
