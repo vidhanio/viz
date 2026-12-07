@@ -13,9 +13,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
-    DelegateThread, IdempotencyKey, LaunchThread, Launched, LegacyTaskId, ListRequests, Prompt,
-    PromptAttachment, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope,
-    StopThread, ThreadId, WaitResult, WaitThread,
+    DelegateThread, IdempotencyKey, LaunchThread, Launched, ListRequests, Prompt, PromptAttachment,
+    RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread,
+    ThreadId, WaitResult, WaitThread,
 };
 
 use crate::{
@@ -632,12 +632,7 @@ impl Delegations {
 }
 
 fn delivery_key(task: &DelegatedRun) -> Result<IdempotencyKey, Error> {
-    let key = if task.legacy {
-        LegacyTaskId::from_u128(task.id.as_uuid().as_u128()).to_string()
-    } else {
-        task.id.to_string()
-    };
-    IdempotencyKey::try_from(key).map_err(|error| Error::corrupt(error.to_string()))
+    IdempotencyKey::try_from(task.id.to_string()).map_err(|error| Error::corrupt(error.to_string()))
 }
 
 impl Outcome {

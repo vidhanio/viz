@@ -30,16 +30,10 @@ pub(crate) enum Dispatch {
 
 /// One row of `delegated_runs`.
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "legacy, started, and stop are independent columns of a delegated run"
-)]
 pub(crate) struct DelegatedRun {
     pub(crate) id: RunId,
     pub(crate) child: ThreadId,
     pub(crate) run: Option<RunId>,
-    pub(crate) legacy: bool,
-    legacy_task_ids: Vec<viz_protocol::LegacyTaskId>,
     pub(crate) parent: ThreadId,
     pub(crate) environment: String,
     pub(crate) title: String,
@@ -71,7 +65,7 @@ impl DelegatedRun {
             environment: self.environment.clone(),
             started: self.started,
             run: self.run,
-            legacy_task_ids: self.legacy_task_ids.clone(),
+            legacy_task_ids: Vec::new(),
             status: self.status,
             reachable,
             title: self.title.clone(),
@@ -95,8 +89,6 @@ struct DelegatedRow {
     error: Option<String>,
     child: Vec<u8>,
     run: Option<Vec<u8>>,
-    legacy: i64,
-    legacy_tasks: String,
     dispatched: i64,
 }
 
@@ -123,12 +115,10 @@ const fn encode(status: RunStatus) -> &'static str {
 }
 
 fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
-    let mut task = DelegatedRun {
+    let task = DelegatedRun {
         id: RunId::from_stored(&row.id)?,
         child: ThreadId::from_stored(&row.child)?,
         run: row.run.as_deref().map(RunId::from_stored).transpose()?,
-        legacy: row.legacy != 0,
-        legacy_task_ids: Vec::new(),
         parent: ThreadId::from_stored(&row.parent)?,
         environment: row.environment,
         title: row.title,
@@ -154,17 +144,6 @@ fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
         result: row.result,
         error: row.error,
     };
-    if !row.legacy_tasks.is_empty() {
-        task.legacy_task_ids = row
-            .legacy_tasks
-            .split(',')
-            .map(|hex| {
-                u128::from_str_radix(hex, 16)
-                    .map(viz_protocol::LegacyTaskId::from_u128)
-                    .map_err(|error| Error::corrupt(error.to_string()))
-            })
-            .collect::<Result<_, _>>()?;
-    }
     Ok(task)
 }
 
@@ -182,11 +161,7 @@ async fn select(
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, legacy,
-                    COALESCE((SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-                     WHERE previous.child = delegated_runs.child
-                       AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
-                    dispatched
+                    child, run, dispatched
              FROM delegated_runs WHERE id = ?1 ORDER BY seq", id_key,)
             .fetch_all(&mut *db)
             .await?
@@ -195,11 +170,7 @@ async fn select(
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, legacy,
-                    COALESCE((SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-                     WHERE previous.child = delegated_runs.child
-                       AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
-                    dispatched
+                    child, run, dispatched
              FROM delegated_runs
              WHERE seq = (
                  SELECT max(latest.seq) FROM delegated_runs AS latest
@@ -215,11 +186,7 @@ async fn select(
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, legacy,
-                    COALESCE((SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-                     WHERE previous.child = delegated_runs.child
-                       AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
-                    dispatched
+                    child, run, dispatched
              FROM delegated_runs
              WHERE child = ?1 AND seq = (
                  SELECT max(latest.seq) FROM delegated_runs AS latest
@@ -234,11 +201,7 @@ async fn select(
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, legacy,
-                    COALESCE((SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-                     WHERE previous.child = delegated_runs.child
-                       AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
-                    dispatched
+                    child, run, dispatched
              FROM delegated_runs
              WHERE (?1 IS NULL OR parent = ?1) AND seq = (
                  SELECT max(latest.seq) FROM delegated_runs AS latest
@@ -254,11 +217,7 @@ async fn select(
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, legacy,
-                    COALESCE((SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-                     WHERE previous.child = delegated_runs.child
-                       AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
-                    dispatched
+                    child, run, dispatched
              FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq", parent_key_2, request_value,)
         .fetch_all(&mut *db)
         .await?
@@ -269,11 +228,7 @@ async fn select(
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, legacy,
-                    COALESCE((SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-                     WHERE previous.child = delegated_runs.child
-                       AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
-                    dispatched
+                    child, run, dispatched
              FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq", child_key_2, run_key,)
             .fetch_all(&mut *db)
             .await?
@@ -282,11 +237,7 @@ async fn select(
             sqlx::query_as!(
             DelegatedRow,
             "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, legacy,
-                    COALESCE((SELECT group_concat(hex(previous.id)) FROM delegated_runs AS previous
-                     WHERE previous.child = delegated_runs.child
-                       AND previous.legacy = 1), '') AS \"legacy_tasks!: String\",
-                    dispatched
+                    child, run, dispatched
              FROM delegated_runs WHERE status IN ('pending', 'running') ORDER BY seq",
         )
             .fetch_all(&mut *db)
@@ -529,7 +480,7 @@ impl Workspace {
                 let Some(previous) = read(tx, id).await? else {
                     return Ok(());
                 };
-                if !previous.legacy && previous.child != launched.thread {
+                if previous.child != launched.thread {
                     return Err(Error::corrupt(
                         "delegated launch returned a different thread id",
                     ));

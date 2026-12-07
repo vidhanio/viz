@@ -218,7 +218,6 @@ CREATE TABLE delegated_runs (
     stop INTEGER NOT NULL DEFAULT 0 CHECK (stop IN (0, 1)),
     result TEXT,
     error TEXT,
-    legacy INTEGER NOT NULL DEFAULT 0 CHECK (legacy IN (0, 1)),
     dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
     UNIQUE (parent, request_id)
 ) STRICT;
