@@ -18,12 +18,12 @@ use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
 
 use super::{
     Workspace, admission, git,
+    git::Placement,
     requests::Replies,
     runs,
     sessions::{self, SessionSlot},
     store::{self, Configuration},
     transcript::PreparedEntry,
-    worktree::Placement,
 };
 use crate::{
     acp::Housekeeping,

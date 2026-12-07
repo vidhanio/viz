@@ -1,5 +1,9 @@
-//! Resolve Git requests against thread checkouts and coordinate mutations with
-//! runs.
+//! Git checkout placement, worktree lifecycle, and request resolution.
+//!
+//! A thread keeps its project while it moves between the project's own
+//! checkout and linked worktrees; its working directory is the same path below
+//! whichever checkout root it runs in. Moving never touches files in either
+//! checkout and never removes the one left behind.
 
 use std::{
     collections::HashSet,
@@ -9,17 +13,29 @@ use std::{
 
 use notify::{Event, EventKind, RecursiveMode, Watcher as _, event::RemoveKind};
 use sqlx::SqliteConnection;
-use tokio::sync::Notify;
-use viz_git::Repository;
+use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
+use viz_git::{Repository, WorktreeRemoval};
 use viz_protocol::{
     GitChanges, GitChangesFile, GitDiff, GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind,
-    GitHunk, GitLineStats, GitStatus, ThreadId, limits,
+    GitHunk, GitLineStats, GitStatus, MoveThread, Moved, ThreadId, Worktree, WorktreeList,
+    WorktreeTarget, limits,
 };
 
-use super::{Workspace, projects, store, worktree};
+use super::{
+    Workspace, projects, runs,
+    store::{self, Handoff, StoredThread},
+    worker::{ThreadMsg, worker_closed},
+};
 use crate::{
     error::Error,
-    workspace::{StoredId, decisions::placement::Checkout},
+    workspace::{
+        StoredId,
+        decisions::{
+            placement::{self, Checkout, Placed, Site},
+            threads,
+        },
+    },
 };
 
 /// Seeds new checkout rows before their project and thread changes are
@@ -224,7 +240,7 @@ impl Workspace {
         token: &str,
         force: bool,
     ) -> Result<(), Error> {
-        let result = worktree::remove_released(&self.worktrees, path, token, force).await;
+        let result = remove_released(&self.worktrees, path, token, force).await;
         self.clear_removal(path).await?;
         result
     }
@@ -265,7 +281,7 @@ impl Workspace {
                         return Err(error);
                     }
                 } else if let Err(error) =
-                    worktree::remove_released(&self.worktrees, &path, &token, force).await
+                    remove_released(&self.worktrees, &path, &token, force).await
                 {
                     tracing::warn!(%path, error = %viz_rpc::Report(&error), "recovering worktree removal");
                 }
@@ -453,5 +469,634 @@ fn wire_file(file: viz_git::ChangedFile) -> GitChangesFile {
         },
         incomplete: file.incomplete,
         stats: file.stats.map(line_stats),
+    }
+}
+
+const RELEASE_MARKER: &str = "viz-worktree-release";
+const OWNER_MARKER: &str = "viz-managed-checkout";
+
+pub(super) async fn repository(path: &str) -> Option<PathBuf> {
+    let repo = Repository::discover(Path::new(path), &CancellationToken::new())
+        .await
+        .ok()?;
+    Some(repo.identity().common_dir.clone())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Placement {
+    pub(super) checkout: Checkout,
+    pub(super) created: Option<String>,
+}
+
+pub(super) struct Listed {
+    pub(super) path: String,
+    pub(super) branch: Option<String>,
+    pub(super) main: bool,
+}
+
+pub(super) async fn list(dir: &Path) -> Result<Vec<Listed>, Error> {
+    let cancel = CancellationToken::new();
+    let repo = discover(dir, &cancel).await?;
+    repo.worktrees(&cancel)
+        .await?
+        .into_iter()
+        .filter(|entry| !entry.bare)
+        .map(|entry| {
+            Ok(Listed {
+                path: projects::path_text(&entry.path)?.to_owned(),
+                branch: entry.branch,
+                main: entry.main,
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Error> {
+    let cancel = CancellationToken::new();
+    let source_path = projects::directory(source).await?;
+    let source = discover(&source_path, &cancel).await?;
+    let requested = projects::directory(Path::new(path)).await?;
+    let target = discover(&requested, &cancel).await?;
+    if target.identity().checkout.as_ref() != Some(&requested)
+        || target.identity().common_dir != source.identity().common_dir
+    {
+        return Err(Error::invalid(
+            "not a worktree of this project's repository",
+        ));
+    }
+    let prefix = prefix(&source, &source_path)?;
+    let cwd = worktree_cwd(&requested, prefix).await?;
+    Ok(Placement {
+        checkout: Checkout {
+            cwd: projects::path_text(&cwd)?.to_owned(),
+            worktree: target
+                .identity()
+                .linked
+                .then(|| projects::path_text(&requested).map(str::to_owned))
+                .transpose()?,
+        },
+        created: None,
+    })
+}
+
+pub(super) async fn create(
+    root: &Path,
+    source: &Path,
+    base: Option<&str>,
+    branch: Option<&str>,
+    branch_prefix: Option<&str>,
+    title: &str,
+) -> Result<Placement, Error> {
+    let cancel = CancellationToken::new();
+    let source = projects::directory(source).await?;
+    let repo = discover(&source, &cancel).await?;
+    let top = repo
+        .identity()
+        .checkout
+        .as_deref()
+        .ok_or(viz_git::Error::Bare)?;
+    let prefix = prefix(&repo, &source)?;
+    let repo_name = top
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
+    let parent = root.join(placement::repository_dir(repo_name));
+    tokio::fs::create_dir_all(&parent).await?;
+    let parent = tokio::fs::canonicalize(parent).await?;
+    if !parent.starts_with(root) {
+        return Err(Error::invalid(
+            "worktree directory is outside the managed root",
+        ));
+    }
+    let names = repo.branches(&cancel).await?;
+    let branch = placement::available_branch(
+        title,
+        branch,
+        branch_prefix,
+        names
+            .entries
+            .iter()
+            .filter(|branch| !branch.remote)
+            .map(|branch| branch.name.as_str()),
+    );
+    let path = vacant(&parent, &branch).await?;
+    let path_text = projects::path_text(&path)?.to_owned();
+    repo.add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
+        .await?;
+    let prepared = async {
+        let cwd = worktree_cwd(&path, prefix).await?;
+        let cwd = projects::path_text(&cwd)?.to_owned();
+        mark(root, &path, &cancel).await?;
+        Ok::<_, Error>(cwd)
+    }
+    .await;
+    let cwd = match prepared {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            if let Err(rollback) = repo
+                .remove_worktree_with(&path, WorktreeRemoval::Discard, &cancel)
+                .await
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = &rollback as &dyn std::error::Error,
+                    "discarding a failed worktree"
+                );
+            }
+            if let Err(rollback) = repo.discard_branch(&branch, &cancel).await {
+                tracing::warn!(
+                    %branch,
+                    error = &rollback as &dyn std::error::Error,
+                    "discarding a failed worktree's branch"
+                );
+            }
+            return Err(error);
+        }
+    };
+    Ok(Placement {
+        checkout: Checkout {
+            cwd,
+            worktree: Some(path_text),
+        },
+        created: Some(branch),
+    })
+}
+
+async fn worktree_cwd(root: &Path, prefix: &Path) -> Result<PathBuf, Error> {
+    let cwd = projects::directory(&root.join(prefix)).await?;
+    if !cwd.starts_with(root) {
+        return Err(Error::invalid("directory is outside the target worktree"));
+    }
+    Ok(cwd)
+}
+
+async fn vacant(parent: &Path, branch: &str) -> Result<PathBuf, Error> {
+    let stem = placement::worktree_stem(branch);
+    for suffix in 1.. {
+        let path = parent.join(placement::numbered(&stem, suffix));
+        match tokio::fs::symlink_metadata(&path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Err(Error::invalid("no available worktree path"))
+}
+
+async fn mark(root: &Path, path: &Path, cancel: &CancellationToken) -> Result<(), Error> {
+    let repo = discover(path, cancel).await?;
+    tokio::fs::write(
+        repo.identity().git_dir.join(OWNER_MARKER),
+        projects::path_text(root)?,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn managed(root: &Path, path: &str) -> bool {
+    let path = Path::new(path);
+    if !path.starts_with(root) {
+        return false;
+    }
+    let cancel = CancellationToken::new();
+    let Ok(repo) = discover(path, &cancel).await else {
+        return false;
+    };
+    repo.identity().linked
+        && repo.identity().checkout.as_deref() == Some(path)
+        && tokio::fs::read_to_string(repo.identity().git_dir.join(OWNER_MARKER))
+            .await
+            .is_ok_and(|owner| root.to_str() == Some(owner.as_str()))
+}
+
+/// Marks the exact checkout selected for removal so a retry cannot delete a
+/// different worktree created later at the same path.
+pub(super) async fn prepare_release(path: &str, force: bool) -> Result<String, Error> {
+    let cancel = CancellationToken::new();
+    let repo = discover(Path::new(path), &cancel).await?;
+    if !force {
+        repo.require_clean(&cancel).await?;
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    tokio::fs::write(repo.identity().git_dir.join(RELEASE_MARKER), &token).await?;
+    Ok(token)
+}
+
+/// Removes the marked instance if it still exists.
+pub(super) async fn remove_released(
+    root: &Path,
+    path: &str,
+    token: &str,
+    force: bool,
+) -> Result<(), Error> {
+    match tokio::fs::symlink_metadata(path).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let cancel = CancellationToken::new();
+    let repo = match discover(Path::new(path), &cancel).await {
+        Err(Error::Git(viz_git::Error::NotRepository)) => return Ok(()),
+        result => result?,
+    };
+    match tokio::fs::read_to_string(repo.identity().git_dir.join(RELEASE_MARKER)).await {
+        Ok(marker) if marker == token => remove(root, path, force).await,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+pub(super) async fn remove(root: &Path, path: &str, force: bool) -> Result<(), Error> {
+    if !managed(root, path).await {
+        return Err(placement::Rejection::Unmanaged(path.to_owned()).into());
+    }
+    let cancel = CancellationToken::new();
+    let path = Path::new(path);
+    let repo = discover(path, &cancel).await?;
+    let mode = if force {
+        WorktreeRemoval::Discard
+    } else {
+        WorktreeRemoval::Clean
+    };
+    Ok(repo.remove_worktree_with(path, mode, &cancel).await?)
+}
+
+pub(super) async fn discard(root: &Path, source: &Path, placement: &Placement) {
+    let (Some(path), Some(branch)) = (&placement.checkout.worktree, &placement.created) else {
+        return;
+    };
+    let cancel = CancellationToken::new();
+    let repo = discover(source, &cancel).await;
+    // The branch can be discarded independently: a worktree removal can fail
+    // while the branch's own checkout is already gone, and a branch deletion
+    // can fail while the worktree directory still needs to go.
+    if let Err(error) = remove(root, path, true).await {
+        tracing::warn!(
+            %path,
+            error = &error as &dyn std::error::Error,
+            "removing a worktree while rolling back"
+        );
+    }
+    match repo {
+        Ok(repo) => {
+            if let Err(error) = repo.discard_branch(branch, &cancel).await {
+                tracing::warn!(
+                    %branch,
+                    error = &error as &dyn std::error::Error,
+                    "discarding a branch while rolling back"
+                );
+            }
+        }
+        Err(error) => tracing::warn!(
+            %path,
+            error = &error as &dyn std::error::Error,
+            "discovering a checked-out repository while rolling back"
+        ),
+    }
+}
+
+async fn discover(path: &Path, cancel: &CancellationToken) -> Result<Repository, Error> {
+    Ok(Repository::discover(path, cancel).await?)
+}
+
+fn prefix<'a>(repo: &Repository, path: &'a Path) -> Result<&'a Path, Error> {
+    let root = repo
+        .identity()
+        .checkout
+        .as_deref()
+        .ok_or(viz_git::Error::Bare)?;
+    path.strip_prefix(root)
+        .map_err(|_| Error::invalid("directory is outside the checkout"))
+}
+
+impl Workspace {
+    /// Whether a thread's checkout is a place in the project it is filed
+    /// under.
+    pub(super) async fn within(&self, binding: &store::Binding) -> bool {
+        let Some(project) = &binding.project else {
+            return false;
+        };
+        let cwd = &binding.checkout.cwd;
+        if cwd == project {
+            return true;
+        }
+        let (here, there) = tokio::join!(repository(cwd), repository(project));
+        placement::within(
+            Site {
+                path: cwd,
+                repository: here.as_deref(),
+            },
+            Site {
+                path: project,
+                repository: there.as_deref(),
+            },
+        )
+    }
+
+    /// Resolves `target` in `project`'s repository, inheriting the project's
+    /// default checkout when it is `None`. `source` is the checkout a new
+    /// worktree branches from by default, and `title` names its branch.
+    pub(super) async fn place(
+        &self,
+        project: &str,
+        source: &Path,
+        target: Option<&WorktreeTarget>,
+        title: &str,
+    ) -> Result<Placement, Error> {
+        let owned = project.to_owned();
+        let settings = self
+            .db
+            .read(async move |db| Ok(projects::StoredProject::require(db, &owned).await?.settings))
+            .await?;
+        match settings.checkout(target) {
+            WorktreeTarget::Local => Ok(Placement {
+                checkout: Checkout {
+                    cwd: project.to_owned(),
+                    worktree: None,
+                },
+                created: None,
+            }),
+            WorktreeTarget::Existing { path } => existing(source, &path).await,
+            WorktreeTarget::New { base, branch } => {
+                create(
+                    &self.worktrees,
+                    source,
+                    base.as_deref(),
+                    branch.as_deref(),
+                    settings.branch_prefix.as_deref(),
+                    title,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn list_worktrees(&self, project: &str) -> Result<WorktreeList, Error> {
+        let project = project.to_owned();
+        let (project, filed) = self
+            .db
+            .read(async move |db| {
+                let project = projects::StoredProject::require(db, &project).await?.path;
+                let __sqlx_arg9_0 = project.clone();
+                let rows = sqlx::query!(
+                    "SELECT id, cwd FROM threads
+                     WHERE project = ?1 OR worktree IS NOT NULL ORDER BY id",
+                    __sqlx_arg9_0,
+                )
+                .fetch_all(&mut *db)
+                .await?;
+                let mut filed = Vec::with_capacity(rows.len());
+                for row in rows {
+                    filed.push((ThreadId::from_stored(&row.id)?, row.cwd));
+                }
+                Ok((project, filed))
+            })
+            .await?;
+        let listed = list(Path::new(&project)).await?;
+        let mut by_checkout = std::collections::HashMap::<String, Vec<ThreadId>>::new();
+        let mut resolved = std::collections::HashMap::new();
+        for (thread, cwd) in filed {
+            let root = match resolved.entry(cwd) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let repo =
+                        viz_git::Repository::discover(Path::new(entry.key()), &self.closing).await;
+                    let checkout = repo.ok().and_then(|repo| {
+                        repo.identity()
+                            .checkout
+                            .as_deref()
+                            .and_then(Path::to_str)
+                            .map(str::to_owned)
+                    });
+                    entry.insert(checkout)
+                }
+            };
+            if let Some(path) = root {
+                by_checkout.entry(path.clone()).or_default().push(thread);
+            }
+        }
+        let mut worktrees = Vec::with_capacity(listed.len());
+        for checkout in listed {
+            let threads = by_checkout.remove(&checkout.path).unwrap_or_default();
+            worktrees.push(Worktree {
+                managed: !checkout.main && managed(&self.worktrees, &checkout.path).await,
+                path: checkout.path,
+                branch: checkout.branch,
+                main: checkout.main,
+                threads,
+            });
+        }
+        Ok(WorktreeList { worktrees })
+    }
+
+    /// Checks that no thread other than `except` runs in `path`.
+    /// Uses a binary range for descendants whose paths begin with `path/`.
+    pub(super) async fn require_unused(
+        db: &mut SqliteConnection,
+        path: &str,
+        except: Option<ThreadId>,
+    ) -> Result<(), Error> {
+        // `/` sorts just before `0`, so the range holds every path below
+        // `path`.
+        let __sqlx_arg10_0 = path;
+        let __sqlx_arg10_1 = except.map(StoredId::stored);
+        let user: Option<Vec<u8>> = sqlx::query_scalar!(
+            "SELECT id FROM threads
+             WHERE (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
+               AND (?2 IS NULL OR id <> ?2)
+             LIMIT 1",
+            __sqlx_arg10_0,
+            __sqlx_arg10_1,
+        )
+        .fetch_optional(db)
+        .await?;
+        let user = match user {
+            Some(user) => Some(ThreadId::from_stored(&user)?),
+            None => None,
+        };
+        Ok(placement::removable(path, user)?)
+    }
+
+    pub(super) async fn remove_worktree(
+        self: &Arc<Self>,
+        path: &str,
+        force: bool,
+    ) -> Result<(), Error> {
+        let workspace = Arc::clone(self);
+        let path = path.to_owned();
+        self.jobs
+            .spawn(async move {
+                if !managed(&workspace.worktrees, &path).await {
+                    return Err(placement::Rejection::Unmanaged(path).into());
+                }
+                let unused = path.clone();
+                workspace
+                    .db
+                    .write(async move |tx| {
+                        Self::require_unused(tx, &unused, None).await?;
+                        reserve_removal(tx, &unused, force).await
+                    })
+                    .await?;
+                let prepared = async {
+                    let token = prepare_release(&path, force).await?;
+                    let armed_path = path.clone();
+                    let armed_token = token.clone();
+                    workspace
+                        .db
+                        .write(async move |tx| arm_removal(tx, &armed_path, &armed_token).await)
+                        .await?;
+                    Ok::<_, Error>(token)
+                }
+                .await;
+                match prepared {
+                    Ok(token) => workspace.finish_removal(&path, &token, force).await,
+                    Err(error) => {
+                        workspace.clear_removal(&path).await?;
+                        Err(error)
+                    }
+                }
+            })
+            .await
+            .map_err(viz_git::Error::from)?
+    }
+
+    /// Moves an idle thread. Its harness stops; the next run starts a new
+    /// session in the new directory (see [`store::SavedSession::handoff`]).
+    /// Placement and rebinding run as a tracked job so a new worktree is
+    /// either bound or discarded even if the caller stops waiting.
+    pub(super) async fn move_thread(self: &Arc<Self>, args: MoveThread) -> Result<Moved, Error> {
+        let thread = args.thread;
+        let (binding, title) = self
+            .db
+            .read(async move |db| {
+                let record = StoredThread::require(db, thread).await?;
+                runs::require_idle(db, thread).await?;
+                let title = record.title.clone();
+                Ok((record.into_binding(), title))
+            })
+            .await?;
+        let project = binding
+            .project
+            .clone()
+            .ok_or(threads::Rejection::NoProject)?;
+        let source = Placed {
+            project: Some(&project),
+            checkout: &binding.checkout,
+            within: self.within(&binding).await,
+        }
+        .source(&project)
+        .to_owned();
+        let workspace = Arc::clone(self);
+        self.jobs
+            .spawn(async move {
+                let placement = workspace
+                    .place(&project, Path::new(&source), Some(&args.worktree), &title)
+                    .await?;
+                if placement.checkout == binding.checkout {
+                    return workspace.moved(thread).await;
+                }
+                let result = workspace.rebind(thread, binding, placement.clone()).await;
+                if result.is_err() {
+                    discard(&workspace.worktrees, Path::new(&project), &placement).await;
+                }
+                result?;
+                workspace.moved(thread).await
+            })
+            .await
+            .map_err(viz_git::Error::from)?
+    }
+
+    async fn rebind(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        before: store::Binding,
+        placement: Placement,
+    ) -> Result<(), Error> {
+        let ws = Arc::clone(self);
+        let (reply, result) = oneshot::channel();
+        self.db
+            .write(async move |tx| {
+                store::require_thread(tx, thread).await?;
+                tx.after(move || {
+                    ws.post(
+                        thread,
+                        ThreadMsg::Rebind {
+                            before: Box::new(before),
+                            after: placement,
+                            reply,
+                        },
+                    );
+                });
+                Ok(())
+            })
+            .await?;
+        result.await.map_err(|_| worker_closed())?
+    }
+
+    /// Only the session owner may change the binding while the thread is idle.
+    pub(super) async fn apply_checkout(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        before: &store::Binding,
+        placement: &Placement,
+    ) -> Result<(), Error> {
+        let dest = placement
+            .checkout
+            .worktree
+            .as_deref()
+            .unwrap_or(&placement.checkout.cwd);
+        // Placement was resolved before waiting for the session owner.
+        tokio::fs::metadata(dest).await?;
+        let expected_checkout = before.checkout.clone();
+        let next_checkout = placement.checkout.clone();
+        let ws = Arc::clone(self);
+        self.db
+            .write(async move |tx| {
+                let current = StoredThread::require(tx, thread).await?.into_binding();
+                if current.checkout != expected_checkout {
+                    return Err(threads::Rejection::Moved.into());
+                }
+                runs::require_idle(tx, thread).await?;
+                if thread_checkout_removing(tx, thread).await? {
+                    return Err(viz_git::Error::Busy.into());
+                }
+                admit_checkout(tx, &next_checkout).await?;
+                let prompted = runs::has_history(tx, thread).await?;
+                let mut session = current.session;
+                session.handoff = threads::handoff(prompted, session.handoff, || Handoff::Moved {
+                    from: current.checkout.cwd,
+                });
+                session.session_id = None;
+                let __sqlx_arg11_0 = thread.stored();
+                let __sqlx_arg11_1 = next_checkout.cwd;
+                let __sqlx_arg11_2 = next_checkout.worktree;
+                let __sqlx_arg11_3 = store::json(&session)?;
+                sqlx::query!(
+                    "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure = NULL,
+                        session = ?4
+                     WHERE id = ?1",
+                    __sqlx_arg11_0,
+                    __sqlx_arg11_1,
+                    __sqlx_arg11_2,
+                    __sqlx_arg11_3,
+                )
+                .execute(&mut **tx)
+                .await?;
+                tx.after(move || ws.relist(thread));
+                Ok(())
+            })
+            .await
+    }
+
+    async fn moved(&self, thread: ThreadId) -> Result<Moved, Error> {
+        self.db
+            .read(async move |db| {
+                let thread = StoredThread::require(db, thread).await?;
+                Ok(Moved {
+                    worktree: thread.worktree(),
+                    cwd: thread.cwd,
+                })
+            })
+            .await
     }
 }

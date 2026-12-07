@@ -10,12 +10,13 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, blobs, delegations, git, projects, receipts, requests,
+    Workspace, blobs, delegations,
+    git::{self, Placement},
+    projects, receipts, requests,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
     worker::{ThreadMsg, worker_closed},
-    worktree::{self, Placement},
 };
 use crate::{
     acp::{Housekeeping, Selection},
@@ -141,7 +142,7 @@ impl Workspace {
                     .launch_in(ctx, args, submission, default_model, Some(&placement))
                     .await;
                 if !matches!(result, Ok((_, true))) {
-                    worktree::discard(&workspace.worktrees, Path::new(&project), &placement).await;
+                    git::discard(&workspace.worktrees, Path::new(&project), &placement).await;
                 }
                 result.map(|(launched, _)| launched)
             })
@@ -622,7 +623,7 @@ impl Workspace {
                         .ok_or_else(|| Error::invalid("the thread runs in no worktree"))
                 })
                 .await?;
-            if !worktree::managed(&self.worktrees, &path).await {
+            if !git::managed(&self.worktrees, &path).await {
                 return Err(placement::Rejection::Unmanaged(path).into());
             }
             let owned = path.clone();
@@ -643,7 +644,7 @@ impl Workspace {
                 .await?;
             let prepared = async {
                 closed.await.map_err(|_| worker_closed())?;
-                let token = worktree::prepare_release(&path, false).await?;
+                let token = git::prepare_release(&path, false).await?;
                 let binding = self
                     .delete_record(thread, Some((path.clone(), token.clone())))
                     .await?;

@@ -4,7 +4,6 @@
 mod admission;
 mod agent;
 mod blobs;
-mod checkouts;
 pub(crate) mod db;
 pub(crate) mod decisions;
 mod delegations;
@@ -31,7 +30,6 @@ mod thread;
 mod transcript;
 mod triage;
 mod worker;
-mod worktree;
 
 use std::{
     collections::BTreeMap,
