@@ -12,10 +12,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
-    DelegateThread, IdempotencyKey, LaunchThread, Launched, ListRequests, Prompt, PromptAttachment,
-    RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread,
-    ThreadId, WaitResult, WaitThread,
+    AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, ChildThread, DelegateThread,
+    IdempotencyKey, LaunchThread, Launched, ListRequests, Prompt, PromptAttachment, RequestState,
+    RunId, RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, Stopped, ThreadId,
+    WaitResult, WaitThread,
 };
 
 use crate::{
@@ -341,13 +341,18 @@ impl Delegations {
         }
         if task.status == RunStatus::Queued {
             if task.stop {
-                let committed = if task.dispatch == Dispatch::PossiblyReceived {
-                    self.cancel_delivery(&task).await?
-                } else {
-                    None
-                };
-                if let Some(launched) = committed {
-                    self.workspace.delegation_started(id, launched).await?;
+                if task.dispatch == Dispatch::PossiblyReceived
+                    && let Some(stopped) = self.stop_child(&task).await?
+                {
+                    self.workspace
+                        .delegation_started(
+                            id,
+                            Launched {
+                                thread: task.child,
+                                run: stopped.run,
+                            },
+                        )
+                        .await?;
                 } else {
                     self.settle(id, Outcome::of(RunStatus::Cancelled)).await?;
                 }
@@ -485,24 +490,6 @@ impl Delegations {
         }
     }
 
-    async fn cancel_delivery(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
-        let cancel = CancelDelivery {
-            thread: task.child,
-            parent: task.parent,
-            request_id: delivery_key(task)?,
-        };
-        let reply = if task.environment == self.peers.local {
-            self.workspace
-                .cancel_delivery(CallCtx::operator(Principal::Local), cancel)
-                .await?
-        } else {
-            self.peers
-                .call(&task.environment, &cancel, Duration::ZERO)
-                .await?
-        };
-        Ok(reply.launched)
-    }
-
     /// Waits for the child to go idle; the result is its latest run.
     async fn wait(&self, environment: &str, thread: ThreadId) -> Result<WaitResult, Error> {
         if environment == self.peers.local {
@@ -605,28 +592,25 @@ impl Delegations {
         }
     }
 
-    /// Tells a cancelled task's child to stop its turn and drop its queue.
-    /// The task's typed delivery key identifies the stop too, so every retry
-    /// after a partition reuses the child's receipt instead of minting one.
-    async fn stop_child(&self, task: &DelegatedRun) -> Result<(), Error> {
+    /// Tells a cancelled task's child to stop its turn and any pending work.
+    /// Returns `None` if the child does not exist on the target environment.
+    async fn stop_child(&self, task: &DelegatedRun) -> Result<Option<Stopped>, Error> {
         let stop = StopThread {
             thread: task.child,
             scope: StopScope::All,
-            request_id: Some(delivery_key(task)?),
         };
         let result = if task.environment == self.peers.local {
-            self.workspace
-                .stop(&CallCtx::operator(Principal::Local), stop)
-                .await
+            self.workspace.stop(stop).await
         } else {
             self.peers
                 .call(&task.environment, &stop, Duration::ZERO)
                 .await
         };
         match result {
-            // The child is gone; the wait reports how it ended.
-            Err(error) if error.rejected() => Ok(()),
-            result => result.map(drop),
+            // The child is gone or was never created.
+            Err(error) if error.rejected() => Ok(None),
+            Ok(stopped) => Ok(Some(stopped)),
+            Err(error) => Err(error),
         }
     }
 }

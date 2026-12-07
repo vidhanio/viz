@@ -20,7 +20,6 @@ mod harnesses;
 mod ids;
 pub(crate) mod journal;
 pub(crate) mod projects;
-mod receipts;
 mod reconcile;
 pub(crate) mod requests;
 pub(crate) mod reservations;
@@ -65,6 +64,30 @@ pub(crate) fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Caller-scoped idempotency key stored directly on `threads` and `runs`.
+#[derive(Debug, Clone)]
+pub(super) struct RequestKey {
+    namespace: String,
+    id: viz_protocol::IdempotencyKey,
+}
+
+impl RequestKey {
+    pub(super) fn from_ctx(ctx: &crate::rpc::CallCtx, id: viz_protocol::IdempotencyKey) -> Self {
+        Self {
+            namespace: ctx.request_namespace(),
+            id,
+        }
+    }
+
+    pub(super) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub(super) fn id(&self) -> &str {
+        self.id.as_str()
+    }
 }
 
 use crate::{

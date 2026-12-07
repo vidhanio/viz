@@ -1888,7 +1888,6 @@ impl App {
                 StopThread {
                     thread,
                     scope: StopScope::Turn,
-                    request_id: None,
                 },
             );
             self.flash("Interrupting…");

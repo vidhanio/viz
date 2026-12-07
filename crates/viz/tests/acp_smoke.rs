@@ -24,10 +24,10 @@ use tokio::{
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
-        AnswerRequest, Body, CancelDelivery, CapacityWait, ChildThread, ConfigureThread,
-        CreateProject, DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData, FormValue,
-        Harness, HarnessOptions, IdempotencyKey, ImportSession, JournalCursor, LaunchThread,
-        Launched, ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses,
+        AnswerRequest, Body, CapacityWait, ChildThread, ConfigureThread, CreateProject,
+        DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData, FormValue, Harness,
+        HarnessOptions, IdempotencyKey, ImportSession, JournalCursor, LaunchThread, Launched,
+        ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses,
         ListRequests, ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue,
         PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild, ReadThreadState,
         RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
@@ -620,88 +620,44 @@ async fn keyed_submissions_replay_across_daemon_restart() -> Result<()> {
         let run = launched.run.context("launch did not create a run")?;
         ensure!(wait_answer(&client, thread, run).await? == "echo: first prompt");
 
-        let held = daemon.root.path().join("receipt-held");
         let input = SendInput {
             thread,
-            prompt: Some(Prompt::new(format!("hold {}", held.display()))),
-            request_id: Some(key.clone()),
+            prompt: Some(Prompt::new("second prompt")),
+            request_id: Some(key),
         };
         let sent = client.request(&input).await?;
         ensure!(
             client.request(&input).await? == sent,
             "retry enqueued a second send"
         );
-        while !held.with_extension("started").exists() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-        let cancel = StopThread {
-            thread,
-            scope: StopScope::All,
-            request_id: Some(key),
-        };
-        let stopped = client.request(&cancel).await?;
-        ensure!(stopped.run == Some(sent.run));
-        ensure!(client.request(&cancel).await? == stopped);
-        fs::write(&held, [])?;
-        let waited = client
-            .request(&WaitThread {
-                thread,
-                run: Some(sent.run),
-                timeout_ms: Some(10_000),
-            })
-            .await?;
-        ensure!(matches!(
-            waited.run.map(|run| run.state),
-            Some(RunState::Cancelled)
-        ));
-
-        let newer = daemon.root.path().join("receipt-newer");
-        let run = send(&client, thread, &format!("hold {}", newer.display())).await?;
-        while !newer.with_extension("started").exists() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-        ensure!(
-            client.request(&cancel).await? == stopped,
-            "the earlier stop returned a different receipt"
-        );
-        fs::write(&newer, [])?;
-        ensure!(
-            wait_answer(&client, thread, run).await? == format!("echo: hold {}", newer.display()),
-            "replaying the old stop affected a newer turn"
-        );
+        ensure!(wait_answer(&client, thread, sent.run).await? == "echo: second prompt");
 
         stop(&mut server).await?;
         server = daemon.spawn()?;
         let client = connect(&mut server, &endpoint).await?;
         ensure!(
             client.request(&launch).await? == launched,
-            "launch receipt lost after restart"
+            "launch idempotency lost after restart"
         );
         ensure!(
             client.request(&input).await? == sent,
-            "send receipt lost after restart"
+            "send idempotency lost after restart"
         );
 
-        ensure!(
-            client.request(&cancel).await? == stopped,
-            "stop receipt lost after restart"
-        );
-
-        check_receipt_scopes(&daemon.endpoint(), &launch, launched).await?;
-        reject_changed_submissions(&client, launch, input, cancel).await
+        check_request_namespaces(&daemon.endpoint(), &launch, launched).await
     })
     .await;
     stop(&mut server).await?;
-    result.context("submission receipts test timed out")?
+    result.context("keyed submission idempotency test timed out")?
 }
 
-async fn check_receipt_scopes(
+async fn check_request_namespaces(
     endpoint: &Endpoint,
     launch: &LaunchThread,
     launched: Launched,
 ) -> Result<()> {
     let peer = PeerIdentity {
-        source: "receipt-peer",
+        source: "idempotency-peer",
         delegation: false,
     };
     let operator = Client::connect_peer(endpoint, "smoke", peer).await?;
@@ -725,45 +681,8 @@ async fn check_receipt_scopes(
         .await?;
     ensure!(
         delegated.thread != launched.thread,
-        "the peer used the operator's receipt"
+        "the peer collided with the operator's request namespace"
     );
-    Ok(())
-}
-
-async fn reject_changed_submissions(
-    client: &TestClient,
-    launch: LaunchThread,
-    input: SendInput,
-    cancel: StopThread,
-) -> Result<()> {
-    let changed_launch = LaunchThread {
-        prompt: None,
-        ..launch
-    };
-    let changed_send = SendInput {
-        prompt: None,
-        ..input
-    };
-    let changed_stop = StopThread {
-        scope: StopScope::Turn,
-        ..cancel
-    };
-    for rejection in [
-        client.request(&changed_launch).await.err(),
-        client.request(&changed_send).await.err(),
-        client.request(&changed_stop).await.err(),
-    ] {
-        ensure!(
-            matches!(
-                rejection,
-                Some(Error::Rpc {
-                    code: ErrorCode::INVALID_PARAMS,
-                    ..
-                })
-            ),
-            "a key was reused for different input: {rejection:?}"
-        );
-    }
     Ok(())
 }
 
@@ -1928,71 +1847,6 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
     .context("lost launch reply test timed out")??;
     stop(&mut server).await?;
     stop(&mut owner).await
-}
-
-/// Cancellation can arrive before the owner executes a delayed delivery.
-#[tokio::test]
-async fn an_owner_cancellation_fences_a_late_launch_and_follow_up() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-    let result = time::timeout(Duration::from_secs(15), async {
-        let client = connect(&mut server, &daemon.endpoint()).await?;
-        let parent = client.request(&LaunchThread::default()).await?.thread;
-        let child = ThreadId::new();
-        let key = IdempotencyKey::try_from("late-launch".to_owned())?;
-        let cancel = CancelDelivery {
-            thread: child,
-            parent,
-            request_id: key.clone(),
-        };
-        ensure!(client.request(&cancel).await?.launched.is_none());
-        let late = LaunchThread {
-            child: Some(child),
-            parent: Some(parent),
-            request_id: Some(key),
-            prompt: Some(Prompt::new("do not start")),
-            ..LaunchThread::default()
-        };
-        ensure!(client.request(&late).await.is_err());
-        ensure!(
-            client
-                .request(&ReadThreadState { thread: child })
-                .await
-                .is_err()
-        );
-
-        let child = client
-            .request(&LaunchThread {
-                parent: Some(parent),
-                ..LaunchThread::default()
-            })
-            .await?
-            .thread;
-        let key = IdempotencyKey::try_from("late-follow-up".to_owned())?;
-        let cancel = CancelDelivery {
-            thread: child,
-            parent,
-            request_id: key.clone(),
-        };
-        ensure!(client.request(&cancel).await?.launched.is_none());
-        ensure!(
-            client
-                .request(&SendInput {
-                    thread: child,
-                    request_id: Some(key),
-                    prompt: Some(Prompt::new("do not send"))
-                })
-                .await
-                .is_err()
-        );
-        // A new request can still use the thread after that delivery is fenced.
-        let run = send(&client, child, "continue normally").await?;
-        ensure!(wait_answer(&client, child, run).await? == "echo: continue normally");
-        Ok(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("delegation fence test timed out")?
 }
 
 /// A child's question ends the parent's wait, and the parent answers it
@@ -3161,7 +3015,6 @@ async fn stop_moves_pending_input_into_thread_draft() -> Result<()> {
             .request(&StopThread {
                 thread,
                 scope: StopScope::Turn,
-                request_id: None,
             })
             .await?;
         fs::write(&release, "")?;
@@ -3225,7 +3078,6 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
             .request(&StopThread {
                 thread,
                 scope: StopScope::Run { run },
-                request_id: Some(IdempotencyKey::generate()),
             })
             .await?;
         ensure!(
@@ -3283,7 +3135,6 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
             .request(&StopThread {
                 thread,
                 scope: StopScope::Run { run },
-                request_id: Some(IdempotencyKey::generate()),
             })
             .await?;
         ensure!(

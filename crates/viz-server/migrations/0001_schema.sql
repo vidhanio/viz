@@ -26,12 +26,17 @@ CREATE TABLE threads (
     thinking TEXT,
     settled_at INTEGER,
     last_input_at INTEGER,
-    setup_failure TEXT
+    setup_failure TEXT,
+    request_namespace TEXT,
+    request_id TEXT,
+    CHECK ((request_namespace IS NULL) = (request_id IS NULL))
 ) STRICT;
 
 CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
 CREATE INDEX threads_session ON threads(json_extract(session, '$.session_id'));
+CREATE UNIQUE INDEX threads_request ON threads(request_namespace, request_id)
+    WHERE request_id IS NOT NULL;
 
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -50,6 +55,8 @@ CREATE TABLE runs (
     stop_requested_at INTEGER,
     late_outcome TEXT,
     steers BLOB CHECK (length(steers) = 16),
+    request_namespace TEXT,
+    request_id TEXT,
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
         OR (status = 'completed' AND end_entry IS NOT NULL AND error IS NULL)
@@ -57,12 +64,15 @@ CREATE TABLE runs (
         OR status IN ('cancelled', 'interrupted')
     ),
     CHECK ((failure_reason IS NULL) = (failure_certainty IS NULL)),
-    CHECK (retry_at IS NULL OR failure_reason IS NOT NULL)
+    CHECK (retry_at IS NULL OR failure_reason IS NOT NULL),
+    CHECK ((request_namespace IS NULL) = (request_id IS NULL))
 ) STRICT;
 
 -- A thread runs one attempt at a time and holds at most one pending user input.
 CREATE UNIQUE INDEX runs_one_running_per_thread ON runs(thread) WHERE status = 'running';
 CREATE UNIQUE INDEX runs_one_pending_user_input ON runs(thread) WHERE status = 'queued' AND kind = 'prompt';
+CREATE UNIQUE INDEX runs_request ON runs(thread, request_namespace, request_id)
+    WHERE request_id IS NOT NULL;
 CREATE INDEX runs_thread ON runs(thread, id DESC);
 CREATE INDEX runs_queue ON runs(thread, id) WHERE status = 'queued';
 CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
@@ -185,23 +195,6 @@ CREATE TABLE delegated_runs (
 
 CREATE INDEX delegated_runs_child ON delegated_runs(child, seq);
 CREATE INDEX delegated_runs_parent ON delegated_runs(parent, seq);
-
-CREATE TABLE cancelled_deliveries (
-    namespace TEXT NOT NULL,
-    child BLOB NOT NULL CHECK (length(child) = 16),
-    request_id TEXT NOT NULL,
-    PRIMARY KEY (namespace, child, request_id)
-) STRICT;
-
-CREATE TABLE receipts (
-    namespace TEXT NOT NULL,
-    operation TEXT NOT NULL CHECK (operation IN ('launch', 'send', 'stop')),
-    key TEXT NOT NULL,
-    digest BLOB NOT NULL CHECK (length(digest) = 32),
-    thread BLOB NOT NULL CHECK (length(thread) = 16),
-    response TEXT NOT NULL,
-    PRIMARY KEY (namespace, operation, key)
-) STRICT;
 
 CREATE TABLE checkouts (
     path TEXT PRIMARY KEY NOT NULL,

@@ -10,16 +10,16 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AttachmentContent, Base64Bytes, BranchList, BrowseFolders,
-    CancelChild, CancelDelivery, ChildQuestion, ChildThreads, ConfigureThread, CreateProject,
-    DelegateThread, DeleteDraft, DeleteThread, DraftSaved, Empty, EntryContent, EnvironmentList,
-    FileBytes, FileList, FileRoot, HarnessList, HarnessOptions, HarnessOptionsResult,
-    ImportSession, LaunchThread, ListBranches, ListChildren, ListEntries, ListEnvironments,
-    ListHarnessSessions, ListHarnesses, ListProjects, ListRequests, ListThreads, ListWorktrees,
-    Method, MoveThread, ProjectResult, ReadAttachment, ReadChild, ReadChildQuestion, ReadDraft,
-    ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadRequestBody, ReadThreadState,
-    RemoveProject, RemoveWorktree, RenameProject, RetrySetup, SaveDraft, SearchFiles, SearchHits,
-    SearchThreads, SendInput, StageBlob, StopThread, ThreadStateResult, TriageThread, Unwatch,
-    UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace, limits,
+    CancelChild, ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread,
+    DeleteDraft, DeleteThread, DraftSaved, Empty, EntryContent, EnvironmentList, FileBytes,
+    FileList, FileRoot, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession,
+    LaunchThread, ListBranches, ListChildren, ListEntries, ListEnvironments, ListHarnessSessions,
+    ListHarnesses, ListProjects, ListRequests, ListThreads, ListWorktrees, Method, MoveThread,
+    ProjectResult, ReadAttachment, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile,
+    ReadFileBytes, ReadGitDiff, ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree,
+    RenameProject, RetrySetup, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput,
+    StageBlob, StopThread, ThreadStateResult, TriageThread, Unwatch, UnwatchGit, UpdateThread,
+    WaitThread, Watch, WatchGit, WatchWorkspace, limits,
 };
 
 use crate::{
@@ -100,6 +100,12 @@ impl CallCtx {
             }
             Principal::Peer(_) | Principal::Local => None,
         }
+    }
+
+    /// Caller namespace for idempotency keys stored on `threads` and `runs`.
+    pub(crate) fn request_namespace(&self) -> String {
+        self.delegator()
+            .map_or_else(|| "local".to_owned(), |peer| format!("peer:{peer}"))
     }
 
     /// Verifies that this caller holds at least one capability bit in
@@ -534,18 +540,10 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 )
             })
         })),
-        CancelDelivery::NAME => Some(Route::Service(|server, ctx, raw| {
-            Box::pin(async move {
-                let input = ctx.params::<CancelDelivery>(raw)?;
-                encode_response::<CancelDelivery>(
-                    server.workspace.cancel_delivery(ctx.clone(), input).await?,
-                )
-            })
-        })),
         StopThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<StopThread>(raw)?;
-                encode_response::<StopThread>(server.workspace.stop(ctx, input).await?)
+                encode_response::<StopThread>(server.workspace.stop(input).await?)
             })
         })),
         RetrySetup::NAME => Some(Route::Service(|server, ctx, raw| {

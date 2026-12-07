@@ -33,11 +33,10 @@ pub use catalog::{
     ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    AnswerChild, CancelChild, CancelDelivery, CancelledDelivery, ChildQuestion, ChildThread,
-    ChildThreads, DelegateThread, Environment, EnvironmentList, EnvironmentStatus, ListChildren,
-    ListEnvironments, Notification, ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind,
-    RunState, RunStatus, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch,
-    WorkspaceChange,
+    AnswerChild, CancelChild, ChildQuestion, ChildThread, ChildThreads, DelegateThread,
+    Environment, EnvironmentList, EnvironmentStatus, ListChildren, ListEnvironments, Notification,
+    ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind, RunState, RunStatus,
+    ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
 };
 pub use drafts::{
     DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSaved, DraftSummary, DraftTarget, ReadDraft,
@@ -220,7 +219,6 @@ macro_rules! with_methods {
             delegations $crate::ReadChild => "thread.child", ChildThread, OP;
             delegations $crate::ReadChildQuestion => "thread.childQuestion", ChildQuestion, OP;
             delegations $crate::AnswerChild => "thread.answerChild", AnsweredRequest, OP;
-            workspace $crate::CancelDelivery => "thread.cancelDelivery", CancelledDelivery, OP_PEER;
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ListRequests => "requests.list", RequestPage, OP_PEER;

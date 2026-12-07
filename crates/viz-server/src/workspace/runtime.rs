@@ -423,7 +423,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
     use viz_protocol::{
-        Body, EntryData, IdempotencyKey, Prompt as ProtocolPrompt, RequestBody, RunEnd, RunFailure,
+        Body, EntryData, Prompt as ProtocolPrompt, RequestBody, RunEnd, RunFailure,
         RunFailureCertainty, RunFailureReason, RunState, Segment, StopReason, StopScope,
         StopThread, Stopped, ThreadId, TranscriptEntry,
     };
@@ -431,7 +431,6 @@ mod tests {
     use super::*;
     use crate::{
         config::Config,
-        rpc::{CallCtx, Principal},
         wire::RunStatus,
         workspace::{
             ids::StoredId,
@@ -561,16 +560,12 @@ mod tests {
             self.ws.finish(thread, &turn, Err(error)).await
         }
 
-        async fn stop(&self, thread: ThreadId, run: RunId, key: &IdempotencyKey) -> Stopped {
+        async fn stop(&self, thread: ThreadId, run: RunId) -> Stopped {
             self.ws
-                .stop(
-                    &CallCtx::operator(Principal::Local),
-                    StopThread {
-                        thread,
-                        scope: StopScope::Run { run },
-                        request_id: Some(key.clone()),
-                    },
-                )
+                .stop(StopThread {
+                    thread,
+                    scope: StopScope::Run { run },
+                })
                 .await
                 .expect("stop")
         }
@@ -706,8 +701,7 @@ mod tests {
     async fn stop_first_wins_and_keeps_the_response() {
         let fixture = Fixture::open().await;
         let (thread, run) = fixture.running_run().await;
-        let key = IdempotencyKey::generate();
-        let stopped = fixture.stop(thread, run, &key).await;
+        let stopped = fixture.stop(thread, run).await;
         assert_eq!(stopped.run, Some(run));
         assert_eq!(stopped.state, Some(RunState::Running));
 
@@ -752,14 +746,7 @@ mod tests {
             let queued = fixture.queued_run(thread).await;
             let stopped = fixture
                 .ws
-                .stop(
-                    &CallCtx::operator(Principal::Local),
-                    StopThread {
-                        thread,
-                        scope,
-                        request_id: Some(IdempotencyKey::generate()),
-                    },
-                )
+                .stop(StopThread { thread, scope })
                 .await
                 .expect("stop");
             assert_eq!(stopped.run, Some(active), "scope {scope:?}");
@@ -882,8 +869,7 @@ mod tests {
     async fn stop_first_keeps_the_late_outcomes_structured_failure() {
         let fixture = Fixture::open().await;
         let (thread, run) = fixture.running_run().await;
-        let key = IdempotencyKey::generate();
-        fixture.stop(thread, run, &key).await;
+        fixture.stop(thread, run).await;
 
         let failure = RunFailure {
             reason: RunFailureReason::RateLimited,
@@ -935,8 +921,7 @@ mod tests {
             .await
             .expect("settle");
 
-        let key = IdempotencyKey::generate();
-        let stopped = fixture.stop(thread, run, &key).await;
+        let stopped = fixture.stop(thread, run).await;
         assert_eq!(stopped.run, Some(run));
         assert_eq!(
             stopped.state,
@@ -951,8 +936,7 @@ mod tests {
         assert_eq!(fixture.entries(thread).await.len(), 2);
     }
 
-    /// A key is bound to the stop it first described: reusing it for another
-    /// scope or thread is rejected rather than returning a stale receipt.
+    /// Recovery settles a run that had a committed stop intent as cancelled.
     #[tokio::test]
     async fn recovery_settles_a_stopped_run_as_cancelled() {
         let fixture = Fixture::open().await;

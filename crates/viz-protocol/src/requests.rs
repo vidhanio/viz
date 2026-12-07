@@ -96,17 +96,13 @@ pub struct OptionChange {
 }
 
 /// Stop work on a thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopThread {
     /// The thread to stop.
     pub thread: ThreadId,
     /// What to stop; the running turn when omitted.
     #[serde(default)]
     pub scope: StopScope,
-    /// Idempotency key scoped to the caller and operation. A retry must use
-    /// the same input and returns the original result.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<crate::IdempotencyKey>,
 }
 
 /// `thread.stop` result: the run the stop addressed and its state afterwards.
@@ -477,8 +473,8 @@ pub struct SendInput {
     pub thread: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::Prompt>,
-    /// Idempotency key scoped to the caller and operation. A retry must use
-    /// the same input and returns the original result.
+    /// Idempotency key scoped to the caller and thread. Retrying with the same
+    /// key returns the existing run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
 }

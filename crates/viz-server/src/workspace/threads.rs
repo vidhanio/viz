@@ -18,17 +18,17 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
-    Attention, CancelDelivery, CancelledDelivery, ConfigOption, HarnessRequestId, LaunchThread,
-    Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBody,
-    RequestBodyView, RunId, RunRequest, RunStatus, SendInput, Sent, Shelf, Standing, StopScope,
-    StopThread, Stopped, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
-    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
+    Attention, ConfigOption, HarnessRequestId, LaunchThread, Launched, Lifecycle, OptionChange,
+    OptionRole, OptionValue, Patch, Prompt, RequestBody, RequestBodyView, RunId, RunRequest,
+    RunStatus, SendInput, Sent, Shelf, Standing, StopScope, StopThread, Stopped, ThreadId,
+    ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated, ThreadWorktree, TriageAction,
+    TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
 
 use super::{
-    OpenError, Workspace, blobs, canonical, delegations, drafts,
+    OpenError, RequestKey, Workspace, blobs, canonical, delegations, drafts,
     git::{self, Placement},
-    json, now, projects, receipts, requests,
+    json, now, projects, requests,
     reservations::Reservation,
     runs::{self, NewRun, Origin},
     supervisor::{ThreadMsg, supervisor_closed},
@@ -67,14 +67,14 @@ impl Workspace {
                 "a preallocated child requires a parent and request id",
             ));
         }
-        let submission = match self.accept_launch(&ctx, &mut args).await? {
+        let request_key = match self.accept_launch(&ctx, &mut args).await? {
             Accepted::Replayed(launched) => return Ok(launched),
-            Accepted::New(submission) => submission,
+            Accepted::New(request_key) => request_key,
         };
         let mut request = LaunchRequest {
             ctx,
             args,
-            submission,
+            request_key,
         };
         let parent = match request.args.parent {
             Some(parent) if request.ctx.delegator().is_none() => {
@@ -117,27 +117,28 @@ impl Workspace {
         self.launch_in_worktree(request, project, source).await
     }
 
-    /// Binds the launch's idempotency key and replays an earlier delivery of
-    /// it. Runs before resolving mutable placement defaults or preparing a
-    /// checkout; the accepting transaction checks again for racing launches.
+    /// Resolves the launch's idempotency key and returns an earlier launch for
+    /// it if one already committed. Runs before resolving mutable placement
+    /// defaults or preparing a checkout; the accepting transaction checks
+    /// again for racing launches.
     async fn accept_launch(
         &self,
         ctx: &CallCtx,
         args: &mut LaunchThread,
     ) -> Result<Accepted, Error> {
-        let Some(key) = args.request_id.take() else {
+        let Some(id) = args.request_id.take() else {
             return Ok(Accepted::New(None));
         };
-        let submission = receipts::LAUNCH.bind(ctx, key, args)?;
-        let child = args.child;
-        let (submission, replay) = self
+        let key = RequestKey::from_ctx(ctx, id);
+        let has_prompt = args.prompt.is_some();
+        let (key, replay) = self
             .db
             .read(async move |db| {
-                let replay = submission.replay_delivery(db, child).await?;
-                Ok((submission, replay))
+                let replay = find_launched(db, &key, has_prompt).await?;
+                Ok((key, replay))
             })
             .await?;
-        Ok(replay.map_or_else(|| Accepted::New(Some(submission)), Accepted::Replayed))
+        Ok(replay.map_or_else(|| Accepted::New(Some(key)), Accepted::Replayed))
     }
 
     /// Creates a worktree of `project`, branching from `source`, and launches
@@ -214,17 +215,15 @@ impl Workspace {
         let written = self
             .db
             .write(async move |tx| {
-                if let Some(submission) = &request.submission
-                    && let Some(found) = submission.replay_delivery(tx, request.args.child).await?
+                if let Some(key) = &request.request_key
+                    && let Some(found) =
+                        find_launched(tx, key, request.args.prompt.is_some()).await?
                 {
                     return Ok((found, false));
                 }
                 request.create_thread(tx, &ws, thread, &checkout).await?;
                 let run = request.queue_prompt(tx, thread).await?;
                 let launched = Launched { thread, run };
-                if let Some(submission) = &request.submission {
-                    submission.record(tx, thread, &launched).await?;
-                }
                 tx.after(move || {
                     ws.relist(thread);
                     if run.is_none() {
@@ -255,23 +254,24 @@ impl Workspace {
         mut args: SendInput,
     ) -> Result<Sent, Error> {
         let thread = args.thread;
-        let key = args.request_id.take();
-        let submission = key
-            .map(|key| receipts::SEND.bind(ctx, key, &args))
-            .transpose()?;
+        let request_key = args
+            .request_id
+            .take()
+            .map(|id| RequestKey::from_ctx(ctx, id));
         let principal = ctx.principal.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                if let Some(submission) = &submission
-                    && let Some(sent) = submission.replay_delivery(tx, Some(thread)).await?
+                if let Some(key) = &request_key
+                    && let Some(run) = runs::find_by_request(tx, thread, key).await?
                 {
-                    return Ok(sent);
+                    return Ok(Sent { run });
                 }
                 let steer = runs::active_run_from(tx, thread).await?;
                 let run = if let Some(prompt) = &args.prompt {
                     blobs::claim_prompt(tx, &principal.key(), thread, prompt).await?;
-                    runs::enqueue_user_input(tx, thread, prompt, steer).await?
+                    runs::enqueue_user_input(tx, thread, prompt, steer, request_key.as_ref())
+                        .await?
                 } else {
                     let resume = Prompt::new(runs::RESUME_PROMPT);
                     runs::enqueue(
@@ -281,14 +281,11 @@ impl Workspace {
                             prompt: &resume,
                             origin: Origin::Resume,
                             steers: steer,
+                            request: request_key.as_ref(),
                         },
                     )
                     .await?
                 };
-                let sent = Sent { run };
-                if let Some(submission) = &submission {
-                    submission.record(tx, thread, &sent).await?;
-                }
                 if let Some(active) = steer {
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
                 }
@@ -296,120 +293,20 @@ impl Workspace {
                     ws.relist(thread);
                     ws.wake(thread);
                 });
-                Ok(sent)
+                Ok(Sent { run })
             })
             .await
-    }
-
-    /// Fences a delivery before reporting it absent, or stops the child if
-    /// the delivery reached its owner. A lost cancellation reply is retryable.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "cancellation reconciles delivered, pending, and queued inputs"
-    )]
-    pub(crate) async fn cancel_delivery(
-        self: &Arc<Self>,
-        ctx: CallCtx,
-        input: CancelDelivery,
-    ) -> Result<CancelledDelivery, Error> {
-        let delegator = ctx.delegator().map(str::to_owned);
-        let namespace = receipts::namespace(&ctx);
-        let stop_key = input.request_id.clone();
-        let launched = self
-            .db
-            .write(async move |tx| {
-                let key = &input.request_id;
-                let committed = match receipts::LAUNCH
-                    .delivered(tx, &namespace, key, input.thread)
-                    .await?
-                {
-                    Some(launched) => Some(launched),
-                    None => receipts::SEND
-                        .delivered(tx, &namespace, key, input.thread)
-                        .await?
-                        .map(|sent| Launched {
-                            thread: input.thread,
-                            run: Some(sent.run),
-                        }),
-                };
-                let committed = if let Some(found) = committed
-                    && let Some(child) = StoredThread::find(tx, found.thread).await?
-                {
-                    let binding = child.into_binding();
-                    if binding.parent != Some(input.parent)
-                        || binding.parent_environment.as_deref() != delegator.as_deref()
-                    {
-                        return Err(Error::invalid("delivery does not belong to this parent"));
-                    }
-                    Some(found)
-                } else {
-                    None
-                };
-                let namespace_value = namespace;
-                let thread_key = input.thread.stored();
-                let key_text = key.as_str();
-                sqlx::query!(
-                    "INSERT OR IGNORE INTO cancelled_deliveries (namespace, child, request_id)
-                     VALUES (?1, ?2, ?3)",
-                    namespace_value,
-                    thread_key,
-                    key_text,
-                )
-                .execute(&mut **tx)
-                .await?;
-                Ok(committed)
-            })
-            .await?;
-        if let Some(child) = launched {
-            match self
-                .stop(
-                    &ctx,
-                    StopThread {
-                        thread: child.thread,
-                        scope: StopScope::All,
-                        request_id: Some(stop_key),
-                    },
-                )
-                .await
-            {
-                Err(Error::NoThread(_)) => return Ok(CancelledDelivery { launched: None }),
-                result => {
-                    result?;
-                }
-            }
-        }
-        Ok(CancelledDelivery { launched })
     }
 
     /// Stops what `args.scope` covers, recording the stop intent for the
     /// running attempt. Returns once that intent is committed; the harness may
     /// still be ending its turn, which a thread watch or `thread.wait`
     /// observes.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "stop scopes run, queue, and delegation decisions in one verdict"
-    )]
-    pub(crate) async fn stop(
-        self: &Arc<Self>,
-        ctx: &CallCtx,
-        args: StopThread,
-    ) -> Result<Stopped, Error> {
-        let StopThread {
-            thread,
-            scope,
-            request_id,
-        } = args;
-        let submission = request_id
-            .map(|key| receipts::STOP.bind(ctx, key, &receipts::stop_input(thread, scope)))
-            .transpose()?;
+    pub(crate) async fn stop(self: &Arc<Self>, args: StopThread) -> Result<Stopped, Error> {
+        let StopThread { thread, scope } = args;
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                if let Some(submission) = &submission
-                    && let Some(stopped) = submission.replay(tx).await?
-                {
-                    return Ok(stopped);
-                }
                 require_thread(tx, thread).await?;
                 if let StopScope::Run { run } = scope
                     && runs::read_run(tx, thread, Some(run)).await?.is_none()
@@ -445,9 +342,6 @@ impl Workspace {
                         state: None,
                     },
                 };
-                if let Some(submission) = &submission {
-                    submission.record(tx, thread, &stopped).await?;
-                }
                 let delegations =
                     scope == StopScope::All && delegations::stop_delegations_of(tx, thread).await?;
                 let working = runs::is_working(tx, thread).await?;
@@ -670,18 +564,53 @@ async fn thread_closed(closed: oneshot::Receiver<()>) -> Result<(), Error> {
     })
 }
 
+/// Looks up an earlier launch committed under `request`.
+async fn find_launched(
+    db: &mut SqliteConnection,
+    request: &RequestKey,
+    has_prompt: bool,
+) -> Result<Option<Launched>, Error> {
+    let namespace = request.namespace();
+    let request_id = request.id();
+    let Some(thread_bytes): Option<Vec<u8>> = sqlx::query_scalar!(
+        "SELECT id FROM threads WHERE request_namespace = ?1 AND request_id = ?2",
+        namespace,
+        request_id,
+    )
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let thread = ThreadId::from_stored(&thread_bytes)?;
+    let run = if has_prompt {
+        sqlx::query_scalar!(
+            "SELECT id FROM runs WHERE thread = ?1 ORDER BY id ASC LIMIT 1",
+            thread_bytes,
+        )
+        .fetch_optional(&mut *db)
+        .await?
+        .as_deref()
+        .map(RunId::from_stored)
+        .transpose()?
+    } else {
+        None
+    };
+    Ok(Some(Launched { thread, run }))
+}
+
 /// Whether a launch is new or an earlier delivery's replay.
 enum Accepted {
     Replayed(Launched),
-    /// A launch to record, with its receipt when the caller sent a key.
-    New(Option<receipts::Submission<Launched>>),
+    /// A launch to record, with its idempotency key when the caller sent one.
+    New(Option<RequestKey>),
 }
 
 /// A launch on its way to the transaction that records it.
 struct LaunchRequest {
     ctx: CallCtx,
     args: LaunchThread,
-    submission: Option<receipts::Submission<Launched>>,
+    request_key: Option<RequestKey>,
 }
 
 impl LaunchRequest {
@@ -744,6 +673,7 @@ impl LaunchRequest {
                 parent_environment: self.ctx.delegator(),
                 title: args.title.as_deref(),
                 session,
+                request: self.request_key.as_ref(),
             },
         )
         .await?;
@@ -1265,6 +1195,7 @@ pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) parent_environment: Option<&'a str>,
     pub(in crate::workspace) title: Option<&'a str>,
     pub(in crate::workspace) session: SavedSession,
+    pub(in crate::workspace) request: Option<&'a RequestKey>,
 }
 
 pub(in crate::workspace) async fn create_thread_record(
@@ -1283,10 +1214,12 @@ pub(in crate::workspace) async fn create_thread_record(
     let parent_environment_value = new.parent_environment;
     let session_json_2 = json(&new.session)?;
     let now_value_2 = now();
+    let request_namespace = new.request.map(RequestKey::namespace);
+    let request_id = new.request.map(RequestKey::id);
     sqlx::query!(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
-            parent_environment, session, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            parent_environment, session, updated_at, request_namespace, request_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         id_key_3,
         title_value_3,
         has_title,
@@ -1298,6 +1231,8 @@ pub(in crate::workspace) async fn create_thread_record(
         parent_environment_value,
         session_json_2,
         now_value_2,
+        request_namespace,
+        request_id,
     )
     .execute(db)
     .await?;

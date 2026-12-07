@@ -12,6 +12,7 @@ use viz_protocol::{
 };
 
 use super::{
+    RequestKey,
     blobs::ExtractedMedia,
     harnesses::Catalogue,
     requests,
@@ -184,6 +185,7 @@ pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) origin: Origin,
     pub(super) steers: Option<RunId>,
+    pub(super) request: Option<&'a RequestKey>,
 }
 
 impl<'a> NewRun<'a> {
@@ -192,8 +194,30 @@ impl<'a> NewRun<'a> {
             prompt,
             origin: Origin::Prompt,
             steers: None,
+            request: None,
         }
     }
+}
+
+/// Finds an existing run on `thread` committed with `request`.
+pub(super) async fn find_by_request(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    request: &RequestKey,
+) -> Result<Option<RunId>, Error> {
+    let thread_key = thread.stored();
+    let namespace = request.namespace();
+    let request_id = request.id();
+    let id: Option<Vec<u8>> = sqlx::query_scalar!(
+        "SELECT id FROM runs
+         WHERE thread = ?1 AND request_namespace = ?2 AND request_id = ?3",
+        thread_key,
+        namespace,
+        request_id,
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    id.as_deref().map(RunId::from_stored).transpose()
 }
 
 /// Records user input on `thread`: appends to its single pending user input
@@ -203,6 +227,7 @@ pub(super) async fn enqueue_user_input(
     thread: ThreadId,
     prompt: &Prompt,
     steers: Option<RunId>,
+    request: Option<&RequestKey>,
 ) -> Result<RunId, Error> {
     let thread_key = thread.stored();
     let pending = sqlx::query!(
@@ -218,6 +243,7 @@ pub(super) async fn enqueue_user_input(
             thread,
             NewRun {
                 steers,
+                request,
                 ..NewRun::new(prompt)
             },
         )
@@ -228,11 +254,20 @@ pub(super) async fn enqueue_user_input(
     merged.append(prompt);
     let prompt_json = super::json(&merged)?;
     let steers_key = steers.map(StoredId::stored);
+    let request_namespace = request.map(RequestKey::namespace);
+    let request_id = request.map(RequestKey::id);
     sqlx::query!(
-        "UPDATE runs SET prompt = ?2, steers = COALESCE(steers, ?3) WHERE id = ?1",
+        "UPDATE runs
+         SET prompt = ?2,
+             steers = COALESCE(steers, ?3),
+             request_namespace = COALESCE(request_namespace, ?4),
+             request_id = COALESCE(request_id, ?5)
+         WHERE id = ?1",
         row.id,
         prompt_json,
         steers_key,
+        request_namespace,
+        request_id,
     )
     .execute(&mut *db)
     .await?;
@@ -251,14 +286,18 @@ pub(super) async fn enqueue(
     let origin_text = new.origin.as_str();
     let prompt_json = super::json(new.prompt)?;
     let steers_key = new.steers.map(StoredId::stored);
+    let request_namespace = new.request.map(RequestKey::namespace);
+    let request_id = new.request.map(RequestKey::id);
     sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt, steers)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+        "INSERT INTO runs (id, thread, kind, status, prompt, steers, request_namespace, request_id)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
         id_key,
         thread_key,
         origin_text,
         prompt_json,
         steers_key,
+        request_namespace,
+        request_id,
     )
     .execute(&mut *db)
     .await?;
