@@ -1,10 +1,10 @@
 //! Questions: the durable request rows, answer rules, and the turn-owned
 //! reply channels that deliver committed answers.
 
-use std::{collections::HashMap, future::poll_fn, sync::Arc, task::Poll};
+use std::{collections::HashMap, future::poll_fn, sync::Arc, task::Poll, time::Duration};
 
 use sqlx::SqliteConnection;
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 use viz_protocol::{
     AnswerRequest, AnsweredBy, AnsweredRequest, HarnessRequestId, RequestAnswer, RequestBody,
     RequestBodyView, RequestPage, RequestState, RunId, RunRequest, RunStatus, ThreadId, Withdrawal,
@@ -370,17 +370,38 @@ pub(crate) const fn on_settle(status: RunStatus) -> Withdrawal {
     }
 }
 
+/// How long a failed withdrawal waits before its first retry, and at most.
+const WITHDRAW_RETRY_MIN: Duration = Duration::from_millis(250);
+const WITHDRAW_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The harness questions of one attempt, owned by the task driving it.
 #[derive(Default)]
-pub(super) struct Replies(HashMap<HarnessRequestId, oneshot::Sender<RequestAnswer>>);
+pub(super) struct Replies {
+    /// Questions the harness waits on, by the channel its answer goes back
+    /// on.
+    waiting: HashMap<HarnessRequestId, oneshot::Sender<RequestAnswer>>,
+    /// Questions the harness gave up on whose withdrawal has not committed,
+    /// kept until it does so the row never stays answerable with no one to
+    /// answer.
+    withdrawing: HashMap<HarnessRequestId, Retry>,
+}
+
+/// When a failed withdrawal is tried again.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    at: Instant,
+    delay: Duration,
+}
 
 impl Replies {
     pub(super) fn insert(&mut self, id: HarnessRequestId, reply: oneshot::Sender<RequestAnswer>) {
-        self.0.insert(id, reply);
+        self.waiting.insert(id, reply);
     }
 
+    /// A question whose harness stopped waiting for the answer.
     pub(super) async fn closed(&mut self) -> HarnessRequestId {
         poll_fn(|cx| {
-            for (&id, reply) in &mut self.0 {
+            for (&id, reply) in &mut self.waiting {
                 if reply.poll_closed(cx).is_ready() {
                     return Poll::Ready(id);
                 }
@@ -390,23 +411,55 @@ impl Replies {
         .await
     }
 
+    /// The failed withdrawal to try next, and when.
+    pub(super) fn next_retry(&self) -> Option<(HarnessRequestId, Instant)> {
+        self.withdrawing
+            .iter()
+            .min_by_key(|(_, retry)| retry.at)
+            .map(|(&id, retry)| (id, retry.at))
+    }
+
+    /// Records that the harness no longer waits on `id`. A failed write keeps
+    /// the id and schedules a retry with backoff ([`Replies::next_retry`]).
     pub(super) async fn withdraw(
         &mut self,
         ws: &Workspace,
         thread: ThreadId,
         id: HarnessRequestId,
-    ) -> Result<(), Error> {
-        self.0.remove(&id);
-        ws.db
+    ) {
+        self.waiting.remove(&id);
+        let written = ws
+            .db
             .write(async move |tx| withdraw_gone(tx, thread, id, true).await)
-            .await
+            .await;
+        match written {
+            Ok(()) => {
+                self.withdrawing.remove(&id);
+            }
+            Err(error) => {
+                tracing::warn!(%thread, error = %viz_rpc::Report(&error), "withdrawing a harness request; retrying");
+                let delay = self
+                    .withdrawing
+                    .get(&id)
+                    .map_or(WITHDRAW_RETRY_MIN, |retry| {
+                        (retry.delay * 2).min(WITHDRAW_RETRY_MAX)
+                    });
+                self.withdrawing.insert(
+                    id,
+                    Retry {
+                        at: Instant::now() + delay,
+                        delay,
+                    },
+                );
+            }
+        }
     }
 
     pub(super) async fn deliver(&mut self, ws: &Workspace, thread: ThreadId) -> Result<(), Error> {
-        if self.0.is_empty() {
+        if self.waiting.is_empty() {
             return Ok(());
         }
-        let ids = self.0.keys().copied().collect::<Vec<_>>();
+        let ids = self.waiting.keys().copied().collect::<Vec<_>>();
         let states = ws
             .db
             .read(async move |db| {
@@ -421,25 +474,28 @@ impl Replies {
             match state {
                 Some(RequestState::Pending) => {}
                 Some(RequestState::Answered { answer, .. }) => {
-                    let Some(reply) = self.0.remove(&id) else {
+                    let Some(reply) = self.waiting.remove(&id) else {
                         continue;
                     };
                     if reply.send(answer).is_err() {
-                        ws.db
-                            .write(async move |tx| withdraw_gone(tx, thread, id, false).await)
-                            .await?;
+                        self.withdraw(ws, thread, id).await;
                     }
                 }
                 Some(RequestState::Withdrawn { .. }) | None => {
-                    self.0.remove(&id);
+                    self.waiting.remove(&id);
                 }
             }
         }
         Ok(())
     }
 
+    /// Every question still open here, waited on or being withdrawn, for
+    /// the attempt's settlement to withdraw.
     pub(super) fn into_ids(self) -> Vec<HarnessRequestId> {
-        self.0.into_keys().collect()
+        self.waiting
+            .into_keys()
+            .chain(self.withdrawing.into_keys())
+            .collect()
     }
 }
 

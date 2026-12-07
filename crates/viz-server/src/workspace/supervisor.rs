@@ -228,6 +228,7 @@ impl ThreadInbox {
                 tracing::error!(%thread, error = %viz_rpc::Report(&error), "applying thread effects");
                 turn.cancel.cancel();
             }
+            let retry = replies.next_retry();
             tokio::select! {
                 biased;
                 message = self.inbox.recv(), if !self.lifetime.is_cancelled() => {
@@ -263,9 +264,10 @@ impl ThreadInbox {
                         }
                     }
                 }
-                id = replies.closed() => {
-                    if let Err(error) = replies.withdraw(ws, thread, id).await {
-                        tracing::error!(%thread, error = %viz_rpc::Report(&error), "withdrawing a harness request");
+                id = replies.closed() => replies.withdraw(ws, thread, id).await,
+                () = sleep_until(retry.map_or_else(Instant::now, |(_, at)| at)), if retry.is_some() => {
+                    if let Some((id, _)) = retry {
+                        replies.withdraw(ws, thread, id).await;
                     }
                 }
             }
