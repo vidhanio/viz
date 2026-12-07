@@ -159,8 +159,6 @@ ids! {
     ProjectId => "prj_", "project";
     /// An unsent draft's id.
     DraftId => "drf_", "draft";
-    /// Identity of the daemon epoch that issued a journal cursor.
-    JournalEpoch => "epc_", "journal epoch";
 }
 
 impl DraftId {

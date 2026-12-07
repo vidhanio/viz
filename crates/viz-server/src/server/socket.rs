@@ -14,11 +14,12 @@ use tokio::{
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
 };
+use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, Empty, JournalCursor, Method as _, PutBlob, ReadBlob, ReadEntry, ReadFileBytes,
-    ReadRequestBody, Snapshot, StreamId, ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit, Watch,
-    WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, limits,
+    Delta, DirectoryPage, Empty, Method as _, PutBlob, ReadBlob, ReadEntry, ReadFileBytes,
+    ReadRequestBody, Snapshot, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration,
+    WatchGit, WatchWorkspace, WorkspaceChange, limits,
 };
 
 use super::{Server, SessionError, parse_request};
@@ -27,8 +28,8 @@ use crate::{
     rpc::{CallCtx, Route, route, unknown},
     wire::{Id, Notification, ThreadId, encode_reply, raw_params, rpc_error},
     workspace::{
-        Change, LiveUpdate, WatchLease,
-        journal::{BindingChange, PAGE_BYTES, Payload, Record},
+        Change, WatchLease,
+        broadcast::{BindingChange, PAGE_BYTES},
     },
 };
 
@@ -59,7 +60,7 @@ fn json_line(value: &impl Serialize) -> serde_json::Result<String> {
 
 fn delta_line<T: Serialize>(
     method: &'static str,
-    stream: StreamId,
+    stream: WatchGeneration,
     base: u64,
     seq: u64,
     change: &T,
@@ -79,8 +80,7 @@ fn delta_line<T: Serialize>(
 /// The two bounded queues owned by one connection's writer.
 #[derive(Clone)]
 struct Wire {
-    replies: mpsc::Sender<String>,
-    notes: mpsc::Sender<String>,
+    lines: mpsc::Sender<String>,
     /// Wakes the session when a bounded queue overflows.
     closed: CancellationToken,
 }
@@ -88,17 +88,17 @@ struct Wire {
 impl Wire {
     /// Queues a reply without waiting for a stalled writer.
     fn reply(&self, line: String) -> Result<()> {
-        self.enqueue(&self.replies, line, "reply")
+        self.enqueue(&self.lines, line, "reply")
     }
 
     /// Queues a notification without waiting for a stalled writer.
     fn note(&self, line: String) -> Result<()> {
-        self.enqueue(&self.notes, line, "notification")
+        self.enqueue(&self.lines, line, "notification")
     }
 
     /// Reserves reply capacity before a call is accepted.
     fn reserve_reply(&self) -> Result<mpsc::OwnedPermit<String>> {
-        self.replies.clone().try_reserve_owned().map_err(|error| {
+        self.lines.clone().try_reserve_owned().map_err(|error| {
             tracing::debug!(%error, "the connection's reply queue closed");
             self.closed.cancel();
             SessionError::Closed
@@ -136,21 +136,19 @@ fn send_note(wire: &Wire, value: Notification) -> Result<()> {
 }
 
 struct WatchCursor {
-    stream: StreamId,
+    stream: WatchGeneration,
     seq: u64,
 }
 
 struct ThreadWatch {
     cursor: WatchCursor,
-    live_version: u64,
-    live_revision: u64,
-    live: Option<viz_protocol::LiveTurn>,
     _lease: WatchLease,
 }
 
 struct DirectoryPages {
-    stream: StreamId,
-    cursor: JournalCursor,
+    stream: WatchGeneration,
+    seq: u64,
+    updates: broadcast::Receiver<Change>,
     remaining: VecDeque<(usize, WorkspaceChange)>,
 }
 
@@ -179,46 +177,22 @@ pub(super) async fn local_session(
     ctx: CallCtx,
 ) -> Result<()> {
     let (read, write) = tokio::io::split(stream);
-    let (replies, reply_lines) = mpsc::channel(REPLY_QUEUE);
-    let (notes, note_lines) = mpsc::channel(NOTIFICATION_QUEUE);
+    let (lines, outgoing) = mpsc::channel(REPLY_QUEUE + NOTIFICATION_QUEUE);
     let wire = Wire {
-        replies,
-        notes,
+        lines,
         closed: CancellationToken::new(),
     };
-    let writer = tokio::spawn(write_lines(write, reply_lines, note_lines));
+    let writer = tokio::spawn(write_lines(write, outgoing));
     session(read, &server, &ctx, wire, writer).await
 }
 
-/// Writes replies before notifications until both queues close.
-///
-/// The writer is a separate task, so a blocked socket write cannot stall
-/// request parsing; producers use non-blocking bounded queues and the session
-/// aborts this writer when a slow peer or shutdown needs it. There is
-/// deliberately no write timeout.
+/// One FIFO preserves the order of baseline replies and subsequent
+/// notifications.
 async fn write_lines(
     mut write: WriteHalf<BufReader<UnixStream>>,
-    mut replies: mpsc::Receiver<String>,
-    mut notes: mpsc::Receiver<String>,
+    mut outgoing: mpsc::Receiver<String>,
 ) -> std::io::Result<()> {
-    let mut replies_open = true;
-    let mut notes_open = true;
-    while replies_open || notes_open {
-        let line = tokio::select! {
-            biased;
-            line = replies.recv(), if replies_open => if let Some(line) = line {
-                line
-            } else {
-                replies_open = false;
-                continue;
-            },
-            line = notes.recv(), if notes_open => if let Some(line) = line {
-                line
-            } else {
-                notes_open = false;
-                continue;
-            },
-        };
+    while let Some(line) = outgoing.recv().await {
         write.write_all(line.as_bytes()).await?;
         write.write_all(b"\n").await?;
     }
@@ -276,7 +250,6 @@ impl SessionState {
                 let raw = raw_params(&request).to_owned();
                 let result = call(&mut self.subscriptions, ctx, &raw).await;
                 send_response(wire, id, result)?;
-                self.subscriptions.refresh_previews(wire)?;
             }
             Some(Route::Checkout(call)) => {
                 let raw = raw_params(&request).to_owned();
@@ -312,7 +285,7 @@ impl SessionState {
                 let raw = raw_params(&request).to_owned();
                 let pending = PendingCall {
                     id,
-                    method: request.method.into_owned(),
+
                     raw,
                     call,
                     permit,
@@ -368,7 +341,7 @@ async fn session(
     let mut state = SessionState::new(server);
     let result = async {
         let mut lines = viz_rpc::Lines::new(read);
-        let mut events = server.workspace.subscribe();
+
         loop {
             tokio::select! {
                 () = server.stop.cancelled() => return Ok(()),
@@ -390,13 +363,10 @@ async fn session(
                         state.checkout.watches.retain(|_, handle| handle.id() != id);
                     }
                 }
-                event = events.recv() => match event {
-                    Ok(change) => state.subscriptions.publish(change, &wire)?,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        state.subscriptions.invalidate(&wire)?;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                },
+                Some((scope, event)) = state.subscriptions.events.next(), if !state.subscriptions.events.is_empty() => {
+                    let change = event.map_err(|error| { tracing::debug!(%error, "subscription lagged"); SessionError::Closed })?;
+                    state.subscriptions.publish(scope, change, &wire)?;
+                }
                 line = lines.next() => {
                     let Some(line) = line? else {
                         shutdown = Shutdown::InputClosed;
@@ -532,7 +502,6 @@ fn response_line(id: Id<'_>, result: std::result::Result<Box<RawValue>, Error>) 
 /// One parsed service request waiting for its reply.
 struct PendingCall {
     id: Id<'static>,
-    method: String,
     raw: String,
     call: crate::rpc::ServiceCall<Server>,
     /// Reply capacity reserved before the call was accepted.
@@ -544,21 +513,12 @@ struct PendingCall {
 async fn client_call(server: &Server, ctx: &CallCtx, pending: PendingCall) -> Result<()> {
     let PendingCall {
         id,
-        method,
         raw,
         call,
         permit,
         _bulk,
     } = pending;
     let result = call(server, ctx, &raw).await;
-    let result = if viz_protocol::publishes_revision(&method) {
-        result.and_then(|value| {
-            let rev = server.workspace.revision();
-            crate::wire::encode(viz_protocol::Revisioned { rev, value })
-        })
-    } else {
-        result
-    };
     permit.send(response_line(id, result)?);
     Ok(())
 }
@@ -568,7 +528,7 @@ pub(crate) struct Subscriptions {
     watches: HashMap<ThreadId, ThreadWatch>,
     workspace: Option<WatchCursor>,
     directory: Option<DirectoryPages>,
-    observed: u64,
+    events: StreamMap<Option<ThreadId>, BroadcastStream<Change>>,
 }
 
 impl Subscriptions {
@@ -578,147 +538,109 @@ impl Subscriptions {
             watches: HashMap::new(),
             workspace: None,
             directory: None,
-            observed: 0,
+            events: StreamMap::new(),
         }
     }
 
-    async fn activate_thread(
-        &mut self,
-        thread: ThreadId,
-        stream: StreamId,
-        seq: u64,
-    ) -> Result<(), Error> {
-        let lease = self.server.workspace.open_watch(thread).await?;
-        self.install_thread(thread, stream, seq, lease);
-        Ok(())
-    }
-
-    fn install_thread(&mut self, thread: ThreadId, stream: StreamId, seq: u64, lease: WatchLease) {
-        self.watches.insert(
-            thread,
-            ThreadWatch {
-                cursor: WatchCursor { stream, seq },
-                live_version: 0,
-                live_revision: 0,
-                live: None,
-                _lease: lease,
-            },
-        );
-    }
-
-    fn publish(&mut self, change: Change, wire: &Wire) -> Result<()> {
-        match change {
-            Change::Committed(record) => self.publish_committed(&record, wire),
-            Change::Watermark(seq) => self.publish_watermark(seq, wire),
-            Change::Live { thread, update } => self.publish_live(thread, &update, wire),
-            Change::Thread(thread) | Change::Settled(thread) => self.refresh_preview(thread, wire),
-            Change::Harnesses if self.workspace.is_some() => {
-                send_note(wire, Notification::HarnessesChanged(Empty {}))
+    fn publish(&mut self, scope: Option<ThreadId>, change: Change, wire: &Wire) -> Result<()> {
+        let records = match change {
+            Change::Committed(records) => records,
+            Change::Harnesses if scope.is_none() => {
+                return send_note(wire, Notification::HarnessesChanged(Empty {}));
             }
-            Change::Harnesses => Ok(()),
-        }
-    }
-
-    fn publish_committed(&mut self, record: &Record, wire: &Wire) -> Result<()> {
-        let Some(thread) = record.thread else {
-            if let Some(watch) = &mut self.workspace
-                && record.seq > watch.seq
-            {
-                wire.note(delta_line(
+            Change::Thread(_) | Change::Settled(_) | Change::Harnesses => return Ok(()),
+        };
+        let cursor = match scope {
+            Some(thread) => self.watches.get_mut(&thread).map(|watch| &mut watch.cursor),
+            None => self.workspace.as_mut(),
+        };
+        let Some(cursor) = cursor else { return Ok(()) };
+        for record in records.iter().filter(|record| record.thread == scope) {
+            let line = if scope.is_some() {
+                delta_line(
+                    "thread.delta",
+                    cursor.stream,
+                    cursor.seq,
+                    record.seq,
+                    &record.change,
+                )?
+            } else {
+                delta_line(
                     "workspace.delta",
-                    watch.stream,
-                    watch.seq,
+                    cursor.stream,
+                    cursor.seq,
                     record.seq,
                     &[record.change.as_ref()],
-                )?)?;
-                watch.seq = record.seq;
-            }
-            return Ok(());
-        };
-        if let Some(watch) = self.watches.get_mut(&thread)
-            && record.seq > watch.cursor.seq
-        {
-            let cursor = &mut watch.cursor;
-            wire.note(delta_line(
-                "thread.delta",
-                cursor.stream,
-                cursor.seq,
-                record.seq,
-                &record.change,
-            )?)?;
+                )?
+            };
+            wire.note(line)?;
             cursor.seq = record.seq;
+            if matches!(record.binding, BindingChange::Removed)
+                && let Some(thread) = scope
+            {
+                self.watches.remove(&thread);
+                self.events.remove(&scope);
+                return Ok(());
+            }
         }
-        if matches!(&record.binding, BindingChange::Removed) {
-            self.watches.remove(&thread);
-        }
-        Ok(())
-    }
-
-    fn publish_watermark(&mut self, seq: u64, wire: &Wire) -> Result<()> {
-        self.observed = seq;
-        if let Some(watch) = &mut self.workspace
-            && seq > watch.seq
+        if scope.is_none()
+            && let Some(last) = records.last()
+            && last.seq > cursor.seq
         {
             wire.note(delta_line(
                 "workspace.delta",
-                watch.stream,
-                watch.seq,
-                seq,
+                cursor.stream,
+                cursor.seq,
+                last.seq,
                 &[] as &[WorkspaceChange; 0],
             )?)?;
-            watch.seq = seq;
-        }
-        for watch in self.watches.values_mut() {
-            if seq > watch.cursor.seq {
-                wire.note(delta_line(
-                    "thread.delta",
-                    watch.cursor.stream,
-                    watch.cursor.seq,
-                    seq,
-                    &ThreadChange::Cursor,
-                )?)?;
-                watch.cursor.seq = seq;
-            }
+            cursor.seq = last.seq;
         }
         Ok(())
     }
 
-    fn publish_live(&mut self, thread: ThreadId, update: &LiveUpdate, wire: &Wire) -> Result<()> {
-        let Some(watch) = self.watches.get_mut(&thread) else {
-            return Ok(());
-        };
-        if update.revision <= watch.live_revision {
-            return Ok(());
-        }
-        if watch.live_version == update.base
-            && update.committed <= self.observed.max(watch.cursor.seq)
-        {
-            let delta = update.delta.clone();
-            watch.live_revision = update.revision;
-            delta.clone().apply(&mut watch.live);
-            watch.live_version = update.next;
-            send_preview(wire, &watch.cursor, delta)?;
-        } else {
-            self.refresh_preview(thread, wire)?;
-        }
-        Ok(())
-    }
-
-    /// Starts a workspace watch, returning a replay page when it has one.
-    ///
-    /// A snapshot is paged through `self.directory` by the caller; a replay
-    /// installs its cursor here and returns the page to send.
-    async fn begin_workspace(
+    pub(crate) async fn watch(
         &mut self,
-        stream: StreamId,
-        since: Option<JournalCursor>,
-    ) -> Result<Option<WatchPage<Vec<WorkspaceChange>, WorkspaceChange>>, Error> {
-        self.workspace = None;
-        self.directory = None;
-        let Some(since) = since else {
-            let (cursor, changes) = self.server.workspace.snapshot().await?;
-            let mut remaining = VecDeque::with_capacity(changes.len());
-            for change in changes {
+        _: &CallCtx,
+        Watch { thread, stream }: Watch,
+    ) -> Result<Snapshot<ThreadSnapshot>, Error> {
+        if self.watches.len() >= MAX_THREAD_WATCHES && !self.watches.contains_key(&thread) {
+            return Err(Error::unavailable("too many thread subscriptions"));
+        }
+        let lease = self.server.workspace.open_watch(thread).await?;
+        let (updates, snapshot) = self.server.workspace.watch_snapshot(thread, stream).await?;
+        self.events
+            .insert(Some(thread), BroadcastStream::new(updates));
+        self.watches.insert(
+            thread,
+            ThreadWatch {
+                cursor: WatchCursor {
+                    stream,
+                    seq: snapshot.seq,
+                },
+                _lease: lease,
+            },
+        );
+        Ok(snapshot)
+    }
+
+    pub(crate) fn unwatch(&mut self, _: &CallCtx, Unwatch { thread }: Unwatch) -> Empty {
+        self.watches.remove(&thread);
+        self.events.remove(&Some(thread));
+        Empty {}
+    }
+
+    pub(crate) async fn watch_workspace(
+        &mut self,
+        _: &CallCtx,
+        WatchWorkspace { stream, next }: WatchWorkspace,
+    ) -> Result<DirectoryPage, Error> {
+        if !next {
+            self.workspace = None;
+            self.events.remove(&None);
+            let baseline = self.server.workspace.snapshot().await?;
+            let mut remaining = VecDeque::with_capacity(baseline.changes.len());
+            for change in baseline.changes {
                 let bytes = serde_json::to_vec(&change)?.len();
                 if bytes > PAGE_BYTES {
                     return Err(Error::unavailable("directory item exceeds the wire budget"));
@@ -727,189 +649,33 @@ impl Subscriptions {
             }
             self.directory = Some(DirectoryPages {
                 stream,
-                cursor,
+                seq: baseline.seq,
                 remaining,
-            });
-            return Ok(None);
-        };
-        let Some((cursor, changes, more)) = self.server.workspace.replay(since, None).await? else {
-            return Ok(Some(WatchPage::Reset));
-        };
-        let changes = changes
-            .into_iter()
-            .filter_map(|record| match record {
-                Payload::Directory(change) => Some(change),
-                Payload::Thread(_) => None,
-            })
-            .collect();
-        if !more {
-            self.workspace = Some(WatchCursor {
-                stream,
-                seq: cursor.seq,
+                updates: baseline.updates,
             });
         }
-        Ok(Some(WatchPage::Replay {
-            cursor,
-            changes,
-            more,
-        }))
-    }
-
-    fn refresh_previews(&mut self, wire: &Wire) -> Result<()> {
-        for (&thread, watch) in &mut self.watches {
-            refresh_preview(&self.server.workspace, self.observed, thread, watch, wire)?;
-        }
-        Ok(())
-    }
-
-    fn refresh_preview(&mut self, thread: ThreadId, wire: &Wire) -> Result<()> {
-        if let Some(watch) = self.watches.get_mut(&thread) {
-            refresh_preview(&self.server.workspace, self.observed, thread, watch, wire)?;
-        }
-        Ok(())
-    }
-
-    fn invalidate_directory(&mut self, wire: &Wire) -> Result<()> {
-        if let Some(watch) = self.workspace.take() {
-            wire.note(delta_line(
-                "workspace.delta",
-                watch.stream,
-                watch.seq,
-                watch.seq,
-                &[WorkspaceChange::Resync],
-            )?)?;
-        }
-        Ok(())
-    }
-
-    fn invalidate(&mut self, wire: &Wire) -> Result<()> {
-        self.invalidate_directory(wire)?;
-        for (_, watch) in self.watches.drain() {
-            let cursor = watch.cursor;
-            wire.note(delta_line(
-                "thread.delta",
-                cursor.stream,
-                cursor.seq,
-                cursor.seq,
-                &ThreadChange::Reset,
-            )?)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn watch(
-        &mut self,
-        _: &CallCtx,
-        Watch {
-            thread,
-            stream,
-            since,
-        }: Watch,
-    ) -> Result<WatchPage<ThreadSnapshot, ThreadChange>, Error> {
-        if self.watches.len() >= MAX_THREAD_WATCHES && !self.watches.contains_key(&thread) {
-            return Err(Error::unavailable("too many thread subscriptions"));
-        }
-        if let Some(since) = since {
-            let Some((cursor, changes, more)) =
-                self.server.workspace.replay(since, Some(thread)).await?
-            else {
-                return Ok(WatchPage::Reset);
-            };
-            let changes: Vec<_> = changes
-                .into_iter()
-                .filter_map(|record| match record {
-                    Payload::Thread(change) => Some(change),
-                    Payload::Directory(_) => None,
-                })
-                .collect();
-            if changes.contains(&ThreadChange::Reset) {
-                return Ok(WatchPage::Reset);
-            }
-            if !more {
-                self.activate_thread(thread, stream, cursor.seq).await?;
-            }
-            return Ok(WatchPage::Replay {
-                cursor,
-                changes,
-                more,
-            });
-        }
-
-        let lease = self.server.workspace.open_watch(thread).await?;
-        let (cursor, state) = self.server.workspace.watch_snapshot(thread).await?;
-        self.install_thread(thread, stream, cursor.seq, lease);
-        Ok(WatchPage::Baseline {
-            cursor,
-            state,
-            more: false,
-        })
-    }
-
-    pub(crate) fn unwatch(&mut self, _: &CallCtx, Unwatch { thread }: Unwatch) -> Empty {
-        self.watches.remove(&thread);
-        Empty {}
-    }
-
-    pub(crate) async fn watch_workspace(
-        &mut self,
-        _: &CallCtx,
-        WatchWorkspace {
-            stream,
-            since,
-            next,
-        }: WatchWorkspace,
-    ) -> Result<WatchPage<Vec<WorkspaceChange>, WorkspaceChange>, Error> {
-        if !next && let Some(page) = self.begin_workspace(stream, since).await? {
-            return Ok(page);
-        }
-        let pages = self
+        let mut pages = self
             .directory
-            .as_mut()
+            .take()
             .filter(|pages| pages.stream == stream)
             .ok_or_else(|| Error::invalid("no workspace baseline to continue"))?;
-        let cursor = pages.cursor;
-        let state = pages.page();
-        let more = !pages.remaining.is_empty();
-        if !more {
-            self.directory = None;
+        if pages.updates.len() > crate::workspace::broadcast::BROADCAST_CAPACITY {
+            return Err(Error::unavailable(
+                "workspace subscription overflowed during baseline",
+            ));
         }
-        Ok(WatchPage::Baseline {
-            cursor,
-            state,
-            more,
-        })
+        let state = pages.page();
+        let seq = pages.seq;
+        let more = !pages.remaining.is_empty();
+        if more {
+            self.directory = Some(pages);
+        } else {
+            self.workspace = Some(WatchCursor { stream, seq });
+            self.events
+                .insert(None, BroadcastStream::new(pages.updates));
+        }
+        Ok(DirectoryPage { seq, state, more })
     }
-}
-
-fn refresh_preview(
-    workspace: &crate::workspace::Workspace,
-    observed: u64,
-    thread: ThreadId,
-    watch: &mut ThreadWatch,
-    wire: &Wire,
-) -> Result<()> {
-    let (revision, version, committed, live) = workspace.live_snapshot(thread);
-    if committed > observed.max(watch.cursor.seq) {
-        return Ok(());
-    }
-    watch.live_revision = revision;
-    if live != watch.live {
-        let delta = viz_protocol::LiveDelta::between(watch.live.as_ref(), live.as_ref());
-        watch.live = live;
-        send_preview(wire, &watch.cursor, delta)?;
-    }
-    watch.live_version = version;
-    Ok(())
-}
-
-fn send_preview(wire: &Wire, cursor: &WatchCursor, delta: viz_protocol::LiveDelta) -> Result<()> {
-    wire.note(delta_line(
-        "thread.delta",
-        cursor.stream,
-        cursor.seq,
-        cursor.seq,
-        &ThreadChange::Live(delta),
-    )?)
 }
 
 struct CheckoutWatch {
@@ -1018,7 +784,8 @@ async fn watch_checkout(
             },
             event = changes.recv() => {
                 match event {
-                    Ok(Change::Committed(record)) if record.thread == Some(thread) => {
+                    Ok(Change::Committed(records)) => {
+                        let Some(record) = records.iter().find(|record| record.thread == Some(thread) && !matches!(record.binding, BindingChange::Unchanged)) else {continue};
                         match &record.binding {
                             BindingChange::Directory(path) if path != &cwd => {}
                             BindingChange::Removed => {

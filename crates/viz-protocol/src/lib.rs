@@ -58,7 +58,7 @@ pub use history::{
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
-    InvalidKey, JournalEpoch, ProjectId, RunId, ThreadId,
+    InvalidKey, ProjectId, RunId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,
@@ -78,7 +78,7 @@ pub use requests::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
-    Delta, GitSnapshot, JournalCursor, Snapshot, StreamId, ThreadChange, ThreadSnapshot, WatchPage,
+    Delta, DirectoryPage, GitSnapshot, Snapshot, ThreadChange, ThreadSnapshot, WatchGeneration,
     WatchWorkspace, WorkspaceSnapshot,
 };
 pub use threads::{
@@ -171,8 +171,6 @@ macro_rules! methods {
     (@wire $response:ty) => { $response };
     (@value $response:ident, revisioned) => { $response.value };
     (@value $response:ident) => { $response };
-    (@revisioned revisioned) => { true };
-    (@revisioned) => { false };
     ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
         $(
         impl private::Sealed for $params {}
@@ -186,15 +184,6 @@ macro_rules! methods {
             }
         }
         )*
-
-        /// Whether the socket must fence this method's result with its workspace revision.
-        #[must_use]
-        pub fn publishes_revision(method: &str) -> bool {
-            match method {
-                $($name => methods!(@revisioned $($revision)?),)*
-                _ => false,
-            }
-        }
 
     };
 }
@@ -248,8 +237,8 @@ macro_rules! with_methods {
             workspace $crate::ReadFile => "files.read", FileContent, OP;
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
             workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
-            session $crate::Watch => "thread.watch", WatchPage<ThreadSnapshot, ThreadChange>, OP;
-            session $crate::WatchWorkspace => "workspace.watch", WatchPage<Vec<WorkspaceChange>, WorkspaceChange>, OP;
+            session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
+            session $crate::WatchWorkspace => "workspace.watch", DirectoryPage, OP;
             session $crate::Unwatch => "thread.unwatch", Empty, OP;
             workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
             workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;

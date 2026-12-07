@@ -743,8 +743,8 @@ mod tests {
     use viz_client::{
         Change, ConnectedThread, SessionEvent, WatchId,
         protocol::{
-            AttachmentCapabilities, EntryPage, Hello, PROTOCOL_VERSION, Snapshot, StreamId,
-            ThreadId, ThreadSnapshot, ThreadState, ThreadStatus, WorkspaceSnapshot,
+            AttachmentCapabilities, EntryPage, Hello, PROTOCOL_VERSION, Snapshot, ThreadId,
+            ThreadSnapshot, ThreadState, ThreadStatus, WatchGeneration, WorkspaceSnapshot,
         },
     };
 
@@ -767,7 +767,7 @@ mod tests {
             environments: Vec::new(),
             harnesses: Vec::new(),
             workspace: Snapshot {
-                stream: StreamId(1),
+                stream: WatchGeneration(1),
                 seq: 1,
                 state: WorkspaceSnapshot {
                     draft_summaries: Vec::new(),

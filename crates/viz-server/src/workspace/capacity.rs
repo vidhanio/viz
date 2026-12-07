@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use viz_protocol::{CapacityWait, ThreadId, ThreadStatus};
 
 use super::{
-    StoredId, Workspace,
+    Workspace,
     supervisor::{SupervisorMsg, supervisor_closed},
     threads::StoredThread,
 };
@@ -342,13 +342,7 @@ impl Workspace {
     pub(super) async fn announce_wait(&self, thread: ThreadId) -> Result<(), Error> {
         self.db
             .write(async move |tx| {
-                let thread_key = thread.stored();
-                sqlx::query!(
-                    "INSERT OR IGNORE INTO change_keys (kind, key) VALUES ('thread', ?1)",
-                    thread_key,
-                )
-                .execute(&mut **tx)
-                .await?;
+                tx.effects.insert(super::broadcast::Effect::Thread(thread));
                 Ok(())
             })
             .await

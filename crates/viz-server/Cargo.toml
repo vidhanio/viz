@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 viz-rpc.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["sqlite-preupdate-hook"] }
 base64.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 infer.workspace = true
@@ -22,6 +22,7 @@ serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
 tokio = { workspace = true, features = [
   "fs",
   "io-util",

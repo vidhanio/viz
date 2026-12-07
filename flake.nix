@@ -109,7 +109,10 @@
           commonArgs = {
             inherit src;
             strictDeps = true;
-            nativeBuildInputs = [ pkgs.pkg-config ];
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.rustPlatform.bindgenHook
+            ];
             cargoVendorDir = craneLib.vendorCargoDeps {
               inherit src;
               overrideVendorGitCheckout =
@@ -247,6 +250,7 @@
               pkgs.cargo-edit
               pkgs.cargo-deny
               pkgs.cargo-nextest
+              pkgs.rustPlatform.bindgenHook
               pkgs.clang
               pkgs.mold
               pkgs.pkg-config

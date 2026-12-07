@@ -42,8 +42,6 @@ pub(crate) struct StoredProject {
     pub(crate) path: String,
     pub(in crate::workspace) name: String,
     id: ProjectId,
-    git: bool,
-    branch: Option<String>,
 }
 
 /// The raw row shape before ids are decoded.
@@ -52,8 +50,6 @@ struct ProjectRow {
     id: Vec<u8>,
     path: String,
     name: String,
-    git: i64,
-    branch: Option<String>,
 }
 
 impl ProjectRow {
@@ -62,8 +58,6 @@ impl ProjectRow {
             id: ProjectId::from_stored(&self.id)?,
             path: self.path,
             name: self.name,
-            git: self.git != 0,
-            branch: self.branch,
         })
     }
 }
@@ -76,10 +70,7 @@ impl StoredProject {
         let path_value = path;
         let row = sqlx::query_as!(
             ProjectRow,
-            "SELECT id, path, name,
-                    coalesce((SELECT is_git FROM checkouts WHERE path = projects.path), 0)
-                        AS \"git!: i64\",
-                    (SELECT branch FROM checkouts WHERE path = projects.path) AS branch
+            "SELECT id, path, name
              FROM projects WHERE path = ?1",
             path_value,
         )
@@ -104,8 +95,6 @@ impl StoredProject {
             id: ProjectId::new(),
             path: path.to_owned(),
             name: name.to_owned(),
-            git: false,
-            branch: None,
         };
         let project_key = project.id.stored();
         let project_path = project.path.clone();
@@ -150,31 +139,31 @@ impl StoredProject {
         )
     }
 
-    pub(in crate::workspace) fn into_project(self) -> Project {
+    pub(in crate::workspace) fn into_project(self, checkouts: &super::git::Checkouts) -> Project {
+        let info = checkouts.get(Path::new(&self.path));
         Project {
             id: self.id,
             path: self.path,
             name: self.name,
-            git: self.git,
-            branch: self.branch,
+            git: info.is_some_and(|info| matches!(info.head, super::git::CheckoutHead::Git { .. })),
+            branch: info.and_then(super::git::CheckoutInfo::branch),
         }
     }
 }
 
 pub(in crate::workspace) async fn project_rows(
     db: &mut SqliteConnection,
+    checkouts: &super::git::Checkouts,
 ) -> Result<Vec<Project>, Error> {
     let rows = sqlx::query_as!(
         ProjectRow,
-        "SELECT id, path, name,
-                coalesce((SELECT is_git FROM checkouts WHERE path = projects.path), 0) AS git,
-                (SELECT branch FROM checkouts WHERE path = projects.path) AS branch
+        "SELECT id, path, name
          FROM projects ORDER BY name, path",
     )
     .fetch_all(db)
     .await?;
     rows.into_iter()
-        .map(|row| Ok(row.into_project()?.into_project()))
+        .map(|row| Ok(row.into_project()?.into_project(checkouts)))
         .collect()
 }
 
@@ -225,16 +214,28 @@ impl Workspace {
             })
             .await?;
         drop(adoption);
+        let mut observations = self.broadcast.checkouts.subscribe();
+        tokio::select! {
+            result = observations.wait_for(|paths| paths.get(Path::new(&project)).is_none_or(|info| info.head != super::git::CheckoutHead::Pending)) => {
+                drop(result.map_err(Error::corrupt)?);
+            }
+            () = self.closing.cancelled() => return Err(Error::WriterStopped),
+        }
         self.read_project(&project).await
     }
 
-    pub(crate) async fn rename_project(&self, path: &str, name: String) -> Result<(), Error> {
+    pub(crate) async fn rename_project(
+        &self,
+        path: &str,
+        name: String,
+    ) -> Result<viz_protocol::Revisioned<viz_protocol::Empty>, Error> {
         let name = validate_name(&name)?;
         let path = path.to_owned();
         self.db
-            .write(async move |tx| {
+            .write_revisioned(async move |tx| {
                 let mut project = StoredProject::require(tx, &path).await?;
-                project.rename(tx, name).await
+                project.rename(tx, name).await?;
+                Ok(viz_protocol::Empty {})
             })
             .await
     }

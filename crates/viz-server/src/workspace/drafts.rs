@@ -150,13 +150,16 @@ impl Workspace {
     /// thread's draft is the one with [`DraftId::for_thread`]. Every
     /// attachment it references must be a stored blob, checked in the same
     /// transaction, so a saved draft never names bytes that are gone.
-    pub(crate) async fn save_draft(&self, save: SaveDraft) -> Result<DraftWritten, Error> {
+    pub(crate) async fn save_draft(
+        &self,
+        save: SaveDraft,
+    ) -> Result<viz_protocol::Revisioned<DraftWritten>, Error> {
         let SaveDraft {
             draft,
             expected_revision,
         } = save;
         self.db
-            .write(async move |tx| {
+            .write_revisioned(async move |tx| {
                 let (thread, launch) = match &draft.target {
                     DraftTarget::Thread { thread } => {
                         if draft.id != DraftId::for_thread(*thread) {
@@ -199,9 +202,12 @@ impl Workspace {
 
     /// Deletes a draft if it is still at the revision the caller expects. A
     /// draft that is already gone counts as deleted.
-    pub(crate) async fn delete_draft(&self, delete: DeleteDraft) -> Result<DraftWritten, Error> {
+    pub(crate) async fn delete_draft(
+        &self,
+        delete: DeleteDraft,
+    ) -> Result<viz_protocol::Revisioned<DraftWritten>, Error> {
         self.db
-            .write(async move |tx| {
+            .write_revisioned(async move |tx| {
                 match revision(tx, delete.draft).await? {
                     None => return Ok(DraftWritten::Deleted),
                     Some(current) if current != delete.expected_revision => {

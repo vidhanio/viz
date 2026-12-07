@@ -3,16 +3,16 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Delta, Empty, GitStatus, RunFailure, RunId, StreamId, ThreadChange, ThreadId, ThreadState,
+    Delta, Empty, GitStatus, RunFailure, RunId, ThreadChange, ThreadId, ThreadState,
+    WatchGeneration,
 };
 
 /// `thread.watch` params: read a baseline and start receiving thread deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watch {
-    pub stream: StreamId,
+    pub stream: WatchGeneration,
     /// The thread.
     pub thread: ThreadId,
-    pub since: Option<crate::JournalCursor>,
 }
 
 /// `thread.unwatch` params: stop watching a thread.

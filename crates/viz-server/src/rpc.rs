@@ -405,11 +405,11 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         RenameProject::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<RenameProject>(raw)?;
-                server
+                let reply = server
                     .workspace
                     .rename_project(&input.project, input.name)
                     .await?;
-                encode_response::<RenameProject>(Empty {})
+                encode_response::<RenameProject>(reply)
             })
         })),
         BrowseFolders::NAME => Some(Route::Service(|server, ctx, raw| {

@@ -405,31 +405,26 @@ impl Workspace {
     ) -> Result<(), Error> {
         self.db
             .write(async move |tx| {
-                if reachable {
-                    let environment_value_2 = environment.clone();
-                    sqlx::query!(
-                        "INSERT OR IGNORE INTO change_links VALUES (?1)",
-                        environment_value_2,
-                    )
-                    .execute(&mut **tx)
-                    .await?;
+                let peers = Arc::make_mut(&mut tx.peers);
+                let changed = if reachable {
+                    peers.insert(environment.clone())
                 } else {
-                    let environment_value_3 = environment.clone();
-                    sqlx::query!(
-                        "DELETE FROM change_links WHERE environment = ?1",
-                        environment_value_3,
+                    peers.remove(&environment)
+                };
+                if changed {
+                    let children = sqlx::query_scalar!(
+                        "SELECT DISTINCT child FROM delegated_runs WHERE environment = ?1",
+                        environment
                     )
-                    .execute(&mut **tx)
+                    .fetch_all(&mut **tx)
                     .await?;
+                    for child in children {
+                        tx.effects
+                            .insert(super::broadcast::Effect::Child(ThreadId::from_stored(
+                                &child,
+                            )?));
+                    }
                 }
-                let environment_value_4 = environment.clone();
-                sqlx::query!(
-                    "INSERT OR IGNORE INTO change_keys
-                     SELECT 'child', child FROM delegated_runs WHERE environment = ?1",
-                    environment_value_4,
-                )
-                .execute(&mut **tx)
-                .await?;
                 Ok(())
             })
             .await

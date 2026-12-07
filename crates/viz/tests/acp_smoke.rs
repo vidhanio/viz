@@ -26,15 +26,14 @@ use viz_client::{
     protocol::{
         AnswerRequest, Body, CapacityWait, ChildThread, ConfigureThread, CreateProject,
         DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData, FormValue, Harness,
-        HarnessOptions, IdempotencyKey, ImportSession, JournalCursor, LaunchThread, Launched,
-        ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses,
-        ListRequests, ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue,
-        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild, ReadThreadState,
-        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
-        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
-        SetupFailureReason, StopReason, StopScope, StopThread, StreamId, ThreadChange, ThreadId,
-        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitThread, Watch,
-        WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
+        HarnessOptions, IdempotencyKey, ImportSession, LaunchThread, Launched, ListChildren,
+        ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListRequests,
+        ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch,
+        Placement, Prompt, PromptRef, ReadChild, ReadThreadState, RenameProject, RequestAnswer,
+        RequestBody, RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason,
+        RunId, RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope,
+        StopThread, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
+        UpdateThread, WaitThread, WatchGeneration, WorktreeTarget, limits, rpc::ErrorCode,
     },
 };
 
@@ -2329,13 +2328,10 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
         let state = wait_pending_state(&mut client, thread).await?;
         let request = state.requests[0].id;
         let directory = WatchWorkspace {
-            stream: StreamId(42),
-            since: None,
+            stream: WatchGeneration(42),
             next: false,
         };
-        let WatchPage::Baseline { cursor, state, .. } = client.request(&directory).await? else {
-            bail!("missing directory baseline");
-        };
+        let state = client.request(&directory).await?.state;
         ensure!(state.iter().any(|change| matches!(
             change,
             WorkspaceChange::ThreadUpsert { thread: summary }
@@ -2389,25 +2385,14 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
                 .await?;
         }
         client.request(&answer("blue")).await?;
-        let WatchPage::Replay { changes, .. } = client
-            .request(&WatchWorkspace {
-                since: Some(cursor),
-                ..directory
-            })
-            .await?
-        else {
-            bail!("missing directory changes after answering");
-        };
-        ensure!(
-            changes.iter().any(|change| matches!(
-                change,
-                WorkspaceChange::ThreadUpsert { thread: summary }
-                    if summary.id == thread
-                        && summary.status == ThreadStatus::Working
-                        && !summary.awaiting_question && !summary.lifecycle.unread
-            )),
-            "answering should clear directory attention before the run ends"
-        );
+        loop {
+            let notification = client.connection.notifications.recv().await.context("directory watch closed")?;
+            if let viz_client::protocol::Notification::WorkspaceDelta(delta) = notification
+                && delta.stream == directory.stream && delta.change.iter().any(|change| matches!(
+                    change, WorkspaceChange::ThreadUpsert { thread: summary }
+                        if summary.id == thread && summary.status == ThreadStatus::Working && !summary.awaiting_question
+                )) {break;}
+        }
         fs::write(release, "")?;
         ensure!(
             wait_answer(&client, thread, run).await? == "echo: colour blue",
@@ -4079,10 +4064,8 @@ fn toml_string(path: &Path) -> Result<String> {
 }
 
 #[tokio::test]
-async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Result<()> {
-    use viz_client::protocol::{
-        Draft, DraftId, DraftTarget, ReadDraft, SaveDraft, StreamId, WatchPage, WatchWorkspace,
-    };
+async fn workspace_bootstrap_lists_large_drafts_after_restart() -> Result<()> {
+    use viz_client::protocol::{Draft, DraftId, DraftTarget, ReadDraft, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -4122,34 +4105,12 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
                 .context("draft missing")?;
             ensure!(loaded.prompt.text.len() == 800_000);
         }
-        let watch = WatchWorkspace {
-            stream: StreamId(42),
-            since: None,
-            next: false,
-        };
-        let WatchPage::Baseline { cursor, .. } = driver.request(&watch).await? else {
-            bail!("missing raw directory baseline");
-        };
         drop(driver);
         stop(&mut server).await?;
         server = daemon.spawn()?;
-        let driver = connect(&mut server, &endpoint).await?;
-        ensure!(matches!(
-            driver
-                .request(&WatchWorkspace {
-                    since: Some(cursor),
-                    ..watch
-                })
-                .await?,
-            WatchPage::Reset
-        ));
-        let WatchPage::Baseline {
-            cursor: restarted, ..
-        } = driver.request(&watch).await?
-        else {
-            bail!("missing restarted directory baseline");
-        };
-        ensure!(restarted.epoch != cursor.epoch && restarted.seq >= cursor.seq);
+        let mut driver = connect(&mut server, &endpoint).await?;
+        let restarted = driver.watch_workspace().await?;
+        ensure!(restarted.state == directory.state);
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -4271,58 +4232,8 @@ fn has_tool_title(entries: &[Entry], title: &str) -> bool {
 }
 
 #[tokio::test]
-async fn an_idle_thread_watch_survives_journal_retention() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-    time::timeout(Duration::from_secs(120), async {
-        let endpoint = daemon.endpoint();
-        let mut driver = connect(&mut server, &endpoint).await?;
-        driver.watch_workspace().await?;
-        let watched = driver.request(&LaunchThread::default()).await?;
-        ensure!(
-            matches!(
-                driver.watch_thread(watched.thread).await?,
-                Some(Change::ThreadSnapshot { .. })
-            ),
-            "thread watch did not return a baseline"
-        );
-        let live = driver.live_client()?;
-        let other = driver.request(&LaunchThread::default()).await?;
-        // Each update journals a thread and a directory row. Staying above
-        // the 8192-row retention window prunes the watched thread's baseline.
-        // The session drains its own connection, so these updates advance the
-        // idle watch instead of overflowing its notification inbox.
-        for batch in 0..50_u32 {
-            for index in 0..100_u32 {
-                live.request(&UpdateThread {
-                    thread: other.thread,
-                    title: Patch::Set(format!("other {batch} {index}")),
-                    project: Patch::Keep,
-                })
-                .await?;
-            }
-        }
-        drop(driver);
-        let mut reconnected = TestClient::connect(&daemon.endpoint(), None).await?;
-        let Some(Change::ThreadSnapshot { state, .. }) =
-            reconnected.watch_thread(watched.thread).await?
-        else {
-            bail!("missing reconnected thread state");
-        };
-        ensure!(
-            !state.resumed,
-            "an idle watch replayed instead of taking a fresh baseline after retention"
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("idle watch retention test timed out")??;
-    stop(&mut server).await
-}
-
-#[tokio::test]
 async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()> {
-    use viz_client::protocol::{Notification, StreamId, ThreadChange, Watch, WatchPage};
+    use viz_client::protocol::{Notification, ThreadChange, Watch, WatchGeneration};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -4345,20 +4256,9 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
                 .request(&LaunchThread::default())
                 .await?
                 .thread;
-            let stream = StreamId(u64::from(cycle) + 1);
-            let baseline = connection
-                .client
-                .request(&Watch {
-                    thread,
-                    stream,
-                    since: None,
-                })
-                .await?;
-            ensure!(
-                matches!(baseline, WatchPage::Baseline { .. }),
-                "watch {} did not return a baseline",
-                cycle + 1
-            );
+            let stream = WatchGeneration(u64::from(cycle) + 1);
+            let baseline = connection.client.request(&Watch { thread, stream }).await?;
+            ensure!(baseline.stream == stream);
             connection
                 .client
                 .request(&DeleteThread {
@@ -4638,13 +4538,13 @@ async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines()
 }
 
 #[tokio::test]
-async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Result<()> {
-    use viz_client::protocol::{StreamId, WatchPage, WatchWorkspace, WorkspaceChange};
+async fn workspace_pages_share_a_revision_and_buffer_concurrent_changes() -> Result<()> {
+    use viz_client::protocol::{WatchGeneration, WatchWorkspace, WorkspaceChange};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(20), async {
-        let driver = connect(&mut server, &daemon.endpoint()).await?;
+        let mut driver = connect(&mut server, &daemon.endpoint()).await?;
         let mut projects = Vec::new();
         for index in 0..34 {
             let path = daemon.root.path().join(format!("project-{index}"));
@@ -4655,20 +4555,15 @@ async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Res
             }).await?;
             projects.push(path);
         }
-        let watch = WatchWorkspace { stream: StreamId(11), since: None, next: false };
-        let WatchPage::Baseline { cursor, mut state, mut more } = driver.request(&watch).await? else {
-            bail!("missing first bootstrap page");
-        };
+        let watch = WatchWorkspace { stream: WatchGeneration(11), next: false };
+        let viz_client::protocol::DirectoryPage { seq, mut state, mut more } = driver.request(&watch).await?;
         ensure!(more, "fixture should span directory pages");
         let changed = projects.last().context("missing last project")?.clone();
         driver.request(&RenameProject { project: changed.clone(), name: "renamed".into() }).await?;
         while more {
-            let WatchPage::Baseline { cursor: next_cursor, state: next, more: continues } =
-                driver.request(&WatchWorkspace { next: true, ..watch }).await?
-            else {
-                bail!("missing subsequent bootstrap page");
-            };
-            ensure!(cursor == next_cursor);
+            let viz_client::protocol::DirectoryPage { seq: next_seq, state: next, more: continues } =
+                driver.request(&WatchWorkspace { next: true, ..watch }).await?;
+            ensure!(seq == next_seq);
             state.extend(next);
             more = continues;
         }
@@ -4676,11 +4571,11 @@ async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Res
         ensure!(state.iter().any(|change| matches!(change,
             WorkspaceChange::ProjectUpsert { project } if project.path == changed && project.name.starts_with('3')
         )));
-        let WatchPage::Replay { changes, cursor: next, more: false } = driver.request(&WatchWorkspace { since: Some(cursor), ..watch }).await? else {
-            bail!("expected one replay page");
+        let Some(viz_client::protocol::Notification::WorkspaceDelta(delta)) = driver.connection.notifications.recv().await else {
+            bail!("expected the buffered rename after the final baseline page");
         };
-        ensure!(next.seq > cursor.seq);
-        ensure!(changes.iter().any(|change| matches!(change,
+        ensure!(delta.base == seq && delta.seq > seq);
+        ensure!(delta.change.iter().any(|change| matches!(change,
             WorkspaceChange::ProjectUpsert { project } if project.path == changed && project.name == "renamed"
         )));
         Ok::<_, anyhow::Error>(())
@@ -4706,17 +4601,6 @@ fn big_tool_entry(entries: &[Entry]) -> Option<&Entry> {
 
 fn live_big_tool(live: Option<&LiveTurn>) -> Option<ToolCall> {
     live?.entries.iter().find_map(big_tool).cloned()
-}
-
-fn replayed_big_tool(changes: &[ThreadChange]) -> Option<&Entry> {
-    for change in changes {
-        if let ThreadChange::Upsert(entries) = change
-            && let Some(entry) = big_tool_entry(entries)
-        {
-            return Some(entry);
-        }
-    }
-    None
 }
 
 async fn committed_big_tool(viewer: &mut TestClient) -> Result<Entry> {
@@ -4746,29 +4630,6 @@ fn assert_bounded_big_tool(entry: &Entry) -> Result<()> {
         "big tool exceeded the whole-entry wire budget"
     );
     Ok(())
-}
-
-async fn replay_all(
-    writer: &TestClient,
-    watch: &Watch,
-    mut since: Option<JournalCursor>,
-) -> Result<Vec<ThreadChange>> {
-    let mut changes = Vec::new();
-    loop {
-        let WatchPage::Replay {
-            cursor,
-            changes: page,
-            more,
-        } = writer.request(&Watch { since, ..*watch }).await?
-        else {
-            bail!("committed big tool reset the subscription");
-        };
-        changes.extend(page);
-        since = Some(cursor);
-        if !more {
-            return Ok(changes);
-        }
-    }
 }
 
 async fn all_entries(writer: &TestClient, thread: ThreadId) -> Result<Vec<Entry>> {
@@ -4885,7 +4746,7 @@ async fn opaque_tool_metadata_keeps_the_tool_hydratable() -> Result<()> {
 }
 
 #[tokio::test]
-async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
+async fn oversized_tool_is_bounded_in_live_updates_and_history() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(60), async {
@@ -4924,14 +4785,6 @@ async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
             live.title.len()
         );
 
-        let watch = Watch {
-            thread,
-            stream: StreamId(92),
-            since: None,
-        };
-        let WatchPage::Baseline { cursor, .. } = writer.request(&watch).await? else {
-            bail!("missing raw baseline before commit");
-        };
         fs::write(&release, "")?;
         let settled = writer
             .request(&WaitThread {
@@ -4949,11 +4802,6 @@ async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
 
         let committed = committed_big_tool(&mut viewer).await?;
         assert_bounded_big_tool(&committed)?;
-
-        let replayed = replay_all(&writer, &watch, Some(cursor)).await?;
-        let replayed_tool =
-            replayed_big_tool(&replayed).context("replay did not carry the big tool")?;
-        assert_bounded_big_tool(replayed_tool)?;
 
         let fresh = all_entries(&writer, thread).await?;
         let entry = big_tool_entry(&fresh).context("fresh history did not carry the big tool")?;

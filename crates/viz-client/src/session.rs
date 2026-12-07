@@ -27,9 +27,9 @@ use tokio::{
 };
 use viz_protocol::{
     Delta, Environment, GitStatus, Harness, Hello, ListEnvironments, ListHarnesses, ListRequests,
-    Notification, Snapshot, StreamId, ThreadChange, ThreadId, ThreadSnapshot, ThreadState, Unwatch,
-    UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot,
-    limits, rpc::ErrorCode,
+    Notification, Snapshot, ThreadChange, ThreadId, ThreadSnapshot, ThreadState, Unwatch,
+    UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange,
+    WorkspaceSnapshot, limits, rpc::ErrorCode,
 };
 
 use crate::{Client, Connection, Endpoint, Error, Result, SessionId, workspace::WorkspaceReplica};
@@ -481,7 +481,7 @@ enum Dialed {
 /// Cursors for one live connection.
 struct LiveState {
     session: SessionId,
-    workspace_stream: StreamId,
+    workspace_stream: WatchGeneration,
     workspace_seq: u64,
     thread: Option<WatchedThread>,
     git: Option<WatchedGit>,
@@ -494,7 +494,12 @@ struct WatchedThread {
 }
 
 impl WatchedThread {
-    fn advance(&mut self, stream: StreamId, base: u64, seq: u64) -> std::result::Result<(), Ended> {
+    fn advance(
+        &mut self,
+        stream: WatchGeneration,
+        base: u64,
+        seq: u64,
+    ) -> std::result::Result<(), Ended> {
         if self.cursor.advances(stream, base, seq) {
             Ok(())
         } else {
@@ -514,27 +519,22 @@ struct WatchedGit {
 /// Position of one live watch stream.
 #[derive(Clone, Copy)]
 struct WatchCursor {
-    stream: StreamId,
+    stream: WatchGeneration,
     seq: u64,
 }
 
 impl WatchCursor {
-    const fn new(stream: StreamId, seq: u64) -> Self {
+    const fn new(stream: WatchGeneration, seq: u64) -> Self {
         Self { stream, seq }
     }
 
     /// Accepts a delta that advances this cursor to `seq`.
-    fn advances(&mut self, stream: StreamId, base: u64, seq: u64) -> bool {
+    fn advances(&mut self, stream: WatchGeneration, base: u64, seq: u64) -> bool {
         if stream != self.stream || base != self.seq || seq <= self.seq {
             return false;
         }
         self.seq = seq;
         true
-    }
-
-    /// Whether a live delta reuses the current sequence instead of advancing.
-    fn is_current(&self, stream: StreamId, base: u64, seq: u64) -> bool {
-        stream == self.stream && base == self.seq && seq == self.seq
     }
 }
 
@@ -551,7 +551,7 @@ struct Established {
 
 /// One thread baseline with the stream allocated for it.
 struct Baseline<T> {
-    stream: StreamId,
+    stream: WatchGeneration,
     seq: u64,
     state: T,
 }
@@ -924,16 +924,8 @@ impl Session {
         }
         match delta.change {
             ThreadChange::Live(update) => {
-                // Live deltas reuse the baseline sequence instead of advancing
-                // it.
-                if !watched
-                    .cursor
-                    .is_current(delta.stream, delta.base, delta.seq)
-                {
-                    return Err(Ended::Lost(Error::Closed(
-                        "the thread watch lost its place".into(),
-                    )));
-                }
+                watched.advance(delta.stream, delta.base, delta.seq)?;
+                state.thread = Some(watched);
                 self.emit(SessionEvent::Change {
                     session: state.session,
                     change: Change::Thread {
@@ -1324,95 +1316,49 @@ async fn establish(
 async fn watch_thread_baseline(
     client: &Client,
     request: WatchRequest,
-    stream: StreamId,
+    stream: WatchGeneration,
 ) -> Result<Baseline<ThreadSnapshot>> {
-    match client
+    let snapshot = client
         .request(&Watch {
             thread: request.thread,
             stream,
-            since: None,
         })
-        .await?
-    {
-        WatchPage::Baseline {
-            cursor,
-            state,
-            more: false,
-        } => {
-            let mut state = state;
-            state
-                .state
-                .hydrate_thread_state(client, request.thread)
-                .await?;
-            Ok(Baseline {
-                stream,
-                seq: cursor.seq,
-                state,
-            })
-        }
-        WatchPage::Baseline { more: true, .. } => Err(Error::Closed(
-            "the server returned a partial thread baseline".into(),
-        )),
-        WatchPage::Replay { .. } | WatchPage::Reset => Err(Error::Closed(
-            "the server did not return a thread baseline".into(),
-        )),
-    }
+        .await?;
+    let mut state = snapshot.state;
+    state
+        .state
+        .hydrate_thread_state(client, request.thread)
+        .await?;
+    Ok(Baseline {
+        stream: snapshot.stream,
+        seq: snapshot.seq,
+        state,
+    })
 }
 
 /// Allocates the next client-side watch stream.
-const fn next_stream(stream: &mut u64) -> StreamId {
+const fn next_stream(stream: &mut u64) -> WatchGeneration {
     *stream = stream.wrapping_add(1);
-    StreamId(*stream)
+    WatchGeneration(*stream)
 }
 
 /// Reads a full workspace baseline, then opens the live subscription from its
 /// cursor so no change between the first page and the subscription is lost.
 async fn workspace_baseline(client: &Client) -> Result<Snapshot<WorkspaceSnapshot>> {
-    let stream = StreamId(1);
+    let stream = WatchGeneration(1);
     let mut replica = WorkspaceReplica::default();
     let mut next = false;
-    let mut since = None;
     loop {
-        match client
-            .request(&WatchWorkspace {
+        let page = client.request(&WatchWorkspace { stream, next }).await?;
+        replica.apply_batch(page.seq, page.state);
+        if !page.more {
+            return Ok(Snapshot {
                 stream,
-                since,
-                next,
-            })
-            .await?
-        {
-            WatchPage::Baseline {
-                cursor,
-                state,
-                more,
-            } => {
-                replica.apply_batch(cursor.seq, state);
-                next = more;
-                if !more {
-                    since = Some(cursor);
-                }
-            }
-            WatchPage::Replay {
-                cursor,
-                changes,
-                more,
-            } => {
-                replica.apply_batch(cursor.seq, changes);
-                if !more {
-                    return Ok(Snapshot {
-                        stream,
-                        seq: cursor.seq,
-                        state: replica.snapshot(),
-                    });
-                }
-                since = Some(cursor);
-            }
-            WatchPage::Reset => {
-                return Err(Error::Closed(
-                    "the workspace watch was reset during setup".into(),
-                ));
-            }
+                seq: page.seq,
+                state: replica.snapshot(),
+            });
         }
+        next = true;
     }
 }
 

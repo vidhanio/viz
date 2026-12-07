@@ -148,6 +148,10 @@ impl Desktop {
         if watch.latest() == Some(thread) {
             return;
         }
+        self.model.cache.cancel_pending_history();
+        self.model.connection.live.pending_entries.clear();
+        self.model.connection.live.queued_entries.clear();
+        self.model.timeline.entry_actions.clear();
         let request = self.session().watch_thread(thread);
         if self.model.connected() {
             self.model.selection.watch.begin(request, thread);
@@ -516,29 +520,38 @@ impl Desktop {
         params: UpdateThread,
         tx: &mut Tx,
     ) {
+        let watch = self.model.selection.watch;
         let sent = self.spawn_rpc(
             move |live| async move { live.client.request_revisioned(&params).await },
-            move |desktop, tx, res| match res {
-                Ok(reply) => {
-                    if let Some(op_id) = op_id {
-                        desktop
-                            .model
-                            .cache
-                            .workspace
-                            .acknowledge_thread_edit(op_id, reply.rev);
+            move |desktop, tx, res| {
+                if desktop.model.selection.watch != watch {
+                    if let Some(ticket) = op_id {
+                        desktop.model.cache.workspace.finish_thread_edit(ticket);
                     }
+                    return;
                 }
-                Err(viz_client::Error::Closed(_)) => {}
-                Err(err) => {
-                    if let Some(op_id) = op_id {
-                        desktop.model.cache.workspace.finish_thread_edit(op_id);
+                match res {
+                    Ok(reply) => {
+                        if let Some(op_id) = op_id {
+                            desktop
+                                .model
+                                .cache
+                                .workspace
+                                .acknowledge_thread_edit(op_id, reply.rev);
+                        }
                     }
-                    desktop.show_toast(
-                        tx,
-                        "Request failed",
-                        Some(viz_client::report(&err)),
-                        crate::ui::Tone::Danger,
-                    );
+                    Err(viz_client::Error::Closed(_)) => {}
+                    Err(err) => {
+                        if let Some(op_id) = op_id {
+                            desktop.model.cache.workspace.finish_thread_edit(op_id);
+                        }
+                        desktop.show_toast(
+                            tx,
+                            "Request failed",
+                            Some(viz_client::report(&err)),
+                            crate::ui::Tone::Danger,
+                        );
+                    }
                 }
             },
         );

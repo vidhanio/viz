@@ -74,7 +74,7 @@ pub(crate) fn encode(value: impl Serialize) -> Result<Box<RawValue>, Error> {
 /// Encodes a method's declared response type, so a route returning any other
 /// type fails to compile at the call site.
 pub(crate) fn encode_response<M: viz_protocol::Method>(
-    response: M::Response,
+    response: M::WireResponse,
 ) -> Result<Box<RawValue>, Error> {
     encode(response)
 }

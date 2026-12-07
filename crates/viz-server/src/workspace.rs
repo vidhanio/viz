@@ -10,6 +10,7 @@
 )]
 
 mod blobs;
+pub(crate) mod broadcast;
 mod capacity;
 pub(crate) mod db;
 mod delegations;
@@ -19,7 +20,6 @@ pub(crate) mod files;
 mod git;
 mod harnesses;
 mod ids;
-pub(crate) mod journal;
 pub(crate) mod projects;
 mod reconcile;
 pub(crate) mod requests;
@@ -44,13 +44,13 @@ use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, RunId, ThreadId};
 
-use self::{db::Database, supervisor::SupervisorMsg};
 pub(crate) use self::{
+    broadcast::{Change, WatchLease},
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
     ids::StoredId,
-    journal::{Change, LiveUpdate, WatchLease},
 };
+use self::{db::Database, supervisor::SupervisorMsg};
 
 pub(crate) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     Ok(serde_json::to_string(value)?)
@@ -74,11 +74,19 @@ use crate::{
     workspace::threads::Checkout,
 };
 
+pub(crate) type DirectoryEvents = tokio::sync::broadcast::Receiver<Change>;
+
+pub(crate) struct DirectoryBaseline {
+    pub(crate) updates: tokio::sync::broadcast::Receiver<Change>,
+    pub(crate) seq: u64,
+    pub(crate) changes: Vec<viz_protocol::WorkspaceChange>,
+}
+
 pub(crate) struct Workspace {
     /// Concurrent WAL reader pool paired with a serialized synchronous SQLite
     /// writer thread.
     pub(crate) db: Arc<Database>,
-    pub(crate) journal: Arc<journal::Journal>,
+    pub(crate) broadcast: Arc<broadcast::Publication>,
     /// The lock on the state directory, held for the server's lifetime.
     state: state_dir::StateDir,
     /// The database file opened at startup; cleanup refuses to run against
@@ -204,13 +212,13 @@ impl Workspace {
         let (reservations, reservation_owner) = reservations::Reservations::new();
         tokio::spawn(reservation_owner);
         let (mut capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
-        let journal = Arc::new(journal::Journal::new(
+        let broadcast = Arc::new(broadcast::Publication::new(
             config.environment.clone(),
             &config.harnesses,
             catalogue.clone(),
             waits.clone(),
         ));
-        let writer_journal = Arc::clone(&journal);
+        let writer_journal = Arc::clone(&broadcast);
         let db = Database::open(&path, writer_journal).await?;
         let identity = state_dir::DbIdentity::of(&path).map_err(|source| OpenError::Resolve {
             path: path.clone(),
@@ -235,7 +243,7 @@ impl Workspace {
         // Settlement runs before any thread can be admitted, so attempts left
         // running by a previous process cannot hold quota slots.
         db.write(async |tx| {
-            git::refresh_checkouts(tx).await?;
+            tx.reconcile_membership().await?;
             runs::recover(tx).await
         })
         .await
@@ -244,7 +252,7 @@ impl Workspace {
         let (checks, check_inbox) = tokio::sync::mpsc::unbounded_channel();
         let workspace = Arc::new(Self {
             db,
-            journal,
+            broadcast,
             state,
             identity,
             environment: config.environment.clone(),
@@ -303,42 +311,40 @@ impl Workspace {
     }
 
     pub(crate) async fn list_projects(&self) -> Result<viz_protocol::ProjectList, Error> {
-        let journal = Arc::clone(&self.journal);
-        let (rev, projects) = self
-            .db
-            .read(async move |db| {
-                Ok((
-                    journal.cursor(db).await?.seq,
-                    projects::project_rows(db).await?,
-                ))
+        self.db
+            .write(async |tx| {
+                let checkouts = Arc::clone(&tx.checkouts);
+                Ok(viz_protocol::ProjectList {
+                    rev: tx.revision(),
+                    projects: projects::project_rows(tx, &checkouts).await?,
+                })
             })
-            .await?;
-        Ok(viz_protocol::ProjectList { rev, projects })
+            .await
     }
 
-    /// The frozen directory and its cursor are read in the same WAL snapshot.
-    pub(crate) async fn snapshot(
-        &self,
-    ) -> Result<
-        (
-            viz_protocol::JournalCursor,
-            Vec<viz_protocol::WorkspaceChange>,
-        ),
-        Error,
-    > {
-        let journal = Arc::clone(&self.journal);
+    /// Pins the directory and installs its receiver between commits on the
+    /// writer.
+    pub(crate) async fn snapshot(&self) -> Result<DirectoryBaseline, Error> {
+        let broadcast = Arc::clone(&self.broadcast);
         self.db
-            .read(async move |db| Ok((journal.cursor(db).await?, journal.directory(db).await?)))
+            .write(async move |tx| {
+                let updates = broadcast.updates.subscribe();
+                Ok(DirectoryBaseline {
+                    updates,
+                    seq: tx.revision(),
+                    changes: broadcast.directory(tx).await?,
+                })
+            })
             .await
     }
 
     pub(crate) async fn read_project(&self, path: &str) -> Result<crate::wire::Project, Error> {
         let path = path.to_owned();
         self.db
-            .read(async move |db| {
+            .write(async move |db| {
                 Ok(projects::StoredProject::require(db, &path)
                     .await?
-                    .into_project())
+                    .into_project(&db.checkouts))
             })
             .await
     }
@@ -349,39 +355,35 @@ impl Workspace {
         project: Option<&str>,
     ) -> Result<viz_protocol::ThreadList, Error> {
         let project = project.map(str::to_owned);
-        let journal = Arc::clone(&self.journal);
-        let (rev, records) = self
-            .db
-            .read(async move |db| {
-                Ok((
-                    journal.cursor(db).await?.seq,
-                    threads::thread_rows(db, archived, project.as_deref()).await?,
-                ))
+        let broadcast = Arc::clone(&self.broadcast);
+        self.db
+            .write(async move |tx| {
+                let rows = threads::thread_rows(tx, archived, project.as_deref()).await?;
+                Ok(viz_protocol::ThreadList {
+                    rev: tx.revision(),
+                    threads: rows
+                        .into_iter()
+                        .map(|row| broadcast.summary(row, &tx.checkouts))
+                        .collect(),
+                })
             })
-            .await?;
-        Ok(viz_protocol::ThreadList {
-            rev,
-            threads: records
-                .into_iter()
-                .map(|row| self.journal.summary(row))
-                .collect(),
-        })
+            .await
     }
 
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
         let views = Arc::clone(&self.db);
         let catalogue = self.catalogue.clone();
         let waits = self.waits.clone();
-        let mut state = self
-            .db
-            .read(async move |db| {
-                let mut state = threads::state_row(db, thread, &catalogue, &waits).await?;
-                state.live = views.live().snapshot(thread).3;
+        self.db
+            .write(async move |tx| {
+                let checkouts = Arc::clone(&tx.checkouts);
+                let mut state =
+                    threads::state_row(tx, thread, &catalogue, &waits, &checkouts).await?;
+                state.live = views.live().snapshot(thread);
+                threads::project(&mut state);
                 Ok(state)
             })
-            .await?;
-        threads::project(&mut state);
-        Ok(state)
+            .await
     }
 
     pub(crate) async fn entries(
@@ -414,12 +416,21 @@ impl Workspace {
     pub(crate) async fn watch_snapshot(
         &self,
         thread: ThreadId,
-    ) -> Result<(viz_protocol::JournalCursor, viz_protocol::ThreadSnapshot), Error> {
-        let journal = Arc::clone(&self.journal);
+        stream: viz_protocol::WatchGeneration,
+    ) -> Result<
+        (
+            DirectoryEvents,
+            viz_protocol::Snapshot<viz_protocol::ThreadSnapshot>,
+        ),
+        Error,
+    > {
+        let broadcast = Arc::clone(&self.broadcast);
+        let views = Arc::clone(&self.db);
         self.db
-            .read(async move |db| {
-                let cursor = journal.cursor(db).await?;
-                let state = journal.state(db, thread).await?;
+            .write(async move |db| {
+                let mut state = broadcast.state(db, thread).await?;
+                let updates = broadcast.updates.subscribe();
+                state.live = views.live().snapshot(thread);
                 let page = transcript::entries(
                     db,
                     thread,
@@ -429,33 +440,19 @@ impl Workspace {
                 )
                 .await?;
                 Ok((
-                    cursor,
-                    viz_protocol::ThreadSnapshot {
-                        page,
-                        state,
-                        resumed: false,
+                    updates,
+                    viz_protocol::Snapshot {
+                        stream,
+                        seq: db.revision(),
+                        state: viz_protocol::ThreadSnapshot {
+                            page,
+                            state,
+                            resumed: false,
+                        },
                     },
                 ))
             })
             .await
-    }
-
-    pub(crate) async fn replay(
-        &self,
-        since: viz_protocol::JournalCursor,
-        thread: Option<ThreadId>,
-    ) -> Result<Option<(viz_protocol::JournalCursor, Vec<journal::Payload>, bool)>, Error> {
-        let journal = Arc::clone(&self.journal);
-        self.db
-            .read(async move |db| journal.replay(db, since, thread).await)
-            .await
-    }
-
-    pub(crate) fn live_snapshot(
-        &self,
-        thread: ThreadId,
-    ) -> (u64, u64, u64, Option<viz_protocol::LiveTurn>) {
-        self.db.live().snapshot(thread)
     }
 
     /// Waits for run `requested` to end, or without one for the thread to go

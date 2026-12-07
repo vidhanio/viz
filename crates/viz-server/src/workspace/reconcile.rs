@@ -604,7 +604,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::workspace::{capacity::Capacity, harnesses::Catalogue, journal::Journal};
+    use crate::workspace::{broadcast::Publication, capacity::Capacity, harnesses::Catalogue};
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -619,9 +619,9 @@ mod tests {
             let dir = tempfile::tempdir().expect("create a state directory");
             let (catalogue, _owner) = Catalogue::new([]);
             let (_capacity, waits) = Capacity::new(BTreeMap::new());
-            let journal = Journal::new("test".to_owned(), &BTreeMap::new(), catalogue, waits);
+            let broadcast = Publication::new("test".to_owned(), &BTreeMap::new(), catalogue, waits);
             let db = Arc::new(
-                Database::open(&dir.path().join("state.db"), Arc::new(journal))
+                Database::open(&dir.path().join("state.db"), Arc::new(broadcast))
                     .await
                     .expect("open the database"),
             );

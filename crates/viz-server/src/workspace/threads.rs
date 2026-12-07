@@ -399,7 +399,7 @@ impl Workspace {
     pub(crate) async fn update(
         self: &Arc<Self>,
         args: UpdateThread,
-    ) -> Result<ThreadUpdated, Error> {
+    ) -> Result<viz_protocol::Revisioned<ThreadUpdated>, Error> {
         let UpdateThread {
             thread,
             title,
@@ -407,9 +407,8 @@ impl Workspace {
         } = args;
         let changes = Changes { title, project };
         let ws = Arc::clone(self);
-        let (current, updated) = self
-            .db
-            .write(async move |tx| {
+        self.db
+            .write_revisioned(async move |tx| {
                 let record = StoredThread::require(tx, thread).await?;
                 let in_worktree = record.worktree.is_some();
                 let current = record.metadata();
@@ -441,10 +440,9 @@ impl Workspace {
                         ws.post(thread, ThreadMsg::Title(title));
                     }
                 });
-                Ok((current, updated))
+                Ok(thread_updated(&current, &updated))
             })
-            .await?;
-        Ok(thread_updated(&current, &updated))
+            .await
     }
 
     /// Deletes a thread, and with `remove_worktree` the clean worktree viz
@@ -847,7 +845,6 @@ pub(in crate::workspace) struct StoredThread {
     /// Why setup failed, as JSON. Its presence is the failure flag.
     setup_failure: Option<String>,
     pub(in crate::workspace) last_input_at: Option<i64>,
-    branch: Option<String>,
 }
 
 /// The raw row shape before ids and lifecycles are decoded.
@@ -871,7 +868,6 @@ struct ThreadRow {
     settled_at: Option<i64>,
     last_input_at: Option<i64>,
     setup_failure: Option<String>,
-    branch: Option<String>,
 }
 
 impl ThreadRow {
@@ -903,7 +899,6 @@ impl ThreadRow {
             thinking: self.thinking,
             setup_failure: self.setup_failure,
             last_input_at: self.last_input_at,
-            branch: self.branch,
         })
     }
 }
@@ -918,8 +913,7 @@ impl StoredThread {
             ThreadRow,
             "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
                     parent_environment, archived, unread, updated_at, session, model, thinking,
-                    settled_at, last_input_at, setup_failure,
-                    (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
+                    settled_at, last_input_at, setup_failure
              FROM threads WHERE id = ?1",
             id_key,
         )
@@ -969,10 +963,15 @@ impl StoredThread {
         self.session.model()
     }
 
-    pub(in crate::workspace) fn worktree(&self) -> Option<ThreadWorktree> {
+    pub(in crate::workspace) fn worktree(
+        &self,
+        checkouts: &git::Checkouts,
+    ) -> Option<ThreadWorktree> {
         self.worktree.as_ref().map(|path| ThreadWorktree {
             path: path.clone(),
-            branch: self.branch.clone(),
+            branch: checkouts
+                .get(Path::new(path))
+                .and_then(git::CheckoutInfo::branch),
         })
     }
 
@@ -999,10 +998,9 @@ impl StoredThread {
             parent: self.parent,
             parent_environment: self.parent_environment,
             project: self.project,
-            worktree: self.worktree.map(|path| ThreadWorktree {
-                path,
-                branch: self.branch,
-            }),
+            worktree: self
+                .worktree
+                .map(|path| ThreadWorktree { path, branch: None }),
             harness_name: String::new(),
             harness: self.harness,
             status,
@@ -1248,8 +1246,7 @@ pub(in crate::workspace) async fn thread_rows(
         ThreadRow,
         "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
                 parent_environment, archived, unread, updated_at, session, model, thinking,
-                settled_at, last_input_at, setup_failure,
-                (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
+                settled_at, last_input_at, setup_failure
          FROM threads
          WHERE (?1 IS NULL OR archived = ?1) AND (?2 IS NULL OR project = ?2)",
         archived_value_2,
@@ -1286,6 +1283,7 @@ pub(in crate::workspace) async fn state_row(
     thread: ThreadId,
     catalogue: &super::harnesses::Catalogue,
     waits: &super::capacity::Waits,
+    checkouts: &git::Checkouts,
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
@@ -1293,13 +1291,11 @@ pub(in crate::workspace) async fn state_row(
     let status = runs::read_status(db, thread, record.setup_failed()).await?;
     let requests = requests::pending_requests(db, thread).await?;
     let setup_failure = record.setup_failure()?;
+    let worktree = record.worktree(checkouts);
     Ok(ThreadState {
         harness: record.harness,
         project: record.project,
-        worktree: record.worktree.map(|path| ThreadWorktree {
-            path,
-            branch: record.branch,
-        }),
+        worktree,
         cwd: record.cwd,
         status,
         options: projected.unwrap_or(session.options),
@@ -1946,11 +1942,14 @@ mod tests {
 }
 
 impl Workspace {
-    pub(crate) async fn triage(self: &Arc<Self>, request: TriageThread) -> Result<Triaged, Error> {
+    pub(crate) async fn triage(
+        self: &Arc<Self>,
+        request: TriageThread,
+    ) -> Result<viz_protocol::Revisioned<Triaged>, Error> {
         let TriageThread { thread, action } = request;
         let ws = Arc::clone(self);
         self.db
-            .write(async move |tx| {
+            .write_revisioned(async move |tx| {
                 let (prior, activity) = lifecycle(tx, thread).await?;
                 let lifecycle = triage(&prior, action, activity.working, now())?;
                 save_lifecycle(tx, thread, &lifecycle).await?;

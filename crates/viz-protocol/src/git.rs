@@ -7,7 +7,7 @@ use crate::ThreadId;
 /// Subscribe to checkout status on the current connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchGit {
-    pub stream: crate::StreamId,
+    pub stream: crate::WatchGeneration,
     pub thread: ThreadId,
 }
 

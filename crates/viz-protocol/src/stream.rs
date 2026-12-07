@@ -9,36 +9,20 @@ use crate::{
 /// Client-assigned subscription identity, unique within a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct StreamId(pub u64);
+pub struct WatchGeneration(pub u64);
 
-/// A durable sequence qualified by the server epoch that issued it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JournalCursor {
-    pub epoch: crate::JournalEpoch,
-    pub seq: u64,
-}
-
-/// A bounded response. Only the final page activates the live watch.
+/// One page of the immutable workspace baseline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WatchPage<B, C> {
-    Baseline {
-        cursor: JournalCursor,
-        state: B,
-        more: bool,
-    },
-    Replay {
-        cursor: JournalCursor,
-        changes: Vec<C>,
-        more: bool,
-    },
-    Reset,
+pub struct DirectoryPage {
+    pub seq: u64,
+    pub state: Vec<crate::WorkspaceChange>,
+    pub more: bool,
 }
 
 /// Complete baseline for one subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot<T> {
-    pub stream: StreamId,
+    pub stream: WatchGeneration,
     pub seq: u64,
     pub state: T,
 }
@@ -46,7 +30,7 @@ pub struct Snapshot<T> {
 /// A change to a particular subscription baseline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delta<T> {
-    pub stream: StreamId,
+    pub stream: WatchGeneration,
     pub base: u64,
     pub seq: u64,
     pub change: T,
@@ -71,18 +55,14 @@ pub enum ThreadChange {
     Reset,
     State(Box<ThreadState>),
     Live(LiveDelta),
-    /// The subscription's cursor advanced without an in-scope change.
-    ///
-    /// Sent with a journal watermark so an idle watch remains resumable after
-    /// its own records have been pruned, without resending unrelated changes.
+    /// Advances an idle watch past a commit affecting another scope.
     Cursor,
 }
 
 /// Subscribe to the workspace directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchWorkspace {
-    pub stream: StreamId,
-    pub since: Option<JournalCursor>,
+    pub stream: WatchGeneration,
     /// Continue reading a frozen directory baseline on this connection.
     #[serde(default)]
     pub next: bool,

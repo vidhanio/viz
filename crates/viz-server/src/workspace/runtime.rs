@@ -184,8 +184,8 @@ impl Workspace {
                 } else {
                     false
                 };
-                tx.after_views(move |views| {
-                    views.live(thread, None);
+                tx.set_live(thread, None)?;
+                tx.after(move || {
                     if current && relist {
                         ws.relist(thread);
                     }
@@ -208,11 +208,12 @@ impl Workspace {
         // Each write publishes its own settlement once it commits, so a
         // cancelled caller cannot leave a settled run unannounced.
         let ws = Arc::clone(self);
-        let announce = move |tx: &mut Tx<'_>| {
-            tx.after_views(move |views| {
-                views.live(thread, None);
+        let announce = move |tx: &mut Tx<'_>| -> Result<(), Error> {
+            tx.set_live(thread, None)?;
+            tx.after(move || {
                 ws.settled(thread);
             });
+            Ok(())
         };
         let fallback = announce.clone();
         let settled = self
@@ -223,7 +224,7 @@ impl Workspace {
                 }
                 let watched = tx.is_watched(thread);
                 runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched).await?;
-                announce(tx);
+                announce(tx)?;
                 Ok(())
             })
             .await;
@@ -233,7 +234,7 @@ impl Workspace {
                 .db
                 .write(async move |tx| {
                     runs::mark_unsettled(tx, run, &message).await?;
-                    fallback(tx);
+                    fallback(tx)?;
                     Ok(())
                 })
                 .await
@@ -343,14 +344,12 @@ impl Workspace {
                 for entry in &prepared {
                     entry.publish(tx, thread, &session).await?;
                 }
-                tx.after_views(move |views| {
-                    let delta = views.live(thread, live);
+                tx.set_live(thread, live)?;
+                tx.after(move || {
                     if relist {
                         ws.relist(thread);
                     } else if persisted {
                         ws.changed(Some(thread));
-                    } else if let Some(delta) = delta {
-                        ws.live_delta(thread, delta);
                     }
                 });
                 Ok(())

@@ -88,6 +88,7 @@ pub enum Update {
     },
     Imported(Launched),
     History {
+        watch: WatchId,
         thread: ThreadId,
         before: EntryId,
         page: EntryPage,
@@ -110,11 +111,13 @@ pub enum Update {
         files: Vec<FileSearchMatch>,
     },
     RequestBody {
+        watch: WatchId,
         thread: ThreadId,
         request: HarnessRequestId,
         body: Result<RequestBody, String>,
     },
     Hydrated {
+        watch: WatchId,
         thread: ThreadId,
         entry: EntryId,
         data: Result<(u64, Box<EntryData>), String>,
@@ -673,10 +676,11 @@ impl App {
             Update::Submitted { id, outcome } => self.on_submitted(id, outcome),
             Update::Imported(launched) => self.on_imported(launched),
             Update::History {
+                watch,
                 thread,
                 before,
                 page,
-            } => self.on_history(thread, before, page),
+            } if self.watch_id == Some(watch) => self.on_history(thread, before, page),
             Update::Diff { thread, diff } => self.on_diff(thread, &diff),
             Update::Harnesses {
                 generation,
@@ -689,15 +693,21 @@ impl App {
             Update::Environments(environments) => self.on_environments(environments),
             Update::Files { generation, files } => self.on_files(generation, files),
             Update::RequestBody {
+                watch,
                 thread,
                 request,
                 body,
-            } => self.on_request_body(thread, request, body),
+            } if self.watch_id == Some(watch) => self.on_request_body(thread, request, body),
             Update::Hydrated {
+                watch,
                 thread,
                 entry,
                 data,
-            } => self.on_hydrated(thread, entry, data),
+            } if self.watch_id == Some(watch) => self.on_hydrated(thread, entry, data),
+            Update::History { .. }
+            | Update::RequestBody { .. }
+            | Update::Hydrated { .. }
+            | Update::Done => {}
             Update::Worktrees(worktrees) => options::pick_worktree(self, &worktrees),
             Update::Branches { branches, default } => {
                 options::pick_branches(self, branches, default.as_deref());
@@ -712,7 +722,6 @@ impl App {
                 ));
             }
             Update::Draft(outcome) => draft::on_draft(self, outcome),
-            Update::Done => {}
             Update::Failed { action, error } => self.on_failed(action, &error),
         }
     }
@@ -1006,6 +1015,9 @@ impl App {
     }
 
     fn fetch_request_body(&mut self, thread: ThreadId, request: HarnessRequestId) -> bool {
+        let Some(watch) = self.watch_id else {
+            return false;
+        };
         let Some(live) = self.live() else {
             self.on_failed("load the question", "not connected");
             return false;
@@ -1019,6 +1031,7 @@ impl App {
                 .send((
                     live.session,
                     Update::RequestBody {
+                        watch,
                         thread,
                         request,
                         body,
@@ -1033,6 +1046,7 @@ impl App {
     }
 
     fn load_history(&mut self, thread: ThreadId, before: EntryId) {
+        let Some(watch) = self.watch_id else { return };
         self.fetch("load earlier history", move |client| async move {
             let page = client
                 .request(&ListEntries {
@@ -1042,6 +1056,7 @@ impl App {
                 })
                 .await?;
             Ok(Update::History {
+                watch,
                 thread,
                 before,
                 page,
@@ -1050,6 +1065,7 @@ impl App {
     }
 
     fn hydrate(&mut self, thread: ThreadId, entry: EntryId) {
+        let Some(watch) = self.watch_id else { return };
         self.fetch("fetch the full entry", move |client| async move {
             let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
             let data = match content::entry_revisioned(&client, thread, entry, limit).await {
@@ -1059,6 +1075,7 @@ impl App {
                 Err(error) => Err(viz_client::report(&error)),
             };
             Ok(Update::Hydrated {
+                watch,
                 thread,
                 entry,
                 data,

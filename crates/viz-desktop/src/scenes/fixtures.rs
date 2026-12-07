@@ -8,9 +8,9 @@ use viz_client::{
         GitChangesFile, GitFileKind, GitLineStats, GitStatus, Harness, HarnessIcon, Hello,
         Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION,
         Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId, Prompt, RunEnd,
-        Segment, Snapshot, StopReason, StreamId, ThreadId, ThreadSnapshot, ThreadState,
-        ThreadStatus, ThreadSummary, ThreadWorktree, ToolCall, ToolCallStatus, ToolContent,
-        ToolDiff, ToolPayload, TranscriptEntry, WorkspaceSnapshot,
+        Segment, Snapshot, StopReason, ThreadId, ThreadSnapshot, ThreadState, ThreadStatus,
+        ThreadSummary, ThreadWorktree, ToolCall, ToolCallStatus, ToolContent, ToolDiff,
+        ToolPayload, TranscriptEntry, WatchGeneration, WorkspaceSnapshot,
     },
 };
 
@@ -198,7 +198,7 @@ fn connect(
             }],
             harnesses: Vec::new(),
             workspace: Snapshot {
-                stream: StreamId(1),
+                stream: WatchGeneration(1),
                 seq: 1,
                 state: WorkspaceSnapshot {
                     draft_summaries: Vec::new(),

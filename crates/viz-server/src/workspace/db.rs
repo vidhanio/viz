@@ -15,6 +15,7 @@
 
 use std::{
     any::Any,
+    collections::{BTreeSet, HashSet},
     future::Future,
     ops::{Deref, DerefMut},
     panic::AssertUnwindSafe,
@@ -33,7 +34,11 @@ use sqlx::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::journal::{Journal, LiveViews, Record, Views};
+use super::{
+    broadcast::{Change, Effect, LiveViews, Publication, Record, Views},
+    git::{CheckoutInfo, Checkouts},
+    ids::StoredId as _,
+};
 use crate::error::Error;
 
 /// Concurrent readers; WAL lets them share the file with the writer.
@@ -42,7 +47,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Hook = Box<dyn FnOnce(&mut Views) + Send>;
 type Job = Box<
-    dyn for<'a> FnOnce(&'a mut SqliteConnection, &'a Journal, &'a mut Views) -> JobFuture<'a>
+    dyn for<'a> FnOnce(&'a mut SqliteConnection, &'a Publication, &'a mut Views) -> JobFuture<'a>
         + Send,
 >;
 type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
@@ -65,6 +70,10 @@ pub(crate) struct Tx<'a> {
     connection: &'a mut SqliteConnection,
     after: Vec<Hook>,
     views: &'a mut Views,
+    live_change: Option<Record>,
+    pub(super) effects: BTreeSet<Effect>,
+    pub(super) checkouts: Arc<Checkouts>,
+    pub(super) peers: Arc<HashSet<String>>,
 }
 
 impl Deref for Tx<'_> {
@@ -82,6 +91,70 @@ impl DerefMut for Tx<'_> {
 }
 
 impl Tx<'_> {
+    pub(super) fn set_live(
+        &mut self,
+        thread: viz_protocol::ThreadId,
+        live: Option<viz_protocol::LiveTurn>,
+    ) -> Result<(), Error> {
+        let preview = live.map(super::transcript::live_preview);
+        let prior = self.views.preview(thread);
+        if prior.as_deref() != preview.as_ref() {
+            let delta = viz_protocol::LiveDelta::between(prior.as_deref(), preview.as_ref());
+            self.live_change = Some(Record {
+                seq: 0,
+                thread: Some(thread),
+                change: serde_json::value::to_raw_value(&viz_protocol::ThreadChange::Live(delta))?,
+                binding: super::broadcast::BindingChange::Unchanged,
+            });
+            self.after_views(move |views| views.install_preview(thread, preview));
+        }
+        Ok(())
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.views.revision()
+    }
+
+    pub(super) async fn checkout_changed(&mut self, path: PathBuf) -> Result<(), Error> {
+        let path = super::projects::path_text(&path)?.to_owned();
+        let threads = sqlx::query_scalar!("SELECT id FROM threads WHERE worktree = ?1", path)
+            .fetch_all(&mut **self)
+            .await?;
+        for id in threads {
+            self.effects
+                .insert(Effect::Thread(viz_protocol::ThreadId::from_stored(&id)?));
+        }
+        if sqlx::query_scalar!("SELECT path FROM projects WHERE path = ?1", path)
+            .fetch_optional(&mut **self)
+            .await?
+            .is_some()
+        {
+            self.effects.insert(Effect::Project(path));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_membership(&mut self) -> Result<bool, Error> {
+        let paths = sqlx::query_scalar!(r#"SELECT path AS "path!: String" FROM projects UNION SELECT worktree FROM threads WHERE worktree IS NOT NULL"#)
+            .fetch_all(&mut **self).await?;
+        let paths: HashSet<_> = paths.into_iter().map(PathBuf::from).collect();
+        if paths.len() == self.checkouts.len()
+            && paths.iter().all(|path| self.checkouts.contains_key(path))
+        {
+            return Ok(false);
+        }
+        let generation = self.revision() + 1;
+        let checkouts = Arc::make_mut(&mut self.checkouts);
+        checkouts.retain(|path, _| paths.contains(path));
+        for path in paths {
+            checkouts.entry(path).or_insert_with(|| CheckoutInfo {
+                generation,
+                head: super::git::CheckoutHead::Pending,
+            });
+        }
+        Ok(true)
+    }
+
     /// Runs `hook` on the writer task once this transaction commits, before
     /// any later write begins. Nothing runs if it rolls back.
     pub(crate) fn after(&mut self, hook: impl FnOnce() + Send + 'static) {
@@ -120,8 +193,6 @@ pub enum DatabaseError {
         #[source]
         source: MigrateError,
     },
-    #[error("initializing the change journal")]
-    Journal(#[source] Error),
     #[error("starting the database writer")]
     Writer(#[source] std::io::Error),
 }
@@ -129,7 +200,10 @@ pub enum DatabaseError {
 impl Database {
     /// Opens the database at `path`, creating and migrating it as needed, and
     /// starts the writer task.
-    pub(super) async fn open(path: &Path, journal: Arc<Journal>) -> Result<Self, DatabaseError> {
+    pub(super) async fn open(
+        path: &Path,
+        broadcast: Arc<Publication>,
+    ) -> Result<Self, DatabaseError> {
         let opening = |source| DatabaseError::Open {
             path: path.to_owned(),
             source,
@@ -143,15 +217,7 @@ impl Database {
                 path: path.to_owned(),
                 source,
             })?;
-        Journal::initialize(&mut writer)
-            .await
-            .map_err(DatabaseError::Journal)?;
-        let initial = journal
-            .cursor(&mut writer)
-            .await
-            .map_err(DatabaseError::Journal)?
-            .seq;
-        let (views, live) = watch::channel(Arc::new(LiveViews::new(initial)));
+        let (views, live) = watch::channel(Arc::new(LiveViews::new(0)));
         let (jobs, inbox) = mpsc::unbounded_channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -160,7 +226,7 @@ impl Database {
         thread::Builder::new()
             .name("viz-sqlite-writer".to_owned())
             .spawn(move || {
-                runtime.block_on(run_writer(writer, inbox, journal, views));
+                runtime.block_on(run_writer(writer, inbox, broadcast, views));
             })
             .map_err(DatabaseError::Writer)?;
         let readers = SqlitePoolOptions::new()
@@ -195,14 +261,27 @@ impl Database {
         T: Send + 'static,
         F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
     {
+        Ok(self.write_revisioned(write).await?.value)
+    }
+
+    /// Returns the sequence of this transaction even when another writer job
+    /// finishes before the caller wakes.
+    pub(crate) async fn write_revisioned<T, F>(
+        &self,
+        write: F,
+    ) -> Result<viz_protocol::Revisioned<T>, Error>
+    where
+        T: Send + 'static,
+        F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
+    {
         let (reply, result) = oneshot::channel();
-        let job: Job = Box::new(move |connection, journal, views| {
+        let job: Job = Box::new(move |connection, broadcast, views| {
             Box::pin(async move {
-                let outcome = AssertUnwindSafe(transact(connection, journal, views, write))
+                let outcome = AssertUnwindSafe(transact(connection, broadcast, views, write))
                     .catch_unwind()
                     .await;
                 let outcome = match outcome {
-                    Ok(outcome) => outcome.map(|commit| commit.dispatch(journal, views)),
+                    Ok(outcome) => outcome.map(|commit| commit.dispatch(broadcast, views)),
                     Err(payload) => {
                         tracing::error!(
                             panic = panic_message(payload.as_ref()),
@@ -224,10 +303,6 @@ impl Database {
             tracing::debug!(%error, "the database writer stopped before answering a write");
             Error::WriterStopped
         })?
-    }
-
-    pub(super) fn revision(&self) -> u64 {
-        self.live.borrow().committed
     }
 
     pub(super) fn live(&self) -> Arc<LiveViews> {
@@ -268,7 +343,7 @@ impl Database {
 async fn run_writer(
     mut connection: SqliteConnection,
     mut inbox: mpsc::UnboundedReceiver<WriterMessage>,
-    journal: Arc<Journal>,
+    broadcast: Arc<Publication>,
     live: watch::Sender<Arc<LiveViews>>,
 ) {
     let mut views = Views::new(live);
@@ -276,7 +351,7 @@ async fn run_writer(
         match message {
             WriterMessage::Job(job) => {
                 let outcome =
-                    AssertUnwindSafe(job(&mut connection, &journal, &mut views)).catch_unwind();
+                    AssertUnwindSafe(job(&mut connection, &broadcast, &mut views)).catch_unwind();
                 if let Err(payload) = outcome.await {
                     tracing::error!(
                         panic = panic_message(payload.as_ref()),
@@ -297,27 +372,39 @@ async fn run_writer(
 
 struct Committed<T> {
     value: T,
-    changes: Vec<Arc<Record>>,
+    changes: Vec<Record>,
+    checkouts: Arc<Checkouts>,
+    peers: Arc<HashSet<String>>,
     paths_changed: bool,
     hooks: Vec<Hook>,
 }
 
 impl<T> Committed<T> {
-    fn dispatch(self, journal: &Journal, views: &mut Views) -> T {
-        let publish = || {
-            if let Some(last) = self.changes.last() {
-                views.commit(last.seq);
-            }
-            journal.publish(self.changes);
-        };
-        Self::dispatch_hook(publish);
+    fn dispatch(self, broadcast: &Publication, views: &mut Views) -> viz_protocol::Revisioned<T> {
+        if !Arc::ptr_eq(&self.checkouts, &broadcast.checkouts.borrow()) {
+            broadcast.checkouts.send_replace(self.checkouts);
+        }
+        if !Arc::ptr_eq(&self.peers, &broadcast.peers.borrow()) {
+            broadcast.peers.send_replace(self.peers);
+        }
+        if let Some(last) = self.changes.last() {
+            views.commit(last.seq);
+            drop(
+                broadcast
+                    .updates
+                    .send(Change::Committed(self.changes.into())),
+            );
+        }
         if self.paths_changed {
-            journal.checkout_paths.notify_one();
+            broadcast.checkout_paths.notify_one();
         }
         for hook in self.hooks {
             Self::dispatch_hook(|| hook(views));
         }
-        self.value
+        viz_protocol::Revisioned {
+            rev: views.revision(),
+            value: self.value,
+        }
     }
 
     fn dispatch_hook(hook: impl FnOnce()) {
@@ -332,7 +419,7 @@ impl<T> Committed<T> {
 
 async fn transact<T, F>(
     connection: &mut SqliteConnection,
-    journal: &Journal,
+    broadcast: &Publication,
     views: &mut Views,
     write: F,
 ) -> Result<Committed<T>, Error>
@@ -340,27 +427,53 @@ where
     T: Send,
     F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
 {
+    let (captured, rows) = std::sync::mpsc::channel();
+    connection
+        .lock_handle()
+        .await?
+        .set_preupdate_hook(move |row| {
+            let effects = Effect::capture(&row);
+            if !matches!(&effects, Ok(keys) if keys.is_empty()) {
+                drop(captured.send(effects));
+            }
+        });
     let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
     let mut tx = Tx {
         connection: &mut transaction,
         after: Vec::new(),
+        effects: BTreeSet::new(),
+        live_change: None,
+        checkouts: Arc::clone(&broadcast.checkouts.borrow()),
+        peers: Arc::clone(&broadcast.peers.borrow()),
         views,
     };
     let value = write(&mut tx).await?;
-    let paths_changed = sqlx::query!("DELETE FROM change_keys WHERE kind = 'checkout_paths'")
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-        != 0;
-    if paths_changed {
-        super::git::sync_checkout_paths(&mut tx).await?;
+    for effects in rows.try_iter() {
+        tx.effects.extend(effects?);
     }
-    let changes = journal.record(&mut tx).await?;
+    let paths_changed = tx
+        .effects
+        .iter()
+        .any(|key| matches!(key, Effect::Project(_) | Effect::Thread(_)))
+        && tx.reconcile_membership().await?;
+    let effects = std::mem::take(&mut tx.effects);
+    let mut changes = broadcast.records(&mut tx, effects).await?;
+    if let Some(mut live) = tx.live_change {
+        live.seq = changes
+            .last()
+            .map_or_else(|| tx.views.revision(), |record| record.seq)
+            + 1;
+        changes.push(live);
+    }
+    let checkouts = tx.checkouts;
+    let peers = tx.peers;
     let hooks = tx.after;
     transaction.commit().await?;
     Ok(Committed {
         value,
         changes,
+        checkouts,
+        peers,
         paths_changed,
         hooks,
     })

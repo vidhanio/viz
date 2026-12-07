@@ -6,7 +6,7 @@
 //! checkout and never removes the one left behind.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -32,63 +32,66 @@ use super::{
 };
 use crate::{error::Error, workspace::StoredId};
 
-/// Seeds new checkout rows before their project and thread changes are
-/// projected.
-pub(super) async fn sync_checkout_paths(db: &mut SqliteConnection) -> Result<(), Error> {
-    sqlx::query!("DELETE FROM checkouts WHERE path NOT IN (SELECT path FROM checkout_paths)")
-        .execute(&mut *db)
-        .await?;
-    let paths: Vec<String> = sqlx::query_scalar!(
-        r#"SELECT path AS "path!: String" FROM checkout_paths
-           WHERE path NOT IN (SELECT path FROM checkouts)"#,
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    observe(db, &paths).await.map(drop)
+/// Membership and the last Git observation accepted for that membership.
+#[derive(Clone)]
+pub(super) struct CheckoutInfo {
+    pub(super) generation: u64,
+    pub(super) head: CheckoutHead,
 }
 
-async fn observe(db: &mut SqliteConnection, paths: &[String]) -> Result<bool, Error> {
-    let mut complete = true;
-    for path in paths {
-        let head = match viz_git::fast_head_branch(Path::new(path)) {
-            Ok(head) => head,
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CheckoutHead {
+    Pending,
+    Unavailable,
+    Directory,
+    Git { branch: Option<String> },
+}
+
+impl CheckoutInfo {
+    pub(super) fn branch(&self) -> Option<String> {
+        match &self.head {
+            CheckoutHead::Git { branch } => branch.clone(),
+            CheckoutHead::Pending | CheckoutHead::Unavailable | CheckoutHead::Directory => None,
+        }
+    }
+}
+
+struct Observation {
+    path: PathBuf,
+    generation: u64,
+    head: CheckoutHead,
+}
+
+impl Observation {
+    fn read(path: &Path, info: &CheckoutInfo) -> Option<Self> {
+        let head = match viz_git::fast_head_branch(path) {
+            Ok(Some(branch)) => CheckoutHead::Git { branch },
+            Ok(None) => CheckoutHead::Directory,
             Err(error) => {
-                tracing::debug!(%path, %error, "reading checkout HEAD");
-                complete = false;
-                continue;
+                tracing::debug!(path = %path.display(), %error, "reading checkout HEAD");
+                CheckoutHead::Unavailable
             }
         };
-        let path_value = path;
-        let has_head = head.is_some();
-        let head_entry = head.flatten();
-        sqlx::query!(
-            "INSERT INTO checkouts (path, is_git, branch) VALUES (?1, ?2, ?3)
-             ON CONFLICT(path) DO UPDATE SET is_git = excluded.is_git, branch = excluded.branch
-             WHERE checkouts.is_git IS NOT excluded.is_git
-                OR checkouts.branch IS NOT excluded.branch",
-            path_value,
-            has_head,
-            head_entry,
-        )
-        .execute(&mut *db)
-        .await?;
+        (head != info.head).then(|| Self {
+            path: path.to_owned(),
+            generation: info.generation,
+            head,
+        })
     }
-    Ok(complete)
+
+    async fn apply(self, tx: &mut super::db::Tx<'_>) -> Result<(), Error> {
+        let Some(info) = Arc::make_mut(&mut tx.checkouts).get_mut(&self.path) else {
+            return Ok(());
+        };
+        if info.generation == self.generation {
+            info.head = self.head;
+            tx.checkout_changed(self.path).await?;
+        }
+        Ok(())
+    }
 }
 
-pub(super) async fn refresh_checkouts(db: &mut SqliteConnection) -> Result<bool, Error> {
-    sync_checkout_paths(db).await?;
-    let paths = checkout_paths(db).await?;
-    observe(db, &paths).await
-}
-
-async fn checkout_paths(db: &mut SqliteConnection) -> Result<Vec<String>, Error> {
-    Ok(
-        sqlx::query_scalar!(r#"SELECT path AS "path!: String" FROM checkout_paths"#)
-            .fetch_all(db)
-            .await?,
-    )
-}
+pub(super) type Checkouts = HashMap<PathBuf, CheckoutInfo>;
 
 fn head_event(event: &Event) -> bool {
     event.need_rescan()
@@ -107,30 +110,21 @@ impl Workspace {
     /// Project bindings and linked worktrees share watches on the same path.
     pub(super) async fn watch_branches(self: Arc<Self>) {
         let dirty = Arc::new(Notify::new());
-        let Some(mut watcher) = self.open_branch_watcher(&dirty).await else {
-            return;
-        };
-        let mut registered = HashSet::<PathBuf>::new();
-        let mut delay = Duration::from_secs(1);
         loop {
-            let result = self
-                .sync_branch_watches(&mut watcher, &mut registered)
-                .await;
+            let Some(mut watcher) = self.open_branch_watcher(&dirty).await else {
+                return;
+            };
+            let result = self.sync_branch_watches(&mut watcher).await;
             let retry = !matches!(result, Ok(true));
             if let Err(error) = result {
                 tracing::warn!(error = %viz_rpc::Report(&error), "recording checkout branches");
             }
             tokio::select! {
                 () = self.closing.cancelled() => return,
-                () = self.journal.checkout_paths.notified() => {},
+                () = self.broadcast.checkout_paths.notified() => {},
                 () = dirty.notified() => {},
-                () = tokio::time::sleep(delay), if retry => {},
+                () = tokio::time::sleep(if retry {Duration::from_secs(1)} else {Duration::from_secs(30)}) => {},
             }
-            delay = if retry {
-                (delay * 2).min(Duration::from_secs(30))
-            } else {
-                Duration::from_secs(1)
-            };
         }
     }
 
@@ -160,43 +154,44 @@ impl Workspace {
     async fn sync_branch_watches(
         &self,
         watcher: &mut notify::RecommendedWatcher,
-        registered: &mut HashSet<PathBuf>,
     ) -> Result<bool, Error> {
-        let paths = self.db.read(async |db| checkout_paths(db).await).await?;
+        let checkouts = Arc::clone(&self.broadcast.checkouts.borrow());
+        let paths = checkouts.keys().cloned().collect();
         let desired = tokio::task::spawn_blocking(move || desired_watch_dirs(paths))
             .await
             .map_err(Error::worker("finding checkout HEAD paths"))?;
-        for dir in registered.difference(&desired) {
-            if let Err(error) = watcher.unwatch(dir)
-                && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
-            {
-                tracing::warn!(path = %dir.display(), %error, "removing checkout branch watch");
+        let mut complete = true;
+        for dir in desired {
+            if let Err(error) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                tracing::debug!(path = %dir.display(), %error, "watching checkout branches");
+                complete = false;
             }
         }
-        registered.retain(|dir| desired.contains(dir));
-        let added = desired.difference(registered).cloned().collect::<Vec<_>>();
-        for dir in added {
-            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    registered.insert(dir);
-                }
-                Err(error) => {
-                    tracing::warn!(path = %dir.display(), %error, "watching checkout branches");
-                }
-            }
+        let observations = tokio::task::spawn_blocking(move || {
+            checkouts
+                .iter()
+                .filter_map(|(path, info)| Observation::read(path, info))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(Error::worker("reading checkout branches"))?;
+        if !observations.is_empty() {
+            self.db
+                .write(async move |tx| {
+                    for observation in observations {
+                        observation.apply(tx).await?;
+                    }
+                    Ok(())
+                })
+                .await?;
         }
-        let complete = self
-            .db
-            .write(async |tx| refresh_checkouts(tx).await)
-            .await?;
-        Ok(complete && *registered == desired)
+        Ok(complete)
     }
 }
 
-fn desired_watch_dirs(paths: Vec<String>) -> HashSet<PathBuf> {
+fn desired_watch_dirs(paths: Vec<PathBuf>) -> HashSet<PathBuf> {
     let mut desired = HashSet::new();
-    for path in paths {
-        let checkout = PathBuf::from(path);
+    for checkout in paths {
         if let Ok(Some(head)) = viz_git::head_path(&checkout)
             && let Some(dir) = head.parent()
         {
@@ -776,8 +771,8 @@ impl Workspace {
             })
             .await?;
         let listed = list(Path::new(&project)).await?;
-        let mut by_checkout = std::collections::HashMap::<String, Vec<ThreadId>>::new();
-        let mut resolved = std::collections::HashMap::new();
+        let mut by_checkout = HashMap::<String, Vec<ThreadId>>::new();
+        let mut resolved = HashMap::new();
         for (thread, cwd) in filed {
             let root = match resolved.entry(cwd) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -990,10 +985,10 @@ impl Workspace {
 
     async fn moved(&self, thread: ThreadId) -> Result<Moved, Error> {
         self.db
-            .read(async move |db| {
-                let thread = StoredThread::require(db, thread).await?;
+            .write(async move |tx| {
+                let thread = StoredThread::require(tx, thread).await?;
                 Ok(Moved {
-                    worktree: thread.worktree(),
+                    worktree: thread.worktree(&tx.checkouts),
                     cwd: thread.cwd,
                 })
             })
