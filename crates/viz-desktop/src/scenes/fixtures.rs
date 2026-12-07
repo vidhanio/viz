@@ -218,7 +218,11 @@ fn connect(
                     delegated: Vec::new(),
                 },
             },
-            thread,
+            thread: thread.map(|(thread, state)| viz_client::ConnectedThread {
+                request: viz_client::WatchId::default(),
+                thread,
+                state,
+            }),
         },
         None,
     );

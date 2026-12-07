@@ -295,6 +295,9 @@ impl WorkspaceReplica {
 
     /// Removes one thread summary by id.
     pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
+        // A deletion is authoritative even when this replica projected a
+        // pending edit over the row, so the optimistic value must go with it.
+        self.edits.threads.remove(&id);
         let removed = self.threads.remove(&id)?;
         self.thread_order.retain(|known| *known != id);
         Some(removed)

@@ -9,8 +9,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
-    Change, Client, Error, LiveConnection, SessionEvent, SessionHandle, Submission,
-    SubmissionOutcome, content,
+    Change, Client, ConnectedThread, Error, LiveConnection, SessionEvent, SessionHandle,
+    Submission, SubmissionOutcome, WatchId, content,
     draft::{DraftAttachment, DraftData, encode},
     fingerprint, placement,
     protocol::{
@@ -209,7 +209,7 @@ pub struct Connect {
     pub environments: Vec<Environment>,
     pub harnesses: Vec<Harness>,
     pub workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    pub watched: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+    pub watched: Option<ConnectedThread>,
 }
 
 struct Connection {
@@ -218,7 +218,7 @@ struct Connection {
     environments: Vec<Environment>,
     harnesses: Vec<Harness>,
     workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+    thread: Option<ConnectedThread>,
 }
 
 pub struct App {
@@ -242,6 +242,8 @@ pub struct App {
     pub model_tab: usize,
     pub import: ImportBrowser,
     pub git: Option<GitStatus>,
+    pub watch_id: Option<WatchId>,
+    pub git_watch: Option<WatchId>,
     pub files_generation: u64,
     pub harness_generation: u64,
     pub harnesses_listed: u64,
@@ -323,6 +325,8 @@ impl App {
             model_tab: 0,
             import: ImportBrowser::default(),
             git: None,
+            watch_id: None,
+            git_watch: None,
             files_generation: 0,
             harness_generation: 0,
             harnesses_listed: 0,
@@ -411,32 +415,36 @@ impl App {
         }
     }
 
+    fn apply_workspace(
+        &mut self,
+        snapshot: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
+    ) {
+        let missing = self.thread.is_some_and(|thread| {
+            !snapshot
+                .state
+                .threads
+                .iter()
+                .any(|summary| summary.id == thread)
+        });
+        self.workspace = Some(WorkspaceReplica::from_snapshot(
+            snapshot.seq,
+            snapshot.state,
+        ));
+        if missing {
+            self.clear_thread();
+        }
+        draft::on_directory(self);
+        if self
+            .pick
+            .as_ref()
+            .is_some_and(|picker| picker.mode == TabMode::Threads)
+        {
+            options::open_threads(self);
+        }
+    }
+
     pub fn on_change(&mut self, change: Change) {
         match change {
-            Change::WorkspaceSnapshot(snapshot) => {
-                let missing = self.thread.is_some_and(|thread| {
-                    !snapshot
-                        .state
-                        .threads
-                        .iter()
-                        .any(|summary| summary.id == thread)
-                });
-                self.workspace = Some(WorkspaceReplica::from_snapshot(
-                    snapshot.seq,
-                    snapshot.state,
-                ));
-                if missing {
-                    self.clear_thread();
-                }
-                draft::on_directory(self);
-                if self
-                    .pick
-                    .as_ref()
-                    .is_some_and(|picker| picker.mode == TabMode::Threads)
-                {
-                    options::open_threads(self);
-                }
-            }
             Change::Workspace { seq, changes } => {
                 let removed = changes.iter().any(|change| {
                     matches!(change, WorkspaceChange::ThreadRemoved { thread } if Some(thread) == self.thread.as_ref())
@@ -449,7 +457,11 @@ impl App {
                 }
                 draft::on_directory(self);
             }
-            Change::ThreadSnapshot { thread, state } if Some(thread) == self.thread => {
+            Change::ThreadSnapshot {
+                request,
+                thread,
+                state,
+            } if Some(request) == self.watch_id && Some(thread) == self.thread => {
                 let state = *state;
                 let ingested =
                     self.transcript
@@ -458,7 +470,11 @@ impl App {
                 self.apply_ingested(ingested);
                 draft::load_draft(self, thread);
             }
-            Change::Thread { thread, change } if Some(thread) == self.thread => match change {
+            Change::Thread {
+                request,
+                thread,
+                change,
+            } if Some(request) == self.watch_id && Some(thread) == self.thread => match change {
                 ThreadChange::Upsert(entries) => {
                     let ingested = self.transcript.append(entries);
                     self.apply_ingested(ingested);
@@ -467,7 +483,13 @@ impl App {
                 ThreadChange::Live(delta) => self.transcript.live(delta),
                 ThreadChange::Reset | ThreadChange::Cursor => {}
             },
-            Change::Git { thread, status } if Some(thread) == self.thread => self.git = status,
+            Change::Git {
+                request,
+                thread,
+                status,
+            } if Some(request) == self.git_watch && Some(thread) == self.thread => {
+                self.git = status;
+            }
             Change::Harnesses => self.reload_harnesses(),
             Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
         }
@@ -498,17 +520,27 @@ impl App {
             }
             SessionEvent::WatchThreadFailed {
                 session,
+                request,
                 thread,
                 previous,
                 error,
             } if self.session == Some(session) => {
-                self.watch_failed(thread, previous, &error);
+                self.watch_failed(request, thread, previous, &error);
             }
-            SessionEvent::WatchGitFailed { error, .. } => {
+            SessionEvent::WatchGitFailed {
+                session,
+                request,
+                thread,
+                error,
+            } if self.session == Some(session) => {
                 tracing::debug!(
                     error = &error as &dyn std::error::Error,
                     "couldn't watch the checkout"
                 );
+                if self.git_watch == Some(request) && self.thread == Some(thread) {
+                    self.git_watch = None;
+                    self.git = None;
+                }
             }
             SessionEvent::Disconnected { error, .. } => {
                 self.offline = Some(viz_client::report(&error));
@@ -517,7 +549,8 @@ impl App {
             SessionEvent::Endpoint(_)
             | SessionEvent::Connected { .. }
             | SessionEvent::Change { .. }
-            | SessionEvent::WatchThreadFailed { .. } => {}
+            | SessionEvent::WatchThreadFailed { .. }
+            | SessionEvent::WatchGitFailed { .. } => {}
         }
     }
 
@@ -525,7 +558,8 @@ impl App {
         self.session = Some(connection.session);
         self.offline = None;
         self.ctx.same_host = connection.same_host;
-        self.watch = connection.thread.as_ref().map(|(thread, _)| *thread);
+        self.watch = connection.thread.as_ref().map(|baseline| baseline.thread);
+        self.watch_id = connection.thread.as_ref().map(|baseline| baseline.request);
         if self.thread.is_none() && self.settings.project.is_none() {
             let (project, register) = placement::resolve(
                 &connection.workspace.state.projects,
@@ -537,12 +571,16 @@ impl App {
             self.settings.register = register;
         }
         draft::retry_draft_writes(self);
-        self.on_change(Change::WorkspaceSnapshot(connection.workspace));
+        self.apply_workspace(connection.workspace);
         let generation = options::next_harness_generation(self);
         self.on_harnesses(generation, connection.harnesses);
         self.on_environments(connection.environments);
-        if let Some((thread, state)) = connection.thread {
-            self.on_change(Change::ThreadSnapshot { thread, state });
+        if let Some(baseline) = connection.thread {
+            self.on_change(Change::ThreadSnapshot {
+                request: baseline.request,
+                thread: baseline.thread,
+                state: baseline.state,
+            });
         }
         if let Some(selected) = self.thread {
             self.watch_thread(selected);
@@ -561,16 +599,25 @@ impl App {
             watched,
         } = connect;
         self.session = Some(session);
-        self.on_change(Change::WorkspaceSnapshot(workspace));
+        self.apply_workspace(workspace);
         let generation = options::next_harness_generation(self);
         self.on_harnesses(generation, harnesses);
         self.on_environments(environments);
-        if let Some((thread, state)) = watched {
+        if let Some(baseline) = watched {
             // The handshake already installed this watch; adopt its baseline
             // instead of asking for a second one.
-            self.thread = Some(thread);
-            self.watch = Some(thread);
-            self.on_change(Change::ThreadSnapshot { thread, state });
+            self.thread = Some(baseline.thread);
+            self.watch = Some(baseline.thread);
+            self.watch_id = Some(baseline.request);
+            self.on_change(Change::ThreadSnapshot {
+                request: baseline.request,
+                thread: baseline.thread,
+                state: baseline.state,
+            });
+            // Adopting the handshake baseline still needs checkout status for
+            // this thread; the connection task only restores watches it owns.
+            self.git = None;
+            self.git_watch = Some(self.handle.watch_git(baseline.thread));
         }
         if resume_latest && self.thread.is_none() {
             self.say(Line::styled(
@@ -580,15 +627,23 @@ impl App {
         }
     }
 
-    fn watch_failed(&mut self, thread: ThreadId, previous: Option<ThreadId>, error: &Error) {
+    fn watch_failed(
+        &mut self,
+        request: WatchId,
+        thread: ThreadId,
+        previous: Option<ThreadId>,
+        error: &Error,
+    ) {
+        if self.watch_id != Some(request) || self.thread != Some(thread) {
+            return;
+        }
         self.on_failed("open the thread", &viz_client::report(error));
-        if self.thread == Some(thread) {
-            if let Some(previous) = previous {
-                self.watch = None;
-                self.open(Some(previous), false);
-            } else {
-                command::start_new(self, "── new thread ──");
-            }
+        self.watch = None;
+        self.watch_id = None;
+        if let Some(previous) = previous {
+            self.open(Some(previous), false);
+        } else {
+            command::start_new(self, "── new thread ──");
         }
     }
 
@@ -606,6 +661,8 @@ impl App {
         self.editor.clear_references();
         self.attachments.clear();
         self.git = None;
+        self.watch_id = None;
+        self.git_watch = None;
         self.run_started = None;
         self.cost = None;
         self.last_answer = None;
@@ -1165,14 +1222,17 @@ impl App {
         self.state = None;
         self.transcript = Transcript::default();
         self.git = None;
+        self.watch_id = None;
+        self.git_watch = None;
     }
 
     pub fn watch_thread(&mut self, thread: ThreadId) {
         if self.watch != Some(thread) {
             self.watch = Some(thread);
-            self.handle.watch_thread(thread);
+            self.watch_id = Some(self.handle.watch_thread(thread));
         }
-        self.handle.watch_git(thread);
+        self.git = None;
+        self.git_watch = Some(self.handle.watch_git(thread));
     }
 
     pub fn remaining_attachment_bytes(&self) -> usize {

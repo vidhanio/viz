@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use viz_client::{
+    WatchId,
     placement::LaunchSettings,
     protocol::{DraftId, EntryId, Environment, Project, ThreadId},
 };
@@ -30,13 +31,20 @@ pub enum WatchState {
     Closed,
     /// A replacement was requested; `previous` stays live until its baseline.
     Loading {
+        /// Identity of the requested watch.
+        request: WatchId,
         /// The thread whose baseline is awaited.
-        requested: ThreadId,
-        /// The watch kept live until the baseline arrives.
-        previous: Option<ThreadId>,
+        thread: ThreadId,
+        /// The live watch kept until the baseline arrives.
+        previous: Option<(WatchId, ThreadId)>,
     },
     /// The thread whose baseline is installed.
-    Live(ThreadId),
+    Live {
+        /// Identity of the installed watch.
+        request: WatchId,
+        /// The watched thread.
+        thread: ThreadId,
+    },
 }
 
 impl WatchState {
@@ -46,19 +54,42 @@ impl WatchState {
         match self {
             Self::Closed | Self::Loading { previous: None, .. } => None,
             Self::Loading {
-                previous: Some(previous),
+                previous: Some((_, thread)),
                 ..
-            } => Some(previous),
-            Self::Live(thread) => Some(thread),
+            } => Some(thread),
+            Self::Live { thread, .. } => Some(thread),
         }
     }
 
-    /// The newly requested watch, if a baseline is still pending.
+    /// Identity of the live watch, including a predecessor kept during a
+    /// replacement.
+    #[must_use]
+    pub const fn live_request(self) -> Option<WatchId> {
+        match self {
+            Self::Closed | Self::Loading { previous: None, .. } => None,
+            Self::Loading {
+                previous: Some((request, _)),
+                ..
+            } => Some(request),
+            Self::Live { request, .. } => Some(request),
+        }
+    }
+
+    /// The newly requested thread, if a baseline is still pending.
     #[must_use]
     pub const fn requested(self) -> Option<ThreadId> {
         match self {
-            Self::Loading { requested, .. } => Some(requested),
-            Self::Closed | Self::Live(_) => None,
+            Self::Loading { thread, .. } => Some(thread),
+            Self::Closed | Self::Live { .. } => None,
+        }
+    }
+
+    /// Identity of the newly requested watch, if a baseline is still pending.
+    #[must_use]
+    pub const fn requested_id(self) -> Option<WatchId> {
+        match self {
+            Self::Loading { request, .. } => Some(request),
+            Self::Closed | Self::Live { .. } => None,
         }
     }
 
@@ -67,37 +98,47 @@ impl WatchState {
     pub const fn latest(self) -> Option<ThreadId> {
         match self {
             Self::Closed => None,
-            Self::Loading { requested, .. } => Some(requested),
-            Self::Live(thread) => Some(thread),
+            Self::Loading { thread, .. } => Some(thread),
+            Self::Live { thread, .. } => Some(thread),
         }
     }
 
     /// Starts loading `thread`, keeping the current live watch until its
     /// baseline arrives.
-    pub const fn begin(&mut self, thread: ThreadId) {
+    pub fn begin(&mut self, request: WatchId, thread: ThreadId) {
         *self = Self::Loading {
-            requested: thread,
-            previous: self.live(),
+            request,
+            thread,
+            previous: match self.live_request() {
+                Some(request) => self.live().map(|thread| (request, thread)),
+                None => None,
+            },
         };
     }
 
-    /// Accepts `thread` as live when `baseline` is the requested watch, and
-    /// reports whether a change from `thread` applies now.
-    pub fn accept(&mut self, thread: ThreadId, baseline: bool) -> bool {
-        if baseline && self.requested() == Some(thread) {
-            *self = Self::Live(thread);
+    /// Accepts `request` as the requested watch and reports whether a change
+    /// from `thread` applies now.
+    pub fn accept(&mut self, request: WatchId, thread: ThreadId, baseline: bool) -> bool {
+        if baseline && self.requested_id() == Some(request) && self.requested() == Some(thread) {
+            *self = Self::Live { request, thread };
         }
         self.live() == Some(thread)
     }
 
     /// Restores the live watch after the requested baseline failed.
     ///
-    /// Returns whether `thread` was the pending request.
-    pub fn fail(&mut self, thread: ThreadId) -> bool {
-        if self.requested() != Some(thread) {
+    /// Returns whether `request` was the pending request.
+    pub fn fail(&mut self, request: WatchId) -> bool {
+        if self.requested_id() != Some(request) {
             return false;
         }
-        *self = self.live().map_or(Self::Closed, Self::Live);
+        *self = match self.live() {
+            Some(thread) => Self::Live {
+                request: self.live_request().unwrap_or_default(),
+                thread,
+            },
+            None => Self::Closed,
+        };
         true
     }
 
@@ -108,26 +149,30 @@ impl WatchState {
     /// predecessor, and removing the live watch closes the phase.
     pub fn remove(&mut self, thread: ThreadId) -> bool {
         match self {
-            Self::Live(live) if *live == thread => {
+            Self::Live { thread: live, .. } if *live == thread => {
                 *self = Self::Closed;
                 true
             }
             Self::Loading {
-                requested,
+                thread: requested,
                 previous,
+                ..
             } if *requested == thread => {
-                *self = previous.map_or(Self::Closed, Self::Live);
+                *self = previous.map_or(Self::Closed, |(request, thread)| Self::Live {
+                    request,
+                    thread,
+                });
                 true
             }
             Self::Loading { previous, .. }
                 if previous
                     .as_ref()
-                    .is_some_and(|previous| *previous == thread) =>
+                    .is_some_and(|(_, previous)| *previous == thread) =>
             {
                 *previous = None;
                 true
             }
-            Self::Closed | Self::Live(_) | Self::Loading { .. } => false,
+            Self::Closed | Self::Live { .. } | Self::Loading { .. } => false,
         }
     }
 

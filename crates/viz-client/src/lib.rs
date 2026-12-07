@@ -36,7 +36,10 @@ pub use viz_rpc::{
 
 pub use crate::{
     content::DownloadedContent,
-    session::{Change, HydrateThreadState, LiveConnection, SessionEvent, SessionHandle},
+    session::{
+        Change, ConnectedThread, HydrateThreadState, LiveConnection, SessionEvent, SessionHandle,
+        WatchId,
+    },
     submission::{
         AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint, submission_id,
     },

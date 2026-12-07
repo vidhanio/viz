@@ -191,7 +191,7 @@ struct TestSession {
     handle: SessionHandle,
     events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
     workspace: Option<viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>>,
-    thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+    thread: Option<viz_client::ConnectedThread>,
     connected: bool,
 }
 
@@ -287,14 +287,14 @@ impl TestClient {
         }
     }
 
-    async fn watch_workspace(&mut self) -> Result<Option<Change>> {
+    async fn watch_workspace(
+        &mut self,
+    ) -> Result<viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>> {
         self.ensure_session().await?;
-        let workspace = self
-            .session
+        self.session
             .as_ref()
             .and_then(|session| session.workspace.clone())
-            .context("the session has no workspace baseline")?;
-        Ok(Some(Change::WorkspaceSnapshot(workspace)))
+            .context("the session has no workspace baseline")
     }
 
     async fn watch_thread(&mut self, thread: ThreadId) -> Result<Option<Change>> {
@@ -316,18 +316,16 @@ impl TestClient {
                 SessionEvent::Change {
                     change:
                         Change::ThreadSnapshot {
-                            thread: watched, ..
+                            request,
+                            thread: watched,
+                            state,
                         },
                     ..
                 } if watched == thread => {
                     return Ok(Some(Change::ThreadSnapshot {
+                        request,
                         thread: watched,
-                        state: self
-                            .session
-                            .as_ref()
-                            .and_then(|session| session.thread.clone())
-                            .map(|(_, state)| state)
-                            .context("the session lost its thread baseline")?,
+                        state,
                     }));
                 }
                 SessionEvent::WatchThreadFailed {
@@ -381,9 +379,16 @@ impl TestSession {
             }
             SessionEvent::Disconnected { .. } | SessionEvent::Fatal(_) => self.connected = false,
             SessionEvent::Change { change, .. } => match change {
-                Change::WorkspaceSnapshot(snapshot) => self.workspace = Some(snapshot.clone()),
-                Change::ThreadSnapshot { thread, state } => {
-                    self.thread = Some((*thread, state.clone()));
+                Change::ThreadSnapshot {
+                    request,
+                    thread,
+                    state,
+                } => {
+                    self.thread = Some(viz_client::ConnectedThread {
+                        request: *request,
+                        thread: *thread,
+                        state: state.clone(),
+                    });
                 }
                 _ => {}
             },
@@ -408,7 +413,7 @@ impl TestSession {
 /// The workspace and selected thread re-established after a restart.
 struct RestoredWatches {
     workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+    thread: Option<viz_client::ConnectedThread>,
 }
 
 /// Retries until the daemon accepts connections, failing if it exits first.
@@ -450,13 +455,7 @@ async fn prompt_history_and_approval() -> Result<()> {
             }
             time::sleep(Duration::from_millis(25)).await;
         };
-        ensure!(
-            matches!(
-                client.watch_workspace().await?,
-                Some(Change::WorkspaceSnapshot(_))
-            ),
-            "workspace watch did not return a baseline"
-        );
+        client.watch_workspace().await?;
         let launched = client.request(&LaunchThread::default()).await?;
         ensure!(
             matches!(
@@ -2097,6 +2096,7 @@ async fn wait_pending_state(
         if let Change::Thread {
             thread: changed,
             change: ThreadChange::State(state),
+            ..
         } = change
             && changed == thread
             && state
@@ -2849,9 +2849,7 @@ async fn a_projected_project_keeps_directories_through_a_patch() -> Result<()> {
         patch_directories(&writer, &path, DirectoryEdit::Replace(directories.clone())).await?;
 
         let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
-        let Some(Change::WorkspaceSnapshot(snapshot)) = viewer.watch_workspace().await? else {
-            bail!("a large project prevented the directory baseline");
-        };
+        let snapshot = viewer.watch_workspace().await?;
         let project = snapshot
             .state
             .projects
@@ -3054,10 +3052,7 @@ async fn switching_a_branch_notifies_directory_watchers() -> Result<()> {
             .await?
             .project;
         ensure!(project.branch.as_deref() == Some("main"));
-        ensure!(matches!(
-            driver.watch_workspace().await?,
-            Some(Change::WorkspaceSnapshot(_))
-        ));
+        driver.watch_workspace().await?;
         git(&repo, &["switch", "-c", "observed"])?;
         loop {
             let incoming = driver.recv().await.context("closed directory watch")?;
@@ -3985,7 +3980,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
         }
         let watches = client.restore_watches(Some(selected)).await?;
         ensure!(
-            matches!(watches.thread, Some((id, _)) if id == selected),
+            matches!(watches.thread, Some(viz_client::ConnectedThread { thread: id, .. }) if id == selected),
             "the selected thread was not watched before the restart"
         );
         let requests = client.requests();
@@ -4136,7 +4131,12 @@ async fn restore_after_restart(
             && !threads.iter().any(|summary| summary.id == deleted),
         "the restarted workspace did not keep the same threads"
     );
-    let Some((id, snapshot)) = watches.thread else {
+    let Some(viz_client::ConnectedThread {
+        thread: id,
+        state: snapshot,
+        ..
+    }) = watches.thread
+    else {
         bail!("the restart did not restore the selected thread");
     };
     ensure!(
@@ -4204,7 +4204,7 @@ async fn restore_prompt(
             .threads
             .iter()
             .any(|summary| summary.id == thread)
-            && matches!(watches.thread, Some((id, _)) if id == thread),
+            && matches!(watches.thread, Some(viz_client::ConnectedThread { thread: id, .. }) if id == thread),
         "reconnect did not restore the workspace and selected thread"
     );
     let outcome = client
@@ -4286,9 +4286,7 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
                 })
                 .await?;
         }
-        let Some(Change::WorkspaceSnapshot(directory)) = driver.watch_workspace().await? else {
-            bail!("missing directory baseline");
-        };
+        let directory = driver.watch_workspace().await?;
         ensure!(directory.state.draft_summaries.len() == ids.len());
         ensure!(
             directory
@@ -4413,13 +4411,7 @@ async fn an_idle_thread_watch_survives_journal_retention() -> Result<()> {
     time::timeout(Duration::from_secs(120), async {
         let endpoint = daemon.endpoint();
         let mut driver = connect(&mut server, &endpoint).await?;
-        ensure!(
-            matches!(
-                driver.watch_workspace().await?,
-                Some(Change::WorkspaceSnapshot(_))
-            ),
-            "workspace watch did not return a baseline"
-        );
+        driver.watch_workspace().await?;
         let watched = driver.request(&LaunchThread::default()).await?;
         ensure!(
             matches!(
@@ -4540,9 +4532,7 @@ struct Editor {
 
 impl Editor {
     async fn open(mut driver: TestClient, id: viz_client::protocol::DraftId) -> Result<Self> {
-        let Some(Change::WorkspaceSnapshot(snapshot)) = driver.watch_workspace().await? else {
-            bail!("missing directory baseline");
-        };
+        let snapshot = driver.watch_workspace().await?;
         let mut editor = Self {
             driver,
             directory: viz_client::workspace::WorkspaceReplica::from_snapshot(
@@ -4602,9 +4592,6 @@ impl Editor {
             match self.driver.recv().await.context("socket closed")? {
                 Change::Workspace { seq, changes } => {
                     self.directory.apply_batch(seq, changes);
-                }
-                Change::WorkspaceSnapshot(snapshot) => {
-                    self.directory.apply_snapshot(snapshot.seq, snapshot.state);
                 }
                 _ => continue,
             }
@@ -4724,9 +4711,7 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
             "unexpected close reason: {reason}"
         );
         let mut resumed = connect(&mut server, &endpoint).await?;
-        let Some(Change::WorkspaceSnapshot(snapshot)) = resumed.watch_workspace().await? else {
-            bail!("reconnect did not return a workspace baseline");
-        };
+        let snapshot = resumed.watch_workspace().await?;
         // A save committed just before the overflow may have lost its reply, so
         // the baseline can be newer than the last acknowledged draft.
         ensure!(

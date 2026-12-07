@@ -20,39 +20,56 @@ impl Desktop {
     /// Aligns the active Git watch with the currently selected Git project
     /// thread.
     pub(crate) fn reconcile_git(&mut self) {
-        let model = &mut self.model;
-        let next = model
-            .selection
-            .selected()
-            .filter(|_| model.connected())
-            .and_then(|id| {
-                let project = model.project().filter(|project| project.git)?;
-                let checkout = model
-                    .thread_state()
-                    .map(|state| state.cwd.as_str())
-                    .or_else(|| {
-                        model
-                            .summary(id)?
-                            .worktree
-                            .as_ref()
-                            .map(|worktree| worktree.path.as_str())
-                    })
-                    .unwrap_or(&project.path);
-                Some((id, checkout.to_owned()))
-            });
-        if next == model.git.watch {
-            return;
-        }
-        let had_watch = model.git.watch.is_some();
-        let branches_rev = model.git.branches_rev.wrapping_add(1);
-        model.git = GitState {
-            watch: next,
+        let (next, had_watch, branches_rev) = {
+            let model = &mut self.model;
+            let next = model
+                .selection
+                .selected()
+                .filter(|_| model.connected())
+                .and_then(|id| {
+                    let project = model.project().filter(|project| project.git)?;
+                    let checkout = model
+                        .thread_state()
+                        .map(|state| state.cwd.as_str())
+                        .or_else(|| {
+                            model
+                                .summary(id)?
+                                .worktree
+                                .as_ref()
+                                .map(|worktree| worktree.path.as_str())
+                        })
+                        .unwrap_or(&project.path);
+                    Some((id, checkout.to_owned()))
+                });
+            let unchanged = match (&model.git.watch, &next) {
+                (Some(watch), Some((thread, checkout))) => {
+                    watch.thread == *thread && watch.checkout == *checkout
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            let had_watch = model.git.watch.is_some();
+            let branches_rev = model.git.branches_rev.wrapping_add(1);
+            (next, had_watch, branches_rev)
+        };
+        let request = next
+            .as_ref()
+            .map(|(thread, _)| self.session().watch_git(*thread));
+        self.model.git = GitState {
+            watch: next.and_then(|(thread, checkout)| {
+                request.map(|request| crate::state::git::GitWatch {
+                    request,
+                    thread,
+                    checkout,
+                })
+            }),
             branches_rev,
             ..GitState::default()
         };
-        if let Some((thread, _)) = &self.model.git.watch {
-            self.session().watch_git(*thread);
-        } else if had_watch {
+        if self.model.git.watch.is_none() && had_watch {
             self.session().unwatch_git();
         }
     }
@@ -197,6 +214,7 @@ impl Desktop {
 
     pub(crate) fn on_git_status(
         &mut self,
+        request: viz_client::WatchId,
         thread: ThreadId,
         status: Option<GitStatus>,
         tx: &mut Tx,
@@ -206,7 +224,7 @@ impl Desktop {
             .git
             .watch
             .as_ref()
-            .is_none_or(|(id, _)| *id != thread)
+            .is_none_or(|watch| watch.request != request || watch.thread != thread)
         {
             return;
         }
@@ -229,6 +247,34 @@ impl Desktop {
             }
         }
         self.finish_mutation(Some(tx), true);
+    }
+
+    pub(crate) fn apply_git_failed(
+        &mut self,
+        request: viz_client::WatchId,
+        thread: ThreadId,
+        error: &viz_client::Error,
+        tx: Option<&mut Tx>,
+    ) {
+        if self
+            .model
+            .git
+            .watch
+            .as_ref()
+            .is_none_or(|watch| watch.request != request || watch.thread != thread)
+        {
+            return;
+        }
+        self.model.git.watch = None;
+        self.model.git.status = None;
+        if let Some(tx) = tx {
+            self.show_toast(
+                tx,
+                "Git status unavailable",
+                Some(viz_client::report(error)),
+                crate::ui::Tone::Warning,
+            );
+        }
     }
 
     /// Loads branches and worktrees for `project` directly over `viz-client`.

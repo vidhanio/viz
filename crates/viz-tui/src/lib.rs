@@ -22,7 +22,9 @@ use std::{
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
-use viz_client::{Endpoint, Error, SessionEvent, SessionHandle, placement, protocol::ThreadId};
+use viz_client::{
+    ConnectedThread, Endpoint, Error, SessionEvent, SessionHandle, placement, protocol::ThreadId,
+};
 
 pub use self::app::Settings;
 use self::{
@@ -170,7 +172,7 @@ struct Handshake {
     environments: Vec<viz_client::protocol::Environment>,
     harnesses: Vec<viz_client::protocol::Harness>,
     workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    watched: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+    watched: Option<ConnectedThread>,
 }
 
 async fn initial_connection(

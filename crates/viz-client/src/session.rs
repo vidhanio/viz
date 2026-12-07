@@ -12,17 +12,24 @@
 //! the session task, so it must be fast; clients forward events to their own
 //! event loop.
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{
     sync::{mpsc, watch},
     time::{Instant, sleep_until},
 };
 use viz_protocol::{
-    Delta, EntryAnchor, Environment, GitSnapshot, GitStatus, Harness, Hello, ListEntries,
-    ListEnvironments, ListHarnesses, ListQueue, ListRequests, Notification, Snapshot, StreamId,
-    ThreadChange, ThreadId, ThreadSnapshot, ThreadState, Unwatch, UnwatchGit, Watch, WatchGit,
-    WatchPage, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot, limits, rpc::ErrorCode,
+    Delta, Environment, GitStatus, Harness, Hello, ListEnvironments, ListHarnesses, ListQueue,
+    ListRequests, Notification, Snapshot, StreamId, ThreadChange, ThreadId, ThreadSnapshot,
+    ThreadState, Unwatch, UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange,
+    WorkspaceSnapshot, limits, rpc::ErrorCode,
 };
 
 use crate::{Client, Connection, Endpoint, Error, Result, SessionId, workspace::WorkspaceReplica};
@@ -49,6 +56,41 @@ pub struct LiveConnection {
     pub environment: String,
 }
 
+/// Monotonic identity for one watch request.
+///
+/// A request ID is allocated when a frontend asks for a watch and travels with
+/// every event derived from that request. Frontends compare IDs instead of
+/// thread IDs so `A1 -> B -> A2` cannot apply an answer to `A1` after `A2` was
+/// requested.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WatchId(u64);
+
+impl WatchId {
+    /// The numeric identity, useful for logs and tests.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A thread baseline attached to the watch request that produced it.
+#[derive(Debug, Clone)]
+pub struct ConnectedThread {
+    /// The request this baseline answers.
+    pub request: WatchId,
+    /// The watched thread.
+    pub thread: ThreadId,
+    /// Its full view and runtime state.
+    pub state: Box<ThreadSnapshot>,
+}
+
+/// One watch request: the frontend's identity plus the thread to watch.
+#[derive(Debug, Clone, Copy)]
+struct WatchRequest {
+    id: WatchId,
+    thread: ThreadId,
+}
+
 /// Sequenced lifecycle and push events emitted by a [`SessionHandle`].
 #[derive(Debug)]
 pub enum SessionEvent {
@@ -69,7 +111,7 @@ pub enum SessionEvent {
         /// The full workspace baseline.
         workspace: Snapshot<WorkspaceSnapshot>,
         /// The selected thread's baseline, when it still exists.
-        thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
+        thread: Option<ConnectedThread>,
     },
     /// One sequenced workspace, thread, or checkout change.
     Change {
@@ -82,6 +124,8 @@ pub enum SessionEvent {
     WatchThreadFailed {
         /// Identity of the connection.
         session: SessionId,
+        /// The request that failed.
+        request: WatchId,
         /// The thread that could not be watched.
         thread: ThreadId,
         /// The watch kept until the failed one succeeded, if any.
@@ -93,6 +137,8 @@ pub enum SessionEvent {
     WatchGitFailed {
         /// Identity of the connection.
         session: SessionId,
+        /// The request that failed.
+        request: WatchId,
         /// The thread whose checkout could not be watched.
         thread: ThreadId,
         /// Why the watch failed.
@@ -112,8 +158,6 @@ pub enum SessionEvent {
 /// Accepted state changes emitted by the session loop.
 #[derive(Debug)]
 pub enum Change {
-    /// A full workspace replacement.
-    WorkspaceSnapshot(Snapshot<WorkspaceSnapshot>),
     /// Sequenced workspace changes.
     Workspace {
         /// The workspace revision after these changes.
@@ -123,6 +167,8 @@ pub enum Change {
     },
     /// A full replacement for the watched thread.
     ThreadSnapshot {
+        /// The watch request this baseline answers.
+        request: WatchId,
         /// The watched thread.
         thread: ThreadId,
         /// Its full view and runtime state.
@@ -130,6 +176,8 @@ pub enum Change {
     },
     /// One change to the watched thread.
     Thread {
+        /// The watch request this change belongs to.
+        request: WatchId,
         /// The watched thread.
         thread: ThreadId,
         /// The change.
@@ -137,6 +185,8 @@ pub enum Change {
     },
     /// A checkout status change for the watched thread.
     Git {
+        /// The checkout watch request this status belongs to.
+        request: WatchId,
         /// The watched thread.
         thread: ThreadId,
         /// The checkout status, or `None` when it could not be read.
@@ -149,13 +199,13 @@ pub enum Change {
 /// Instructions from a [`SessionHandle`] to its connection task.
 #[derive(Debug)]
 enum Control {
-    WatchThread(ThreadId),
+    WatchThread(WatchRequest),
     UnwatchThread,
-    WatchGit(ThreadId),
+    WatchGit(WatchRequest),
     UnwatchGit,
     SwitchEnvironment {
         environment: String,
-        thread: Option<ThreadId>,
+        thread: Option<WatchRequest>,
     },
     Reconnect,
 }
@@ -167,6 +217,8 @@ pub struct SessionHandle {
     attached: Option<Attached>,
     /// The connection the session loop has up, which it alone publishes.
     live: watch::Receiver<Option<LiveConnection>>,
+    /// Allocates watch identities shared by every clone of this handle.
+    next_watch: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -198,6 +250,7 @@ impl SessionHandle {
         Self {
             attached: None,
             live,
+            next_watch: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -219,7 +272,7 @@ impl SessionHandle {
             Init {
                 on_event: Box::new(on_event),
                 endpoint: endpoint.map_err(|error| crate::report(&error)),
-                selected,
+                selected: selected.map(|thread| handle.request(thread)),
                 first: None,
             },
         );
@@ -263,7 +316,7 @@ impl SessionHandle {
             Init {
                 on_event: Box::new(on_event),
                 endpoint,
-                selected,
+                selected: selected.map(|thread| handle.request(thread)),
                 first: Some(first_tx),
             },
         );
@@ -287,6 +340,7 @@ impl SessionHandle {
             Self {
                 attached: Some(Attached { control, runtime }),
                 live: receiver_live,
+                next_watch: Arc::new(AtomicU64::new(1)),
             },
             Wiring {
                 control: receiver,
@@ -310,9 +364,11 @@ impl SessionHandle {
     }
 
     /// Watches `thread`, replacing the previous watch after the new baseline
-    /// arrives.
-    pub fn watch_thread(&self, thread: ThreadId) {
-        self.send(Control::WatchThread(thread));
+    /// arrives. Returns the identity carried by that request's events.
+    pub fn watch_thread(&self, thread: ThreadId) -> WatchId {
+        let request = self.request(thread);
+        self.send(Control::WatchThread(request));
+        request.id
     }
 
     /// Stops watching the selected thread.
@@ -320,9 +376,12 @@ impl SessionHandle {
         self.send(Control::UnwatchThread);
     }
 
-    /// Watches the checkout of `thread`.
-    pub fn watch_git(&self, thread: ThreadId) {
-        self.send(Control::WatchGit(thread));
+    /// Watches the checkout of `thread`. Returns the identity carried by that
+    /// request's events.
+    pub fn watch_git(&self, thread: ThreadId) -> WatchId {
+        let request = self.request(thread);
+        self.send(Control::WatchGit(request));
+        request.id
     }
 
     /// Stops watching the selected checkout.
@@ -334,13 +393,21 @@ impl SessionHandle {
     pub fn switch_environment(&self, environment: String, thread: Option<ThreadId>) {
         self.send(Control::SwitchEnvironment {
             environment,
-            thread,
+            thread: thread.map(|thread| self.request(thread)),
         });
     }
 
     /// Reconnects now instead of waiting out the retry delay.
     pub fn reconnect(&self) {
         self.send(Control::Reconnect);
+    }
+
+    fn request(&self, thread: ThreadId) -> WatchRequest {
+        let id = self.next_watch.fetch_add(1, Ordering::Relaxed);
+        WatchRequest {
+            id: WatchId(id),
+            thread,
+        }
     }
 
     fn send(&self, control: Control) {
@@ -363,7 +430,7 @@ struct Wiring {
 struct Init {
     on_event: Box<dyn Fn(SessionEvent) + Send + Sync>,
     endpoint: std::result::Result<Endpoint, String>,
-    selected: Option<ThreadId>,
+    selected: Option<WatchRequest>,
     first: Option<std::sync::mpsc::Sender<()>>,
 }
 
@@ -375,8 +442,8 @@ struct Session {
     first: Option<std::sync::mpsc::Sender<()>>,
     endpoint: std::result::Result<Endpoint, String>,
     environment: Option<String>,
-    selected: Option<ThreadId>,
-    git: Option<ThreadId>,
+    selected: Option<WatchRequest>,
+    git: Option<WatchRequest>,
     identity: SessionId,
     stream: u64,
     retry: Duration,
@@ -389,7 +456,7 @@ enum Ended {
     /// The user chose another environment.
     SwitchEnvironment {
         environment: String,
-        thread: Option<ThreadId>,
+        thread: Option<WatchRequest>,
     },
     /// The user asked to reconnect now.
     Reconnect,
@@ -410,25 +477,41 @@ struct LiveState {
 
 #[derive(Clone, Copy)]
 struct WatchedThread {
-    thread: ThreadId,
-    stream: StreamId,
-    seq: u64,
+    request: WatchRequest,
+    cursor: WatchCursor,
 }
 
 #[derive(Clone, Copy)]
 struct WatchedGit {
-    thread: ThreadId,
+    request: WatchRequest,
+    cursor: WatchCursor,
+}
+
+/// Position of one live watch stream.
+#[derive(Clone, Copy)]
+struct WatchCursor {
     stream: StreamId,
     seq: u64,
 }
 
-/// One thread delta's position in the watch cursor.
-#[derive(Clone, Copy)]
-struct ThreadDelta {
-    thread: ThreadId,
-    applied: u64,
-    base: u64,
-    seq: u64,
+impl WatchCursor {
+    const fn new(stream: StreamId, seq: u64) -> Self {
+        Self { stream, seq }
+    }
+
+    /// Accepts a delta that advances this cursor to `seq`.
+    fn advances(&mut self, stream: StreamId, base: u64, seq: u64) -> bool {
+        if stream != self.stream || base != self.seq || seq <= self.seq {
+            return false;
+        }
+        self.seq = seq;
+        true
+    }
+
+    /// Whether a live delta reuses the current sequence instead of advancing.
+    fn is_current(&self, stream: StreamId, base: u64, seq: u64) -> bool {
+        stream == self.stream && base == self.seq && seq == self.seq
+    }
 }
 
 /// Everything a fresh connection starts with, before it becomes live.
@@ -436,8 +519,10 @@ struct Established {
     environments: Vec<Environment>,
     harnesses: Vec<Harness>,
     workspace: Snapshot<WorkspaceSnapshot>,
-    thread: Option<(ThreadId, Baseline<ThreadSnapshot>)>,
+    selected: Option<WatchRequest>,
+    thread: Option<(WatchRequest, Baseline<ThreadSnapshot>)>,
     state: LiveState,
+    stream: u64,
 }
 
 /// One thread baseline with the stream allocated for it.
@@ -476,11 +561,30 @@ impl Session {
         self.emit(SessionEvent::Endpoint(endpoint.to_string()));
 
         let mut retry_at = Some(Instant::now());
-        loop {
+        'session: loop {
             if !self.wait_for_retry(&mut retry_at).await {
+                self.signal();
                 return;
             }
-            let connection = match Client::connect(&endpoint, self.environment.as_deref()).await {
+            let environment = self.environment.clone();
+            let mut connect = Box::pin(Client::connect(&endpoint, environment.as_deref()));
+            let connection = loop {
+                tokio::select! {
+                    result = &mut connect => break result,
+                    control = self.control.recv() => {
+                        let Some(control) = control else {
+                            self.signal();
+                            return;
+                        };
+                        let immediate = self.idle_control(control);
+                        if immediate {
+                            retry_at = Some(Instant::now());
+                            continue 'session;
+                        }
+                    }
+                }
+            };
+            let connection = match connection {
                 Ok(connection) => connection,
                 Err(error) => {
                     let permanent = error.is_permanent();
@@ -492,7 +596,6 @@ impl Session {
             };
             let connected_at = Instant::now();
             let ended = self.drive(connection).await;
-            self.signal();
             match ended {
                 Ended::Quit => return,
                 Ended::SwitchEnvironment {
@@ -519,6 +622,7 @@ impl Session {
                 Ended::SetupFailed(error) => {
                     let permanent = error.is_permanent();
                     self.failed(error, false);
+                    self.signal();
                     retry_at = (!permanent).then(|| self.schedule_retry());
                 }
             }
@@ -558,16 +662,16 @@ impl Session {
     /// whether it should trigger a dial now.
     fn idle_control(&mut self, control: Control) -> bool {
         match control {
-            Control::WatchThread(thread) => {
-                self.selected = Some(thread);
+            Control::WatchThread(request) => {
+                self.selected = Some(request);
                 false
             }
             Control::UnwatchThread => {
                 self.selected = None;
                 false
             }
-            Control::WatchGit(thread) => {
-                self.git = Some(thread);
+            Control::WatchGit(request) => {
+                self.git = Some(request);
                 false
             }
             Control::UnwatchGit => {
@@ -600,13 +704,34 @@ impl Session {
     /// Runs one connection from handshake to loss.
     async fn drive(&mut self, connection: Connection) -> Ended {
         let client = connection.client.clone();
-        let established = match self.establish(&client).await {
+        let mut stream = self.stream;
+        let mut setup = Box::pin(establish(&client, self.selected, &mut stream));
+        let established = loop {
+            tokio::select! {
+                result = &mut setup => {
+                    break result;
+                }
+                control = self.control.recv() => {
+                    let Some(control) = control else {
+                        client.close();
+                        self.signal();
+                        return Ended::Quit;
+                    };
+                    let _immediate = self.idle_control(control);
+                    client.close();
+                    return Ended::Reconnect;
+                }
+            }
+        };
+        let established = match established {
             Ok(established) => established,
             Err(error) => {
                 client.close();
                 return Ended::SetupFailed(error);
             }
         };
+        self.selected = established.selected;
+        self.stream = established.stream;
         self.identity = SessionId(self.identity.0.wrapping_add(1).max(1));
         let Established {
             environments,
@@ -614,6 +739,7 @@ impl Session {
             workspace,
             thread,
             state,
+            ..
         } = established;
         let mut state = LiveState {
             session: self.identity,
@@ -633,12 +759,17 @@ impl Session {
             environments,
             harnesses,
             workspace,
-            thread: thread.map(|(thread, baseline)| (thread, Box::new(baseline.state))),
+            thread: thread.map(|(request, baseline)| ConnectedThread {
+                request: request.id,
+                thread: request.thread,
+                state: Box::new(baseline.state),
+            }),
         });
+        self.signal();
 
         let mut notifications = connection.notifications;
-        let mut result = if let Some(thread) = self.git {
-            self.start_git(&client, &mut state, thread).await
+        let mut result = if let Some(request) = self.git {
+            self.watch_git(&client, &mut state, request).await
         } else {
             Ok(())
         };
@@ -651,130 +782,6 @@ impl Session {
             Ok(()) => Ended::Quit,
             Err(ended) => ended,
         }
-    }
-
-    /// Fetches the environment, harness, workspace, and selected-thread
-    /// baselines for a new connection.
-    async fn establish(&mut self, client: &Client) -> Result<Established> {
-        let (harness_list, environment_list) = tokio::try_join!(
-            client.request(&ListHarnesses {}),
-            client.request(&ListEnvironments {}),
-        )?;
-        let harnesses = harness_list.harnesses;
-        let environments = environment_list.environments;
-        let workspace = workspace_baseline(client).await?;
-        let thread = match self.selected {
-            Some(thread) => match self.watch_thread_baseline(client, thread).await {
-                Ok(baseline) => Some((thread, baseline)),
-                Err(error) if is_missing(&error) => {
-                    self.selected = None;
-                    None
-                }
-                Err(error) => return Err(error),
-            },
-            None => None,
-        };
-        let state = LiveState {
-            session: SessionId(0),
-            workspace_stream: workspace.stream,
-            workspace_seq: workspace.seq,
-            thread: thread.as_ref().map(|(thread, baseline)| WatchedThread {
-                thread: *thread,
-                stream: baseline.stream,
-                seq: baseline.seq,
-            }),
-            git: None,
-        };
-        Ok(Established {
-            environments,
-            harnesses,
-            workspace,
-            thread,
-            state,
-        })
-    }
-
-    /// Requests and hydrates one thread baseline.
-    async fn watch_thread_baseline(
-        &mut self,
-        client: &Client,
-        thread: ThreadId,
-    ) -> Result<Baseline<ThreadSnapshot>> {
-        let stream = self.next_stream();
-        match client
-            .request(&Watch {
-                thread,
-                stream,
-                since: None,
-            })
-            .await?
-        {
-            WatchPage::Baseline {
-                cursor,
-                state,
-                more: false,
-            } => {
-                let mut state = state;
-                state.state.hydrate_thread_state(client, thread).await?;
-                hydrate_history(client, thread, &mut state).await?;
-                Ok(Baseline {
-                    stream,
-                    seq: cursor.seq,
-                    state,
-                })
-            }
-            WatchPage::Baseline { more: true, .. } => Err(Error::Closed(
-                "the server returned a partial thread baseline".into(),
-            )),
-            WatchPage::Replay { .. } | WatchPage::Reset => Err(Error::Closed(
-                "the server did not return a thread baseline".into(),
-            )),
-        }
-    }
-
-    async fn start_git(
-        &mut self,
-        client: &Client,
-        state: &mut LiveState,
-        thread: ThreadId,
-    ) -> std::result::Result<(), Ended> {
-        match client
-            .request(&WatchGit {
-                stream: self.next_stream(),
-                thread,
-            })
-            .await
-        {
-            Ok(snapshot) => {
-                self.apply_git(state, thread, snapshot);
-                Ok(())
-            }
-            Err(error) if is_missing(&error) => {
-                self.git = None;
-                self.emit(SessionEvent::WatchGitFailed {
-                    session: state.session,
-                    thread,
-                    error,
-                });
-                Ok(())
-            }
-            Err(error) => Err(Ended::Lost(error)),
-        }
-    }
-
-    fn apply_git(&self, state: &mut LiveState, thread: ThreadId, snapshot: GitSnapshot) {
-        state.git = Some(WatchedGit {
-            thread,
-            stream: snapshot.stream,
-            seq: snapshot.seq,
-        });
-        self.emit(SessionEvent::Change {
-            session: state.session,
-            change: Change::Git {
-                thread,
-                status: snapshot.state,
-            },
-        });
     }
 
     /// Pumps notifications and controls until the connection ends.
@@ -863,120 +870,91 @@ impl Session {
         state: &mut LiveState,
         delta: Delta<ThreadChange>,
     ) -> std::result::Result<(), Ended> {
-        let Some(watched) = state.thread else {
+        let Some(mut watched) = state.thread else {
             return Ok(());
         };
-        if delta.stream != watched.stream {
+        if delta.stream != watched.cursor.stream {
             return Ok(());
         }
-        let position = ThreadDelta {
-            thread: watched.thread,
-            applied: watched.seq,
-            base: delta.base,
-            seq: delta.seq,
-        };
         match delta.change {
             ThreadChange::Live(update) => {
-                self.thread_live(state, position, update);
-                Ok(())
-            }
-            ThreadChange::Cursor => {
-                if !follows(position.base, position.seq, position.applied) {
+                // Live deltas reuse the baseline sequence instead of advancing it.
+                if !watched
+                    .cursor
+                    .is_current(delta.stream, delta.base, delta.seq)
+                {
                     return Err(Ended::Lost(Error::Closed(
                         "the thread watch lost its place".into(),
                     )));
                 }
-                if let Some(current) = &mut state.thread {
-                    current.seq = position.seq;
-                }
-                Ok(())
-            }
-            ThreadChange::Reset => Err(Ended::Lost(Error::Closed(
-                "the thread watch was reset".into(),
-            ))),
-            ThreadChange::State(value) => self.thread_state(client, state, position, value).await,
-            ThreadChange::Upsert(change) => self.thread_upsert(state, position, change),
-        }
-    }
-
-    fn thread_live(
-        &self,
-        state: &LiveState,
-        position: ThreadDelta,
-        update: viz_protocol::LiveDelta,
-    ) {
-        // Live deltas reuse the baseline sequence instead of advancing it.
-        if position.seq != position.applied {
-            return;
-        }
-        self.emit(SessionEvent::Change {
-            session: state.session,
-            change: Change::Thread {
-                thread: position.thread,
-                change: ThreadChange::Live(update),
-            },
-        });
-    }
-
-    async fn thread_state(
-        &self,
-        client: &Client,
-        state: &mut LiveState,
-        position: ThreadDelta,
-        mut value: Box<ThreadState>,
-    ) -> std::result::Result<(), Ended> {
-        if !follows(position.base, position.seq, position.applied) {
-            return Err(Ended::Lost(Error::Closed(
-                "the thread watch lost its place".into(),
-            )));
-        }
-        match value.hydrate_thread_state(client, position.thread).await {
-            Ok(()) => {
-                if let Some(current) = &mut state.thread {
-                    current.seq = position.seq;
-                }
                 self.emit(SessionEvent::Change {
                     session: state.session,
                     change: Change::Thread {
-                        thread: position.thread,
-                        change: ThreadChange::State(value),
+                        request: watched.request.id,
+                        thread: watched.request.thread,
+                        change: ThreadChange::Live(update),
                     },
                 });
-                Ok(())
             }
-            // The thread was deleted between the change and its hydration;
-            // the workspace watch reports the removal.
-            Err(error) if is_missing(&error) => {
-                if let Some(current) = &mut state.thread {
-                    current.seq = position.seq;
+            ThreadChange::Cursor => {
+                if !watched.cursor.advances(delta.stream, delta.base, delta.seq) {
+                    return Err(Ended::Lost(Error::Closed(
+                        "the thread watch lost its place".into(),
+                    )));
                 }
-                Ok(())
+                state.thread = Some(watched);
             }
-            Err(error) => Err(Ended::Lost(error)),
+            ThreadChange::Reset => {
+                return Err(Ended::Lost(Error::Closed(
+                    "the thread watch was reset".into(),
+                )));
+            }
+            ThreadChange::State(mut value) => {
+                if !watched.cursor.advances(delta.stream, delta.base, delta.seq) {
+                    return Err(Ended::Lost(Error::Closed(
+                        "the thread watch lost its place".into(),
+                    )));
+                }
+                match value
+                    .hydrate_thread_state(client, watched.request.thread)
+                    .await
+                {
+                    Ok(()) => {
+                        state.thread = Some(watched);
+                        self.emit(SessionEvent::Change {
+                            session: state.session,
+                            change: Change::Thread {
+                                request: watched.request.id,
+                                thread: watched.request.thread,
+                                change: ThreadChange::State(value),
+                            },
+                        });
+                    }
+                    // The thread was deleted between the change and its
+                    // hydration; the workspace watch reports the removal.
+                    Err(error) if is_missing(&error) => {
+                        state.thread = Some(watched);
+                    }
+                    Err(error) => return Err(Ended::Lost(error)),
+                }
+            }
+            ThreadChange::Upsert(change) => {
+                if !watched.cursor.advances(delta.stream, delta.base, delta.seq) {
+                    return Err(Ended::Lost(Error::Closed(
+                        "the thread watch lost its place".into(),
+                    )));
+                }
+                state.thread = Some(watched);
+                self.emit(SessionEvent::Change {
+                    session: state.session,
+                    change: Change::Thread {
+                        request: watched.request.id,
+                        thread: watched.request.thread,
+                        change: ThreadChange::Upsert(change),
+                    },
+                });
+            }
         }
-    }
-
-    fn thread_upsert(
-        &self,
-        state: &mut LiveState,
-        position: ThreadDelta,
-        change: Vec<viz_protocol::Entry>,
-    ) -> std::result::Result<(), Ended> {
-        if !follows(position.base, position.seq, position.applied) {
-            return Err(Ended::Lost(Error::Closed(
-                "the thread watch lost its place".into(),
-            )));
-        }
-        if let Some(current) = &mut state.thread {
-            current.seq = position.seq;
-        }
-        self.emit(SessionEvent::Change {
-            session: state.session,
-            change: Change::Thread {
-                thread: position.thread,
-                change: ThreadChange::Upsert(change),
-            },
-        });
         Ok(())
     }
 
@@ -985,24 +963,23 @@ impl Session {
         state: &mut LiveState,
         delta: Delta<Option<GitStatus>>,
     ) -> std::result::Result<(), Ended> {
-        let Some(watched) = state.git else {
+        let Some(mut watched) = state.git else {
             return Ok(());
         };
-        if delta.stream != watched.stream {
+        if delta.stream != watched.cursor.stream {
             return Ok(());
         }
-        if !follows(delta.base, delta.seq, watched.seq) {
+        if !watched.cursor.advances(delta.stream, delta.base, delta.seq) {
             return Err(Ended::Lost(Error::Closed(
                 "the checkout watch lost its place".into(),
             )));
         }
-        if let Some(current) = &mut state.git {
-            current.seq = delta.seq;
-        }
+        state.git = Some(watched);
         self.emit(SessionEvent::Change {
             session: state.session,
             change: Change::Git {
-                thread: watched.thread,
+                request: watched.request.id,
+                thread: watched.request.thread,
                 status: delta.change,
             },
         });
@@ -1016,9 +993,9 @@ impl Session {
         control: Control,
     ) -> std::result::Result<(), Ended> {
         match control {
-            Control::WatchThread(thread) => self.watch_thread(client, state, thread).await,
+            Control::WatchThread(request) => self.watch_thread(client, state, request).await,
             Control::UnwatchThread => self.unwatch_thread(client, state).await,
-            Control::WatchGit(thread) => self.watch_git(client, state, thread).await,
+            Control::WatchGit(request) => self.watch_git(client, state, request).await,
             Control::UnwatchGit => self.unwatch_git(client, state).await,
             Control::SwitchEnvironment {
                 environment,
@@ -1035,26 +1012,29 @@ impl Session {
         &mut self,
         client: &Client,
         state: &mut LiveState,
-        thread: ThreadId,
+        request: WatchRequest,
     ) -> std::result::Result<(), Ended> {
-        let previous = state.thread.map(|watched| watched.thread);
-        match self.watch_thread_baseline(client, thread).await {
+        let previous = state.thread.map(|watched| watched.request);
+        let stream = next_stream(&mut self.stream);
+        match watch_thread_baseline(client, request, stream).await {
             Ok(baseline) => {
                 state.thread = Some(WatchedThread {
-                    thread,
-                    stream: baseline.stream,
-                    seq: baseline.seq,
+                    request,
+                    cursor: WatchCursor::new(baseline.stream, baseline.seq),
                 });
-                self.selected = Some(thread);
+                self.selected = Some(request);
                 self.emit(SessionEvent::Change {
                     session: state.session,
                     change: Change::ThreadSnapshot {
-                        thread,
+                        request: request.id,
+                        thread: request.thread,
                         state: Box::new(baseline.state),
                     },
                 });
-                if let Some(previous) = previous.filter(|previous| *previous != thread) {
-                    self.stop_watching(client, previous).await?;
+                if let Some(previous) =
+                    previous.filter(|previous| previous.thread != request.thread)
+                {
+                    self.stop_watching(client, previous.thread).await?;
                 }
                 Ok(())
             }
@@ -1062,8 +1042,9 @@ impl Session {
             Err(error) => {
                 self.emit(SessionEvent::WatchThreadFailed {
                     session: state.session,
-                    thread,
-                    previous,
+                    request: request.id,
+                    thread: request.thread,
+                    previous: previous.map(|previous| previous.thread),
                     error,
                 });
                 Ok(())
@@ -1082,7 +1063,7 @@ impl Session {
         };
         match client
             .request(&Unwatch {
-                thread: watched.thread,
+                thread: watched.request.thread,
             })
             .await
         {
@@ -1098,43 +1079,53 @@ impl Session {
         }
     }
 
+    /// Installs a checkout watch. A non-transport error is reported without
+    /// taking the workspace offline; the previous watch stays installed,
+    /// including when the server does not know the replacement thread.
     async fn watch_git(
         &mut self,
         client: &Client,
         state: &mut LiveState,
-        thread: ThreadId,
+        request: WatchRequest,
     ) -> std::result::Result<(), Ended> {
-        let previous = state.git.map(|watched| watched.thread);
+        let previous = state.git;
         match client
             .request(&WatchGit {
-                stream: self.next_stream(),
-                thread,
+                stream: next_stream(&mut self.stream),
+                thread: request.thread,
             })
             .await
         {
             Ok(snapshot) => {
-                self.apply_git(state, thread, snapshot);
-                self.git = Some(thread);
-                if let Some(previous) = previous.filter(|previous| *previous != thread) {
-                    self.stop_watching_git(client, previous).await?;
+                state.git = Some(WatchedGit {
+                    request,
+                    cursor: WatchCursor::new(snapshot.stream, snapshot.seq),
+                });
+                self.git = Some(request);
+                self.emit(SessionEvent::Change {
+                    session: state.session,
+                    change: Change::Git {
+                        request: request.id,
+                        thread: request.thread,
+                        status: snapshot.state,
+                    },
+                });
+                if let Some(previous) =
+                    previous.filter(|previous| previous.request.thread != request.thread)
+                {
+                    self.stop_watching_git(client, previous.request.thread)
+                        .await?;
                 }
                 Ok(())
             }
             Err(error) if is_closed(&error) => Err(Ended::Lost(error)),
-            Err(error) if is_missing(&error) => {
-                self.git = None;
-                state.git = None;
-                self.emit(SessionEvent::WatchGitFailed {
-                    session: state.session,
-                    thread,
-                    error,
-                });
-                Ok(())
-            }
             Err(error) => {
+                self.git = previous.map(|previous| previous.request);
+                state.git = previous;
                 self.emit(SessionEvent::WatchGitFailed {
                     session: state.session,
-                    thread,
+                    request: request.id,
+                    thread: request.thread,
                     error,
                 });
                 Ok(())
@@ -1153,7 +1144,7 @@ impl Session {
         };
         match client
             .request(&UnwatchGit {
-                thread: watched.thread,
+                thread: watched.request.thread,
             })
             .await
         {
@@ -1207,11 +1198,6 @@ impl Session {
         }
     }
 
-    const fn next_stream(&mut self) -> StreamId {
-        self.stream = self.stream.wrapping_add(1);
-        StreamId(self.stream)
-    }
-
     fn failed(&self, error: Error, was_connected: bool) {
         self.emit(SessionEvent::Disconnected {
             error,
@@ -1236,38 +1222,100 @@ impl Session {
     }
 }
 
-/// Whether `seq` directly follows `applied` from `base`.
-const fn follows(base: u64, seq: u64, applied: u64) -> bool {
-    base == applied && seq > applied
+/// Fetches the environment, harness, workspace, and selected-thread baselines
+/// for a new connection.
+async fn establish(
+    client: &Client,
+    selected: Option<WatchRequest>,
+    stream: &mut u64,
+) -> Result<Established> {
+    let (harness_list, environment_list) = tokio::try_join!(
+        client.request(&ListHarnesses {}),
+        client.request(&ListEnvironments {}),
+    )?;
+    let harnesses = harness_list.harnesses;
+    let environments = environment_list.environments;
+    let workspace = workspace_baseline(client).await?;
+    let mut selection = selected;
+    let thread = match selected {
+        Some(request) => {
+            let watch_stream = next_stream(stream);
+            match watch_thread_baseline(client, request, watch_stream).await {
+                Ok(baseline) => Some((request, baseline)),
+                Err(error) if is_missing(&error) => {
+                    selection = None;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        None => None,
+    };
+    let state = LiveState {
+        session: SessionId(0),
+        workspace_stream: workspace.stream,
+        workspace_seq: workspace.seq,
+        thread: thread.as_ref().map(|(request, baseline)| WatchedThread {
+            request: *request,
+            cursor: WatchCursor::new(baseline.stream, baseline.seq),
+        }),
+        git: None,
+    };
+    Ok(Established {
+        environments,
+        harnesses,
+        workspace,
+        selected: selection,
+        thread,
+        state,
+        stream: *stream,
+    })
 }
 
-/// Loads every older history page into a thread baseline, oldest first.
-async fn hydrate_history(
+/// Requests one bounded thread baseline and hydrates its request and queue
+/// pages. Older history stays behind `page.before` for on-demand paging.
+async fn watch_thread_baseline(
     client: &Client,
-    thread: ThreadId,
-    snapshot: &mut ThreadSnapshot,
-) -> Result<()> {
-    let mut pages = vec![std::mem::take(&mut snapshot.page.entries)];
-    let mut before = snapshot.page.before;
-    while let Some(entry) = before {
-        let page = client
-            .request(&ListEntries {
-                thread,
-                anchor: EntryAnchor::Before { entry },
-                limit: Some(limits::MAX_PAGE_LIMIT),
+    request: WatchRequest,
+    stream: StreamId,
+) -> Result<Baseline<ThreadSnapshot>> {
+    match client
+        .request(&Watch {
+            thread: request.thread,
+            stream,
+            since: None,
+        })
+        .await?
+    {
+        WatchPage::Baseline {
+            cursor,
+            state,
+            more: false,
+        } => {
+            let mut state = state;
+            state
+                .state
+                .hydrate_thread_state(client, request.thread)
+                .await?;
+            Ok(Baseline {
+                stream,
+                seq: cursor.seq,
+                state,
             })
-            .await?;
-        before = page.before;
-        pages.push(page.entries);
+        }
+        WatchPage::Baseline { more: true, .. } => Err(Error::Closed(
+            "the server returned a partial thread baseline".into(),
+        )),
+        WatchPage::Replay { .. } | WatchPage::Reset => Err(Error::Closed(
+            "the server did not return a thread baseline".into(),
+        )),
     }
-    let capacity = pages.iter().map(Vec::len).sum();
-    let mut entries = Vec::with_capacity(capacity);
-    for page in pages.into_iter().rev() {
-        entries.extend(page);
-    }
-    snapshot.page.entries = entries;
-    snapshot.page.before = None;
-    Ok(())
+}
+
+/// Allocates the next client-side watch stream.
+const fn next_stream(stream: &mut u64) -> StreamId {
+    *stream = stream.wrapping_add(1);
+    StreamId(*stream)
 }
 
 /// Reads a full workspace baseline, then opens the live subscription from its
@@ -1313,9 +1361,9 @@ async fn workspace_baseline(client: &Client) -> Result<Snapshot<WorkspaceSnapsho
                 since = Some(cursor);
             }
             WatchPage::Reset => {
-                replica = WorkspaceReplica::default();
-                next = false;
-                since = None;
+                return Err(Error::Closed(
+                    "the workspace watch was reset during setup".into(),
+                ));
             }
         }
     }

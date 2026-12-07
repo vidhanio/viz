@@ -1451,7 +1451,10 @@ mod tests {
         let mut desktop = Desktop::detached();
         desktop.model.connection.live.id = SessionId(1);
         desktop.model.selection.target = ActiveTarget::Thread(THREAD);
-        desktop.model.selection.watch = WatchState::Live(THREAD);
+        desktop.model.selection.watch = WatchState::Live {
+            request: viz_client::WatchId::default(),
+            thread: THREAD,
+        };
         let anchor = EntryAnchor::Around { entry: ENTRY };
         let ticket = desktop.model.ticket();
         desktop.begin_history_request(THREAD, anchor, ticket);
@@ -1459,6 +1462,7 @@ mod tests {
             SessionEvent::Change {
                 session: SessionId(1),
                 change: Change::Thread {
+                    request: viz_client::WatchId::default(),
                     thread: THREAD,
                     change: ThreadChange::Upsert(vec![entry(1, "new")]),
                 },
@@ -1491,7 +1495,10 @@ mod tests {
         let mut desktop = Desktop::detached();
         desktop.model.connection.live.id = SessionId(1);
         desktop.model.selection.target = ActiveTarget::Thread(THREAD);
-        desktop.model.selection.watch = WatchState::Live(THREAD);
+        desktop.model.selection.watch = WatchState::Live {
+            request: viz_client::WatchId::default(),
+            thread: THREAD,
+        };
         let anchor = EntryAnchor::Around { entry: ENTRY };
         let ticket = desktop.model.ticket();
         desktop.begin_history_request(THREAD, anchor, ticket);
@@ -1512,11 +1519,15 @@ mod tests {
         let mut desktop = Desktop::detached();
         desktop.model.connection.live.id = SessionId(1);
         desktop.model.selection.target = ActiveTarget::Thread(THREAD);
-        desktop.model.selection.watch = WatchState::Live(THREAD);
+        desktop.model.selection.watch = WatchState::Live {
+            request: viz_client::WatchId::default(),
+            thread: THREAD,
+        };
         desktop.handle_session_event(
             SessionEvent::Change {
                 session: SessionId(1),
                 change: Change::Thread {
+                    request: viz_client::WatchId::default(),
                     thread: THREAD,
                     change: ThreadChange::Upsert(vec![entry_with(LATER, 0, "later")]),
                 },
@@ -1532,6 +1543,7 @@ mod tests {
             SessionEvent::Change {
                 session: SessionId(1),
                 change: Change::Thread {
+                    request: viz_client::WatchId::default(),
                     thread: THREAD,
                     change: ThreadChange::Upsert(vec![entry_with(TOOL, 1, "new tool")]),
                 },

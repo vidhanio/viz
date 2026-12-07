@@ -148,12 +148,12 @@ impl Desktop {
         if watch.latest() == Some(thread) {
             return;
         }
+        let request = self.session().watch_thread(thread);
         if self.model.connected() {
-            self.model.selection.watch.begin(thread);
+            self.model.selection.watch.begin(request, thread);
         } else {
             self.show_thread(thread, false, tx);
         }
-        self.session().watch_thread(thread);
     }
 
     /// Switches visible selection to `thread`, swapping saved drafts and

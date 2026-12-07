@@ -3,7 +3,7 @@
 
 use rune::Tx;
 use viz_client::{
-    Change, SessionEvent,
+    Change, ConnectedThread, SessionEvent, WatchId,
     protocol::{
         Entry, EntryId, Environment, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId,
         ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
@@ -71,6 +71,7 @@ impl Desktop {
             }
             SessionEvent::WatchThreadFailed {
                 session,
+                request,
                 thread,
                 previous,
                 error,
@@ -79,6 +80,7 @@ impl Desktop {
                     return;
                 }
                 self.apply_select_failed(
+                    request,
                     thread,
                     previous,
                     viz_client::report(&error),
@@ -86,15 +88,16 @@ impl Desktop {
                 );
                 self.finish_mutation(tx, false);
             }
-            SessionEvent::WatchGitFailed { error, .. } => {
-                if let Some(tx) = tx.as_deref_mut() {
-                    self.show_toast(
-                        tx,
-                        "Git status unavailable",
-                        Some(viz_client::report(&error)),
-                        crate::ui::Tone::Warning,
-                    );
+            SessionEvent::WatchGitFailed {
+                session,
+                request,
+                thread,
+                error,
+            } => {
+                if self.model.connection.live.id != session {
+                    return;
                 }
+                self.apply_git_failed(request, thread, &error, tx.as_deref_mut());
                 self.finish_mutation(tx, true);
             }
         }
@@ -112,10 +115,12 @@ impl Desktop {
         environments: Vec<viz_client::protocol::Environment>,
         harnesses: Vec<viz_client::protocol::Harness>,
         workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-        thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+        thread: Option<ConnectedThread>,
         mut tx: Option<&mut Tx>,
     ) {
-        let watched = thread.as_ref().map(|(id, _)| *id);
+        let watched = thread
+            .as_ref()
+            .map(|baseline| (baseline.request, baseline.thread));
         self.apply_connected(
             ConnectedPayload {
                 session,
@@ -130,12 +135,13 @@ impl Desktop {
             },
             tx.as_deref_mut(),
         );
-        if let Some((thread_id, snapshot)) = thread {
+        if let Some(baseline) = thread {
             self.on_session_change(
                 session,
                 Change::ThreadSnapshot {
-                    thread: thread_id,
-                    state: snapshot,
+                    request: baseline.request,
+                    thread: baseline.thread,
+                    state: baseline.state,
                 },
                 tx.as_deref_mut(),
             );
@@ -149,13 +155,6 @@ impl Desktop {
         }
         let env = self.model.active_env_key().to_owned();
         match change {
-            Change::WorkspaceSnapshot(snapshot) => {
-                if is_active_env(&self.model, &env) {
-                    self.model.connection.environment.get_or_insert(env);
-                    self.apply_workspace_sync(snapshot.seq, snapshot.state, tx.as_deref_mut());
-                }
-                self.finish_mutation(tx, false);
-            }
             Change::Workspace { seq, changes } => {
                 if is_active_env(&self.model, &env) {
                     self.model.connection.environment.get_or_insert(env);
@@ -167,8 +166,12 @@ impl Desktop {
                 self.load_harnesses();
                 self.finish_mutation(tx, true);
             }
-            Change::ThreadSnapshot { thread, state } => {
-                if self.accept_watch(thread, true, tx.as_deref_mut()) {
+            Change::ThreadSnapshot {
+                request,
+                thread,
+                state,
+            } => {
+                if self.accept_watch(request, thread, true, tx.as_deref_mut()) {
                     self.apply_thread_view(
                         thread,
                         &state.page.entries,
@@ -180,8 +183,12 @@ impl Desktop {
                 }
                 self.finish_mutation(tx, false);
             }
-            Change::Thread { thread, change } => {
-                if !self.accept_watch(thread, false, tx.as_deref_mut()) {
+            Change::Thread {
+                request,
+                thread,
+                change,
+            } => {
+                if !self.accept_watch(request, thread, false, tx.as_deref_mut()) {
                     return;
                 }
                 let hot = match change {
@@ -206,17 +213,27 @@ impl Desktop {
                 };
                 self.finish_mutation(tx, hot);
             }
-            Change::Git { thread, status } => {
+            Change::Git {
+                request,
+                thread,
+                status,
+            } => {
                 if let Some(tx) = tx {
-                    self.on_git_status(thread, status, tx);
+                    self.on_git_status(request, thread, status, tx);
                 }
             }
         }
     }
 
-    fn accept_watch(&mut self, thread: ThreadId, baseline: bool, tx: Option<&mut Tx>) -> bool {
-        let arrived = baseline && self.model.selection.watch.requested() == Some(thread);
-        let live = self.model.selection.watch.accept(thread, baseline);
+    fn accept_watch(
+        &mut self,
+        request: WatchId,
+        thread: ThreadId,
+        baseline: bool,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        let arrived = baseline && self.model.selection.watch.requested_id() == Some(request);
+        let live = self.model.selection.watch.accept(request, thread, baseline);
         if arrived {
             self.show_thread(thread, false, tx);
         }
@@ -278,9 +295,9 @@ impl Desktop {
         let ticket = self.model.ticket();
         crate::model_picker::refresh_harnesses(&mut self.model, ticket, payload.harnesses);
         if self.model.selection.new_thread().is_none() {
-            if let Some(thread) = payload.watched {
+            if let Some((request, thread)) = payload.watched {
                 self.show_thread(thread, true, tx.as_deref_mut());
-                self.model.selection.watch.begin(thread);
+                self.model.selection.watch.begin(request, thread);
                 if let Some(tx) = tx.as_deref_mut() {
                     tx.focus("draft", false);
                 }
@@ -590,12 +607,13 @@ impl Desktop {
 
     fn apply_select_failed(
         &mut self,
+        request: WatchId,
         thread: ThreadId,
         previous: Option<ThreadId>,
         error: String,
         mut tx: Option<&mut Tx>,
     ) {
-        if !self.model.selection.watch.fail(thread) {
+        if !self.model.selection.watch.fail(request) {
             return;
         }
         match previous {
@@ -661,7 +679,7 @@ struct ConnectedPayload {
     environments: Vec<Environment>,
     harnesses: Vec<Harness>,
     workspace: WorkspaceSnapshot,
-    watched: Option<ThreadId>,
+    watched: Option<(WatchId, ThreadId)>,
 }
 
 fn is_active_env(model: &Model, env: &str) -> bool {
@@ -698,7 +716,7 @@ mod tests {
     //! and reports `thread: None` when the server no longer has it.
 
     use viz_client::{
-        Change, SessionEvent,
+        Change, ConnectedThread, SessionEvent, WatchId,
         protocol::{
             AttachmentCapabilities, EntryPage, Hello, PROTOCOL_VERSION, Snapshot, StreamId,
             ThreadId, ThreadSnapshot, ThreadState, ThreadStatus, WorkspaceSnapshot,
@@ -733,7 +751,11 @@ mod tests {
                     delegated: Vec::new(),
                 },
             },
-            thread: watched.map(|id| (id, snapshot())),
+            thread: watched.map(|thread| ConnectedThread {
+                request: WatchId::default(),
+                thread,
+                state: snapshot(),
+            }),
         }
     }
 
@@ -836,7 +858,9 @@ mod tests {
         let mut desktop = Desktop::detached();
         let mut event = connected(1, Some(THREAD));
         if let SessionEvent::Connected {
-            thread: Some((_, snapshot)),
+            thread: Some(ConnectedThread {
+                state: snapshot, ..
+            }),
             ..
         } = &mut event
         {
@@ -904,6 +928,7 @@ mod tests {
             SessionEvent::Change {
                 session: SessionId(1),
                 change: Change::ThreadSnapshot {
+                    request: WatchId::default(),
                     thread: PARENT,
                     state: snapshot(),
                 },
