@@ -1,9 +1,12 @@
-//! Why a `viz` command failed.
+//! Why a `viz` command failed, and the exit status that tells scripts.
 
 use std::{io, path::PathBuf};
 
-use viz_client::protocol::{FormParseError, RunStatus, ThreadId};
-use viz_transcript::present::delegation_status;
+use viz_client::protocol::{
+    FormParseError, HarnessRequestId, IdempotencyKey, ThreadId, rpc::ErrorCode,
+};
+
+use crate::context::Exit;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -53,50 +56,111 @@ pub enum Error {
     ServerStart { log: PathBuf },
     #[error("no earlier thread here")]
     NoEarlierThread,
-    #[error("the thread started without a run")]
-    NoRun,
     #[error("the server refused the prompt: {0}")]
     Rejected(String),
-    #[error("lost the connection before the server confirmed the prompt; it may still run")]
-    Unconfirmed,
+    #[error(
+        "lost the connection before the server confirmed; it may still run. \
+         Repeat the command with `--key {key}` to retry it at most once"
+    )]
+    Unconfirmed { key: IdempotencyKey },
 
+    #[error("no project matches {0}")]
+    NoProject(String),
+    #[error(
+        "environment {environment} has no subagent {thread}; subagents are recorded \
+         on the environment of the thread that delegated them (select it with `--on`)"
+    )]
+    NoSubagent {
+        thread: ThreadId,
+        environment: String,
+    },
     #[error("subagent {0} has not started")]
     NotStarted(ThreadId),
-    #[error("subagent {task} is still {}", delegation_status(*status))]
-    StillRunning { task: ThreadId, status: RunStatus },
-    #[error(
-        "subagent {task} is waiting on a question: {message}\n\
-         Answer it with `viz agent answer --parent <your thread> {task} <answer>`"
-    )]
-    ChildAsks { task: ThreadId, message: String },
-    #[error("subagent {0} is not waiting on a question")]
-    ChildHasNoQuestion(ThreadId),
-    #[error(
-        "thread {thread} is waiting on a question: {message}\n\
-         Answer it with `viz thread answer {thread} <answer>`"
-    )]
-    ThreadAsks { thread: ThreadId, message: String },
     #[error("thread {0} is not waiting on a question")]
-    ThreadHasNoQuestion(ThreadId),
-    #[error("thread {0} has no turn to wait for")]
-    NoTurn(ThreadId),
-    #[error(transparent)]
-    Run(#[from] RunError),
+    NoQuestion(ThreadId),
+    #[error("thread {thread} has no open question {request}")]
+    NoRequest {
+        thread: ThreadId,
+        request: HarnessRequestId,
+    },
+    #[error(
+        "thread {thread} has {} open questions ({}); choose one with `--request`",
+        requests.len(),
+        requests.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
+    ManyQuestions {
+        thread: ThreadId,
+        requests: Vec<HarnessRequestId>,
+    },
+    #[error("thread {thread} has no option {option}; it has: {available}")]
+    NoOption {
+        thread: ThreadId,
+        option: String,
+        available: String,
+    },
+    #[error("option {option} is on or off; expected true or false, not {value}")]
+    NotBoolean { option: String, value: String },
     #[error(transparent)]
     Answer(#[from] AnswerError),
 }
 
-/// How a turn someone waited on ended without an answer.
-#[derive(Debug, thiserror::Error)]
-pub enum RunError {
-    #[error("{}", .0.as_deref().unwrap_or("run failed"))]
-    Failed(Option<String>),
-    #[error("{}", .0.as_deref().unwrap_or("run was interrupted"))]
-    Interrupted(Option<String>),
-    #[error("run was cancelled")]
-    Cancelled,
-    #[error("wait returned before the run finished")]
-    Unfinished,
+impl Error {
+    /// The exit status that classifies this failure for scripts.
+    pub const fn exit(&self) -> Exit {
+        match self {
+            Self::Client(
+                viz_client::Error::Rpc {
+                    code: ErrorCode::NOT_FOUND,
+                    ..
+                }
+                | viz_client::Error::Environment { .. },
+            )
+            | Self::NoProject(_)
+            | Self::NoSubagent { .. }
+            | Self::NoQuestion(_)
+            | Self::NoRequest { .. } => Exit::NotFound,
+            Self::Client(
+                viz_client::Error::Rpc {
+                    code: ErrorCode::UNAVAILABLE,
+                    ..
+                }
+                | viz_client::Error::Connect { .. }
+                | viz_client::Error::Ssh { .. }
+                | viz_client::Error::Closed(_),
+            )
+            | Self::Unconfirmed { .. } => Exit::Unreachable,
+            Self::Client(
+                viz_client::Error::Rpc { .. }
+                | viz_client::Error::Encode { .. }
+                | viz_client::Error::Decode { .. }
+                | viz_client::Error::WriteContent(_)
+                | viz_client::Error::Protocol { .. },
+            )
+            | Self::Config(_)
+            | Self::Endpoint(_)
+            | Self::Server(_)
+            | Self::Runtime(_)
+            | Self::Read(..)
+            | Self::Check { .. }
+            | Self::Write { .. }
+            | Self::Output(_)
+            | Self::Json(_)
+            | Self::NothingToSend
+            | Self::Spawn(_)
+            | Self::ServerStart { .. }
+            | Self::NoEarlierThread
+            | Self::Rejected(_)
+            | Self::NotStarted(_)
+            | Self::ManyQuestions { .. }
+            | Self::NoOption { .. }
+            | Self::NotBoolean { .. }
+            | Self::Answer(_) => Exit::Failure,
+            #[cfg(feature = "tui")]
+            Self::Tui(_) | Self::NotATerminal => Exit::Failure,
+            #[cfg(not(feature = "tui"))]
+            Self::NoTui => Exit::Failure,
+        }
+    }
 }
 
 /// Why an answer does not fit the question it answers.

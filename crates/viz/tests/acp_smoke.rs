@@ -24,9 +24,9 @@ use tokio::{
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
-        AnswerRequest, Body, CapacityWait, ChildThread, ConfigureThread, CreateProject,
-        DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData, FormValue, Harness,
-        HarnessOptions, IdempotencyKey, ImportSession, LaunchThread, Launched, ListChildren,
+        AnswerRequest, Body, CapacityWait, ConfigureThread, CreateProject, DelegateThread,
+        DeleteThread, Entry, EntryAnchor, EntryData, FormValue, Harness, HarnessOptions,
+        HarnessRequestId, IdempotencyKey, ImportSession, LaunchThread, Launched, ListChildren,
         ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListRequests,
         ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch,
         Placement, Prompt, PromptRef, ReadChild, ReadThreadState, RenameProject, RequestAnswer,
@@ -38,6 +38,14 @@ use viz_client::{
 };
 
 /// An isolated viz daemon whose state survives restarts within one test.
+/// `viz` exit statuses the tests branch on, as `viz --help` lists them.
+const EXIT_CANCELLED: i32 = 4;
+const EXIT_QUESTION: i32 = 6;
+const EXIT_TIMED_OUT: i32 = 7;
+const EXIT_NOT_FOUND: i32 = 8;
+const EXIT_CONFLICT: i32 = 10;
+const EXIT_PARTIAL: i32 = 11;
+
 struct Daemon {
     root: tempfile::TempDir,
     config: PathBuf,
@@ -138,9 +146,26 @@ impl Daemon {
         Ok(String::from_utf8(output.stdout)?)
     }
 
+    /// Runs the `viz` CLI with `--json` output, and returns its exit status
+    /// and the JSON it printed, whether or not it succeeded.
+    async fn cli_json(&self, args: &[&str]) -> Result<(Option<i32>, serde_json::Value)> {
+        let output = self.cli_status(args).await?;
+        let printed = serde_json::from_slice(&output.stdout).with_context(|| {
+            format!(
+                "viz {} printed no JSON: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+        Ok((output.status.code(), printed))
+    }
+
+    /// Runs the `viz` CLI from the daemon's root, which is also `HOME`, so a
+    /// launch without `--project` gets the server's scratch folder.
     async fn cli_status(&self, args: &[&str]) -> Result<std::process::Output> {
         Command::new(env!("CARGO_BIN_EXE_viz"))
             .args(args)
+            .current_dir(self.root.path())
             .env_clear()
             .env("VIZ_SOCKET", &self.socket)
             .env("HOME", self.root.path())
@@ -1615,6 +1640,13 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
             remote.hello.environment == "peer",
             "proxy reached the wrong server"
         );
+        let listed = origin
+            .cli(&["env", "list", "--json", "--on", "peer"])
+            .await?;
+        ensure!(
+            listed.contains(r#""alias""#),
+            "the CLI's catalog came from the peer: {listed}"
+        );
         let list = remote.client.request(&ListEnvironments {}).await?;
         ensure!(
             list.environments
@@ -1781,9 +1813,17 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
         let waited = origin
             .cli(&["agent", "wait", "--json", &id.to_string()])
             .await?;
-        let landed: ChildThread = serde_json::from_str(&waited)?;
-        ensure!(landed.id == id && landed.result.as_deref() == Some("echo: first delivery"));
-        let run = landed.run.context("delivery has no run id")?;
+        let landed: serde_json::Value = serde_json::from_str(&waited)?;
+        ensure!(
+            landed["thread"] == id.to_string()
+                && landed["outcome"] == "completed"
+                && landed["answer"] == "echo: first delivery",
+            "the remote child did not complete: {landed}"
+        );
+        let run: RunId = landed["run"]
+            .as_str()
+            .context("delivery has no run id")?
+            .parse()?;
         let threads = peer_client.request(&ListThreads::default()).await?.threads;
         ensure!(threads.iter().any(|child| {
             child.id == id
@@ -1978,14 +2018,19 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
         }
         fs::write(&release, "")?;
         let result = origin
-            .cli(&["agent", "wait", "--json", &child.id.to_string()])
+            .cli_status(&["agent", "wait", "--json", &child.id.to_string()])
             .await?;
-        let cancelled: ChildThread = serde_json::from_str(&result)?;
-        ensure!(cancelled.status == RunStatus::Cancelled);
+        ensure!(result.status.code() == Some(EXIT_CANCELLED), "{result:?}");
+        let cancelled: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        ensure!(cancelled["outcome"] == "cancelled", "{cancelled}");
+        let cancelled_run: RunId = cancelled["run"]
+            .as_str()
+            .context("the cancelled task has no run")?
+            .parse()?;
         let run = peer_client
             .request(&WaitThread {
                 thread: child.id,
-                run: cancelled.run,
+                run: Some(cancelled_run),
                 timeout_ms: Some(1_000),
             })
             .await?;
@@ -2018,7 +2063,7 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
             .to_owned();
         let waited = daemon.cli_status(&["agent", "wait", &task]).await?;
         ensure!(
-            !waited.status.success()
+            waited.status.code() == Some(EXIT_QUESTION)
                 && String::from_utf8_lossy(&waited.stderr).contains("Which colour?"),
             "wait did not stop on the question: {waited:?}"
         );
@@ -2086,11 +2131,13 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
         }
         daemon.cli(&["agent", "cancel", &task]).await?;
         fs::write(&release, "")?;
-        let waited = daemon.cli(&["agent", "wait", "--json", &task]).await?;
-        let waited: serde_json::Value = serde_json::from_str(&waited)?;
+        let waited = daemon
+            .cli_status(&["agent", "wait", "--json", &task])
+            .await?;
+        let outcome: serde_json::Value = serde_json::from_slice(&waited.stdout)?;
         ensure!(
-            waited["status"] == "cancelled",
-            "task did not cancel: {waited}"
+            waited.status.code() == Some(EXIT_CANCELLED) && outcome["outcome"] == "cancelled",
+            "task did not cancel: {outcome}"
         );
         Ok(())
     })
@@ -2135,7 +2182,7 @@ async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
         let waited = daemon.cli(&["agent", "wait", "--json", &task]).await?;
         let waited: serde_json::Value = serde_json::from_str(&waited)?;
         ensure!(
-            waited["status"] == "completed" && waited["result"] == "echo: follow up",
+            waited["outcome"] == "completed" && waited["answer"] == "echo: follow up",
             "the task did not follow the steering input: {waited}"
         );
         Ok(())
@@ -2143,6 +2190,275 @@ async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("steered subagent test timed out")?
+}
+
+/// The CLI launches, steers, waits for, and manages a thread under
+/// idempotency keys, reporting each wait as a machine-readable outcome.
+#[tokio::test]
+async fn the_cli_drives_a_thread_with_keys_and_outcomes() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let launch = ["thread", "new", "--json", "--key", "cli-launch", "hello"];
+        let (_, first) = daemon.cli_json(&launch).await?;
+        let (_, again) = daemon.cli_json(&launch).await?;
+        ensure!(
+            first == again && first["key"] == "cli-launch",
+            "a repeated key launched again: {first} {again}"
+        );
+        let thread = first["thread"].as_str().context("no thread")?.to_owned();
+        let run = first["run"].as_str().context("no run")?.to_owned();
+        let (_, waited) = daemon
+            .cli_json(&["thread", "wait", "--json", &thread, "--run", &run])
+            .await?;
+        ensure!(
+            waited["outcome"] == "completed" && waited["answer"] == "echo: hello",
+            "the run did not complete: {waited}"
+        );
+        manage_a_thread_through_the_cli(&daemon, &thread).await
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("CLI thread test timed out")?
+}
+
+async fn manage_a_thread_through_the_cli(daemon: &Daemon, thread: &str) -> Result<()> {
+    let send = [
+        "thread", "send", "--json", "--key", "cli-send", thread, "again",
+    ];
+    let (_, first) = daemon.cli_json(&send).await?;
+    let (_, again) = daemon.cli_json(&send).await?;
+    ensure!(
+        first["run"] == again["run"],
+        "a repeated key sent again: {first} {again}"
+    );
+    let idle = daemon.cli(&["thread", "wait", thread]).await?;
+    ensure!(idle.trim() == "echo: again", "{idle:?}");
+    let (_, updated) = daemon
+        .cli_json(&["thread", "update", "--json", thread, "--title", "Renamed"])
+        .await?;
+    ensure!(updated["title"] == "Renamed", "{updated}");
+    daemon.cli(&["thread", "archive", thread]).await?;
+    let archived = daemon.cli(&["thread", "list", "--archived"]).await?;
+    ensure!(archived.contains("Renamed"), "{archived}");
+    daemon.cli(&["thread", "unarchive", thread]).await?;
+    let (_, shown) = daemon
+        .cli_json(&["thread", "show", "--json", thread])
+        .await?;
+    ensure!(
+        shown["thread"] == thread && shown["status"] == "idle",
+        "{shown}"
+    );
+    let missing = ThreadId::new().to_string();
+    let (code, gone) = daemon
+        .cli_json(&["thread", "wait", "--json", &missing])
+        .await?;
+    ensure!(
+        code == Some(EXIT_NOT_FOUND) && gone["outcome"] == "not_found",
+        "a missing thread was not reported: {code:?} {gone}"
+    );
+    Ok(())
+}
+
+/// Waiting on a thread stops on its question, naming the request the user
+/// answers by ID, and on a timeout, each with its own exit status.
+#[tokio::test]
+async fn a_thread_wait_reports_questions_and_timeouts() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let (_, launched) = daemon.cli_json(&["thread", "new", "--json", "ask"]).await?;
+        let thread = launched["thread"].as_str().context("no thread")?.to_owned();
+        let (code, asked) = daemon
+            .cli_json(&["thread", "wait", "--json", &thread])
+            .await?;
+        ensure!(
+            code == Some(EXIT_QUESTION) && asked["message"] == "Which colour?",
+            "the wait did not stop on the question: {asked}"
+        );
+        let request = asked["request"].as_str().context("no request ID")?;
+        let wrong = HarnessRequestId::new().to_string();
+        let refused = daemon
+            .cli_status(&["thread", "answer", &thread, "--request", &wrong, "red"])
+            .await?;
+        ensure!(refused.status.code() == Some(EXIT_NOT_FOUND), "{refused:?}");
+        daemon
+            .cli(&["thread", "answer", &thread, "--request", request, "teal"])
+            .await?;
+        let answered = daemon.cli(&["thread", "wait", &thread]).await?;
+        ensure!(answered.trim() == "echo: colour teal", "{answered:?}");
+        let release = daemon.root.path().join("release");
+        let hold = format!("hold {}", release.display());
+        daemon.cli(&["thread", "send", &thread, &hold]).await?;
+        let (code, held) = daemon
+            .cli_json(&["thread", "wait", "--json", "--timeout", "1", &thread])
+            .await?;
+        ensure!(
+            code == Some(EXIT_TIMED_OUT) && held["outcome"] == "timed_out",
+            "the wait did not time out: {held}"
+        );
+        fs::write(&release, "")?;
+        ensure!(
+            daemon
+                .cli(&["thread", "wait", &thread])
+                .await?
+                .contains("echo: hold")
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("thread wait outcome test timed out")?
+}
+
+/// `viz thread draft` changes a thread's draft only at the revision it
+/// read, as the composers do, and reports a conflict otherwise.
+#[tokio::test]
+async fn drafts_change_only_at_the_revision_read() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let (_, launched) = daemon.cli_json(&["thread", "new", "--json"]).await?;
+        let thread = launched["thread"].as_str().context("no thread")?.to_owned();
+        let draft = async |command: &str, rest: &[&str]| {
+            let mut args = vec!["thread", "draft", command, "--json", &thread];
+            args.extend_from_slice(rest);
+            daemon.cli_json(&args).await
+        };
+        let (_, saved) = draft("set", &["first"]).await?;
+        let first = saved["revision"]
+            .as_u64()
+            .context("no revision")?
+            .to_string();
+        let (code, conflict) = draft("set", &["second"]).await?;
+        ensure!(
+            code == Some(EXIT_CONFLICT),
+            "a draft was overwritten: {conflict}"
+        );
+        let (_, saved) = draft("set", &["--revision", &first, "second"]).await?;
+        let second = saved["revision"]
+            .as_u64()
+            .context("no revision")?
+            .to_string();
+        let (_, read) = draft("read", &[]).await?;
+        ensure!(read["revision"].to_string() == second, "{read}");
+        let (code, _) = draft("clear", &["--revision", &first]).await?;
+        ensure!(
+            code == Some(EXIT_CONFLICT),
+            "a stale revision discarded the draft"
+        );
+        draft("clear", &["--revision", &second]).await?;
+        let (_, gone) = draft("read", &[]).await?;
+        ensure!(gone.is_null(), "the draft survived: {gone}");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("draft test timed out")?
+}
+
+/// A project's status, diff, and files read without any thread, across its
+/// repository's worktrees; a directory outside the repository is refused.
+#[tokio::test]
+async fn project_git_reads_need_no_thread() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let repo = daemon.root.path().join("repo");
+    init_repo(&repo)?;
+    let feature = daemon.root.path().join("feature");
+    let feature = feature.to_str().context("UTF-8 path")?;
+    git(&repo, &["worktree", "add", "-q", "-b", "feature", feature])?;
+    fs::write(repo.join("notes.txt"), "draft\n")?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let path = repo.to_str().context("UTF-8 path")?;
+        daemon
+            .cli(&["project", "add", path, "--name", "demo"])
+            .await?;
+        let (_, statuses) = daemon
+            .cli_json(&["project", "status", "--json", "demo"])
+            .await?;
+        let statuses = statuses.as_array().context("statuses are a list")?;
+        let changed = |checkout: &str| {
+            statuses
+                .iter()
+                .find(|status| status["checkout"] == checkout)
+                .map(|status| status["changes"]["unstaged"] != serde_json::json!([]))
+        };
+        ensure!(
+            changed(path) == Some(true) && changed(feature) == Some(false),
+            "status missed a worktree or its changes: {statuses:?}"
+        );
+        let (_, diff) = daemon
+            .cli_json(&["project", "diff", "--json", "demo"])
+            .await?;
+        ensure!(diff["unstaged"] != serde_json::json!([]), "{diff}");
+        let (_, clean) = daemon
+            .cli_json(&["project", "diff", "--json", "demo", "--worktree", feature])
+            .await?;
+        ensure!(clean["unstaged"] == serde_json::json!([]), "{clean}");
+        let files = daemon.cli(&["project", "files", "demo", "notes"]).await?;
+        ensure!(files.contains("notes.txt"), "{files}");
+        let outside = daemon.root.path().to_str().context("UTF-8 path")?;
+        let refused = daemon
+            .cli_status(&["project", "status", "demo", "--worktree", outside])
+            .await?;
+        ensure!(!refused.status.success(), "a foreign directory was read");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("project git test timed out")?
+}
+
+/// Deleting a thread with its worktree reports a removal that failed after
+/// the deletion committed, instead of claiming success.
+#[tokio::test]
+async fn a_failed_worktree_removal_is_a_partial_deletion() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let repo = daemon.root.path().join("repo");
+    init_repo(&repo)?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let path = repo.to_str().context("UTF-8 path")?;
+        let launch = ["thread", "new", "--json", "--project", path, "--worktree"];
+        let (_, launched) = daemon.cli_json(&launch).await?;
+        let thread = launched["thread"].as_str().context("no thread")?.to_owned();
+        let (_, shown) = daemon
+            .cli_json(&["thread", "show", "--json", &thread])
+            .await?;
+        let worktree = shown["worktree"]["path"].as_str().context("no worktree")?;
+        let parent = Path::new(worktree)
+            .parent()
+            .context("worktree has a parent")?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o555))?;
+        // A superuser ignores directory permissions, so nothing would fail.
+        if fs::write(parent.join("probe"), "").is_ok() {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+            return Ok(());
+        }
+        let deleted = daemon
+            .cli_json(&["thread", "delete", "--json", "--remove-worktree", &thread])
+            .await;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+        let (code, deleted) = deleted?;
+        ensure!(
+            code == Some(EXIT_PARTIAL)
+                && deleted["worktree"] == "removal_failed"
+                && deleted["path"] == worktree,
+            "the failed removal was not reported: {code:?} {deleted}"
+        );
+        let gone = daemon.cli_status(&["thread", "show", &thread]).await?;
+        ensure!(gone.status.code() == Some(EXIT_NOT_FOUND), "{gone:?}");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("partial deletion test timed out")?
 }
 
 /// Sending twice while a turn is held merges both inputs into one steering

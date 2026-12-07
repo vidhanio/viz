@@ -18,7 +18,7 @@ use viz_client::{
     protocol::{ListChildren, ListEnvironments, ListHarnesses, ListProjects, ListThreads},
 };
 
-use crate::Cli;
+use crate::{Cli, Setup};
 
 /// How long a completion waits for the server before offering nothing.
 const SERVER_TIMEOUT: Duration = Duration::from_millis(800);
@@ -90,7 +90,7 @@ pub fn models() -> Vec<CompletionCandidate> {
                     })
             })
             .collect();
-        models.dedup_by(|a, b| a.get_value() == b.get_value());
+        models.dedup_by(|later, earlier| later.get_value() == earlier.get_value());
         Ok(models)
     })
 }
@@ -115,17 +115,6 @@ pub fn projects() -> Vec<CompletionCandidate> {
     })
 }
 
-/// Project directories, described by their names.
-pub fn project_paths() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let projects = client.request(&ListProjects {}).await?.projects;
-        Ok(projects
-            .into_iter()
-            .map(|project| candidate(project.path, &project.name))
-            .collect())
-    })
-}
-
 fn candidate(value: impl Into<OsString>, help: &str) -> CompletionCandidate {
     CompletionCandidate::new(value).help((!help.is_empty()).then(|| help.to_owned().into()))
 }
@@ -135,10 +124,10 @@ fn candidate(value: impl Into<OsString>, help: &str) -> CompletionCandidate {
 fn query(
     request: impl AsyncFnOnce(&Client) -> Result<Vec<CompletionCandidate>, viz_client::Error>,
 ) -> Vec<CompletionCandidate> {
-    let Ok(endpoint) = crate::endpoint(None) else {
+    let Ok(endpoint) = Setup::default().endpoint() else {
         return Vec::new();
     };
-    let Ok(runtime) = crate::client_runtime() else {
+    let Ok(runtime) = Setup::runtime() else {
         return Vec::new();
     };
     runtime
@@ -235,6 +224,15 @@ fn nu_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command's arguments are consistent: unique IDs, and conflicts
+    /// and requirements that name arguments that exist. Clap only checks
+    /// this when a command is built, so a mistake would otherwise surface as
+    /// a panic in that command alone.
+    #[test]
+    fn the_command_tree_is_consistent() {
+        Cli::command().debug_assert();
+    }
 
     /// Nushell gets JSON records for subcommands and flags, from the same
     /// command tree the other shells use.
