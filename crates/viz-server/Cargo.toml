@@ -12,7 +12,6 @@ viz-rpc.workspace = true
 sqlx.workspace = true
 base64.workspace = true
 futures-util = { workspace = true, features = ["std"] }
-image.workspace = true
 infer.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true

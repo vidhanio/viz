@@ -104,12 +104,6 @@ pub(crate) enum Error {
     },
     #[error("not a directory: {0}")]
     NotADirectory(std::path::PathBuf),
-    /// An image the caller supplied could not be read.
-    #[error("couldn't {0} the image")]
-    Image(&'static str, #[source] image::ImageError),
-    /// A preview could not be encoded.
-    #[error("encoding a {0} thumbnail")]
-    Thumbnail(&'static str, #[source] image::ImageError),
     #[error("invalid parameters")]
     Params(#[source] serde_json::Error),
     #[error(transparent)]
@@ -199,7 +193,6 @@ impl Error {
             | Self::File(..)
             | Self::Directory { .. }
             | Self::NotADirectory(_)
-            | Self::Image(..)
             | Self::Params(_)
             | Self::Key(_)
             | Self::Harness(viz_acp::Error::InvalidOption(_)) => Kind::Invalid,
@@ -209,8 +202,7 @@ impl Error {
             | Self::Storage(..)
             | Self::Blob { .. }
             | Self::EntryPayload(_)
-            | Self::Worker(..)
-            | Self::Thumbnail(..) => Kind::Unavailable,
+            | Self::Worker(..) => Kind::Unavailable,
             Self::Peer { kind, .. } => *kind,
             Self::Database(_)
             | Self::WriterStopped

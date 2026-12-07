@@ -418,7 +418,7 @@ pub struct ReadFile {
     pub window: Option<LineWindow>,
 }
 
-/// Preview payload returned by `files.read`.
+/// File payload returned by `files.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileContent {
     /// Resolved path on the server.
@@ -427,7 +427,7 @@ pub struct FileContent {
     pub mime: String,
     /// Total file size in bytes on disk.
     pub size: u64,
-    /// Typed preview body.
+    /// Typed file body.
     pub body: FileBody,
 }
 
@@ -556,23 +556,6 @@ pub struct Sent {
     pub run: RunId,
 }
 
-/// Requested representation of a stored attachment or workspace image file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ContentVariant {
-    /// Original unmodified bytes.
-    #[default]
-    Original,
-    /// Server-rendered raster thumbnail constrained to fit within
-    /// `max_px × max_px` (`64..=2048`). Non-raster images such as SVG return
-    /// original bytes unmodified.
-    Preview {
-        /// Maximum width and height in physical pixels.
-        #[serde(rename = "maxPx")]
-        max_px: u32,
-    },
-}
-
 /// Bytes carried as a base64 string inside an ordinary JSON-RPC value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Base64Bytes(pub Vec<u8>);
@@ -593,16 +576,13 @@ impl<'de> Deserialize<'de> for Base64Bytes {
     }
 }
 
-/// `attachment.read` params: the whole attachment, or a preview thumbnail.
+/// `attachment.read` params: the whole attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadAttachment {
     /// Thread owning the attachment (membership verified on every read).
     pub thread: ThreadId,
     /// Attachment identifier within `thread`.
     pub attachment: String,
-    /// Original bytes or thumbnail variant.
-    #[serde(default)]
-    pub variant: ContentVariant,
     /// Most decoded bytes the caller will accept.
     pub max_bytes: u64,
 }
@@ -616,7 +596,7 @@ pub struct AttachmentContent {
     pub data: Base64Bytes,
 }
 
-/// `file.read` params: the whole file, or a preview thumbnail.
+/// `file.read` params: the whole file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadFileBytes {
     /// Optional workspace root used to resolve relative paths.
@@ -624,9 +604,6 @@ pub struct ReadFileBytes {
     pub root: Option<FileRoot>,
     /// Absolute path, `~`-prefixed path, or path relative to `root`.
     pub path: String,
-    /// Original bytes or thumbnail variant.
-    #[serde(default)]
-    pub variant: ContentVariant,
     /// Most decoded bytes the caller will accept.
     pub max_bytes: u64,
 }

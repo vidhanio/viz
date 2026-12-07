@@ -512,17 +512,6 @@ impl Workspace {
         }
     }
 
-    pub(crate) async fn stat_blob(
-        &self,
-        thread: ThreadId,
-        id: &str,
-    ) -> Result<viz_protocol::BlobInfo, Error> {
-        let id = id.to_owned();
-        self.db
-            .read(async move |db| blobs::stat(db, thread, &id).await)
-            .await
-    }
-
     pub(crate) async fn read_blob(&self, blob_id: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
         self.blobs
             .open_blob(blob_id)
@@ -551,32 +540,13 @@ impl Workspace {
         })
     }
 
-    /// Reads one thread-owned attachment, bounded to `limit` bytes and
-    /// serving a persisted preview for oversized raster images.
+    /// Reads one thread-owned attachment, bounded to `limit` bytes.
     pub(crate) async fn read_attachment(
         &self,
         thread: ThreadId,
         attachment: &str,
-        variant: viz_protocol::ContentVariant,
         limit: usize,
-    ) -> Result<(Vec<u8>, u64, String), Error> {
-        if let viz_protocol::ContentVariant::Preview { max_px } = variant {
-            let info = self.stat_blob(thread, attachment).await?;
-            if let Some(chunk) = self
-                .preview(
-                    files::Source::Blob {
-                        id: info.reference.blob.as_str(),
-                        size: info.size,
-                        mime: &info.reference.mime,
-                    },
-                    max_px,
-                    limit,
-                )
-                .await?
-            {
-                return Ok(chunk);
-            }
-        }
+    ) -> Result<FileRead, Error> {
         let attachment = attachment.to_owned();
         let blobs = self.blobs.clone();
         let (file, mime) = self
@@ -621,57 +591,17 @@ impl Workspace {
             .map_err(Error::file("resolve the path"))
     }
 
-    /// Reads one regular file on the server, bounded to `limit` bytes and
-    /// serving a persisted, revision-keyed preview for oversized raster images.
+    /// Reads one regular file on the server, bounded to `limit` bytes.
     pub(crate) async fn read_file(
         &self,
         root: Option<viz_protocol::FileRoot>,
         path: &str,
-        variant: viz_protocol::ContentVariant,
         limit: usize,
-    ) -> Result<(Vec<u8>, u64, String), Error> {
-        let resolved = self.resolve_file_path(root, path).await?;
-        let read_path = resolved.clone();
-        let read =
-            tokio::task::spawn_blocking(move || read_file_blocking(&read_path, variant, limit))
-                .await
-                .map_err(Error::worker("file reader"))??;
-        let FileRead {
-            bytes,
-            total,
-            mime,
-            revision,
-            preview_px,
-        } = read;
-        let Some(clamped) = preview_px else {
-            return Ok((bytes, total, mime));
-        };
-        if let Some((bytes, total, mime)) = self
-            .preview(
-                files::Source::File {
-                    path: &resolved,
-                    revision,
-                    mime: &mime,
-                },
-                clamped,
-                limit,
-            )
-            .await?
-        {
-            return Ok((bytes, total, mime));
-        }
-        // The source fits once decoded after all; serve its original bytes.
-        let (bytes, total) = tokio::task::spawn_blocking(move || {
-            let mut file =
-                files::RegularFile::open(&resolved).map_err(Error::file("open the image"))?;
-            files::verify_revision(file.revision(), revision)
-                .map_err(Error::file("open the image"))?;
-            file.read_range(0, limit)
-                .map_err(Error::file("read the image"))
-        })
-        .await
-        .map_err(Error::worker("file reader"))??;
-        Ok((bytes, total, mime))
+    ) -> Result<FileRead, Error> {
+        let read_path = self.resolve_file_path(root, path).await?;
+        tokio::task::spawn_blocking(move || read_file_blocking(&read_path, limit))
+            .await
+            .map_err(Error::worker("file reader"))?
     }
 
     fn attachment_dir(&self, thread: ThreadId) -> PathBuf {
@@ -722,68 +652,15 @@ impl Workspace {
     }
 }
 
-/// Reads one bounded regular file, requesting a server-side render when its
-/// header says the image is larger than the requested dimension.
-fn read_file_blocking(
-    read_path: &Path,
-    variant: viz_protocol::ContentVariant,
-    limit: usize,
-) -> Result<FileRead, Error> {
-    let mut file = files::RegularFile::open(read_path).map_err(Error::file("open the file"))?;
-    let revision = file.revision();
-    match variant {
-        viz_protocol::ContentVariant::Original => {
-            let (bytes, total) = file
-                .read_range(0, limit)
-                .map_err(Error::file("read the file"))?;
-            let mime = files::sniff_mime(read_path, &bytes);
-            Ok(FileRead {
-                bytes,
-                total,
-                mime: mime.to_owned(),
-                revision,
-                preview_px: None,
-            })
-        }
-        viz_protocol::ContentVariant::Preview { max_px } => {
-            let clamped = files::clamp_px(max_px);
-            let (header, total) = file
-                .read_range(0, files::HEADER_PROBE_BYTES)
-                .map_err(Error::file("inspect the image"))?;
-            let mime = files::sniff_mime(read_path, &header);
-            if !files::is_raster_image_mime(mime)
-                || files::probe_dimensions(&header)
-                    .is_some_and(|(width, height)| width <= clamped && height <= clamped)
-            {
-                let (bytes, total) = file
-                    .read_range(0, limit)
-                    .map_err(Error::file("read the image"))?;
-                Ok(FileRead {
-                    bytes,
-                    total,
-                    mime: mime.to_owned(),
-                    revision,
-                    preview_px: None,
-                })
-            } else {
-                Ok(FileRead {
-                    bytes: Vec::new(),
-                    total,
-                    mime: mime.to_owned(),
-                    revision,
-                    preview_px: Some(clamped),
-                })
-            }
-        }
-    }
-}
+/// Bytes read from one file or attachment, with its total size and media type.
+type FileRead = (Vec<u8>, u64, String);
 
-/// A bounded file read prepared on the blocking pool, with a render request
-/// when the preview needs a server-side downscale.
-struct FileRead {
-    bytes: Vec<u8>,
-    total: u64,
-    mime: String,
-    revision: u64,
-    preview_px: Option<u32>,
+/// Reads one bounded regular file and sniffs its media type.
+fn read_file_blocking(read_path: &Path, limit: usize) -> Result<FileRead, Error> {
+    let mut file = files::RegularFile::open(read_path).map_err(Error::file("open the file"))?;
+    let (bytes, total) = file
+        .read_range(0, limit)
+        .map_err(Error::file("read the file"))?;
+    let mime = files::sniff_mime(read_path, &bytes);
+    Ok((bytes, total, mime.to_owned()))
 }

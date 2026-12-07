@@ -8,9 +8,8 @@ use viz_client::{
     Client,
     content::DownloadedContent,
     protocol::{
-        CancelChild, ContentVariant, EntryAnchor, EntryData, EntryId, EntryPage, FileBody,
-        FileContent, FileRoot, LineWindow, ListEntries, ReadFile, SendInput, ThreadId, VizUri,
-        limits,
+        CancelChild, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent, FileRoot,
+        LineWindow, ListEntries, ReadFile, SendInput, ThreadId, VizUri, limits,
     },
 };
 
@@ -982,7 +981,6 @@ impl Desktop {
                         &live.client,
                         root,
                         &file.path,
-                        ContentVariant::Preview { max_px: 1600 },
                         limits::PREVIEW_IMAGE_BYTES,
                     )
                     .await
@@ -1109,12 +1107,6 @@ impl Desktop {
     fn spawn_read_attachment(&mut self, fetch: MediaFetch, read: AttachmentRead) {
         let thread = fetch.thread;
         let id = fetch.id.clone();
-        let variant = match read {
-            AttachmentRead::Preview(_) => ContentVariant::Original,
-            AttachmentRead::Inline(_) => ContentVariant::Preview {
-                max_px: limits::ATTACHMENT_PREVIEW_PX,
-            },
-        };
         let on_done_fetch = fetch.clone();
         let sent = self.spawn_rpc(
             move |live| async move {
@@ -1122,7 +1114,6 @@ impl Desktop {
                     &live.client,
                     thread,
                     &id,
-                    variant,
                     limits::ATTACHMENT_TOTAL_BYTES,
                 )
                 .await
@@ -1245,7 +1236,7 @@ struct PreviewWindow {
     start: usize,
 }
 
-/// A previewed file's metadata, plus its downscaled bytes when it is an image.
+/// A previewed file's metadata, plus its raw bytes when it is an image.
 struct PreviewRead {
     file: FileContent,
     image: Option<Vec<u8>>,

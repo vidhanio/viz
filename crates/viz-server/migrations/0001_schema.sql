@@ -172,21 +172,6 @@ CREATE TABLE thread_attachments (
 
 CREATE INDEX thread_attachments_blob ON thread_attachments(blob);
 
-CREATE TABLE previews (
-    source_blob TEXT REFERENCES blobs(id) ON DELETE CASCADE,
-    source_file TEXT,
-    revision INTEGER NOT NULL,
-    max_px INTEGER NOT NULL,
-    blob TEXT NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
-    mime TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    CHECK ((source_blob IS NULL) <> (source_file IS NULL)),
-    UNIQUE (source_blob, revision, max_px),
-    UNIQUE (source_file, revision, max_px)
-) STRICT;
-
-CREATE INDEX previews_blob ON previews(blob);
-
 CREATE TABLE delegated_runs (
     seq INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),

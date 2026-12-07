@@ -2,8 +2,7 @@
 //!
 //! SQLite is the single source of truth for:
 //! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`), kept
-//!   while `thread_attachments`, a transcript payload or a preview references
-//!   them.
+//!   while `thread_attachments` or a transcript payload references them.
 //! - Materialized read-only harness attachment directories
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<thread>`), owned
@@ -37,14 +36,9 @@ const STAGE_TTL: Duration = Duration::from_millis(STAGE_TTL_MS.unsigned_abs());
 pub(super) fn stage_cutoff() -> i64 {
     super::now() - STAGE_TTL_MS
 }
-/// File previews are memoized by a revision that stops being requested once
-/// the file changes, so age bounds them. Attachment previews go with their
-/// source blob through the foreign key instead.
-const FILE_PREVIEW_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-
 /// Plans deletion of unreferenced digests, including files that never acquired
-/// a blob row. Removing a source cascades to its previews and can release
-/// further blobs in the same transaction.
+/// a blob row. Removing a source can release further blobs in the same
+/// transaction.
 async fn plan_collection(
     db: &mut SqliteConnection,
     on_disk: &[String],
@@ -53,18 +47,10 @@ async fn plan_collection(
     sqlx::query!("DELETE FROM blob_stages WHERE created_at < ?1", cutoff)
         .execute(&mut *db)
         .await?;
-    let preview_cutoff = super::now() - FILE_PREVIEW_TTL_MS;
-    sqlx::query!(
-        "DELETE FROM previews WHERE source_file IS NOT NULL AND created_at < ?1",
-        preview_cutoff,
-    )
-    .execute(&mut *db)
-    .await?;
     loop {
         let ids: Vec<String> = sqlx::query_scalar!(
             "DELETE FROM blobs
              WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-               AND NOT EXISTS (SELECT 1 FROM previews WHERE previews.blob = blobs.id)
                AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
                AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = blobs.id)
              RETURNING id",

@@ -25,17 +25,16 @@ use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
         AnswerRequest, Body, CancelDelivery, CapacityWait, ChildThread, ConfigureThread,
-        ContentVariant, CreateProject, DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData,
-        FormValue, Harness, HarnessOptions, IdempotencyKey, ImportSession, JournalCursor,
-        LaunchThread, Launched, ListChildren, ListEntries, ListEnvironments, ListHarnessSessions,
-        ListHarnesses, ListQueue, ListRequests, ListThreads, LiveTurn, OptionChange, OptionRole,
-        OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild,
-        ReadThreadState, ReleaseQueue, RemoveQueuedInput, RenameProject, RequestAnswer,
-        RequestBody, RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason,
-        RunId, RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope,
-        StopThread, StreamId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall,
-        TranscriptEntry, UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits,
-        rpc::ErrorCode,
+        CreateProject, DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData, FormValue,
+        Harness, HarnessOptions, IdempotencyKey, ImportSession, JournalCursor, LaunchThread,
+        Launched, ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses,
+        ListQueue, ListRequests, ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue,
+        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild, ReadThreadState,
+        ReleaseQueue, RemoveQueuedInput, RenameProject, RequestAnswer, RequestBody,
+        RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId,
+        RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope, StopThread,
+        StreamId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
+        UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
     },
 };
 
@@ -1198,13 +1197,7 @@ async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()
         })
         .await?;
     let (download, _) = tokio::try_join!(
-        viz_client::content::attachment(
-            &client,
-            thread,
-            &id,
-            ContentVariant::Original,
-            bytes.len()
-        ),
+        viz_client::content::attachment(&client, thread, &id, bytes.len()),
         driver.request(&list),
     )?;
     ensure!(download.bytes == bytes, "the attachment changed in transit");
@@ -1272,14 +1265,8 @@ async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
             })
             .await?;
         let requests = driver.requests();
-        let download = viz_client::content::attachment(
-            &requests,
-            launched.thread,
-            &id,
-            ContentVariant::Original,
-            bytes.len(),
-        )
-        .await?;
+        let download =
+            viz_client::content::attachment(&requests, launched.thread, &id, bytes.len()).await?;
         ensure!(download.bytes == bytes);
         Ok(())
     })

@@ -69,15 +69,15 @@ pub use lifecycle::{
 };
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
-    AttachmentContent, Base64Bytes, BlobInfo, BranchList, ConfigureThread, ContentVariant,
-    CreateProject, DeleteThread, Empty, EntryContent, FileBody, FileBytes, FileContent, FileList,
-    FileRoot, FileSearchKind, FileSearchMatch, GitBranch, HarnessList, HarnessOptions,
-    HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects, ListQueue,
-    ListRequests, ListWorktrees, MoveThread, Moved, OptionChange, Patch, ProjectList,
-    ProjectResult, QueuePage, QueuedInput, ReadAttachment, ReadEntry, ReadFile, ReadFileBytes,
-    ReadRequestBody, ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RenameProject,
-    RequestPage, RetrySetup, SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread,
-    Stopped, UpdateThread, Worktree, WorktreeList,
+    AttachmentContent, Base64Bytes, BlobInfo, BranchList, ConfigureThread, CreateProject,
+    DeleteThread, Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot,
+    FileSearchKind, FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult,
+    LineWindow, ListBranches, ListHarnesses, ListProjects, ListQueue, ListRequests, ListWorktrees,
+    MoveThread, Moved, OptionChange, Patch, ProjectList, ProjectResult, QueuePage, QueuedInput,
+    ReadAttachment, ReadEntry, ReadFile, ReadFileBytes, ReadRequestBody, ReleaseQueue,
+    RemoveProject, RemoveQueuedInput, RemoveWorktree, RenameProject, RequestPage, RetrySetup,
+    SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread, Stopped, UpdateThread,
+    Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{

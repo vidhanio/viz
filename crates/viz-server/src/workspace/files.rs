@@ -1,4 +1,4 @@
-//! Nonblocking regular-file I/O, folder browsing, and raster previews.
+//! Nonblocking regular-file I/O and folder browsing.
 //!
 //! Files opened for preview or streaming use `O_NONBLOCK | O_NOCTTY` on Unix
 //! and verify `fstat` reports a regular file before reading, preventing FIFOs,
@@ -8,22 +8,15 @@ use std::{
     collections::HashSet,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead as _, BufReader, Cursor, Read as _, Seek as _, SeekFrom},
+    io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom},
     path::{Component, Path, PathBuf},
 };
 
-use image::{
-    ImageReader, Limits,
-    codecs::{
-        jpeg::JpegEncoder,
-        png::{CompressionType, FilterType, PngEncoder},
-    },
-};
 use viz_protocol::{
     BrowseFolders, FileBody, FileContent, FolderEntries, FolderEntry, FolderIssue, ReadFile, limits,
 };
 
-use super::{Workspace, blobs::BlobFile, projects};
+use super::{Workspace, projects};
 use crate::error::Error;
 
 /// Maximum bytes scanned while skipping lines before or after a requested
@@ -165,13 +158,6 @@ impl RegularFile {
         self.size
     }
 
-    /// Deterministic fingerprint of this descriptor's `fstat` identity and
-    /// timestamps, used to detect mid-transfer replacement or same-size edits.
-    #[must_use]
-    pub(crate) const fn revision(&self) -> u64 {
-        self.revision
-    }
-
     /// Reads at most `len` bytes starting at `offset`, returning `(bytes,
     /// total_size)`.
     pub(crate) fn read_range(
@@ -219,6 +205,7 @@ impl RegularFile {
 
     /// Reads the entire file, failing with [`FileError::TooLarge`] if it
     /// exceeds `limit` bytes.
+    #[cfg(test)]
     pub(crate) fn read_exact_bounded(mut self, limit: u64) -> Result<Vec<u8>, FileError> {
         if self.size > limit {
             return Err(FileError::TooLarge { limit });
@@ -562,95 +549,6 @@ fn file_revision(meta: &fs::Metadata) -> u64 {
     hash
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_path_handles_absolute_and_relative() {
-        assert_eq!(
-            resolve_path(None, "/tmp/notes.txt").unwrap(),
-            PathBuf::from("/tmp/notes.txt")
-        );
-        assert_eq!(
-            resolve_path(Some(Path::new("/work/repo")), "./src/lib.rs").unwrap(),
-            PathBuf::from("/work/repo/src/lib.rs")
-        );
-        assert_eq!(
-            resolve_path(Some(Path::new("/work/repo")), "../other/file.rs").unwrap(),
-            PathBuf::from("/work/repo/../other/file.rs")
-        );
-        assert!(matches!(
-            resolve_path(None, "src/lib.rs"),
-            Err(FileError::InvalidPath(_))
-        ));
-        assert!(matches!(
-            resolve_path(None, ""),
-            Err(FileError::InvalidPath(_))
-        ));
-        assert!(matches!(
-            resolve_path(None, "/tmp/bad\0path"),
-            Err(FileError::InvalidPath(_))
-        ));
-    }
-
-    #[test]
-    fn regular_file_reads_line_windows_and_rejects_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            RegularFile::open(dir.path()),
-            Err(FileError::NotRegularFile)
-        ));
-
-        let file_path = dir.path().join("sample.txt");
-        fs::write(&file_path, b"one\ntwo\nthree\nfour\n").unwrap();
-
-        let file = RegularFile::open(&file_path).unwrap();
-        let window = file
-            .read_line_window(LineWindowSpec { start: 2, count: 2 }, 1024)
-            .unwrap();
-        assert_eq!(window.text, "two\nthree\n");
-        assert_eq!(window.start_line, 2);
-        assert_eq!(window.line_count, 2);
-        assert!(window.has_more);
-        assert!(window.truncated);
-        assert_eq!(window.total_lines, None);
-
-        let file = RegularFile::open(&file_path).unwrap();
-        let tail = file
-            .read_line_window(LineWindowSpec { start: 3, count: 5 }, 1024)
-            .unwrap();
-        assert_eq!(tail.text, "three\nfour\n");
-        assert_eq!(tail.total_lines, Some(4));
-        assert!(!tail.has_more);
-    }
-
-    #[test]
-    fn regular_file_detects_binary_and_enforces_size_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin_path = dir.path().join("blob.bin");
-        fs::write(&bin_path, [0x00, 0xff, 0x01, 0x02]).unwrap();
-
-        let file = RegularFile::open(&bin_path).unwrap();
-        assert!(matches!(
-            file.read_line_window(
-                LineWindowSpec {
-                    start: 1,
-                    count: 10
-                },
-                1024
-            ),
-            Err(FileError::InvalidUtf8)
-        ));
-
-        let file = RegularFile::open(&bin_path).unwrap();
-        assert!(matches!(
-            file.read_exact_bounded(2),
-            Err(FileError::TooLarge { limit: 2 })
-        ));
-    }
-}
-
 impl Workspace {
     #[expect(
         clippy::too_many_lines,
@@ -802,376 +700,6 @@ fn common_completion(directory: &Path, typed: &str, entries: &[FolderEntry]) -> 
         .flatten()
 }
 
-/// A source whose previews are served from the preview store.
-pub(super) enum Source<'a> {
-    /// A recorded attachment blob.
-    Blob {
-        /// Content-addressed blob id.
-        id: &'a str,
-        /// Full size of the source blob.
-        size: u64,
-        /// MIME media type of the source blob.
-        mime: &'a str,
-    },
-    /// A regular file at a specific revision.
-    File {
-        /// Resolved file path.
-        path: &'a Path,
-        /// Revision returned when the caller opened the file.
-        revision: u64,
-        /// MIME media type sniffed from the file's header.
-        mime: &'a str,
-    },
-}
-
-impl Workspace {
-    /// Serves a preview at `max_px`, bounded to `limit` bytes, rendering and
-    /// persisting it on the first request for this source and dimension.
-    ///
-    /// `Ok(None)` means the source is not a raster image or already fits, so
-    /// the caller must serve the original bytes.
-    pub(super) async fn preview(
-        &self,
-        source: Source<'_>,
-        max_px: u32,
-        limit: usize,
-    ) -> Result<Option<(Vec<u8>, u64, String)>, Error> {
-        let mime = source.mime();
-        if !is_raster_image_mime(mime) {
-            return Ok(None);
-        }
-        let clamped = clamp_px(max_px);
-        let key = source_key(&source)?;
-        if let Some((preview, preview_mime)) = self.stored_preview(&key, clamped).await? {
-            let (bytes, total) = preview.range(0, limit).await?;
-            return Ok(Some((bytes, total, preview_mime)));
-        }
-        let file = if let Source::Blob { id, .. } = source {
-            Some(self.blobs.open_blob(id).await?)
-        } else {
-            None
-        };
-        let header = Self::source_header(&source, file.as_ref()).await?;
-        if fits(&header, clamped) {
-            return Ok(None);
-        }
-        let raw = Self::source_raw(&source, file.as_ref()).await?;
-        let Some(rendered) = render(mime, raw, clamped).await? else {
-            return Ok(None);
-        };
-        let (preview, preview_mime) = self.persist(&key, clamped, rendered).await?;
-        let (bytes, total) = preview.range(0, limit).await?;
-        Ok(Some((bytes, total, preview_mime)))
-    }
-
-    async fn stored_preview(
-        &self,
-        key: &PreviewKey,
-        max_px: u32,
-    ) -> Result<Option<(BlobFile, String)>, Error> {
-        let source_blob = key.blob.clone();
-        let source_file = key.file.clone();
-        let revision = key.revision;
-        let blobs = self.blobs.clone();
-        self.db
-            .read(async move |db| {
-                let source_blob_value = source_blob;
-                let source_file_value = source_file;
-                let revision_value = revision;
-                let max_px_value = i64::from(max_px);
-                let found = sqlx::query!(
-                    "SELECT blob, mime FROM previews
-                     WHERE source_blob IS ?1 AND source_file IS ?2
-                       AND revision = ?3 AND max_px = ?4",
-                    source_blob_value,
-                    source_file_value,
-                    revision_value,
-                    max_px_value,
-                )
-                .fetch_optional(&mut *db)
-                .await?;
-                found
-                    .map(|row| Ok((blobs.open_file(&row.blob)?, row.mime)))
-                    .transpose()
-            })
-            .await
-    }
-
-    async fn source_header(source: &Source<'_>, file: Option<&BlobFile>) -> Result<Vec<u8>, Error> {
-        match source {
-            Source::Blob { .. } => {
-                let Some(file) = file else {
-                    return Err(Error::corrupt("blob preview source has no file"));
-                };
-                Ok(file.range(0, HEADER_PROBE_BYTES).await?.0)
-            }
-            Source::File { path, revision, .. } => {
-                let path = path.to_path_buf();
-                let revision = *revision;
-                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
-                    let mut file = open_at_revision(&path, revision)?;
-                    let (header, _) = file
-                        .read_range(0, HEADER_PROBE_BYTES)
-                        .map_err(Error::file("inspect the image"))?;
-                    Ok(header)
-                })
-                .await
-                .map_err(Error::worker("image preview"))?
-            }
-        }
-    }
-
-    async fn source_raw(source: &Source<'_>, file: Option<&BlobFile>) -> Result<Vec<u8>, Error> {
-        match source {
-            Source::Blob { size, .. } => {
-                let Some(file) = file else {
-                    return Err(Error::corrupt("blob preview source has no file"));
-                };
-                file.read((*size).min(limits::ATTACHMENT_TOTAL_BYTES as u64))
-                    .await
-            }
-            Source::File { path, revision, .. } => {
-                let path = path.to_path_buf();
-                let revision = *revision;
-                tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
-                    open_at_revision(&path, revision)?
-                        .read_exact_bounded(limits::PREVIEW_IMAGE_BYTES as u64)
-                        .map_err(Error::file("read the image"))
-                })
-                .await
-                .map_err(Error::worker("image preview"))?
-            }
-        }
-    }
-
-    async fn persist(
-        &self,
-        key: &PreviewKey,
-        max_px: u32,
-        rendered: RenderedPreview,
-    ) -> Result<(BlobFile, String), Error> {
-        let staged = self.blobs.put(rendered.bytes).await?;
-        let preview_mime = rendered.mime;
-        let now = super::now();
-        let kind = preview_mime;
-        let file = self.blobs.open_blob(&staged.id).await?;
-        let insert_blob = key.blob.clone();
-        let insert_file = key.file.clone();
-        let revision = key.revision;
-        let mime = self
-            .db
-            .write(async move |tx| {
-                staged.adopt(tx, &kind).await?;
-                let insert_blob_value = insert_blob;
-                let insert_file_value = insert_file;
-                let revision_value_2 = revision;
-                let max_px_value_2 = i64::from(max_px);
-                let staged_id = staged.id;
-                let kind_value = kind.clone();
-                let now_value = now;
-                sqlx::query!(
-                    "INSERT OR IGNORE INTO previews
-                     (source_blob, source_file, revision, max_px, blob, mime, created_at)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
-                     WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM blobs WHERE id = ?1)",
-                    insert_blob_value,
-                    insert_file_value,
-                    revision_value_2,
-                    max_px_value_2,
-                    staged_id,
-                    kind_value,
-                    now_value,
-                )
-                .execute(&mut **tx)
-                .await?;
-                Ok(kind)
-            })
-            .await?;
-        Ok((file, mime))
-    }
-}
-
-impl Source<'_> {
-    const fn mime(&self) -> &str {
-        match self {
-            Self::Blob { mime, .. } | Self::File { mime, .. } => mime,
-        }
-    }
-}
-
-/// The SQLite key identifying a preview source.
-struct PreviewKey {
-    blob: Option<String>,
-    file: Option<String>,
-    revision: i64,
-}
-
-fn source_key(source: &Source<'_>) -> Result<PreviewKey, Error> {
-    match source {
-        Source::Blob { id, .. } => Ok(PreviewKey {
-            blob: Some((*id).to_owned()),
-            file: None,
-            revision: 0,
-        }),
-        Source::File { path, revision, .. } => Ok(PreviewKey {
-            blob: None,
-            file: Some(
-                path.to_str()
-                    .ok_or_else(|| Error::invalid("preview path is not UTF-8"))?
-                    .to_owned(),
-            ),
-            revision: revision.cast_signed(),
-        }),
-    }
-}
-
-fn fits(header: &[u8], max_px: u32) -> bool {
-    probe_dimensions(header).is_some_and(|(width, height)| width <= max_px && height <= max_px)
-}
-
-async fn render(mime: &str, raw: Vec<u8>, max_px: u32) -> Result<Option<RenderedPreview>, Error> {
-    let mime = mime.to_owned();
-    tokio::task::spawn_blocking(move || render_if_larger(&mime, &raw, max_px))
-        .await
-        .map_err(Error::worker("thumbnail"))?
-}
-
-fn open_at_revision(path: &Path, revision: u64) -> Result<RegularFile, Error> {
-    let file = RegularFile::open(path).map_err(Error::file("open the image"))?;
-    verify_revision(file.revision(), revision).map_err(Error::file("open the image"))?;
-    Ok(file)
-}
-
-pub(super) fn verify_revision(actual: u64, expected: u64) -> Result<(), FileError> {
-    if actual == expected {
-        return Ok(());
-    }
-    Err(io::Error::other("file changed before its preview was rendered").into())
-}
-
-/// Header bytes read when probing image dimensions before deciding whether to
-/// decode.
-pub(crate) const HEADER_PROBE_BYTES: usize = 64 * limits::KIB;
-
-const MAX_DECODE_DIM: u32 = 16_384;
-const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
-const JPEG_QUALITY: u8 = 85;
-
-/// Newly encoded downscaled raster thumbnail ready for persistence or slicing.
-#[derive(Debug, Clone)]
-pub(crate) struct RenderedPreview {
-    /// MIME media type of `bytes` (`image/jpeg` for opaque, `image/png` when
-    /// alpha is present).
-    pub(crate) mime: String,
-    /// Encoded thumbnail payload.
-    pub(crate) bytes: Vec<u8>,
-}
-
-/// Clamps a requested thumbnail dimension to the server-supported range.
-#[must_use]
-pub(crate) const fn clamp_px(max_px: u32) -> u32 {
-    if max_px < limits::MIN_PREVIEW_PX {
-        limits::MIN_PREVIEW_PX
-    } else if max_px > limits::MAX_PREVIEW_PX {
-        limits::MAX_PREVIEW_PX
-    } else {
-        max_px
-    }
-}
-
-/// Returns whether `mime` is a raster image that may benefit from server-side
-/// downscaling (SVGs are vectors and always pass through as original bytes).
-#[must_use]
-pub(crate) fn is_raster_image_mime(mime: &str) -> bool {
-    mime.starts_with("image/") && !mime.eq_ignore_ascii_case("image/svg+xml")
-}
-
-/// Probes image `(width, height)` from header bytes without decoding pixels.
-#[must_use]
-pub(crate) fn probe_dimensions(header: &[u8]) -> Option<(u32, u32)> {
-    let mut reader = ImageReader::new(Cursor::new(header))
-        .with_guessed_format()
-        .ok()?;
-    reader.limits(decode_limits());
-    reader.into_dimensions().ok()
-}
-
-/// Returns `Ok(None)` when `raw` is an SVG or already fits within `max_px ×
-/// max_px` (probing the header first to skip decoding entirely), or
-/// `Ok(Some(..))` with a compact resized thumbnail.
-pub(crate) fn render_if_larger(
-    original_mime: &str,
-    raw: &[u8],
-    max_px: u32,
-) -> Result<Option<RenderedPreview>, Error> {
-    if !is_raster_image_mime(original_mime) {
-        return Ok(None);
-    }
-    let clamped = clamp_px(max_px);
-    if let Some((width, height)) = probe_dimensions(raw)
-        && width <= clamped
-        && height <= clamped
-    {
-        return Ok(None);
-    }
-    let mut reader = ImageReader::new(Cursor::new(raw))
-        .with_guessed_format()
-        .map_err(|error| Error::Image("identify", error.into()))?;
-    reader.limits(decode_limits());
-    let image = reader
-        .decode()
-        .map_err(|error| Error::Image("decode", error))?;
-    if image.width() <= clamped && image.height() <= clamped {
-        return Ok(None);
-    }
-    let resized = image.thumbnail(clamped, clamped);
-    if resized.color().has_alpha() {
-        let rgba = resized.to_rgba8();
-        let mut png_bytes = Vec::new();
-        let encoder = PngEncoder::new_with_quality(
-            &mut png_bytes,
-            CompressionType::Fast,
-            FilterType::Adaptive,
-        );
-        image::ImageEncoder::write_image(
-            encoder,
-            rgba.as_raw(),
-            rgba.width(),
-            rgba.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|error| Error::Thumbnail("PNG", error))?;
-        Ok(Some(RenderedPreview {
-            mime: "image/png".to_owned(),
-            bytes: png_bytes,
-        }))
-    } else {
-        let rgb = resized.to_rgb8();
-        let mut jpeg_bytes = Vec::new();
-        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
-        encoder
-            .encode(
-                rgb.as_raw(),
-                rgb.width(),
-                rgb.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .map_err(|error| Error::Thumbnail("JPEG", error))?;
-        Ok(Some(RenderedPreview {
-            mime: "image/jpeg".to_owned(),
-            bytes: jpeg_bytes,
-        }))
-    }
-}
-
-fn decode_limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_DIM);
-    limits.max_image_height = Some(MAX_DECODE_DIM);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    limits
-}
-
 impl Workspace {
     #[expect(
         clippy::too_many_lines,
@@ -1249,66 +777,90 @@ impl Workspace {
 }
 
 #[cfg(test)]
-mod preview_tests {
-    use std::collections::BTreeMap;
-
+mod tests {
     use super::*;
-    use crate::{config::Config, workspace::blobs::blob_path};
 
-    #[tokio::test]
-    async fn stored_preview_survives_source_removal() {
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let config = Config {
-            environment: "test".to_owned(),
-            cwd: dir.path().join("cwd"),
-            state_dir: dir.path().join("state"),
-            socket: dir.path().join("viz.sock"),
-            default_harness: None,
-            harnesses: BTreeMap::new(),
-            environments: BTreeMap::new(),
-            quota_groups: BTreeMap::new(),
-        };
-        fs::create_dir_all(&config.cwd).expect("working directory");
-        let (ws, _inbox) = Workspace::open(&config).await.expect("workspace");
-        let original = image::RgbImage::from_fn(1600, 1200, |x, y| {
-            let noise = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
-            image::Rgb(noise.to_le_bytes()[..3].try_into().expect("three bytes"))
-        });
-        let mut png = Vec::new();
-        original
-            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .expect("encode png");
-        let blob = ws.blobs.put(png).await.expect("source blob");
-        let (id, size) = (blob.id.clone(), blob.size);
-        ws.db
-            .write(async move |tx| {
-                blob.adopt(tx, "image/png").await?;
-                Ok(())
-            })
-            .await
-            .expect("source row");
-        let source = || Source::Blob {
-            id: &id,
-            size,
-            mime: "image/png",
-        };
-        let first = ws
-            .preview(source(), 512, 256 * 1024)
-            .await
-            .expect("first preview")
-            .expect("oversized image renders");
-        assert!(first.1 < size, "preview should be smaller than its source");
+    #[test]
+    fn resolve_path_handles_absolute_and_relative() {
+        assert_eq!(
+            resolve_path(None, "/tmp/notes.txt").unwrap(),
+            PathBuf::from("/tmp/notes.txt")
+        );
+        assert_eq!(
+            resolve_path(Some(Path::new("/work/repo")), "./src/lib.rs").unwrap(),
+            PathBuf::from("/work/repo/src/lib.rs")
+        );
+        assert_eq!(
+            resolve_path(Some(Path::new("/work/repo")), "../other/file.rs").unwrap(),
+            PathBuf::from("/work/repo/../other/file.rs")
+        );
+        assert!(matches!(
+            resolve_path(None, "src/lib.rs"),
+            Err(FileError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_path(None, ""),
+            Err(FileError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            resolve_path(None, "/tmp/bad\0path"),
+            Err(FileError::InvalidPath(_))
+        ));
+    }
 
-        fs::rename(
-            blob_path(ws.blobs.root(), &id).expect("source path"),
-            dir.path().join("moved-source"),
-        )
-        .expect("move source away");
-        let second = ws
-            .preview(source(), 512, 256 * 1024)
-            .await
-            .expect("cached preview")
-            .expect("preview stays available");
-        assert_eq!(first, second);
+    #[test]
+    fn regular_file_reads_line_windows_and_rejects_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            RegularFile::open(dir.path()),
+            Err(FileError::NotRegularFile)
+        ));
+
+        let file_path = dir.path().join("sample.txt");
+        fs::write(&file_path, b"one\ntwo\nthree\nfour\n").unwrap();
+
+        let file = RegularFile::open(&file_path).unwrap();
+        let window = file
+            .read_line_window(LineWindowSpec { start: 2, count: 2 }, 1024)
+            .unwrap();
+        assert_eq!(window.text, "two\nthree\n");
+        assert_eq!(window.start_line, 2);
+        assert_eq!(window.line_count, 2);
+        assert!(window.has_more);
+        assert!(window.truncated);
+        assert_eq!(window.total_lines, None);
+
+        let file = RegularFile::open(&file_path).unwrap();
+        let tail = file
+            .read_line_window(LineWindowSpec { start: 3, count: 5 }, 1024)
+            .unwrap();
+        assert_eq!(tail.text, "three\nfour\n");
+        assert_eq!(tail.total_lines, Some(4));
+        assert!(!tail.has_more);
+    }
+
+    #[test]
+    fn regular_file_detects_binary_and_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("blob.bin");
+        fs::write(&bin_path, [0x00, 0xff, 0x01, 0x02]).unwrap();
+
+        let file = RegularFile::open(&bin_path).unwrap();
+        assert!(matches!(
+            file.read_line_window(
+                LineWindowSpec {
+                    start: 1,
+                    count: 10
+                },
+                1024
+            ),
+            Err(FileError::InvalidUtf8)
+        ));
+
+        let file = RegularFile::open(&bin_path).unwrap();
+        assert!(matches!(
+            file.read_exact_bounded(2),
+            Err(FileError::TooLarge { limit: 2 })
+        ));
     }
 }

@@ -2,9 +2,9 @@
 
 use tokio::io::AsyncWriteExt as _;
 use viz_protocol::{
-    AttachmentContent, Base64Bytes, BlobInfo, ContentVariant, EntryContent, EntryId, FileBytes,
-    FileRoot, HarnessRequestId, ReadAttachment, ReadEntry, ReadFileBytes, ReadRequestBody,
-    RequestBody, StageBlob, ThreadId,
+    AttachmentContent, Base64Bytes, BlobInfo, EntryContent, EntryId, FileBytes, FileRoot,
+    HarnessRequestId, ReadAttachment, ReadEntry, ReadFileBytes, ReadRequestBody, RequestBody,
+    StageBlob, ThreadId,
 };
 
 use crate::{Client, Error, Result};
@@ -12,7 +12,7 @@ use crate::{Client, Error, Result};
 /// A downloaded attachment or workspace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadedContent {
-    /// Decoded raw bytes for the requested variant.
+    /// Decoded raw bytes.
     pub bytes: Vec<u8>,
     /// MIME media type reported by the server.
     pub mime: String,
@@ -47,7 +47,7 @@ fn bounded(
     })
 }
 
-/// Reads a thread-owned attachment or preview up to `max_bytes`.
+/// Reads a thread-owned attachment up to `max_bytes`.
 ///
 /// # Errors
 ///
@@ -56,7 +56,6 @@ pub async fn attachment(
     client: &Client,
     thread: ThreadId,
     attachment: &str,
-    variant: ContentVariant,
     max_bytes: usize,
 ) -> Result<DownloadedContent> {
     const METHOD: &str = "attachment.read";
@@ -64,14 +63,13 @@ pub async fn attachment(
         .request(&ReadAttachment {
             thread,
             attachment: attachment.to_owned(),
-            variant,
             max_bytes: max_bytes as u64,
         })
         .await?;
     bounded(METHOD, "attachment", max_bytes, mime, data)
 }
 
-/// Reads a regular file or preview up to `max_bytes`.
+/// Reads a regular file up to `max_bytes`.
 ///
 /// # Errors
 ///
@@ -80,7 +78,6 @@ pub async fn file(
     client: &Client,
     root: Option<FileRoot>,
     path: &str,
-    variant: ContentVariant,
     max_bytes: usize,
 ) -> Result<DownloadedContent> {
     const METHOD: &str = "file.read";
@@ -88,7 +85,6 @@ pub async fn file(
         .request(&ReadFileBytes {
             root,
             path: path.to_owned(),
-            variant,
             max_bytes: max_bytes as u64,
         })
         .await?;
@@ -116,7 +112,6 @@ pub async fn download_file(
         .request(&ReadFileBytes {
             root,
             path: path.to_owned(),
-            variant: ContentVariant::Original,
             max_bytes: limit as u64,
         })
         .await?;

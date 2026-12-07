@@ -6320,7 +6320,6 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "hex",
- "image",
  "infer",
  "listenfd",
  "mime_guess",

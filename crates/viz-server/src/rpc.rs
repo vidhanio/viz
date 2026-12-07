@@ -159,7 +159,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, input.max_bytes);
                 let (bytes, total, mime) = server
                     .workspace
-                    .read_attachment(input.thread, &input.attachment, input.variant, limit)
+                    .read_attachment(input.thread, &input.attachment, limit)
                     .await?;
                 whole("attachment", total, limit)?;
                 encode_response::<ReadAttachment>(AttachmentContent {
@@ -174,7 +174,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, input.max_bytes);
                 let (bytes, total, mime) = server
                     .workspace
-                    .read_file(input.root, &input.path, input.variant, limit)
+                    .read_file(input.root, &input.path, limit)
                     .await?;
                 whole("file", total, limit)?;
                 encode_response::<ReadFileBytes>(FileBytes {
