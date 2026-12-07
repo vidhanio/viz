@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
-rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 shlex.workspace = true
 thiserror.workspace = true

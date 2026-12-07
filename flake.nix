@@ -94,12 +94,14 @@
           # xtask so the lint set has one source of truth.
           ratchetedCrates = [
             "viz-acp"
+            "viz-client"
             "viz-config"
             "viz-draft-markdown"
             "viz-git"
             "viz-protocol"
             "viz-rpc"
             "viz-server"
+            "viz-transcript"
             "viz-tui"
             "xtask"
           ];

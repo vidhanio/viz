@@ -12,17 +12,12 @@ base64.workspace = true
 percent-encoding.workspace = true
 jsonrpsee-types.workspace = true
 pulldown-cmark.workspace = true
-rusqlite = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 similar.workspace = true
 thiserror.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v7"] }
-
-[features]
-# ToSql and FromSql for ids and keys.
-sqlite = ["dep:rusqlite"]
 
 [lints]
 workspace = true

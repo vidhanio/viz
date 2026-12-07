@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 anstyle-parse.workspace = true
-bytes.workspace = true
 pulldown-cmark.workspace = true
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune = { workspace = true, features = ["native-file-dialog"] }
@@ -19,9 +18,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
-toml.workspace = true
 tracing.workspace = true
-uuid = { workspace = true, features = ["v4"] }
 viz-client.workspace = true
 viz-draft-markdown.workspace = true
 viz-transcript.workspace = true

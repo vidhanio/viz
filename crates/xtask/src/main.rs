@@ -8,17 +8,19 @@ use std::{
 
 /// Crates that must always pass the full strict Clippy ratchet.
 ///
-/// Once the remaining workspace crates (`viz-client`, `viz-desktop`, `viz`)
-/// finish simplification, promote these lints directly
-/// into `[workspace.lints]` and delete the per-crate ratchet list.
+/// Once the remaining workspace crates (`viz-desktop`, `viz`) finish
+/// simplification, promote these lints directly into `[workspace.lints]` and
+/// delete the per-crate ratchet list.
 const RATCHETED_CRATES: &[&str] = &[
     "viz-acp",
+    "viz-client",
     "viz-config",
     "viz-draft-markdown",
     "viz-git",
     "viz-protocol",
     "viz-rpc",
     "viz-server",
+    "viz-transcript",
     "viz-tui",
     "xtask",
 ];
@@ -145,6 +147,9 @@ impl Workspace {
         if !self.run_workspace_clippy(&strict_packages, &database_env) {
             return ExitCode::FAILURE;
         }
+        if !self.run_unused_deps(&database_env) {
+            return ExitCode::FAILURE;
+        }
         if !self.run_tests(&strict_packages, args.smoke, &database_env) {
             return ExitCode::FAILURE;
         }
@@ -171,6 +176,25 @@ impl Workspace {
         command.extend(["--".to_owned(), "-D".to_owned(), "warnings".to_owned()]);
         let refs: Vec<&str> = command.iter().map(String::as_str).collect();
         self.run_step("workspace clippy", "cargo", &refs, extra_env)
+    }
+
+    fn run_unused_deps(&self, extra_env: &[(&str, &str)]) -> bool {
+        self.run_step(
+            "unused crate dependencies",
+            "cargo",
+            &[
+                "clippy",
+                "--workspace",
+                "--lib",
+                "--no-deps",
+                "--",
+                "-D",
+                "unused_crate_dependencies",
+                "-A",
+                "unfulfilled_lint_expectations",
+            ],
+            extra_env,
+        )
     }
 
     /// Recreates the disposable database the `sqlx` macros inspect.

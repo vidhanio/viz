@@ -1518,18 +1518,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
-
-[[package]]
-name = "fallible-streaming-iterator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4801,20 +4789,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusqlite"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b838eba278d213a8beaf485bd313fd580ca4505a00d5871caeb1457c55322cae"
-dependencies = [
- "bitflags 2.13.2",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "hashlink",
- "libsqlite3-sys",
- "smallvec",
-]
-
-[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6422,7 +6396,6 @@ name = "viz-desktop"
 version = "0.1.0"
 dependencies = [
  "anstyle-parse",
- "bytes",
  "insta",
  "pulldown-cmark",
  "rfd 0.18.0",
@@ -6433,9 +6406,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "toml",
  "tracing",
- "uuid",
  "viz-client",
  "viz-config",
  "viz-desktop-ui",
@@ -6490,7 +6461,6 @@ dependencies = [
  "jsonrpsee-types",
  "percent-encoding",
  "pulldown-cmark",
- "rusqlite",
  "serde",
  "serde_json",
  "similar 3.2.1",
@@ -6503,7 +6473,6 @@ dependencies = [
 name = "viz-rpc"
 version = "0.1.0"
 dependencies = [
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "shlex",
@@ -6520,7 +6489,6 @@ name = "viz-server"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "bytes",
  "futures-util",
  "hex",
  "image",
@@ -6529,7 +6497,6 @@ dependencies = [
  "listenfd",
  "mime_guess",
  "notify",
- "parking_lot",
  "rustix 1.1.6",
  "sd-notify",
  "serde",
