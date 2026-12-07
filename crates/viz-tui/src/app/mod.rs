@@ -1934,7 +1934,9 @@ impl App {
     }
 
     pub fn switch_to(&mut self, thread: ThreadId, title: Option<String>) {
-        if self.thread == Some(thread) {
+        // The view can outlive a failed watch; reopen it when the subscription
+        // is gone instead of treating the thread as already open.
+        if self.thread == Some(thread) && self.watch == Some(thread) {
             return;
         }
         draft::leave_draft(self);
