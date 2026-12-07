@@ -4,8 +4,9 @@
 
 use rune::{Color, El, col, icon, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Placement, PopupItem, PopupList};
-use viz_client::protocol::{
-    Attention, FileSearchKind, FileSearchMatch, RunStatus, Shelf, ThreadStatus,
+use viz_client::{
+    protocol::{FileSearchKind, FileSearchMatch, RunStatus, ThreadStatus},
+    triage::{Attention, Shelf},
 };
 
 use super::COMPLETION_LIST;

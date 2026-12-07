@@ -7,7 +7,9 @@
 //! viz command shadows a harness command of the same name or alias on a
 //! surface that types it.
 
-use viz_protocol::{CommandSource, Shelf, SlashCommand, ThreadSummary};
+use viz_protocol::{CommandSource, SlashCommand, ThreadSummary};
+
+use crate::triage::{Shelf, ThreadTriage as _};
 
 /// A command viz runs itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -418,7 +420,7 @@ impl CommandId {
     #[must_use]
     pub fn title(self, thread: Option<&ThreadSummary>) -> &'static str {
         match (self, thread) {
-            (Self::Settle, Some(thread)) if thread.shelf == Shelf::Settled => "Reopen thread",
+            (Self::Settle, Some(thread)) if thread.shelf() == Shelf::Settled => "Reopen thread",
             (Self::Read, Some(thread)) if thread.lifecycle.unread => "Mark thread read",
             (Self::Archive, Some(thread)) if thread.lifecycle.archived => "Unarchive thread",
             _ => self.spec().title,
@@ -439,7 +441,7 @@ impl CommandId {
             Self::Env => cx.environments > 1,
             Self::Settle => cx
                 .open()
-                .is_some_and(|thread| thread.shelf != Shelf::Working),
+                .is_some_and(|thread| thread.shelf() != Shelf::Working),
             Self::Read | Self::Archive | Self::Delete | Self::Name | Self::Session => {
                 cx.open().is_some()
             }

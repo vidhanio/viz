@@ -64,9 +64,7 @@ pub use interactions::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,
     RequestBodyView, RequestState, RunRequest, Withdrawal,
 };
-pub use lifecycle::{
-    Attention, Lifecycle, Shelf, Standing, ThreadUpdated, TriageAction, TriageThread, Triaged,
-};
+pub use lifecycle::{Lifecycle, Standing, ThreadUpdated, TriageAction, TriageThread, Triaged};
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
     Base64Bytes, BlobContent, BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread,

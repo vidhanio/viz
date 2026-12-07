@@ -6,7 +6,6 @@
 //! side of the commit as required by their ownership.
 
 use std::{
-    cmp::Reverse,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,11 +17,11 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
-    Attention, CancelDelivery, ConfigOption, DeliveryCancelled, HarnessRequestId, LaunchThread,
-    Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBody,
-    RequestBodyView, RunId, RunRequest, RunStatus, SendInput, Sent, Shelf, Standing, StopScope,
-    StopThread, Stopped, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
-    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
+    CancelDelivery, ConfigOption, DeliveryCancelled, HarnessRequestId, LaunchThread, Launched,
+    Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBody, RequestBodyView,
+    RunId, RunRequest, RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped,
+    ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated, ThreadWorktree,
+    TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
 
 use super::{
@@ -988,33 +987,29 @@ impl StoredThread {
         }
     }
 
-    fn into_summary(self, activity: StoredActivity) -> ThreadRecord {
+    fn into_summary(self, activity: StoredActivity) -> ThreadSummary {
         let lifecycle = self.lifecycle();
-        let (activity, status) = activity.into_activity(&self);
-        ThreadRecord {
-            summary: ThreadSummary {
-                id: self.id,
-                title: self.title,
-                parent: self.parent,
-                parent_environment: self.parent_environment,
-                project: self.project,
-                worktree: self.worktree.map(|path| ThreadWorktree {
-                    path,
-                    branch: self.branch,
-                }),
-                harness_name: String::new(),
-                harness: self.harness,
-                status,
-                shelf: shelf(&lifecycle, &activity),
-                attention: attention(&lifecycle, &activity),
-                waiting_on: activity.waiting_on,
-                last_input_at: activity.last_input_at,
-                updated_at: activity.updated_at,
-                model: self.model,
-                thinking: self.thinking,
-                lifecycle,
-            },
-            activity,
+        let status = status(activity.working, self.setup_failed(), activity.last);
+        ThreadSummary {
+            id: self.id,
+            title: self.title,
+            parent: self.parent,
+            parent_environment: self.parent_environment,
+            project: self.project,
+            worktree: self.worktree.map(|path| ThreadWorktree {
+                path,
+                branch: self.branch,
+            }),
+            harness_name: String::new(),
+            harness: self.harness,
+            status,
+            awaiting_question: activity.awaiting_question,
+            waiting_on: activity.waiting_on,
+            last_input_at: self.last_input_at,
+            updated_at: self.updated_at,
+            model: self.model,
+            thinking: self.thinking,
+            lifecycle,
         }
     }
 }
@@ -1238,17 +1233,11 @@ pub(in crate::workspace) async fn create_thread_record(
     Ok(id)
 }
 
-/// Persisted summary and the activity used to sort it.
-pub(in crate::workspace) struct ThreadRecord {
-    pub(in crate::workspace) summary: ThreadSummary,
-    pub(in crate::workspace) activity: Activity,
-}
-
 pub(in crate::workspace) async fn thread_rows(
     db: &mut SqliteConnection,
     archived: Option<bool>,
     project: Option<&str>,
-) -> Result<Vec<ThreadRecord>, Error> {
+) -> Result<Vec<ThreadSummary>, Error> {
     let mut activities = activities(db, None, archived, project).await?;
     let archived_value_2 = archived;
     let project_value_2 = project;
@@ -1280,7 +1269,7 @@ pub(in crate::workspace) async fn thread_rows(
 pub(in crate::workspace) async fn thread_row(
     db: &mut SqliteConnection,
     thread: ThreadId,
-) -> Result<Option<ThreadRecord>, Error> {
+) -> Result<Option<ThreadSummary>, Error> {
     let Some(record) = StoredThread::find(db, thread).await? else {
         return Ok(None);
     };
@@ -1324,28 +1313,12 @@ pub(in crate::workspace) async fn state_row(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct StoredActivity {
     working: bool,
     last: Option<RunStatus>,
     waiting_on: u32,
     awaiting_question: bool,
-}
-
-impl StoredActivity {
-    pub(super) fn into_activity(self, thread: &StoredThread) -> (Activity, ThreadStatus) {
-        let status = status(self.working, thread.setup_failed(), self.last);
-        (
-            Activity {
-                working: self.working,
-                failed: status == ThreadStatus::Failed,
-                awaiting_question: self.awaiting_question,
-                waiting_on: self.waiting_on,
-                updated_at: thread.updated_at,
-                last_input_at: thread.last_input_at,
-            },
-            status,
-        )
-    }
 }
 
 /// Reads every listed thread's activity in one query, counting the tasks each
@@ -1410,9 +1383,9 @@ pub(super) async fn activity(
 pub(in crate::workspace) async fn lifecycle(
     db: &mut SqliteConnection,
     thread: ThreadId,
-) -> Result<(Lifecycle, Activity), Error> {
+) -> Result<(Lifecycle, StoredActivity), Error> {
     let record = StoredThread::require(db, thread).await?;
-    let (activity, _) = activity(db, thread).await?.into_activity(&record);
+    let activity = activity(db, thread).await?;
     Ok((record.lifecycle(), activity))
 }
 
@@ -1552,27 +1525,6 @@ pub(crate) fn handoff<T>(
     prior.or_else(|| has_history.then(moved))
 }
 
-/// What a thread is doing, as far as triage cares.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "triage reads working, failed, and awaiting-question as independent facts"
-)]
-pub(crate) struct Activity {
-    /// A run is queued or running.
-    pub(crate) working: bool,
-    /// The latest run, or preparing the harness, failed.
-    pub(crate) failed: bool,
-    /// The agent awaits an answer from the user.
-    pub(crate) awaiting_question: bool,
-    /// Delegated tasks still under way.
-    pub(crate) waiting_on: u32,
-    /// The latest input or turn end, in Unix milliseconds.
-    pub(crate) updated_at: i64,
-    /// The user's latest input.
-    pub(crate) last_input_at: Option<i64>,
-}
-
 /// Why a thread cannot be triaged as asked.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum TriageRejection {
@@ -1645,56 +1597,6 @@ pub(crate) fn on_run_end(current: &Lifecycle, watched: bool) -> Lifecycle {
     let mut next = current.clone();
     next.unread |= !watched;
     next
-}
-
-/// The shelf a thread is on.
-#[must_use]
-pub(crate) const fn shelf(lifecycle: &Lifecycle, activity: &Activity) -> Shelf {
-    if lifecycle.archived {
-        return Shelf::Archived;
-    }
-    if matches!(lifecycle.standing, Standing::Settled { .. }) {
-        return Shelf::Settled;
-    }
-    if activity.awaiting_question || activity.working || activity.waiting_on > 0 {
-        return Shelf::Working;
-    }
-    Shelf::Active
-}
-
-/// What a thread wants from the user, most pressing first.
-#[must_use]
-pub(crate) const fn attention(lifecycle: &Lifecycle, activity: &Activity) -> Option<Attention> {
-    if activity.awaiting_question {
-        return Some(Attention::Question);
-    }
-    if !lifecycle.unread {
-        return None;
-    }
-    if activity.failed && !activity.working {
-        Some(Attention::Failure)
-    } else {
-        Some(Attention::Unread)
-    }
-}
-
-/// Sorts a thread list from top to bottom: by shelf, and within each by when
-/// it settled or its most recent use.
-#[must_use]
-pub(crate) fn sort_key(
-    shelf: Shelf,
-    lifecycle: &Lifecycle,
-    activity: &Activity,
-    thread: ThreadId,
-) -> impl Ord + use<> {
-    let rank = match shelf {
-        Shelf::Settled => match lifecycle.standing {
-            Standing::Settled { at } => -at,
-            Standing::Open => 0,
-        },
-        Shelf::Working | Shelf::Active | Shelf::Archived => -activity.updated_at,
-    };
-    (shelf, rank, Reverse(thread))
 }
 
 const MAX: usize = 60;

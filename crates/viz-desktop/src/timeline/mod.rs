@@ -30,7 +30,10 @@ use std::{
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
-use viz_client::protocol::{Attention, PromptAttachment, RunStatus, StopReason, ToolDiff, limits};
+use viz_client::{
+    protocol::{PromptAttachment, RunStatus, StopReason, ToolDiff, limits},
+    triage::{Attention, ThreadTriage as _},
+};
 
 use self::{
     user_row::StackPos,
@@ -869,7 +872,7 @@ fn render_version(desktop: &Desktop, theme: &Theme) -> u64 {
     std::mem::discriminant(&model.connection.status).hash(&mut hasher);
     if let Some(selected) = model.selection.selected() {
         if let Some(summary) = model.summary(selected) {
-            std::mem::discriminant(&summary.shelf).hash(&mut hasher);
+            std::mem::discriminant(&summary.shelf()).hash(&mut hasher);
         }
         for task in model.delegated() {
             if task.parent == selected
@@ -881,7 +884,7 @@ fn render_version(desktop: &Desktop, theme: &Theme) -> u64 {
             }
         }
         for thread in model.cache.threads() {
-            if thread.parent == Some(selected) && thread.attention == Some(Attention::Question) {
+            if thread.parent == Some(selected) && thread.attention() == Some(Attention::Question) {
                 thread.id.hash(&mut hasher);
             }
         }

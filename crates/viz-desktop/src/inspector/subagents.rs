@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{IconButtonVariant, Placement};
-use viz_client::protocol::{Attention, ThreadId, ThreadSummary};
+use viz_client::{
+    protocol::{ThreadId, ThreadSummary},
+    triage::{Attention, ThreadTriage as _},
+};
 use viz_transcript::present::delegation_preview;
 
 use super::collapsible_section;
@@ -99,7 +102,7 @@ impl SubagentRow<'_> {
     fn status_display(&self, theme: &Theme) -> (&'static str, rune::Color, bool) {
         let waiting = self
             .child
-            .is_some_and(|child| matches!(child.attention, Some(Attention::Question)));
+            .is_some_and(|child| matches!(child.attention(), Some(Attention::Question)));
         if waiting {
             return ("Waiting", theme.info, true);
         }

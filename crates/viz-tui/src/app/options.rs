@@ -4,11 +4,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
     options::{ModelLevels, OptionRole, model_name, select_option},
     protocol::{
-        Attention, ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness,
-        HarnessOptions, HarnessSession, ImportSession, MoveThread, OptionChange, OptionChoice,
-        OptionKind, OptionValue, RemoveWorktree, SearchHit, Shelf, ThreadStatus, ThreadSummary,
-        Worktree, WorktreeTarget,
+        ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness, HarnessOptions,
+        HarnessSession, ImportSession, MoveThread, OptionChange, OptionChoice, OptionKind,
+        OptionValue, RemoveWorktree, SearchHit, ThreadStatus, ThreadSummary, Worktree,
+        WorktreeTarget,
     },
+    triage::{Attention, Shelf, ThreadTriage as _},
 };
 use viz_transcript::present;
 
@@ -977,8 +978,10 @@ pub(super) fn resume_items(app: &App, view: ResumeView) -> Vec<Item<Choice>> {
                         && here_project.is_some()
                         && thread.project.as_deref() == here_project
                 }
-                ResumeView::Active => !thread.lifecycle.archived && thread.shelf != Shelf::Settled,
-                ResumeView::Done => !thread.lifecycle.archived && thread.shelf == Shelf::Settled,
+                ResumeView::Active => {
+                    !thread.lifecycle.archived && thread.shelf() != Shelf::Settled
+                }
+                ResumeView::Done => !thread.lifecycle.archived && thread.shelf() == Shelf::Settled,
                 ResumeView::Archived => thread.lifecycle.archived,
             }
         })
@@ -1233,11 +1236,11 @@ fn thread_badge(thread: &ThreadSummary) -> (&'static str, Option<&'static str>) 
     match thread.status {
         ThreadStatus::Working => ("●", Some("working")),
         ThreadStatus::Failed => ("✗", Some("failed")),
-        ThreadStatus::Idle => match thread.attention {
+        ThreadStatus::Idle => match thread.attention() {
             Some(Attention::Question) => ("◆", Some("has a question")),
             Some(Attention::Failure) => ("✗", Some("failed")),
             Some(Attention::Unread) => ("○", Some("unread")),
-            None if thread.shelf == Shelf::Settled => ("✓", Some("done")),
+            None if thread.shelf() == Shelf::Settled => ("✓", Some("done")),
             None => ("·", None),
         },
     }

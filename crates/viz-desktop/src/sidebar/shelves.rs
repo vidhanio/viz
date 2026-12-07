@@ -3,7 +3,7 @@
 
 use rune::{El, Icon, ScrollFade, ScrollSpec, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle};
-use viz_client::protocol::Shelf;
+use viz_client::triage::Shelf;
 
 use super::{card, draft};
 use crate::{

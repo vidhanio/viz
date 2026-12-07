@@ -26,6 +26,7 @@ pub mod question;
 pub mod session;
 pub mod submission;
 pub mod time;
+pub mod triage;
 pub mod workspace;
 
 pub use viz_protocol as protocol;

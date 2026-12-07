@@ -518,7 +518,7 @@ impl WorkspaceReplica {
 
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{Lifecycle, ProjectId, Shelf, ThreadStatus};
+    use viz_protocol::{Lifecycle, ProjectId, ThreadStatus};
 
     use super::*;
 
@@ -545,8 +545,7 @@ mod tests {
             parent: None,
             parent_environment: None,
             status: ThreadStatus::Idle,
-            shelf: Shelf::Active,
-            attention: None,
+            awaiting_question: false,
             waiting_on: 0,
             lifecycle: Lifecycle::default(),
             last_input_at: None,

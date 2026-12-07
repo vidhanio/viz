@@ -479,6 +479,7 @@ async fn list_threads(
         })
         .await?
         .threads;
+    threads.sort_by_key(viz_client::triage::ThreadTriage::triage_order);
     threads.truncate(limit);
     out.print(&threads, |w| {
         for thread in &threads {

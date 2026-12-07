@@ -361,24 +361,11 @@ impl Workspace {
             .await?;
         Ok(viz_protocol::ThreadList {
             rev,
-            threads: self.summaries(records),
+            threads: records
+                .into_iter()
+                .map(|row| self.journal.summary(row))
+                .collect(),
         })
-    }
-
-    /// Summaries for thread records, with their harness names and worktree
-    /// branches, in list order.
-    fn summaries(&self, records: Vec<threads::ThreadRecord>) -> Vec<crate::wire::ThreadSummary> {
-        let mut threads: Vec<_> = records
-            .into_iter()
-            .map(|mut record| {
-                record.summary.harness_name = self.harness_name(&record.summary.harness).to_owned();
-                (record.summary, record.activity)
-            })
-            .collect();
-        threads.sort_by_cached_key(|(thread, activity)| {
-            threads::sort_key(thread.shelf, &thread.lifecycle, activity, thread.id)
-        });
-        threads.into_iter().map(|(thread, _)| thread).collect()
     }
 
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {

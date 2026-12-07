@@ -566,7 +566,7 @@ impl AgentStanding {
     }
 
     const fn has_question(thread: &viz_protocol::ThreadSummary) -> bool {
-        matches!(thread.attention, Some(viz_protocol::Attention::Question))
+        thread.awaiting_question
     }
 }
 

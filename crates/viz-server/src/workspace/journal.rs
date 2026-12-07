@@ -335,11 +335,11 @@ impl Journal {
         ])
     }
 
-    fn summary(&self, mut record: threads::ThreadRecord) -> ThreadSummary {
-        if let Some(name) = self.names.get(&record.summary.harness) {
-            record.summary.harness_name.clone_from(name);
+    pub(super) fn summary(&self, mut record: ThreadSummary) -> ThreadSummary {
+        if let Some(name) = self.names.get(&record.harness) {
+            record.harness_name.clone_from(name);
         }
-        record.summary
+        record
     }
 
     pub(super) async fn state(

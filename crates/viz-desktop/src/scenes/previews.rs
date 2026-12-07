@@ -4,8 +4,8 @@
 use serde_json::json;
 use viz_client::protocol::{
     ContextUsage, EntryId, FileSearchKind, FileSearchMatch, Harness, HarnessIcon, HarnessRequestId,
-    PlanStatus, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, SearchHit, Shelf,
-    ThreadId, ThreadStatus,
+    PlanStatus, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, SearchHit, ThreadId,
+    ThreadStatus,
 };
 
 use super::{
@@ -133,7 +133,6 @@ pub(super) fn timeline_working(desktop: &mut Desktop) {
     }
     if let Some(summary) = desktop.model.cache.workspace.summary_mut(THREAD) {
         summary.status = ThreadStatus::Working;
-        summary.shelf = Shelf::Working;
     }
     finish_scene(desktop);
 }

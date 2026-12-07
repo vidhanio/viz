@@ -2,13 +2,14 @@
 //! `^` models & thinking levels, and `&` threads shared across viz clients.
 
 use viz_protocol::{
-    Attention, CommandSource, ConfigOption, FileSearchMatch, OptionChoice, OptionKind, OptionValue,
-    PromptRef, RunStatus, Shelf, SlashCommand, ThreadId, ThreadStatus, ThreadSummary,
+    CommandSource, ConfigOption, FileSearchMatch, OptionChoice, OptionKind, OptionValue, PromptRef,
+    RunStatus, SlashCommand, ThreadId, ThreadStatus, ThreadSummary,
 };
 
 use crate::{
     filter::FuzzyRanker,
     options::{OptionRole, choice_group, model_name, provider_name},
+    triage::{Attention, Shelf, ThreadTriage as _},
     workspace::WorkspaceReplica,
 };
 
@@ -625,7 +626,7 @@ fn score_thread(
 
     let score = if ranker.is_empty() {
         let active_boost = u32::from(thread.status == ThreadStatus::Working) * 20
-            + u32::from(thread.attention.is_some()) * 15;
+            + u32::from(thread.attention().is_some()) * 15;
         100 + active_boost
     } else {
         let title_score = ranker.score(title).map(|score| score.saturating_add(24));
@@ -655,9 +656,9 @@ fn score_thread(
         short_id,
         kind: ThreadMentionKind::Thread {
             id: thread.id,
-            shelf: thread.shelf,
+            shelf: thread.shelf(),
             status: thread.status,
-            attention: thread.attention,
+            attention: thread.attention(),
             harness_id: thread.harness.clone(),
             project,
             updated_at: thread.updated_at,

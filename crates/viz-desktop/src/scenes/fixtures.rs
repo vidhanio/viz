@@ -3,12 +3,12 @@
 use viz_client::{
     SessionEvent,
     protocol::{
-        AttachmentCapabilities, Attention, Body, ConfigOption, Entry, EntryData, EntryId,
-        EntryPage, Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, GitChanges,
+        AttachmentCapabilities, Body, ConfigOption, Entry, EntryData, EntryId, EntryPage,
+        Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, GitChanges,
         GitChangesFile, GitFileKind, GitLineStats, GitStatus, Harness, HarnessIcon, Hello,
         Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION,
         Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId, Prompt, RunEnd,
-        Segment, Shelf, Snapshot, StopReason, StreamId, ThreadId, ThreadSnapshot, ThreadState,
+        Segment, Snapshot, StopReason, StreamId, ThreadId, ThreadSnapshot, ThreadState,
         ThreadStatus, ThreadSummary, ThreadWorktree, ToolCall, ToolCallStatus, ToolContent,
         ToolDiff, ToolPayload, TranscriptEntry, WorkspaceSnapshot,
     },
@@ -101,12 +101,7 @@ pub fn list() -> Vec<ThreadSummary> {
                 unread: id == 9,
                 ..Lifecycle::default()
             },
-            shelf: if status == ThreadStatus::Working {
-                Shelf::Working
-            } else {
-                Shelf::Active
-            },
-            attention: (id == 9).then_some(Attention::Unread),
+            awaiting_question: false,
             waiting_on: 0,
             last_input_at: None,
             updated_at: NOW - 120_000,

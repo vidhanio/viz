@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use rune::{Color, El, Key, KeyEvent, Tx, col, icon, row, text, text_input};
 use rune_kit::{IconButtonVariant, Placement};
-use viz_client::protocol::{Attention, Shelf, ThreadStatus, ThreadSummary, TriageAction};
+use viz_client::{
+    protocol::{ThreadStatus, ThreadSummary, TriageAction},
+    triage::{Attention, Shelf, ThreadTriage as _},
+};
 
 use super::{INLINE_RENAME_INPUT, card_meta, hover_card, menu};
 use crate::{
@@ -188,7 +191,7 @@ fn row_status(
 
 fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, theme: &Theme) -> Option<El> {
     if shelf == Shelf::Working {
-        let (mark, label, color) = match thread.attention {
+        let (mark, label, color) = match thread.attention() {
             Some(Attention::Question) => (ui::dot(theme.info), "Question".to_owned(), theme.info),
             _ if thread.waiting_on > 0 && thread.status != ThreadStatus::Working => (
                 icon(&ui::AGENT, 11.0).color(theme.delegated).a11y_hidden(),
@@ -308,7 +311,7 @@ fn title_row(
             .child(input);
     }
 
-    let dot_color = match thread.attention {
+    let dot_color = match thread.attention() {
         Some(Attention::Question) if shelf != Shelf::Working => Some(theme.info),
         Some(Attention::Failure) => Some(theme.danger),
         Some(Attention::Unread) => Some(theme.accent),

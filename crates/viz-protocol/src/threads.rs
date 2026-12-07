@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttachmentCapabilities, Attention, ContextUsage, Lifecycle, LiveTurn, RunId, Shelf, ThreadId,
-    ThreadWorktree, WorktreeTarget,
+    AttachmentCapabilities, ContextUsage, Lifecycle, LiveTurn, RunId, ThreadId, ThreadWorktree,
+    WorktreeTarget,
 };
 
 /// `threads.list` params.
@@ -21,7 +21,7 @@ pub struct ListThreads {
 pub struct ThreadList {
     /// Monotonic workspace revision at or before this snapshot was read.
     pub rev: u64,
-    /// Every thread, in the order of [`Shelf`] and of each shelf.
+    /// Threads matching the query.
     pub threads: Vec<ThreadSummary>,
 }
 
@@ -48,10 +48,8 @@ pub struct ThreadSummary {
     pub status: ThreadStatus,
     /// Where it stands in the user's triage.
     pub lifecycle: Lifecycle,
-    /// The part of the list it belongs in.
-    pub shelf: Shelf,
-    /// Why it wants the user, if it does.
-    pub attention: Option<Attention>,
+    /// A pending harness question needs an answer.
+    pub awaiting_question: bool,
     /// Delegated tasks still under way.
     pub waiting_on: u32,
     /// The user's latest input, in Unix milliseconds.

@@ -4,8 +4,9 @@
 
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
-use viz_client::protocol::{
-    Attention, RetrySetup, RunStatus, Shelf, Standing, ThreadId, ThreadSummary, TriageAction,
+use viz_client::{
+    protocol::{RetrySetup, RunStatus, Standing, ThreadId, ThreadSummary, TriageAction},
+    triage::{Attention, Shelf, ThreadTriage as _},
 };
 use viz_transcript::present::{relative_ago, setup_failure_heading};
 
@@ -27,7 +28,7 @@ pub fn has_timeline_status(model: &crate::state::Model) -> bool {
     }
     if model
         .summary(selected)
-        .is_some_and(|summary| matches!(summary.shelf, Shelf::Settled | Shelf::Archived))
+        .is_some_and(|summary| matches!(summary.shelf(), Shelf::Settled | Shelf::Archived))
     {
         return true;
     }
@@ -45,7 +46,7 @@ pub fn has_timeline_status(model: &crate::state::Model) -> bool {
             .cache
             .workspace
             .children(selected, model.connection.environment.as_deref())
-            .any(|thread| matches!(thread.attention, Some(Attention::Question)))
+            .any(|thread| matches!(thread.attention(), Some(Attention::Question)))
 }
 
 /// Renders the stack of active bottom-of-chat status lines for the currently
@@ -96,7 +97,7 @@ fn attention_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Optio
         .cache
         .workspace
         .children(selected, model.connection.environment.as_deref())
-        .filter(|thread| matches!(thread.attention, Some(Attention::Question)))
+        .filter(|thread| matches!(thread.attention(), Some(Attention::Question)))
         .collect();
     let first = *waiting.first()?;
     let title = if waiting.len() == 1 {
@@ -285,7 +286,7 @@ fn lifecycle_line(desktop: &Desktop, summary: &ThreadSummary, theme: &Theme) -> 
     let thread = summary.id;
     let disabled = !model.connected();
 
-    match summary.shelf {
+    match summary.shelf() {
         Shelf::Settled => {
             let label = match summary.lifecycle.standing {
                 Standing::Settled { at, .. } if at > 0 && now > 0 => {

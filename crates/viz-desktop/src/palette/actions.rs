@@ -5,7 +5,8 @@ use std::time::Duration;
 use rune::Tx;
 use viz_client::{
     commands::{CommandId, Surface},
-    protocol::{SearchThreads, Shelf, StopScope, StopThread, TriageAction},
+    protocol::{SearchThreads, StopScope, StopThread, TriageAction},
+    triage::{Shelf, ThreadTriage as _},
 };
 
 use crate::{
@@ -284,7 +285,7 @@ impl Desktop {
             .selection
             .selected()
             .and_then(|id| self.model.summary(id))
-            .map(|thread| (thread.id, thread.shelf, thread.lifecycle.clone()));
+            .map(|thread| (thread.id, thread.shelf(), thread.lifecycle.clone()));
         match command {
             ThreadCommand::Settle => {
                 if let Some((id, shelf, _)) = thread {

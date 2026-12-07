@@ -3,7 +3,10 @@
 
 use rune::{El, Icon};
 use rune_kit::{Menu, MenuEntry, MenuItem};
-use viz_client::protocol::{Project, Shelf, ThreadId, ThreadSummary, TriageAction};
+use viz_client::{
+    protocol::{Project, ThreadId, ThreadSummary, TriageAction},
+    triage::Shelf,
+};
 
 use crate::{
     app::Desktop,

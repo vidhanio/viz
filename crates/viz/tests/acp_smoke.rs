@@ -2315,7 +2315,7 @@ async fn wait_pending_state(
 
 #[tokio::test]
 async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result<()> {
-    use viz_client::protocol::{Attention, WatchWorkspace, WorkspaceChange};
+    use viz_client::protocol::{WatchWorkspace, WorkspaceChange};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -2339,7 +2339,7 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
         ensure!(state.iter().any(|change| matches!(
             change,
             WorkspaceChange::ThreadUpsert { thread: summary }
-                if summary.id == thread && summary.attention == Some(Attention::Question)
+                if summary.id == thread && summary.awaiting_question
         )));
 
         {
@@ -2404,7 +2404,7 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
                 WorkspaceChange::ThreadUpsert { thread: summary }
                     if summary.id == thread
                         && summary.status == ThreadStatus::Working
-                        && summary.attention.is_none()
+                        && !summary.awaiting_question && !summary.lifecycle.unread
             )),
             "answering should clear directory attention before the run ends"
         );

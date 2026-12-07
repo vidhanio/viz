@@ -27,29 +27,6 @@ pub enum Standing {
     },
 }
 
-/// The part of the thread list a thread belongs in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Shelf {
-    /// Running, queued, or waiting for work it delegated.
-    Working,
-    Active,
-    Settled,
-    Archived,
-}
-
-/// Why a thread wants the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Attention {
-    /// The agent awaits an answer.
-    Question,
-    /// Its last run failed, unseen.
-    Failure,
-    /// Something finished, unseen.
-    Unread,
-}
-
 /// A change to a thread's [`Lifecycle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]

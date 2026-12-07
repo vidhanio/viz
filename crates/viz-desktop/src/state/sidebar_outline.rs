@@ -6,8 +6,9 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use viz_client::protocol::{
-    Attention, DraftId, Project, Shelf, Standing, ThreadId, ThreadSummary, WorktreeTarget,
+use viz_client::{
+    protocol::{DraftId, Project, ThreadId, ThreadSummary, WorktreeTarget},
+    triage::{Shelf, ThreadTriage as _},
 };
 
 use super::{
@@ -125,7 +126,7 @@ impl SidebarOutline {
             if !filter.accepts(thread.project.as_deref(), &known_projects) {
                 continue;
             }
-            match thread.shelf {
+            match thread.shelf() {
                 Shelf::Archived => {}
                 Shelf::Working => working.push(thread),
                 Shelf::Active => active.push(thread),
@@ -133,18 +134,9 @@ impl SidebarOutline {
             }
         }
 
-        working.sort_by_key(|thread| {
-            let needs_user = !matches!(thread.attention, Some(Attention::Question));
-            (needs_user, Reverse(thread.updated_at), Reverse(thread.id))
-        });
-        active.sort_by_key(|thread| (Reverse(thread.updated_at), Reverse(thread.id)));
-        settled.sort_by_key(|thread| {
-            let at = match thread.lifecycle.standing {
-                Standing::Settled { at } => at,
-                Standing::Open => thread.updated_at,
-            };
-            (Reverse(at), Reverse(thread.id))
-        });
+        working.sort_by_key(|thread| thread.triage_order());
+        active.sort_by_key(|thread| thread.triage_order());
+        settled.sort_by_key(|thread| thread.triage_order());
 
         Self {
             open,
@@ -303,7 +295,7 @@ pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
         if !cache.workspace.is_top_level(thread, environment) {
             continue;
         }
-        if matches!(thread.shelf, Shelf::Archived | Shelf::Settled) {
+        if matches!(thread.shelf(), Shelf::Archived | Shelf::Settled) {
             continue;
         }
         total += 1;

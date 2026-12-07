@@ -2,8 +2,11 @@
 //! context menus, inline rename, triage with undo toasts, and thread deletion.
 
 use rune::Tx;
-use viz_client::protocol::{
-    DeleteThread, Patch, Shelf, ThreadId, TriageAction, TriageThread, UpdateThread, WorktreeTarget,
+use viz_client::{
+    protocol::{
+        DeleteThread, Patch, ThreadId, TriageAction, TriageThread, UpdateThread, WorktreeTarget,
+    },
+    triage::{Shelf, ThreadTriage as _},
 };
 
 use crate::{
@@ -320,7 +323,7 @@ impl Desktop {
             self.finish_mutation(Some(tx), true);
             return;
         };
-        let current_shelf = summary.shelf;
+        let current_shelf = summary.shelf();
         if current_shelf == Shelf::Archived {
             self.finish_mutation(Some(tx), true);
             return;
