@@ -101,7 +101,6 @@ pub struct GitState {
     pub branches_rev: u64,
     pub remote_base: bool,
     pub error: Option<String>,
-    pub generation: Option<super::Ticket>,
     pub branch_request: Option<super::Ticket>,
     pub mutation_request: Option<super::Ticket>,
 }

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use viz_protocol::{GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind};
+use viz_protocol::{GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind, GitHunk};
 
 #[derive(Debug, Clone, Copy)]
 pub enum PatchLineKind {
@@ -44,42 +44,66 @@ pub fn patch_lines(diff: &GitFileDiff) -> Vec<PatchLine> {
         kind: PatchLineKind::File,
         text: format!("diff --git {old_label} {new_label}"),
     }];
-    let mut metadata = |text| {
-        lines.push(PatchLine {
-            kind: PatchLineKind::Metadata,
-            text,
-        });
-    };
+    push_mode_lines(&mut lines, diff);
+    push_rename_lines(&mut lines, diff, old, new);
+    push_content_lines(&mut lines, diff, old_file, new_file);
+    lines
+}
+
+fn push_mode_lines(lines: &mut Vec<PatchLine>, diff: &GitFileDiff) {
     match (diff.old_mode, diff.new_mode) {
-        (None, Some(new)) => metadata(format!("new file mode {new:06o}")),
-        (Some(old), None) => metadata(format!("deleted file mode {old:06o}")),
-        (Some(old), Some(new)) if old != new => {
-            metadata(format!("old mode {old:06o}"));
-            metadata(format!("new mode {new:06o}"));
+        (None, Some(new_mode)) => push_metadata(lines, format!("new file mode {new_mode:06o}")),
+        (Some(old_mode), None) => {
+            push_metadata(lines, format!("deleted file mode {old_mode:06o}"));
+        }
+        (Some(old_mode), Some(new_mode)) if old_mode != new_mode => {
+            push_metadata(lines, format!("old mode {old_mode:06o}"));
+            push_metadata(lines, format!("new mode {new_mode:06o}"));
         }
         _ => {}
     }
-    if let (Some(old), Some(new)) = (old, new)
-        && old != new
-    {
-        let verb = if diff.file.kind == GitFileKind::Copied {
-            "copy"
-        } else {
-            "rename"
-        };
-        metadata(format!("{verb} from {}", path_label("", old)));
-        metadata(format!("{verb} to {}", path_label("", new)));
+}
+
+fn push_rename_lines(
+    lines: &mut Vec<PatchLine>,
+    diff: &GitFileDiff,
+    old: Option<&str>,
+    new: Option<&str>,
+) {
+    let (Some(old), Some(new)) = (old, new) else {
+        return;
+    };
+    if old == new {
+        return;
     }
+    let verb = if diff.file.kind == GitFileKind::Copied {
+        "copy"
+    } else {
+        "rename"
+    };
+    push_metadata(lines, format!("{verb} from {}", path_label("", old)));
+    push_metadata(lines, format!("{verb} to {}", path_label("", new)));
+}
+
+fn push_content_lines(
+    lines: &mut Vec<PatchLine>,
+    diff: &GitFileDiff,
+    old_file: &str,
+    new_file: &str,
+) {
     let hunks = match &diff.content {
         GitDiffContent::Text(hunks) if !hunks.is_empty() => hunks,
-        GitDiffContent::Text(_) => return lines,
+        GitDiffContent::Text(_) => return,
         GitDiffContent::Binary => {
-            metadata(format!("Binary files {old_file} and {new_file} differ"));
-            return lines;
+            push_metadata(
+                lines,
+                format!("Binary files {old_file} and {new_file} differ"),
+            );
+            return;
         }
         GitDiffContent::Submodule => {
-            metadata("Submodule changed".to_owned());
-            return lines;
+            push_metadata(lines, "Submodule changed".to_owned());
+            return;
         }
         GitDiffContent::Unavailable => {
             let message = if diff.file.kind == GitFileKind::Conflicted {
@@ -87,13 +111,16 @@ pub fn patch_lines(diff: &GitFileDiff) -> Vec<PatchLine> {
             } else {
                 "Diff unavailable"
             };
-            metadata(message.to_owned());
-            return lines;
+            push_metadata(lines, message.to_owned());
+            return;
         }
     };
-    metadata(format!("--- {old_file}"));
-    metadata(format!("+++ {new_file}"));
+    push_metadata(lines, format!("--- {old_file}"));
+    push_metadata(lines, format!("+++ {new_file}"));
+    push_hunk_lines(lines, hunks);
+}
 
+fn push_hunk_lines(lines: &mut Vec<PatchLine>, hunks: &[GitHunk]) {
     for hunk in hunks {
         lines.push(PatchLine {
             kind: PatchLineKind::Hunk,
@@ -114,14 +141,17 @@ pub fn patch_lines(diff: &GitFileDiff) -> Vec<PatchLine> {
                 text: format!("{prefix}{}", text.strip_suffix('\n').unwrap_or(text)),
             });
             if !text.ends_with('\n') {
-                lines.push(PatchLine {
-                    kind: PatchLineKind::Metadata,
-                    text: "\\ No newline at end of file".to_owned(),
-                });
+                push_metadata(lines, "\\ No newline at end of file".to_owned());
             }
         }
     }
-    lines
+}
+
+fn push_metadata(lines: &mut Vec<PatchLine>, text: String) {
+    lines.push(PatchLine {
+        kind: PatchLineKind::Metadata,
+        text,
+    });
 }
 
 fn range(start: u32, len: u32) -> String {
@@ -146,7 +176,7 @@ fn path_label(prefix: &str, path: &str) -> String {
                 label.push(ch);
             }
             ch if ch.is_ascii_control() => {
-                let _ = write!(label, "\\{:03o}", u32::from(ch));
+                write!(label, "\\{:03o}", u32::from(ch)).expect("writing to a String cannot fail");
             }
             ch => label.push(ch),
         }

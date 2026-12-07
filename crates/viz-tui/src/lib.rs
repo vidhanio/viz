@@ -75,13 +75,13 @@ enum EditorError {
 struct Running {
     app: App,
     events: mpsc::UnboundedReceiver<SessionEvent>,
-    updates: mpsc::UnboundedReceiver<(viz_client::core::SessionId, Update)>,
+    updates: mpsc::UnboundedReceiver<(viz_client::SessionId, Update)>,
     prompt: Option<String>,
 }
 
 async fn setup(start: Start) -> Result<Running, TuiError> {
     let (send_event, mut events) = mpsc::unbounded_channel();
-    let handle = SessionHandle::start(start.endpoint, start.thread, move |event| {
+    let handle = SessionHandle::start(Ok(start.endpoint), start.thread, move |event| {
         if let Err(error) = send_event.send(event) {
             tracing::warn!(%error, "dropping session event after the TUI stopped");
         }
@@ -164,7 +164,7 @@ pub async fn run(start: Start) -> Result<(), TuiError> {
 }
 
 struct Handshake {
-    session: viz_client::core::SessionId,
+    session: viz_client::SessionId,
     environment: String,
     same_host: bool,
     environments: Vec<viz_client::protocol::Environment>,
@@ -197,9 +197,12 @@ async fn initial_connection(
                     watched: thread,
                 });
             }
-            SessionEvent::Disconnected { error, .. } => return Err(error.into()),
+            SessionEvent::Disconnected { error, .. } if error.is_permanent() => {
+                return Err(error.into());
+            }
             SessionEvent::Fatal(detail) => return Err(TuiError::Fatal(detail)),
-            SessionEvent::Endpoint(_)
+            SessionEvent::Disconnected { .. }
+            | SessionEvent::Endpoint(_)
             | SessionEvent::Change { .. }
             | SessionEvent::WatchThreadFailed { .. }
             | SessionEvent::WatchGitFailed { .. } => {}
@@ -212,7 +215,7 @@ struct Session<'a> {
     app: &'a mut App,
     terminal: &'a mut Terminal,
     events: mpsc::UnboundedReceiver<SessionEvent>,
-    updates: mpsc::UnboundedReceiver<(viz_client::core::SessionId, Update)>,
+    updates: mpsc::UnboundedReceiver<(viz_client::SessionId, Update)>,
 }
 
 impl Session<'_> {
@@ -338,7 +341,7 @@ impl Session<'_> {
             return;
         };
         let discarding = write.draft.is_none();
-        let save = viz_client::core::write_draft(&live.client, write);
+        let save = viz_client::draft::write_draft(&live.client, write);
         if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), save).await {
             if discarding {
                 tracing::warn!(%error, "couldn't discard the draft before quitting");

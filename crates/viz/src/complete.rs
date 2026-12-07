@@ -14,7 +14,7 @@ use clap_complete::{
 };
 use serde::{Deserialize, Serialize};
 use viz_client::{
-    Driver,
+    Client,
     protocol::{ListChildren, ListEnvironments, ListHarnesses, ListProjects, ListThreads},
 };
 
@@ -136,7 +136,7 @@ fn candidate(value: impl Into<OsString>, help: &str) -> CompletionCandidate {
 /// Runs `request` against the configured server, offering nothing when it is
 /// unreachable or slow: a completion must never hang the shell.
 fn query(
-    request: impl AsyncFnOnce(&Driver) -> Result<Vec<CompletionCandidate>, viz_client::Error>,
+    request: impl AsyncFnOnce(&Client) -> Result<Vec<CompletionCandidate>, viz_client::Error>,
 ) -> Vec<CompletionCandidate> {
     let Ok(endpoint) = crate::endpoint(None) else {
         return Vec::new();
@@ -147,8 +147,8 @@ fn query(
     runtime
         .block_on(async {
             tokio::time::timeout(SERVER_TIMEOUT, async {
-                let client = Driver::connect(&endpoint, None).await?;
-                request(&client).await
+                let connection = Client::connect(&endpoint, None).await?;
+                request(&connection.client).await
             })
             .await
         })

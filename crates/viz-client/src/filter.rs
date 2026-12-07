@@ -28,12 +28,12 @@ thread_local! {
 }
 
 /// Zero-allocation Unicode case-folded string comparison equivalent to
-/// `a.to_lowercase().cmp(&b.to_lowercase())` for `sort_by` comparators.
+/// `left.to_lowercase().cmp(&right.to_lowercase())` for `sort_by` comparators.
 #[must_use]
-pub fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
-    a.chars()
+pub fn cmp_ignore_case(left: &str, right: &str) -> Ordering {
+    left.chars()
         .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
+        .cmp(right.chars().flat_map(char::to_lowercase))
 }
 
 /// Single-pass fuzzy ranker backed by `nucleo-matcher` (smart case and

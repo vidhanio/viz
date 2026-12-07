@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 
-use crate::core::{DraftAttachment, RefId};
+use crate::draft::{DraftAttachment, RefId};
 
 /// Loads one local file as a [`DraftAttachment`] bounded by `max_bytes`.
 ///

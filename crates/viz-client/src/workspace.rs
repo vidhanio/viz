@@ -1,34 +1,87 @@
-//! Pure indexed replica of a server environment's workspace (`projects`,
-//! `threads`, `drafts`, and delegated children) with optional optimistic client
-//! edits.
+//! Indexed replica of a server environment's workspace with optional
+//! optimistic thread edits.
+//!
+//! The replica folds full snapshots and incremental changes. Only thread
+//! summaries carry optimistic overrides: an edit stays visible until both its
+//! own acknowledgement and the workspace revision that includes it arrive.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use viz_protocol::{
     ChildThread, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
 };
 
-use crate::core::Overlay;
+use crate::Ticket;
 
 /// Indexed client replica of one environment's `workspace.watch` state.
 ///
 /// Projects and threads keep O(log n) lookup maps alongside display-order
 /// vectors, drafts are indexed by [`DraftId`], delegated children keep
-/// newest-first order, and optimistic edits in [`Self::edits`] overlay server
-/// values until the server revision catches up.
+/// newest-first order, and optimistic thread edits overlay server values until
+/// the server revision catches up.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceReplica {
     /// Latest applied server workspace revision (`0` before first snapshot).
-    pub rev: u64,
+    rev: u64,
     projects: BTreeMap<String, Project>,
     project_order: Vec<String>,
     threads: BTreeMap<ThreadId, ThreadSummary>,
     thread_order: Vec<ThreadId>,
     draft_summaries: BTreeMap<DraftId, viz_protocol::DraftSummary>,
     delegated: Vec<ChildThread>,
-    /// Optimistic client-side edits layered over server state until the server
-    /// revision catches up.
-    pub edits: Overlay,
+    edits: Overlay,
+}
+
+/// Pending thread values projected over authoritative workspace data.
+#[derive(Debug, Clone)]
+struct PendingEdit {
+    ticket: Ticket,
+    value: ThreadSummary,
+    /// Workspace revision that the edit's own acknowledgement reported, when
+    /// it has arrived.
+    acknowledged: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Overlay {
+    threads: HashMap<ThreadId, PendingEdit>,
+}
+
+impl Overlay {
+    fn hold(&mut self, ticket: Ticket, value: ThreadSummary) {
+        let id = value.id;
+        self.threads.insert(
+            id,
+            PendingEdit {
+                ticket,
+                value,
+                acknowledged: None,
+            },
+        );
+    }
+
+    fn acknowledge(&mut self, ticket: Ticket, rev: u64, applied: u64) {
+        self.threads.retain(|_, edit| {
+            if edit.ticket != ticket {
+                return true;
+            }
+            edit.acknowledged = Some(rev);
+            applied < rev
+        });
+    }
+
+    fn advance(&mut self, rev: u64) {
+        self.threads
+            .retain(|_, edit| edit.acknowledged.is_none_or(|ack| rev < ack));
+    }
+
+    fn finish(&mut self, ticket: Ticket) {
+        self.threads.retain(|_, edit| edit.ticket != ticket);
+    }
+
+    fn clear(&mut self) {
+        self.threads.clear();
+    }
 }
 
 /// One row per child, joined with the local owner's summary when available.
@@ -45,6 +98,12 @@ pub struct Subagent<'a> {
 }
 
 impl WorkspaceReplica {
+    /// The latest applied server workspace revision, `0` before a snapshot.
+    #[must_use]
+    pub const fn rev(&self) -> u64 {
+        self.rev
+    }
+
     /// Builds a replica from a full [`WorkspaceSnapshot`] at revision `rev`.
     #[must_use]
     pub fn from_snapshot(rev: u64, snapshot: WorkspaceSnapshot) -> Self {
@@ -54,7 +113,7 @@ impl WorkspaceReplica {
     }
 
     /// Replaces server-owned collections from `snapshot` and advances
-    /// [`Self::edits`] to `rev`.
+    /// optimistic edits to `rev`.
     pub fn apply_snapshot(&mut self, rev: u64, snapshot: WorkspaceSnapshot) {
         self.advance_rev(rev);
         self.set_projects(snapshot.projects);
@@ -79,12 +138,10 @@ impl WorkspaceReplica {
             WorkspaceChange::ThreadUpsert { thread } => self.upsert_thread(*thread),
             WorkspaceChange::ThreadRemoved { thread } => {
                 self.remove_thread(thread);
-                self.edits.threads.remove(&thread);
             }
             WorkspaceChange::ProjectUpsert { project } => self.upsert_project(*project),
             WorkspaceChange::ProjectRemoved { project } => {
                 self.remove_project(&project);
-                self.edits.projects.remove(&project);
             }
             WorkspaceChange::DraftRemoved { draft } => {
                 self.remove_draft(draft);
@@ -159,14 +216,18 @@ impl WorkspaceReplica {
         if self.projects.insert(path.clone(), project).is_none() {
             self.project_order.push(path);
         }
-        self.project_order.sort_unstable_by(|a, b| {
-            let pa = self.projects.get(a);
-            let pb = self.projects.get(b);
-            match (pa, pb) {
-                (Some(pa), Some(pb)) => pa.name.cmp(&pb.name).then_with(|| pa.path.cmp(&pb.path)),
-                _ => a.cmp(b),
-            }
-        });
+        self.project_order
+            .sort_unstable_by(|left_path, right_path| {
+                let left = self.projects.get(left_path);
+                let right = self.projects.get(right_path);
+                match (left, right) {
+                    (Some(left), Some(right)) => left
+                        .name
+                        .cmp(&right.name)
+                        .then_with(|| left.path.cmp(&right.path)),
+                    _ => left_path.cmp(right_path),
+                }
+            });
     }
 
     /// Removes a project and returns its prior position and value for rollback.
@@ -189,15 +250,10 @@ impl WorkspaceReplica {
         self.project_order.clear();
     }
 
-    /// Looks up a project by its absolute path, preferring pending optimistic
-    /// edits.
+    /// Looks up a project by its absolute path.
     #[must_use]
     pub fn project(&self, path: &str) -> Option<&Project> {
-        self.edits
-            .projects
-            .get(path)
-            .map(|edit| &edit.value)
-            .or_else(|| self.projects.get(path))
+        self.projects.get(path)
     }
 
     /// Projects in display order.
@@ -256,7 +312,7 @@ impl WorkspaceReplica {
         self.thread_order.clear();
     }
 
-    /// Looks up a thread summary by id, preferring pending optimistic edits.
+    /// Looks up a thread summary by id, preferring a pending optimistic edit.
     #[must_use]
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.edits
@@ -264,6 +320,27 @@ impl WorkspaceReplica {
             .get(&id)
             .map(|edit| &edit.value)
             .or_else(|| self.threads.get(&id))
+    }
+
+    /// Holds `summary` over the server value until its edit is acknowledged
+    /// and the matching workspace revision arrives.
+    pub fn hold_thread_edit(&mut self, ticket: Ticket, summary: ThreadSummary) {
+        self.edits.hold(ticket, summary);
+    }
+
+    /// Records that the server accepted edit `ticket` at revision `rev`.
+    pub fn acknowledge_thread_edit(&mut self, ticket: Ticket, rev: u64) {
+        self.edits.acknowledge(ticket, rev, self.rev);
+    }
+
+    /// Drops edit `ticket` after a failed request.
+    pub fn finish_thread_edit(&mut self, ticket: Ticket) {
+        self.edits.finish(ticket);
+    }
+
+    /// Drops every optimistic edit after a disconnect.
+    pub fn clear_thread_edits(&mut self) {
+        self.edits.clear();
     }
 
     /// Mutable lookup for a stored thread summary by id.
@@ -491,13 +568,19 @@ mod tests {
         replica.apply_change(WorkspaceChange::ProjectUpsert {
             project: Box::new(project("/a", "Alpha")),
         });
-        let names: Vec<&str> = replica.projects().map(|p| p.name.as_str()).collect();
+        let names: Vec<&str> = replica
+            .projects()
+            .map(|project| project.name.as_str())
+            .collect();
         assert_eq!(names, ["Alpha", "Beta"]);
 
         replica.apply_change(WorkspaceChange::ThreadUpsert {
             thread: Box::new(thread(2, "Second")),
         });
-        let titles: Vec<&str> = replica.threads().map(|t| t.title.as_str()).collect();
+        let titles: Vec<&str> = replica
+            .threads()
+            .map(|thread| thread.title.as_str())
+            .collect();
         assert_eq!(titles, ["Second", "First"]);
 
         replica.apply_change(WorkspaceChange::ThreadRemoved {

@@ -15,8 +15,10 @@ use viz_protocol::{
     rpc::ErrorCode,
 };
 
-use super::{DraftAttachment, stage_prompt_attachments};
-use crate::{Client, Error};
+use crate::{
+    Client, Error,
+    draft::{DraftAttachment, stage_prompt_attachments},
+};
 
 /// Which composer target initiated an asynchronous attachment read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,7 +111,14 @@ impl Submission {
                 ..
             } => SubmissionOutcome::Rejected(crate::report(&error)),
             Error::Closed(_) => SubmissionOutcome::Unknown,
-            error => {
+            Error::Connect { .. }
+            | Error::Ssh { .. }
+            | Error::Rpc { .. }
+            | Error::Encode { .. }
+            | Error::Decode { .. }
+            | Error::WriteContent(_)
+            | Error::Environment { .. }
+            | Error::Protocol { .. } => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     "submission outcome unknown"
@@ -152,9 +161,9 @@ pub fn fingerprint(environment: &str, params: &impl serde::Serialize) -> [u8; 32
 struct SubmissionHash(Sha256);
 
 impl io::Write for SubmissionHash {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use clap_complete::ArgValueCandidates;
 use serde::Serialize;
 use viz_client::{
-    Driver,
+    Client, HydrateThreadState,
     protocol::{
         AnswerChild, AnswerRequest, CancelChild, ChildThread, DelegateThread, EntryAnchor,
         EntryData, FormValue, HarnessRequestId, IdempotencyKey, ListChildren, ListEntries,
@@ -219,9 +219,14 @@ fn parse_field(text: &str) -> Result<(String, String), String> {
 }
 
 /// `viz agent …`
-pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Result<()> {
+pub async fn agent(
+    client: &Client,
+    environment: &str,
+    command: AgentCommand,
+    out: Output,
+) -> Result<()> {
     match command {
-        AgentCommand::Spawn(spawn) => self::spawn(client, spawn, out).await,
+        AgentCommand::Spawn(spawn) => self::spawn(client, environment, spawn, out).await,
         AgentCommand::List(parent) => {
             let tasks = client
                 .request(&ListChildren {
@@ -251,7 +256,7 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Resul
                         "{}  {status:<9}  {}{}",
                         task.id,
                         task.title,
-                        environment_note(client, task)
+                        environment_note(environment, task)
                     )?;
                 }
                 Ok(())
@@ -310,7 +315,7 @@ pub async fn agent(client: &Driver, command: AgentCommand, out: Output) -> Resul
     }
 }
 
-async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> Result<()> {
+async fn spawn(client: &Client, server_environment: &str, spawn: Spawn, out: Output) -> Result<()> {
     let parent = spawn.parent.parent.ok_or(Error::NoParent)?;
     let (thread, environment) = match spawn.to {
         Some(id) => {
@@ -353,7 +358,7 @@ async fn spawn(client: &Driver, spawn: Spawn, out: Output) -> Result<()> {
                 w,
                 "started: {}{}. `viz agent wait {}` waits for its result.",
                 task.title,
-                environment_note(client, &task),
+                environment_note(server_environment, &task),
                 task.id
             )
         }
@@ -369,7 +374,7 @@ struct Shown<'a> {
 }
 
 /// `viz thread …`
-pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> Result<()> {
+pub async fn thread(client: &Client, command: ThreadCommand, out: Output) -> Result<()> {
     match command {
         ThreadCommand::List {
             archived,
@@ -440,9 +445,9 @@ pub async fn thread(client: &Driver, command: ThreadCommand, out: Output) -> Res
     }
 }
 
-async fn show_thread(client: &Driver, thread: ThreadId, out: Output) -> Result<()> {
+async fn show_thread(client: &Client, thread: ThreadId, out: Output) -> Result<()> {
     let mut state = client.request(&ReadThreadState { thread }).await?.state;
-    client.hydrate_thread_state(thread, &mut state).await?;
+    state.hydrate_thread_state(client, thread).await?;
     for request in &mut state.requests {
         hydrate_question(client, request).await?;
     }
@@ -477,7 +482,7 @@ async fn show_thread(client: &Driver, thread: ThreadId, out: Output) -> Result<(
 }
 
 async fn list_threads(
-    client: &Driver,
+    client: &Client,
     archived: bool,
     project: Option<String>,
     limit: usize,
@@ -514,7 +519,7 @@ async fn list_threads(
 }
 
 /// `viz harness list`, `viz env list`, `viz project list`.
-pub async fn list(client: &Driver, what: ListWhat, out: Output) -> Result<()> {
+pub async fn list(client: &Client, what: ListWhat, out: Output) -> Result<()> {
     match what {
         ListWhat::Harnesses => {
             let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
@@ -586,7 +591,7 @@ impl Output {
     }
 }
 
-async fn find_child(client: &Driver, id: ThreadId) -> Result<ChildThread> {
+async fn find_child(client: &Client, id: ThreadId) -> Result<ChildThread> {
     Ok(client
         .request(&ReadChild {
             thread: id,
@@ -597,7 +602,7 @@ async fn find_child(client: &Driver, id: ThreadId) -> Result<ChildThread> {
 
 /// Follows the selected run once the child's server acknowledges it.
 async fn wait_child(
-    client: &Driver,
+    client: &Client,
     id: ThreadId,
     mut run: Option<viz_client::protocol::RunId>,
     timeout: Option<Duration>,
@@ -628,7 +633,7 @@ async fn wait_child(
 
 /// Waits for `run`, or the thread's current turn, and returns its answer.
 pub async fn wait_run(
-    client: &Driver,
+    client: &Client,
     thread: ThreadId,
     run: Option<viz_client::protocol::RunId>,
 ) -> Result<String> {
@@ -662,7 +667,7 @@ pub async fn wait_run(
 }
 
 /// The question a running task's child is waiting on, wherever it runs.
-async fn child_question(client: &Driver, task: &ChildThread) -> Result<Option<RunRequest>> {
+async fn child_question(client: &Client, task: &ChildThread) -> Result<Option<RunRequest>> {
     if !task.reachable || !task.started || task.status != RunStatus::Running {
         return Ok(None);
     }
@@ -679,9 +684,9 @@ async fn child_question(client: &Driver, task: &ChildThread) -> Result<Option<Ru
     Ok(question)
 }
 
-async fn pending_question(client: &Driver, thread: ThreadId) -> Result<Option<RunRequest>> {
+async fn pending_question(client: &Client, thread: ThreadId) -> Result<Option<RunRequest>> {
     let mut state = client.request(&ReadThreadState { thread }).await?.state;
-    client.hydrate_thread_state(thread, &mut state).await?;
+    state.hydrate_thread_state(client, thread).await?;
     let Some(mut request) = pending(&state.requests).next().cloned() else {
         return Ok(None);
     };
@@ -690,12 +695,11 @@ async fn pending_question(client: &Driver, thread: ThreadId) -> Result<Option<Ru
 }
 
 /// Replaces a projected question body with its full content-plane copy.
-async fn hydrate_question(client: &Driver, request: &mut RunRequest) -> Result<()> {
+async fn hydrate_question(client: &Client, request: &mut RunRequest) -> Result<()> {
     if request.body.inline().is_some() {
         return Ok(());
     }
-    let requests = client.requests();
-    let body = viz_client::content::request_body(&requests, request.thread, request.id).await?;
+    let body = viz_client::content::request_body(client, request.thread, request.id).await?;
     request.body = viz_client::protocol::RequestBodyView::Inline(body);
     Ok(())
 }
@@ -707,7 +711,7 @@ fn pending(requests: &[RunRequest]) -> impl Iterator<Item = &RunRequest> {
 }
 
 async fn answer_thread(
-    client: &Driver,
+    client: &Client,
     thread: ThreadId,
     args: AnswerArgs,
     out: Output,
@@ -764,12 +768,12 @@ fn build_answer(question: &RunRequest, args: AnswerArgs) -> Result<RequestAnswer
     Ok(RequestAnswer::Accept { fields: values })
 }
 
-fn is_local(client: &Driver, task: &ChildThread) -> bool {
-    client.hello().environment == task.environment
+fn is_local(environment: &str, task: &ChildThread) -> bool {
+    environment == task.environment
 }
 
-fn environment_note(client: &Driver, task: &ChildThread) -> String {
-    if is_local(client, task) {
+fn environment_note(environment: &str, task: &ChildThread) -> String {
+    if is_local(environment, task) {
         String::new()
     } else {
         format!(" (on {})", task.environment)

@@ -137,7 +137,7 @@ impl Desktop {
         }
         let mut draft = self.take_open_draft();
         let id = file.id.to_string();
-        viz_client::core::codec::remove(
+        viz_client::draft::remove(
             &mut draft,
             |target| matches!(target, PromptRef::Attachment { id: target_id, .. } if *target_id == id),
         );
@@ -407,7 +407,7 @@ impl Desktop {
     }
 
     pub(crate) fn load_prompt(&mut self, prompt: &Prompt) {
-        let mut decoded = viz_client::core::codec::decode(prompt);
+        let mut decoded = viz_client::draft::decode(prompt);
         let text = mem::take(&mut decoded.text);
         let pills = mem::take(&mut decoded.pills);
         self.model.composer.draft = decoded;
@@ -430,7 +430,7 @@ impl Desktop {
             self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
         }
         let mut submitted = self.take_open_draft();
-        let prompt = viz_client::core::codec::encode(&submitted);
+        let prompt = viz_client::draft::encode(&submitted);
         let environment = self.model.active_env_key().to_owned();
         let (target, request, fingerprint) = if let Some(thread) = self.model.selection.new_thread()
         {
@@ -542,7 +542,7 @@ impl Desktop {
                         open.state = None;
                         open.loading = true;
                         open.history = None;
-                        open.forget_revisions();
+                        open.cancel_history();
                         tx.focus("draft", false);
                         self.request_watch(thread, Some(tx));
                     }
@@ -709,7 +709,7 @@ impl Desktop {
                 if is_active {
                     inserted_active = Some(refs);
                 } else {
-                    viz_client::core::codec::append(draft, refs);
+                    viz_client::draft::append(draft, refs);
                 }
             }
         }
@@ -773,7 +773,7 @@ fn replace_draft_range(draft: &mut TextEdit, start: usize, end: usize, insertion
     }
 }
 
-fn insert_draft_refs(draft: &mut TextEdit, refs: Vec<(viz_client::core::PillRef, String)>) {
+fn insert_draft_refs(draft: &mut TextEdit, refs: Vec<(viz_client::draft::PillRef, String)>) {
     let start = draft
         .text
         .floor_char_boundary(draft.anchor.min(draft.focus).min(draft.text.len()));
@@ -818,7 +818,7 @@ fn insert_draft_pill(
 ) {
     let (start, end) = clamp_bounds(&draft.text, start, end);
     let text = viz_client::pill::editor_text(&target, label);
-    let mark = viz_client::core::PillRef::new(target).mark();
+    let mark = viz_client::draft::PillRef::new(target).mark();
     draft.undo_group(|edit| {
         edit.replace_with_pill(start..end, mark, &text);
         let focus = edit

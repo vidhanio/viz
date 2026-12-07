@@ -1,5 +1,7 @@
 //! Reusable asynchronous load/decode lifecycle state for pure model slots.
 
+use viz_client::Ticket;
+
 /// Explicit lifecycle state of an asynchronously fetched or decoded value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum AsyncSlot<T> {
@@ -7,7 +9,7 @@ pub enum AsyncSlot<T> {
     #[default]
     Idle,
     /// A request is currently in flight.
-    Loading(super::Ticket),
+    Loading(Ticket),
     /// The latest request succeeded with `T`.
     Ready(T),
     /// The latest request failed with a user-visible reason.
@@ -26,7 +28,7 @@ impl<T> AsyncSlot<T> {
 
     /// Transitions an idle or failed slot into [`Self::Loading`], returning
     /// `true` if a new request should be started.
-    pub fn begin(&mut self, ticket: super::Ticket) -> bool {
+    pub fn begin(&mut self, ticket: Ticket) -> bool {
         if matches!(self, Self::Loading(_) | Self::Ready(_)) {
             return false;
         }
@@ -34,8 +36,9 @@ impl<T> AsyncSlot<T> {
         true
     }
 
+    /// The ticket of the in-flight request, if any.
     #[must_use]
-    pub const fn ticket(&self) -> Option<super::Ticket> {
+    pub const fn ticket(&self) -> Option<Ticket> {
         if let Self::Loading(ticket) = self {
             Some(*ticket)
         } else {

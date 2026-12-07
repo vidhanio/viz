@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use viz_client::{
-    core::{DraftAction, DraftSync, DraftWrite, Ticket, codec, thread_draft},
+    Ticket,
+    draft::{DraftAction, DraftSync, DraftWrite, decode, encode, thread_draft},
     protocol::{DraftBody, DraftId, DraftLaunch, DraftTarget, Prompt, ReadDraft, ThreadId},
     time::now_ms,
 };
@@ -195,7 +196,7 @@ pub(super) fn act(app: &mut App, action: Option<DraftAction>) {
             {
                 adopt_launch(app, *launch);
             }
-            app.editor.set_draft(codec::decode(&prompt));
+            app.editor.set_draft(decode(&prompt));
             app.completion = None;
         }
         None => {}
@@ -217,7 +218,7 @@ pub(super) fn send_draft_write(app: &App, write: DraftWrite) {
         "save the draft"
     };
     app.fetch_quiet(move |client| async move {
-        let outcome = match viz_client::core::write_draft(&client, write).await {
+        let outcome = match viz_client::draft::write_draft(&client, write).await {
             Ok(revision) => DraftOutcome::Saved {
                 draft,
                 ticket,
@@ -272,7 +273,7 @@ pub(super) fn is_slash_command(app: &App) -> bool {
 }
 
 pub(super) fn draft_prompt(app: &App) -> Prompt {
-    codec::encode(&app.editor.draft())
+    encode(&app.editor.draft())
 }
 
 fn inherit<T: Clone + PartialEq>(value: &mut Option<T>, previous: &mut Option<T>, next: Option<T>) {

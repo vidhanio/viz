@@ -110,7 +110,7 @@ pub(super) fn start_new(app: &mut App, label: &str) {
     if app.thread.take().is_some() {
         app.handle.unwatch_thread();
         app.handle.unwatch_git();
-        app.watch = viz_client::core::WatchPhase::Closed;
+        app.watch = None;
     }
     app.state = None;
     app.answering = None;

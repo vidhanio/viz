@@ -5,19 +5,25 @@ use std::path::PathBuf;
 
 use viz_protocol::Location;
 
-/// Parses a `file://` URL into `(path, Option<(start_line, end_line)>)`,
-/// decoding `#L10` / `#L10-L25` / `:10` / `:10-25` line fragments.
+/// A one-based, inclusive line range `(start, end)`.
+pub type LineRange = (usize, usize);
+
+/// A parsed file link: its path and optional line range.
+pub type FileLink = (String, Option<LineRange>);
+
+/// Parses a `file://` URL into a [`FileLink`], decoding `#L10` / `#L10-L25` /
+/// `:10` / `:10-25` line fragments.
 #[must_use]
-pub fn parse_file_link(raw: &str) -> Option<(String, Option<(usize, usize)>)> {
+pub fn parse_file_link(raw: &str) -> Option<FileLink> {
     if !raw.starts_with("file://") {
         return None;
     }
     let parsed = url::Url::parse(raw).ok()?;
     let mut lines = parsed.fragment().and_then(parse_line_fragment);
-    let mut path = parsed
-        .to_file_path()
-        .ok()
-        .map_or_else(|| parsed.path().to_owned(), |p| p.display().to_string());
+    let mut path = parsed.to_file_path().ok().map_or_else(
+        || parsed.path().to_owned(),
+        |path| path.display().to_string(),
+    );
     if lines.is_none()
         && let Some((stripped, suffix_lines)) = split_colon_lines(&path)
     {
@@ -51,10 +57,10 @@ pub fn path_to_file_url(path: &str) -> Option<String> {
     url::Url::from_file_path(path).ok().map(String::from)
 }
 
-/// Converts a normalized protocol [`Location`] to a 1-based `(start, end)`
-/// line range, preserving single-line jumps when `end_line` is absent.
+/// Converts a normalized protocol [`Location`] to a 1-based [`LineRange`],
+/// preserving single-line jumps when `end_line` is absent.
 #[must_use]
-pub fn line_range(location: Location) -> Option<(usize, usize)> {
+pub fn line_range(location: Location) -> Option<LineRange> {
     let start = usize::try_from(location.line?).ok().filter(|&n| n > 0)?;
     let end = location
         .end_line
@@ -63,24 +69,30 @@ pub fn line_range(location: Location) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-fn parse_line_fragment(fragment: &str) -> Option<(usize, usize)> {
+fn parse_line_fragment(fragment: &str) -> Option<LineRange> {
     let trimmed = fragment.trim().trim_start_matches(['L', 'l']);
-    if let Some((a, b)) = trimmed.split_once('-') {
-        let start = a.trim_start_matches(['L', 'l']).parse::<usize>().ok()?;
-        let end = b.trim_start_matches(['L', 'l']).parse::<usize>().ok()?;
+    if let Some((start_text, end_text)) = trimmed.split_once('-') {
+        let start = start_text
+            .trim_start_matches(['L', 'l'])
+            .parse::<usize>()
+            .ok()?;
+        let end = end_text
+            .trim_start_matches(['L', 'l'])
+            .parse::<usize>()
+            .ok()?;
         return (start > 0).then_some((start, end.max(start)));
     }
     let start = trimmed.split(':').next()?.parse::<usize>().ok()?;
     (start > 0).then_some((start, start))
 }
 
-fn split_colon_lines(path: &str) -> Option<(&str, (usize, usize))> {
+fn split_colon_lines(path: &str) -> Option<(&str, LineRange)> {
     let (prefix, tail) = path.rsplit_once(':')?;
     if prefix.is_empty() || tail.is_empty() {
         return None;
     }
-    if let Some((a, b)) = tail.split_once('-')
-        && let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
+    if let Some((start_text, end_text)) = tail.split_once('-')
+        && let (Ok(start), Ok(end)) = (start_text.parse::<usize>(), end_text.parse::<usize>())
         && start > 0
     {
         return Some((prefix, (start, end.max(start))));

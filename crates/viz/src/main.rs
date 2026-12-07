@@ -258,29 +258,35 @@ fn run() -> Result<()> {
             let endpoint = endpoint(config)?;
             client_runtime()?.block_on(oneshot::status(&endpoint))
         }
-        Command::Agent { command, output } => client(config, async |client| {
-            cli::agent(client, command, output).await
+        Command::Agent { command, output } => client(config, async |connection| {
+            cli::agent(
+                &connection.client,
+                &connection.hello.environment,
+                command,
+                output,
+            )
+            .await
         }),
-        Command::Thread { command, output } => client(config, async |client| {
-            cli::thread(client, command, output).await
+        Command::Thread { command, output } => client(config, async |connection| {
+            cli::thread(&connection.client, command, output).await
         }),
         Command::Harness {
             command: ListCommand::List,
             output,
-        } => client(config, async |client| {
-            cli::list(client, cli::ListWhat::Harnesses, output).await
+        } => client(config, async |connection| {
+            cli::list(&connection.client, cli::ListWhat::Harnesses, output).await
         }),
         Command::Env {
             command: ListCommand::List,
             output,
-        } => client(config, async |client| {
-            cli::list(client, cli::ListWhat::Environments, output).await
+        } => client(config, async |connection| {
+            cli::list(&connection.client, cli::ListWhat::Environments, output).await
         }),
         Command::Project {
             command: ListCommand::List,
             output,
-        } => client(config, async |client| {
-            cli::list(client, cli::ListWhat::Projects, output).await
+        } => client(config, async |connection| {
+            cli::list(&connection.client, cli::ListWhat::Projects, output).await
         }),
     }
 }
@@ -288,14 +294,14 @@ fn run() -> Result<()> {
 /// Connects to the server and runs one command against it.
 fn client(
     config: Option<&Path>,
-    command: impl AsyncFnOnce(&viz_client::Driver) -> Result<()>,
+    command: impl AsyncFnOnce(&viz_client::Connection) -> Result<()>,
 ) -> Result<()> {
     logging("viz_client=warn");
     let endpoint = endpoint(config)?;
     autostart::ensure(config, &endpoint)?;
     client_runtime()?.block_on(async {
-        let client = viz_client::Driver::connect(&endpoint, None).await?;
-        command(&client).await
+        let connection = viz_client::Client::connect(&endpoint, None).await?;
+        command(&connection).await
     })
 }
 

@@ -129,7 +129,7 @@ impl LaunchSettings {
     ) {
         let current = self
             .launch_harness(project, harnesses)
-            .map(|h| h.id.as_str());
+            .map(|harness| harness.id.as_str());
         if current != Some(harness.as_str()) {
             self.model = None;
             self.thinking = None;
@@ -200,11 +200,9 @@ impl LaunchSettings {
         match (role, value) {
             (OptionRole::Model, OptionValue::Select(model)) => {
                 self.model = Some(model);
-                if self
-                    .thinking
-                    .as_deref()
-                    .is_some_and(|level| !self.levels(catalog).is_some_and(|l| l.has(level)))
-                {
+                if self.thinking.as_deref().is_some_and(|level| {
+                    !self.levels(catalog).is_some_and(|levels| levels.has(level))
+                }) {
                     self.thinking = None;
                 }
             }

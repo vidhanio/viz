@@ -8,7 +8,7 @@ use viz_client::protocol::{
 use crate::{
     app::Desktop,
     state::{
-        AsyncSlot, Checkouts, Ticket,
+        AsyncSlot, Checkouts,
         git::{GitState, Popup},
     },
 };
@@ -44,16 +44,14 @@ impl Desktop {
             return;
         }
         let had_watch = model.git.watch.is_some();
-        let serial = model.ticket();
         let branches_rev = model.git.branches_rev.wrapping_add(1);
         model.git = GitState {
-            generation: next.as_ref().map(|_| serial),
             watch: next,
             branches_rev,
             ..GitState::default()
         };
         if let Some((thread, _)) = &self.model.git.watch {
-            self.session().watch_git(*thread, serial);
+            self.session().watch_git(*thread);
         } else if had_watch {
             self.session().unwatch_git();
         }
@@ -199,18 +197,16 @@ impl Desktop {
 
     pub(crate) fn on_git_status(
         &mut self,
-        generation: Ticket,
         thread: ThreadId,
         status: Option<GitStatus>,
         tx: &mut Tx,
     ) {
-        if self.model.git.generation != Some(generation)
-            || self
-                .model
-                .git
-                .watch
-                .as_ref()
-                .is_none_or(|(id, _)| *id != thread)
+        if self
+            .model
+            .git
+            .watch
+            .as_ref()
+            .is_none_or(|(id, _)| *id != thread)
         {
             return;
         }

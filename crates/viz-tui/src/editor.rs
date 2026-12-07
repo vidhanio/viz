@@ -3,7 +3,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 use viz_client::{
-    core::{DraftData, DraftPill, PillRef},
+    draft::{DraftData, DraftPill, PillRef},
     protocol::PromptRef,
 };
 

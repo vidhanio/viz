@@ -171,7 +171,7 @@ impl Desktop {
                         environment,
                         PendingSubmission {
                             target: SubmissionTarget::Thread(thread),
-                            draft: viz_client::core::codec::decode(&input.prompt),
+                            draft: viz_client::draft::decode(&input.prompt),
                         },
                     );
                     if desktop.model.selection.selected() == Some(thread) {

@@ -1,27 +1,51 @@
-//! Managed background connection and watch loop for interactive clients.
+//! One owning connection task and its recovery path.
 //!
-//! [`SessionHandle`] runs [`Reconnect`] and [`Driver`] on Tokio, keeps the
-//! current live [`Client`] accessible
-//! for direct RPCs, and pushes sequenced [`SessionEvent`] updates to a caller
-//! callback (such as a GUI `AppHandle`).
+//! [`SessionHandle`] runs a single loop on Tokio. Each iteration dials the
+//! endpoint (with exponential backoff between failures), fetches a full
+//! baseline, publishes the live [`Client`], and pumps notifications until the
+//! connection ends. Any disconnect, sequence gap, notification overflow, or
+//! unrecoverable watch error abandons the connection; the next iteration
+//! re-snapshots. There is no replay, gap repair, or second reconnect path.
+//!
+//! Callers receive [`SessionEvent`]s in order on the callback they pass to
+//! [`SessionHandle::start`] or [`SessionHandle::spawn`]. The callback runs on
+//! the session task, so it must be fast; clients forward events to their own
+//! event loop.
 
-use tokio::sync::{mpsc, watch};
+use std::{future::Future, time::Duration};
 
-use crate::{
-    Client, Driver, Endpoint, Error, Reconnect,
-    core::{Change, SessionId, Ticket},
-    protocol::{
-        Environment, Harness, Hello, ListEnvironments, ListHarnesses, Snapshot, ThreadId,
-        ThreadSnapshot, WorkspaceSnapshot,
-    },
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep_until},
+};
+use viz_protocol::{
+    Delta, EntryAnchor, Environment, GitSnapshot, GitStatus, Harness, Hello, ListEntries,
+    ListEnvironments, ListHarnesses, ListQueue, ListRequests, Notification, Snapshot, StreamId,
+    ThreadChange, ThreadId, ThreadSnapshot, ThreadState, Unwatch, UnwatchGit, Watch, WatchGit,
+    WatchPage, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot, limits, rpc::ErrorCode,
 };
 
-/// Active connection handles valid for [`Self::session`].
+use crate::{Client, Connection, Endpoint, Error, Result, SessionId, workspace::WorkspaceReplica};
+
+/// Wait before the first automatic reconnect attempt.
+const INITIAL_RETRY: Duration = Duration::from_secs(3);
+
+/// Longest automatic reconnect wait.
+const MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// A session that stayed up this long starts its retry delay fresh.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// Active connection handles valid for [`LiveConnection::session`].
 #[derive(Debug, Clone)]
 pub struct LiveConnection {
+    /// Identity of this connection.
     pub session: SessionId,
+    /// The live request handle.
     pub client: Client,
+    /// Whether workspace paths on this connection are on the local filesystem.
     pub same_host: bool,
+    /// The serving environment.
     pub environment: String,
 }
 
@@ -30,49 +54,104 @@ pub struct LiveConnection {
 pub enum SessionEvent {
     /// Resolved server endpoint string (emitted once at startup).
     Endpoint(String),
-    /// A new connection completed its handshake and restored baseline watches.
+    /// A new connection completed its handshake and installed full baselines.
     Connected {
+        /// Identity of this connection.
         session: SessionId,
+        /// The server's handshake.
         hello: Hello,
+        /// Whether workspace paths are local to this machine.
         same_host: bool,
+        /// Every environment this server knows.
         environments: Vec<Environment>,
+        /// Every harness this server knows.
         harnesses: Vec<Harness>,
+        /// The full workspace baseline.
         workspace: Snapshot<WorkspaceSnapshot>,
+        /// The selected thread's baseline, when it still exists.
         thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
     },
-    /// One sequenced workspace, thread, or git change from the active session.
+    /// One sequenced workspace, thread, or checkout change.
     Change {
+        /// Identity of the connection that produced the change.
         session: SessionId,
-        /// Generation tag for thread/git watch baselines (`Ticket::default()`
-        /// for push deltas).
-        generation: Ticket,
+        /// The accepted change.
         change: Change,
     },
-    /// Switching the active thread watch failed with a non-disconnect error.
+    /// A thread watch failed with a non-disconnect error.
     WatchThreadFailed {
+        /// Identity of the connection.
         session: SessionId,
+        /// The thread that could not be watched.
         thread: ThreadId,
+        /// The watch kept until the failed one succeeded, if any.
         previous: Option<ThreadId>,
-        generation: Ticket,
+        /// Why the watch failed.
         error: Error,
     },
-    /// Switching the active git watch failed with a non-disconnect error.
+    /// A checkout watch failed with a non-disconnect error.
     WatchGitFailed {
+        /// Identity of the connection.
         session: SessionId,
+        /// The thread whose checkout could not be watched.
         thread: ThreadId,
-        generation: Ticket,
+        /// Why the watch failed.
         error: Error,
     },
-    /// Connection attempt failed or an established session dropped.
-    Disconnected { error: Error, was_connected: bool },
+    /// A connection attempt failed or an established session dropped.
+    Disconnected {
+        /// Why the connection ended.
+        error: Error,
+        /// Whether the connection had reached [`SessionEvent::Connected`].
+        was_connected: bool,
+    },
     /// Configuration or runtime startup error before dialing.
     Fatal(String),
 }
 
+/// Accepted state changes emitted by the session loop.
+#[derive(Debug)]
+pub enum Change {
+    /// A full workspace replacement.
+    WorkspaceSnapshot(Snapshot<WorkspaceSnapshot>),
+    /// Sequenced workspace changes.
+    Workspace {
+        /// The workspace revision after these changes.
+        seq: u64,
+        /// The ordered changes.
+        changes: Vec<WorkspaceChange>,
+    },
+    /// A full replacement for the watched thread.
+    ThreadSnapshot {
+        /// The watched thread.
+        thread: ThreadId,
+        /// Its full view and runtime state.
+        state: Box<ThreadSnapshot>,
+    },
+    /// One change to the watched thread.
+    Thread {
+        /// The watched thread.
+        thread: ThreadId,
+        /// The change.
+        change: ThreadChange,
+    },
+    /// A checkout status change for the watched thread.
+    Git {
+        /// The watched thread.
+        thread: ThreadId,
+        /// The checkout status, or `None` when it could not be read.
+        status: Option<GitStatus>,
+    },
+    /// The server's harness list changed.
+    Harnesses,
+}
+
+/// Instructions from a [`SessionHandle`] to its connection task.
+#[derive(Debug)]
 enum Control {
-    WatchThread(ThreadId, Ticket),
+    WatchThread(ThreadId),
     UnwatchThread,
-    WatchGit(ThreadId, Ticket),
+    WatchGit(ThreadId),
     UnwatchGit,
     SwitchEnvironment {
         environment: String,
@@ -81,7 +160,7 @@ enum Control {
     Reconnect,
 }
 
-/// Handle to a background [`Driver`] + [`Reconnect`] loop.
+/// Handle to the background connection task.
 #[derive(Clone)]
 pub struct SessionHandle {
     /// The loop this handle drives; `None` when detached.
@@ -111,45 +190,48 @@ impl Default for SessionHandle {
     }
 }
 
-/// What a session loop needs from the handle that starts it.
-struct LoopEnds {
-    control: mpsc::UnboundedReceiver<Control>,
-    live: watch::Sender<Option<LiveConnection>>,
-}
-
 impl SessionHandle {
-    /// Inert handle with no background thread, for headless scenes and tests.
+    /// A handle with no loop, for headless models and detached previews.
     #[must_use]
     pub fn detached() -> Self {
+        let (_, live) = watch::channel(None);
         Self {
             attached: None,
-            live: watch::channel(None).1,
+            live,
         }
     }
 
-    /// Drives a session on the caller's Tokio runtime.
+    /// Starts a session loop on the current Tokio runtime.
     ///
     /// # Panics
-    /// Panics when called outside a Tokio runtime.
+    ///
+    /// Panics outside a Tokio runtime.
     #[must_use]
     pub fn start(
-        endpoint: Endpoint,
+        endpoint: Result<Endpoint>,
         selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> Self {
-        let (handle, ends) = Self::attach(tokio::runtime::Handle::current());
-        tokio::spawn(async move {
-            run_loop(Ok(endpoint), ends, None, selected, &on_event).await;
-        });
+        let runtime = tokio::runtime::Handle::current();
+        let (handle, wiring) = Self::attach(runtime.clone());
+        let session = Session::new(
+            wiring,
+            Init {
+                on_event: Box::new(on_event),
+                endpoint: endpoint.map_err(|error| crate::report(&error)),
+                selected,
+                first: None,
+            },
+        );
+        runtime.spawn(session.run());
         handle
     }
 
-    /// Starts a background thread with its own Tokio runtime driving
-    /// `endpoint`.
+    /// Starts a session loop on a dedicated thread and runtime.
     ///
-    /// The returned receiver fires once the first connection attempt completes
-    /// (whether connected or failed), which headless tooling uses to wait for
-    /// initial state.
+    /// The returned receiver yields once after the first connection attempt
+    /// resolves. Dropping it does not stop the loop.
+    #[must_use]
     pub fn spawn(
         endpoint: std::result::Result<Endpoint, String>,
         selected: Option<ThreadId>,
@@ -169,46 +251,57 @@ impl SessionHandle {
                 on_event(SessionEvent::Fatal(format!(
                     "Couldn’t start the connection thread: {error}"
                 )));
-                let _ = first_tx.send(());
+                if let Err(error) = first_tx.send(()) {
+                    tracing::debug!(%error, "the session startup waiter was dropped");
+                }
                 return (Self::detached(), first_rx);
             }
         };
-        let (handle, ends) = Self::attach(runtime.handle().clone());
-        std::thread::spawn(move || {
-            runtime.block_on(run_loop(
+        let (handle, wiring) = Self::attach(runtime.handle().clone());
+        let session = Session::new(
+            wiring,
+            Init {
+                on_event: Box::new(on_event),
                 endpoint,
-                ends,
-                Some(first_tx),
                 selected,
-                &on_event,
-            ));
-        });
+                first: Some(first_tx),
+            },
+        );
+        if let Err(error) = std::thread::Builder::new()
+            .name(format!("viz-client-{}", std::process::id()))
+            .spawn(move || runtime.block_on(session.run()))
+        {
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "could not start the connection thread"
+            );
+            return (Self::detached(), first_rx);
+        }
         (handle, first_rx)
     }
 
-    fn attach(runtime: tokio::runtime::Handle) -> (Self, LoopEnds) {
-        let (control, control_rx) = mpsc::unbounded_channel();
-        let (live, watched) = watch::channel(None);
-        let handle = Self {
-            attached: Some(Attached { control, runtime }),
-            live: watched,
-        };
+    fn attach(runtime: tokio::runtime::Handle) -> (Self, Wiring) {
+        let (control, receiver) = mpsc::unbounded_channel();
+        let (live, receiver_live) = watch::channel(None);
         (
-            handle,
-            LoopEnds {
-                control: control_rx,
+            Self {
+                attached: Some(Attached { control, runtime }),
+                live: receiver_live,
+            },
+            Wiring {
+                control: receiver,
                 live,
             },
         )
     }
 
-    /// Returns the currently active connection handles, if connected.
+    /// The connection this loop currently has up.
     #[must_use]
     pub fn live(&self) -> Option<LiveConnection> {
         self.live.borrow().clone()
     }
 
-    /// Returns a handle to the background Tokio runtime, if started.
+    /// The runtime the connection task runs on.
     #[must_use]
     pub fn runtime(&self) -> Option<tokio::runtime::Handle> {
         self.attached
@@ -216,29 +309,28 @@ impl SessionHandle {
             .map(|attached| attached.runtime.clone())
     }
 
-    /// Watches `thread` on the active (or next) session, tagging the baseline
-    /// with `generation`.
-    pub fn watch_thread(&self, thread: ThreadId, generation: Ticket) {
-        self.send(Control::WatchThread(thread, generation));
+    /// Watches `thread`, replacing the previous watch after the new baseline
+    /// arrives.
+    pub fn watch_thread(&self, thread: ThreadId) {
+        self.send(Control::WatchThread(thread));
     }
 
-    /// Releases the active thread watch.
+    /// Stops watching the selected thread.
     pub fn unwatch_thread(&self) {
         self.send(Control::UnwatchThread);
     }
 
-    /// Watches Git status for `thread` on the active session, tagging the
-    /// baseline with `generation`.
-    pub fn watch_git(&self, thread: ThreadId, generation: Ticket) {
-        self.send(Control::WatchGit(thread, generation));
+    /// Watches the checkout of `thread`.
+    pub fn watch_git(&self, thread: ThreadId) {
+        self.send(Control::WatchGit(thread));
     }
 
-    /// Releases the active Git watch.
+    /// Stops watching the selected checkout.
     pub fn unwatch_git(&self) {
         self.send(Control::UnwatchGit);
     }
 
-    /// Reconnects against `environment`, optionally watching `thread` once up.
+    /// Switches environments and optionally selects a thread there.
     pub fn switch_environment(&self, environment: String, thread: Option<ThreadId>) {
         self.send(Control::SwitchEnvironment {
             environment,
@@ -246,377 +338,1058 @@ impl SessionHandle {
         });
     }
 
-    /// Triggers an immediate reconnect attempt instead of waiting for backoff.
+    /// Reconnects now instead of waiting out the retry delay.
     pub fn reconnect(&self) {
         self.send(Control::Reconnect);
     }
 
     fn send(&self, control: Control) {
-        if let Some(attached) = &self.attached {
-            let _ = attached.control.send(control);
+        let Some(attached) = &self.attached else {
+            return;
+        };
+        if let Err(error) = attached.control.send(control) {
+            tracing::debug!(%error, "the session loop has stopped");
         }
     }
 }
 
-fn set_live(slot: &watch::Sender<Option<LiveConnection>>, value: Option<LiveConnection>) {
-    slot.send_replace(value);
+/// The receiver and publisher a session loop owns.
+struct Wiring {
+    control: mpsc::UnboundedReceiver<Control>,
+    live: watch::Sender<Option<LiveConnection>>,
 }
 
-fn signal(first: &mut Option<std::sync::mpsc::Sender<()>>) {
-    if let Some(tx) = first.take() {
-        let _ = tx.send(());
-    }
+/// What starts a session loop.
+struct Init {
+    on_event: Box<dyn Fn(SessionEvent) + Send + Sync>,
+    endpoint: std::result::Result<Endpoint, String>,
+    selected: Option<ThreadId>,
+    first: Option<std::sync::mpsc::Sender<()>>,
 }
 
+/// Everything one connection loop owns.
+struct Session {
+    control: mpsc::UnboundedReceiver<Control>,
+    live: watch::Sender<Option<LiveConnection>>,
+    on_event: Box<dyn Fn(SessionEvent) + Send + Sync>,
+    first: Option<std::sync::mpsc::Sender<()>>,
+    endpoint: std::result::Result<Endpoint, String>,
+    environment: Option<String>,
+    selected: Option<ThreadId>,
+    git: Option<ThreadId>,
+    identity: SessionId,
+    stream: u64,
+    retry: Duration,
+}
+
+/// Which loop owns the request handle, or why it ended.
 enum Ended {
+    /// The handle was dropped.
     Quit,
-    SetupFailed(Error),
-    Lost(Error),
+    /// The user chose another environment.
     SwitchEnvironment {
         environment: String,
         thread: Option<ThreadId>,
     },
+    /// The user asked to reconnect now.
+    Reconnect,
+    /// The connection is unusable and should be re-snapshotted.
+    Lost(Error),
+    /// The baseline could not be installed.
+    SetupFailed(Error),
 }
 
-async fn run_loop(
-    endpoint: std::result::Result<Endpoint, String>,
-    LoopEnds {
-        control: mut rx,
-        live,
-    }: LoopEnds,
-    mut first: Option<std::sync::mpsc::Sender<()>>,
-    mut selected: Option<ThreadId>,
-    on_event: &(dyn Fn(SessionEvent) + Send + Sync),
-) {
-    let endpoint = match endpoint {
-        Ok(endpoint) => endpoint,
-        Err(detail) => {
-            on_event(SessionEvent::Fatal(detail));
-            signal(&mut first);
-            while rx.recv().await.is_some() {}
-            return;
+/// Cursors for one live connection.
+struct LiveState {
+    session: SessionId,
+    workspace_stream: StreamId,
+    workspace_seq: u64,
+    thread: Option<WatchedThread>,
+    git: Option<WatchedGit>,
+}
+
+#[derive(Clone, Copy)]
+struct WatchedThread {
+    thread: ThreadId,
+    stream: StreamId,
+    seq: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WatchedGit {
+    thread: ThreadId,
+    stream: StreamId,
+    seq: u64,
+}
+
+/// One thread delta's position in the watch cursor.
+#[derive(Clone, Copy)]
+struct ThreadDelta {
+    thread: ThreadId,
+    applied: u64,
+    base: u64,
+    seq: u64,
+}
+
+/// Everything a fresh connection starts with, before it becomes live.
+struct Established {
+    environments: Vec<Environment>,
+    harnesses: Vec<Harness>,
+    workspace: Snapshot<WorkspaceSnapshot>,
+    thread: Option<(ThreadId, Baseline<ThreadSnapshot>)>,
+    state: LiveState,
+}
+
+/// One thread baseline with the stream allocated for it.
+struct Baseline<T> {
+    stream: StreamId,
+    seq: u64,
+    state: T,
+}
+
+impl Session {
+    fn new(wiring: Wiring, init: Init) -> Self {
+        Self {
+            control: wiring.control,
+            live: wiring.live,
+            on_event: init.on_event,
+            first: init.first,
+            endpoint: init.endpoint,
+            environment: None,
+            selected: init.selected,
+            git: None,
+            identity: SessionId(0),
+            stream: 1,
+            retry: INITIAL_RETRY,
         }
-    };
-    on_event(SessionEvent::Endpoint(endpoint.to_string()));
+    }
 
-    let mut next_id = 0_u64;
-    let mut reconnect = Reconnect::new(endpoint);
-    let mut recovery = crate::core::Recovery::default();
-
-    loop {
-        let Some(dialed) = dial(&mut reconnect, &mut rx, &mut selected).await else {
-            return;
+    async fn run(mut self) {
+        let endpoint = match &self.endpoint {
+            Ok(endpoint) => endpoint.clone(),
+            Err(detail) => {
+                self.emit(SessionEvent::Fatal(detail.clone()));
+                self.signal();
+                return;
+            }
         };
-        let (error, was_connected) = match dialed {
-            Ok(mut driver) => {
-                driver.restore_recovery(std::mem::take(&mut recovery));
-                next_id = next_id.wrapping_add(1).max(1);
-                let session_id = SessionId(next_id);
-                let ended = drive_session(
-                    session_id,
-                    &mut driver,
-                    &mut rx,
-                    &live,
-                    &mut selected,
-                    &mut first,
-                    on_event,
-                )
-                .await;
-                recovery = driver.take_recovery();
-                match ended {
-                    Ended::Quit => {
-                        set_live(&live, None);
-                        return;
+        self.emit(SessionEvent::Endpoint(endpoint.to_string()));
+
+        let mut retry_at = Some(Instant::now());
+        loop {
+            if !self.wait_for_retry(&mut retry_at).await {
+                return;
+            }
+            let connection = match Client::connect(&endpoint, self.environment.as_deref()).await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    let permanent = error.is_permanent();
+                    self.failed(error, false);
+                    self.signal();
+                    retry_at = (!permanent).then(|| self.schedule_retry());
+                    continue;
+                }
+            };
+            let connected_at = Instant::now();
+            let ended = self.drive(connection).await;
+            self.signal();
+            match ended {
+                Ended::Quit => return,
+                Ended::SwitchEnvironment {
+                    environment,
+                    thread,
+                } => {
+                    self.environment = Some(environment);
+                    self.selected = thread;
+                    self.git = None;
+                    self.retry = INITIAL_RETRY;
+                    retry_at = Some(Instant::now());
+                }
+                Ended::Reconnect => {
+                    self.retry = INITIAL_RETRY;
+                    retry_at = Some(Instant::now());
+                }
+                Ended::Lost(error) => {
+                    self.failed(error, true);
+                    if connected_at.elapsed() >= STABLE_AFTER {
+                        self.retry = INITIAL_RETRY;
                     }
-                    Ended::SwitchEnvironment {
-                        environment,
-                        thread,
-                    } => {
-                        set_live(&live, None);
-                        recovery = crate::core::Recovery::default();
-                        reconnect.select_environment(environment);
-                        selected = thread;
-                        continue;
-                    }
-                    Ended::SetupFailed(error) => {
-                        set_live(&live, None);
-                        reconnect.failed(&error);
-                        (error, false)
-                    }
-                    Ended::Lost(error) => {
-                        set_live(&live, None);
-                        reconnect.lost(&error);
-                        (error, true)
+                    retry_at = Some(self.schedule_retry());
+                }
+                Ended::SetupFailed(error) => {
+                    let permanent = error.is_permanent();
+                    self.failed(error, false);
+                    retry_at = (!permanent).then(|| self.schedule_retry());
+                }
+            }
+        }
+    }
+
+    /// Waits for the next retry deadline, or forever for a user action when
+    /// the last failure was permanent.
+    ///
+    /// Returns `false` when the handle was dropped.
+    async fn wait_for_retry(&mut self, retry_at: &mut Option<Instant>) -> bool {
+        if let Some(deadline) = *retry_at {
+            loop {
+                tokio::select! {
+                    () = sleep_until(deadline) => return true,
+                    control = self.control.recv() => {
+                        let Some(control) = control else {
+                            return false;
+                        };
+                        if self.idle_control(control) {
+                            *retry_at = None;
+                            return true;
+                        }
                     }
                 }
             }
+        }
+        while let Some(control) = self.control.recv().await {
+            if self.idle_control(control) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Applies a control received while no connection is live. Returns
+    /// whether it should trigger a dial now.
+    fn idle_control(&mut self, control: Control) -> bool {
+        match control {
+            Control::WatchThread(thread) => {
+                self.selected = Some(thread);
+                false
+            }
+            Control::UnwatchThread => {
+                self.selected = None;
+                false
+            }
+            Control::WatchGit(thread) => {
+                self.git = Some(thread);
+                false
+            }
+            Control::UnwatchGit => {
+                self.git = None;
+                false
+            }
+            Control::SwitchEnvironment {
+                environment,
+                thread,
+            } => {
+                self.environment = Some(environment);
+                self.selected = thread;
+                self.git = None;
+                self.retry = INITIAL_RETRY;
+                true
+            }
+            Control::Reconnect => {
+                self.retry = INITIAL_RETRY;
+                true
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self) -> Instant {
+        let deadline = Instant::now() + self.retry;
+        self.retry = self.retry.saturating_mul(2).min(MAX_RETRY);
+        deadline
+    }
+
+    /// Runs one connection from handshake to loss.
+    async fn drive(&mut self, connection: Connection) -> Ended {
+        let client = connection.client.clone();
+        let established = match self.establish(&client).await {
+            Ok(established) => established,
             Err(error) => {
-                reconnect.failed(&error);
-                (error, false)
+                client.close();
+                return Ended::SetupFailed(error);
             }
         };
+        self.identity = SessionId(self.identity.0.wrapping_add(1).max(1));
+        let Established {
+            environments,
+            harnesses,
+            workspace,
+            thread,
+            state,
+        } = established;
+        let mut state = LiveState {
+            session: self.identity,
+            ..state
+        };
+        let live = LiveConnection {
+            session: state.session,
+            client: client.clone(),
+            same_host: connection.same_host,
+            environment: connection.hello.environment.clone(),
+        };
+        self.publish(Some(live));
+        self.emit(SessionEvent::Connected {
+            session: state.session,
+            hello: connection.hello.clone(),
+            same_host: connection.same_host,
+            environments,
+            harnesses,
+            workspace,
+            thread: thread.map(|(thread, baseline)| (thread, Box::new(baseline.state))),
+        });
 
-        on_event(SessionEvent::Disconnected {
+        let mut notifications = connection.notifications;
+        let mut result = if let Some(thread) = self.git {
+            self.start_git(&client, &mut state, thread).await
+        } else {
+            Ok(())
+        };
+        if result.is_ok() {
+            result = self.pump(&client, &mut state, &mut notifications).await;
+        }
+        client.close();
+        self.publish(None);
+        match result {
+            Ok(()) => Ended::Quit,
+            Err(ended) => ended,
+        }
+    }
+
+    /// Fetches the environment, harness, workspace, and selected-thread
+    /// baselines for a new connection.
+    async fn establish(&mut self, client: &Client) -> Result<Established> {
+        let (harness_list, environment_list) = tokio::try_join!(
+            client.request(&ListHarnesses {}),
+            client.request(&ListEnvironments {}),
+        )?;
+        let harnesses = harness_list.harnesses;
+        let environments = environment_list.environments;
+        let workspace = workspace_baseline(client).await?;
+        let thread = match self.selected {
+            Some(thread) => match self.watch_thread_baseline(client, thread).await {
+                Ok(baseline) => Some((thread, baseline)),
+                Err(error) if is_missing(&error) => {
+                    self.selected = None;
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let state = LiveState {
+            session: SessionId(0),
+            workspace_stream: workspace.stream,
+            workspace_seq: workspace.seq,
+            thread: thread.as_ref().map(|(thread, baseline)| WatchedThread {
+                thread: *thread,
+                stream: baseline.stream,
+                seq: baseline.seq,
+            }),
+            git: None,
+        };
+        Ok(Established {
+            environments,
+            harnesses,
+            workspace,
+            thread,
+            state,
+        })
+    }
+
+    /// Requests and hydrates one thread baseline.
+    async fn watch_thread_baseline(
+        &mut self,
+        client: &Client,
+        thread: ThreadId,
+    ) -> Result<Baseline<ThreadSnapshot>> {
+        let stream = self.next_stream();
+        match client
+            .request(&Watch {
+                thread,
+                stream,
+                since: None,
+            })
+            .await?
+        {
+            WatchPage::Baseline {
+                cursor,
+                state,
+                more: false,
+            } => {
+                let mut state = state;
+                state.state.hydrate_thread_state(client, thread).await?;
+                hydrate_history(client, thread, &mut state).await?;
+                Ok(Baseline {
+                    stream,
+                    seq: cursor.seq,
+                    state,
+                })
+            }
+            WatchPage::Baseline { more: true, .. } => Err(Error::Closed(
+                "the server returned a partial thread baseline".into(),
+            )),
+            WatchPage::Replay { .. } | WatchPage::Reset => Err(Error::Closed(
+                "the server did not return a thread baseline".into(),
+            )),
+        }
+    }
+
+    async fn start_git(
+        &mut self,
+        client: &Client,
+        state: &mut LiveState,
+        thread: ThreadId,
+    ) -> std::result::Result<(), Ended> {
+        match client
+            .request(&WatchGit {
+                stream: self.next_stream(),
+                thread,
+            })
+            .await
+        {
+            Ok(snapshot) => {
+                self.apply_git(state, thread, snapshot);
+                Ok(())
+            }
+            Err(error) if is_missing(&error) => {
+                self.git = None;
+                self.emit(SessionEvent::WatchGitFailed {
+                    session: state.session,
+                    thread,
+                    error,
+                });
+                Ok(())
+            }
+            Err(error) => Err(Ended::Lost(error)),
+        }
+    }
+
+    fn apply_git(&self, state: &mut LiveState, thread: ThreadId, snapshot: GitSnapshot) {
+        state.git = Some(WatchedGit {
+            thread,
+            stream: snapshot.stream,
+            seq: snapshot.seq,
+        });
+        self.emit(SessionEvent::Change {
+            session: state.session,
+            change: Change::Git {
+                thread,
+                status: snapshot.state,
+            },
+        });
+    }
+
+    /// Pumps notifications and controls until the connection ends.
+    async fn pump(
+        &mut self,
+        client: &Client,
+        state: &mut LiveState,
+        notifications: &mut viz_rpc::Notifications,
+    ) -> std::result::Result<(), Ended> {
+        loop {
+            tokio::select! {
+                notification = notifications.recv() => {
+                    let Some(notification) = notification else {
+                        let reason = client
+                            .close_reason()
+                            .unwrap_or_else(|| "the notification stream ended".into());
+                        return Err(Ended::Lost(Error::Closed(reason)));
+                    };
+                    self.notification(client, state, notification).await?;
+                }
+                control = self.control.recv() => {
+                    let Some(control) = control else {
+                        return Ok(());
+                    };
+                    self.control(client, state, control).await?;
+                }
+            }
+        }
+    }
+
+    async fn notification(
+        &self,
+        client: &Client,
+        state: &mut LiveState,
+        notification: Notification,
+    ) -> std::result::Result<(), Ended> {
+        match notification {
+            Notification::WorkspaceDelta(delta) => {
+                self.workspace_delta(state, delta)?;
+            }
+            Notification::ThreadDelta(delta) => {
+                self.thread_delta(client, state, delta).await?;
+            }
+            Notification::GitDelta(delta) => {
+                self.git_delta(state, delta)?;
+            }
+            Notification::HarnessesChanged(_) => {
+                self.emit(SessionEvent::Change {
+                    session: state.session,
+                    change: Change::Harnesses,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn workspace_delta(
+        &self,
+        state: &mut LiveState,
+        delta: Delta<Vec<WorkspaceChange>>,
+    ) -> std::result::Result<(), Ended> {
+        if delta.stream != state.workspace_stream {
+            return Ok(());
+        }
+        if delta.base != state.workspace_seq || delta.seq <= state.workspace_seq {
+            return Err(Ended::Lost(Error::Closed(
+                "the workspace watch lost its place".into(),
+            )));
+        }
+        state.workspace_seq = delta.seq;
+        if !delta.change.is_empty() {
+            self.emit(SessionEvent::Change {
+                session: state.session,
+                change: Change::Workspace {
+                    seq: delta.seq,
+                    changes: delta.change,
+                },
+            });
+        }
+        Ok(())
+    }
+
+    async fn thread_delta(
+        &self,
+        client: &Client,
+        state: &mut LiveState,
+        delta: Delta<ThreadChange>,
+    ) -> std::result::Result<(), Ended> {
+        let Some(watched) = state.thread else {
+            return Ok(());
+        };
+        if delta.stream != watched.stream {
+            return Ok(());
+        }
+        let position = ThreadDelta {
+            thread: watched.thread,
+            applied: watched.seq,
+            base: delta.base,
+            seq: delta.seq,
+        };
+        match delta.change {
+            ThreadChange::Live(update) => {
+                self.thread_live(state, position, update);
+                Ok(())
+            }
+            ThreadChange::Cursor => {
+                if !follows(position.base, position.seq, position.applied) {
+                    return Err(Ended::Lost(Error::Closed(
+                        "the thread watch lost its place".into(),
+                    )));
+                }
+                if let Some(current) = &mut state.thread {
+                    current.seq = position.seq;
+                }
+                Ok(())
+            }
+            ThreadChange::Reset => Err(Ended::Lost(Error::Closed(
+                "the thread watch was reset".into(),
+            ))),
+            ThreadChange::State(value) => self.thread_state(client, state, position, value).await,
+            ThreadChange::Upsert(change) => self.thread_upsert(state, position, change),
+        }
+    }
+
+    fn thread_live(
+        &self,
+        state: &LiveState,
+        position: ThreadDelta,
+        update: viz_protocol::LiveDelta,
+    ) {
+        // Live deltas reuse the baseline sequence instead of advancing it.
+        if position.seq != position.applied {
+            return;
+        }
+        self.emit(SessionEvent::Change {
+            session: state.session,
+            change: Change::Thread {
+                thread: position.thread,
+                change: ThreadChange::Live(update),
+            },
+        });
+    }
+
+    async fn thread_state(
+        &self,
+        client: &Client,
+        state: &mut LiveState,
+        position: ThreadDelta,
+        mut value: Box<ThreadState>,
+    ) -> std::result::Result<(), Ended> {
+        if !follows(position.base, position.seq, position.applied) {
+            return Err(Ended::Lost(Error::Closed(
+                "the thread watch lost its place".into(),
+            )));
+        }
+        match value.hydrate_thread_state(client, position.thread).await {
+            Ok(()) => {
+                if let Some(current) = &mut state.thread {
+                    current.seq = position.seq;
+                }
+                self.emit(SessionEvent::Change {
+                    session: state.session,
+                    change: Change::Thread {
+                        thread: position.thread,
+                        change: ThreadChange::State(value),
+                    },
+                });
+                Ok(())
+            }
+            // The thread was deleted between the change and its hydration;
+            // the workspace watch reports the removal.
+            Err(error) if is_missing(&error) => {
+                if let Some(current) = &mut state.thread {
+                    current.seq = position.seq;
+                }
+                Ok(())
+            }
+            Err(error) => Err(Ended::Lost(error)),
+        }
+    }
+
+    fn thread_upsert(
+        &self,
+        state: &mut LiveState,
+        position: ThreadDelta,
+        change: Vec<viz_protocol::Entry>,
+    ) -> std::result::Result<(), Ended> {
+        if !follows(position.base, position.seq, position.applied) {
+            return Err(Ended::Lost(Error::Closed(
+                "the thread watch lost its place".into(),
+            )));
+        }
+        if let Some(current) = &mut state.thread {
+            current.seq = position.seq;
+        }
+        self.emit(SessionEvent::Change {
+            session: state.session,
+            change: Change::Thread {
+                thread: position.thread,
+                change: ThreadChange::Upsert(change),
+            },
+        });
+        Ok(())
+    }
+
+    fn git_delta(
+        &self,
+        state: &mut LiveState,
+        delta: Delta<Option<GitStatus>>,
+    ) -> std::result::Result<(), Ended> {
+        let Some(watched) = state.git else {
+            return Ok(());
+        };
+        if delta.stream != watched.stream {
+            return Ok(());
+        }
+        if !follows(delta.base, delta.seq, watched.seq) {
+            return Err(Ended::Lost(Error::Closed(
+                "the checkout watch lost its place".into(),
+            )));
+        }
+        if let Some(current) = &mut state.git {
+            current.seq = delta.seq;
+        }
+        self.emit(SessionEvent::Change {
+            session: state.session,
+            change: Change::Git {
+                thread: watched.thread,
+                status: delta.change,
+            },
+        });
+        Ok(())
+    }
+
+    async fn control(
+        &mut self,
+        client: &Client,
+        state: &mut LiveState,
+        control: Control,
+    ) -> std::result::Result<(), Ended> {
+        match control {
+            Control::WatchThread(thread) => self.watch_thread(client, state, thread).await,
+            Control::UnwatchThread => self.unwatch_thread(client, state).await,
+            Control::WatchGit(thread) => self.watch_git(client, state, thread).await,
+            Control::UnwatchGit => self.unwatch_git(client, state).await,
+            Control::SwitchEnvironment {
+                environment,
+                thread,
+            } => Err(Ended::SwitchEnvironment {
+                environment,
+                thread,
+            }),
+            Control::Reconnect => Err(Ended::Reconnect),
+        }
+    }
+
+    async fn watch_thread(
+        &mut self,
+        client: &Client,
+        state: &mut LiveState,
+        thread: ThreadId,
+    ) -> std::result::Result<(), Ended> {
+        let previous = state.thread.map(|watched| watched.thread);
+        match self.watch_thread_baseline(client, thread).await {
+            Ok(baseline) => {
+                state.thread = Some(WatchedThread {
+                    thread,
+                    stream: baseline.stream,
+                    seq: baseline.seq,
+                });
+                self.selected = Some(thread);
+                self.emit(SessionEvent::Change {
+                    session: state.session,
+                    change: Change::ThreadSnapshot {
+                        thread,
+                        state: Box::new(baseline.state),
+                    },
+                });
+                if let Some(previous) = previous.filter(|previous| *previous != thread) {
+                    self.stop_watching(client, previous).await?;
+                }
+                Ok(())
+            }
+            Err(error) if is_closed(&error) => Err(Ended::Lost(error)),
+            Err(error) => {
+                self.emit(SessionEvent::WatchThreadFailed {
+                    session: state.session,
+                    thread,
+                    previous,
+                    error,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    async fn unwatch_thread(
+        &mut self,
+        client: &Client,
+        state: &mut LiveState,
+    ) -> std::result::Result<(), Ended> {
+        self.selected = None;
+        let Some(watched) = state.thread.take() else {
+            return Ok(());
+        };
+        match client
+            .request(&Unwatch {
+                thread: watched.thread,
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error @ Error::Closed(_)) => Err(Ended::Lost(error)),
+            Err(error) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "could not release the thread watch"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn watch_git(
+        &mut self,
+        client: &Client,
+        state: &mut LiveState,
+        thread: ThreadId,
+    ) -> std::result::Result<(), Ended> {
+        let previous = state.git.map(|watched| watched.thread);
+        match client
+            .request(&WatchGit {
+                stream: self.next_stream(),
+                thread,
+            })
+            .await
+        {
+            Ok(snapshot) => {
+                self.apply_git(state, thread, snapshot);
+                self.git = Some(thread);
+                if let Some(previous) = previous.filter(|previous| *previous != thread) {
+                    self.stop_watching_git(client, previous).await?;
+                }
+                Ok(())
+            }
+            Err(error) if is_closed(&error) => Err(Ended::Lost(error)),
+            Err(error) if is_missing(&error) => {
+                self.git = None;
+                state.git = None;
+                self.emit(SessionEvent::WatchGitFailed {
+                    session: state.session,
+                    thread,
+                    error,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.emit(SessionEvent::WatchGitFailed {
+                    session: state.session,
+                    thread,
+                    error,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    async fn unwatch_git(
+        &mut self,
+        client: &Client,
+        state: &mut LiveState,
+    ) -> std::result::Result<(), Ended> {
+        self.git = None;
+        let Some(watched) = state.git.take() else {
+            return Ok(());
+        };
+        match client
+            .request(&UnwatchGit {
+                thread: watched.thread,
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error @ Error::Closed(_)) => Err(Ended::Lost(error)),
+            Err(error) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "could not release the checkout watch"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Releases a thread watch that is no longer current.
+    async fn stop_watching(
+        &self,
+        client: &Client,
+        thread: ThreadId,
+    ) -> std::result::Result<(), Ended> {
+        match client.request(&Unwatch { thread }).await {
+            Ok(_) => Ok(()),
+            Err(error @ Error::Closed(_)) => Err(Ended::Lost(error)),
+            Err(error) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "could not release the previous thread watch"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Releases a checkout watch that is no longer current.
+    async fn stop_watching_git(
+        &self,
+        client: &Client,
+        thread: ThreadId,
+    ) -> std::result::Result<(), Ended> {
+        match client.request(&UnwatchGit { thread }).await {
+            Ok(_) => Ok(()),
+            Err(error @ Error::Closed(_)) => Err(Ended::Lost(error)),
+            Err(error) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "could not release the previous checkout watch"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    const fn next_stream(&mut self) -> StreamId {
+        self.stream = self.stream.wrapping_add(1);
+        StreamId(self.stream)
+    }
+
+    fn failed(&self, error: Error, was_connected: bool) {
+        self.emit(SessionEvent::Disconnected {
             error,
             was_connected,
         });
-        signal(&mut first);
+    }
 
-        loop {
-            tokio::select! {
-                () = reconnect.wait() => break,
-                control = rx.recv() => match control {
-                    Some(Control::WatchThread(id, _)) => selected = Some(id),
-                    Some(Control::UnwatchThread) => selected = None,
-                    Some(Control::WatchGit(_, _) | Control::UnwatchGit) => {}
-                    Some(Control::SwitchEnvironment { environment, thread }) => {
-                        recovery = crate::core::Recovery::default();
-                        reconnect.select_environment(environment);
-                        selected = thread;
-                        break;
-                    }
-                    Some(Control::Reconnect) => {
-                        reconnect.reset();
-                        break;
-                    }
-                    None => return,
-                },
-            }
+    fn publish(&self, live: Option<LiveConnection>) {
+        self.live.send_replace(live);
+    }
+
+    fn signal(&mut self) {
+        if let Some(first) = self.first.take()
+            && let Err(error) = first.send(())
+        {
+            tracing::debug!(%error, "the session startup waiter was dropped");
         }
+    }
+
+    fn emit(&self, event: SessionEvent) {
+        (self.on_event)(event);
     }
 }
 
-async fn dial(
-    reconnect: &mut Reconnect,
-    rx: &mut mpsc::UnboundedReceiver<Control>,
-    selected: &mut Option<ThreadId>,
-) -> Option<crate::Result<Driver>> {
-    loop {
-        let switched = {
-            let connect = reconnect.connect();
-            tokio::pin!(connect);
-            loop {
-                tokio::select! {
-                    result = &mut connect => return Some(result),
-                    control = rx.recv() => match control? {
-                        Control::WatchThread(id, _) => *selected = Some(id),
-                        Control::UnwatchThread => *selected = None,
-                        Control::WatchGit(_, _) | Control::UnwatchGit | Control::Reconnect => {}
-                        Control::SwitchEnvironment { environment, thread } => {
-                            break (environment, thread);
-                        }
-                    },
-                }
-            }
-        };
-        reconnect.select_environment(switched.0);
-        *selected = switched.1;
-    }
+/// Whether `seq` directly follows `applied` from `base`.
+const fn follows(base: u64, seq: u64, applied: u64) -> bool {
+    base == applied && seq > applied
 }
 
-async fn drive_session(
-    session_id: SessionId,
-    driver: &mut Driver,
-    rx: &mut mpsc::UnboundedReceiver<Control>,
-    live: &watch::Sender<Option<LiveConnection>>,
-    selected: &mut Option<ThreadId>,
-    first: &mut Option<std::sync::mpsc::Sender<()>>,
-    on_event: &(dyn Fn(SessionEvent) + Send + Sync),
-) -> Ended {
-    let hello = driver.hello().clone();
-    let same_host = driver.same_host();
-    let client = driver.requests();
-
-    let (harnesses, environments) = match tokio::try_join!(
-        client.request(&ListHarnesses {}),
-        client.request(&ListEnvironments {}),
-    ) {
-        Ok(tuple) => tuple,
-        Err(error) => return Ended::SetupFailed(error),
-    };
-    let restored = match driver.restore_watches(*selected).await {
-        Ok(restored) => restored,
-        Err(error) => return Ended::SetupFailed(error),
-    };
-    *selected = restored.thread.as_ref().map(|(id, _)| *id);
-
-    set_live(
-        live,
-        Some(LiveConnection {
-            session: session_id,
-            client,
-            same_host,
-            environment: hello.environment.clone(),
-        }),
-    );
-
-    on_event(SessionEvent::Connected {
-        session: session_id,
-        hello,
-        same_host,
-        environments: environments.environments,
-        harnesses: harnesses.harnesses,
-        workspace: restored.workspace,
-        thread: restored.thread,
-    });
-    signal(first);
-
-    let mut thread_gen = Ticket::default();
-    let mut git_watched: Option<(ThreadId, Ticket)> = None;
-
-    loop {
-        tokio::select! {
-            incoming = driver.recv() => {
-                let Some(incoming) = incoming else {
-                    let reason = driver.requests().close_reason()
-                        .unwrap_or_else(|| "the notification stream ended".into());
-                    return Ended::Lost(Error::Closed(reason));
-                };
-                match driver.accept(incoming).await {
-                    Ok(Some(change)) => {
-                        let removed = match &change {
-                            Change::ThreadRemoved { thread } => Some(*thread),
-                            _ => None,
-                        };
-                        let generation = match &change {
-                            Change::Git { .. } => git_watched.map_or_else(Ticket::default, |(_, g)| g),
-                            Change::Thread { .. }
-                            | Change::ThreadSnapshot { .. }
-                            | Change::ThreadRemoved { .. } => thread_gen,
-                            _ => Ticket::default(),
-                        };
-                        on_event(SessionEvent::Change {
-                            session: session_id,
-                            generation,
-                            change,
-                        });
-                        if let Some(thread) = removed {
-                            if *selected == Some(thread) {
-                                *selected = None;
-                                thread_gen = Ticket::default();
-                            }
-                            if git_watched.is_some_and(|(watched, _)| watched == thread) {
-                                git_watched = None;
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => return Ended::Lost(error),
-                }
-            }
-            control = rx.recv() => match control {
-                None => return Ended::Quit,
-                Some(control) => {
-                    if let Some(ended) = handle_control(
-                        session_id,
-                        driver,
-                        selected,
-                        &mut thread_gen,
-                        &mut git_watched,
-                        control,
-                        on_event,
-                    )
-                    .await
-                    {
-                        return ended;
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn handle_control(
-    session_id: SessionId,
-    driver: &mut Driver,
-    selected: &mut Option<ThreadId>,
-    thread_gen: &mut Ticket,
-    git_watched: &mut Option<(ThreadId, Ticket)>,
-    control: Control,
-    on_event: &(dyn Fn(SessionEvent) + Send + Sync),
-) -> Option<Ended> {
-    match control {
-        Control::WatchThread(thread, generation) => {
-            let previous = *selected;
-            match driver.watch_thread(thread).await {
-                Ok(Some(change)) => {
-                    *selected = Some(thread);
-                    *thread_gen = generation;
-                    on_event(SessionEvent::Change {
-                        session: session_id,
-                        generation,
-                        change,
-                    });
-                }
-                Ok(None) => {
-                    return Some(Ended::Lost(Error::Closed("the subscription ended".into())));
-                }
-                Err(error) => {
-                    let closed = match &error {
-                        Error::Closed(reason) => Some(Error::Closed(reason.clone())),
-                        _ => None,
-                    };
-                    on_event(SessionEvent::WatchThreadFailed {
-                        session: session_id,
-                        thread,
-                        previous,
-                        generation,
-                        error,
-                    });
-                    if let Some(closed) = closed {
-                        return Some(Ended::Lost(closed));
-                    }
-                }
-            }
-        }
-        Control::UnwatchThread => {
-            *selected = None;
-            *thread_gen = Ticket::default();
-            if let Err(error @ Error::Closed(_)) = driver.unwatch_thread().await {
-                return Some(Ended::Lost(error));
-            }
-        }
-        Control::WatchGit(thread, generation) => {
-            if *git_watched == Some((thread, generation)) {
-                return None;
-            }
-            *git_watched = Some((thread, generation));
-            match driver.watch_git(thread).await {
-                Ok(Some(change)) => on_event(SessionEvent::Change {
-                    session: session_id,
-                    generation,
-                    change,
-                }),
-                Ok(None) => {}
-                Err(error @ Error::Closed(_)) => return Some(Ended::Lost(error)),
-                Err(error) => {
-                    *git_watched = None;
-                    on_event(SessionEvent::WatchGitFailed {
-                        session: session_id,
-                        thread,
-                        generation,
-                        error,
-                    });
-                }
-            }
-        }
-        Control::UnwatchGit => {
-            if git_watched.take().is_some()
-                && let Err(error @ Error::Closed(_)) = driver.unwatch_git().await
-            {
-                return Some(Ended::Lost(error));
-            }
-        }
-        Control::SwitchEnvironment {
-            environment,
-            thread,
-        } => {
-            return Some(Ended::SwitchEnvironment {
-                environment,
+/// Loads every older history page into a thread baseline, oldest first.
+async fn hydrate_history(
+    client: &Client,
+    thread: ThreadId,
+    snapshot: &mut ThreadSnapshot,
+) -> Result<()> {
+    let mut pages = vec![std::mem::take(&mut snapshot.page.entries)];
+    let mut before = snapshot.page.before;
+    while let Some(entry) = before {
+        let page = client
+            .request(&ListEntries {
                 thread,
-            });
-        }
-        Control::Reconnect => {}
+                anchor: EntryAnchor::Before { entry },
+                limit: Some(limits::MAX_PAGE_LIMIT),
+            })
+            .await?;
+        before = page.before;
+        pages.push(page.entries);
     }
-    None
+    let capacity = pages.iter().map(Vec::len).sum();
+    let mut entries = Vec::with_capacity(capacity);
+    for page in pages.into_iter().rev() {
+        entries.extend(page);
+    }
+    snapshot.page.entries = entries;
+    snapshot.page.before = None;
+    Ok(())
+}
+
+/// Reads a full workspace baseline, then opens the live subscription from its
+/// cursor so no change between the first page and the subscription is lost.
+async fn workspace_baseline(client: &Client) -> Result<Snapshot<WorkspaceSnapshot>> {
+    let stream = StreamId(1);
+    let mut replica = WorkspaceReplica::default();
+    let mut next = false;
+    let mut since = None;
+    loop {
+        match client
+            .request(&WatchWorkspace {
+                stream,
+                since,
+                next,
+            })
+            .await?
+        {
+            WatchPage::Baseline {
+                cursor,
+                state,
+                more,
+            } => {
+                replica.apply_batch(cursor.seq, state);
+                next = more;
+                if !more {
+                    since = Some(cursor);
+                }
+            }
+            WatchPage::Replay {
+                cursor,
+                changes,
+                more,
+            } => {
+                replica.apply_batch(cursor.seq, changes);
+                if !more {
+                    return Ok(Snapshot {
+                        stream,
+                        seq: cursor.seq,
+                        state: replica.snapshot(),
+                    });
+                }
+                since = Some(cursor);
+            }
+            WatchPage::Reset => {
+                replica = WorkspaceReplica::default();
+                next = false;
+                since = None;
+            }
+        }
+    }
+}
+
+/// Paging for thread state that arrives with only its first pages.
+pub trait HydrateThreadState {
+    /// Fills the remaining request and queue pages for `thread`.
+    fn hydrate_thread_state<'a>(
+        &'a mut self,
+        client: &'a Client,
+        thread: ThreadId,
+    ) -> impl Future<Output = Result<()>> + Send + 'a;
+}
+
+impl HydrateThreadState for ThreadState {
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "an async trait method cannot promise a Send future"
+    )]
+    fn hydrate_thread_state<'a>(
+        &'a mut self,
+        client: &'a Client,
+        thread: ThreadId,
+    ) -> impl Future<Output = Result<()>> + Send + 'a {
+        async move {
+            if self.requests_next.is_none() && self.queue_next.is_none() {
+                return Ok(());
+            }
+            let mut requests = self.requests.clone();
+            let mut requests_next = self.requests_next;
+            while let Some(after) = requests_next {
+                let page = client
+                    .request(&ListRequests {
+                        thread,
+                        after: Some(after),
+                        limit: Some(limits::MAX_PAGE_LIMIT),
+                    })
+                    .await?;
+                requests.extend(page.requests);
+                requests_next = page.next;
+            }
+            let mut queue = self.queue.clone();
+            let mut queue_next = self.queue_next;
+            while let Some(after) = queue_next {
+                let page = client
+                    .request(&ListQueue {
+                        thread,
+                        after: Some(after),
+                        limit: Some(limits::MAX_PAGE_LIMIT),
+                    })
+                    .await?;
+                queue.extend(page.inputs);
+                queue_next = page.next;
+            }
+            self.requests = requests;
+            self.requests_next = requests_next;
+            self.queue = queue;
+            self.queue_next = queue_next;
+            Ok(())
+        }
+    }
+}
+
+const fn is_missing(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Rpc {
+            code: ErrorCode::NOT_FOUND,
+            ..
+        }
+    )
+}
+
+const fn is_closed(error: &Error) -> bool {
+    matches!(error, Error::Closed(_))
 }

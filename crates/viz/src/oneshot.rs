@@ -6,9 +6,7 @@ use std::{
 };
 
 use viz_client::{
-    Driver, Endpoint,
-    core::{Submission, SubmissionOutcome},
-    placement,
+    Client, Endpoint, Submission, SubmissionOutcome, placement,
     protocol::{IdempotencyKey, ListProjects, ListThreads, Prompt, SendInput, ThreadId},
 };
 
@@ -46,8 +44,8 @@ pub fn print_config(explicit: Option<&Path>, endpoint: &Endpoint) -> Result<()> 
 }
 
 pub async fn status(endpoint: &Endpoint) -> Result<()> {
-    let driver = Driver::connect(endpoint, None).await?;
-    let hello = driver.hello();
+    let connection = Client::connect(endpoint, None).await?;
+    let hello = &connection.hello;
     writeln!(
         io::stdout().lock(),
         "{endpoint}: viz {} (protocol {}), environment {}",
@@ -61,8 +59,9 @@ pub async fn status(endpoint: &Endpoint) -> Result<()> {
 /// Sends `text` to a thread, launching one for this directory when none is
 /// given, and prints the answer.
 pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> Result<()> {
-    let client = Driver::connect(endpoint, None).await?;
-    let same_host = client.same_host();
+    let connection = Client::connect(endpoint, None).await?;
+    let client = &connection.client;
+    let same_host = connection.same_host;
     let projects = client.request(&ListProjects {}).await?.projects;
     let (project, register) = placement::resolve(
         &projects,
@@ -94,7 +93,7 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> Result<(
         }
     };
     let (thread, run) = match submission
-        .submit(&client.requests(), IdempotencyKey::generate(), &[])
+        .submit(client, IdempotencyKey::generate(), &[])
         .await
     {
         SubmissionOutcome::Created(launched) => {
@@ -104,7 +103,7 @@ pub async fn send(endpoint: &Endpoint, target: Target, text: String) -> Result<(
         SubmissionOutcome::Rejected(detail) => return Err(Error::Rejected(detail)),
         SubmissionOutcome::Unknown => return Err(Error::Unconfirmed),
     };
-    let answer = crate::cli::wait_run(&client, thread, Some(run)).await?;
+    let answer = crate::cli::wait_run(client, thread, Some(run)).await?;
     writeln!(io::stdout().lock(), "{answer}")?;
     Ok(())
 }

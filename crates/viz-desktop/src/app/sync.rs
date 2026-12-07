@@ -3,8 +3,7 @@
 
 use rune::Tx;
 use viz_client::{
-    SessionEvent,
-    core::{Change, RevisionWindow},
+    Change, SessionEvent,
     protocol::{
         Entry, EntryId, Environment, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId,
         ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
@@ -13,10 +12,7 @@ use viz_client::{
 
 use super::Desktop;
 use crate::state::{
-    Model, PaneSwitch, SessionId, Status, Ticket, Transcript,
-    requests::pending_ids,
-    shell::{ThreadWatch, WatchPhase},
-    thread_title,
+    Model, PaneSwitch, SessionId, Status, Transcript, requests::pending_ids, thread_title,
 };
 
 impl Desktop {
@@ -70,23 +66,20 @@ impl Desktop {
                     tx,
                 );
             }
-            SessionEvent::Change {
-                session,
-                generation,
-                change,
-            } => self.on_session_change(session, generation, change, tx),
+            SessionEvent::Change { session, change } => {
+                self.on_session_change(session, change, tx);
+            }
             SessionEvent::WatchThreadFailed {
                 session,
                 thread,
                 previous,
-                generation,
                 error,
             } => {
                 if self.model.connection.live.id != session {
                     return;
                 }
                 self.apply_select_failed(
-                    ThreadWatch { thread, generation },
+                    thread,
                     previous,
                     viz_client::report(&error),
                     tx.as_deref_mut(),
@@ -140,7 +133,6 @@ impl Desktop {
         if let Some((thread_id, snapshot)) = thread {
             self.on_session_change(
                 session,
-                Ticket::default(),
                 Change::ThreadSnapshot {
                     thread: thread_id,
                     state: snapshot,
@@ -151,13 +143,7 @@ impl Desktop {
         self.finish_mutation(tx, false);
     }
 
-    fn on_session_change(
-        &mut self,
-        session: SessionId,
-        generation: Ticket,
-        change: Change,
-        mut tx: Option<&mut Tx>,
-    ) {
+    fn on_session_change(&mut self, session: SessionId, change: Change, mut tx: Option<&mut Tx>) {
         if self.model.connection.live.id != session {
             return;
         }
@@ -182,8 +168,7 @@ impl Desktop {
                 self.finish_mutation(tx, true);
             }
             Change::ThreadSnapshot { thread, state } => {
-                let watch = ThreadWatch { thread, generation };
-                if self.accept_watch(watch, true, tx.as_deref_mut()) {
+                if self.accept_watch(thread, true, tx.as_deref_mut()) {
                     self.apply_thread_view(
                         thread,
                         &state.page.entries,
@@ -196,8 +181,7 @@ impl Desktop {
                 self.finish_mutation(tx, false);
             }
             Change::Thread { thread, change } => {
-                let watch = ThreadWatch { thread, generation };
-                if !self.accept_watch(watch, false, tx.as_deref_mut()) {
+                if !self.accept_watch(thread, false, tx.as_deref_mut()) {
                     return;
                 }
                 let hot = match change {
@@ -222,35 +206,21 @@ impl Desktop {
                 };
                 self.finish_mutation(tx, hot);
             }
-            Change::ThreadRemoved { thread } => {
-                let watch = ThreadWatch { thread, generation };
-                if self.model.selection.watch.remove(watch) {
-                    self.model.cache_mut().forget_thread_view(thread);
-                    if matches!(self.model.selection.watch, WatchPhase::Closed) {
-                        self.model.selection.switch = PaneSwitch::Fade;
-                        self.clear_selection();
-                        if let Some(tx) = tx.as_deref_mut() {
-                            tx.animated();
-                        }
-                    }
-                }
-                self.finish_mutation(tx, false);
-            }
             Change::Git { thread, status } => {
                 if let Some(tx) = tx {
-                    self.on_git_status(generation, thread, status, tx);
+                    self.on_git_status(thread, status, tx);
                 }
             }
         }
     }
 
-    fn accept_watch(&mut self, watch: ThreadWatch, baseline: bool, tx: Option<&mut Tx>) -> bool {
-        let arrived = baseline && self.model.selection.watch.requested() == Some(watch);
-        let live = self.model.selection.watch.accept(watch, baseline);
+    fn accept_watch(&mut self, thread: ThreadId, baseline: bool, tx: Option<&mut Tx>) -> bool {
+        let arrived = baseline && self.model.selection.watch.requested() == Some(thread);
+        let live = self.model.selection.watch.accept(thread, baseline);
         if arrived {
-            self.show_thread(watch.thread, false, tx);
+            self.show_thread(thread, false, tx);
         }
-        live && self.model.selection.selected() == Some(watch.thread)
+        live && self.model.selection.selected() == Some(thread)
     }
 
     fn apply_status_changed(&mut self, status: Status) {
@@ -276,12 +246,12 @@ impl Desktop {
                     "Server disconnected".into(),
                 );
             }
-            self.model.cache_mut().workspace.edits.clear();
+            self.model.cache_mut().workspace.clear_thread_edits();
             self.model.composer.model_menu.loading_levels = None;
             self.abort_draft_writes();
             self.model.connection.reset_session(SessionId(0));
             self.model.cache_mut().cancel_pending_history();
-            self.model.selection.watch = WatchPhase::Closed;
+            self.model.selection.watch.close();
         }
         self.model.connection.status = status;
     }
@@ -298,7 +268,7 @@ impl Desktop {
         }
         self.model.connection.reset_session(payload.session);
         self.model.cache_mut().cancel_pending_history();
-        self.model.selection.watch = WatchPhase::Closed;
+        self.model.selection.watch.close();
         self.model.connection.live.local_host = payload.local_host;
         self.model.connection.status = Status::Connected {
             version: payload.version,
@@ -310,10 +280,7 @@ impl Desktop {
         if self.model.selection.new_thread().is_none() {
             if let Some(thread) = payload.watched {
                 self.show_thread(thread, true, tx.as_deref_mut());
-                self.model.selection.watch.begin(ThreadWatch {
-                    thread,
-                    generation: Ticket::default(),
-                });
+                self.model.selection.watch.begin(thread);
                 if let Some(tx) = tx.as_deref_mut() {
                     tx.focus("draft", false);
                 }
@@ -402,6 +369,7 @@ impl Desktop {
                         .apply_change(WorkspaceChange::ThreadUpsert { thread });
                 }
                 WorkspaceChange::ThreadRemoved { thread } => {
+                    self.model.selection.watch.remove(thread);
                     if self.model.selection.selected() == Some(thread) {
                         selected_removed = true;
                         fallback = ancestor_fallback(&self.model, thread);
@@ -590,7 +558,7 @@ impl Desktop {
         if reset {
             let cache = self.model.cache_mut();
             if let Some(open) = cache.open_thread_existing_mut(thread) {
-                open.forget_revisions();
+                open.cancel_history();
             }
             cache.retain_open_thread(thread);
         }
@@ -603,9 +571,6 @@ impl Desktop {
             open.history = None;
             open.loading = false;
             open.media_slots.clear();
-            let entries = open.transcript.entry_ids().collect::<Vec<_>>();
-            open.revisions
-                .set_window(RevisionWindow::Transcript, entries);
             self.model.connection.live.pending_media.clear();
             self.model.connection.live.queued_media.clear();
             if self.model.selection.selected() == Some(thread) {
@@ -616,22 +581,6 @@ impl Desktop {
             if let Some(window) = &mut open.history {
                 window.transcript.revise(entries);
             }
-            let installed = entries
-                .iter()
-                .filter(|entry| open.transcript.has_entry(entry.id))
-                .map(|entry| entry.id)
-                .collect::<Vec<_>>();
-            open.revisions
-                .add_window_entries(RevisionWindow::Transcript, installed);
-            if let Some(window) = &open.history {
-                let installed = entries
-                    .iter()
-                    .filter(|entry| window.transcript.has_entry(entry.id))
-                    .map(|entry| entry.id)
-                    .collect::<Vec<_>>();
-                open.revisions
-                    .add_window_entries(RevisionWindow::History, installed);
-            }
             open.observe_entries(entries);
         }
         if self.model.selection.selected() == Some(thread) {
@@ -641,28 +590,21 @@ impl Desktop {
 
     fn apply_select_failed(
         &mut self,
-        request: ThreadWatch,
+        thread: ThreadId,
         previous: Option<ThreadId>,
         error: String,
         mut tx: Option<&mut Tx>,
     ) {
-        if !self.model.selection.watch.fail(request) {
+        if !self.model.selection.watch.fail(thread) {
             return;
         }
         match previous {
-            Some(thread)
-                if self
-                    .model
-                    .selection
-                    .watch
-                    .live()
-                    .is_some_and(|watch| watch.thread == thread) =>
-            {
-                self.show_thread(thread, false, tx.as_deref_mut());
+            Some(previous) if self.model.selection.watch.live() == Some(previous) => {
+                self.show_thread(previous, false, tx.as_deref_mut());
             }
-            Some(thread) if thread != request.thread => {
-                self.model.selection.watch = WatchPhase::Closed;
-                self.request_watch(thread, tx.as_deref_mut());
+            Some(previous) if previous != thread => {
+                self.model.selection.watch.close();
+                self.request_watch(previous, tx.as_deref_mut());
             }
             _ => {
                 if self.model.selection.selected().is_some() {
@@ -682,7 +624,7 @@ impl Desktop {
         self.abort_draft_writes();
         let pending: Vec<_> = self.model.cache_mut().local.sync.reconnect().collect();
         for action in pending {
-            if let viz_client::core::DraftAction::Write(write) = action {
+            if let viz_client::draft::DraftAction::Write(write) = action {
                 self.spawn_write_draft(write, std::time::Duration::ZERO);
             }
         }
@@ -756,8 +698,7 @@ mod tests {
     //! and reports `thread: None` when the server no longer has it.
 
     use viz_client::{
-        SessionEvent,
-        core::Change,
+        Change, SessionEvent,
         protocol::{
             AttachmentCapabilities, EntryPage, Hello, PROTOCOL_VERSION, Snapshot, StreamId,
             ThreadId, ThreadSnapshot, ThreadState, ThreadStatus, WorkspaceSnapshot,
@@ -767,7 +708,7 @@ mod tests {
     use crate::{
         app::Desktop,
         scenes::fixtures::{THREAD, list},
-        state::{SessionId, Ticket},
+        state::SessionId,
     };
 
     fn connected(session: u64, watched: Option<ThreadId>) -> SessionEvent {
@@ -844,15 +785,7 @@ mod tests {
         assert!(desktop.model.connected());
         assert_eq!(desktop.model.connection.live.id, SessionId(2));
         assert_eq!(desktop.model.selection.selected(), Some(THREAD));
-        assert_eq!(
-            desktop
-                .model
-                .selection
-                .watch
-                .live()
-                .map(|watch| watch.thread),
-            Some(THREAD),
-        );
+        assert_eq!(desktop.model.selection.watch.live(), Some(THREAD));
     }
 
     #[test]
@@ -867,7 +800,7 @@ mod tests {
 
     #[test]
     fn deleting_an_unselected_thread_dismisses_its_context_menu() {
-        use viz_client::{core::Change, protocol::WorkspaceChange};
+        use viz_client::protocol::WorkspaceChange;
 
         use crate::state::{ContextMenu, ContextMenuTarget};
 
@@ -882,7 +815,6 @@ mod tests {
         desktop.handle_session_event(
             SessionEvent::Change {
                 session: SessionId(1),
-                generation: Ticket::default(),
                 change: Change::Workspace {
                     seq: 2,
                     changes: vec![WorkspaceChange::ThreadRemoved { thread: removed }],
@@ -951,7 +883,6 @@ mod tests {
         desktop.handle_session_event(
             SessionEvent::Change {
                 session: SessionId(1),
-                generation: Ticket::default(),
                 change: Change::Workspace {
                     seq: 2,
                     changes: vec![WorkspaceChange::ThreadRemoved { thread: CHILD }],
@@ -963,54 +894,15 @@ mod tests {
             desktop.model.summary(CHILD).is_none(),
             "child summary removed"
         );
-        // Selection changes when the parent baseline arrives, but the watch
-        // is already being replaced.
+        // Selection changes when the parent baseline arrives; the deleted
+        // predecessor no longer feeds the pane in the meantime.
         assert_eq!(desktop.model.selection.selected(), Some(CHILD));
-        assert_eq!(
-            desktop
-                .model
-                .selection
-                .watch
-                .requested()
-                .map(|watch| watch.thread),
-            Some(PARENT),
-        );
-        assert_eq!(
-            desktop
-                .model
-                .selection
-                .watch
-                .live()
-                .map(|watch| watch.thread),
-            Some(CHILD),
-        );
-
-        desktop.handle_session_event(
-            SessionEvent::Change {
-                session: SessionId(1),
-                generation: Ticket::default(),
-                change: Change::ThreadRemoved { thread: CHILD },
-            },
-            None,
-        );
-        assert_eq!(
-            desktop.model.selection.selected(),
-            Some(CHILD),
-            "the deleted predecessor must not clear the pending parent watch"
-        );
-        let requested = desktop
-            .model
-            .selection
-            .watch
-            .requested()
-            .expect("parent watch is still pending");
-        assert_eq!(requested.thread, PARENT);
+        assert_eq!(desktop.model.selection.watch.requested(), Some(PARENT));
         assert_eq!(desktop.model.selection.watch.live(), None);
 
         desktop.handle_session_event(
             SessionEvent::Change {
                 session: SessionId(1),
-                generation: requested.generation,
                 change: Change::ThreadSnapshot {
                     thread: PARENT,
                     state: snapshot(),
@@ -1019,14 +911,6 @@ mod tests {
             None,
         );
         assert_eq!(desktop.model.selection.selected(), Some(PARENT));
-        assert_eq!(
-            desktop
-                .model
-                .selection
-                .watch
-                .live()
-                .map(|watch| watch.thread),
-            Some(PARENT),
-        );
+        assert_eq!(desktop.model.selection.watch.live(), Some(PARENT));
     }
 }

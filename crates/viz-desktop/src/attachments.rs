@@ -94,7 +94,7 @@ pub fn compact_bytes(bytes: u64) -> String {
 /// decoded content as the handles are acquired and dropped.
 #[derive(Default)]
 pub struct DraftImages {
-    ids: Vec<viz_client::core::RefId>,
+    ids: Vec<viz_client::draft::RefId>,
     handles: Vec<Option<Image>>,
 }
 

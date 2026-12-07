@@ -711,9 +711,9 @@ impl Desktop {
         self.draft_action(action);
     }
 
-    /// Carries out a step [`viz_client::core::DraftSync`] decided.
-    fn draft_action(&mut self, action: Option<viz_client::core::DraftAction>) {
-        use viz_client::core::DraftAction;
+    /// Carries out a step [`viz_client::draft::DraftSync`] decided.
+    fn draft_action(&mut self, action: Option<viz_client::draft::DraftAction>) {
+        use viz_client::draft::DraftAction;
         match action {
             None => {}
             Some(DraftAction::Write(write)) => self.spawn_write_draft(write, Duration::ZERO),
@@ -800,7 +800,7 @@ impl Desktop {
                 .local
                 .sync
                 .save(&current, target, viz_client::time::now_ms());
-        if let Some(viz_client::core::DraftAction::Write(write)) = action {
+        if let Some(viz_client::draft::DraftAction::Write(write)) = action {
             self.spawn_write_draft(write, delay);
         }
     }
@@ -825,7 +825,7 @@ impl Desktop {
     /// is still waiting.
     pub(crate) fn spawn_write_draft(
         &mut self,
-        write: viz_client::core::DraftWrite,
+        write: viz_client::draft::DraftWrite,
         delay: Duration,
     ) {
         let id = write.id;
@@ -848,7 +848,7 @@ impl Desktop {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let res = viz_client::core::write_draft(&live.client, write).await;
+            let res = viz_client::draft::write_draft(&live.client, write).await;
             ui.update(move |desktop, tx| {
                 if desktop.model.connection.live.id != session_id {
                     return;

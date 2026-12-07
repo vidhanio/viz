@@ -78,9 +78,9 @@ pub fn token_at(text: &str, caret: usize) -> Option<CompletionToken<'_>> {
     })
 }
 
-const fn is_currency_symbol(c: char) -> bool {
+const fn is_currency_symbol(ch: char) -> bool {
     matches!(
-        c,
+        ch,
         '$' | '\u{a2}'..='\u{a5}'
             | '\u{58f}'
             | '\u{60b}'
@@ -253,6 +253,15 @@ pub struct HarnessModels<'a> {
     pub own: bool,
 }
 
+/// The `:thinking` half of a `^` query.
+#[derive(Debug, Clone, Copy)]
+struct ThinkingQuery<'a> {
+    /// Whether the user typed a `:thinking` suffix, even an empty one.
+    requested: bool,
+    /// Matches thinking-level labels and values.
+    ranker: Option<&'a FuzzyRanker>,
+}
+
 /// Splits a `^model[:thinking]` query into `(model_query, thinking_query)`.
 #[must_use]
 pub fn split_model_query(query: &str) -> (&str, Option<&str>) {
@@ -268,11 +277,11 @@ pub fn score_named_item(ranker: &FuzzyRanker, name: &str, description: &str) -> 
     if ranker.is_empty() {
         return Some(0);
     }
-    let name_score = ranker.score(name).map(|s| s.saturating_add(32));
+    let name_score = ranker.score(name).map(|score| score.saturating_add(32));
     let desc_score = ranker.score(description);
     match (name_score, desc_score) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(s), None) | (None, Some(s)) => Some(s),
+        (Some(name_hit), Some(desc_hit)) => Some(name_hit.max(desc_hit)),
+        (Some(score), None) | (None, Some(score)) => Some(score),
         (None, None) => None,
     }
 }
@@ -300,17 +309,22 @@ pub fn rank_files(files: &[FileSearchMatch], query: &str) -> Vec<FileSearchMatch
                 .rsplit('/')
                 .next()
                 .unwrap_or(matched.path.as_str());
-            let name_score = ranker.score(name).map(|s| s.saturating_add(24));
+            let name_score = ranker.score(name).map(|score| score.saturating_add(24));
             let path_score = ranker.score(&matched.path);
             let score = match (name_score, path_score) {
-                (Some(a), Some(b)) => a.max(b),
-                (Some(s), None) | (None, Some(s)) => s,
+                (Some(name_hit), Some(path_hit)) => name_hit.max(path_hit),
+                (Some(score), None) | (None, Some(score)) => score,
                 (None, None) => return None,
             };
             Some((score, matched))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.path.cmp(&right.1.path))
+    });
     scored.into_iter().map(|(_, file)| file.clone()).collect()
 }
 
@@ -331,7 +345,12 @@ pub fn rank_skills(commands: &[SlashCommand], query: &str) -> Vec<SkillEntry> {
             });
         }
     }
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| left.name.cmp(&right.name))
+    });
     out
 }
 
@@ -350,34 +369,33 @@ pub fn rank_models<'a>(
     let (model_query, thinking_query) = split_model_query(trimmed);
     let model_ranker = FuzzyRanker::new(model_query, false);
     let thinking_ranker = thinking_query
-        .filter(|q| !q.is_empty())
-        .map(|q| FuzzyRanker::new(q, false));
+        .filter(|thinking| !thinking.is_empty())
+        .map(|thinking| FuzzyRanker::new(thinking, false));
+    let thinking = ThinkingQuery {
+        requested: thinking_query.is_some(),
+        ranker: thinking_ranker.as_ref(),
+    };
 
     let mut out = Vec::new();
     for harness in harnesses {
-        collect_harness_models(
-            harness,
-            active_model,
-            &model_ranker,
-            thinking_query,
-            thinking_ranker.as_ref(),
-            &mut out,
-        );
+        harness.collect_models(active_model, &model_ranker, thinking, &mut out);
     }
 
     if model_ranker.is_empty() {
-        out.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.is_current.cmp(&a.is_current))
+        out.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| right.is_current.cmp(&left.is_current))
         });
     } else {
-        out.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.is_current.cmp(&a.is_current))
-                .then_with(|| a.model_label.cmp(&b.model_label))
-                .then_with(|| a.harness_name.cmp(&b.harness_name))
+        out.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| right.is_current.cmp(&left.is_current))
+                .then_with(|| left.model_label.cmp(&right.model_label))
+                .then_with(|| left.harness_name.cmp(&right.harness_name))
         });
     }
     let total = out.len();
@@ -385,125 +403,137 @@ pub fn rank_models<'a>(
     (out, total)
 }
 
-fn collect_harness_models(
-    harness: HarnessModels<'_>,
-    active_model: Option<(&str, &str)>,
-    model_ranker: &FuzzyRanker,
-    thinking_query: Option<&str>,
-    thinking_ranker: Option<&FuzzyRanker>,
-    out: &mut Vec<ModelEntry>,
-) {
-    let Some(model_opt) = harness
-        .options
-        .iter()
-        .find(|opt| opt.role() == OptionRole::Model && opt.kind == OptionKind::Select)
-    else {
-        return;
-    };
-    let shared_thinking = harness
-        .options
-        .iter()
-        .find(|opt| opt.role() == OptionRole::Thinking && opt.kind == OptionKind::Select)
-        .filter(|opt| opt.choices.len() > 1);
-    let current_harness_model = match &model_opt.value {
-        OptionValue::Select(value) => Some(value.as_str()),
-        OptionValue::Boolean(_) => None,
-    };
-    let any_per_model_thinking = model_opt
-        .choices
-        .iter()
-        .any(|choice| choice.thinking.is_some());
+impl HarnessModels<'_> {
+    /// Pushes one entry per matching choice of this harness's model option.
+    fn collect_models(
+        self,
+        active_model: Option<(&str, &str)>,
+        model_ranker: &FuzzyRanker,
+        thinking: ThinkingQuery<'_>,
+        out: &mut Vec<ModelEntry>,
+    ) {
+        let Some(model_option) = self
+            .options
+            .iter()
+            .find(|option| option.role() == OptionRole::Model && option.kind == OptionKind::Select)
+        else {
+            return;
+        };
+        let shared_thinking = self
+            .options
+            .iter()
+            .find(|option| {
+                option.role() == OptionRole::Thinking && option.kind == OptionKind::Select
+            })
+            .filter(|option| option.choices.len() > 1);
+        let current_harness_model = match &model_option.value {
+            OptionValue::Select(value) => Some(value.as_str()),
+            OptionValue::Boolean(_) => None,
+        };
+        let any_per_model_thinking = model_option
+            .choices
+            .iter()
+            .any(|choice| choice.thinking.is_some());
 
-    for choice in &model_opt.choices {
-        let label = model_name(choice);
-        let is_current = active_model
-            .is_some_and(|(h, value)| h == harness.id && value == choice.value.as_str());
+        for choice in &model_option.choices {
+            let label = model_name(choice);
+            let is_current = active_model.is_some_and(|(harness_id, value)| {
+                harness_id == self.id && value == choice.value.as_str()
+            });
+            let Some(mut score) = self.base_score(choice, label, is_current, model_ranker) else {
+                continue;
+            };
+            let use_shared_thinking =
+                current_harness_model == Some(choice.value.as_str()) || !any_per_model_thinking;
+            let thinking_levels =
+                resolve_thinking_levels(choice, shared_thinking, use_shared_thinking);
+            let matched_thinking = if let Some(ranker) = thinking.ranker {
+                let Some(index) = best_thinking_match(&thinking_levels, ranker) else {
+                    continue;
+                };
+                Some(index)
+            } else {
+                None
+            };
+            if thinking.requested && !thinking_levels.is_empty() {
+                let bonus = if model_ranker.is_empty() { 15 } else { 10 };
+                score = score.saturating_add(bonus);
+            }
+            let group = choice_group(choice).map(|group| provider_name(group).into_owned());
+            out.push(ModelEntry {
+                harness_id: self.id.to_owned(),
+                harness_name: self.name.to_owned(),
+                model_value: choice.value.clone(),
+                model_label: label.to_owned(),
+                group,
+                thinking_levels,
+                matched_thinking,
+                is_current,
+                score,
+            });
+        }
+    }
 
-        let mut base_score = if model_ranker.is_empty() {
+    /// The score of one model choice before the thinking-level bonus.
+    fn base_score(
+        &self,
+        choice: &OptionChoice,
+        label: &str,
+        is_current: bool,
+        model_ranker: &FuzzyRanker,
+    ) -> Option<u32> {
+        if model_ranker.is_empty() {
             let mut rank = 100u32;
             if is_current {
                 rank += 40;
             }
-            if harness.own {
+            if self.own {
                 rank += 20;
             }
-            rank
-        } else {
-            let combined = format!("{}/{label} {} {}", harness.id, harness.name, choice.value);
-            let direct_label = model_ranker.score(label).map(|s| s.saturating_add(32));
-            let direct_value = model_ranker
-                .score(&choice.value)
-                .map(|s| s.saturating_add(16));
-            let full_score = model_ranker.score(&combined);
-            let Some(mut best) = direct_label
-                .into_iter()
-                .chain(direct_value)
-                .chain(full_score)
-                .max()
-            else {
-                continue;
-            };
-            if is_current {
-                best = best.saturating_add(12);
-            } else if harness.own {
-                best = best.saturating_add(6);
-            }
-            best
-        };
-
-        let thinking_levels = resolve_thinking_levels(
-            choice,
-            shared_thinking,
-            current_harness_model == Some(choice.value.as_str()),
-            any_per_model_thinking,
-        );
-
-        let matched_thinking = if let Some(ranker) = thinking_ranker {
-            let best = thinking_levels
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, level)| {
-                    let s = ranker
-                        .score(&level.label)
-                        .into_iter()
-                        .chain(ranker.score(&level.value))
-                        .max()?;
-                    Some((s, idx))
-                })
-                .max_by_key(|&(score, _)| score);
-            match best {
-                Some((_, idx)) => Some(idx),
-                None => continue,
-            }
-        } else {
-            None
-        };
-
-        if thinking_query.is_some() && !thinking_levels.is_empty() {
-            let bonus = if model_ranker.is_empty() { 15 } else { 10 };
-            base_score = base_score.saturating_add(bonus);
+            return Some(rank);
         }
-
-        let group = choice_group(choice).map(|g| provider_name(g).into_owned());
-        out.push(ModelEntry {
-            harness_id: harness.id.to_owned(),
-            harness_name: harness.name.to_owned(),
-            model_value: choice.value.clone(),
-            model_label: label.to_owned(),
-            group,
-            thinking_levels,
-            matched_thinking,
-            is_current,
-            score: base_score,
-        });
+        let combined = format!("{}/{label} {} {}", self.id, self.name, choice.value);
+        let direct_label = model_ranker
+            .score(label)
+            .map(|score| score.saturating_add(32));
+        let direct_value = model_ranker
+            .score(&choice.value)
+            .map(|score| score.saturating_add(16));
+        let best = direct_label
+            .into_iter()
+            .chain(direct_value)
+            .chain(model_ranker.score(&combined))
+            .max()?;
+        Some(if is_current {
+            best.saturating_add(12)
+        } else if self.own {
+            best.saturating_add(6)
+        } else {
+            best
+        })
     }
+}
+
+fn best_thinking_match(levels: &[ModelThinkingChoice], ranker: &FuzzyRanker) -> Option<usize> {
+    levels
+        .iter()
+        .enumerate()
+        .filter_map(|(index, level)| {
+            let level_score = ranker
+                .score(&level.label)
+                .into_iter()
+                .chain(ranker.score(&level.value))
+                .max()?;
+            Some((level_score, index))
+        })
+        .max_by_key(|&(score, _)| score)
+        .map(|(_, index)| index)
 }
 
 fn resolve_thinking_levels(
     choice: &OptionChoice,
     shared_thinking: Option<&ConfigOption>,
-    is_harness_default_model: bool,
-    any_per_model_thinking: bool,
+    use_shared_thinking: bool,
 ) -> Vec<ModelThinkingChoice> {
     if let Some(dependent) = choice.thinking.as_ref().filter(|dep| dep.choices.len() > 1) {
         return dependent
@@ -520,10 +550,7 @@ fn resolve_thinking_levels(
             })
             .collect();
     }
-    let Some(shared) = (is_harness_default_model || !any_per_model_thinking)
-        .then_some(shared_thinking)
-        .flatten()
-    else {
+    let Some(shared) = shared_thinking.filter(|_| use_shared_thinking) else {
         return Vec::new();
     };
     shared
@@ -563,11 +590,12 @@ pub fn rank_threads(
         }
     }
 
-    out.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.updated_at().cmp(&a.updated_at()))
-            .then_with(|| a.title.cmp(&b.title))
+    out.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.updated_at().cmp(&left.updated_at()))
+            .then_with(|| left.title.cmp(&right.title))
     });
     if ranker.is_empty() {
         out.truncate(max_empty);
@@ -594,24 +622,24 @@ fn score_thread(
         .project
         .as_deref()
         .and_then(|path| workspace.project(path))
-        .map(|p| p.name.clone());
+        .map(|project| project.name.clone());
 
     let score = if ranker.is_empty() {
         let active_boost = u32::from(thread.status == ThreadStatus::Working) * 20
             + u32::from(thread.attention.is_some()) * 15;
         100 + active_boost
     } else {
-        let title_score = ranker.score(title).map(|s| s.saturating_add(24));
+        let title_score = ranker.score(title).map(|score| score.saturating_add(24));
         let id_score = ranker
             .score(&short_id)
             .into_iter()
             .chain(ranker.score(&full_id))
             .max()
-            .map(|s| s.saturating_add(16));
+            .map(|score| score.saturating_add(16));
         let project_score = project
             .as_deref()
             .and_then(|name| ranker.score(name))
-            .map(|s| s.saturating_add(4));
+            .map(|score| score.saturating_add(4));
         let combined_score = project
             .as_deref()
             .and_then(|name| ranker.score(&format!("{title} {name}")));
@@ -661,16 +689,16 @@ fn score_child(
         };
         100 + active_boost
     } else {
-        let title_score = ranker.score(title).map(|s| s.saturating_add(24));
+        let title_score = ranker.score(title).map(|score| score.saturating_add(24));
         let id_score = ranker
             .score(&short_id)
             .into_iter()
             .chain(ranker.score(&full_id))
             .max()
-            .map(|s| s.saturating_add(16));
+            .map(|score| score.saturating_add(16));
         let env_score = ranker
             .score(&format!("{title} {}", task.environment))
-            .map(|s| s.saturating_add(4));
+            .map(|score| score.saturating_add(4));
         title_score
             .into_iter()
             .chain(id_score)

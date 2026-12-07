@@ -7,7 +7,7 @@
 //! character that completes it (`@main.rs`), so a pill reads the way it was
 //! typed. The sigil exists only in editor text: [`editor_text`] adds it when
 //! a pill enters an editor and [`label`] removes it when the draft is
-//! encoded, both in [`crate::core::codec`].
+//! encoded, both in [`crate::draft`].
 
 use viz_protocol::{PromptRef, VizUri};
 

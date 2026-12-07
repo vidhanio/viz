@@ -18,7 +18,7 @@ use crate::{
         DraftData, NewThread, PaneSwitch, Picker, SessionId, Status, draft_branch_options,
         drafts::{thread_draft, wire_prompt},
         home_project_options,
-        shell::{ActiveTarget, ThreadWatch, WatchPhase},
+        shell::ActiveTarget,
         step_index,
         submission::{PendingSubmission, SubmissionTarget},
     },
@@ -101,7 +101,6 @@ impl Desktop {
             .selection
             .watch
             .requested()
-            .map(|watch| watch.thread)
             .or_else(|| self.model.selection.selected())
             .filter(|current| *current != next);
         if let Some(current) = current {
@@ -145,28 +144,16 @@ impl Desktop {
     }
 
     pub(crate) fn request_watch(&mut self, thread: ThreadId, tx: Option<&mut Tx>) {
-        if self.model.selection.watch.requested().map_or_else(
-            || {
-                self.model
-                    .selection
-                    .watch
-                    .live()
-                    .is_some_and(|watch| watch.thread == thread)
-            },
-            |watch| watch.thread == thread,
-        ) {
+        let watch = self.model.selection.watch;
+        if watch.latest() == Some(thread) {
             return;
         }
-        let generation = self.model.ticket();
         if self.model.connected() {
-            self.model
-                .selection
-                .watch
-                .begin(ThreadWatch { thread, generation });
+            self.model.selection.watch.begin(thread);
         } else {
             self.show_thread(thread, false, tx);
         }
-        self.session().watch_thread(thread, generation);
+        self.session().watch_thread(thread);
     }
 
     /// Switches visible selection to `thread`, swapping saved drafts and
@@ -226,12 +213,12 @@ impl Desktop {
     }
 
     pub(crate) fn cancel_watch(&mut self) {
-        self.model.selection.watch = WatchPhase::Closed;
+        self.model.selection.watch.close();
         self.session().unwatch_thread();
     }
 
     pub(crate) fn clear_selection(&mut self) {
-        self.model.selection.watch = WatchPhase::Closed;
+        self.model.selection.watch.close();
         self.model.cache_mut().cancel_pending_history();
         let had_text = !self.widgets.draft.text.is_empty();
         self.leave_draft();
@@ -446,7 +433,7 @@ impl Desktop {
         self.model.set_workspace_environment(environment.clone());
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
         self.model.selection.switch = PaneSwitch::Cut;
-        self.model.selection.watch = WatchPhase::Closed;
+        self.model.selection.watch.close();
         self.model.selection.back.clear();
         self.model.selection.forward.clear();
         self.widgets.file_preview = None;
@@ -522,9 +509,7 @@ impl Desktop {
         self.model
             .cache_mut()
             .workspace
-            .edits
-            .threads
-            .insert(thread, viz_client::core::PendingEdit::new(ticket, summary));
+            .hold_thread_edit(ticket, summary);
         Some(ticket)
     }
 
@@ -539,14 +524,21 @@ impl Desktop {
             move |desktop, tx, res| match res {
                 Ok(reply) => {
                     if let Some(op_id) = op_id {
-                        let ws = &mut desktop.model.cache_mut().workspace;
-                        ws.edits.acknowledge(op_id, reply.rev, ws.rev);
+                        desktop
+                            .model
+                            .cache_mut()
+                            .workspace
+                            .acknowledge_thread_edit(op_id, reply.rev);
                     }
                 }
                 Err(viz_client::Error::Closed(_)) => {}
                 Err(err) => {
                     if let Some(op_id) = op_id {
-                        desktop.model.cache_mut().workspace.edits.finish(op_id);
+                        desktop
+                            .model
+                            .cache_mut()
+                            .workspace
+                            .finish_thread_edit(op_id);
                     }
                     desktop.show_toast(
                         tx,
@@ -559,7 +551,7 @@ impl Desktop {
         );
         if !sent {
             if let Some(op_id) = op_id {
-                self.model.cache_mut().workspace.edits.finish(op_id);
+                self.model.cache_mut().workspace.finish_thread_edit(op_id);
             }
             self.show_toast(
                 tx,

@@ -18,9 +18,8 @@ use tokio::{
     time,
 };
 use viz_client::{
-    Client, Endpoint, Error, PeerIdentity, Reconnect,
-    core::{Change, Submission, SubmissionOutcome},
-    driver::Driver,
+    Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
+    Submission, SubmissionOutcome,
     placement::LaunchSettings,
     protocol::{
         AnswerRequest, Body, CancelDelivery, CapacityWait, ChildThread, ConfigureThread,
@@ -180,11 +179,243 @@ impl Daemon {
     }
 }
 
+/// A test client: one direct RPC connection for commands, plus an optional
+/// owning connection task when a test needs sequenced watches.
+struct TestClient {
+    connection: viz_client::Connection,
+    endpoint: Endpoint,
+    session: Option<TestSession>,
+}
+
+struct TestSession {
+    handle: SessionHandle,
+    events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+    workspace: Option<viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>>,
+    thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+    connected: bool,
+}
+
+impl TestClient {
+    async fn connect(endpoint: &Endpoint, environment: Option<&str>) -> Result<Self> {
+        let connection = Client::connect(endpoint, environment).await?;
+        Ok(Self {
+            connection,
+            endpoint: endpoint.clone(),
+            session: None,
+        })
+    }
+
+    const fn hello(&self) -> &viz_client::protocol::Hello {
+        &self.connection.hello
+    }
+
+    fn requests(&self) -> Client {
+        self.connection.client.clone()
+    }
+
+    fn live_client(&self) -> Result<Client> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.handle.live())
+            .map(|live| live.client)
+            .context("the test session is not live")
+    }
+
+    async fn request<M: viz_client::protocol::Method>(
+        &self,
+        params: &M,
+    ) -> viz_client::Result<M::Response> {
+        self.connection.client.request(params).await
+    }
+
+    async fn hydrate_thread_state(
+        &self,
+        thread: ThreadId,
+        state: &mut viz_client::protocol::ThreadState,
+    ) -> viz_client::Result<()> {
+        state
+            .hydrate_thread_state(&self.connection.client, thread)
+            .await
+    }
+
+    async fn start_session(&mut self, selected: Option<ThreadId>) -> Result<()> {
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let handle = SessionHandle::start(Ok(self.endpoint.clone()), selected, move |event| {
+            let _ = events.send(event);
+        });
+        self.session = Some(TestSession {
+            handle,
+            events: receiver,
+            workspace: None,
+            thread: None,
+            connected: false,
+        });
+        self.wait_connected().await
+    }
+
+    async fn ensure_session(&mut self) -> Result<()> {
+        if self.session.is_none() {
+            self.start_session(None).await?;
+        } else if !self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.connected)
+        {
+            self.wait_connected().await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_connected(&mut self) -> Result<()> {
+        loop {
+            let event = self
+                .session
+                .as_mut()
+                .context("the test session disappeared")?
+                .next_event()
+                .await
+                .context("the test session ended before connecting")?;
+            match event {
+                SessionEvent::Connected { .. } => return Ok(()),
+                SessionEvent::Disconnected { error, .. } => return Err(error.into()),
+                SessionEvent::Fatal(detail) => bail!("the test session failed: {detail}"),
+                SessionEvent::Endpoint(_)
+                | SessionEvent::Change { .. }
+                | SessionEvent::WatchThreadFailed { .. }
+                | SessionEvent::WatchGitFailed { .. } => {}
+            }
+        }
+    }
+
+    async fn watch_workspace(&mut self) -> Result<Option<Change>> {
+        self.ensure_session().await?;
+        let workspace = self
+            .session
+            .as_ref()
+            .and_then(|session| session.workspace.clone())
+            .context("the session has no workspace baseline")?;
+        Ok(Some(Change::WorkspaceSnapshot(workspace)))
+    }
+
+    async fn watch_thread(&mut self, thread: ThreadId) -> Result<Option<Change>> {
+        self.ensure_session().await?;
+        self.session
+            .as_ref()
+            .context("the test session disappeared")?
+            .handle
+            .watch_thread(thread);
+        loop {
+            let event = self
+                .session
+                .as_mut()
+                .context("the test session disappeared")?
+                .next_event()
+                .await
+                .context("the test session ended while watching a thread")?;
+            match event {
+                SessionEvent::Change {
+                    change:
+                        Change::ThreadSnapshot {
+                            thread: watched, ..
+                        },
+                    ..
+                } if watched == thread => {
+                    return Ok(Some(Change::ThreadSnapshot {
+                        thread: watched,
+                        state: self
+                            .session
+                            .as_ref()
+                            .and_then(|session| session.thread.clone())
+                            .map(|(_, state)| state)
+                            .context("the session lost its thread baseline")?,
+                    }));
+                }
+                SessionEvent::WatchThreadFailed {
+                    thread: failed,
+                    error,
+                    ..
+                } if failed == thread => return Err(error.into()),
+                SessionEvent::Disconnected { error, .. } => return Err(error.into()),
+                SessionEvent::Fatal(detail) => bail!("the test session failed: {detail}"),
+                _ => {}
+            }
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Change> {
+        self.session.as_mut()?.recv_change().await
+    }
+
+    async fn restore_watches(&mut self, selected: Option<ThreadId>) -> Result<RestoredWatches> {
+        self.start_session(selected).await?;
+        let session = self
+            .session
+            .as_ref()
+            .context("the test session disappeared")?;
+        Ok(RestoredWatches {
+            workspace: session
+                .workspace
+                .clone()
+                .context("the session has no workspace baseline")?,
+            thread: session.thread.clone(),
+        })
+    }
+}
+
+impl Drop for TestClient {
+    fn drop(&mut self) {
+        self.connection.client.close();
+    }
+}
+
+impl TestSession {
+    async fn next_event(&mut self) -> Option<SessionEvent> {
+        let event = self.events.recv().await?;
+        match &event {
+            SessionEvent::Connected {
+                workspace, thread, ..
+            } => {
+                self.workspace = Some(workspace.clone());
+                self.thread.clone_from(thread);
+                self.connected = true;
+            }
+            SessionEvent::Disconnected { .. } | SessionEvent::Fatal(_) => self.connected = false,
+            SessionEvent::Change { change, .. } => match change {
+                Change::WorkspaceSnapshot(snapshot) => self.workspace = Some(snapshot.clone()),
+                Change::ThreadSnapshot { thread, state } => {
+                    self.thread = Some((*thread, state.clone()));
+                }
+                _ => {}
+            },
+            SessionEvent::Endpoint(_)
+            | SessionEvent::WatchThreadFailed { .. }
+            | SessionEvent::WatchGitFailed { .. } => {}
+        }
+        Some(event)
+    }
+
+    async fn recv_change(&mut self) -> Option<Change> {
+        loop {
+            match self.next_event().await? {
+                SessionEvent::Change { change, .. } => return Some(change),
+                SessionEvent::Disconnected { .. } | SessionEvent::Fatal(_) => return None,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The workspace and selected thread re-established after a restart.
+struct RestoredWatches {
+    workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
+    thread: Option<(ThreadId, Box<viz_client::protocol::ThreadSnapshot>)>,
+}
+
 /// Retries until the daemon accepts connections, failing if it exits first.
-async fn connect(server: &mut Child, reconnect: &mut Reconnect) -> Result<Driver> {
+async fn connect(server: &mut Child, endpoint: &Endpoint) -> Result<TestClient> {
     loop {
-        if let Ok(connection) = reconnect.connect().await {
-            return Ok(connection);
+        if let Ok(client) = TestClient::connect(endpoint, None).await {
+            return Ok(client);
         }
         if let Some(status) = server.try_wait()? {
             bail!("viz server exited before accepting connections: {status}");
@@ -211,7 +442,7 @@ async fn prompt_history_and_approval() -> Result<()> {
     let result = time::timeout(Duration::from_secs(30), async {
         let endpoint = daemon.endpoint();
         let mut client = loop {
-            if let Ok(client) = Driver::connect(&endpoint, None).await {
+            if let Ok(client) = TestClient::connect(&endpoint, None).await {
                 break client;
             }
             if let Some(status) = server.try_wait()? {
@@ -261,8 +492,8 @@ async fn keyed_submissions_replay_across_daemon_restart() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let key = IdempotencyKey::generate();
         let launch = LaunchThread {
             request_id: Some(key.clone()),
@@ -328,7 +559,7 @@ async fn keyed_submissions_replay_across_daemon_restart() -> Result<()> {
 
         stop(&mut server).await?;
         server = daemon.spawn()?;
-        let client = connect(&mut server, &mut reconnect).await?;
+        let client = connect(&mut server, &endpoint).await?;
         ensure!(
             client.request(&launch).await? == launched,
             "launch receipt lost after restart"
@@ -387,7 +618,7 @@ async fn check_receipt_scopes(
 }
 
 async fn reject_changed_submissions(
-    client: &Driver,
+    client: &TestClient,
     launch: LaunchThread,
     input: SendInput,
     cancel: StopThread,
@@ -430,7 +661,7 @@ async fn provider_failures_settle_without_resending_the_prompt() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let client = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let client = connect(&mut server, &daemon.endpoint()).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
 
         // claude-agent-acp gives up on a rate limit after retrying the model
@@ -566,7 +797,7 @@ fn attempt_count(daemon: &Daemon, prompt: &str) -> Result<u64> {
 }
 
 async fn wait_failed(
-    client: &Driver,
+    client: &TestClient,
     thread: ThreadId,
     run: viz_client::protocol::RunId,
 ) -> Result<(viz_client::protocol::Run, RunEnd)> {
@@ -589,7 +820,7 @@ async fn wait_failed(
     Ok((settled, end))
 }
 
-async fn latest_run_end(client: &Driver, thread: ThreadId) -> Result<RunEnd> {
+async fn latest_run_end(client: &TestClient, thread: ThreadId) -> Result<RunEnd> {
     let page = client
         .request(&ListEntries {
             thread,
@@ -617,19 +848,24 @@ async fn the_hello_is_the_handshake() -> Result<()> {
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         let endpoint = daemon.endpoint();
-        let client = connect(&mut server, &mut Reconnect::new(endpoint.clone())).await?;
+        let client = connect(&mut server, &endpoint.clone()).await?;
         let hello = client.hello();
         ensure!(
             hello.environment == "smoke" && hello.protocol == PROTOCOL_VERSION,
             "unexpected identity {hello:?}"
         );
 
-        let unknown = Driver::connect(&endpoint, Some("nowhere")).await;
+        let Err(unknown) = TestClient::connect(&endpoint, Some("nowhere")).await else {
+            bail!("an unknown environment was accepted");
+        };
+        let unknown = unknown
+            .downcast::<Error>()
+            .expect("the refusal must be a viz client error");
         ensure!(
             matches!(
                 &unknown,
-                Err(error @ Error::Environment { expected, actual })
-                    if expected == "nowhere" && actual == "smoke" && error.is_permanent()
+                Error::Environment { expected, actual }
+                    if expected == "nowhere" && actual == "smoke" && unknown.is_permanent()
             ),
             "an unknown environment was not refused: {unknown:?}"
         );
@@ -777,7 +1013,7 @@ async fn stdio_bridge_finishes_accepted_work_after_stdin_eof() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(15), async {
-        let driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let driver = connect(&mut server, &daemon.endpoint()).await?;
         let thread = driver.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("stdio-held");
         let started = daemon.root.path().join("stdio-held.started");
@@ -822,7 +1058,7 @@ async fn stdio_bridge_finishes_accepted_work_after_stdin_eof() -> Result<()> {
 }
 
 /// A whole blob upload and a download can overlap ordinary RPCs.
-async fn transfer_attachment(driver: &Driver, thread: ThreadId) -> Result<()> {
+async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()> {
     let client = driver.requests();
     let list = ListThreads::default();
     let bytes = b"attachment data\n".repeat(40_000);
@@ -868,7 +1104,7 @@ async fn saving_an_oversized_file_reports_the_limit() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let driver = connect(&mut server, &daemon.endpoint()).await?;
         let path = daemon.root.path().join("too-large.bin");
         fs::File::create(&path)?.set_len((limits::ATTACHMENT_TOTAL_BYTES + 1) as u64)?;
         let path = path.to_str().context("non-UTF-8 fixture path")?;
@@ -894,8 +1130,8 @@ async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(20), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let driver = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let driver = connect(&mut server, &endpoint).await?;
         let bytes = b"staged before restart";
         let requests = driver.requests();
         let blob =
@@ -904,7 +1140,7 @@ async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
         stop(&mut server).await?;
         server = daemon.spawn()?;
 
-        let driver = connect(&mut server, &mut reconnect).await?;
+        let driver = connect(&mut server, &endpoint).await?;
         let id = blob.reference.blob.to_string();
         let mut prompt = Prompt::new("read this");
         prompt.append_reference(
@@ -943,8 +1179,8 @@ async fn startup_finishes_blob_collection_before_accepting_the_digest_again() ->
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(20), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let driver = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let driver = connect(&mut server, &endpoint).await?;
         let bytes = b"collect and upload again";
         let requests = driver.requests();
         let blob =
@@ -970,7 +1206,7 @@ async fn startup_finishes_blob_collection_before_accepting_the_digest_again() ->
             tx.commit()?;
         }
         server = daemon.spawn()?;
-        let driver = connect(&mut server, &mut reconnect).await?;
+        let driver = connect(&mut server, &endpoint).await?;
         ensure!(!path.exists(), "the committed unlink was left pending");
         let requests = driver.requests();
         let staged =
@@ -985,15 +1221,15 @@ async fn startup_finishes_blob_collection_before_accepting_the_digest_again() ->
 
 /// Editors show a pill's sigil; the wire and the harness see only its name.
 /// A file arrives as a link labeled by its name and a skill as `$name`.
-async fn pills_reach_the_harness_by_name(client: &Driver, thread: ThreadId) -> Result<()> {
-    use viz_client::core::{DraftData, DraftPill, PillRef, codec};
+async fn pills_reach_the_harness_by_name(client: &TestClient, thread: ThreadId) -> Result<()> {
+    use viz_client::draft::{DraftData, DraftPill, PillRef, encode};
 
     let text = "check @main.rs with $review";
     let pill = |label: &str, target| DraftPill {
         range: text.find(label).expect("label in text")..text.find(label).unwrap() + label.len(),
         reference: PillRef::new(target),
     };
-    let prompt = codec::encode(&DraftData {
+    let prompt = encode(&DraftData {
         text: text.into(),
         pills: vec![
             pill(
@@ -1044,7 +1280,7 @@ async fn pills_reach_the_harness_by_name(client: &Driver, thread: ThreadId) -> R
     Ok(())
 }
 
-async fn authentication_failure_is_recorded(client: &Driver, thread: ThreadId) -> Result<()> {
+async fn authentication_failure_is_recorded(client: &TestClient, thread: ThreadId) -> Result<()> {
     let run = send(client, thread, "auth-required").await?;
     let result = client
         .request(&WaitThread {
@@ -1086,8 +1322,8 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let run = send(&client, parent, "context").await?;
         let context = wait_answer(&client, parent, run).await?;
@@ -1160,7 +1396,7 @@ async fn peer_auth_failure_is_permanent_through_the_gateway() -> Result<()> {
         .env("PATH", env::join_paths(paths)?)
         .spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        drop(connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?);
+        drop(connect(&mut server, &origin.endpoint()).await?);
         let error = Client::connect(&origin.endpoint(), Some("peer"))
             .await
             .expect_err("an unauthenticated peer was accepted");
@@ -1207,7 +1443,7 @@ async fn malformed_ssh_handshake_is_permanent() -> Result<()> {
         .env("PATH", env::join_paths(paths)?)
         .spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let gateway = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let gateway = connect(&mut server, &origin.endpoint()).await?;
         let error = Client::connect(&origin.endpoint(), Some("peer"))
             .await
             .expect_err("a malformed handshake was accepted");
@@ -1261,7 +1497,7 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
         .env("VIZ_TEST_PEER", &peer.config)
         .spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let gateway = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let gateway = connect(&mut server, &origin.endpoint()).await?;
         let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
         ensure!(
             remote.hello.environment == "peer",
@@ -1349,7 +1585,7 @@ async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
         .env("VIZ_TEST_EOF_MARKER", &marker)
         .spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let gateway = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let gateway = connect(&mut server, &origin.endpoint()).await?;
         let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
         ensure!(
             remote.hello.environment == "peer",
@@ -1407,7 +1643,7 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
         .spawn()?;
 
     time::timeout(Duration::from_secs(70), async {
-        let client = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let client = connect(&mut server, &origin.endpoint()).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let delegate = |thread, text: &str, key: &str| -> Result<DelegateThread> {
             Ok(DelegateThread {
@@ -1427,7 +1663,7 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
         ensure!(client.request(&first).await?.id == pending.id);
 
         let mut owner = peer.spawn()?;
-        let peer_client = connect(&mut owner, &mut Reconnect::new(peer.endpoint())).await?;
+        let peer_client = connect(&mut owner, &peer.endpoint()).await?;
         fs::write(&up, "")?;
         let id = pending.id;
         let waited = origin
@@ -1515,8 +1751,8 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
         .spawn()?;
 
     time::timeout(Duration::from_secs(35), async {
-        let peer_client = connect(&mut owner, &mut Reconnect::new(peer.endpoint())).await?;
-        let client = connect(&mut server, &mut Reconnect::new(origin.endpoint())).await?;
+        let peer_client = connect(&mut owner, &peer.endpoint()).await?;
+        let client = connect(&mut server, &origin.endpoint()).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let child = client
             .request(&DelegateThread {
@@ -1588,7 +1824,7 @@ async fn an_owner_cancellation_fences_a_late_launch_and_follow_up() -> Result<()
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(15), async {
-        let client = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let client = connect(&mut server, &daemon.endpoint()).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let child = ThreadId::new();
         let key = IdempotencyKey::try_from("late-launch".to_owned())?;
@@ -1654,8 +1890,8 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let spawned = daemon
             .cli(&["agent", "spawn", "--parent", &parent.to_string(), "ask"])
@@ -1694,8 +1930,8 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
@@ -1740,8 +1976,8 @@ async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
@@ -1787,8 +2023,8 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
@@ -1853,14 +2089,11 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
 }
 
 async fn wait_pending_state(
-    client: &mut Driver,
+    client: &mut TestClient,
     thread: ThreadId,
 ) -> Result<viz_client::protocol::ThreadState> {
     loop {
-        let incoming = client.recv().await.context("thread watch closed")?;
-        let Some(change) = client.accept(incoming).await? else {
-            continue;
-        };
+        let change = client.recv().await.context("thread watch closed")?;
         if let Change::Thread {
             thread: changed,
             change: ThreadChange::State(state),
@@ -1883,8 +2116,8 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(15), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         client.watch_thread(thread).await?;
         let release = daemon.root.path().join("answered");
@@ -1975,8 +2208,8 @@ async fn an_answer_commits_while_the_harness_is_busy() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(15), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         client.watch_thread(thread).await?;
         let ready = daemon.root.path().join("ready-to-read");
@@ -2012,8 +2245,8 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let Some(Change::ThreadSnapshot { .. }) = client.watch_thread(thread).await? else {
             bail!("thread watch did not return a snapshot");
@@ -2108,7 +2341,7 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
 /// Fills a thread's queue past the old 256 KiB state budget. Each input is a
 /// held turn, so one that starts cannot finish while later pages are read.
 async fn queue_past_budget(
-    client: &Driver,
+    client: &TestClient,
     thread: ThreadId,
     root: &Path,
 ) -> Result<Vec<viz_client::protocol::RunId>> {
@@ -2145,7 +2378,7 @@ async fn queue_past_budget(
 /// Stops the running turn until the server reports the queue held, pinning it
 /// for the reads that follow.
 async fn hold_queue(
-    client: &Driver,
+    client: &TestClient,
     thread: ThreadId,
 ) -> Result<viz_client::protocol::ThreadState> {
     let mut state = client.request(&ReadThreadState { thread }).await?.state;
@@ -2175,8 +2408,8 @@ async fn queued_inputs_beyond_the_state_page_are_reachable() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("queue-release");
         let started = daemon.root.path().join("queue-release.started");
@@ -2278,9 +2511,9 @@ async fn a_thread_deleted_during_live_state_hydration_is_survivable() -> Result<
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
-        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
         let thread = writer.request(&LaunchThread::default()).await?.thread;
-        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
         let Some(Change::ThreadSnapshot { .. }) = viewer.watch_thread(thread).await? else {
             bail!("missing thread baseline before the race");
         };
@@ -2300,16 +2533,11 @@ async fn a_thread_deleted_during_live_state_hydration_is_survivable() -> Result<
             paged.queue.len()
         );
 
-        let mut pending = Vec::new();
-        while let Ok(Some(incoming)) =
-            time::timeout(Duration::from_millis(250), viewer.recv()).await
-        {
-            pending.push(incoming);
+        let mut pending = 0_u32;
+        while let Ok(Some(_)) = time::timeout(Duration::from_millis(250), viewer.recv()).await {
+            pending += 1;
         }
-        ensure!(
-            !pending.is_empty(),
-            "the pending form produced no notification"
-        );
+        ensure!(pending > 0, "the pending form produced no notification");
         writer
             .request(&DeleteThread {
                 thread,
@@ -2335,9 +2563,6 @@ async fn a_thread_deleted_during_live_state_hydration_is_survivable() -> Result<
             "ListRequests on a deleted thread returned {missing:?}"
         );
 
-        for incoming in pending {
-            viewer.accept(incoming).await?;
-        }
         let listed = viewer.request(&ListThreads::default()).await?;
         ensure!(
             listed.threads.iter().all(|summary| summary.id != thread),
@@ -2359,8 +2584,8 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let answer = complete(&client, thread, "background").await?;
         ensure!(
@@ -2408,8 +2633,8 @@ async fn importing_a_saved_session_records_its_turns() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let listed = client
             .request(&ListHarnessSessions {
                 harness: "echo".to_owned(),
@@ -2476,8 +2701,8 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let probed = client
             .request(&HarnessOptions {
                 harness: "echo".to_owned(),
@@ -2517,7 +2742,7 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
     result.context("model probe test timed out")?
 }
 
-async fn check_model_configuration(client: &Driver, root: &Path) -> Result<()> {
+async fn check_model_configuration(client: &TestClient, root: &Path) -> Result<()> {
     let launched = client
         .request(&LaunchThread {
             prompt: Some(Prompt::new("configured")),
@@ -2573,7 +2798,7 @@ async fn check_model_configuration(client: &Driver, root: &Path) -> Result<()> {
 }
 
 async fn patch_directories(
-    writer: &Driver,
+    writer: &TestClient,
     path: &str,
     edit: DirectoryEdit,
 ) -> Result<Vec<String>> {
@@ -2602,7 +2827,7 @@ async fn a_projected_project_keeps_directories_through_a_patch() -> Result<()> {
 
     let result = time::timeout(Duration::from_secs(30), async {
         let name = "p".repeat(70_000);
-        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
         let created = writer
             .request(&CreateProject {
                 path: dir.to_str().context("UTF-8 path")?.to_owned(),
@@ -2623,7 +2848,7 @@ async fn a_projected_project_keeps_directories_through_a_patch() -> Result<()> {
             .collect::<Result<_>>()?;
         patch_directories(&writer, &path, DirectoryEdit::Replace(directories.clone())).await?;
 
-        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
         let Some(Change::WorkspaceSnapshot(snapshot)) = viewer.watch_workspace().await? else {
             bail!("a large project prevented the directory baseline");
         };
@@ -2690,8 +2915,8 @@ async fn a_chosen_model_overrides_the_project_default() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let project = client
             .request(&CreateProject {
                 path: dir.to_str().context("UTF-8 path")?.to_owned(),
@@ -2819,8 +3044,8 @@ async fn switching_a_branch_notifies_directory_watchers() -> Result<()> {
     init_repo(&repo)?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(20), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut driver = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut driver = connect(&mut server, &endpoint).await?;
         let project = driver
             .request(&CreateProject {
                 path: repo.to_str().context("UTF-8 path")?.to_owned(),
@@ -2836,12 +3061,12 @@ async fn switching_a_branch_notifies_directory_watchers() -> Result<()> {
         git(&repo, &["switch", "-c", "observed"])?;
         loop {
             let incoming = driver.recv().await.context("closed directory watch")?;
-            if let Some(Change::Workspace { changes, .. }) = driver.accept(incoming).await?
-                && changes.iter().any(|change| matches!(change,
+            if let Change::Workspace { changes, .. } = incoming && changes.iter().any(|change| {
+                matches!(change,
                     WorkspaceChange::ProjectUpsert { project: updated }
                         if updated.id == project.id && updated.branch.as_deref() == Some("observed")
-                ))
-            {
+                )
+            }) {
                 return Ok(());
             }
         }
@@ -2861,8 +3086,8 @@ async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let project = client
             .request(&CreateProject {
                 path: repo.to_str().context("UTF-8 path")?.to_owned(),
@@ -2928,8 +3153,8 @@ async fn setup_failure_survives_restart_and_retry_opens_without_a_prompt() -> Re
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(60), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client
             .request(&LaunchThread {
                 placement: Placement {
@@ -2974,8 +3199,8 @@ async fn setup_failure_survives_restart_and_retry_opens_without_a_prompt() -> Re
         stop(&mut server).await?;
         drop(client);
         server = daemon.spawn()?;
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let state = client.request(&ReadThreadState { thread }).await?.state;
         ensure!(
             state
@@ -3028,8 +3253,8 @@ async fn prompt_launch_records_setup_failure() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(60), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let launched = client
             .request(&LaunchThread {
                 prompt: Some(Prompt::new("hello")),
@@ -3105,8 +3330,8 @@ async fn setup_retry_survives_crash_before_the_session_opens() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(60), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client
             .request(&LaunchThread {
                 placement: Placement {
@@ -3131,8 +3356,8 @@ async fn setup_retry_survives_crash_before_the_session_opens() -> Result<()> {
         drop(client);
         server = daemon.spawn()?;
 
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let state = client.request(&ReadThreadState { thread }).await?.state;
         ensure!(
             state.setup_failure.is_some(),
@@ -3178,8 +3403,8 @@ async fn permanent_spawn_failure_is_an_invalid_option() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client
             .request(&LaunchThread {
                 placement: Placement {
@@ -3221,8 +3446,8 @@ async fn held_queue_survives_restart_and_can_be_released() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(60), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
@@ -3264,8 +3489,8 @@ async fn held_queue_survives_restart_and_can_be_released() -> Result<()> {
         stop(&mut server).await?;
         drop(client);
         server = daemon.spawn()?;
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let state = client.request(&ReadThreadState { thread }).await?.state;
         ensure!(
             state.held,
@@ -3314,8 +3539,8 @@ async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
@@ -3377,8 +3602,8 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let path = daemon.root.path().join("slow");
         let run = send(&client, thread, &format!("slow {}", path.display())).await?;
@@ -3464,7 +3689,7 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
 }
 
 async fn send(
-    client: &Driver,
+    client: &TestClient,
     thread: ThreadId,
     prompt: &str,
 ) -> Result<viz_client::protocol::RunId> {
@@ -3478,7 +3703,7 @@ async fn send(
         .run)
 }
 
-async fn queued(client: &Driver, thread: ThreadId) -> Result<Vec<viz_client::protocol::RunId>> {
+async fn queued(client: &TestClient, thread: ThreadId) -> Result<Vec<viz_client::protocol::RunId>> {
     Ok(client
         .request(&ReadThreadState { thread })
         .await?
@@ -3490,7 +3715,7 @@ async fn queued(client: &Driver, thread: ThreadId) -> Result<Vec<viz_client::pro
 }
 
 async fn wait_answer(
-    client: &Driver,
+    client: &TestClient,
     thread: ThreadId,
     run: viz_client::protocol::RunId,
 ) -> Result<String> {
@@ -3533,7 +3758,7 @@ async fn wait_for_attempts(path: &Path, expected: usize) -> Result<()> {
 
 /// Polls a thread's state until `ready` accepts it.
 async fn wait_for_state(
-    client: &Driver,
+    client: &TestClient,
     thread: ThreadId,
     timeout: Duration,
     ready: impl Fn(&ThreadState) -> bool,
@@ -3588,7 +3813,7 @@ async fn wait_started(releases: &[PathBuf], allowed: &[usize], wanted: &[usize])
     }
 }
 
-async fn launch_holds(client: &Driver, releases: &[PathBuf]) -> Result<Vec<(ThreadId, RunId)>> {
+async fn launch_holds(client: &TestClient, releases: &[PathBuf]) -> Result<Vec<(ThreadId, RunId)>> {
     let mut runs = Vec::with_capacity(releases.len());
     for release in releases {
         let thread = client.request(&LaunchThread::default()).await?.thread;
@@ -3609,7 +3834,7 @@ async fn launch_holds(client: &Driver, releases: &[PathBuf]) -> Result<Vec<(Thre
 
 /// Waits until `thread` either starts its held input or records a capacity
 /// wait, so the caller observes admission's decision before queueing more.
-async fn await_admission(client: &Driver, thread: ThreadId, release: &Path) -> Result<()> {
+async fn await_admission(client: &TestClient, thread: ThreadId, release: &Path) -> Result<()> {
     time::timeout(Duration::from_secs(10), async {
         loop {
             if release.with_extension("started").exists() {
@@ -3625,7 +3850,7 @@ async fn await_admission(client: &Driver, thread: ThreadId, release: &Path) -> R
     .context("waiting for a launch to resolve admission")?
 }
 
-async fn capacity(client: &Driver, thread: ThreadId) -> Result<Option<CapacityWait>> {
+async fn capacity(client: &TestClient, thread: ThreadId) -> Result<Option<CapacityWait>> {
     Ok(client
         .request(&ReadThreadState { thread })
         .await?
@@ -3633,7 +3858,7 @@ async fn capacity(client: &Driver, thread: ThreadId) -> Result<Option<CapacityWa
         .capacity)
 }
 
-async fn interrupted(client: &Driver, thread: ThreadId, run: RunId) -> Result<bool> {
+async fn interrupted(client: &TestClient, thread: ThreadId, run: RunId) -> Result<bool> {
     let outcome = client
         .request(&WaitThread {
             thread,
@@ -3659,8 +3884,8 @@ async fn quota_capacity_survives_restart() -> Result<()> {
     )?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
         let releases = hold_releases(daemon.root.path(), "restart", 5);
         let runs = launch_holds(&client, &releases).await?;
         wait_started(&releases, &[0, 1], &[0, 1]).await?;
@@ -3689,8 +3914,8 @@ async fn quota_capacity_survives_restart() -> Result<()> {
         fs::write(&releases[1], "")?;
 
         let mut restarted = daemon.spawn()?;
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let client = connect(&mut restarted, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut restarted, &endpoint).await?;
 
         // The two interrupted attempts must not be re-run, and their slots
         // must not let the three queued runs exceed the limit.
@@ -3737,8 +3962,8 @@ async fn daemon_restart_restores_selection() -> Result<()> {
     let mut server = daemon.spawn()?;
 
     let result = time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut client = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut client = connect(&mut server, &endpoint).await?;
         let selected = client.request(&LaunchThread::default()).await?.thread;
         let deleted = client.request(&LaunchThread::default()).await?.thread;
         ensure!(
@@ -3763,11 +3988,6 @@ async fn daemon_restart_restores_selection() -> Result<()> {
             matches!(watches.thread, Some((id, _)) if id == selected),
             "the selected thread was not watched before the restart"
         );
-        let environment = reconnect
-            .environment()
-            .context("connecting did not record the environment")?
-            .to_owned();
-
         let requests = client.requests();
         let wait = WaitThread {
             thread: selected,
@@ -3798,11 +4018,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
         drop(client);
 
         server = daemon.spawn()?;
-        let mut client = connect(&mut server, &mut reconnect).await?;
-        ensure!(
-            reconnect.environment() == Some(environment.as_str()),
-            "reconnect changed the environment across the restart"
-        );
+        let mut client = connect(&mut server, &endpoint).await?;
         restore_after_restart(&mut client, selected, deleted).await?;
         // The harness from before the restart may still be holding.
         fs::write(&release, "")?;
@@ -3885,7 +4101,7 @@ async fn a_client_starts_the_server() -> Result<()> {
 }
 
 /// Sends SIGTERM and waits for the connection to close.
-async fn terminate(server: &mut Child, client: &mut Driver) -> Result<()> {
+async fn terminate(server: &mut Child, client: &mut TestClient) -> Result<()> {
     let pid = server.id().context("viz server has no pid")?;
     let status = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -3909,7 +4125,7 @@ async fn terminate(server: &mut Child, client: &mut Driver) -> Result<()> {
 }
 
 async fn restore_after_restart(
-    client: &mut Driver,
+    client: &mut TestClient,
     selected: ThreadId,
     deleted: ThreadId,
 ) -> Result<()> {
@@ -3943,7 +4159,7 @@ async fn restore_after_restart(
 }
 
 /// Runs one prompt to completion and returns the harness's answer.
-async fn complete(client: &Driver, thread: ThreadId, prompt: &str) -> Result<String> {
+async fn complete(client: &TestClient, thread: ThreadId, prompt: &str) -> Result<String> {
     let sent = client
         .request(&SendInput {
             thread,
@@ -3966,7 +4182,11 @@ async fn complete(client: &Driver, thread: ThreadId, prompt: &str) -> Result<Str
     }
 }
 
-async fn restore_prompt(client: Driver, endpoint: Endpoint, thread: ThreadId) -> Result<Driver> {
+async fn restore_prompt(
+    client: TestClient,
+    endpoint: Endpoint,
+    thread: ThreadId,
+) -> Result<TestClient> {
     let input = SendInput {
         thread,
         prompt: Some(Prompt::new("smoke")),
@@ -3975,8 +4195,7 @@ async fn restore_prompt(client: Driver, endpoint: Endpoint, thread: ThreadId) ->
     let sent = client.request(&input).await?;
     drop(client);
 
-    let mut reconnect = Reconnect::new(endpoint);
-    let mut client = reconnect.connect().await?;
+    let mut client = TestClient::connect(&endpoint, None).await?;
     let watches = client.restore_watches(Some(thread)).await?;
     ensure!(
         watches
@@ -4010,7 +4229,7 @@ async fn restore_prompt(client: Driver, endpoint: Endpoint, thread: ThreadId) ->
     Ok(client)
 }
 
-async fn permissions_auto_approve(client: &Driver, thread: ThreadId) -> Result<()> {
+async fn permissions_auto_approve(client: &TestClient, thread: ThreadId) -> Result<()> {
     let sent = client
         .request(&SendInput {
             thread,
@@ -4050,8 +4269,8 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut driver = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut driver = connect(&mut server, &endpoint).await?;
         let mut ids = Vec::new();
         for index in 0..3 {
             let id = DraftId::new();
@@ -4097,7 +4316,7 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
         drop(driver);
         stop(&mut server).await?;
         server = daemon.spawn()?;
-        let driver = connect(&mut server, &mut reconnect).await?;
+        let driver = connect(&mut server, &endpoint).await?;
         ensure!(matches!(
             driver
                 .request(&WatchWorkspace {
@@ -4122,16 +4341,14 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
 }
 
 #[tokio::test]
-async fn a_resumed_thread_matches_fresh_history_after_a_multipage_outage() -> Result<()> {
+async fn a_reconnected_thread_matches_fresh_history_after_a_multipage_outage() -> Result<()> {
     use viz_client::protocol::{StreamId, Watch, WatchPage, limits};
     use viz_transcript::Transcript;
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(40), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut driver = connect(&mut server, &mut reconnect).await?;
-        let writer = Driver::connect(&daemon.endpoint(), None).await?;
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
         let release = daemon.root.path().join("journal-release");
         let launched = writer.request(&LaunchThread {
             prompt: Some(Prompt::new(format!("journal {}", release.display()))),
@@ -4150,12 +4367,6 @@ async fn a_resumed_thread_matches_fresh_history_after_a_multipage_outage() -> Re
             }
             time::sleep(Duration::from_millis(10)).await;
         };
-        let Some(Change::ThreadSnapshot { state, .. }) = driver.watch_thread(thread).await? else {
-            bail!("missing initial thread baseline");
-        };
-        let mut transcript = Transcript::from_entries(&state.page.entries, state.page.before);
-        let recovery = driver.take_recovery();
-        drop(driver);
         fs::write(&release, "")?;
         let settled = writer.request(&WaitThread { thread, run: launched.run, timeout_ms: Some(20_000) }).await?;
         ensure!(settled.run.is_some_and(|run| run.state.status().is_settled()));
@@ -4163,16 +4374,13 @@ async fn a_resumed_thread_matches_fresh_history_after_a_multipage_outage() -> Re
         let WatchPage::Replay { more: true, .. } = writer.request(&Watch { since: Some(cursor), ..watch }).await? else {
             bail!("fixture did not span more than one replay page");
         };
-        let mut resumed = Driver::connect(&daemon.endpoint(), None).await?;
-        resumed.restore_recovery(recovery);
-        let Some(Change::ThreadSnapshot { state, .. }) = resumed.watch_thread(thread).await? else {
-            bail!("missing resumed thread state");
+        let mut reconnected = TestClient::connect(&daemon.endpoint(), None).await?;
+        let Some(Change::ThreadSnapshot { state, .. }) = reconnected.watch_thread(thread).await? else {
+            bail!("missing reconnected thread state");
         };
-        ensure!(state.resumed, "thread used a replacement baseline instead of replay");
-        transcript.append(&state.page.entries);
+        ensure!(!state.resumed, "reconnecting used a replay instead of a full snapshot");
+        let transcript = Transcript::from_entries(&state.page.entries, state.page.before);
 
-        let oldest = state.page.entries.first().context("no replay upserts")?;
-        ensure!(oldest.rev > 0, "original tool entry was not revised");
         let mut fresh = Transcript::default();
         let mut anchor = EntryAnchor::default();
         let mut pages = Vec::new();
@@ -4189,12 +4397,12 @@ async fn a_resumed_thread_matches_fresh_history_after_a_multipage_outage() -> Re
         for page in pages.iter().rev() {
             fresh.append(&page.entries);
         }
-        ensure!(transcript.items.len() == fresh.items.len(), "replayed history has a gap");
-        for (resumed, fresh) in transcript.items.iter().zip(&fresh.items) {
-            ensure!(format!("{resumed:?}") == format!("{fresh:?}"), "row {} differs after replay", fresh.key());
+        ensure!(transcript.items.len() == fresh.items.len(), "reconnected history has a gap");
+        for (reconnected, fresh) in transcript.items.iter().zip(&fresh.items) {
+            ensure!(format!("{reconnected:?}") == format!("{fresh:?}"), "row {} differs after reconnect", fresh.key());
         }
         Ok::<_, anyhow::Error>(())
-    }).await.context("resumable thread watch test timed out")??;
+    }).await.context("reconnected thread snapshot test timed out")??;
     stop(&mut server).await
 }
 
@@ -4203,8 +4411,8 @@ async fn an_idle_thread_watch_survives_journal_retention() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(120), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut driver = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut driver = connect(&mut server, &endpoint).await?;
         ensure!(
             matches!(
                 driver.watch_workspace().await?,
@@ -4220,43 +4428,32 @@ async fn an_idle_thread_watch_survives_journal_retention() -> Result<()> {
             ),
             "thread watch did not return a baseline"
         );
+        let live = driver.live_client()?;
         let other = driver.request(&LaunchThread::default()).await?;
         // Each update journals a thread and a directory row. Staying above
         // the 8192-row retention window prunes the watched thread's baseline.
-        // Drain in batches so the cursor-only frames advance the idle watch
-        // without overflowing the notification inbox.
+        // The session drains its own connection, so these updates advance the
+        // idle watch instead of overflowing its notification inbox.
         for batch in 0..50_u32 {
             for index in 0..100_u32 {
-                driver
-                    .request(&UpdateThread {
-                        thread: other.thread,
-                        title: Patch::Set(format!("other {batch} {index}")),
-                        project: Patch::Keep,
-                    })
-                    .await?;
-            }
-            loop {
-                match time::timeout(Duration::from_millis(25), driver.recv()).await {
-                    Ok(Some(incoming)) => {
-                        let _ = driver.accept(incoming).await?;
-                    }
-                    Ok(None) => bail!("socket closed while draining journal updates"),
-                    Err(_) => break,
-                }
+                live.request(&UpdateThread {
+                    thread: other.thread,
+                    title: Patch::Set(format!("other {batch} {index}")),
+                    project: Patch::Keep,
+                })
+                .await?;
             }
         }
-        let recovery = driver.take_recovery();
         drop(driver);
-        let mut resumed = Driver::connect(&daemon.endpoint(), None).await?;
-        resumed.restore_recovery(recovery);
+        let mut reconnected = TestClient::connect(&daemon.endpoint(), None).await?;
         let Some(Change::ThreadSnapshot { state, .. }) =
-            resumed.watch_thread(watched.thread).await?
+            reconnected.watch_thread(watched.thread).await?
         else {
-            bail!("missing resumed thread state");
+            bail!("missing reconnected thread state");
         };
         ensure!(
-            state.resumed,
-            "an idle watch fell back to a baseline after retention"
+            !state.resumed,
+            "an idle watch replayed instead of taking a fresh baseline after retention"
         );
         Ok::<_, anyhow::Error>(())
     })
@@ -4335,14 +4532,14 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
 
 /// One editor of a draft, as a client drives [`DraftSync`].
 struct Editor {
-    driver: Driver,
+    driver: TestClient,
     directory: viz_client::workspace::WorkspaceReplica,
-    sync: viz_client::core::DraftSync,
+    sync: viz_client::draft::DraftSync,
     prompt: Prompt,
 }
 
 impl Editor {
-    async fn open(mut driver: Driver, id: viz_client::protocol::DraftId) -> Result<Self> {
+    async fn open(mut driver: TestClient, id: viz_client::protocol::DraftId) -> Result<Self> {
         let Some(Change::WorkspaceSnapshot(snapshot)) = driver.watch_workspace().await? else {
             bail!("missing directory baseline");
         };
@@ -4352,7 +4549,7 @@ impl Editor {
                 snapshot.seq,
                 snapshot.state,
             ),
-            sync: viz_client::core::DraftSync::default(),
+            sync: viz_client::draft::DraftSync::default(),
             prompt: Prompt::default(),
         };
         let action = editor.sync.open(id, &editor.directory, &editor.prompt);
@@ -4360,9 +4557,9 @@ impl Editor {
         Ok(editor)
     }
 
-    async fn act(&mut self, mut action: Option<viz_client::core::DraftAction>) -> Result<()> {
+    async fn act(&mut self, mut action: Option<viz_client::draft::DraftAction>) -> Result<()> {
         use viz_client::{
-            core::DraftAction,
+            draft::DraftAction,
             protocol::{DeleteDraft, ReadDraft, SaveDraft},
         };
         while let Some(next) = action.take() {
@@ -4402,12 +4599,11 @@ impl Editor {
     /// Follows the directory until the editor shows `text`.
     async fn shows(&mut self, text: &str) -> Result<()> {
         while self.prompt.text != text {
-            let incoming = self.driver.recv().await.context("socket closed")?;
-            match self.driver.accept(incoming).await? {
-                Some(Change::Workspace { seq, changes }) => {
+            match self.driver.recv().await.context("socket closed")? {
+                Change::Workspace { seq, changes } => {
                     self.directory.apply_batch(seq, changes);
                 }
-                Some(Change::WorkspaceSnapshot(snapshot)) => {
+                Change::WorkspaceSnapshot(snapshot) => {
                     self.directory.apply_snapshot(snapshot.seq, snapshot.state);
                 }
                 _ => continue,
@@ -4426,10 +4622,10 @@ async fn two_editors_follow_one_draft() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
+        let endpoint = daemon.endpoint();
         let id = viz_client::protocol::DraftId::new();
-        let mut tui = Editor::open(connect(&mut server, &mut reconnect).await?, id).await?;
-        let mut desktop = Editor::open(connect(&mut server, &mut reconnect).await?, id).await?;
+        let mut tui = Editor::open(connect(&mut server, &endpoint).await?, id).await?;
+        let mut desktop = Editor::open(connect(&mut server, &endpoint).await?, id).await?;
 
         tui.type_and_save("plan the release").await?;
         desktop.shows("plan the release").await?;
@@ -4444,7 +4640,7 @@ async fn two_editors_follow_one_draft() -> Result<()> {
         desktop.type_and_save("saved elsewhere meanwhile").await?;
         let revision = loop {
             let incoming = tui.driver.recv().await.context("socket closed")?;
-            if let Some(Change::Workspace { seq, changes }) = tui.driver.accept(incoming).await? {
+            if let Change::Workspace { seq, changes } = incoming {
                 tui.directory.apply_batch(seq, changes);
                 let action = tui.sync.directory(&tui.directory, &tui.prompt);
                 tui.act(action).await?;
@@ -4457,7 +4653,7 @@ async fn two_editors_follow_one_draft() -> Result<()> {
         tui.type_and_save("typed, now saved").await?;
         desktop.shows("typed, now saved").await?;
 
-        let reopened = Editor::open(connect(&mut server, &mut reconnect).await?, id).await?;
+        let reopened = Editor::open(connect(&mut server, &endpoint).await?, id).await?;
         ensure!(reopened.prompt.text == "typed, now saved");
         Ok::<_, anyhow::Error>(())
     })
@@ -4468,14 +4664,37 @@ async fn two_editors_follow_one_draft() -> Result<()> {
 
 #[tokio::test]
 async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftTarget, SaveDraft};
+    use viz_client::protocol::{
+        Draft, DraftId, DraftTarget, SaveDraft, StreamId, WatchPage, WatchWorkspace,
+    };
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut driver = connect(&mut server, &mut reconnect).await?;
-        driver.watch_workspace().await?;
+        let endpoint = daemon.endpoint();
+        let driver = connect(&mut server, &endpoint).await?;
+        let watch = WatchWorkspace {
+            stream: StreamId(1),
+            since: None,
+            next: false,
+        };
+        let WatchPage::Baseline { cursor, .. } = driver.request(&watch).await? else {
+            bail!("workspace watch did not return a baseline");
+        };
+        // Open the live subscription from the baseline cursor so journal
+        // changes reach this connection.
+        ensure!(
+            matches!(
+                driver
+                    .request(&WatchWorkspace {
+                        since: Some(cursor),
+                        ..watch
+                    })
+                    .await?,
+                WatchPage::Replay { more: false, .. }
+            ),
+            "workspace watch did not open a live subscription"
+        );
         let id = DraftId::new();
         let mut latest = 0;
         for updated_at in 1..=1100 {
@@ -4496,7 +4715,6 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
             latest = updated_at;
         }
         ensure!(latest > 0, "no draft save was acknowledged");
-        while driver.recv().await.is_some() {}
         let reason = driver
             .requests()
             .close_reason()
@@ -4505,7 +4723,7 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
             reason.contains("notification queue overflowed"),
             "unexpected close reason: {reason}"
         );
-        let mut resumed = connect(&mut server, &mut reconnect).await?;
+        let mut resumed = connect(&mut server, &endpoint).await?;
         let Some(Change::WorkspaceSnapshot(snapshot)) = resumed.watch_workspace().await? else {
             bail!("reconnect did not return a workspace baseline");
         };
@@ -4533,8 +4751,8 @@ async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines()
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(60), async {
-        let mut reconnect = Reconnect::new(daemon.endpoint());
-        let mut connection = connect(&mut server, &mut reconnect).await?;
+        let endpoint = daemon.endpoint();
+        let mut connection = connect(&mut server, &endpoint).await?;
         let thread = connection.request(&LaunchThread::default()).await?.thread;
         let baseline = connection
             .request(&Watch {
@@ -4574,7 +4792,7 @@ async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines()
 
         // A reconnect asks for fresh baselines rather than replaying notes
         // queued on the closed stream.
-        let mut resumed = connect(&mut server, &mut reconnect).await?;
+        let mut resumed = connect(&mut server, &endpoint).await?;
         let replacement = resumed.watch_thread(thread).await?;
         ensure!(
             matches!(
@@ -4604,7 +4822,7 @@ async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Res
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(20), async {
-        let driver = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let driver = connect(&mut server, &daemon.endpoint()).await?;
         let mut projects = Vec::new();
         for index in 0..34 {
             let path = daemon.root.path().join(format!("project-{index}"));
@@ -4679,15 +4897,12 @@ fn replayed_big_tool(changes: &[ThreadChange]) -> Option<&Entry> {
     None
 }
 
-async fn committed_big_tool(viewer: &mut Driver) -> Result<Entry> {
+async fn committed_big_tool(viewer: &mut TestClient) -> Result<Entry> {
     loop {
-        let incoming = time::timeout(Duration::from_secs(10), viewer.recv())
+        let change = time::timeout(Duration::from_secs(10), viewer.recv())
             .await
             .context("the committed big tool was dropped")?
             .context("viewer closed before the committed big tool")?;
-        let Some(change) = viewer.accept(incoming).await? else {
-            continue;
-        };
         if let Change::Thread {
             change: ThreadChange::Upsert(entries),
             ..
@@ -4712,7 +4927,7 @@ fn assert_bounded_big_tool(entry: &Entry) -> Result<()> {
 }
 
 async fn replay_all(
-    writer: &Driver,
+    writer: &TestClient,
     watch: &Watch,
     mut since: Option<JournalCursor>,
 ) -> Result<Vec<ThreadChange>> {
@@ -4734,7 +4949,7 @@ async fn replay_all(
     }
 }
 
-async fn all_entries(writer: &Driver, thread: ThreadId) -> Result<Vec<Entry>> {
+async fn all_entries(writer: &TestClient, thread: ThreadId) -> Result<Vec<Entry>> {
     let mut anchor = EntryAnchor::default();
     let mut entries = Vec::new();
     loop {
@@ -4768,22 +4983,19 @@ async fn opaque_tool_metadata_keeps_the_tool_hydratable() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {
-        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
         let thread = writer.request(&LaunchThread::default()).await?.thread;
-        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
         let Some(Change::ThreadSnapshot { .. }) = viewer.watch_thread(thread).await? else {
             bail!("missing thread baseline");
         };
         let run = send(&writer, thread, "meta-tool").await?;
 
         let committed = loop {
-            let incoming = time::timeout(Duration::from_secs(10), viewer.recv())
+            let change = time::timeout(Duration::from_secs(10), viewer.recv())
                 .await
                 .context("the committed metadata tool was dropped")?
                 .context("viewer closed before the metadata tool")?;
-            let Some(change) = viewer.accept(incoming).await? else {
-                continue;
-            };
             if let Change::Thread {
                 change: ThreadChange::Upsert(entries),
                 ..
@@ -4856,7 +5068,7 @@ async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(60), async {
         let release = daemon.root.path().join("big-tool-release");
-        let writer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
         let launched = writer
             .request(&LaunchThread {
                 prompt: Some(Prompt::new(format!("big-tool {}", release.display()))),
@@ -4864,7 +5076,7 @@ async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
             })
             .await?;
         let thread = launched.thread;
-        let mut viewer = connect(&mut server, &mut Reconnect::new(daemon.endpoint())).await?;
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
         let Some(Change::ThreadSnapshot { state, .. }) = viewer.watch_thread(thread).await? else {
             bail!("missing thread baseline");
         };
@@ -4874,10 +5086,10 @@ async fn oversized_tool_is_bounded_live_replay_and_history() -> Result<()> {
                 .await
                 .context("live big tool was dropped before delivery")?
                 .context("viewer closed before the live big tool")?;
-            let Some(Change::Thread {
+            let Change::Thread {
                 change: ThreadChange::Live(delta),
                 ..
-            }) = viewer.accept(incoming).await?
+            } = incoming
             else {
                 continue;
             };

@@ -6,6 +6,7 @@
 //! watches, drafts, ranking, presentation text) belong in `viz-client` or
 //! `viz-transcript`, not here.
 
+pub mod async_slot;
 pub mod cache;
 pub mod completion;
 mod completion_match;
@@ -27,7 +28,9 @@ pub mod shell;
 pub mod sidebar;
 pub mod sidebar_outline;
 pub mod submission;
-pub use viz_client::core::{AsyncSlot, Ticket};
+pub use viz_client::Ticket;
+
+pub use self::async_slot::AsyncSlot;
 pub mod subagents;
 pub mod timeline;
 pub use viz_transcript as transcript;
@@ -342,7 +345,7 @@ impl Model {
     pub fn history_request(&self) -> Option<viz_client::protocol::EntryAnchor> {
         self.open_thread()?
             .pending_history()
-            .map(viz_client::core::PendingHistory::anchor)
+            .map(cache::PendingHistory::anchor)
     }
 
     /// Whether the viewport is showing a detached search window.

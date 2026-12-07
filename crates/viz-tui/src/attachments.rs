@@ -5,7 +5,7 @@ use std::{
 };
 
 use tokio::{process::Command, time::timeout};
-use viz_client::{core::DraftAttachment, links::parse_file_uri, protocol::limits};
+use viz_client::{draft::DraftAttachment, links::parse_file_uri, protocol::limits};
 
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
 

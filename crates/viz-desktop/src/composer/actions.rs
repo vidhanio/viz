@@ -189,7 +189,7 @@ impl PillPalette {
 
     /// Styles the typed target carried by the editor mark.
     pub(super) fn style(&self, mark: &str) -> PillStyle {
-        viz_client::core::PillRef::from_mark(mark).map_or_else(PillStyle::default, |mark| {
+        viz_client::draft::PillRef::from_mark(mark).map_or_else(PillStyle::default, |mark| {
             crate::pills::editor_style(&Pill::of_ref(&mark.target), &self.0)
         })
     }

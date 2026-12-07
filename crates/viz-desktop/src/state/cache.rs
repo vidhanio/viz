@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use viz_client::{
-    core::{EntryRevisions, PendingHistory},
     protocol::{
         Entry, EntryAnchor, EntryId, GitBranch, Harness, Project, ThreadId, ThreadState,
         ThreadSummary, Worktree,
@@ -35,21 +34,17 @@ pub struct OpenThread {
     pub loading: bool,
     /// Detached search window while the watched transcript continues updating.
     pub history: Option<HistoryWindow>,
-    /// Outstanding viewport request and the revisions observed while waiting.
+    /// Outstanding viewport request and the entries observed while waiting.
     pending_history: Option<PendingHistory>,
     /// Per-attachment inline preview fetch lifecycle, keyed by attachment id.
     ///
     /// Decoded GPU textures live outside the pure model in `ShellWidgets`,
     /// strictly scoped to the active open thread.
     pub media_slots: HashMap<String, AsyncSlot<()>>,
-    /// Newest committed revisions for entries in this thread's transcript
-    /// windows. Owned by the open thread so replacing it drops the whole
-    /// index.
-    pub revisions: EntryRevisions,
 }
 
 impl OpenThread {
-    /// Starts retaining revisions for a history page request.
+    /// Starts retaining observed entries for a history page request.
     pub fn begin_history(&mut self, anchor: EntryAnchor, ticket: Ticket) {
         self.pending_history = Some(PendingHistory::new(anchor, ticket));
     }
@@ -60,32 +55,86 @@ impl OpenThread {
         self.pending_history.as_ref()
     }
 
-    /// Drops the outstanding request and its request-scoped revisions.
+    /// Drops the outstanding request.
     pub fn cancel_history(&mut self) {
         self.pending_history = None;
     }
 
-    /// Drops every revision index for a transcript that is being replaced.
-    pub fn forget_revisions(&mut self) {
-        self.cancel_history();
-        self.revisions.forget();
-    }
-
-    /// Retains revisions for installed windows and an outstanding page.
+    /// Retains entries delivered by the watch while a history page is pending.
     pub fn observe_entries(&mut self, entries: &[Entry]) {
-        self.revisions.observe(entries);
         if let Some(pending) = &mut self.pending_history {
             pending.observe(entries);
         }
     }
 
-    /// Reconciles a page against installed windows and the outstanding request.
+    /// Replaces stale page rows with the newer entries the watch delivered
+    /// while the page was in flight.
     pub fn reconcile_page(&self, entries: &mut [Entry]) {
         if let Some(pending) = &self.pending_history {
-            pending.reconcile(&self.revisions, entries);
-        } else {
-            self.revisions.reconcile(entries);
+            pending.reconcile(entries);
         }
+    }
+}
+
+/// One outstanding history page request and the entries observed while it was
+/// in flight.
+#[derive(Debug, Clone)]
+pub struct PendingHistory {
+    anchor: EntryAnchor,
+    ticket: Ticket,
+    observed: HashMap<EntryId, Entry>,
+}
+
+impl PendingHistory {
+    /// Starts a request for `anchor` identified by `ticket`.
+    #[must_use]
+    pub fn new(anchor: EntryAnchor, ticket: Ticket) -> Self {
+        Self {
+            anchor,
+            ticket,
+            observed: HashMap::new(),
+        }
+    }
+
+    /// The page position this request is waiting for.
+    #[must_use]
+    pub const fn anchor(&self) -> EntryAnchor {
+        self.anchor
+    }
+
+    /// Whether a completion belongs to this request.
+    #[must_use]
+    pub fn matches(&self, anchor: EntryAnchor, ticket: Ticket) -> bool {
+        self.anchor == anchor && self.ticket == ticket
+    }
+
+    /// Retains the newest revision of every entry delivered while waiting.
+    pub fn observe<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) {
+        for entry in entries {
+            if self
+                .observed
+                .get(&entry.id)
+                .is_none_or(|known| entry.rev > known.rev)
+            {
+                self.observed.insert(entry.id, entry.clone());
+            }
+        }
+    }
+
+    /// Replaces page rows that are older than an observed revision.
+    ///
+    /// Returns whether any row was replaced.
+    pub fn reconcile(&self, entries: &mut [Entry]) -> bool {
+        let mut replaced = false;
+        for entry in entries.iter_mut() {
+            if let Some(newer) = self.observed.get(&entry.id)
+                && newer.rev > entry.rev
+            {
+                *entry = newer.clone();
+                replaced = true;
+            }
+        }
+        replaced
     }
 }
 
@@ -132,7 +181,7 @@ pub struct EnvironmentView {
     /// another draft is open.
     pub drafts: BTreeMap<viz_client::protocol::DraftId, DraftData>,
     /// The open draft's sync with the server, and unacknowledged writes.
-    pub sync: viz_client::core::DraftSync,
+    pub sync: viz_client::draft::DraftSync,
     /// Per-thread disclosure overrides (`true` = open, `false` = closed).
     pub folds: BTreeMap<ThreadId, HashMap<String, bool>>,
     /// Sent prompt recall history keyed by thread id.
@@ -263,60 +312,5 @@ impl EnvState {
             .open_thread
             .get_or_insert_with(|| (id, OpenThread::default()))
             .1
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use viz_client::{
-        core::RevisionWindow,
-        protocol::{Entry, EntryData, EntryId, Prompt},
-    };
-
-    use super::*;
-
-    const FIRST: ThreadId = ThreadId::from_u128(1);
-    const SECOND: ThreadId = ThreadId::from_u128(2);
-    const ENTRY: EntryId = EntryId::from_u128(3);
-
-    fn entry(rev: u64) -> Entry {
-        Entry {
-            id: ENTRY,
-            rev,
-            full: None,
-            data: EntryData::Prompt {
-                prompt: Prompt::new("text"),
-            },
-        }
-    }
-
-    #[test]
-    fn replacing_the_open_thread_drops_its_revision_index() {
-        let mut cache = EnvState::default();
-        {
-            let open = cache.open_thread_mut(FIRST);
-            open.revisions
-                .set_window(RevisionWindow::Transcript, [ENTRY]);
-            open.revisions.observe([&entry(1)]);
-        }
-        // A normal selection installs the new thread before a reset can call
-        // `retain_open_thread`; dropping the old OpenThread must own cleanup.
-        cache.open_thread_mut(SECOND);
-        let open = cache.open_thread_mut(FIRST);
-        let mut page = [entry(0)];
-
-        assert!(!open.revisions.reconcile(&mut page));
-    }
-
-    #[test]
-    fn closing_a_history_window_releases_its_revisions() {
-        let mut cache = EnvState::default();
-        let open = cache.open_thread_mut(FIRST);
-        open.revisions.set_window(RevisionWindow::History, [ENTRY]);
-        open.revisions.observe([&entry(1)]);
-        open.revisions.clear_window(RevisionWindow::History);
-        let mut page = [entry(0)];
-
-        assert!(!open.revisions.reconcile(&mut page));
     }
 }

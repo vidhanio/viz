@@ -17,7 +17,125 @@ use super::{
 
 /// The window's default size on launch, in points; headless renders use it too.
 pub const WINDOW_SIZE: (f32, f32) = (1240.0, 760.0);
-pub use viz_client::core::{SessionId, Status, ThreadWatch, WatchPhase};
+pub use viz_client::{SessionId, Status};
+
+/// The thread watch requested and the one whose baseline is installed.
+///
+/// A replacement watch keeps its predecessor live until the new baseline
+/// arrives, so only one thread feeds the pane at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WatchState {
+    /// No thread is watched.
+    #[default]
+    Closed,
+    /// A replacement was requested; `previous` stays live until its baseline.
+    Loading {
+        /// The thread whose baseline is awaited.
+        requested: ThreadId,
+        /// The watch kept live until the baseline arrives.
+        previous: Option<ThreadId>,
+    },
+    /// The thread whose baseline is installed.
+    Live(ThreadId),
+}
+
+impl WatchState {
+    /// The live watch, including a predecessor kept during a replacement.
+    #[must_use]
+    pub const fn live(self) -> Option<ThreadId> {
+        match self {
+            Self::Closed | Self::Loading { previous: None, .. } => None,
+            Self::Loading {
+                previous: Some(previous),
+                ..
+            } => Some(previous),
+            Self::Live(thread) => Some(thread),
+        }
+    }
+
+    /// The newly requested watch, if a baseline is still pending.
+    #[must_use]
+    pub const fn requested(self) -> Option<ThreadId> {
+        match self {
+            Self::Loading { requested, .. } => Some(requested),
+            Self::Closed | Self::Live(_) => None,
+        }
+    }
+
+    /// The newest watch: the requested one, else the live one.
+    #[must_use]
+    pub const fn latest(self) -> Option<ThreadId> {
+        match self {
+            Self::Closed => None,
+            Self::Loading { requested, .. } => Some(requested),
+            Self::Live(thread) => Some(thread),
+        }
+    }
+
+    /// Starts loading `thread`, keeping the current live watch until its
+    /// baseline arrives.
+    pub const fn begin(&mut self, thread: ThreadId) {
+        *self = Self::Loading {
+            requested: thread,
+            previous: self.live(),
+        };
+    }
+
+    /// Accepts `thread` as live when `baseline` is the requested watch, and
+    /// reports whether a change from `thread` applies now.
+    pub fn accept(&mut self, thread: ThreadId, baseline: bool) -> bool {
+        if baseline && self.requested() == Some(thread) {
+            *self = Self::Live(thread);
+        }
+        self.live() == Some(thread)
+    }
+
+    /// Restores the live watch after the requested baseline failed.
+    ///
+    /// Returns whether `thread` was the pending request.
+    pub fn fail(&mut self, thread: ThreadId) -> bool {
+        if self.requested() != Some(thread) {
+            return false;
+        }
+        *self = self.live().map_or(Self::Closed, Self::Live);
+        true
+    }
+
+    /// Removes a watch whose thread was deleted.
+    ///
+    /// A matching predecessor is dropped without cancelling a pending
+    /// replacement; removing the requested watch falls back to its
+    /// predecessor, and removing the live watch closes the phase.
+    pub fn remove(&mut self, thread: ThreadId) -> bool {
+        match self {
+            Self::Live(live) if *live == thread => {
+                *self = Self::Closed;
+                true
+            }
+            Self::Loading {
+                requested,
+                previous,
+            } if *requested == thread => {
+                *self = previous.map_or(Self::Closed, Self::Live);
+                true
+            }
+            Self::Loading { previous, .. }
+                if previous
+                    .as_ref()
+                    .is_some_and(|previous| *previous == thread) =>
+            {
+                *previous = None;
+                true
+            }
+            Self::Closed | Self::Live(_) | Self::Loading { .. } => false,
+        }
+    }
+
+    /// Closes the watch, dropping both the live and pending thread.
+    pub const fn close(&mut self) {
+        *self = Self::Closed;
+    }
+}
 
 /// Direction the main pane and toolbar title move when switching threads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -257,7 +375,7 @@ pub enum ActiveTarget {
 #[derive(Debug, Clone, Default)]
 pub struct SelectionState {
     pub target: ActiveTarget,
-    pub watch: WatchPhase,
+    pub watch: WatchState,
     /// How the most recent thread change moves the main pane and title.
     pub switch: PaneSwitch,
     /// Threads left by navigating, newest last, for back navigation.

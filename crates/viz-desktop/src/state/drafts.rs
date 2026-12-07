@@ -2,16 +2,16 @@
 //!
 //! The open draft (the selected thread's composer, or the unlaunched thread
 //! being written) is kept in step with the server by
-//! [`viz_client::core::DraftSync`] in the environment cache. Other drafts are
+//! [`viz_client::draft::DraftSync`] in the environment cache. Other drafts are
 //! the workspace directory's summaries; their prompts load when they open. A
 //! thread's draft reuses the thread's UUID as its id, so each thread has
 //! exactly one. Attachments stay on this client: their bytes are local, so
 //! the synced prompt keeps only text and other references, and a draft with
 //! attachments is parked here while another one is open.
 
-pub use viz_client::core::thread_draft;
+pub use viz_client::draft::thread_draft;
 use viz_client::{
-    core::codec,
+    draft::{decode, encode},
     placement::LaunchSettings,
     protocol::{DraftId, DraftLaunch, DraftTarget, Prompt, PromptRef},
 };
@@ -29,7 +29,7 @@ pub fn wire_prompt(draft: &DraftData) -> Prompt {
     shared
         .pills
         .retain(|pill| !matches!(pill.reference.target, PromptRef::Attachment { .. }));
-    codec::encode(&shared)
+    encode(&shared)
 }
 
 /// An unlaunched thread restored from its synced launch settings.
@@ -44,7 +44,7 @@ pub fn new_thread_from(id: DraftId, launch: DraftLaunch) -> NewThread {
 /// A saved prompt shown in place of `local`, keeping its local attachments.
 #[must_use]
 pub fn merged(local: DraftData, prompt: &Prompt) -> DraftData {
-    let mut draft = codec::decode(prompt);
+    let mut draft = decode(prompt);
     draft.retry_submission = local.retry_submission;
     draft.attachments = local.attachments;
     draft

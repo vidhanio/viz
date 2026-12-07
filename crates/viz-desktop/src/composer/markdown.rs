@@ -21,7 +21,7 @@ pub struct Decorations {
 /// Structure derived from the editor text and atomic reference marks.
 #[derive(Default)]
 pub struct DraftOutline {
-    pub pills: Vec<viz_client::core::DraftPill>,
+    pub pills: Vec<viz_client::draft::DraftPill>,
     pub char_count: usize,
     marks: Vec<(Range<usize>, String)>,
     dark: bool,
@@ -38,9 +38,9 @@ impl DraftOutline {
         let mut pills: Vec<_> = marks
             .iter()
             .filter_map(|(range, mark)| {
-                Some(viz_client::core::DraftPill {
+                Some(viz_client::draft::DraftPill {
                     range: range.clone(),
-                    reference: viz_client::core::PillRef::from_mark(mark)?,
+                    reference: viz_client::draft::PillRef::from_mark(mark)?,
                 })
             })
             .collect();
