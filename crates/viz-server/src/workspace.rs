@@ -200,7 +200,7 @@ impl Workspace {
             .await
             .unwrap_or_else(|_| config.cwd.clone());
         let path = state.database().to_owned();
-        let (catalogue, catalogue_owner) = harnesses::Catalogue::new();
+        let (catalogue, catalogue_owner) = harnesses::Catalogue::new(config.harnesses.keys());
         let (reservations, reservation_owner) = reservations::Reservations::new();
         tokio::spawn(reservation_owner);
         let (capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());

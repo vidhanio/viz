@@ -124,13 +124,24 @@ enum Update {
 }
 
 impl Catalogue {
-    pub(super) fn new() -> (Self, CatalogueOwner) {
-        let (published, reports) = watch::channel(Arc::new(HashMap::new()));
+    /// A catalogue with an empty report for each `configured` harness, so a
+    /// harness no session has started yet is still checked on first listing.
+    pub(super) fn new<'a>(
+        configured: impl IntoIterator<Item = &'a String>,
+    ) -> (Self, CatalogueOwner) {
+        let reports: HashMap<_, _> = configured
+            .into_iter()
+            .map(|harness| (harness.clone(), Reported::default()))
+            .collect();
+        let (published, readers) = watch::channel(Arc::new(reports.clone()));
         let (updates, inbox) = mpsc::unbounded_channel();
         (
-            Self { reports, updates },
+            Self {
+                reports: readers,
+                updates,
+            },
             CatalogueOwner {
-                reports: HashMap::new(),
+                reports,
                 published,
                 inbox,
             },

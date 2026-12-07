@@ -2703,6 +2703,33 @@ async fn importing_a_saved_session_records_its_turns() -> Result<()> {
     result.context("import test timed out")?
 }
 
+/// A configured harness no session has started yet is checked the first
+/// time it is listed, so its options appear without launching a thread.
+#[tokio::test]
+async fn listing_a_cold_harness_refreshes_it() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        loop {
+            let listed = client.request(&ListHarnesses {}).await?.harnesses;
+            let echo = listed
+                .iter()
+                .find(|harness| harness.id == "echo")
+                .context("the echo harness is not listed")?;
+            if !echo.options.is_empty() {
+                return Ok(());
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("the cold harness was never refreshed")?
+}
+
 /// Probing a model returns the harness as the server lists it afterwards, with
 /// the model's thinking levels, so a client can replace its copy outright.
 #[tokio::test]

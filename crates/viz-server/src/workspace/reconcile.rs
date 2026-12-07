@@ -617,7 +617,7 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let dir = tempfile::tempdir().expect("create a state directory");
-            let (catalogue, _owner) = Catalogue::new();
+            let (catalogue, _owner) = Catalogue::new([]);
             let (_capacity, waits) = Capacity::new(BTreeMap::new());
             let journal = Journal::new("test".to_owned(), &BTreeMap::new(), catalogue, waits);
             let db = Arc::new(
