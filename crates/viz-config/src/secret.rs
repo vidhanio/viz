@@ -92,7 +92,7 @@ impl Secret {
     pub fn resolve(&self) -> Result<SecretString, ResolveSecretError> {
         let value = match self {
             Self::Inline(value) => value.clone(),
-            Self::File { file } => read_secret_file(file)?,
+            Self::File { file } => Self::read_file(file)?,
             Self::Env { env } => env::var(env)
                 .map_err(|error| ResolveSecretError::Env {
                     name: env.clone(),
@@ -110,63 +110,65 @@ impl Secret {
         }
         Ok(value)
     }
-}
 
-fn read_secret_file(path: &Path) -> Result<SecretString, ResolveSecretError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    apply_nonblock(&mut options);
-    let file = options
-        .open(path)
-        .map_err(|source| ResolveSecretError::File {
+    /// Reads a secret file through a nonblocking descriptor, enforcing the
+    /// regular-file and size limits before decoding it.
+    fn read_file(path: &Path) -> Result<SecretString, ResolveSecretError> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        apply_nonblock(&mut options);
+        let file = options
+            .open(path)
+            .map_err(|source| ResolveSecretError::File {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let meta = file.metadata().map_err(|source| ResolveSecretError::File {
             path: path.to_path_buf(),
             source,
         })?;
-    let meta = file.metadata().map_err(|source| ResolveSecretError::File {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !meta.is_file() {
-        return Err(ResolveSecretError::File {
+        if !meta.is_file() {
+            return Err(ResolveSecretError::File {
+                path: path.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "secret path is not a regular file",
+                ),
+            });
+        }
+        if meta.len() > MAX_SECRET_BYTES as u64 {
+            return Err(ResolveSecretError::TooLarge {
+                path: path.to_path_buf(),
+                limit: MAX_SECRET_BYTES,
+            });
+        }
+        let mut bytes = SecretBox::new(Box::new(Vec::with_capacity(MAX_SECRET_BYTES + 2)));
+        file.take(MAX_SECRET_BYTES as u64 + 1)
+            .read_to_end(bytes.expose_secret_mut())
+            .map_err(|source| ResolveSecretError::File {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let raw = bytes.expose_secret();
+        if raw.len() > MAX_SECRET_BYTES {
+            return Err(ResolveSecretError::TooLarge {
+                path: path.to_path_buf(),
+                limit: MAX_SECRET_BYTES,
+            });
+        }
+        let raw = raw
+            .strip_suffix(b"\r\n")
+            .or_else(|| raw.strip_suffix(b"\n"))
+            .unwrap_or(raw);
+        let text = std::str::from_utf8(raw).map_err(|error| ResolveSecretError::File {
             path: path.to_path_buf(),
             source: io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "secret path is not a regular file",
+                io::ErrorKind::InvalidData,
+                format!("secret file is not valid UTF-8: {error}"),
             ),
-        });
-    }
-    if meta.len() > MAX_SECRET_BYTES as u64 {
-        return Err(ResolveSecretError::TooLarge {
-            path: path.to_path_buf(),
-            limit: MAX_SECRET_BYTES,
-        });
-    }
-    let mut bytes = SecretBox::new(Box::new(Vec::with_capacity(MAX_SECRET_BYTES + 2)));
-    file.take(MAX_SECRET_BYTES as u64 + 1)
-        .read_to_end(bytes.expose_secret_mut())
-        .map_err(|source| ResolveSecretError::File {
-            path: path.to_path_buf(),
-            source,
         })?;
-    let raw = bytes.expose_secret();
-    if raw.len() > MAX_SECRET_BYTES {
-        return Err(ResolveSecretError::TooLarge {
-            path: path.to_path_buf(),
-            limit: MAX_SECRET_BYTES,
-        });
+        Ok(SecretString::new(text.into()))
     }
-    let raw = raw
-        .strip_suffix(b"\r\n")
-        .or_else(|| raw.strip_suffix(b"\n"))
-        .unwrap_or(raw);
-    let text = std::str::from_utf8(raw).map_err(|error| ResolveSecretError::File {
-        path: path.to_path_buf(),
-        source: io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("secret file is not valid UTF-8: {error}"),
-        ),
-    })?;
-    Ok(SecretString::new(text.into()))
 }
 
 #[cfg(unix)]
