@@ -149,7 +149,7 @@ pub struct DeleteThread {
     pub thread: ThreadId,
     /// Also remove the worktree viz created for the thread, when it is clean
     /// and no other thread uses it. Its branch is kept.
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_worktree: bool,
 }
 
@@ -260,7 +260,7 @@ pub struct RemoveWorktree {
     /// Absolute path of the worktree root.
     pub path: String,
     /// Discard uncommitted changes and untracked files in it.
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force: bool,
 }
 

@@ -149,14 +149,6 @@ mod private {
     pub trait Sealed {}
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-pub(crate) const fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 const OP: MethodScope = MethodScope::OPERATOR;
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER);
 

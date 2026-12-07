@@ -46,7 +46,7 @@ use viz_protocol::{EntryId, RunId, ThreadId};
 
 pub(crate) use self::{
     broadcast::{Change, WatchLease},
-    delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
+    delegations::{DelegatedRun, Delegation, Dispatch, Outcome, RecordedDelegation},
     files::FileError,
     ids::StoredId,
 };
@@ -472,7 +472,7 @@ impl Workspace {
                     let done = match requested {
                         Some(_) => run
                             .as_ref()
-                            .is_none_or(|run| !runs::is_open(run.state.status())),
+                            .is_none_or(|run| run.state.status().is_settled()),
                         None => !runs::is_working(db, thread).await?,
                     };
                     Ok((run, done))

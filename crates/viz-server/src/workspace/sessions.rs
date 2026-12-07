@@ -14,8 +14,7 @@ use uuid::Uuid;
 use viz_acp::schema::{ContentBlock, SystemPrompt};
 use viz_protocol::{
     ConfigOption, HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions,
-    OptionChange, OptionRole, OptionValue, Prompt, RunFailureReason, SetupFailure,
-    SetupFailureReason, ThreadId,
+    OptionChange, OptionRole, OptionValue, Prompt, SetupFailure, SetupFailureReason, ThreadId,
 };
 
 use super::{
@@ -597,20 +596,20 @@ async fn save_snapshot(
         || model != record.model.as_deref()
         || thinking != record.thinking.as_deref()
         || record.setup_failed();
-    let record_key_2 = record.id.stored();
-    let session_json_2 = super::json(&session)?;
+    let record_key = record.id.stored();
+    let session_json = super::json(&session)?;
     let title_value = title;
-    let model_value_2 = model;
-    let thinking_value_2 = thinking;
+    let model_value = model;
+    let thinking_value = thinking;
     sqlx::query!(
         "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5,
             setup_failure = NULL
          WHERE id = ?1",
-        record_key_2,
-        session_json_2,
+        record_key,
+        session_json,
         title_value,
-        model_value_2,
-        thinking_value_2,
+        model_value,
+        thinking_value,
     )
     .execute(db)
     .await?;
@@ -636,34 +635,44 @@ impl SavedRef {
 
 /// Classifies a session setup error. A spawn failure with a permanent OS cause
 /// is a configuration error: retrying it cannot help until the user fixes it.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "setup failures outside the named ACP and option cases are Unknown"
-)]
 fn setup_failure(error: &Error) -> SetupFailure {
-    use std::io::ErrorKind;
-
-    use viz_acp::Error as Acp;
     let reason = match error {
-        Error::Harness(Acp::Spawn { source, .. })
-            if matches!(
-                source.kind(),
-                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput
-            ) =>
-        {
-            SetupFailureReason::InvalidOption
-        }
-        Error::Harness(Acp::Spawn { .. } | Acp::Closed(_)) => SetupFailureReason::Spawn,
-        Error::Harness(Acp::Timeout(_)) => SetupFailureReason::Timeout,
-        Error::Harness(Acp::Unsupported(_) | Acp::Version(_)) => SetupFailureReason::Unsupported,
-        Error::Harness(Acp::InvalidOption(_) | Acp::Selection(_)) => {
-            SetupFailureReason::InvalidOption
-        }
-        Error::Harness(acp) if viz_acp::run_failure(acp).reason == RunFailureReason::Auth => {
-            SetupFailureReason::Auth
-        }
+        Error::Harness(acp) => acp.setup_failure_reason(),
         Error::Invalid(_) => SetupFailureReason::InvalidOption,
-        _ => SetupFailureReason::Unknown,
+        Error::NoThread(_)
+        | Error::NoRun { .. }
+        | Error::NoChild(_)
+        | Error::NoProject(_)
+        | Error::NotFound(_)
+        | Error::Busy(_)
+        | Error::Thread(_)
+        | Error::Placement(_)
+        | Error::Reservation(_)
+        | Error::Triage(_)
+        | Error::Project(_)
+        | Error::Answer(_)
+        | Error::Unavailable(_)
+        | Error::Request(_)
+        | Error::Peer { .. }
+        | Error::PeerTransport { .. }
+        | Error::Database(_)
+        | Error::WriterStopped
+        | Error::WriterPanicked
+        | Error::Corrupt(_)
+        | Error::Json(_)
+        | Error::Io(_)
+        | Error::Storage(..)
+        | Error::Blob { .. }
+        | Error::MissingBlob(_)
+        | Error::BlobTooLarge(_)
+        | Error::EntryPayload(_)
+        | Error::Worker(..)
+        | Error::File(..)
+        | Error::Directory { .. }
+        | Error::NotADirectory(_)
+        | Error::Params(_)
+        | Error::Key(_)
+        | Error::Git(_) => SetupFailureReason::Unknown,
     };
     SetupFailure {
         reason,

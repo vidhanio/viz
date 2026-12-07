@@ -331,6 +331,47 @@ impl Error {
             }
         }
     }
+
+    /// Classifies an ACP error during session setup.
+    ///
+    /// A spawn failure with a permanent OS cause is an invalid option rather
+    /// than a transient spawn failure.
+    #[must_use]
+    pub fn setup_failure_reason(&self) -> viz_protocol::SetupFailureReason {
+        use std::io::ErrorKind;
+
+        use viz_protocol::SetupFailureReason;
+
+        match self {
+            Self::Spawn { source, .. }
+                if matches!(
+                    source.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput
+                ) =>
+            {
+                SetupFailureReason::InvalidOption
+            }
+            Self::Spawn { .. } | Self::Closed(_) => SetupFailureReason::Spawn,
+            Self::Timeout(_) => SetupFailureReason::Timeout,
+            Self::Unsupported(_) | Self::Version(_) => SetupFailureReason::Unsupported,
+            Self::InvalidOption(_) | Self::Selection(_) => SetupFailureReason::InvalidOption,
+            other if other.run_failure().reason == RunFailureReason::Auth => {
+                SetupFailureReason::Auth
+            }
+            Self::MissingPipe(_)
+            | Self::Protocol { .. }
+            | Self::FrameTooLarge
+            | Self::Json(_)
+            | Self::Path(_)
+            | Self::Io { .. }
+            | Self::Environment(_)
+            | Self::Unavailable(_)
+            | Self::Cancelled
+            | Self::Turn(_)
+            | Self::CancelTimeout
+            | Self::Publish(_) => SetupFailureReason::Unknown,
+        }
+    }
 }
 
 /// Free-function form of [`Error::run_failure`].

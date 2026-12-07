@@ -850,14 +850,14 @@ impl Workspace {
     ) -> Result<(), Error> {
         // `/` sorts just before `0`, so the range holds every path below
         // `path`.
-        let path_value_6 = path;
+        let path_value = path;
         let except_key = except.map(StoredId::stored);
         let user: Option<Vec<u8>> = sqlx::query_scalar!(
             "SELECT id FROM threads
              WHERE (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
                AND (?2 IS NULL OR id <> ?2)
              LIMIT 1",
-            path_value_6,
+            path_value,
             except_key,
         )
         .fetch_optional(db)
@@ -997,7 +997,7 @@ impl Workspace {
                     from: current.checkout.cwd,
                 });
                 session.session_id = None;
-                let thread_key_2 = thread.stored();
+                let thread_key = thread.stored();
                 let next_cwd = next_checkout.cwd;
                 let next_worktree = next_checkout.worktree;
                 let session_json = super::json(&session)?;
@@ -1005,7 +1005,7 @@ impl Workspace {
                     "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure = NULL,
                         session = ?4
                      WHERE id = ?1",
-                    thread_key_2,
+                    thread_key,
                     next_cwd,
                     next_worktree,
                     session_json,

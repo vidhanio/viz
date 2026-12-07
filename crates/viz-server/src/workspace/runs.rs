@@ -97,8 +97,8 @@ pub(super) async fn read_status(
     setup_failed: bool,
 ) -> Result<ThreadStatus, Error> {
     let working = is_working(db, thread).await?;
-    let last = if working || setup_failed {
-        None
+    let activity = if working {
+        threads::RunActivity::Active
     } else {
         let thread_key = thread.stored();
         let status: Option<String> = sqlx::query_scalar!(
@@ -108,9 +108,10 @@ pub(super) async fn read_status(
         )
         .fetch_optional(db)
         .await?;
-        status.as_deref().map(decode_status).transpose()?
+        let last = status.as_deref().map(decode_status).transpose()?;
+        threads::RunActivity::Idle { last_end: last }
     };
-    Ok(threads::status(working, setup_failed, last))
+    Ok(threads::status(activity, setup_failed))
 }
 
 /// Whether a run is queued or running.
@@ -162,7 +163,7 @@ pub(crate) async fn read_run(
     if run.is_none() {
         threads::require_thread(db, thread).await?;
     }
-    let thread_key_5 = thread.stored();
+    let thread_key = thread.stored();
     let run_key = run.map(StoredId::stored);
     let row = sqlx::query_as!(
         RunRow,
@@ -170,7 +171,7 @@ pub(crate) async fn read_run(
                 retry_at
          FROM runs WHERE thread = ?1 AND (?2 IS NULL OR id = ?2)
          ORDER BY id DESC LIMIT 1",
-        thread_key_5,
+        thread_key,
         run_key,
     )
     .fetch_optional(db)
@@ -519,11 +520,11 @@ impl Head {
             }
             (Some(_), None) => return Err(Error::corrupt("start entry was not staged")),
         };
-        let id_key_2 = self.id.stored();
+        let id_key = self.id.stored();
         let entry_key = entry.stored();
         sqlx::query!(
             "UPDATE runs SET status = 'running', prompt_entry = ?2 WHERE id = ?1",
-            id_key_2,
+            id_key,
             entry_key,
         )
         .execute(&mut *db)
@@ -544,17 +545,17 @@ pub(super) async fn begin_unprompted(
     let data = NewEntry::Continued;
     let entry = transcript::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?).await?;
     let run = RunId::new();
-    let run_key_2 = run.stored();
-    let thread_key_11 = thread.stored();
+    let run_key = run.stored();
+    let thread_key = thread.stored();
     let default_prompt_json = super::json(&Prompt::default())?;
-    let entry_key_2 = entry.stored();
+    let entry_key = entry.stored();
     sqlx::query!(
         "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
          VALUES (?1, ?2, 'unprompted', 'running', ?3, ?4)",
-        run_key_2,
-        thread_key_11,
+        run_key,
+        thread_key,
         default_prompt_json,
-        entry_key_2,
+        entry_key,
     )
     .execute(&mut *db)
     .await?;
@@ -578,17 +579,17 @@ pub(super) async fn record_finished(
     prepared: &PreparedEntry,
 ) -> Result<RunId, Error> {
     let run = RunId::new();
-    let run_key_3 = run.stored();
-    let thread_key_12 = thread.stored();
-    let prompt_json_2 = super::json(prompt)?;
-    let prompt_entry_key_2 = prompt_entry.stored();
+    let run_key = run.stored();
+    let thread_key = thread.stored();
+    let prompt_json = super::json(prompt)?;
+    let prompt_entry_key = prompt_entry.stored();
     sqlx::query!(
         "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
          VALUES (?1, ?2, 'prompt', 'running', ?3, ?4)",
-        run_key_3,
-        thread_key_12,
-        prompt_json_2,
-        prompt_entry_key_2,
+        run_key,
+        thread_key,
+        prompt_json,
+        prompt_entry_key,
     )
     .execute(&mut *db)
     .await?;
@@ -597,10 +598,10 @@ pub(super) async fn record_finished(
 }
 
 pub(super) async fn has_queue(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
-    let thread_key_13 = thread.stored();
+    let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM runs WHERE thread = ?1 AND status = 'queued') != 0",
-        thread_key_13,
+        thread_key,
     )
     .fetch_one(db)
     .await?
@@ -669,11 +670,11 @@ fn decode_failure(
 /// Records the stop intent for a running run. It is written in the same
 /// transaction that withdraws the run's requests and signals its worker.
 pub(super) async fn request_stop(db: &mut SqliteConnection, run: RunId) -> Result<(), Error> {
-    let run_key_4 = run.stored();
+    let run_key = run.stored();
     let now_value = super::now();
     sqlx::query!(
         "UPDATE runs SET stop_requested_at = ?2 WHERE id = ?1 AND status = 'running'",
-        run_key_4,
+        run_key,
         now_value,
     )
     .execute(&mut *db)
@@ -683,12 +684,12 @@ pub(super) async fn request_stop(db: &mut SqliteConnection, run: RunId) -> Resul
 
 /// Whether a stop intent committed before this transaction.
 pub(super) async fn stop_requested(db: &mut SqliteConnection, run: RunId) -> Result<bool, Error> {
-    let run_key_5 = run.stored();
+    let run_key = run.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (
              SELECT 1 FROM runs WHERE id = ?1 AND stop_requested_at IS NOT NULL
          )",
-        run_key_5,
+        run_key,
     )
     .fetch_one(&mut *db)
     .await?
@@ -696,10 +697,10 @@ pub(super) async fn stop_requested(db: &mut SqliteConnection, run: RunId) -> Res
 }
 
 pub(super) async fn steer_requested(db: &mut SqliteConnection, run: RunId) -> Result<bool, Error> {
-    let run_key_6 = run.stored();
+    let run_key = run.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM runs WHERE steers = ?1) != 0",
-        run_key_6,
+        run_key,
     )
     .fetch_one(db)
     .await?
@@ -886,9 +887,9 @@ async fn release_without_entry(
     let RunEnd { error, failure, .. } = end;
     let ended: RunStatus = status.into();
     let failure = failure.as_ref();
-    let run_key_8 = run.stored();
-    let ended_status_2 = encode_status(ended);
-    let error_value_2 = error;
+    let run_key = run.stored();
+    let ended_status = encode_status(ended);
+    let error_value = error;
     let failure_reason = failure.map(|failure| failure_name(failure.reason));
     let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
     let retry_at = failure.and_then(|failure| failure.retry_at);
@@ -897,9 +898,9 @@ async fn release_without_entry(
          usage = NULL, failure_reason = ?4, failure_certainty = ?5, retry_at = ?6,
          late_outcome = NULL
          WHERE id = ?1 AND status = 'running'",
-        run_key_8,
-        ended_status_2,
-        error_value_2,
+        run_key,
+        ended_status,
+        error_value,
         failure_reason,
         failure_certainty,
         retry_at,
@@ -1316,18 +1317,6 @@ impl Settlement {
             },
             late_outcome: None,
         }
-    }
-}
-
-/// Queued and running runs are the two unsettled states.
-#[must_use]
-pub(super) const fn is_open(status: RunStatus) -> bool {
-    match status {
-        RunStatus::Queued | RunStatus::Running => true,
-        RunStatus::Completed
-        | RunStatus::Failed
-        | RunStatus::Cancelled
-        | RunStatus::Interrupted => false,
     }
 }
 

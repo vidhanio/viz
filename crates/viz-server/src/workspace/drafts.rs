@@ -79,11 +79,11 @@ pub(super) async fn summary(
     db: &mut SqliteConnection,
     draft: DraftId,
 ) -> Result<Option<DraftSummary>, Error> {
-    let draft_key_2 = draft.stored();
+    let draft_key = draft.stored();
     let row = sqlx::query_as!(
         DraftRow,
         "SELECT id, thread, launch, prompt, updated_at, revision FROM drafts WHERE id = ?1",
-        draft_key_2,
+        draft_key,
     )
     .fetch_optional(db)
     .await?;

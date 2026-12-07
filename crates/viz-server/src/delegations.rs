@@ -232,8 +232,12 @@ impl Delegations {
                 () = self.shutdown.cancelled() => break,
                 Some(request) = inbox.recv() => {
                     let DispatchRequest { parent, environment, request_id, title, delegation, reply } = request;
-                    match self.workspace.record_delegation(parent, environment, request_id, title, delegation).await {
-                        Ok((task, true)) => {
+                    match self
+                        .workspace
+                        .record_delegation(parent, environment, request_id, title, delegation)
+                        .await
+                    {
+                        Ok(crate::workspace::RecordedDelegation::New(task)) => {
                             let id = task.id;
                             active.insert(id);
                             let service = Arc::clone(&self);
@@ -244,7 +248,9 @@ impl Delegations {
                                 id
                             });
                         }
-                        Ok((task, false)) => drop(reply.send(Ok(self.wire(&task)))),
+                        Ok(crate::workspace::RecordedDelegation::Existing(task)) => {
+                            drop(reply.send(Ok(self.wire(&task))));
+                        }
                         Err(error) => drop(reply.send(Err(error))),
                     }
                 }
@@ -425,26 +431,23 @@ impl Delegations {
         self.workspace.delegation_finished(id, outcome).await
     }
 
-    /// Launches the task's child, or gives the task to its earlier child.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "launch resolves harness, environment, and thread in the order the protocol requires"
-    )]
-    async fn launch(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
-        let input = task
-            .input
-            .clone()
-            .ok_or_else(|| Error::corrupt("an unlaunched task lost its request"))?;
-        let local = task.environment == self.peers.local;
-        let mut prompt = Prompt::new(input.text);
-        for info in self.workspace.attachment_infos(input.attachments).await? {
+    /// Prepares the delegated prompt, pushing any attachments to a remote peer.
+    async fn build_prompt(
+        &self,
+        environment: &str,
+        text: String,
+        attachments: Vec<viz_protocol::BlobRef>,
+    ) -> Result<Prompt, Error> {
+        let local = environment == self.peers.local;
+        let mut prompt = Prompt::new(text);
+        for info in self.workspace.attachment_infos(attachments).await? {
             if !local {
                 let bytes = self
                     .workspace
                     .read_blob(info.reference.blob.as_str(), info.size)
                     .await?;
                 self.peers
-                    .push_blob(&task.environment, &info.reference, bytes)
+                    .push_blob(environment, &info.reference, bytes)
                     .await?;
             }
             prompt.append_attachment(PromptAttachment {
@@ -453,7 +456,20 @@ impl Delegations {
                 mime: info.reference.mime,
             });
         }
-        let key = delivery_key(task)?;
+        Ok(prompt)
+    }
+
+    /// Launches the task's child, or gives the task to its earlier child.
+    async fn launch(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
+        let input = task
+            .input
+            .clone()
+            .ok_or_else(|| Error::corrupt("an unlaunched task lost its request"))?;
+        let local = task.environment == self.peers.local;
+        let prompt = self
+            .build_prompt(&task.environment, input.text, input.attachments)
+            .await?;
+        let key = task.delivery_key()?;
         let prepare = || self.workspace.begin_delivery(task.id);
         if let Some(child) = input.thread {
             let send = SendInput {
@@ -672,7 +688,7 @@ impl Delegations {
     async fn cancel_delivery(&self, task: &DelegatedRun) -> Result<DeliveryCancelled, Error> {
         let cancel = CancelDelivery {
             thread: task.child,
-            request_id: delivery_key(task)?,
+            request_id: task.delivery_key()?,
         };
         if task.environment == self.peers.local {
             self.workspace
@@ -686,8 +702,11 @@ impl Delegations {
     }
 }
 
-fn delivery_key(task: &DelegatedRun) -> Result<IdempotencyKey, Error> {
-    IdempotencyKey::try_from(task.id.to_string()).map_err(|error| Error::corrupt(error.to_string()))
+impl DelegatedRun {
+    fn delivery_key(&self) -> Result<IdempotencyKey, Error> {
+        IdempotencyKey::try_from(self.id.to_string())
+            .map_err(|error| Error::corrupt(error.to_string()))
+    }
 }
 
 impl Outcome {

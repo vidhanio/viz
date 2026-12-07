@@ -563,11 +563,11 @@ impl Workspace {
                     Self::require_unused(tx, &path, Some(thread)).await?;
                 }
                 delegations::release_delegations_of(tx, thread).await?;
-                let thread_key_2 = thread.stored();
-                sqlx::query!("DELETE FROM deliveries WHERE thread = ?1", thread_key_2)
+                let thread_key = thread.stored();
+                sqlx::query!("DELETE FROM deliveries WHERE thread = ?1", thread_key)
                     .execute(&mut **tx)
                     .await?;
-                sqlx::query!("DELETE FROM threads WHERE id = ?1", thread_key_2,)
+                sqlx::query!("DELETE FROM threads WHERE id = ?1", thread_key,)
                     .execute(&mut **tx)
                     .await?;
                 tx.after_views(move |views| {
@@ -818,13 +818,13 @@ pub(in crate::workspace) async fn save_metadata(
         Title::Derived(title) => (title, false),
         Title::User(title) => (title, true),
     };
-    let thread_key_3 = thread.stored();
+    let thread_key = thread.stored();
     let title_value = title;
     let user_value = user;
     let metadata_project = metadata.project.as_deref();
     sqlx::query!(
         "UPDATE threads SET title = ?2, user_title = ?3, project = ?4 WHERE id = ?1",
-        thread_key_3,
+        thread_key,
         title_value,
         user_value,
         metadata_project,
@@ -1000,7 +1000,14 @@ impl StoredThread {
 
     fn into_summary(self, activity: StoredActivity) -> ThreadSummary {
         let lifecycle = self.lifecycle();
-        let status = status(activity.working, self.setup_failed(), activity.last);
+        let run_activity = if activity.working {
+            RunActivity::Active
+        } else {
+            RunActivity::Idle {
+                last_end: activity.last,
+            }
+        };
+        let status = status(run_activity, self.setup_failed());
         ThreadSummary {
             id: self.id,
             title: self.title,
@@ -1051,10 +1058,10 @@ pub(in crate::workspace) async fn thread_exists(
     db: &mut SqliteConnection,
     id: ThreadId,
 ) -> Result<bool, Error> {
-    let id_key_2 = id.stored();
+    let id_key = id.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1) != 0",
-        id_key_2,
+        id_key,
     )
     .fetch_one(db)
     .await?
@@ -1074,11 +1081,11 @@ pub(in crate::workspace) async fn save_session(
     thread: ThreadId,
     session: &SavedSession,
 ) -> Result<(), Error> {
-    let thread_key_4 = thread.stored();
+    let thread_key = thread.stored();
     let session_json = json(session)?;
     sqlx::query!(
         "UPDATE threads SET session = ?2 WHERE id = ?1",
-        thread_key_4,
+        thread_key,
         session_json,
     )
     .execute(db)
@@ -1094,11 +1101,11 @@ pub(in crate::workspace) async fn touch(
 ) -> Result<(), Error> {
     let current = StoredThread::require(db, thread).await?.lifecycle();
     save_lifecycle(db, thread, &change(&current)).await?;
-    let thread_key_5 = thread.stored();
+    let thread_key = thread.stored();
     let now_value = now();
     sqlx::query!(
         "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
-        thread_key_5,
+        thread_key,
         now_value,
     )
     .execute(db)
@@ -1115,13 +1122,13 @@ pub(in crate::workspace) async fn save_lifecycle(
         Standing::Open => None,
         Standing::Settled { at } => Some(at),
     };
-    let thread_key_6 = thread.stored();
+    let thread_key = thread.stored();
     let settled_at_value = settled_at;
     let archived_value = lifecycle.archived;
     let unread_value = lifecycle.unread;
     sqlx::query!(
         "UPDATE threads SET settled_at = ?2, archived = ?3, unread = ?4 WHERE id = ?1",
-        thread_key_6,
+        thread_key,
         settled_at_value,
         archived_value,
         unread_value,
@@ -1136,12 +1143,12 @@ pub(in crate::workspace) async fn set_title(
     thread: ThreadId,
     title: &str,
 ) -> Result<(), Error> {
-    let thread_key_7 = thread.stored();
-    let title_value_2 = title;
+    let thread_key = thread.stored();
+    let title_value = title;
     sqlx::query!(
         "UPDATE threads SET title = ?2 WHERE id = ?1",
-        thread_key_7,
-        title_value_2,
+        thread_key,
+        title_value,
     )
     .execute(db)
     .await?;
@@ -1155,11 +1162,11 @@ pub(in crate::workspace) async fn record_setup_failure(
     thread: ThreadId,
     failure: &SetupFailure,
 ) -> Result<(), Error> {
-    let thread_key_8 = thread.stored();
+    let thread_key = thread.stored();
     let failure_json = json(failure)?;
     sqlx::query!(
         "UPDATE threads SET setup_failure = ?2 WHERE id = ?1",
-        thread_key_8,
+        thread_key,
         failure_json,
     )
     .execute(db)
@@ -1173,10 +1180,10 @@ pub(in crate::workspace) async fn mark_read(
     thread: ThreadId,
 ) -> Result<bool, Error> {
     require_thread(db, thread).await?;
-    let thread_key_9 = thread.stored();
+    let thread_key = thread.stored();
     Ok(sqlx::query!(
         "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
-        thread_key_9,
+        thread_key,
     )
     .execute(db)
     .await?
@@ -1188,8 +1195,8 @@ pub(crate) async fn thread_cwd(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<String, Error> {
-    let thread_key_10 = thread.stored();
-    sqlx::query_scalar!("SELECT cwd FROM threads WHERE id = ?1", thread_key_10,)
+    let thread_key = thread.stored();
+    sqlx::query_scalar!("SELECT cwd FROM threads WHERE id = ?1", thread_key,)
         .fetch_optional(db)
         .await?
         .ok_or(Error::NoThread(thread))
@@ -1211,8 +1218,8 @@ pub(in crate::workspace) async fn create_thread_record(
     new: &NewThread<'_>,
 ) -> Result<ThreadId, Error> {
     let id = new.id;
-    let id_key_3 = id.stored();
-    let title_value_3 = new.title.unwrap_or_default();
+    let id_key = id.stored();
+    let title_value = new.title.unwrap_or_default();
     let has_title = new.title.is_some();
     let harness_value = new.harness;
     let cwd_text = new.checkout.cwd.as_str();
@@ -1220,14 +1227,14 @@ pub(in crate::workspace) async fn create_thread_record(
     let worktree_value = new.checkout.worktree.as_deref();
     let parent_key = new.parent.map(StoredId::stored);
     let parent_environment_value = new.parent_environment;
-    let session_json_2 = json(&new.session)?;
-    let now_value_2 = now();
+    let session_json = json(&new.session)?;
+    let now_value = now();
     sqlx::query!(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
             parent_environment, session, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        id_key_3,
-        title_value_3,
+        id_key,
+        title_value,
         has_title,
         harness_value,
         cwd_text,
@@ -1235,8 +1242,8 @@ pub(in crate::workspace) async fn create_thread_record(
         worktree_value,
         parent_key,
         parent_environment_value,
-        session_json_2,
-        now_value_2,
+        session_json,
+        now_value,
     )
     .execute(db)
     .await?;
@@ -1249,8 +1256,8 @@ pub(in crate::workspace) async fn thread_rows(
     project: Option<&str>,
 ) -> Result<Vec<ThreadSummary>, Error> {
     let mut activities = activities(db, None, archived, project).await?;
-    let archived_value_2 = archived;
-    let project_value_2 = project;
+    let archived_value = archived;
+    let project_value = project;
     let rows = sqlx::query_as!(
         ThreadRow,
         "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
@@ -1258,8 +1265,8 @@ pub(in crate::workspace) async fn thread_rows(
                 settled_at, last_input_at, setup_failure
          FROM threads
          WHERE (?1 IS NULL OR archived = ?1) AND (?2 IS NULL OR project = ?2)",
-        archived_value_2,
-        project_value_2,
+        archived_value,
+        project_value,
     )
     .fetch_all(db)
     .await?;
@@ -1337,9 +1344,9 @@ pub(super) async fn activities(
     archived: Option<bool>,
     project: Option<&str>,
 ) -> Result<HashMap<ThreadId, StoredActivity>, Error> {
-    let thread_key_11 = thread.map(StoredId::stored);
-    let archived_value_3 = archived;
-    let project_value_3 = project;
+    let thread_key = thread.map(StoredId::stored);
+    let archived_value = archived;
+    let project_value = project;
     let rows = sqlx::query!(
         "SELECT t.id,
             EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued', 'running'))
@@ -1355,9 +1362,9 @@ pub(super) async fn activities(
          WHERE (?1 IS NULL OR t.id = ?1)
            AND (?2 IS NULL OR t.archived = ?2)
            AND (?3 IS NULL OR t.project = ?3)",
-        thread_key_11,
-        archived_value_3,
-        project_value_3,
+        thread_key,
+        archived_value,
+        project_value,
     )
     .fetch_all(db)
     .await?;
@@ -1397,24 +1404,28 @@ pub(in crate::workspace) async fn lifecycle(
     Ok((record.lifecycle(), activity))
 }
 
+/// Whether a thread has an open run or is idle with an optional last terminal
+/// run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunActivity {
+    Active,
+    Idle { last_end: Option<RunStatus> },
+}
+
 /// A queued or running input takes precedence over setup and prior run
 /// failures.
 #[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "open-run and setup-failed are independent facts that decide one status"
-)]
-pub(crate) const fn status(
-    open_run: bool,
-    setup_failed: bool,
-    last_end: Option<RunStatus>,
-) -> ThreadStatus {
-    if open_run {
-        ThreadStatus::Working
-    } else if setup_failed || matches!(last_end, Some(RunStatus::Failed | RunStatus::Interrupted)) {
-        ThreadStatus::Failed
-    } else {
-        ThreadStatus::Idle
+pub(crate) const fn status(activity: RunActivity, setup_failed: bool) -> ThreadStatus {
+    match activity {
+        RunActivity::Active => ThreadStatus::Working,
+        RunActivity::Idle { last_end } => {
+            if setup_failed || matches!(last_end, Some(RunStatus::Failed | RunStatus::Interrupted))
+            {
+                ThreadStatus::Failed
+            } else {
+                ThreadStatus::Idle
+            }
+        }
     }
 }
 

@@ -120,19 +120,27 @@ impl Wire {
             }
         }
     }
-}
 
-fn send_note(wire: &Wire, value: Notification) -> Result<()> {
-    #[derive(Serialize)]
-    struct Note {
-        jsonrpc: &'static str,
-        #[serde(flatten)]
-        notification: Notification,
+    fn send_note(&self, value: Notification) -> Result<()> {
+        #[derive(Serialize)]
+        struct Note {
+            jsonrpc: &'static str,
+            #[serde(flatten)]
+            notification: Notification,
+        }
+        self.note(json_line(&Note {
+            jsonrpc: "2.0",
+            notification: value,
+        })?)
     }
-    wire.note(json_line(&Note {
-        jsonrpc: "2.0",
-        notification: value,
-    })?)
+
+    fn send_response(
+        &self,
+        id: Id<'_>,
+        result: std::result::Result<Box<RawValue>, Error>,
+    ) -> Result<()> {
+        self.reply(response_line(id, result)?)
+    }
 }
 
 struct WatchCursor {
@@ -226,10 +234,6 @@ impl SessionState {
         clippy::significant_drop_tightening,
         reason = "the bulk permit is moved into the spawned PendingCall"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "connection admission, bulk permits, and revision publication are one ordering"
-    )]
     async fn dispatch(
         &mut self,
         line: &str,
@@ -240,7 +244,7 @@ impl SessionState {
         let request = match parse_request(line.as_bytes()) {
             Ok(request) => request,
             Err(error) => {
-                send_response(wire, Id::Null, Err(error.into()))?;
+                wire.send_response(Id::Null, Err(error.into()))?;
                 return Ok(());
             }
         };
@@ -249,28 +253,23 @@ impl SessionState {
             Some(Route::Subscription(call)) => {
                 let raw = raw_params(&request).to_owned();
                 let result = call(&mut self.subscriptions, ctx, &raw).await;
-                send_response(wire, id, result)?;
+                wire.send_response(id, result)?;
             }
             Some(Route::Checkout(call)) => {
                 let raw = raw_params(&request).to_owned();
                 let result = call(&mut self.checkout, ctx, &raw).await;
-                send_response(wire, id, result)?;
+                wire.send_response(id, result)?;
                 self.start_git_watch(server, wire);
             }
             Some(Route::Service(_)) if self.jobs.len() >= MAX_SERVICE_REQUESTS => {
-                send_response(
-                    wire,
-                    id,
-                    Err(Error::unavailable("too many requests in flight")),
-                )?;
+                wire.send_response(id, Err(Error::unavailable("too many requests in flight")))?;
             }
             Some(Route::Service(call)) => {
                 let bulk = if is_bulk(request.method_name()) {
                     if let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() {
                         Some(permit)
                     } else {
-                        send_response(
-                            wire,
+                        wire.send_response(
                             id,
                             Err(Error::unavailable("too many bulk transfers in flight")),
                         )?;
@@ -285,7 +284,6 @@ impl SessionState {
                 let raw = raw_params(&request).to_owned();
                 let pending = PendingCall {
                     id,
-
                     raw,
                     call,
                     permit,
@@ -298,7 +296,7 @@ impl SessionState {
             }
             None => {
                 let error = unknown(request.method_name());
-                send_response(wire, id, Err(error))?;
+                wire.send_response(id, Err(error))?;
             }
         }
         Ok(())
@@ -476,14 +474,6 @@ fn reap(result: Option<std::result::Result<Result<()>, tokio::task::JoinError>>)
     }
 }
 
-fn send_response(
-    wire: &Wire,
-    id: Id<'_>,
-    result: std::result::Result<Box<RawValue>, Error>,
-) -> Result<()> {
-    wire.reply(response_line(id, result)?)
-}
-
 /// Encodes one reply, replacing an oversized body with a protocol error.
 fn response_line(id: Id<'_>, result: std::result::Result<Box<RawValue>, Error>) -> Result<String> {
     let line = encode_reply(id.clone(), result.map_err(|error| rpc_error(&error)))?;
@@ -546,7 +536,7 @@ impl Subscriptions {
         let records = match change {
             Change::Committed(records) => records,
             Change::Harnesses if scope.is_none() => {
-                return send_note(wire, Notification::HarnessesChanged(Empty {}));
+                return wire.send_note(Notification::HarnessesChanged(Empty {}));
             }
             Change::Thread(_) | Change::Settled(_) | Change::Harnesses => return Ok(()),
         };
@@ -740,7 +730,7 @@ impl CheckoutWatches {
 
 /// Sends the empty snapshot that ends a removed checkout watch.
 fn send_checkout_stopped(wire: &Wire, snapshot: &mut viz_protocol::GitSnapshot) {
-    if let Err(error) = send_note(wire, git_delta(snapshot, None)) {
+    if let Err(error) = wire.send_note(git_delta(snapshot, None)) {
         tracing::debug!(
             error = &error as &dyn std::error::Error,
             "checkout watcher could not send a Git delta"
@@ -867,7 +857,7 @@ async fn push_git_status(
     if status == previous.state {
         return true;
     }
-    send_note(wire, git_delta(previous, status)).is_ok()
+    wire.send_note(git_delta(previous, status)).is_ok()
 }
 
 fn git_delta(

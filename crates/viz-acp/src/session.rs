@@ -17,8 +17,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    CommandSource, ConfigOption, ContextUsage, OptionChange, OptionValue, SlashCommand,
-    ToolCallStatus, TurnTokens, TurnUsage, UsageCost,
+    CommandSource, ConfigOption, ContextUsage, OptionChange, OptionValue, SlashCommand, TurnTokens,
+    TurnUsage, UsageCost,
 };
 
 use crate::{
@@ -1393,12 +1393,12 @@ impl State {
             match output {
                 Output::Entry(entry) => {
                     if let Body::Tool(tool) = &entry.body {
-                        self.set_tool_open(&tool.id, is_open(tool.status));
+                        self.set_tool_open(&tool.id, !tool.status.is_settled());
                     }
                 }
                 Output::ToolPatch(patch) => {
                     if let Some(status) = patch.status() {
-                        self.set_tool_open(&patch.id, is_open(status));
+                        self.set_tool_open(&patch.id, !status.is_settled());
                     }
                     if self.is_tool_open(&patch.id) {
                         reopened.insert(patch.id.clone());
@@ -1605,10 +1605,6 @@ impl Drop for ActivePrompt<'_> {
             self.agent.try_cancel(self.id);
         }
     }
-}
-
-const fn is_open(status: ToolCallStatus) -> bool {
-    matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress)
 }
 
 /// The prompt's answer, or never for an idle turn.

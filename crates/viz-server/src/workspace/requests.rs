@@ -94,16 +94,16 @@ pub(in crate::workspace) async fn withdraw_gone(
         at: now(),
         reason: Withdrawal::Harness,
     };
-    let id_key_2 = id.stored();
-    let thread_key_2 = thread.stored();
+    let id_key = id.stored();
+    let thread_key = thread.stored();
     let gone_json = json(&gone)?;
     let include_pending_value = include_pending;
     sqlx::query!(
         "UPDATE run_requests SET state = ?3, pending = 0
          WHERE id = ?1 AND thread = ?2
            AND (json_extract(state, '$.type') = 'answered' OR (?4 AND pending = 1))",
-        id_key_2,
-        thread_key_2,
+        id_key,
+        thread_key,
         gone_json,
         include_pending_value,
     )
@@ -116,12 +116,12 @@ pub(in crate::workspace) async fn pending_requests(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Vec<RunRequest>, Error> {
-    let thread_key_3 = thread.stored();
+    let thread_key = thread.stored();
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body, state FROM run_requests
          WHERE thread = ?1 AND pending = 1 ORDER BY id",
-        thread_key_3,
+        thread_key,
     )
     .fetch_all(db)
     .await?;
@@ -139,7 +139,7 @@ pub(in crate::workspace) async fn pending_requests_after(
 ) -> Result<Vec<RunRequest>, Error> {
     threads::require_thread(db, thread).await?;
     let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let thread_key_4 = thread.stored();
+    let thread_key = thread.stored();
     let after_key = after.map(StoredId::stored);
     let limit_value = limit;
     let rows = sqlx::query_as!(
@@ -147,7 +147,7 @@ pub(in crate::workspace) async fn pending_requests_after(
         "SELECT id, thread, run, created_at, body, state FROM run_requests
          WHERE thread = ?1 AND pending = 1 AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3",
-        thread_key_4,
+        thread_key,
         after_key,
         limit_value,
     )
@@ -189,21 +189,21 @@ pub(in crate::workspace) async fn insert_request(
         state: RequestState::Pending,
     };
     let body = inline_body(&request)?;
-    let request_key_2 = request.id.stored();
-    let thread_key_5 = thread.stored();
+    let request_key = request.id.stored();
+    let thread_key = thread.stored();
     let run_key = run.stored();
     let request_created_at = request.created_at;
     let body_json = json(body)?;
-    let state_json_2 = json(&request.state)?;
+    let state_json = json(&request.state)?;
     sqlx::query!(
         "INSERT INTO run_requests (id, thread, run, created_at, body, state, pending)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-        request_key_2,
-        thread_key_5,
+        request_key,
+        thread_key,
         run_key,
         request_created_at,
         body_json,
-        state_json_2,
+        state_json,
     )
     .execute(db)
     .await?;
@@ -217,12 +217,12 @@ pub(in crate::workspace) async fn withdraw_pending(
     run: Option<RunId>,
     reason: Withdrawal,
 ) -> Result<Vec<ThreadId>, Error> {
-    let run_key_2 = run.map(StoredId::stored);
+    let run_key = run.map(StoredId::stored);
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body, state FROM run_requests
          WHERE pending = 1 AND (?1 IS NULL OR run = ?1)",
-        run_key_2,
+        run_key,
     )
     .fetch_all(&mut *db)
     .await?;
@@ -257,16 +257,16 @@ pub(in crate::workspace) async fn read_request_body(
     limit: usize,
 ) -> Result<Option<(Vec<u8>, u64)>, Error> {
     let limit = i64::try_from(limit).map_err(Error::corrupt)?;
-    let id_key_3 = id.stored();
-    let thread_key_6 = thread.stored();
-    let limit_value_2 = limit;
+    let id_key = id.stored();
+    let thread_key = thread.stored();
+    let limit_value = limit;
     let row = sqlx::query!(
         "SELECT COALESCE(length(CAST(body AS BLOB)), 0) AS \"total!: i64\",
                 COALESCE(substr(CAST(body AS BLOB), 1, ?3), X'') AS \"bytes!: Vec<u8>\"
          FROM run_requests WHERE id = ?1 AND thread = ?2",
-        id_key_3,
-        thread_key_6,
-        limit_value_2,
+        id_key,
+        thread_key,
+        limit_value,
     )
     .fetch_optional(db)
     .await?;

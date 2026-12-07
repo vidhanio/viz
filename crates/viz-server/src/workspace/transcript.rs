@@ -137,7 +137,7 @@ async fn insert(
     let thread_key = thread.stored();
     let prepared_data = prepared.data.as_str();
     let kind_value = kind(data);
-    let tool_session_2 = session.filter(|_| tool.is_some());
+    let tool_session = session.filter(|_| tool.is_some());
     let tool_value = tool;
     let blob_value = blob;
     let size_value = size;
@@ -150,7 +150,7 @@ async fn insert(
         thread_key,
         prepared_data,
         kind_value,
-        tool_session_2,
+        tool_session,
         tool_value,
         blob_value,
         size_value,
@@ -199,12 +199,12 @@ pub(super) async fn entry_payload(
     entry: EntryId,
 ) -> Result<EntryPayload, Error> {
     let entry_key = entry.stored();
-    let thread_key_2 = thread.stored();
+    let thread_key = thread.stored();
     let row = sqlx::query!(
         "SELECT data, payload_blob, payload_bytes, rev FROM entries
          WHERE id = ?1 AND thread = ?2",
         entry_key,
-        thread_key_2,
+        thread_key,
     )
     .fetch_optional(db)
     .await?
@@ -382,14 +382,14 @@ async fn stored_tool(
     let previous = workspace
         .db
         .read(async move |db| {
-            let thread_key_3 = thread.stored();
+            let thread_key = thread.stored();
             let session_value = session;
             let call_value = call;
             let prior = sqlx::query!(
                 "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
                  WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
                  ORDER BY id DESC LIMIT 1",
-                thread_key_3,
+                thread_key,
                 session_value,
                 call_value,
             )
@@ -443,17 +443,17 @@ impl Publication {
             title,
         }) = &self.revision
         {
-            let blob_value_2 = prepared.payload_id();
+            let blob_value = prepared.payload_id();
             let bytes_value = prepared.payload_bytes();
-            let id_key_2 = id.stored();
-            let prepared_data_2 = prepared.data.as_str();
+            let id_key = id.stored();
+            let prepared_data = prepared.data.as_str();
             let seq = sqlx::query_scalar!(
                 "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
                     rev = rev + 1
                  WHERE id = ?1 RETURNING seq AS \"seq!: i64\"",
-                id_key_2,
-                prepared_data_2,
-                blob_value_2,
+                id_key,
+                prepared_data,
+                blob_value,
                 bytes_value,
             )
             .fetch_optional(&mut *db)
@@ -607,10 +607,10 @@ pub(in crate::workspace) async fn changed_entry(
     db: &mut SqliteConnection,
     id: EntryId,
 ) -> Result<Option<(ThreadId, Entry)>, Error> {
-    let id_key_3 = id.stored();
+    let id_key = id.stored();
     let row = sqlx::query!(
         "SELECT id, data, payload_bytes, rev, thread FROM entries WHERE id = ?1",
-        id_key_3,
+        id_key,
     )
     .fetch_optional(db)
     .await?;
@@ -771,14 +771,14 @@ async fn page_around(
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let thread_key_4 = thread.stored();
+    let thread_key = thread.stored();
     let target_key = target.stored();
     let turn_start: Option<Vec<u8>> = sqlx::query_scalar!(
         "SELECT id FROM entries
          WHERE thread = ?1 AND id <= ?2
            AND kind IN ('prompt', 'continued', 'resumed', 'task_result')
          ORDER BY id DESC LIMIT 1",
-        thread_key_4,
+        thread_key,
         target_key,
     )
     .fetch_optional(&mut *db)

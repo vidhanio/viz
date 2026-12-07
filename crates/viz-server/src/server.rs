@@ -237,7 +237,7 @@ impl Server {
         } {
             Ok(connected) => connected,
             Err(error) => {
-                let failure = dial_failure(&error, &target);
+                let failure = DialFailure::from_error(&error, &target);
                 refuse(&mut lines, id, failure.code, failure.message, failure.data).await?;
                 return Ok(());
             }
@@ -303,44 +303,46 @@ struct DialFailure {
     data: Option<HelloError>,
 }
 
-fn dial_failure(error: &viz_rpc::Error, target: &str) -> DialFailure {
-    match error {
-        viz_rpc::Error::Protocol { server } => DialFailure {
-            code: ErrorCode::INVALID_PARAMS,
-            message: format!("environment {target} speaks protocol {server}"),
-            data: Some(HelloError::Protocol { server: *server }),
-        },
-        viz_rpc::Error::Environment { actual, .. } => DialFailure {
-            code: ErrorCode::NOT_FOUND,
-            message: format!("this is environment {actual}, not {target}"),
-            data: Some(HelloError::UnknownEnvironment {
-                expected: target.to_owned(),
-                actual: actual.clone(),
-            }),
-        },
-        viz_rpc::Error::Ssh {
-            message,
-            permanent: true,
-        } => DialFailure {
-            code: ErrorCode::UNAVAILABLE,
-            message: message.clone(),
-            data: Some(HelloError::Ssh {
+impl DialFailure {
+    fn from_error(error: &viz_rpc::Error, target: &str) -> Self {
+        match error {
+            viz_rpc::Error::Protocol { server } => Self {
+                code: ErrorCode::INVALID_PARAMS,
+                message: format!("environment {target} speaks protocol {server}"),
+                data: Some(HelloError::Protocol { server: *server }),
+            },
+            viz_rpc::Error::Environment { actual, .. } => Self {
+                code: ErrorCode::NOT_FOUND,
+                message: format!("this is environment {actual}, not {target}"),
+                data: Some(HelloError::UnknownEnvironment {
+                    expected: target.to_owned(),
+                    actual: actual.clone(),
+                }),
+            },
+            viz_rpc::Error::Ssh {
+                message,
+                permanent: true,
+            } => Self {
+                code: ErrorCode::UNAVAILABLE,
                 message: message.clone(),
-            }),
-        },
-        error @ (viz_rpc::Error::Connect { .. }
-        | viz_rpc::Error::Ssh {
-            permanent: false, ..
+                data: Some(HelloError::Ssh {
+                    message: message.clone(),
+                }),
+            },
+            error @ (viz_rpc::Error::Connect { .. }
+            | viz_rpc::Error::Ssh {
+                permanent: false, ..
+            }
+            | viz_rpc::Error::Rpc { .. }
+            | viz_rpc::Error::Encode { .. }
+            | viz_rpc::Error::Decode { .. }
+            | viz_rpc::Error::WriteContent(_)
+            | viz_rpc::Error::Closed(_)) => Self {
+                code: ErrorCode::UNAVAILABLE,
+                message: viz_rpc::report(error),
+                data: None,
+            },
         }
-        | viz_rpc::Error::Rpc { .. }
-        | viz_rpc::Error::Encode { .. }
-        | viz_rpc::Error::Decode { .. }
-        | viz_rpc::Error::WriteContent(_)
-        | viz_rpc::Error::Closed(_)) => DialFailure {
-            code: ErrorCode::UNAVAILABLE,
-            message: viz_rpc::report(error),
-            data: None,
-        },
     }
 }
 
