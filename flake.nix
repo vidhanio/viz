@@ -84,6 +84,7 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
+              ./.cargo/config.toml
               ./clippy.toml
               ./crates/viz-desktop/themes
               ./crates/viz-desktop/icons
@@ -96,6 +97,10 @@
             nativeBuildInputs = [
               pkgs.pkg-config
               pkgs.rustPlatform.bindgenHook
+            ]
+            ++ lib.optionals pkgs.stdenv.isLinux [
+              pkgs.clang
+              pkgs.mold
             ];
             cargoVendorDir = craneLib.vendorCargoDeps {
               inherit src;
@@ -246,18 +251,12 @@
               pkgs.pkg-config
               pkgs.nil
               pkgs.python3
-              pkgs.sccache
               pkgs.sqlx-cli
               config.treefmt.build.wrapper
             ]
             ++ linkedLibs;
 
             LD_LIBRARY_PATH = lib.makeLibraryPath desktopRuntimeLibs;
-            RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
-            SCCACHE_DIR = "/tmp/viz-sccache";
-            SCCACHE_CACHE_SIZE = "8G";
-            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
-            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
             shellHook = ''
               mkdir -p target
             ''
