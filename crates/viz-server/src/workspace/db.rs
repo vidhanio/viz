@@ -27,13 +27,13 @@ use std::{
 
 use futures_util::FutureExt as _;
 use sqlx::{
-    ConnectOptions as _, SqliteConnection, SqlitePool,
+    ConnectOptions as _, Connection as _, SqliteConnection, SqlitePool,
     migrate::MigrateError,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::journal::{Journal, LiveViews, Views};
+use super::journal::{Journal, LiveViews, Record, Views};
 use crate::error::Error;
 
 /// Concurrent readers; WAL lets them share the file with the writer.
@@ -202,13 +202,12 @@ impl Database {
                     .catch_unwind()
                     .await;
                 let outcome = match outcome {
-                    Ok(outcome) => outcome,
+                    Ok(outcome) => outcome.map(|commit| commit.dispatch(journal, views)),
                     Err(payload) => {
                         tracing::error!(
                             panic = panic_message(payload.as_ref()),
                             "a database write panicked"
                         );
-                        rollback(connection, "panicked write").await;
                         Err(Error::WriterPanicked)
                     }
                 };
@@ -296,23 +295,54 @@ async fn run_writer(
     }
 }
 
+struct Committed<T> {
+    value: T,
+    changes: Vec<Arc<Record>>,
+    paths_changed: bool,
+    hooks: Vec<Hook>,
+}
+
+impl<T> Committed<T> {
+    fn dispatch(self, journal: &Journal, views: &mut Views) -> T {
+        let publish = || {
+            if let Some(last) = self.changes.last() {
+                views.commit(last.seq);
+            }
+            journal.publish(self.changes);
+        };
+        Self::dispatch_hook(publish);
+        if self.paths_changed {
+            journal.checkout_paths.notify_one();
+        }
+        for hook in self.hooks {
+            Self::dispatch_hook(|| hook(views));
+        }
+        self.value
+    }
+
+    fn dispatch_hook(hook: impl FnOnce()) {
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(hook)) {
+            tracing::error!(panic = panic_message(payload.as_ref()), "post-commit hook panicked");
+        }
+    }
+}
+
 async fn transact<T, F>(
     connection: &mut SqliteConnection,
     journal: &Journal,
     views: &mut Views,
     write: F,
-) -> Result<T, Error>
+) -> Result<Committed<T>, Error>
 where
     T: Send,
     F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
 {
-    connection.begin_with("BEGIN IMMEDIATE").await?;
+    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
     let mut tx = Tx {
-        connection,
+        connection: &mut transaction,
         after: Vec::new(),
         views,
     };
-    let outcome = async {
         let value = write(&mut tx).await?;
         let paths_changed = sqlx::query!("DELETE FROM change_keys WHERE kind = 'checkout_paths'")
             .execute(&mut *tx)
@@ -323,56 +353,9 @@ where
             super::git::sync_checkout_paths(&mut tx).await?;
         }
         let changes = journal.record(&mut tx).await?;
-        Ok((value, changes, paths_changed))
-    }
-    .await;
-    let Tx {
-        connection,
-        after,
-        views,
-    } = tx;
-    match outcome {
-        Ok((value, changes, paths_changed)) => {
-            if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
-                rollback(connection, "write whose commit failed").await;
-                return Err(error.into());
-            }
-            if let Some(last) = changes.last() {
-                views.commit(last.seq);
-            }
-            journal.publish(changes);
-            if paths_changed {
-                journal.checkout_paths.notify_one();
-            }
-            for hook in after {
-                hook(views);
-            }
-            Ok(value)
-        }
-        Err(error) => {
-            rollback(connection, "failed write").await;
-            Err(error)
-        }
-    }
-}
-
-/// Rolls back a transaction after a failed or panicked write.
-async fn rollback(connection: &mut SqliteConnection, context: &'static str) {
-    if let Err(error) = sqlx::query("ROLLBACK").execute(&mut *connection).await {
-        tracing::warn!(%error, context, "rolling back a write");
-    }
-}
-
-/// Starts a write transaction with SQLite's immediate lock, so contention is
-/// visible before the caller starts composing the write.
-trait BeginImmediate {
-    async fn begin_with(&mut self, statement: &'static str) -> Result<(), sqlx::Error>;
-}
-
-impl BeginImmediate for SqliteConnection {
-    async fn begin_with(&mut self, statement: &'static str) -> Result<(), sqlx::Error> {
-        sqlx::query(statement).execute(self).await.map(|_| ())
-    }
+        let hooks = tx.after;
+        transaction.commit().await?;
+        Ok(Committed {value, changes, paths_changed, hooks})
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {
