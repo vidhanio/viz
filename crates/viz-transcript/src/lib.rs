@@ -61,6 +61,10 @@ pub(crate) type OrphanUpdate = (EntryId, ToolCall, Option<u64>);
 /// place (or buffered as orphans until their older page loads), repeated `Plan`
 /// and `Compaction` revisions update in place, and older pages splice cleanly
 /// across mid-turn boundaries.
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "render caches read the public revision counters and item list while fold bookkeeping stays crate-private"
+)]
 #[derive(Debug, Clone)]
 pub struct Transcript {
     /// Unique monotonic identity for this transcript instance, ensuring
@@ -163,85 +167,10 @@ impl Default for Transcript {
     }
 }
 
-impl Transcript {
-    /// Finds the displayed transcript row key for a committed search result.
-    #[must_use]
-    pub fn message_row(&self, entry: EntryId) -> Option<&str> {
-        self.message_rows.get(&entry).map(String::as_str)
-    }
-
-    /// Monotonic revision of the committed item at `index`, bumped on creation
-    /// and every in-place mutation (coalesced segment, `ToolUpdate`, `Plan` or
-    /// `Compaction` revision, hydration, or abandonment).
-    #[must_use]
-    pub fn item_rev(&self, index: usize) -> u64 {
-        self.item_revs.get(index).copied().unwrap_or(0)
-    }
-
-    /// Stored revision of a loaded entry.
-    #[must_use]
-    pub fn entry_revision(&self, entry: EntryId) -> Option<u64> {
-        self.has_entry(entry)
-            .then(|| self.revisions.get(&entry).copied().unwrap_or(0))
-    }
-
-    /// Whether `entry` has already been folded into this transcript.
-    #[must_use]
-    pub fn has_entry(&self, entry: EntryId) -> bool {
-        self.seen_entries.contains(&entry)
-    }
-
-    /// Entries this window has folded, for revision-index ownership.
-    pub fn entry_ids(&self) -> impl Iterator<Item = EntryId> + '_ {
-        self.seen_entries.iter().copied()
-    }
-
-    /// The newest unsettled tool call's title in the active turn, for status
-    /// indicators.
-    #[must_use]
-    pub fn running_tool(&self) -> Option<&str> {
-        for item in self.acp_partial.iter().rev() {
-            if let TimelineItem::Tool(tool) = item
-                && matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
-            {
-                return Some(tool.record.title.as_str());
-            }
-        }
-        for item in self.items.iter().rev() {
-            match item {
-                TimelineItem::TurnEnd(_) => break,
-                TimelineItem::Tool(tool)
-                    if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) =>
-                {
-                    return Some(tool.record.title.as_str());
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// The latest assistant prose or settled run answer in the transcript.
-    #[must_use]
-    pub fn last_answer(&self) -> Option<&str> {
-        self.items.iter().rev().find_map(|item| match item {
-            TimelineItem::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
-            TimelineItem::TurnEnd(run) if !run.answer.is_empty() => Some(run.answer.as_str()),
-            _ => None,
-        })
-    }
-
-    /// Iterates `(entry_id, full_bytes)` for every committed item whose wire
-    /// projection was trimmed and can be hydrated over the content plane.
-    pub fn partial_entries(&self) -> impl Iterator<Item = (EntryId, u64)> + '_ {
-        self.items.iter().filter_map(TimelineItem::partial_entry)
-    }
-}
-
 pub use viz_protocol::RunFailureReason as FailureReason;
 
 /// One folded transcript row.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineItem {
     /// Something the user wrote.
     User(User),
@@ -389,7 +318,7 @@ impl TimelineItem {
 }
 
 /// Something the user wrote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     /// Stable element key.
     pub key: String,
@@ -404,7 +333,7 @@ pub struct User {
 }
 
 /// A protocol payload with one stable timeline key and its hydration source.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryRow<T> {
     pub key: String,
     pub entry_id: Option<EntryId>,
@@ -441,7 +370,7 @@ impl<T: Clone> EntryRow<T> {
 }
 
 /// A settled run boundary carrying copyable reply text, stop reason, and usage.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSummaryRow {
     /// Stable element key.
     pub key: String,
@@ -455,7 +384,7 @@ pub struct RunSummaryRow {
 }
 
 /// A delegated task's outcome delivered back to its parent thread.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskResultRow {
     /// Stable element key.
     pub key: String,
@@ -473,17 +402,16 @@ pub struct TaskResultRow {
 }
 
 impl TaskResultRow {
-    pub(crate) fn new(
-        key: String,
-        entry_id: Option<EntryId>,
+    pub(crate) fn from_wire(
+        id: EntryId,
         full: Option<u64>,
         task: LegacyTaskId,
         text: &str,
         outcome: Option<viz_protocol::TaskOutcome>,
     ) -> Self {
         Self {
-            key,
-            entry_id,
+            key: format!("e{id}"),
+            entry_id: Some(id),
             full,
             task,
             outcome,
@@ -508,7 +436,7 @@ pub enum ToolBadge {
 }
 
 /// A rich tool call row projected from wire [`ToolCall`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRow {
     /// Stable element key.
     pub key: String,
@@ -551,7 +479,11 @@ impl ToolRow {
     pub fn search_matches(&self) -> &[SearchMatch] {
         match &self.record.payload {
             ToolPayload::Search { matches, .. } | ToolPayload::Fetch { matches, .. } => matches,
-            _ => &[],
+            ToolPayload::Execute { .. }
+            | ToolPayload::Read { .. }
+            | ToolPayload::Edit { .. }
+            | ToolPayload::Mcp { .. }
+            | ToolPayload::Other { .. } => &[],
         }
     }
 }

@@ -11,5 +11,8 @@ publish.workspace = true
 serde_json.workspace = true
 viz-protocol.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

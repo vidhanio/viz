@@ -2,7 +2,7 @@
 //! (`"Worked for 22m ∨"`).
 
 use rune::{El, col, el, row, text};
-use viz_transcript::present::{format_clock_hm, format_duration, format_worked_label};
+use viz_transcript::present::{WorkedState, format_clock_hm, format_duration, format_worked_label};
 
 use super::lane;
 use crate::{
@@ -97,13 +97,16 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
     let default_open = turn.interrupted || turn.work.failures > 0;
     let open = m.is_fold_open(&fold_key, default_open);
 
-    let label = format_worked_label(
-        turn.duration_ms(),
-        turn.work.total_steps,
-        turn.work.only_thought,
-        turn.interrupted,
-        turn.continued,
-    );
+    let state = if turn.interrupted {
+        WorkedState::Interrupted
+    } else if turn.continued {
+        WorkedState::Continued
+    } else if turn.work.only_thought {
+        WorkedState::Thought
+    } else {
+        WorkedState::Worked
+    };
+    let label = format_worked_label(turn.duration_ms(), turn.work.total_steps, state);
     let clock = turn.ended_at.and_then(format_clock_hm);
 
     let header_key = format!("{fold_key}-header");

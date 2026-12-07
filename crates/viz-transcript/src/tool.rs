@@ -8,48 +8,23 @@ use crate::present::{TOOL_DETAIL_CHARS, ToolAction, first_line_truncated};
 /// Projects a normalized call into a timeline row.
 pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> ToolRow {
     let action = ToolAction::from_payload(&record.payload);
-    let (detail, input, timeout_ms) = match &record.payload {
-        ToolPayload::Execute {
-            command,
-            timeout_ms,
-        } => (command.as_deref(), command.clone(), *timeout_ms),
-        ToolPayload::Read { .. } | ToolPayload::Edit { .. } => (None, None, None),
-        ToolPayload::Search { query, .. } => (query.as_deref(), None, None),
-        ToolPayload::Fetch { url, .. } => (url.as_deref(), None, None),
-        ToolPayload::Mcp { summary } | ToolPayload::Other { summary } => {
-            (summary.as_deref(), None, None)
-        }
-    };
+    let detail = payload_detail(&record.payload);
     let target = record.payload.targets().first();
     let summary = first_line_truncated(
         detail
+            .summary
             .or_else(|| target.map(|target| target.path.as_str()))
             .or_else(|| (record.title != record.id).then_some(record.title.as_str()))
             .unwrap_or_default(),
         TOOL_DETAIL_CHARS,
     );
-    let output = if hydrated {
-        record.full_output_text()
-    } else {
-        record.output_text()
-    }
-    .unwrap_or_default();
-    let trimmed_output = output.trim();
-    let output_is_json = trimmed_output.starts_with(['{', '['])
-        && serde_json::from_str::<serde_json::Value>(trimmed_output).is_ok();
+    let (output, output_is_json) = output_and_json(record, hydrated);
     let exit = record.exit_status();
     let exit_code = exit
         .and_then(|exit| exit.code)
         .and_then(|code| i32::try_from(code).ok());
     let exit_signal = exit.and_then(|exit| exit.signal.clone());
     let terminal_truncated = record.terminals.iter().any(|terminal| terminal.truncated);
-    let status = match record.status {
-        ToolCallStatus::Pending => ToolBadge::Pending,
-        ToolCallStatus::InProgress => ToolBadge::Running,
-        ToolCallStatus::Completed if exit_code.is_some_and(|code| code != 0) => ToolBadge::Failed,
-        ToolCallStatus::Completed => ToolBadge::Done,
-        ToolCallStatus::Failed => ToolBadge::Failed,
-    };
     ToolRow {
         key: format!("acp-{}-{}", turn.unwrap_or_default(), record.id),
         entry: None,
@@ -59,11 +34,11 @@ pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> To
             .or_else(|| record.kind.clone())
             .unwrap_or_else(|| "tool".into()),
         action,
-        target: record.payload.targets().first().cloned(),
+        target: target.cloned(),
         summary,
-        input,
-        timeout_ms,
-        status,
+        input: detail.input,
+        timeout_ms: detail.timeout_ms,
+        status: tool_status(record.status, exit_code),
         exit_code,
         exit_signal,
         output,
@@ -71,5 +46,67 @@ pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> To
         terminal_truncated,
         full: None,
         record: record.clone(),
+    }
+}
+
+struct PayloadDetail<'a> {
+    summary: Option<&'a str>,
+    input: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+fn payload_detail(payload: &ToolPayload) -> PayloadDetail<'_> {
+    match payload {
+        ToolPayload::Execute {
+            command,
+            timeout_ms,
+        } => PayloadDetail {
+            summary: command.as_deref(),
+            input: command.clone(),
+            timeout_ms: *timeout_ms,
+        },
+        ToolPayload::Read { .. } | ToolPayload::Edit { .. } => PayloadDetail {
+            summary: None,
+            input: None,
+            timeout_ms: None,
+        },
+        ToolPayload::Search { query, .. } => PayloadDetail {
+            summary: query.as_deref(),
+            input: None,
+            timeout_ms: None,
+        },
+        ToolPayload::Fetch { url, .. } => PayloadDetail {
+            summary: url.as_deref(),
+            input: None,
+            timeout_ms: None,
+        },
+        ToolPayload::Mcp { summary } | ToolPayload::Other { summary } => PayloadDetail {
+            summary: summary.as_deref(),
+            input: None,
+            timeout_ms: None,
+        },
+    }
+}
+
+fn output_and_json(record: &ToolCall, hydrated: bool) -> (String, bool) {
+    let output = if hydrated {
+        record.full_output_text()
+    } else {
+        record.output_text()
+    }
+    .unwrap_or_default();
+    let trimmed = output.trim();
+    let is_json = trimmed.starts_with(['{', '['])
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok();
+    (output, is_json)
+}
+
+fn tool_status(status: ToolCallStatus, exit_code: Option<i32>) -> ToolBadge {
+    match status {
+        ToolCallStatus::Pending => ToolBadge::Pending,
+        ToolCallStatus::InProgress => ToolBadge::Running,
+        ToolCallStatus::Completed if exit_code.is_some_and(|code| code != 0) => ToolBadge::Failed,
+        ToolCallStatus::Completed => ToolBadge::Done,
+        ToolCallStatus::Failed => ToolBadge::Failed,
     }
 }

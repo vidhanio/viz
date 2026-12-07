@@ -4,17 +4,106 @@
 use std::collections::{HashMap, HashSet};
 
 use viz_protocol::{
-    Body, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, RunEnd, Segment, StopReason,
-    ToolCall, TranscriptEntry,
+    Body, Compaction, Entry, EntryData, EntryId, EntryPage, LegacyTaskId, LiveDelta, LiveTurn,
+    Plan, Prompt, RunEnd, Segment, StopReason, TaskOutcome, ToolCall, TranscriptEntry,
 };
 
 use super::{
     CompactionRow, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow, RunSummaryRow,
-    TaskResultRow, TimelineItem, ToolBadge, Transcript, User, tool::project_tool,
+    TaskResultRow, TimelineItem, ToolBadge, ToolRow, Transcript, User, tool::project_tool,
 };
 use crate::present;
 
 impl Transcript {
+    /// Finds the displayed transcript row key for a committed search result.
+    #[must_use]
+    pub fn message_row(&self, entry: EntryId) -> Option<&str> {
+        self.message_rows.get(&entry).map(String::as_str)
+    }
+
+    /// Monotonic revision of the committed item at `index`, bumped on creation
+    /// and every in-place mutation (coalesced segment, `ToolUpdate`, `Plan` or
+    /// `Compaction` revision, hydration, or abandonment).
+    #[must_use]
+    pub fn item_rev(&self, index: usize) -> u64 {
+        self.item_revs.get(index).copied().unwrap_or(0)
+    }
+
+    /// Stored revision of a loaded entry.
+    #[must_use]
+    pub fn entry_revision(&self, entry: EntryId) -> Option<u64> {
+        self.has_entry(entry)
+            .then(|| self.revisions.get(&entry).copied().unwrap_or(0))
+    }
+
+    /// Whether `entry` has already been folded into this transcript.
+    #[must_use]
+    pub fn has_entry(&self, entry: EntryId) -> bool {
+        self.seen_entries.contains(&entry)
+    }
+
+    /// The newest unsettled tool call's title in the active turn, for status
+    /// indicators.
+    #[must_use]
+    pub fn running_tool(&self) -> Option<&str> {
+        for item in self.acp_partial.iter().rev() {
+            if let TimelineItem::Tool(tool) = item
+                && matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
+            {
+                return Some(tool.record.title.as_str());
+            }
+        }
+        for item in self.items.iter().rev() {
+            match item {
+                TimelineItem::TurnEnd(_) => break,
+                TimelineItem::Tool(tool)
+                    if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) =>
+                {
+                    return Some(tool.record.title.as_str());
+                }
+                TimelineItem::User(_)
+                | TimelineItem::Text { .. }
+                | TimelineItem::Thinking { .. }
+                | TimelineItem::Tool(_)
+                | TimelineItem::Plan(_)
+                | TimelineItem::Compaction(_)
+                | TimelineItem::Media(_)
+                | TimelineItem::Continued { .. }
+                | TimelineItem::TurnStatus { .. }
+                | TimelineItem::TaskResult(_)
+                | TimelineItem::Notice { .. } => {}
+            }
+        }
+        None
+    }
+
+    /// The latest assistant prose or settled run answer in the transcript.
+    #[must_use]
+    pub fn last_answer(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|item| match item {
+            TimelineItem::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+            TimelineItem::TurnEnd(run) if !run.answer.is_empty() => Some(run.answer.as_str()),
+            TimelineItem::User(_)
+            | TimelineItem::Text { .. }
+            | TimelineItem::Thinking { .. }
+            | TimelineItem::Tool(_)
+            | TimelineItem::Plan(_)
+            | TimelineItem::Compaction(_)
+            | TimelineItem::Media(_)
+            | TimelineItem::Continued { .. }
+            | TimelineItem::TurnStatus { .. }
+            | TimelineItem::TaskResult(_)
+            | TimelineItem::Notice { .. }
+            | TimelineItem::TurnEnd(_) => None,
+        })
+    }
+
+    /// Iterates `(entry_id, full_bytes)` for every committed item whose wire
+    /// projection was trimmed and can be hydrated over the content plane.
+    pub fn partial_entries(&self) -> impl Iterator<Item = (EntryId, u64)> + '_ {
+        self.items.iter().filter_map(TimelineItem::partial_entry)
+    }
+
     /// Increments [`Self::committed_full_rev`] after a reset, prepend, or
     /// in-place mutation of committed history.
     pub const fn bump_committed_full_rev(&mut self) {
@@ -151,11 +240,19 @@ impl Transcript {
         for i in 0..self.acp_partial.len() {
             let remove = match &self.acp_partial[i] {
                 TimelineItem::Text { .. } | TimelineItem::Thinking { .. } => committed_text
-                    .is_some_and(|c| {
-                        text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= c)
+                    .is_some_and(|committed| {
+                        text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= committed)
                     }),
                 TimelineItem::Tool(tool) => committed_tools.contains(&tool.record.id),
-                _ => false,
+                TimelineItem::User(_)
+                | TimelineItem::Plan(_)
+                | TimelineItem::Compaction(_)
+                | TimelineItem::Media(_)
+                | TimelineItem::Continued { .. }
+                | TimelineItem::TurnStatus { .. }
+                | TimelineItem::TaskResult(_)
+                | TimelineItem::Notice { .. }
+                | TimelineItem::TurnEnd(_) => false,
             };
             if !remove {
                 if keep != i {
@@ -194,9 +291,18 @@ impl Transcript {
         let (thinking, live_message) = match first_item {
             TimelineItem::Text { message, .. } => (false, message.as_str()),
             TimelineItem::Thinking { message, .. } => (true, message.as_str()),
-            _ => return,
+            TimelineItem::User(_)
+            | TimelineItem::Tool(_)
+            | TimelineItem::Plan(_)
+            | TimelineItem::Compaction(_)
+            | TimelineItem::Media(_)
+            | TimelineItem::Continued { .. }
+            | TimelineItem::TurnStatus { .. }
+            | TimelineItem::TaskResult(_)
+            | TimelineItem::Notice { .. }
+            | TimelineItem::TurnEnd(_) => return,
         };
-        let Some((committed_key, committed_text, committed_started)) =
+        let Some(committed) =
             preceding_committed_text(&self.items, self.acp_start, thinking, live_message)
         else {
             strip_committed_prefix(first_item, first_meta);
@@ -217,16 +323,16 @@ impl Transcript {
         else {
             return;
         };
-        if key == committed_key && first_meta.committed_prefix_len == committed_text.len() {
+        if key == committed.key && first_meta.committed_prefix_len == committed.text.len() {
             return;
         }
         let live_tail = text[first_meta.committed_prefix_len.min(text.len())..].to_owned();
         text.clear();
-        text.push_str(committed_text);
-        first_meta.committed_prefix_len = committed_text.len();
+        text.push_str(committed.text);
+        first_meta.committed_prefix_len = committed.text.len();
         text.push_str(&live_tail);
-        committed_key.clone_into(key);
-        *started_at = committed_started.or(*started_at);
+        committed.key.clone_into(key);
+        *started_at = committed.started_at.or(*started_at);
     }
 
     /// Upserts a streaming prose or thinking segment. Committed-prefix merging
@@ -252,19 +358,19 @@ impl Transcript {
         if let Some(idx) = existing_idx {
             let prefix_len = self.live_meta[idx].committed_prefix_len;
             self.live_meta[idx].order = entry.order;
-            match &mut self.acp_partial[idx] {
-                TimelineItem::Text { text, ended_at, .. }
-                | TimelineItem::Thinking { text, ended_at, .. } => {
-                    text.truncate(prefix_len.min(text.len()));
-                    text.push_str(&segment.text);
-                    *ended_at = segment.ended_at;
-                    return;
-                }
-                _ => {
-                    self.acp_partial.remove(idx);
-                    self.live_meta.remove(idx);
-                }
+            if apply_live_text(
+                &mut self.acp_partial[idx],
+                &entry.key,
+                segment,
+                prefix_len,
+                thinking,
+            ) {
+                return;
             }
+            self.acp_partial[idx] =
+                TimelineItem::from_segment(entry.key.clone(), segment.clone(), thinking);
+            self.live_meta[idx].committed_prefix_len = 0;
+            return;
         }
         self.acp_partial.push(TimelineItem::from_segment(
             entry.key.clone(),
@@ -314,18 +420,18 @@ impl Transcript {
                     TimelineItem::Plan(PlanRow::from_wire(entry.key.clone(), None, None, plan));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
-            Body::Compaction(c) => {
+            Body::Compaction(compaction) => {
                 let item = TimelineItem::Compaction(CompactionRow::from_wire(
                     entry.key.clone(),
                     None,
                     None,
-                    c,
+                    compaction,
                 ));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
-            Body::Media(m) => {
+            Body::Media(media) => {
                 let item =
-                    TimelineItem::Media(MediaRow::from_wire(entry.key.clone(), None, None, m));
+                    TimelineItem::Media(MediaRow::from_wire(entry.key.clone(), None, None, media));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
         }
@@ -366,7 +472,10 @@ impl Transcript {
         if self.acp_partial.len() <= 1 {
             return;
         }
-        let sorted = self.live_meta.windows(2).all(|w| w[0].order <= w[1].order);
+        let sorted = self
+            .live_meta
+            .windows(2)
+            .all(|pair| pair[0].order <= pair[1].order);
         if sorted {
             return;
         }
@@ -418,7 +527,7 @@ impl Transcript {
     /// any entry ids already folded and reconciling the live ACP tail without
     /// dropping unaffected live entries.
     pub fn append<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) {
-        let mut any = false;
+        let mut appended = false;
         let mut mutated_existing = false;
         for entry in entries {
             let pending = self.older_upserts.remove(&entry.id);
@@ -426,49 +535,21 @@ impl Transcript {
                 .as_ref()
                 .filter(|pending| pending.rev > entry.rev)
                 .unwrap_or(entry);
-            if entry.rev > 0 {
-                if self.has_entry(entry.id) {
-                    let revision = self.revisions.entry(entry.id).or_default();
-                    if *revision >= entry.rev {
-                        continue;
-                    }
-                    *revision = entry.rev;
-                    if let EntryData::Transcript(TranscriptEntry {
-                        body: Body::Tool(record),
-                        ..
-                    }) = &entry.data
-                    {
-                        self.update_tool(entry.id, entry.id, record, entry.full);
-                        if let Some(raw) =
-                            self.leading_raw.iter_mut().find(|raw| raw.id == entry.id)
-                        {
-                            *raw = entry.clone();
-                        }
-                        any = true;
-                        mutated_existing = true;
-                    }
-                    continue;
+            if let Some(mutated) = self.apply_revision_change(entry) {
+                if mutated {
+                    appended = true;
+                    mutated_existing = true;
                 }
-                if self.last_entry.is_some_and(|last| entry.id < last) {
-                    let staged = self
-                        .older_upserts
-                        .entry(entry.id)
-                        .or_insert_with(|| entry.clone());
-                    if staged.rev < entry.rev {
-                        *staged = entry.clone();
-                    }
-                    continue;
-                }
-                self.revisions.insert(entry.id, entry.rev);
+                continue;
             }
             if !self.seen_entries.insert(entry.id) {
                 continue;
             }
             self.last_entry = Some(self.last_entry.map_or(entry.id, |last| last.max(entry.id)));
-            any = true;
+            appended = true;
             mutated_existing |= self.fold_entry(entry);
         }
-        if any {
+        if appended {
             self.reconcile_live_after_commit();
             if mutated_existing {
                 self.bump_committed_full_rev();
@@ -476,6 +557,48 @@ impl Transcript {
                 self.bump_committed_append_rev();
             }
         }
+    }
+
+    /// Applies a newer revision of an already-folded or out-of-order entry.
+    ///
+    /// Returns `None` when the entry still has to be folded normally, and
+    /// `Some(mutated)` when it was consumed here, where `mutated` reports an
+    /// in-place tool update.
+    fn apply_revision_change(&mut self, entry: &Entry) -> Option<bool> {
+        if entry.rev == 0 {
+            return None;
+        }
+        if self.has_entry(entry.id) {
+            let revision = self.revisions.entry(entry.id).or_default();
+            if *revision >= entry.rev {
+                return Some(false);
+            }
+            *revision = entry.rev;
+            let EntryData::Transcript(TranscriptEntry {
+                body: Body::Tool(record),
+                ..
+            }) = &entry.data
+            else {
+                return Some(false);
+            };
+            self.update_tool(entry.id, entry.id, record, entry.full);
+            if let Some(raw) = self.leading_raw.iter_mut().find(|raw| raw.id == entry.id) {
+                *raw = entry.clone();
+            }
+            return Some(true);
+        }
+        if self.last_entry.is_some_and(|last| entry.id < last) {
+            let staged = self
+                .older_upserts
+                .entry(entry.id)
+                .or_insert_with(|| entry.clone());
+            if staged.rev < entry.rev {
+                *staged = entry.clone();
+            }
+            return Some(false);
+        }
+        self.revisions.insert(entry.id, entry.rev);
+        None
     }
 
     /// Applies revisions to an independently paged window. Entries beyond the
@@ -516,38 +639,61 @@ impl Transcript {
             return;
         }
         let newer_orphans = std::mem::take(&mut self.orphan_updates);
-        let projected = if self.older_upserts.is_empty() {
-            None
-        } else {
-            let mut resolved = page.clone();
-            for entry in &mut resolved.entries {
-                if let Some(replacement) = self.older_upserts.remove(&entry.id)
-                    && replacement.rev > entry.rev
-                {
-                    *entry = replacement;
-                }
-            }
-            Some(resolved)
-        };
-        let mut prefix = self.build_prepend_prefix(projected.as_ref().unwrap_or(page));
+        let resolved = self.resolve_page(page);
+        let prefix = self.build_prepend_prefix(resolved.as_ref().unwrap_or(page));
 
         if self.items.is_empty() {
-            prefix.acp_partial = std::mem::take(&mut self.acp_partial);
-            prefix.live_meta = std::mem::take(&mut self.live_meta);
-            prefix.live_turn = self.live_turn.take();
-            prefix.committed_full_rev = self.committed_full_rev;
-            prefix.committed_append_rev = self.committed_append_rev;
-            prefix.live_rev = self.live_rev;
-            prefix.reconcile_live_after_commit();
-            prefix.bump_committed_full_rev();
-            prefix.older_upserts = std::mem::take(&mut self.older_upserts);
-            *self = prefix;
-            self.adopt_orphans(newer_orphans);
+            self.replace_with_prefix(prefix, newer_orphans);
             return;
         }
         let prefix_run = (prefix.acp_turn.is_some() && !prefix.ended_run)
             .then(|| prefix.run_start.min(prefix.acp_start));
+        let shift = self.merge_prefix(prefix);
+        self.adopt_orphans(newer_orphans);
+        if let Some(run_start) = prefix_run {
+            self.abandon_prefix_run(run_start, shift);
+        }
+        self.bump_committed_full_rev();
+    }
 
+    /// Replaces page entries with newer revisions received before their page.
+    fn resolve_page(&mut self, page: &EntryPage) -> Option<EntryPage> {
+        if self.older_upserts.is_empty() {
+            return None;
+        }
+        let mut resolved = page.clone();
+        for entry in &mut resolved.entries {
+            if let Some(replacement) = self.older_upserts.remove(&entry.id)
+                && replacement.rev > entry.rev
+            {
+                *entry = replacement;
+            }
+        }
+        Some(resolved)
+    }
+
+    /// Installs an older prefix when no committed items were loaded yet.
+    fn replace_with_prefix(
+        &mut self,
+        mut prefix: Self,
+        newer_orphans: HashMap<EntryId, OrphanUpdate>,
+    ) {
+        prefix.acp_partial = std::mem::take(&mut self.acp_partial);
+        prefix.live_meta = std::mem::take(&mut self.live_meta);
+        prefix.live_turn = self.live_turn.take();
+        prefix.committed_full_rev = self.committed_full_rev;
+        prefix.committed_append_rev = self.committed_append_rev;
+        prefix.live_rev = self.live_rev;
+        prefix.reconcile_live_after_commit();
+        prefix.bump_committed_full_rev();
+        prefix.older_upserts = std::mem::take(&mut self.older_upserts);
+        *self = prefix;
+        self.adopt_orphans(newer_orphans);
+    }
+
+    /// Merges an older prefix in front of the loaded items and shifts every
+    /// index that points into the combined item list.
+    fn merge_prefix(&mut self, prefix: Self) -> usize {
         let shift = prefix.items.len();
         self.next_item_rev = self.next_item_rev.max(prefix.next_item_rev);
         self.run_start = self.run_start.saturating_add(shift);
@@ -580,19 +726,21 @@ impl Transcript {
         self.item_revs = combined_revs;
 
         self.orphan_updates = prefix.orphan_updates;
-        self.adopt_orphans(newer_orphans);
-        if let Some(run_start) = prefix_run {
-            let end = shift.min(self.items.len());
-            for idx in run_start.min(end)..end {
-                if let TimelineItem::Tool(tool) = &mut self.items[idx]
-                    && matches!(tool.status, ToolBadge::Pending | ToolBadge::Running)
-                {
-                    tool.status = ToolBadge::Abandoned;
-                    self.touch_item(idx);
-                }
+        shift
+    }
+
+    /// Settles tools left pending by a run that ended before the loaded window.
+    fn abandon_prefix_run(&mut self, run_start: usize, shift: usize) {
+        let end = shift.min(self.items.len());
+        for idx in run_start.min(end)..end {
+            let TimelineItem::Tool(tool) = &mut self.items[idx] else {
+                continue;
+            };
+            if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
+                tool.status = ToolBadge::Abandoned;
+                self.touch_item(idx);
             }
         }
-        self.bump_committed_full_rev();
     }
 
     fn build_prepend_prefix(&mut self, page: &EntryPage) -> Self {
@@ -697,68 +845,7 @@ impl Transcript {
         else {
             return false;
         };
-        let changed = match (item, data) {
-            (
-                TimelineItem::Tool(tool),
-                EntryData::Transcript(TranscriptEntry {
-                    body: Body::Tool(record),
-                    ..
-                })
-                | EntryData::ToolUpdate { record, .. },
-            ) => {
-                let was_abandoned = tool.status == ToolBadge::Abandoned;
-                let mut parsed = project_tool(None, &record, true);
-                if was_abandoned && matches!(parsed.status, ToolBadge::Pending | ToolBadge::Running)
-                {
-                    parsed.status = ToolBadge::Abandoned;
-                }
-                parsed.key.clone_from(&tool.key);
-                parsed.entry = Some(id);
-                parsed.full = None;
-                **tool = parsed;
-                true
-            }
-            (
-                TimelineItem::Plan(existing),
-                EntryData::Transcript(TranscriptEntry {
-                    body: Body::Plan(plan),
-                    ..
-                }),
-            ) => {
-                let key = existing.key.clone();
-                *existing = PlanRow::from_wire(key, Some(id), None, &plan);
-                true
-            }
-            (
-                TimelineItem::Compaction(existing),
-                EntryData::Transcript(TranscriptEntry {
-                    body: Body::Compaction(c),
-                    ..
-                }),
-            ) => {
-                let key = existing.key.clone();
-                *existing = CompactionRow::from_wire(key, Some(id), None, &c);
-                true
-            }
-            (TimelineItem::User(user), EntryData::Prompt { prompt }) => {
-                user.prompt = prompt;
-                user.full = None;
-                true
-            }
-            (
-                TimelineItem::TaskResult(existing),
-                EntryData::TaskResult {
-                    task,
-                    text,
-                    outcome,
-                },
-            ) => {
-                let key = existing.key.clone();
-                *existing = TaskResultRow::new(key, Some(id), None, task, &text, outcome);
-                true
-            }
-            _ => false,
-        };
+        let changed = hydrate_item(item, id, data);
         if changed {
             self.touch_item(index);
             self.bump_committed_full_rev();
@@ -771,43 +858,16 @@ impl Transcript {
     /// plan/compaction merge) rather than purely appended.
     fn fold_entry(&mut self, entry: &Entry) -> bool {
         let is_turn_start = viz_protocol::starts_turn(&entry.data);
-        let record_leading = match self.leading_prefix {
-            LeadingPrefix::Empty | LeadingPrefix::MidTurn if is_turn_start => {
-                self.leading_prefix = LeadingPrefix::TurnSeen;
-                false
-            }
-            LeadingPrefix::Empty | LeadingPrefix::MidTurn => {
-                self.leading_prefix = LeadingPrefix::MidTurn;
-                self.leading_raw.push(entry.clone());
-                true
-            }
-            LeadingPrefix::TurnSeen => false,
-        };
+        let record_leading = self.record_leading(entry, is_turn_start);
 
         let Entry { id, full, data, .. } = entry;
         let mutated_existing = match data {
             EntryData::Prompt { prompt } => {
-                let steered = self.acp_turn.is_some() && !self.ended_run;
-                if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
-                    self.message_rows.insert(*id, format!("e{id}-0-row"));
-                    let index = self.push_item(TimelineItem::User(User {
-                        key: format!("e{id}-0"),
-                        entry_id: Some(*id),
-                        full: *full,
-                        prompt: prompt.clone(),
-                        steered,
-                    }));
-                    self.entry_indices.insert(*id, index);
-                }
-                self.start(*id, steered);
+                self.fold_prompt(*id, *full, prompt);
                 false
             }
             EntryData::Continued | EntryData::Resumed => {
-                self.push_item(TimelineItem::Continued {
-                    key: format!("e{id}"),
-                    resumed: matches!(data, EntryData::Resumed),
-                });
-                self.start(*id, false);
+                self.fold_continued(*id, matches!(data, EntryData::Resumed));
                 false
             }
             EntryData::TaskResult {
@@ -815,17 +875,7 @@ impl Transcript {
                 text,
                 outcome,
             } => {
-                self.message_rows.insert(*id, format!("e{id}"));
-                let index = self.push_item(TimelineItem::TaskResult(TaskResultRow::new(
-                    format!("e{id}"),
-                    Some(*id),
-                    *full,
-                    *task,
-                    text,
-                    outcome.clone(),
-                )));
-                self.entry_indices.insert(*id, index);
-                self.start(*id, false);
+                self.fold_task_result(entry, *task, text, outcome.clone());
                 false
             }
             EntryData::ToolUpdate { entry, record } => {
@@ -845,6 +895,63 @@ impl Transcript {
         mutated_existing
     }
 
+    /// Tracks leading incomplete-turn raw entries that are re-folded when an
+    /// older page arrives.
+    fn record_leading(&mut self, entry: &Entry, is_turn_start: bool) -> bool {
+        match self.leading_prefix {
+            LeadingPrefix::Empty | LeadingPrefix::MidTurn if is_turn_start => {
+                self.leading_prefix = LeadingPrefix::TurnSeen;
+                false
+            }
+            LeadingPrefix::Empty | LeadingPrefix::MidTurn => {
+                self.leading_prefix = LeadingPrefix::MidTurn;
+                self.leading_raw.push(entry.clone());
+                true
+            }
+            LeadingPrefix::TurnSeen => false,
+        }
+    }
+
+    fn fold_prompt(&mut self, id: EntryId, full: Option<u64>, prompt: &Prompt) {
+        let steered = self.acp_turn.is_some() && !self.ended_run;
+        if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
+            self.message_rows.insert(id, format!("e{id}-0-row"));
+            let index = self.push_item(TimelineItem::User(User {
+                key: format!("e{id}-0"),
+                entry_id: Some(id),
+                full,
+                prompt: prompt.clone(),
+                steered,
+            }));
+            self.entry_indices.insert(id, index);
+        }
+        self.start(id, steered);
+    }
+
+    fn fold_continued(&mut self, id: EntryId, resumed: bool) {
+        self.push_item(TimelineItem::Continued {
+            key: format!("e{id}"),
+            resumed,
+        });
+        self.start(id, false);
+    }
+
+    fn fold_task_result(
+        &mut self,
+        entry: &Entry,
+        task: LegacyTaskId,
+        text: &str,
+        outcome: Option<TaskOutcome>,
+    ) {
+        let id = entry.id;
+        self.message_rows.insert(id, format!("e{id}"));
+        let index = self.push_item(TimelineItem::TaskResult(TaskResultRow::from_wire(
+            id, entry.full, task, text, outcome,
+        )));
+        self.entry_indices.insert(id, index);
+        self.start(id, false);
+    }
+
     fn transcript_entry(
         &mut self,
         id: EntryId,
@@ -860,127 +967,97 @@ impl Transcript {
                 false
             }
             Body::Tool(record) => {
-                let mut tool = project_tool(self.acp_turn.as_deref(), record, full.is_none());
-                tool.entry = Some(id);
-                tool.full = full;
-                self.committed_turn_tools.insert(record.id.clone());
-                self.message_rows.insert(id, tool.key.clone());
-                let index = self.push_item(TimelineItem::Tool(Box::new(tool)));
-                self.entry_indices.insert(id, index);
+                self.push_committed_tool(id, full, record);
                 false
             }
-            Body::Plan(plan) => {
-                let projected = PlanRow::from_wire(format!("e{id}"), Some(id), full, plan);
-                if let Some((prev_id, index)) = &self.plan
-                    && *prev_id == plan.id
-                    && let Some(TimelineItem::Plan(existing)) = self.items.get_mut(*index)
-                {
-                    let index = *index;
-                    existing.entry_id = Some(id);
-                    existing.full = full;
-                    existing.data.at = projected.at.or(existing.at);
-                    existing.data.content = projected.data.content;
-                    self.entry_indices.insert(id, index);
-                    self.touch_item(index);
-                    true
-                } else {
-                    let index = self.push_item(TimelineItem::Plan(projected));
-                    self.plan = Some((plan.id.clone(), index));
-                    self.entry_indices.insert(id, index);
-                    false
-                }
-            }
-            Body::Compaction(c) => {
-                let projected = CompactionRow::from_wire(format!("e{id}"), Some(id), full, c);
-                if let Some(offset) = self.items[self.acp_start..].iter().position(
-                    |item| matches!(item, TimelineItem::Compaction(prev) if prev.id == c.id),
-                ) {
-                    let index = self.acp_start + offset;
-                    if let TimelineItem::Compaction(existing) = &mut self.items[index] {
-                        existing.entry_id = Some(id);
-                        existing.full = full;
-                        existing.data.status = projected.data.status;
-                        existing.data.summary = projected.data.summary;
-                        existing.data.error = projected.data.error;
-                        existing.data.tokens_before =
-                            projected.data.tokens_before.or(existing.tokens_before);
-                        existing.data.tokens_after =
-                            projected.data.tokens_after.or(existing.tokens_after);
-                        existing.data.ended_at = projected.data.ended_at;
-                        self.message_rows.insert(id, existing.key.clone());
-                        self.entry_indices.insert(id, index);
-                        self.touch_item(index);
-                    }
-                    true
-                } else {
-                    let key = projected.key.clone();
-                    let index = self.push_item(TimelineItem::Compaction(projected));
-                    self.message_rows.insert(id, key);
-                    self.entry_indices.insert(id, index);
-                    false
-                }
-            }
-            Body::Media(m) => {
+            Body::Plan(plan) => self.fold_committed_plan(id, full, plan),
+            Body::Compaction(compaction) => self.fold_committed_compaction(id, full, compaction),
+            Body::Media(media) => {
                 self.push_item(TimelineItem::Media(MediaRow::from_wire(
                     format!("e{id}"),
                     Some(id),
                     full,
-                    m,
+                    media,
                 )));
                 false
             }
         }
     }
 
-    fn finish_run(&mut self, id: EntryId, end: &RunEnd) {
-        let mut prose_parts = Vec::new();
-        let mut started_at: Option<i64> = None;
-        let mut ended_at: Option<i64> = None;
-        let run_start = self.run_start.min(self.acp_start).min(self.items.len());
-        let acp_start = self.acp_start.min(self.items.len());
-        let mut abandoned = Vec::new();
-        for (offset, item) in self.items[run_start..].iter_mut().enumerate() {
-            let idx = run_start + offset;
-            let in_final_segment = idx >= acp_start;
-            match item {
-                TimelineItem::Tool(tool) => {
-                    if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
-                        tool.status = ToolBadge::Abandoned;
-                        abandoned.push(idx);
-                    }
-                    if in_final_segment {
-                        started_at = min_opt(started_at, tool.record.started_at);
-                        ended_at =
-                            max_opt(ended_at, tool.record.ended_at.or(tool.record.started_at));
-                    }
-                }
-                TimelineItem::Text {
-                    text,
-                    started_at: s,
-                    ended_at: e,
-                    ..
-                } if in_final_segment => {
-                    started_at = min_opt(started_at, *s);
-                    ended_at = max_opt(ended_at, (*e).or(*s));
-                    if !text.trim().is_empty() {
-                        prose_parts.push(text.clone());
-                    }
-                }
-                TimelineItem::Thinking {
-                    started_at: s,
-                    ended_at: e,
-                    ..
-                } if in_final_segment => {
-                    started_at = min_opt(started_at, *s);
-                    ended_at = max_opt(ended_at, (*e).or(*s));
-                }
-                TimelineItem::Compaction(c) if in_final_segment => {
-                    started_at = min_opt(started_at, (c.started_at > 0).then_some(c.started_at));
-                    ended_at = max_opt(ended_at, (c.ended_at > 0).then_some(c.ended_at));
-                }
-                _ => {}
-            }
+    fn push_committed_tool(&mut self, id: EntryId, full: Option<u64>, record: &ToolCall) {
+        let mut tool = project_tool(self.acp_turn.as_deref(), record, full.is_none());
+        tool.entry = Some(id);
+        tool.full = full;
+        self.committed_turn_tools.insert(record.id.clone());
+        self.message_rows.insert(id, tool.key.clone());
+        let index = self.push_item(TimelineItem::Tool(Box::new(tool)));
+        self.entry_indices.insert(id, index);
+    }
+
+    fn fold_committed_plan(&mut self, id: EntryId, full: Option<u64>, plan: &Plan) -> bool {
+        let projected = PlanRow::from_wire(format!("e{id}"), Some(id), full, plan);
+        if let Some((prev_id, index)) = &self.plan
+            && *prev_id == plan.id
+            && let Some(TimelineItem::Plan(existing)) = self.items.get_mut(*index)
+        {
+            let index = *index;
+            existing.entry_id = Some(id);
+            existing.full = full;
+            existing.data.at = projected.at.or(existing.at);
+            existing.data.content = projected.data.content;
+            self.entry_indices.insert(id, index);
+            self.touch_item(index);
+            true
+        } else {
+            let index = self.push_item(TimelineItem::Plan(projected));
+            self.plan = Some((plan.id.clone(), index));
+            self.entry_indices.insert(id, index);
+            false
         }
+    }
+
+    fn fold_committed_compaction(
+        &mut self,
+        id: EntryId,
+        full: Option<u64>,
+        compaction: &Compaction,
+    ) -> bool {
+        let projected = CompactionRow::from_wire(format!("e{id}"), Some(id), full, compaction);
+        if let Some(offset) = self.items[self.acp_start..].iter().position(
+            |item| matches!(item, TimelineItem::Compaction(prev) if prev.id == compaction.id),
+        ) {
+            let index = self.acp_start + offset;
+            if let TimelineItem::Compaction(existing) = &mut self.items[index] {
+                existing.entry_id = Some(id);
+                existing.full = full;
+                existing.data.status = projected.data.status;
+                existing.data.summary = projected.data.summary;
+                existing.data.error = projected.data.error;
+                existing.data.tokens_before =
+                    projected.data.tokens_before.or(existing.tokens_before);
+                existing.data.tokens_after = projected.data.tokens_after.or(existing.tokens_after);
+                existing.data.ended_at = projected.data.ended_at;
+                self.message_rows.insert(id, existing.key.clone());
+                self.entry_indices.insert(id, index);
+                self.touch_item(index);
+            }
+            true
+        } else {
+            let key = projected.key.clone();
+            let index = self.push_item(TimelineItem::Compaction(projected));
+            self.message_rows.insert(id, key);
+            self.entry_indices.insert(id, index);
+            false
+        }
+    }
+
+    fn finish_run(&mut self, id: EntryId, end: &RunEnd) {
+        let RunAggregate {
+            prose_parts,
+            started_at,
+            ended_at,
+            abandoned,
+        } = self.aggregate_run();
         for idx in abandoned {
             self.touch_item(idx);
         }
@@ -988,27 +1065,7 @@ impl Transcript {
         self.ended_run = true;
         self.committed_turn_tools.clear();
         self.plan = None;
-        if let Some(text) = &end.error {
-            self.push_item(TimelineItem::Notice {
-                key: format!("e{id}"),
-                failure: end.failure.clone(),
-                text: text.clone(),
-            });
-        } else if let Some(reason) = end
-            .stop_reason
-            .as_ref()
-            .filter(|reason| !matches!(reason, StopReason::EndTurn | StopReason::Steered))
-        {
-            let text = present::format_stop_reason(reason).map_or_else(
-                || format!("Run ended: {}", reason.as_str().replace('_', " ")),
-                str::to_owned,
-            );
-            self.push_item(TimelineItem::TurnStatus {
-                key: format!("e{id}"),
-                stop_reason: reason.clone(),
-                text,
-            });
-        }
+        self.push_run_outcome(id, end);
         let answer = if prose_parts.is_empty() {
             end.answer.clone().unwrap_or_default()
         } else {
@@ -1023,6 +1080,95 @@ impl Transcript {
                 ended_at,
             }));
         }
+    }
+
+    /// Settles abandoned tools and gathers prose and timestamps for the run's
+    /// final segment.
+    fn aggregate_run(&mut self) -> RunAggregate {
+        let run_start = self.run_start.min(self.acp_start).min(self.items.len());
+        let acp_start = self.acp_start.min(self.items.len());
+        let mut aggregate = RunAggregate::default();
+        for (offset, item) in self.items[run_start..].iter_mut().enumerate() {
+            let idx = run_start + offset;
+            let in_final_segment = idx >= acp_start;
+            match item {
+                TimelineItem::Tool(tool) => {
+                    aggregate_tool(&mut aggregate, tool, idx, in_final_segment);
+                }
+                TimelineItem::Text {
+                    text,
+                    started_at: text_started,
+                    ended_at: text_ended,
+                    ..
+                } if in_final_segment => {
+                    aggregate.started_at = min_opt(aggregate.started_at, *text_started);
+                    aggregate.ended_at =
+                        max_opt(aggregate.ended_at, (*text_ended).or(*text_started));
+                    if !text.trim().is_empty() {
+                        aggregate.prose_parts.push(text.clone());
+                    }
+                }
+                TimelineItem::Thinking {
+                    started_at: thought_started,
+                    ended_at: thought_ended,
+                    ..
+                } if in_final_segment => {
+                    aggregate.started_at = min_opt(aggregate.started_at, *thought_started);
+                    aggregate.ended_at =
+                        max_opt(aggregate.ended_at, (*thought_ended).or(*thought_started));
+                }
+                TimelineItem::Compaction(compaction) if in_final_segment => {
+                    aggregate.started_at = min_opt(
+                        aggregate.started_at,
+                        (compaction.started_at > 0).then_some(compaction.started_at),
+                    );
+                    aggregate.ended_at = max_opt(
+                        aggregate.ended_at,
+                        (compaction.ended_at > 0).then_some(compaction.ended_at),
+                    );
+                }
+                TimelineItem::User(_)
+                | TimelineItem::Text { .. }
+                | TimelineItem::Thinking { .. }
+                | TimelineItem::Plan(_)
+                | TimelineItem::Compaction(_)
+                | TimelineItem::Media(_)
+                | TimelineItem::Continued { .. }
+                | TimelineItem::TurnStatus { .. }
+                | TimelineItem::TaskResult(_)
+                | TimelineItem::Notice { .. }
+                | TimelineItem::TurnEnd(_) => {}
+            }
+        }
+        aggregate
+    }
+
+    /// Pushes the notice or stop-reason row that describes how the run ended.
+    fn push_run_outcome(&mut self, id: EntryId, end: &RunEnd) {
+        if let Some(text) = &end.error {
+            self.push_item(TimelineItem::Notice {
+                key: format!("e{id}"),
+                failure: end.failure.clone(),
+                text: text.clone(),
+            });
+            return;
+        }
+        let Some(reason) = end
+            .stop_reason
+            .as_ref()
+            .filter(|reason| !matches!(reason, StopReason::EndTurn | StopReason::Steered))
+        else {
+            return;
+        };
+        let text = present::format_stop_reason(reason).map_or_else(
+            || format!("Run ended: {}", reason.as_str().replace('_', " ")),
+            str::to_owned,
+        );
+        self.push_item(TimelineItem::TurnStatus {
+            key: format!("e{id}"),
+            stop_reason: reason.clone(),
+            text,
+        });
     }
 
     fn update_tool(
@@ -1113,8 +1259,84 @@ impl Transcript {
     }
 }
 
-fn same_message(a: &str, b: &str) -> bool {
-    a == b || a.is_empty() || b.is_empty()
+/// Applies a complete stored payload to the matching projected item, returning
+/// whether an item changed.
+fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
+    match data {
+        EntryData::Transcript(entry) => hydrate_transcript_item(item, id, &entry),
+        EntryData::Prompt { prompt } => {
+            let TimelineItem::User(user) = item else {
+                return false;
+            };
+            user.prompt = prompt;
+            user.full = None;
+            true
+        }
+        EntryData::ToolUpdate { record, .. } => hydrate_tool(item, id, &record),
+        EntryData::TaskResult {
+            task,
+            text,
+            outcome,
+        } => {
+            let TimelineItem::TaskResult(existing) = item else {
+                return false;
+            };
+            let key = existing.key.clone();
+            *existing = TaskResultRow {
+                key,
+                entry_id: Some(id),
+                full: None,
+                task,
+                outcome,
+                detail: text.trim().to_owned(),
+            };
+            true
+        }
+        EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => false,
+    }
+}
+
+fn hydrate_transcript_item(item: &mut TimelineItem, id: EntryId, entry: &TranscriptEntry) -> bool {
+    match &entry.body {
+        Body::Tool(record) => hydrate_tool(item, id, record),
+        Body::Plan(plan) => {
+            let TimelineItem::Plan(existing) = item else {
+                return false;
+            };
+            let key = existing.key.clone();
+            *existing = PlanRow::from_wire(key, Some(id), None, plan);
+            true
+        }
+        Body::Compaction(compaction) => {
+            let TimelineItem::Compaction(existing) = item else {
+                return false;
+            };
+            let key = existing.key.clone();
+            *existing = CompactionRow::from_wire(key, Some(id), None, compaction);
+            true
+        }
+        Body::Text(_) | Body::Thought(_) | Body::Media(_) => false,
+    }
+}
+
+fn hydrate_tool(item: &mut TimelineItem, id: EntryId, record: &ToolCall) -> bool {
+    let TimelineItem::Tool(tool) = item else {
+        return false;
+    };
+    let was_abandoned = tool.status == ToolBadge::Abandoned;
+    let mut parsed = project_tool(None, record, true);
+    if was_abandoned && matches!(parsed.status, ToolBadge::Pending | ToolBadge::Running) {
+        parsed.status = ToolBadge::Abandoned;
+    }
+    parsed.key.clone_from(&tool.key);
+    parsed.entry = Some(id);
+    parsed.full = None;
+    **tool = parsed;
+    true
+}
+
+fn same_message(first: &str, second: &str) -> bool {
+    first == second || first.is_empty() || second.is_empty()
 }
 
 fn strip_committed_prefix(item: &mut TimelineItem, meta: &mut LiveEntryMeta) {
@@ -1129,12 +1351,96 @@ fn strip_committed_prefix(item: &mut TimelineItem, meta: &mut LiveEntryMeta) {
     meta.committed_prefix_len = 0;
 }
 
+fn apply_live_text(
+    item: &mut TimelineItem,
+    wire_key: &str,
+    segment: &Segment,
+    prefix_len: usize,
+    thinking: bool,
+) -> bool {
+    let same_kind = match item {
+        TimelineItem::Text { .. } => !thinking,
+        TimelineItem::Thinking { .. } => thinking,
+        TimelineItem::User(_)
+        | TimelineItem::Tool(_)
+        | TimelineItem::Plan(_)
+        | TimelineItem::Compaction(_)
+        | TimelineItem::Media(_)
+        | TimelineItem::Continued { .. }
+        | TimelineItem::TurnStatus { .. }
+        | TimelineItem::TaskResult(_)
+        | TimelineItem::Notice { .. }
+        | TimelineItem::TurnEnd(_) => false,
+    };
+    if !same_kind {
+        return false;
+    }
+    let (TimelineItem::Text {
+        key,
+        message,
+        text,
+        started_at,
+        ended_at,
+    }
+    | TimelineItem::Thinking {
+        key,
+        message,
+        text,
+        started_at,
+        ended_at,
+    }) = item
+    else {
+        return false;
+    };
+    wire_key.clone_into(key);
+    segment.message.clone_into(message);
+    *started_at = segment.started_at;
+    *ended_at = segment.ended_at;
+    text.truncate(prefix_len.min(text.len()));
+    text.push_str(&segment.text);
+    true
+}
+
+fn aggregate_tool(
+    aggregate: &mut RunAggregate,
+    tool: &mut ToolRow,
+    idx: usize,
+    in_final_segment: bool,
+) {
+    if matches!(tool.status, ToolBadge::Pending | ToolBadge::Running) {
+        tool.status = ToolBadge::Abandoned;
+        aggregate.abandoned.push(idx);
+    }
+    if in_final_segment {
+        aggregate.started_at = min_opt(aggregate.started_at, tool.record.started_at);
+        aggregate.ended_at = max_opt(
+            aggregate.ended_at,
+            tool.record.ended_at.or(tool.record.started_at),
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct RunAggregate {
+    prose_parts: Vec<String>,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
+    abandoned: Vec<usize>,
+}
+
+/// Committed text segment that a live streamed segment continues.
+struct CommittedText<'a> {
+    key: &'a str,
+    text: &'a str,
+    started_at: Option<i64>,
+}
+
 fn preceding_committed_text<'a>(
     items: &'a [TimelineItem],
     acp_start: usize,
     thinking: bool,
     live_message: &str,
-) -> Option<(&'a str, &'a str, Option<i64>)> {
+) -> Option<CommittedText<'a>> {
     let settled = items.last().filter(|_| items.len() > acp_start)?;
     match (thinking, settled) {
         (
@@ -1156,24 +1462,26 @@ fn preceding_committed_text<'a>(
                 started_at,
                 ..
             },
-        ) if same_message(message, live_message) => {
-            Some((key.as_str(), text.as_str(), *started_at))
-        }
+        ) if same_message(message, live_message) => Some(CommittedText {
+            key: key.as_str(),
+            text: text.as_str(),
+            started_at: *started_at,
+        }),
         _ => None,
     }
 }
 
-fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
+fn min_opt(first: Option<i64>, second: Option<i64>) -> Option<i64> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (first, second) => first.or(second),
     }
 }
 
-fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (x, y) => x.or(y),
+fn max_opt(first: Option<i64>, second: Option<i64>) -> Option<i64> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.max(second)),
+        (first, second) => first.or(second),
     }
 }
 
@@ -1183,6 +1491,7 @@ fn text_index(key: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use viz_protocol::{
         Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Prompt, ToolCallStatus, ToolPayload,
     };
@@ -1202,6 +1511,25 @@ mod tests {
         }
     }
 
+    fn append_table_chunk(
+        transcript: &mut Transcript,
+        entry_id: u128,
+        turn: &str,
+        order: u64,
+        text: &str,
+    ) {
+        let chunk = entry(
+            entry_id,
+            EntryData::Transcript(text_chunk(
+                &format!("{turn}:{order}"),
+                order,
+                &format!("{turn}:0"),
+                text,
+            )),
+        );
+        transcript.append([&chunk]);
+    }
+
     fn text_chunk(key: &str, order: u64, message: &str, text: &str) -> TranscriptEntry {
         TranscriptEntry {
             key: key.into(),
@@ -1215,6 +1543,29 @@ mod tests {
         }
     }
 
+    fn tool_call(call_id: &str, status: ToolCallStatus, output: Option<&str>) -> ToolCall {
+        ToolCall {
+            payload: ToolPayload::Other { summary: None },
+            id: call_id.into(),
+            title: "tool".into(),
+            name: None,
+            kind: None,
+            status,
+            locations: Vec::new(),
+            arguments: None,
+            display_output: output.map(str::to_owned),
+            raw_input: None,
+            raw_output: None,
+            content: Vec::new(),
+            terminals: Vec::new(),
+            started_at: None,
+            ended_at: None,
+            exit: None,
+            review: None,
+            meta: None,
+        }
+    }
+
     fn tool(
         key: &str,
         order: u64,
@@ -1225,49 +1576,240 @@ mod tests {
         TranscriptEntry {
             key: key.into(),
             order,
-            body: Body::Tool(Box::new(ToolCall {
-                payload: ToolPayload::Other { summary: None },
-                id: call_id.into(),
-                title: "tool".into(),
-                name: None,
-                kind: None,
-                status,
-                locations: Vec::new(),
-                arguments: None,
-                display_output: output.map(str::to_owned),
-                raw_input: None,
-                raw_output: None,
-                content: Vec::new(),
-                terminals: Vec::new(),
-                started_at: None,
-                ended_at: None,
-                exit: None,
-                review: None,
-                meta: None,
-            })),
+            body: Body::Tool(Box::new(tool_call(call_id, status, output))),
+        }
+    }
+
+    fn assert_text(item: &TimelineItem, expected: &str) {
+        let TimelineItem::Text { text, .. } = item else {
+            panic!("expected text");
+        };
+        assert_eq!(text, expected);
+    }
+
+    #[derive(Debug, Clone)]
+    enum CommittedPart {
+        Text(String),
+        Thought(String),
+        Tool,
+    }
+
+    #[derive(Debug, Clone)]
+    enum LiveExtra {
+        Text { text: String, merge_message: bool },
+        Thought { text: String, merge_message: bool },
+        Tool,
+    }
+
+    fn committed_part_strategy() -> impl Strategy<Value = CommittedPart> {
+        prop_oneof![
+            "[a-z ]{1,8}".prop_map(CommittedPart::Text),
+            "[a-z ]{1,8}".prop_map(CommittedPart::Thought),
+            Just(CommittedPart::Tool),
+        ]
+    }
+
+    fn live_extra_strategy() -> impl Strategy<Value = LiveExtra> {
+        prop_oneof![
+            ("[a-z]{0,6}", any::<bool>()).prop_map(|(text, merge_message)| {
+                LiveExtra::Text {
+                    text,
+                    merge_message,
+                }
+            }),
+            ("[a-z]{0,6}", any::<bool>()).prop_map(|(text, merge_message)| {
+                LiveExtra::Thought {
+                    text,
+                    merge_message,
+                }
+            }),
+            Just(LiveExtra::Tool),
+        ]
+    }
+
+    fn committed_transcript_entry(order: u64, text: &str, thinking: bool) -> TranscriptEntry {
+        let segment = Segment {
+            text: text.into(),
+            message: "1".into(),
+            started_at: Some(0),
+            ended_at: Some(1),
+        };
+        TranscriptEntry {
+            key: format!("1:{order}"),
+            order,
+            body: if thinking {
+                Body::Thought(segment)
+            } else {
+                Body::Text(segment)
+            },
+        }
+    }
+
+    fn committed_entries(parts: &[CommittedPart]) -> Vec<Entry> {
+        let mut entries = Vec::with_capacity(parts.len() + 1);
+        entries.push(entry(
+            1,
+            EntryData::Prompt {
+                prompt: Prompt::new("do the thing"),
+            },
+        ));
+        for (offset, part) in parts.iter().enumerate() {
+            let order = u64::try_from(offset).unwrap_or_default();
+            let entry_id = u128::try_from(offset).unwrap_or_default() + 2;
+            let data = match part {
+                CommittedPart::Text(text) => {
+                    EntryData::Transcript(committed_transcript_entry(order, text, false))
+                }
+                CommittedPart::Thought(text) => {
+                    EntryData::Transcript(committed_transcript_entry(order, text, true))
+                }
+                CommittedPart::Tool => EntryData::Transcript(TranscriptEntry {
+                    key: format!("1:{order}"),
+                    order,
+                    body: Body::Tool(Box::new(tool_call(
+                        &format!("committed-{order}"),
+                        ToolCallStatus::Completed,
+                        Some("done"),
+                    ))),
+                }),
+            };
+            entries.push(entry(entry_id, data));
+        }
+        entries
+    }
+
+    fn live_segment(text: &str, merge_message: bool, turn: &str, index: usize) -> Segment {
+        Segment {
+            text: text.into(),
+            message: if merge_message {
+                turn.into()
+            } else {
+                format!("{turn}:{index}")
+            },
+            started_at: Some(0),
+            ended_at: Some(1),
+        }
+    }
+
+    fn live_entries(
+        turn: &str,
+        base_index: usize,
+        snapshot: usize,
+        seed: &str,
+        extras: &[LiveExtra],
+    ) -> Vec<TranscriptEntry> {
+        let mut entries = vec![TranscriptEntry {
+            key: format!("{turn}:{base_index}"),
+            order: u64::try_from(base_index).unwrap_or_default(),
+            body: Body::Text(Segment {
+                text: format!("{seed}{}", "x".repeat(snapshot)),
+                message: turn.into(),
+                started_at: Some(0),
+                ended_at: Some(i64::try_from(snapshot).unwrap_or_default()),
+            }),
+        }];
+        for (offset, extra) in extras.iter().enumerate() {
+            let index = base_index + offset + 1;
+            let body = match extra {
+                LiveExtra::Text {
+                    text,
+                    merge_message,
+                } => Body::Text(live_segment(text, *merge_message, turn, index)),
+                LiveExtra::Thought {
+                    text,
+                    merge_message,
+                } => Body::Thought(live_segment(text, *merge_message, turn, index)),
+                LiveExtra::Tool => Body::Tool(Box::new(tool_call(
+                    &format!("live-{index}"),
+                    ToolCallStatus::Completed,
+                    Some("live"),
+                ))),
+            };
+            entries.push(TranscriptEntry {
+                key: format!("{turn}:{index}"),
+                order: u64::try_from(index).unwrap_or_default(),
+                body,
+            });
+        }
+        entries
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn committed_fold_and_live_deltas_match_fresh_fold(
+            parts in prop::collection::vec(committed_part_strategy(), 0..5),
+            seed in "[a-z]{1,4}",
+            extras in prop::collection::vec(
+                prop::collection::vec(live_extra_strategy(), 0..3),
+                1..4,
+            ),
+        ) {
+            let committed = committed_entries(&parts);
+            let mut snapshot = Transcript::default();
+            for committed_entry in &committed {
+                snapshot.append([committed_entry]);
+            }
+            let mut fresh = Transcript::from_entries(&committed, None);
+
+            let turn = id(1).to_string();
+            let base_index = parts.len();
+            let live_turns: Vec<LiveTurn> = extras
+                .iter()
+                .enumerate()
+                .map(|(index, extra_parts)| LiveTurn {
+                    turn: turn.clone(),
+                    entries: live_entries(&turn, base_index, index, &seed, extra_parts),
+                })
+                .collect();
+            let mut previous: Option<LiveTurn> = None;
+            let mut deltas = Vec::with_capacity(live_turns.len());
+            for next in &live_turns {
+                deltas.push(LiveDelta::between(previous.as_ref(), Some(next)));
+                previous = Some(next.clone());
+            }
+
+            for delta in &deltas {
+                snapshot.apply_live_delta(delta.clone());
+                fresh.apply_live_delta(delta.clone());
+            }
+            prop_assert_eq!(&snapshot.items, &fresh.items);
+            prop_assert_eq!(&snapshot.acp_partial, &fresh.acp_partial);
+            prop_assert_eq!(snapshot.displayed_history(), fresh.displayed_history());
+
+            let Some(final_live) = live_turns.last() else {
+                panic!("generated at least one live snapshot");
+            };
+            let mut oracle = Transcript::from_entries(&committed, None);
+            oracle.sync_acp(Some(final_live));
+            prop_assert_eq!(&snapshot.items, &oracle.items);
+            prop_assert_eq!(&snapshot.acp_partial, &oracle.acp_partial);
+            prop_assert_eq!(snapshot.displayed_history(), oracle.displayed_history());
         }
     }
 
     #[test]
     fn coalesces_split_message_segments_across_committed_and_live_tail() {
         let mut transcript = Transcript::default();
-        let p = entry(
+        let prompt = entry(
             1,
             EntryData::Prompt {
                 prompt: Prompt::new("show table"),
             },
         );
         let turn = id(1).to_string();
-        let c1 = entry(
+        transcript.append([&prompt]);
+        append_table_chunk(
+            &mut transcript,
             2,
-            EntryData::Transcript(text_chunk(
-                &format!("{turn}:0"),
-                0,
-                &format!("{turn}:0"),
-                "| A | B |\n| - | - |\n| 1 | b",
-            )),
+            &turn,
+            0,
+            "| A | B |\n| - | - |\n| 1 | b",
         );
-        transcript.append([&p, &c1]);
         assert_eq!(transcript.items.len(), 2);
         let rev_after_first = transcript.item_rev(1);
 
@@ -1289,33 +1831,26 @@ mod tests {
             "committed prefix should fold into leading live item"
         );
         assert_eq!(transcript.acp_partial.len(), 1);
-        let TimelineItem::Text { text, .. } = &transcript.acp_partial[0] else {
-            panic!("expected live text");
-        };
-        assert_eq!(text, "| A | B |\n| - | - |\n| 1 | before end |");
+        assert_text(
+            &transcript.acp_partial[0],
+            "| A | B |\n| - | - |\n| 1 | before end |",
+        );
 
         // Once the second chunk commits, both merge into one committed item and
         // the live preview disappears.
-        let c2 = entry(
-            3,
-            EntryData::Transcript(text_chunk(
-                &format!("{turn}:1"),
-                1,
-                &format!("{turn}:0"),
-                "efore end |",
-            )),
+        append_table_chunk(&mut transcript, 3, &turn, 1, "efore end |");
+        assert_eq!(
+            (transcript.items.len(), transcript.acp_partial.len()),
+            (2, 0)
         );
-        transcript.append([&c2]);
-        assert!(transcript.acp_partial.is_empty());
-        assert_eq!(transcript.items.len(), 2);
         assert!(
             transcript.item_rev(1) > rev_after_first,
             "per-item rev must advance when a segment coalesces"
         );
-        let TimelineItem::Text { text, .. } = &transcript.items[1] else {
-            panic!("expected committed text");
-        };
-        assert_eq!(text, "| A | B |\n| - | - |\n| 1 | before end |");
+        assert_text(
+            &transcript.items[1],
+            "| A | B |\n| - | - |\n| 1 | before end |",
+        );
     }
 
     #[test]
@@ -1340,10 +1875,7 @@ mod tests {
         };
         transcript.prepend(&older);
         assert_eq!(transcript.items.len(), 1);
-        let TimelineItem::Text { text, .. } = &transcript.items[0] else {
-            panic!("expected coalesced text");
-        };
-        assert_eq!(text, "before");
+        assert_text(&transcript.items[0], "before");
     }
 
     #[test]
@@ -1352,11 +1884,7 @@ mod tests {
             3,
             EntryData::ToolUpdate {
                 entry: id(1),
-                record: match tool("t:0", 0, "call-1", ToolCallStatus::Completed, Some("done")).body
-                {
-                    Body::Tool(call) => call,
-                    _ => unreachable!(),
-                },
+                record: Box::new(tool_call("call-1", ToolCallStatus::Completed, Some("done"))),
             },
         );
         update.full = Some(2_000);
@@ -1493,10 +2021,10 @@ mod tests {
         );
         transcript.append([&trimmed, &second]);
         assert_eq!(transcript.items.len(), 2);
-        let TimelineItem::Tool(t) = &transcript.items[0] else {
+        let TimelineItem::Tool(tool_row) = &transcript.items[0] else {
             panic!("expected tool");
         };
-        assert_eq!(t.output, "full output");
-        assert_eq!(t.full, None);
+        assert_eq!(tool_row.output, "full output");
+        assert_eq!(tool_row.full, None);
     }
 }

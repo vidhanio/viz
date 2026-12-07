@@ -232,8 +232,8 @@ fn describe_file_tool(
     } else {
         let fallback = (tool.title != tool.id)
             .then_some(tool.title.as_str())
-            .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
-            .filter(|s| !s.is_empty());
+            .map(|text| first_line_truncated(text, TOOL_DETAIL_CHARS))
+            .filter(|text| !text.is_empty());
         ToolPresentation {
             action,
             verb,
@@ -258,13 +258,16 @@ fn describe_search(
         .to_owned();
     let detail = query
         .or_else(|| (tool.title != tool.id).then_some(tool.title.as_str()))
-        .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
-        .filter(|s| !s.is_empty());
+        .map(|text| first_line_truncated(text, TOOL_DETAIL_CHARS))
+        .filter(|text| !text.is_empty());
     let target = match (detail, match_count) {
-        (Some(q), 0) => Some(q),
-        (Some(q), n) => Some(format!("{q} ({n} {})", plural(n, "match", "matches"))),
+        (Some(query), 0) => Some(query),
+        (Some(query), count) => Some(format!(
+            "{query} ({count} {})",
+            plural(count, "match", "matches")
+        )),
         (None, 0) => None,
-        (None, n) => Some(format!("{n} {}", plural(n, "match", "matches"))),
+        (None, count) => Some(format!("{count} {}", plural(count, "match", "matches"))),
     };
     ToolPresentation {
         action: ToolAction::Search,
@@ -273,7 +276,7 @@ fn describe_search(
         file_path: None,
         line_range: None,
         tooltip: query
-            .filter(|q| q.chars().count() > TOOL_DETAIL_CHARS)
+            .filter(|query| query.chars().count() > TOOL_DETAIL_CHARS)
             .map(str::to_owned),
         mono_target: false,
     }
@@ -286,8 +289,8 @@ fn describe_fetch(tool: &ToolCall, url: Option<&str>, active: bool) -> ToolPrese
         .to_owned();
     let detail = url
         .or_else(|| (tool.title != tool.id).then_some(tool.title.as_str()))
-        .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
-        .filter(|s| !s.is_empty());
+        .map(|text| first_line_truncated(text, TOOL_DETAIL_CHARS))
+        .filter(|text| !text.is_empty());
     ToolPresentation {
         action: ToolAction::Fetch,
         verb,
@@ -295,7 +298,7 @@ fn describe_fetch(tool: &ToolCall, url: Option<&str>, active: bool) -> ToolPrese
         file_path: None,
         line_range: None,
         tooltip: url
-            .filter(|u| u.chars().count() > TOOL_DETAIL_CHARS)
+            .filter(|url| url.chars().count() > TOOL_DETAIL_CHARS)
             .map(str::to_owned),
         mono_target: false,
     }
@@ -319,8 +322,8 @@ fn describe_other(tool: &ToolCall, summary: Option<&str>, action: ToolAction) ->
     };
     let detail = summary
         .or_else(|| (tool.title != tool.id).then_some(tool.title.as_str()))
-        .map(|s| first_line_truncated(s, TOOL_DETAIL_CHARS))
-        .filter(|s| !s.is_empty() && s != &verb && s != raw_name);
+        .map(|text| first_line_truncated(text, TOOL_DETAIL_CHARS))
+        .filter(|text| !text.is_empty() && text != &verb && text != raw_name);
     ToolPresentation {
         action,
         verb,
@@ -382,59 +385,16 @@ impl WorkSummaryCounts {
                 format!("{} reasoning steps", self.thoughts)
             };
         }
-
-        let mut clauses = Vec::new();
-        if self.edits > 0 {
-            clauses.push(format!(
-                "edited {} {}",
-                self.edits,
-                plural(self.edits, "file", "files")
-            ));
-        }
-        if self.reads > 0 && self.searches > 0 && (self.edits > 0 || self.commands > 0) {
-            let explored = self.reads + self.searches;
-            clauses.push(format!(
-                "explored {explored} {}",
-                plural(explored, "file", "files")
-            ));
-        } else {
-            if self.reads > 0 {
-                clauses.push(format!(
-                    "read {} {}",
-                    self.reads,
-                    plural(self.reads, "file", "files")
-                ));
-            }
-            if self.searches > 0 {
-                clauses.push(format!(
-                    "searched {} {}",
-                    self.searches,
-                    plural(self.searches, "pattern", "patterns")
-                ));
-            }
-        }
-        if self.commands > 0 {
-            clauses.push(format!(
-                "ran {} {}",
-                self.commands,
-                plural(self.commands, "command", "commands")
-            ));
-        }
-        if self.fetches > 0 {
-            clauses.push(format!(
-                "fetched {} {}",
-                self.fetches,
-                plural(self.fetches, "page", "pages")
-            ));
-        }
-        if self.other > 0 {
-            clauses.push(format!(
-                "used {} {}",
-                self.other,
-                plural(self.other, "tool", "tools")
-            ));
-        }
-
+        let clauses: Vec<String> = [
+            self.edit_clause(),
+            self.read_clause(),
+            self.command_clause(),
+            self.fetch_clause(),
+            self.other_clause(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let mut joined = if clauses.is_empty() {
             "worked".to_owned()
         } else {
@@ -442,6 +402,76 @@ impl WorkSummaryCounts {
         };
         capitalize_first(&mut joined);
         joined
+    }
+
+    fn edit_clause(&self) -> Option<String> {
+        (self.edits > 0).then(|| {
+            format!(
+                "edited {} {}",
+                self.edits,
+                plural(self.edits, "file", "files")
+            )
+        })
+    }
+
+    fn read_clause(&self) -> Option<String> {
+        if self.reads > 0 && self.searches > 0 && (self.edits > 0 || self.commands > 0) {
+            let explored = self.reads + self.searches;
+            return Some(format!(
+                "explored {explored} {}",
+                plural(explored, "file", "files")
+            ));
+        }
+        let parts: Vec<String> = [
+            (self.reads > 0).then(|| {
+                format!(
+                    "read {} {}",
+                    self.reads,
+                    plural(self.reads, "file", "files")
+                )
+            }),
+            (self.searches > 0).then(|| {
+                format!(
+                    "searched {} {}",
+                    self.searches,
+                    plural(self.searches, "pattern", "patterns")
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    fn command_clause(&self) -> Option<String> {
+        (self.commands > 0).then(|| {
+            format!(
+                "ran {} {}",
+                self.commands,
+                plural(self.commands, "command", "commands")
+            )
+        })
+    }
+
+    fn fetch_clause(&self) -> Option<String> {
+        (self.fetches > 0).then(|| {
+            format!(
+                "fetched {} {}",
+                self.fetches,
+                plural(self.fetches, "page", "pages")
+            )
+        })
+    }
+
+    fn other_clause(&self) -> Option<String> {
+        (self.other > 0).then(|| {
+            format!(
+                "used {} {}",
+                self.other,
+                plural(self.other, "tool", "tools")
+            )
+        })
     }
 }
 
@@ -798,36 +828,41 @@ pub fn format_thought_label(duration_ms: Option<i64>, streaming: bool) -> String
     )
 }
 
+/// How a settled turn ended, for its fold header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkedState {
+    /// The turn produced work.
+    Worked,
+    /// The turn only produced thinking.
+    Thought,
+    /// The user stopped the turn.
+    Interrupted,
+    /// An earlier turn continued in this one.
+    Continued,
+}
+
 /// Formats a settled turn fold header (`"Worked for 22m"`, `"Thought for 11s"`,
 /// `"You stopped after 14s"`, `"Worked · 4 steps"`).
 #[must_use]
-pub fn format_worked_label(
-    duration_ms: Option<i64>,
-    steps: usize,
-    only_thought: bool,
-    interrupted: bool,
-    continued: bool,
-) -> String {
+pub fn format_worked_label(duration_ms: Option<i64>, steps: usize, state: WorkedState) -> String {
     let duration = duration_ms.filter(|&ms| ms >= 500).map(format_duration);
-    if interrupted {
-        return duration.map_or_else(
+    match state {
+        WorkedState::Interrupted => duration.map_or_else(
             || "You stopped".to_owned(),
             |dur| format!("You stopped after {dur}"),
-        );
-    }
-    if continued {
-        return duration.map_or_else(
+        ),
+        WorkedState::Continued => duration.map_or_else(
             || "Continued".to_owned(),
             |dur| format!("Continued for {dur}"),
-        );
+        ),
+        WorkedState::Thought => {
+            duration.map_or_else(|| "Thought".to_owned(), |dur| format!("Thought for {dur}"))
+        }
+        WorkedState::Worked => duration.map_or_else(
+            || format!("Worked · {steps} {}", plural(steps, "step", "steps")),
+            |dur| format!("Worked for {dur}"),
+        ),
     }
-    if only_thought {
-        return duration.map_or_else(|| "Thought".to_owned(), |dur| format!("Thought for {dur}"));
-    }
-    duration.map_or_else(
-        || format!("Worked · {steps} {}", plural(steps, "step", "steps")),
-        |dur| format!("Worked for {dur}"),
-    )
 }
 
 /// Formats a byte count such as `"2.4 MB"` or `"42 KB"`.
