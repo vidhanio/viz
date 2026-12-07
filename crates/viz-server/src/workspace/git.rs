@@ -23,7 +23,9 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, projects, runs,
+    Workspace, projects,
+    reservations::{Reservation, ReservationError, Reservations},
+    runs,
     supervisor::{ThreadMsg, supervisor_closed},
     threads::{self, Checkout, Handoff, Placed, Site, StoredThread},
 };
@@ -296,10 +298,78 @@ pub(super) async fn repository(path: &str) -> Option<PathBuf> {
     Some(repo.identity().common_dir.clone())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where a launch or move puts a thread, owning what it must until the
+/// commit that binds it.
+#[derive(Debug)]
 pub(super) struct Placement {
     pub(super) checkout: Checkout,
-    pub(super) created: Option<String>,
+    hold: Hold,
+}
+
+/// What a placement owns between its resolution and its binding commit.
+#[derive(Debug)]
+enum Hold {
+    /// A directory outside the managed worktrees, which viz never removes.
+    Unmanaged,
+    /// An existing managed checkout, reserved and then revalidated, so an
+    /// explicit removal cannot take it before the binding commits.
+    Existing { _reservation: Reservation },
+    /// A worktree this placement created on a path it reserved first. Only
+    /// its holder can discard it.
+    Created {
+        /// The checkout whose repository the worktree and branch belong to.
+        source: PathBuf,
+        branch: String,
+        reservation: Reservation,
+    },
+}
+
+impl Placement {
+    /// Undoes a placement whose binding did not commit. A worktree it created
+    /// is force-removed with its branch while still reserved, so no other
+    /// launch can have adopted it; an existing checkout is only released.
+    pub(super) async fn discard(self, root: &Path) {
+        let Hold::Created {
+            source,
+            branch,
+            reservation,
+        } = self.hold
+        else {
+            return;
+        };
+        let Some(path) = &self.checkout.worktree else {
+            return;
+        };
+        let cancel = CancellationToken::new();
+        let repo = discover(&source, &cancel).await;
+        // The branch can be discarded independently: a worktree removal can
+        // fail while the branch's own checkout is already gone, and a branch
+        // deletion can fail while the worktree directory still needs to go.
+        if let Err(error) = remove(root, path, true).await {
+            tracing::warn!(
+                %path,
+                error = &error as &dyn std::error::Error,
+                "removing a worktree while rolling back"
+            );
+        }
+        match repo {
+            Ok(repo) => {
+                if let Err(error) = repo.discard_branch(&branch, &cancel).await {
+                    tracing::warn!(
+                        %branch,
+                        error = &error as &dyn std::error::Error,
+                        "discarding a branch while rolling back"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                %path,
+                error = &error as &dyn std::error::Error,
+                "discovering a checked-out repository while rolling back"
+            ),
+        }
+        drop(reservation);
+    }
 }
 
 pub(super) struct Listed {
@@ -325,7 +395,9 @@ pub(super) async fn list(dir: &Path) -> Result<Vec<Listed>, Error> {
         .collect()
 }
 
-pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Error> {
+/// Resolves an existing worktree of `source`'s repository, and the directory
+/// in it that mirrors `source`'s place in its own checkout.
+async fn existing(source: &Path, path: &str) -> Result<Checkout, Error> {
     let cancel = CancellationToken::new();
     let source_path = projects::directory(source).await?;
     let source = discover(&source_path, &cancel).await?;
@@ -340,101 +412,13 @@ pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Err
     }
     let prefix = prefix(&source, &source_path)?;
     let cwd = worktree_cwd(&requested, prefix).await?;
-    Ok(Placement {
-        checkout: Checkout {
-            cwd: projects::path_text(&cwd)?.to_owned(),
-            worktree: target
-                .identity()
-                .linked
-                .then(|| projects::path_text(&requested).map(str::to_owned))
-                .transpose()?,
-        },
-        created: None,
-    })
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "worktree creation validates placement, branch, and checkout in one sequence"
-)]
-pub(super) async fn create(
-    root: &Path,
-    source: &Path,
-    base: Option<&str>,
-    branch: Option<&str>,
-    title: &str,
-) -> Result<Placement, Error> {
-    let cancel = CancellationToken::new();
-    let source = projects::directory(source).await?;
-    let repo = discover(&source, &cancel).await?;
-    let top = repo
-        .identity()
-        .checkout
-        .as_deref()
-        .ok_or(viz_git::Error::Bare)?;
-    let prefix = prefix(&repo, &source)?;
-    let repo_name = top
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("repo");
-    let parent = root.join(threads::repository_dir(repo_name));
-    tokio::fs::create_dir_all(&parent).await?;
-    let parent = tokio::fs::canonicalize(parent).await?;
-    if !parent.starts_with(root) {
-        return Err(Error::invalid(
-            "worktree directory is outside the managed root",
-        ));
-    }
-    let names = repo.branches(&cancel).await?;
-    let branch = threads::available_branch(
-        title,
-        branch,
-        names
-            .entries
-            .iter()
-            .filter(|branch| !branch.remote)
-            .map(|branch| branch.name.as_str()),
-    );
-    let path = vacant(&parent, &branch).await?;
-    let path_text = projects::path_text(&path)?.to_owned();
-    repo.add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
-        .await?;
-    let prepared = async {
-        let cwd = worktree_cwd(&path, prefix).await?;
-        let cwd = projects::path_text(&cwd)?.to_owned();
-        mark(root, &path, &cancel).await?;
-        Ok::<_, Error>(cwd)
-    }
-    .await;
-    let cwd = match prepared {
-        Ok(cwd) => cwd,
-        Err(error) => {
-            if let Err(rollback) = repo
-                .remove_worktree_with(&path, WorktreeRemoval::Discard, &cancel)
-                .await
-            {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = &rollback as &dyn std::error::Error,
-                    "discarding a failed worktree"
-                );
-            }
-            if let Err(rollback) = repo.discard_branch(&branch, &cancel).await {
-                tracing::warn!(
-                    %branch,
-                    error = &rollback as &dyn std::error::Error,
-                    "discarding a failed worktree's branch"
-                );
-            }
-            return Err(error);
-        }
-    };
-    Ok(Placement {
-        checkout: Checkout {
-            cwd,
-            worktree: Some(path_text),
-        },
-        created: Some(branch),
+    Ok(Checkout {
+        cwd: projects::path_text(&cwd)?.to_owned(),
+        worktree: target
+            .identity()
+            .linked
+            .then(|| projects::path_text(&requested).map(str::to_owned))
+            .transpose()?,
     })
 }
 
@@ -446,17 +430,38 @@ async fn worktree_cwd(root: &Path, prefix: &Path) -> Result<PathBuf, Error> {
     Ok(cwd)
 }
 
-async fn vacant(parent: &Path, branch: &str) -> Result<PathBuf, Error> {
+/// Picks the first numbered directory for `branch` that neither exists nor
+/// is reserved by another creator, and reserves it.
+async fn vacant(
+    reservations: &Reservations,
+    parent: &Path,
+    branch: &str,
+) -> Result<(PathBuf, Reservation), Error> {
     let stem = threads::worktree_stem(branch);
     for suffix in 1.. {
         let path = parent.join(threads::numbered(&stem, suffix));
-        match tokio::fs::symlink_metadata(&path).await {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        if exists(&path).await? {
+            continue;
+        }
+        let reservation = match reservations.try_acquire(path.clone()).await {
+            Ok(reservation) => reservation,
+            Err(ReservationError::Busy(_)) => continue,
             Err(error) => return Err(error.into()),
-            Ok(_) => {}
+        };
+        // An earlier holder may have created it before releasing.
+        if !exists(&path).await? {
+            return Ok((path, reservation));
         }
     }
     Err(Error::invalid("no available worktree path"))
+}
+
+async fn exists(path: &Path) -> Result<bool, Error> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn mark(root: &Path, path: &Path, cancel: &CancellationToken) -> Result<(), Error> {
@@ -510,40 +515,6 @@ pub(super) async fn remove(root: &Path, path: &str, force: bool) -> Result<(), E
     Ok(repo.remove_worktree_with(path, mode, &cancel).await?)
 }
 
-pub(super) async fn discard(root: &Path, source: &Path, placement: &Placement) {
-    let (Some(path), Some(branch)) = (&placement.checkout.worktree, &placement.created) else {
-        return;
-    };
-    let cancel = CancellationToken::new();
-    let repo = discover(source, &cancel).await;
-    // The branch can be discarded independently: a worktree removal can fail
-    // while the branch's own checkout is already gone, and a branch deletion
-    // can fail while the worktree directory still needs to go.
-    if let Err(error) = remove(root, path, true).await {
-        tracing::warn!(
-            %path,
-            error = &error as &dyn std::error::Error,
-            "removing a worktree while rolling back"
-        );
-    }
-    match repo {
-        Ok(repo) => {
-            if let Err(error) = repo.discard_branch(branch, &cancel).await {
-                tracing::warn!(
-                    %branch,
-                    error = &error as &dyn std::error::Error,
-                    "discarding a branch while rolling back"
-                );
-            }
-        }
-        Err(error) => tracing::warn!(
-            %path,
-            error = &error as &dyn std::error::Error,
-            "discovering a checked-out repository while rolling back"
-        ),
-    }
-}
-
 async fn discover(path: &Path, cancel: &CancellationToken) -> Result<Repository, Error> {
     Ok(Repository::discover(path, cancel).await?)
 }
@@ -582,8 +553,9 @@ impl Workspace {
         )
     }
 
-    /// Resolves `target` in `project`'s repository. `source` is the checkout
-    /// a new worktree branches from by default, and `title` names its branch.
+    /// Resolves `target` in `project`'s repository and holds it. `source` is
+    /// the checkout a new worktree branches from by default, and `title`
+    /// names its branch.
     pub(super) async fn place(
         &self,
         project: &str,
@@ -592,37 +564,149 @@ impl Workspace {
         title: &str,
     ) -> Result<Placement, Error> {
         match target {
-            WorktreeTarget::Local => Ok(Placement {
-                checkout: Checkout {
+            WorktreeTarget::Local => {
+                self.hold(Checkout {
                     cwd: project.to_owned(),
                     worktree: None,
-                },
-                created: None,
-            }),
-            WorktreeTarget::Existing { path } => existing(source, path).await,
-            WorktreeTarget::New { base, branch } => {
-                create(
-                    &self.worktrees,
-                    source,
-                    base.as_deref(),
-                    branch.as_deref(),
-                    title,
-                )
+                })
                 .await
+            }
+            WorktreeTarget::Existing { path } => {
+                let resolved = existing(source, path).await?;
+                let placement = self.hold(resolved).await?;
+                if existing(source, path).await? != placement.checkout {
+                    return Err(Error::invalid(format!(
+                        "{path} changed while it was being reserved"
+                    )));
+                }
+                Ok(placement)
+            }
+            WorktreeTarget::New { base, branch } => {
+                self.create_worktree(source, base.as_deref(), branch.as_deref(), title)
+                    .await
             }
         }
     }
 
-    /// Holds the placement's checkout while a launch or move uses it, if it
-    /// is a linked worktree that an explicit removal could target.
-    pub(super) async fn reserve_placement(
+    /// Creates a worktree of `source`'s repository on a path reserved before
+    /// `git worktree add` makes it visible, and returns it still reserved.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "worktree creation validates placement, branch, and checkout in one sequence"
+    )]
+    async fn create_worktree(
         &self,
-        placement: &Placement,
-    ) -> Result<Option<super::reservations::Reservation>, Error> {
-        let Some(path) = placement.checkout.worktree.as_deref() else {
-            return Ok(None);
+        source: &Path,
+        base: Option<&str>,
+        branch: Option<&str>,
+        title: &str,
+    ) -> Result<Placement, Error> {
+        let root = &self.worktrees;
+        let cancel = CancellationToken::new();
+        let source = projects::directory(source).await?;
+        let repo = discover(&source, &cancel).await?;
+        let top = repo
+            .identity()
+            .checkout
+            .as_deref()
+            .ok_or(viz_git::Error::Bare)?;
+        let prefix = prefix(&repo, &source)?;
+        let repo_name = top
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("repo");
+        let parent = root.join(threads::repository_dir(repo_name));
+        tokio::fs::create_dir_all(&parent).await?;
+        let parent = tokio::fs::canonicalize(parent).await?;
+        if !parent.starts_with(root) {
+            return Err(Error::invalid(
+                "worktree directory is outside the managed root",
+            ));
+        }
+        let names = repo.branches(&cancel).await?;
+        let branch = threads::available_branch(
+            title,
+            branch,
+            names
+                .entries
+                .iter()
+                .filter(|branch| !branch.remote)
+                .map(|branch| branch.name.as_str()),
+        );
+        let (path, reservation) = vacant(&self.reservations, &parent, &branch).await?;
+        let path_text = projects::path_text(&path)?.to_owned();
+        repo.add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
+            .await?;
+        let prepared = async {
+            let cwd = worktree_cwd(&path, prefix).await?;
+            let cwd = projects::path_text(&cwd)?.to_owned();
+            mark(root, &path, &cancel).await?;
+            Ok::<_, Error>(cwd)
+        }
+        .await;
+        let cwd = match prepared {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                if let Err(rollback) = repo
+                    .remove_worktree_with(&path, WorktreeRemoval::Discard, &cancel)
+                    .await
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = &rollback as &dyn std::error::Error,
+                        "discarding a failed worktree"
+                    );
+                }
+                if let Err(rollback) = repo.discard_branch(&branch, &cancel).await {
+                    tracing::warn!(
+                        %branch,
+                        error = &rollback as &dyn std::error::Error,
+                        "discarding a failed worktree's branch"
+                    );
+                }
+                return Err(error);
+            }
         };
-        Ok(Some(self.reservations.acquire(PathBuf::from(path)).await?))
+        Ok(Placement {
+            checkout: Checkout {
+                cwd,
+                worktree: Some(path_text),
+            },
+            hold: Hold::Created {
+                source,
+                branch,
+                reservation,
+            },
+        })
+    }
+
+    /// Holds an existing checkout for a launch or move. A checkout inside the
+    /// managed worktrees is reserved under its worktree root, the path an
+    /// explicit removal reserves, waiting for any removal in progress; the
+    /// directory is checked again once reserved.
+    pub(super) async fn hold(&self, checkout: Checkout) -> Result<Placement, Error> {
+        let root = match &checkout.worktree {
+            Some(worktree) => Some(PathBuf::from(worktree)),
+            None if Path::new(&checkout.cwd).starts_with(&self.worktrees) => {
+                let repo = discover(Path::new(&checkout.cwd), &self.closing).await?;
+                Some(checkout_path(&repo)?.to_owned())
+            }
+            None => None,
+        };
+        let Some(root) = root else {
+            return Ok(Placement {
+                checkout,
+                hold: Hold::Unmanaged,
+            });
+        };
+        let reservation = self.reservations.acquire(root).await?;
+        projects::directory(Path::new(&checkout.cwd)).await?;
+        Ok(Placement {
+            checkout,
+            hold: Hold::Existing {
+                _reservation: reservation,
+            },
+        })
     }
 
     pub(crate) async fn list_worktrees(&self, project: &str) -> Result<WorktreeList, Error> {
@@ -719,7 +803,10 @@ impl Workspace {
         let path = path.to_owned();
         self.jobs
             .spawn(async move {
-                let _reservation = workspace.reservations.acquire(PathBuf::from(&path)).await?;
+                let _reservation = workspace
+                    .reservations
+                    .try_acquire(PathBuf::from(&path))
+                    .await?;
                 let unused = path.clone();
                 workspace
                     .db
@@ -766,19 +853,14 @@ impl Workspace {
                 if placement.checkout == binding.checkout {
                     return workspace.moved(thread).await;
                 }
-                match workspace.reserve_placement(&placement).await {
-                    Ok(_reservation) => {
-                        let result = workspace.rebind(thread, binding, placement.clone()).await;
-                        if result.is_err() {
-                            discard(&workspace.worktrees, Path::new(&project), &placement).await;
-                        }
-                        result?;
-                    }
-                    Err(error) => {
-                        discard(&workspace.worktrees, Path::new(&project), &placement).await;
-                        return Err(error);
-                    }
+                let rebound = workspace
+                    .rebind(thread, binding, placement.checkout.clone())
+                    .await;
+                if let Err(error) = rebound {
+                    placement.discard(&workspace.worktrees).await;
+                    return Err(error);
                 }
+                drop(placement);
                 workspace.moved(thread).await
             })
             .await
@@ -789,7 +871,7 @@ impl Workspace {
         self: &Arc<Self>,
         thread: ThreadId,
         before: threads::Binding,
-        placement: Placement,
+        after: Checkout,
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
         let (reply, result) = oneshot::channel();
@@ -801,7 +883,7 @@ impl Workspace {
                         thread,
                         ThreadMsg::Rebind {
                             before: Box::new(before),
-                            after: placement,
+                            after,
                             reply,
                         },
                     );
@@ -820,17 +902,12 @@ impl Workspace {
         self: &Arc<Self>,
         thread: ThreadId,
         before: &threads::Binding,
-        placement: &Placement,
+        after: &Checkout,
     ) -> Result<(), Error> {
-        let dest = placement
-            .checkout
-            .worktree
-            .as_deref()
-            .unwrap_or(&placement.checkout.cwd);
-        // Placement was resolved before waiting for the session owner.
-        tokio::fs::metadata(dest).await?;
+        // The placement was resolved before waiting for the session owner.
+        tokio::fs::metadata(&after.cwd).await?;
         let expected_checkout = before.checkout.clone();
-        let next_checkout = placement.checkout.clone();
+        let next_checkout = after.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {

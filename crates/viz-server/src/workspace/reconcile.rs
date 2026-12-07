@@ -11,6 +11,12 @@
 //!   by `threads.cwd` or a registered `projects.path`, swept once older than
 //!   the scratch grace window.
 //!
+//! Collection never decides on a stale view: candidates are found on a reader,
+//! then each is reserved (the blob's canonical path, or the scratch root) and
+//! checked again before it is removed. Publication and adoption take the same
+//! reservation, so a blob upload or a project registration either finishes
+//! before the final check sees it or starts after the removal.
+//!
 //! Managed worktrees are never swept: `.git` is their source of truth, and an
 //! explicit deletion removes one once its database change commits.
 
@@ -25,13 +31,22 @@ use std::{
 use sqlx::SqliteConnection;
 use viz_protocol::{BlobDigest, Body, EntryData, Prompt, ThreadId};
 
-use super::{Workspace, blobs::blob_path, db::Database, delegations::Delegation};
+use super::{
+    Workspace,
+    blobs::{BlobStore, blob_path},
+    db::Database,
+    delegations::Delegation,
+    reservations::{Reservation, ReservationError, Reservations},
+};
 use crate::{error::Error, workspace::StoredId};
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 const BLOB_GC_AGE_MS: i64 = 60 * 60 * 1000;
 const BLOB_GC_AGE: Duration = Duration::from_millis(BLOB_GC_AGE_MS.unsigned_abs());
 const SCRATCH_TTL: Duration = Duration::from_mins(10);
+/// The most blobs one pass rechecks on the writer, so a backlog is collected
+/// over several passes instead of stalling other writes.
+const BLOBS_PER_PASS: usize = 128;
 
 /// Collects every blob digest referenced by SQLite rows.
 async fn referenced_blobs(db: &mut SqliteConnection) -> Result<HashSet<String>, Error> {
@@ -110,46 +125,93 @@ fn collect_entry_blobs(raw: &str, out: &mut HashSet<String>) -> Result<(), Error
     Ok(())
 }
 
-/// Deletes `blobs` rows older than `cutoff` that have no references anywhere in
-/// SQLite, and returns the digest paths to unlink from disk (both swept rows
-/// and stale orphan files missing from `blobs`).
-async fn sweep_unreferenced_blobs(
-    db: &mut SqliteConnection,
-    blobs_root: &Path,
-    on_disk: &[DiskBlob],
-    cutoff: i64,
-) -> Result<Vec<PathBuf>, Error> {
-    let all_blobs: HashSet<String> = sqlx::query_scalar!("SELECT id FROM blobs")
-        .fetch_all(&mut *db)
-        .await?
-        .into_iter()
-        .collect();
+/// A blob that a reader found collectable.
+enum BlobCandidate {
+    /// An old `blobs` row nothing referenced.
+    Row(String),
+    /// A stale digest file with no `blobs` row.
+    File(String),
+}
 
-    let mut unlink: Vec<PathBuf> = on_disk
-        .iter()
-        .filter(|disk| disk.stale && !all_blobs.contains(&disk.id))
-        .map(|disk| disk.path.clone())
-        .collect();
-
-    let old_blobs: Vec<String> =
-        sqlx::query_scalar!("SELECT id FROM blobs WHERE created_at < ?1", cutoff)
-            .fetch_all(&mut *db)
-            .await?;
-    if old_blobs.is_empty() {
-        return Ok(unlink);
-    }
-
-    let referenced = referenced_blobs(db).await?;
-    for id in old_blobs {
-        if referenced.contains(&id) {
-            continue;
+impl BlobCandidate {
+    const fn id(&self) -> &str {
+        match self {
+            Self::Row(id) | Self::File(id) => id.as_str(),
         }
-        sqlx::query!("DELETE FROM blobs WHERE id = ?1", id)
-            .execute(&mut *db)
-            .await?;
-        unlink.push(blob_path(blobs_root, &id)?);
     }
-    Ok(unlink)
+
+    /// Finds collectable blobs on a reader snapshot: old unreferenced rows,
+    /// and stale files on disk that no row describes.
+    async fn find(
+        db: &mut SqliteConnection,
+        on_disk: &[DiskBlob],
+        cutoff: i64,
+    ) -> Result<Vec<Self>, Error> {
+        let rows: HashSet<String> = sqlx::query_scalar!("SELECT id FROM blobs")
+            .fetch_all(&mut *db)
+            .await?
+            .into_iter()
+            .collect();
+        let mut candidates: Vec<Self> = on_disk
+            .iter()
+            .filter(|disk| disk.stale && !rows.contains(&disk.id))
+            .map(|disk| Self::File(disk.id.clone()))
+            .collect();
+        let old: Vec<String> =
+            sqlx::query_scalar!("SELECT id FROM blobs WHERE created_at < ?1", cutoff)
+                .fetch_all(&mut *db)
+                .await?;
+        if !old.is_empty() {
+            let referenced = referenced_blobs(db).await?;
+            candidates.extend(
+                old.into_iter()
+                    .filter(|id| !referenced.contains(id))
+                    .map(Self::Row),
+            );
+        }
+        candidates.truncate(BLOBS_PER_PASS);
+        Ok(candidates)
+    }
+
+    /// Decides on the writer, while the caller owns the digest, whether the
+    /// blob is still collectable, and deletes its row if so. Returns whether
+    /// its file may be unlinked.
+    ///
+    /// The reference test matches the digest anywhere in a stored prompt,
+    /// entry, or delegation, which never misses a reference the reader's
+    /// decoding would find.
+    async fn collect(&self, db: &mut SqliteConnection, cutoff: i64) -> Result<bool, Error> {
+        match self {
+            Self::Row(id) => {
+                let deleted = sqlx::query!(
+                    "DELETE FROM blobs WHERE id = ?1 AND created_at < ?2
+                       AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM drafts WHERE instr(prompt, ?1) > 0)
+                       AND NOT EXISTS (SELECT 1 FROM runs WHERE instr(prompt, ?1) > 0)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM entries
+                           WHERE kind IN ('prompt', 'transcript') AND instr(data, ?1) > 0
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM delegated_runs WHERE instr(input, ?1) > 0
+                       )",
+                    id,
+                    cutoff,
+                )
+                .execute(&mut *db)
+                .await?
+                .rows_affected();
+                Ok(deleted != 0)
+            }
+            Self::File(id) => Ok(sqlx::query_scalar!(
+                "SELECT NOT EXISTS (SELECT 1 FROM blobs WHERE id = ?1)",
+                id,
+            )
+            .fetch_one(&mut *db)
+            .await?
+                != 0),
+        }
+    }
 }
 
 /// Live workspace references for sweeping attachment and scratch directories.
@@ -185,7 +247,6 @@ impl References {
 /// One well-formed digest file found under `blobs/sha256/`.
 struct DiskBlob {
     id: String,
-    path: PathBuf,
     /// Whether the file's modification time is older than [`BLOB_GC_AGE`].
     stale: bool,
 }
@@ -212,7 +273,12 @@ struct Candidates {
 
 impl OnDisk {
     /// Lists the workspace's blob, upload, attachment, and scratch files.
-    fn scan(dir: &Path, blobs_root: &Path, blob_cutoff: SystemTime) -> io::Result<Self> {
+    fn scan(
+        dir: &Path,
+        scratch: &Path,
+        blobs_root: &Path,
+        blob_cutoff: SystemTime,
+    ) -> io::Result<Self> {
         let mut blobs = Vec::new();
         let mut orphans = Vec::new();
         for (prefix, shard) in list_child_entries(&blobs_root.join("sha256"))? {
@@ -228,7 +294,7 @@ impl OnDisk {
         }
         Ok(Self {
             blobs,
-            scratch: ScratchDir::list_stale(&dir.join("scratch"))?,
+            scratch: ScratchDir::list_stale(scratch)?,
             candidates: Candidates {
                 orphans,
                 stale_uploads,
@@ -248,7 +314,7 @@ impl OnDisk {
         for (id, path) in list_child_entries(shard)? {
             if BlobDigest::is_valid(&id) && prefix == &id[..2] {
                 let stale = is_older_than(&path, blob_cutoff)?;
-                blobs.push(DiskBlob { id, path, stale });
+                blobs.push(DiskBlob { id, stale });
             } else {
                 orphans.push(path);
             }
@@ -281,17 +347,6 @@ pub enum ReconcileError {
     Read(#[source] Error),
 }
 
-/// Uses the same rows and collection rules before and after restart.
-pub(super) async fn reconcile_startup(
-    dir: &Path,
-    blobs_root: &Path,
-    db: &Database,
-) -> Result<(), ReconcileError> {
-    collect(dir, blobs_root, db, None)
-        .await
-        .map_err(ReconcileError::Read)
-}
-
 impl Workspace {
     /// Reconciles the workspace's files and checkouts until shutdown.
     pub(super) async fn reconcile_forever(self: Arc<Self>) {
@@ -314,86 +369,141 @@ impl Workspace {
             );
             return;
         }
-        if let Err(error) = collect(
-            &self.dir,
-            self.blobs.root(),
-            &self.db,
-            Some(&self.reservations),
-        )
-        .await
-        {
+        let collection = Collection {
+            dir: &self.dir,
+            scratch: &self.scratch,
+            blobs: &self.blobs,
+            db: &self.db,
+            reservations: &self.reservations,
+        };
+        if let Err(error) = collection.run().await {
             tracing::warn!(error = %viz_rpc::Report(&error), "collecting workspace files");
         }
     }
 }
 
-async fn collect(
-    dir: &Path,
-    blobs_root: &Path,
-    db: &Database,
-    reservations: Option<&super::reservations::Reservations>,
-) -> Result<(), Error> {
-    let blob_cutoff_time = SystemTime::now()
-        .checked_sub(BLOB_GC_AGE)
-        .unwrap_or(UNIX_EPOCH);
-    let blob_cutoff_ms = super::now() - BLOB_GC_AGE_MS;
+/// One pass over the files the workspace database owns. Startup and the
+/// periodic sweep run the same pass.
+pub(super) struct Collection<'a> {
+    pub(super) dir: &'a Path,
+    pub(super) scratch: &'a Path,
+    pub(super) blobs: &'a BlobStore,
+    pub(super) db: &'a Database,
+    pub(super) reservations: &'a Reservations,
+}
 
-    let scan_dir = dir.to_owned();
-    let scan_blobs = blobs_root.to_owned();
-    let OnDisk {
-        blobs,
-        scratch,
-        candidates,
-    } = tokio::task::spawn_blocking(move || OnDisk::scan(&scan_dir, &scan_blobs, blob_cutoff_time))
+impl Collection<'_> {
+    pub(super) async fn run(&self) -> Result<(), Error> {
+        let blob_cutoff_time = SystemTime::now()
+            .checked_sub(BLOB_GC_AGE)
+            .unwrap_or(UNIX_EPOCH);
+        let blob_cutoff_ms = super::now() - BLOB_GC_AGE_MS;
+
+        let scan_dir = self.dir.to_owned();
+        let scan_scratch = self.scratch.to_owned();
+        let scan_blobs = self.blobs.root().to_owned();
+        let OnDisk {
+            blobs,
+            scratch,
+            candidates,
+        } = tokio::task::spawn_blocking(move || {
+            OnDisk::scan(&scan_dir, &scan_scratch, &scan_blobs, blob_cutoff_time)
+        })
         .await
         .map_err(Error::worker("orphan scan"))?
         .map_err(Error::storage("listing files for collection"))?;
 
-    let gc_root = blobs_root.to_owned();
-    let unlink_blobs = db
-        .write(async move |tx| sweep_unreferenced_blobs(tx, &gc_root, &blobs, blob_cutoff_ms).await)
-        .await?;
+        self.collect_blobs(blobs, blob_cutoff_ms).await?;
 
-    let references = db.read(async |db| References::read(db).await).await?;
-    let mut scratch = scratch;
-    let mut held = Vec::new();
-    if let Some(reservations) = reservations {
-        let mut retained = Vec::with_capacity(scratch.len());
-        for dir in scratch {
-            match reservations.acquire(dir.path.clone()).await {
-                Ok(reservation) => {
-                    held.push(reservation);
-                    retained.push(dir);
+        let scratch = self.reserve_scratch(scratch).await?;
+        let references = self.db.read(async |db| References::read(db).await).await?;
+        tokio::task::spawn_blocking(move || {
+            candidates.sweep(&references);
+            for (dir, reservation) in scratch {
+                if !dir.is_used(&references.paths) {
+                    sweep(&dir.path, "orphaned scratch directory");
                 }
-                Err(super::reservations::ReservationError::Busy(_)) => {}
+                drop(reservation);
+            }
+        })
+        .await
+        .map_err(Error::worker("orphan sweep"))
+    }
+
+    /// Collects unreferenced blobs. Each candidate's canonical path stays
+    /// reserved from the writer's final check through its unlink, so an
+    /// upload of the same bytes publishes either before the check (which then
+    /// keeps the blob) or after the unlink.
+    async fn collect_blobs(&self, on_disk: Vec<DiskBlob>, cutoff: i64) -> Result<(), Error> {
+        let candidates = self
+            .db
+            .read(async move |db| BlobCandidate::find(db, &on_disk, cutoff).await)
+            .await?;
+        self.collect_candidates(candidates, cutoff).await
+    }
+
+    /// Reserves each candidate, rechecks it on the writer, and unlinks the
+    /// files of those still collectable before releasing them.
+    async fn collect_candidates(
+        &self,
+        candidates: Vec<BlobCandidate>,
+        cutoff: i64,
+    ) -> Result<(), Error> {
+        let mut checks = Vec::with_capacity(candidates.len());
+        let mut held = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let path = blob_path(self.blobs.root(), candidate.id())?;
+            match self.reservations.try_acquire(path.clone()).await {
+                Ok(reservation) => {
+                    checks.push((candidate, path));
+                    held.push(reservation);
+                }
+                Err(ReservationError::Busy(_)) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        scratch = retained;
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let unlink = self
+            .db
+            .write(async move |tx| {
+                let mut unlink = Vec::with_capacity(checks.len());
+                for (candidate, path) in checks {
+                    if candidate.collect(tx, cutoff).await? {
+                        unlink.push(path);
+                    }
+                }
+                Ok(unlink)
+            })
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            for path in unlink {
+                sweep(&path, "unreferenced blob");
+            }
+            drop(held);
+        })
+        .await
+        .map_err(Error::worker("blob sweep"))
     }
 
-    tokio::task::spawn_blocking(move || {
-        // Re-check mtime before unlinking so a concurrent PutBlob that
-        // refreshed the same digest with a new file is never removed.
-        for path in unlink_blobs {
-            match is_older_than(&path, blob_cutoff_time) {
-                Ok(true) => sweep(&path, "unreferenced blob"),
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "checking blob age before unlink");
-                }
+    /// Reserves each stale scratch directory before the references that keep
+    /// it are read, so a project or launch adopting it either commits before
+    /// that read or waits for the sweep.
+    async fn reserve_scratch(
+        &self,
+        stale: Vec<ScratchDir>,
+    ) -> Result<Vec<(ScratchDir, Reservation)>, Error> {
+        let mut held = Vec::with_capacity(stale.len());
+        for dir in stale {
+            match self.reservations.try_acquire(dir.path.clone()).await {
+                Ok(reservation) => held.push((dir, reservation)),
+                Err(ReservationError::Busy(_)) => {}
+                Err(error) => return Err(error.into()),
             }
         }
-        candidates.sweep(&references);
-        for dir in scratch {
-            if !dir.is_used(&references.paths) {
-                sweep(&dir.path, "orphaned scratch directory");
-            }
-        }
-        drop(held);
-    })
-    .await
-    .map_err(Error::worker("orphan sweep"))
+        Ok(held)
+    }
 }
 
 /// A scratch directory old enough to sweep if nothing uses it.
@@ -481,5 +591,205 @@ fn remove_path(path: &Path) -> io::Result<()> {
 fn sweep(path: &Path, label: &str) {
     if let Err(error) = remove_path(path) {
         tracing::warn!(path = %path.display(), %error, "removing {label}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::workspace::{capacity::Capacity, harnesses::Catalogue, journal::Journal};
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        scratch: PathBuf,
+        db: Arc<Database>,
+        blobs: BlobStore,
+        reservations: Reservations,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("create a state directory");
+            let (catalogue, _owner) = Catalogue::new();
+            let (_capacity, waits) = Capacity::new(BTreeMap::new());
+            let journal = Journal::new("test".to_owned(), &BTreeMap::new(), catalogue, waits);
+            let db = Arc::new(
+                Database::open(&dir.path().join("state.db"), Arc::new(journal))
+                    .await
+                    .expect("open the database"),
+            );
+            let (reservations, owner) = Reservations::new();
+            tokio::spawn(owner);
+            let blobs = BlobStore::open(dir.path(), Arc::clone(&db), reservations.clone())
+                .expect("open the blob store");
+            let scratch = dir.path().join("scratch");
+            fs::create_dir_all(&scratch).expect("create the scratch root");
+            Self {
+                dir,
+                scratch,
+                db,
+                blobs,
+                reservations,
+            }
+        }
+
+        fn collection(&self) -> Collection<'_> {
+            Collection {
+                dir: self.dir.path(),
+                scratch: &self.scratch,
+                blobs: &self.blobs,
+                db: &self.db,
+                reservations: &self.reservations,
+            }
+        }
+
+        /// Ages every blob row past the collection window.
+        async fn age_blobs(&self) {
+            self.db
+                .write(async |tx| {
+                    sqlx::query("UPDATE blobs SET created_at = 1")
+                        .execute(&mut **tx)
+                        .await?;
+                    Ok(())
+                })
+                .await
+                .expect("age the blob rows");
+        }
+
+        async fn row_exists(&self, id: &str) -> bool {
+            let id = id.to_owned();
+            self.db
+                .read(async move |db| {
+                    Ok(sqlx::query("SELECT 1 FROM blobs WHERE id = ?1")
+                        .bind(id)
+                        .fetch_optional(&mut *db)
+                        .await?
+                        .is_some())
+                })
+                .await
+                .expect("read the blob row")
+        }
+    }
+
+    fn age(path: &Path) {
+        let old = SystemTime::now() - Duration::from_hours(2);
+        fs::File::open(path)
+            .and_then(|file| file.set_modified(old))
+            .expect("age a file");
+    }
+
+    /// An upload of a digest the collector found unreferenced keeps both its
+    /// row and its bytes, whether it publishes before the collector's final
+    /// check or while the collector owns the digest.
+    #[tokio::test]
+    async fn a_reupload_racing_collection_keeps_its_bytes() {
+        let fixture = Fixture::new().await;
+        let bytes = b"bytes uploaded twice".to_vec();
+        let stored = fixture
+            .blobs
+            .put(bytes.clone(), "text/plain")
+            .await
+            .expect("upload the blob");
+        let id = stored.id.as_str().to_owned();
+        let path = blob_path(fixture.blobs.root(), &id).expect("a digest path");
+        fixture.age_blobs().await;
+        age(&path);
+        let cutoff = super::super::now() - BLOB_GC_AGE_MS;
+
+        // Found unreferenced on a reader, then uploaded again before the
+        // collector reserves it: the final check sees the refreshed row.
+        let found = fixture
+            .db
+            .read(async move |db| BlobCandidate::find(db, &[], cutoff).await)
+            .await
+            .expect("find candidates");
+        assert_eq!(found.len(), 1);
+        fixture
+            .blobs
+            .put(bytes.clone(), "text/plain")
+            .await
+            .expect("upload the blob again");
+        fixture
+            .collection()
+            .collect_candidates(found, cutoff)
+            .await
+            .expect("collect");
+        assert!(path.exists(), "a refreshed blob lost its bytes");
+        assert!(fixture.row_exists(&id).await);
+
+        // Uploaded while the collector owns the digest: the upload waits for
+        // the unlink, then publishes a complete blob.
+        fixture.age_blobs().await;
+        let owned = fixture
+            .reservations
+            .try_acquire(path.clone())
+            .await
+            .expect("own the digest as the collector does");
+        let upload = tokio::spawn({
+            let blobs = fixture.blobs.clone();
+            let bytes = bytes.clone();
+            async move { blobs.put(bytes, "text/plain").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!upload.is_finished(), "an upload published an owned digest");
+        let candidate = BlobCandidate::Row(id.clone());
+        let collected = fixture
+            .db
+            .write(async move |tx| candidate.collect(tx, cutoff).await)
+            .await
+            .expect("recheck the candidate");
+        assert!(collected);
+        sweep(&path, "unreferenced blob");
+        drop(owned);
+        upload
+            .await
+            .expect("the upload joins")
+            .expect("the upload publishes after the collection");
+        assert!(path.exists(), "the upload after collection lost its bytes");
+        assert!(fixture.row_exists(&id).await);
+        assert_eq!(fs::read(&path).expect("read the blob"), bytes);
+    }
+
+    /// A stale scratch directory reserved by an operation adopting it is not
+    /// swept, and once that adoption commits its reference keeps it.
+    #[tokio::test]
+    async fn an_adopted_scratch_directory_survives_collection() {
+        let fixture = Fixture::new().await;
+        let adopted = fixture.scratch.join("adopted");
+        let abandoned = fixture.scratch.join("abandoned");
+        for dir in [&adopted, &abandoned] {
+            fs::create_dir(dir).expect("create a scratch directory");
+            age(dir);
+        }
+
+        let adoption = fixture
+            .reservations
+            .acquire(adopted.clone())
+            .await
+            .expect("reserve the adopted directory");
+        fixture.collection().run().await.expect("collect");
+        assert!(adopted.exists(), "a reserved scratch directory was swept");
+        assert!(!abandoned.exists(), "an unused scratch directory survived");
+
+        let project = adopted.to_str().expect("a UTF-8 path").to_owned();
+        fixture
+            .db
+            .write(async move |tx| {
+                sqlx::query(
+                    "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, 'p', 0)",
+                )
+                .bind(vec![7_u8; 16])
+                .bind(project)
+                .execute(&mut **tx)
+                .await?;
+                Ok(())
+            })
+            .await
+            .expect("register the project");
+        drop(adoption);
+        fixture.collection().run().await.expect("collect");
+        assert!(adopted.exists(), "an adopted scratch directory was swept");
     }
 }

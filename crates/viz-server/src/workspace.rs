@@ -224,7 +224,8 @@ impl Workspace {
             .unwrap_or_else(|_| config.cwd.clone());
         let path = state.database().to_owned();
         let (catalogue, catalogue_owner) = harnesses::Catalogue::new();
-        let (reservations, reservation_inbox) = reservations::Reservations::new();
+        let (reservations, reservation_owner) = reservations::Reservations::new();
+        tokio::spawn(reservation_owner);
         let (capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
         let journal = Arc::new(journal::Journal::new(
             config.environment.clone(),
@@ -239,11 +240,20 @@ impl Workspace {
             source,
         })?;
         let db = Arc::new(db);
-        let blobs = blobs::BlobStore::open(&dir, Arc::clone(&db))?;
+        let blobs = blobs::BlobStore::open(&dir, Arc::clone(&db), reservations.clone())?;
         let closing = CancellationToken::new();
         let scratch = threads::root(&dir, &closing).await?;
         if !state.is_fresh() {
-            reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
+            reconcile::Collection {
+                dir: &dir,
+                scratch: &scratch,
+                blobs: &blobs,
+                db: &db,
+                reservations: &reservations,
+            }
+            .run()
+            .await
+            .map_err(reconcile::ReconcileError::Read)?;
         }
         // Settlement runs before any thread can be admitted, so attempts left
         // running by a previous process cannot hold quota slots.
@@ -281,9 +291,8 @@ impl Workspace {
         });
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, capacity);
         let catalogue = Arc::clone(&workspace).catalogue(catalogue_owner, check_inbox);
-        let reservations = Arc::clone(&workspace).keep_reservations(reservation_inbox);
         let supervisor = async move {
-            tokio::join!(supervisor, catalogue, reservations);
+            tokio::join!(supervisor, catalogue);
         };
         Ok((workspace, supervisor))
     }

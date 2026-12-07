@@ -2,17 +2,21 @@
 //! longer, protects it.
 //!
 //! A checkout can be bound by a launch, rebound by a move, or removed; a
-//! scratch directory can be created by a launch while the sweeper is looking
-//! at it. Those operations release the SQLite writer before their filesystem
-//! work finishes, so they hold a transient reservation instead. One task owns
-//! the reserved set; a [`Reservation`] releases its path when dropped, which
-//! covers every early return and failure.
+//! scratch directory can be adopted by a launch or a project while the sweeper
+//! is looking at it; a blob's canonical file can be published by an upload
+//! while the collector is unlinking it. Those operations release the SQLite
+//! writer before their filesystem work finishes, so they hold a transient
+//! reservation instead. One task owns the reserved set and the callers queued
+//! on each path; a [`Reservation`] releases its path when dropped, which covers
+//! every early return and failure, and hands it to the next queued caller.
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    path::PathBuf,
+};
 
 use tokio::sync::{mpsc, oneshot};
-
-use super::Workspace;
 
 /// Why a path could not be reserved.
 #[derive(Debug, thiserror::Error)]
@@ -34,36 +38,133 @@ pub(crate) struct Reservation {
     reservations: mpsc::UnboundedSender<Message>,
 }
 
-pub(super) enum Message {
+/// What an acquisition does while another operation holds its path.
+#[derive(Debug, Clone, Copy)]
+enum Contention {
+    /// Report [`ReservationError::Busy`] at once.
+    Fail,
+    /// Queue behind the holder and any earlier waiters.
+    Wait,
+}
+
+type Reply = oneshot::Sender<Result<Reservation, ReservationError>>;
+
+#[derive(Debug)]
+enum Message {
     Acquire {
         path: PathBuf,
-        reply: oneshot::Sender<Result<Reservation, ReservationError>>,
+        contention: Contention,
+        reply: Reply,
     },
     Release(PathBuf),
 }
 
 impl Reservations {
-    pub(super) fn new() -> (Self, mpsc::UnboundedReceiver<Message>) {
+    /// Creates the handle and the task that owns the reserved set. The task
+    /// ends once every handle and reservation is dropped.
+    pub(super) fn new() -> (Self, impl Future<Output = ()> + Send + use<>) {
         let (sender, inbox) = mpsc::unbounded_channel();
-        (Self(sender), inbox)
+        let owner = Self::own(sender.downgrade(), inbox);
+        (Self(sender), owner)
     }
 
     /// Reserves `path`, or reports that another operation already holds it.
+    pub(crate) async fn try_acquire(&self, path: PathBuf) -> Result<Reservation, ReservationError> {
+        self.request(path, Contention::Fail).await
+    }
+
+    /// Reserves `path`, waiting for every earlier holder to release it.
     pub(crate) async fn acquire(&self, path: PathBuf) -> Result<Reservation, ReservationError> {
+        self.request(path, Contention::Wait).await
+    }
+
+    async fn request(
+        &self,
+        path: PathBuf,
+        contention: Contention,
+    ) -> Result<Reservation, ReservationError> {
         let (reply, acquired) = oneshot::channel();
         self.0
             .send(Message::Acquire {
-                path: path.clone(),
+                path,
+                contention,
                 reply,
             })
             .map_err(|error| {
                 tracing::debug!(%error, "requesting a path reservation");
                 ReservationError::Closed
             })?;
-        match acquired.await {
-            Ok(Ok(reservation)) => Ok(reservation),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(ReservationError::Closed),
+        acquired.await.map_err(|error| {
+            tracing::debug!(%error, "the path reservation owner stopped");
+            ReservationError::Closed
+        })?
+    }
+
+    async fn own(
+        reservations: mpsc::WeakUnboundedSender<Message>,
+        mut inbox: mpsc::UnboundedReceiver<Message>,
+    ) {
+        let mut owner = Owner {
+            reservations,
+            held: HashMap::new(),
+        };
+        while let Some(message) = inbox.recv().await {
+            match message {
+                Message::Acquire {
+                    path,
+                    contention,
+                    reply,
+                } => owner.acquire(path, contention, reply),
+                Message::Release(path) => owner.release(path),
+            }
+        }
+    }
+}
+
+/// The reserved paths and the callers queued on each.
+///
+/// A grant whose caller stopped waiting is dropped, and its drop releases the
+/// path again, so the next waiter is served by that release.
+struct Owner {
+    reservations: mpsc::WeakUnboundedSender<Message>,
+    held: HashMap<PathBuf, VecDeque<Reply>>,
+}
+
+impl Owner {
+    fn acquire(&mut self, path: PathBuf, contention: Contention, reply: Reply) {
+        let Some(waiters) = self.held.get_mut(&path) else {
+            self.held.insert(path.clone(), VecDeque::new());
+            self.grant(path, reply);
+            return;
+        };
+        match contention {
+            Contention::Wait => waiters.push_back(reply),
+            Contention::Fail => {
+                if reply.send(Err(ReservationError::Busy(path))).is_err() {
+                    tracing::debug!("the path reservation caller stopped waiting");
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, path: PathBuf) {
+        match self.held.get_mut(&path).and_then(VecDeque::pop_front) {
+            Some(reply) => self.grant(path, reply),
+            None => {
+                self.held.remove(&path);
+            }
+        }
+    }
+
+    fn grant(&self, path: PathBuf, reply: Reply) {
+        let Some(reservations) = self.reservations.upgrade() else {
+            if reply.send(Err(ReservationError::Closed)).is_err() {
+                tracing::debug!("the path reservation caller stopped waiting");
+            }
+            return;
+        };
+        if reply.send(Ok(Reservation { path, reservations })).is_err() {
+            tracing::debug!("the path reservation caller stopped waiting");
         }
     }
 }
@@ -74,42 +175,56 @@ impl Drop for Reservation {
     }
 }
 
-impl Workspace {
-    /// Owns the reserved-path set for the workspace's lifetime.
-    pub(super) async fn keep_reservations(
-        self: Arc<Self>,
-        mut inbox: mpsc::UnboundedReceiver<Message>,
-    ) {
-        let mut held = HashSet::new();
-        loop {
-            tokio::select! {
-                () = self.closing.cancelled() => return,
-                message = inbox.recv() => {
-                    let Some(message) = message else {
-                        return;
-                    };
-                    match message {
-                        Message::Acquire { path, reply } => {
-                            if held.insert(path.clone()) {
-                                let reservation = Reservation {
-                                    path,
-                                    reservations: self.reservations.0.clone(),
-                                };
-                                if reply.send(Ok(reservation)).is_err() {
-                                    tracing::debug!(
-                                        "the path reservation caller stopped waiting"
-                                    );
-                                }
-                            } else if reply.send(Err(ReservationError::Busy(path))).is_err() {
-                                tracing::debug!("the path reservation caller stopped waiting");
-                            }
-                        }
-                        Message::Release(path) => {
-                            held.remove(&path);
-                        }
-                    }
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A waiting caller is served only once the holder releases, a failing
+    /// caller is refused meanwhile, and a waiter that gave up does not keep
+    /// the path from the next one.
+    #[tokio::test]
+    async fn waiters_take_over_in_order_once_the_holder_releases() {
+        let (reservations, owner) = Reservations::new();
+        tokio::spawn(owner);
+        let path = PathBuf::from("/blobs/sha256/ab/abcd");
+        let held = reservations
+            .try_acquire(path.clone())
+            .await
+            .expect("the first reservation is granted");
+
+        assert!(matches!(
+            reservations.try_acquire(path.clone()).await,
+            Err(ReservationError::Busy(_))
+        ));
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(20),
+            reservations.acquire(path.clone()),
+        )
+        .await;
+        assert!(abandoned.is_err(), "a waiter is not served while held");
+
+        let waiting = tokio::spawn({
+            let reservations = reservations.clone();
+            let path = path.clone();
+            async move { reservations.acquire(path).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        let next = waiting
+            .await
+            .expect("the waiter joins")
+            .expect("the waiter is served after release");
+        assert!(matches!(
+            reservations.try_acquire(path.clone()).await,
+            Err(ReservationError::Busy(_))
+        ));
+        drop(next);
+        reservations
+            .try_acquire(path)
+            .await
+            .expect("a released path is free");
     }
 }

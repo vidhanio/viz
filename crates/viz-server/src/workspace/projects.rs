@@ -205,6 +205,7 @@ impl Workspace {
     ) -> Result<Project, Error> {
         let name = name.as_deref().map(validate_name).transpose()?;
         let canonical = directory(Path::new(path)).await?;
+        let adoption = self.hold_scratch(&canonical).await?;
         let path = path_text(&canonical)?.to_owned();
         let name = name.unwrap_or_else(|| {
             canonical
@@ -223,6 +224,7 @@ impl Workspace {
                 Ok(project.path)
             })
             .await?;
+        drop(adoption);
         self.read_project(&project).await
     }
 

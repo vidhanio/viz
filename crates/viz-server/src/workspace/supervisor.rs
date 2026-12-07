@@ -19,7 +19,6 @@ use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
 use super::{
     Workspace,
     capacity::{Capacity, Decision, QuotaSlot},
-    git::Placement,
     requests::Replies,
     runs,
     sessions::{self, SessionSlot},
@@ -42,7 +41,7 @@ pub(super) enum ThreadMsg {
     },
     Rebind {
         before: Box<threads::Binding>,
-        after: Placement,
+        after: threads::Checkout,
         reply: oneshot::Sender<Result<(), Error>>,
     },
     Title(String),

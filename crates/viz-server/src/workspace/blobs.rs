@@ -1,14 +1,16 @@
 //! Content-addressed blob storage and prompt attachment validation.
 //!
-//! Blobs live at `$STATE/<env>/blobs/sha256/<ab>/<hex>` with atomic private
-//! writes (`0600` temp file -> fsync -> rename -> dir fsync) and a row in
-//! `blobs`. Unreferenced blobs older than one hour are swept by `reconcile`.
+//! Blobs live at `$STATE/<env>/blobs/sha256/<ab>/<hex>` with a row in `blobs`.
+//! An upload is staged privately (`0600` temp file -> fsync) without holding
+//! anything, then published while it owns the digest's canonical path:
+//! rename -> directory fsync -> row upsert. Collection in `reconcile` takes the
+//! same reservation, so a digest is never published and collected at once.
 
 use std::{
     collections::HashSet,
     fs,
     io::{self, Write as _},
-    os::unix::fs::OpenOptionsExt as _,
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,6 +27,7 @@ use viz_protocol::{
 use super::{
     db::Database,
     files::{FileError, RegularFile, ensure_private_dir, sync_dir},
+    reservations::Reservations,
 };
 use crate::{
     acp::Output,
@@ -39,6 +42,7 @@ const TOTAL_LIMIT: usize = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
 pub(crate) struct BlobStore {
     root: PathBuf,
     db: Arc<Database>,
+    reservations: Reservations,
 }
 
 /// Metadata for a blob committed to disk and SQLite.
@@ -48,26 +52,46 @@ pub(super) struct StoredBlob {
     pub(super) size: u64,
 }
 
-/// A temporary upload file that removes itself unless publication consumes it.
+/// A staged upload file that removes itself unless publication consumes it.
 ///
-/// The guard lives on the blocking thread that writes the file, so dropping
-/// the async future still leaves the write guarded until it finishes.
-struct TempUpload {
+/// Dropping a staged upload, including when its upload stops waiting for the
+/// digest's reservation, unlinks the temporary file.
+struct StagedUpload {
     path: PathBuf,
     remove: bool,
 }
 
-impl TempUpload {
-    const fn new(path: PathBuf) -> Self {
-        Self { path, remove: true }
+impl StagedUpload {
+    /// Writes `bytes` to a new private temporary file and flushes it.
+    fn write(path: PathBuf, bytes: &[u8]) -> io::Result<Self> {
+        let staged = Self { path, remove: true };
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&staged.path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(staged)
     }
 
-    const fn keep(&mut self) {
+    /// Renames the staged file to `destination`, creating its shard
+    /// directories, and flushes every directory entry the rename added so an
+    /// acknowledged blob survives a power loss.
+    fn publish(mut self, root: &Path, destination: &Path) -> io::Result<()> {
+        let Some(shard) = destination.parent() else {
+            return Err(io::Error::other("a blob path has no shard"));
+        };
+        let shards = root.join("sha256");
+        BlobStore::create_durable_dir(&shards)?;
+        BlobStore::create_durable_dir(shard)?;
+        fs::rename(&self.path, destination)?;
         self.remove = false;
+        sync_dir(shard)
     }
 }
 
-impl Drop for TempUpload {
+impl Drop for StagedUpload {
     fn drop(&mut self) {
         if !self.remove {
             return;
@@ -76,7 +100,7 @@ impl Drop for TempUpload {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::debug!(error = %error, path = %self.path.display(), "removing a temporary upload");
+                tracing::debug!(error = %error, path = %self.path.display(), "removing a staged upload");
             }
         }
     }
@@ -84,53 +108,80 @@ impl Drop for TempUpload {
 
 impl BlobStore {
     /// Opens or creates the private (`0700`) blob root under `workspace_dir`.
-    pub(crate) fn open(workspace_dir: &Path, db: Arc<Database>) -> Result<Self, super::OpenError> {
+    pub(crate) fn open(
+        workspace_dir: &Path,
+        db: Arc<Database>,
+        reservations: Reservations,
+    ) -> Result<Self, super::OpenError> {
         let root = workspace_dir.join("blobs");
         for dir in [root.clone(), root.join("uploads")] {
             ensure_private_dir(&dir)
                 .map_err(|source| super::OpenError::CreateDirectory { path: dir, source })?;
         }
-        Ok(Self { root, db })
+        Ok(Self {
+            root,
+            db,
+            reservations,
+        })
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Writes `bytes` atomically to its content-addressed digest path and
-    /// records (or refreshes `created_at` on) its `blobs` row.
+    /// Creates the private directory `dir` if it is missing, flushing its
+    /// parent so the new entry is durable before anything is published in it.
+    fn create_durable_dir(dir: &Path) -> io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => dir.parent().map_or(Ok(()), sync_dir),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes `bytes` to its content-addressed digest path and records (or
+    /// refreshes `created_at` on) its `blobs` row.
+    ///
+    /// Staging happens first, outside any reservation; publication then runs
+    /// to completion on its own task even if the caller stops waiting.
     pub(super) async fn put(&self, bytes: Vec<u8>, mime: &str) -> Result<StoredBlob, Error> {
         let id = BlobDigest::try_from(sha256_hex(&bytes))?;
         let size = bytes.len() as u64;
-        let Ok(stored_size) = i64::try_from(size) else {
+        let temp_path = self.root.join("uploads").join(Uuid::new_v4().to_string());
+        let staged = tokio::task::spawn_blocking(move || StagedUpload::write(temp_path, &bytes))
+            .await
+            .map_err(Error::worker("blob writer"))?
+            .map_err(Error::storage("writing a blob"))?;
+        let blobs = self.clone();
+        let blob = StoredBlob { id, size };
+        let mime = mime.to_owned();
+        tokio::spawn(async move { blobs.publish(staged, blob, mime).await })
+            .await
+            .map_err(Error::worker("blob publisher"))?
+    }
+
+    /// Renames a staged upload into place and upserts its row while owning
+    /// the digest's canonical path, so collection cannot unlink the file
+    /// between the rename and the row it relies on.
+    async fn publish(
+        &self,
+        staged: StagedUpload,
+        blob: StoredBlob,
+        mime: String,
+    ) -> Result<StoredBlob, Error> {
+        let Ok(stored_size) = i64::try_from(blob.size) else {
             return Err(too_large());
         };
-        let temp_path = self.root.join("uploads").join(Uuid::new_v4().to_string());
-        let final_path = blob_path(&self.root, id.as_str())?;
-        tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let mut temp = TempUpload::new(temp_path);
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temp.path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            let Some(parent) = final_path.parent() else {
-                return Err(io::Error::other("a blob path has no shard"));
-            };
-            ensure_private_dir(parent)?;
-            fs::rename(&temp.path, &final_path)?;
-            temp.keep();
-            sync_dir(parent)
-        })
-        .await
-        .map_err(Error::worker("blob writer"))?
-        .map_err(Error::storage("writing a blob"))?;
-
-        let blob_id = id.as_str().to_owned();
-        let mime = mime.to_owned();
+        let final_path = blob_path(&self.root, blob.id.as_str())?;
+        let ownership = self.reservations.acquire(final_path.clone()).await?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || staged.publish(&root, &final_path))
+            .await
+            .map_err(Error::worker("blob writer"))?
+            .map_err(Error::storage("writing a blob"))?;
+        let blob_id = blob.id.as_str().to_owned();
         let created_at = super::now();
         self.db
             .write(async move |tx| {
@@ -147,8 +198,8 @@ impl BlobStore {
                 Ok(())
             })
             .await?;
-
-        Ok(StoredBlob { id, size })
+        drop(ownership);
+        Ok(blob)
     }
 
     pub(super) async fn open_blob(&self, id: &str) -> Result<BlobFile, Error> {

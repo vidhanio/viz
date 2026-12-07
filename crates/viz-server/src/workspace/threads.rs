@@ -71,11 +71,26 @@ impl Workspace {
             Accepted::Replayed(launched) => return Ok(launched),
             Accepted::New(request_key) => request_key,
         };
-        let mut request = LaunchRequest {
+        let request = LaunchRequest {
             ctx,
             args,
             request_key,
         };
+        let workspace = Arc::clone(self);
+        self.jobs
+            .spawn(async move { workspace.place_and_launch(request).await })
+            .await
+            .map_err(viz_git::Error::from)?
+    }
+
+    /// Chooses and holds where a launch runs, then records it. Runs as a
+    /// tracked job, so a worktree or scratch directory whose launch does not
+    /// commit is always discarded.
+    async fn place_and_launch(
+        self: &Arc<Self>,
+        mut request: LaunchRequest,
+    ) -> Result<Launched, Error> {
+        let thread = request.args.child.unwrap_or_else(ThreadId::new);
         let parent = match request.args.parent {
             Some(parent) if request.ctx.delegator().is_none() => {
                 let binding = self
@@ -94,27 +109,31 @@ impl Workspace {
             checkout: &binding.checkout,
             within: *within,
         });
-        if let Some(shared) = request.inherit_placement(placed) {
-            let reservation = self.reserve_placement(&shared).await?;
-            return self
-                .launch_in(request, Some(&shared), reservation.as_ref())
-                .await
-                .map(|(launched, _)| launched);
-        }
-        // Without a project there is no checkout to choose; with one, `place`
-        // resolves an inherited (`None`) target.
-        if request.args.placement.project.is_none() && request.args.placement.worktree.is_none() {
-            return self
-                .launch_in(request, None, None)
-                .await
-                .map(|(launched, _)| launched);
-        }
-        let named = request.args.placement.project.clone();
-        let (project, source) = child_worktree(named.as_deref(), placed)?;
-        let project = project.to_owned();
-        let source = source.to_owned();
-        request.args.placement.project = Some(project.clone());
-        self.launch_in_worktree(request, project, source).await
+        let site = if let Some(shared) = request.inherit_placement(placed) {
+            LaunchSite::Checkout(self.hold(shared).await?)
+        } else if request.args.placement.project.is_none()
+            && request.args.placement.worktree.is_none()
+        {
+            // Without a project there is no checkout to choose.
+            LaunchSite::Scratch(self.scratch_dir(thread).await?)
+        } else {
+            // With a project, `place` resolves an inherited (`None`) target.
+            let named = request.args.placement.project.clone();
+            let (project, source) = child_worktree(named.as_deref(), placed)?;
+            let project = project.to_owned();
+            let source = source.to_owned();
+            request.args.placement.project = Some(project.clone());
+            let args = &request.args;
+            let title = args.title.clone().unwrap_or_else(|| {
+                from_prompt(args.prompt.as_ref().map_or("", |prompt| &prompt.text))
+            });
+            let target = args.placement.checkout();
+            LaunchSite::Checkout(
+                self.place(&project, Path::new(&source), &target, &title)
+                    .await?,
+            )
+        };
+        self.launch_in(request, thread, site).await
     }
 
     /// Resolves the launch's idempotency key and returns an earlier launch for
@@ -141,76 +160,16 @@ impl Workspace {
         Ok(replay.map_or_else(|| Accepted::New(Some(key)), Accepted::Replayed))
     }
 
-    /// Creates a worktree of `project`, branching from `source`, and launches
-    /// the thread in it. Runs as a tracked job, so a worktree whose launch
-    /// does not commit is always discarded.
-    async fn launch_in_worktree(
-        self: &Arc<Self>,
-        request: LaunchRequest,
-        project: String,
-        source: String,
-    ) -> Result<Launched, Error> {
-        let args = &request.args;
-        let target = args.placement.checkout();
-        let title = args
-            .title
-            .clone()
-            .unwrap_or_else(|| from_prompt(args.prompt.as_ref().map_or("", |prompt| &prompt.text)));
-        let workspace = Arc::clone(self);
-        self.jobs
-            .spawn(async move {
-                let placement = workspace
-                    .place(&project, Path::new(&source), &target, &title)
-                    .await?;
-                let result = match workspace.reserve_placement(&placement).await {
-                    Ok(reservation) => {
-                        let result = workspace
-                            .launch_in(request, Some(&placement), reservation.as_ref())
-                            .await;
-                        if !matches!(result, Ok((_, true))) {
-                            git::discard(&workspace.worktrees, Path::new(&project), &placement)
-                                .await;
-                        }
-                        result
-                    }
-                    Err(error) => {
-                        git::discard(&workspace.worktrees, Path::new(&project), &placement).await;
-                        Err(error)
-                    }
-                };
-                result.map(|(launched, _)| launched)
-            })
-            .await
-            .map_err(viz_git::Error::from)?
-    }
-
-    /// Records a launched thread, or returns the thread an earlier request
-    /// with the same ID launched (with `false`).
+    /// Records a launched thread at `site`, or returns the thread an earlier
+    /// request with the same ID launched. A checkout or directory the launch
+    /// created is discarded unless this launch's own row now runs in it.
     async fn launch_in(
         self: &Arc<Self>,
         request: LaunchRequest,
-        placement: Option<&Placement>,
-        _reservation: Option<&Reservation>,
-    ) -> Result<(Launched, bool), Error> {
-        let thread = request.args.child.unwrap_or_else(ThreadId::new);
-        let (checkout, scratch) = match (placement, &request.args.placement.project) {
-            (Some(placement), _) => (placement.checkout.clone(), None),
-            (None, Some(project)) => (
-                Checkout {
-                    cwd: project.clone(),
-                    worktree: None,
-                },
-                None,
-            ),
-            (None, None) => {
-                let scratch = self.scratch_dir(thread).await?;
-                let checkout = Checkout {
-                    cwd: projects::path_text(&scratch.path)?.to_owned(),
-                    worktree: None,
-                };
-                (checkout, Some(scratch))
-            }
-        };
+        thread: ThreadId,
+        site: LaunchSite,
+    ) -> Result<Launched, Error> {
+        let checkout = site.checkout()?;
         let ws = Arc::clone(self);
         let written = self
             .db
@@ -219,11 +178,10 @@ impl Workspace {
                     && let Some(found) =
                         find_launched(tx, key, request.args.prompt.is_some()).await?
                 {
-                    return Ok((found, false));
+                    return Ok(Recorded::Replayed(found));
                 }
                 request.create_thread(tx, &ws, thread, &checkout).await?;
                 let run = request.queue_prompt(tx, thread).await?;
-                let launched = Launched { thread, run };
                 tx.after(move || {
                     ws.relist(thread);
                     if run.is_none() {
@@ -232,16 +190,29 @@ impl Workspace {
                         ws.wake(thread);
                     }
                 });
-                Ok((launched, true))
+                Ok(Recorded::New(Launched { thread, run }))
             })
             .await;
-        if written.is_err()
-            && let Some(scratch) = &scratch
-            && scratch.created
-        {
-            discard_failed_scratch(scratch).await;
+        match (written, site) {
+            (Ok(Recorded::New(launched)), site) => {
+                drop(site);
+                Ok(launched)
+            }
+            (Ok(Recorded::Replayed(launched)), LaunchSite::Checkout(placement)) => {
+                placement.discard(&self.worktrees).await;
+                Ok(launched)
+            }
+            // The earlier launch's thread runs in this same directory.
+            (Ok(Recorded::Replayed(launched)), LaunchSite::Scratch(_)) => Ok(launched),
+            (Err(error), LaunchSite::Checkout(placement)) => {
+                placement.discard(&self.worktrees).await;
+                Err(error)
+            }
+            (Err(error), LaunchSite::Scratch(scratch)) => {
+                scratch.discard().await;
+                Err(error)
+            }
         }
-        written
     }
 
     /// Sends input to a thread, steering a running turn. If user input is
@@ -491,7 +462,7 @@ impl Workspace {
                     .ok_or_else(|| Error::invalid("the thread runs in no worktree"))
             })
             .await?;
-        let reservation = self.reservations.acquire(PathBuf::from(&path)).await?;
+        let reservation = self.reservations.try_acquire(PathBuf::from(&path)).await?;
         if !git::managed(&self.worktrees, &path).await {
             return Err(PlacementRejection::Unmanaged(path).into());
         }
@@ -598,6 +569,34 @@ async fn find_launched(
     Ok(Some(Launched { thread, run }))
 }
 
+/// What a launch's transaction recorded.
+enum Recorded {
+    /// This launch's thread.
+    New(Launched),
+    /// The thread an earlier launch with the same request ID recorded.
+    Replayed(Launched),
+}
+
+/// Where a launch runs its thread, held until its row commits.
+enum LaunchSite {
+    /// A project checkout or worktree.
+    Checkout(Placement),
+    /// A projectless thread's private directory.
+    Scratch(ScratchDir),
+}
+
+impl LaunchSite {
+    fn checkout(&self) -> Result<Checkout, Error> {
+        match self {
+            Self::Checkout(placement) => Ok(placement.checkout.clone()),
+            Self::Scratch(scratch) => Ok(Checkout {
+                cwd: projects::path_text(&scratch.path)?.to_owned(),
+                worktree: None,
+            }),
+        }
+    }
+}
+
 /// Whether a launch is new or an earlier delivery's replay.
 enum Accepted {
     Replayed(Launched),
@@ -616,16 +615,13 @@ impl LaunchRequest {
     /// Resolves where a child of a thread here runs when it asks for no
     /// worktree of its own: the parent's checkout, which is returned to share,
     /// or a project recorded in the request.
-    fn inherit_placement(&mut self, placed: Option<Placed<'_>>) -> Option<Placement> {
+    fn inherit_placement(&mut self, placed: Option<Placed<'_>>) -> Option<Checkout> {
         let placed = placed.filter(|_| self.args.placement.worktree.is_none())?;
         let named = self.args.placement.project.clone();
         match child(named.as_deref(), Some(placed)) {
             PlacementChoice::Parent(checkout) => {
                 self.args.placement.project = placed.project.map(str::to_owned);
-                Some(Placement {
-                    checkout: checkout.clone(),
-                    created: None,
-                })
+                Some(checkout.clone())
             }
             PlacementChoice::Project(project) => {
                 self.args.placement.project = Some(project.to_owned());
@@ -2097,7 +2093,7 @@ impl Workspace {
     /// reconciliation once it is older than the staging TTL.
     async fn scratch_dir(&self, thread: ThreadId) -> Result<ScratchDir, Error> {
         let path = self.scratch.join(thread.to_string());
-        let reservation = self.reservations.acquire(path.clone()).await?;
+        let reservation = self.reservations.try_acquire(path.clone()).await?;
         let created = match tokio::fs::create_dir(&path).await {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
@@ -2117,6 +2113,25 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// Reserves the scratch directory that `path` lies in, if any, and checks
+    /// under that reservation that `path` still exists. Whoever adopts a
+    /// scratch directory holds this through its commit, so the sweeper, which
+    /// reserves the same directory before it rereads references, either sees
+    /// the commit or has already removed the directory.
+    pub(super) async fn hold_scratch(&self, path: &Path) -> Result<Option<Reservation>, Error> {
+        let Ok(inside) = path.strip_prefix(&self.scratch) else {
+            return Ok(None);
+        };
+        let Some(std::path::Component::Normal(name)) = inside.components().next() else {
+            return Ok(None);
+        };
+        let reservation = self.reservations.acquire(self.scratch.join(name)).await?;
+        projects::directory(path).await?;
+        Ok(Some(reservation))
+    }
+}
+
 /// A projectless thread's directory and the launch that created it, kept
 /// reserved until the thread row commits.
 struct ScratchDir {
@@ -2125,15 +2140,22 @@ struct ScratchDir {
     _reservation: Reservation,
 }
 
-async fn discard_failed_scratch(scratch: &ScratchDir) {
-    if let Err(error) = tokio::fs::remove_dir_all(&scratch.path).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            path = %scratch.path.display(),
-            error = &error as &dyn std::error::Error,
-            "removing a scratch directory whose launch failed"
-        );
+impl ScratchDir {
+    /// Removes the directory, while still reserved, if its failed launch
+    /// created it.
+    async fn discard(self) {
+        if !self.created {
+            return;
+        }
+        if let Err(error) = tokio::fs::remove_dir_all(&self.path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = &error as &dyn std::error::Error,
+                "removing a scratch directory whose launch failed"
+            );
+        }
     }
 }
 
