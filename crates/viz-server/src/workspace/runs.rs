@@ -1074,15 +1074,20 @@ pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) ->
     Ok(())
 }
 
-/// Whether the harness session holds any of the thread's turns: a run was
-/// sent to it. Runs still queued, or cancelled before they started, were not.
+/// Whether the harness session holds earlier turns of the thread: a run was
+/// sent to it and has ended. Runs still queued, or cancelled before they
+/// started, were never sent; the run being sent now is not an earlier turn.
 pub(super) async fn has_history(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<bool, Error> {
     let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
-        "SELECT EXISTS (SELECT 1 FROM runs WHERE thread = ?1 AND prompt_entry IS NOT NULL) != 0",
+        "SELECT EXISTS (
+            SELECT 1 FROM runs
+            WHERE thread = ?1 AND prompt_entry IS NOT NULL
+              AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+         ) != 0",
         thread_key,
     )
     .fetch_one(db)
