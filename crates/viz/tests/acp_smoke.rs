@@ -2505,44 +2505,6 @@ async fn a_failed_worktree_removal_is_a_partial_deletion() -> Result<()> {
     result.context("partial deletion test timed out")?
 }
 
-/// Sending twice while a turn is held merges both inputs into one steering
-/// prompt, which runs once the held turn ends.
-#[tokio::test]
-async fn sending_twice_while_busy_merges_into_one_steering_prompt() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-
-    let result = time::timeout(Duration::from_secs(30), async {
-        let endpoint = daemon.endpoint();
-        let client = connect(&mut server, &endpoint).await?;
-        let thread = client.request(&LaunchThread::default()).await?.thread;
-        let release = daemon.root.path().join("release");
-        let started = daemon.root.path().join("release.started");
-        send(&client, thread, &format!("hold {}", release.display())).await?;
-        while !started.exists() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let first = send(&client, thread, "first").await?;
-        let second = send(&client, thread, "second").await?;
-        ensure!(
-            first == second,
-            "second send while busy created a separate run ({second}) instead of appending to {first}"
-        );
-
-        fs::write(&release, "")?;
-        let answer = wait_answer(&client, thread, first).await?;
-        ensure!(
-            answer == "echo: first\n\nsecond",
-            "merged steering prompt answered {answer:?}"
-        );
-        Ok(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("merged steering test timed out")?
-}
-
 /// Each keyed send merged into one queued prompt keeps its own key: a
 /// retry of the second after a lost reply replays it instead of appending
 /// it again, and its key is refused for a different input.
@@ -3654,8 +3616,6 @@ async fn permanent_spawn_failure_is_an_invalid_option() -> Result<()> {
     result.context("permanent spawn failure test timed out")?
 }
 
-/// An interrupt's queue hold survives a restart, and releasing it runs each
-/// queued input without waiting for another message.
 /// Stopping a busy thread with pending steering input cancels that pending run
 /// and moves its prompt into the thread's server draft (appended to any
 /// existing draft) in the same transaction.

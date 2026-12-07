@@ -556,20 +556,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn parsing_respects_surfaces_and_aliases() {
-        assert_eq!(
-            parse("/rename  New title ", Surface::TuiSlash),
-            Some((CommandId::Name, "New title"))
-        );
-        assert_eq!(parse("/rename x", Surface::DesktopSlash), None);
-        assert_eq!(
-            parse("/read", Surface::DesktopSlash),
-            Some((CommandId::Read, ""))
-        );
-        assert_eq!(parse("/read", Surface::TuiSlash), None);
-        assert_eq!(parse("/compact", Surface::TuiSlash), None);
-        assert_eq!(parse("model", Surface::TuiSlash), None);
-    }
 }

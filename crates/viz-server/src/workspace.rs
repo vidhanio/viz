@@ -27,6 +27,8 @@ pub(crate) mod reservations;
 pub(crate) mod runs;
 mod runtime;
 mod sessions;
+#[cfg(test)]
+mod simulations;
 mod state_dir;
 mod supervisor;
 pub(crate) mod threads;

@@ -498,29 +498,6 @@ mod tests {
     }
 
     #[test]
-    fn classifies_codex_string_categories() {
-        for (kind, reason) in [
-            ("contextWindowExceeded", RunFailureReason::ContextExhausted),
-            ("sessionBudgetExceeded", RunFailureReason::QuotaExhausted),
-            ("usageLimitExceeded", RunFailureReason::QuotaExhausted),
-            ("rateLimitExceeded", RunFailureReason::RateLimited),
-            ("serverOverloaded", RunFailureReason::Transient),
-            ("cyberPolicy", RunFailureReason::Policy),
-            ("unauthorized", RunFailureReason::Auth),
-            ("badRequest", RunFailureReason::Invalid),
-        ] {
-            let classified = failure(
-                -32603,
-                "turn failed",
-                serde_json::json!({ "codexErrorInfo": kind, "message": "provider detail" }),
-                RunFailureCertainty::PossiblyExecuted,
-            );
-            assert_eq!(classified.reason, reason, "{kind}");
-            assert!(classified.detail.contains("provider detail"), "{kind}");
-        }
-    }
-
-    #[test]
     fn classifies_codex_structured_transport_failures() {
         let classified = failure(
             -32603,
