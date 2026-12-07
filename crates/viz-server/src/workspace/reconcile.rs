@@ -96,22 +96,122 @@ async fn plan_collection(
         .await?)
 }
 
-async fn live_workspace_paths(
-    db: &mut SqliteConnection,
-) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
-    let mut live_threads = HashSet::new();
-    let paths: Vec<String> = sqlx::query_scalar!("SELECT path FROM projects")
-        .fetch_all(&mut *db)
-        .await?;
-    let mut live_paths: HashSet<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let threads = sqlx::query!("SELECT id, cwd FROM threads")
-        .fetch_all(&mut *db)
-        .await?;
-    for row in threads {
-        live_threads.insert(ThreadId::from_stored(&row.id)?.to_string());
-        live_paths.insert(PathBuf::from(row.cwd));
+/// What the database still references, read after blob collection.
+struct References {
+    /// Upload stages a transaction has not adopted yet.
+    stages: HashSet<String>,
+    /// Every thread id, which owns its attachment directory.
+    threads: HashSet<String>,
+    /// Every project path and thread `cwd`, which keep scratch directories.
+    paths: HashSet<PathBuf>,
+}
+
+impl References {
+    async fn read(db: &mut SqliteConnection) -> Result<Self, Error> {
+        let stages: Vec<String> = sqlx::query_scalar!("SELECT id FROM blob_stages")
+            .fetch_all(&mut *db)
+            .await?;
+        let projects: Vec<String> = sqlx::query_scalar!("SELECT path FROM projects")
+            .fetch_all(&mut *db)
+            .await?;
+        let mut references = Self {
+            stages: stages.into_iter().collect(),
+            threads: HashSet::new(),
+            paths: projects.into_iter().map(PathBuf::from).collect(),
+        };
+        let threads = sqlx::query!("SELECT id, cwd FROM threads")
+            .fetch_all(&mut *db)
+            .await?;
+        for row in threads {
+            references
+                .threads
+                .insert(ThreadId::from_stored(&row.id)?.to_string());
+            references.paths.insert(PathBuf::from(row.cwd));
+        }
+        Ok(references)
     }
-    Ok((live_threads, live_paths))
+}
+
+/// What a collection pass lists on disk before reading any references.
+struct OnDisk {
+    /// Well-formed blob digests; SQLite decides which are unreferenced.
+    digests: Vec<String>,
+    /// Everything swept unless [`References`] keeps it.
+    candidates: Candidates,
+}
+
+/// Files and directories swept unless the database references them.
+struct Candidates {
+    /// Files in the blob shards that are not a well-formed digest.
+    orphans: Vec<PathBuf>,
+    /// Staged uploads, by stage id.
+    uploads: Vec<(String, PathBuf)>,
+    /// Materialized attachment directories, by thread id.
+    attachments: Vec<(String, PathBuf)>,
+    scratch: Vec<ScratchDir>,
+}
+
+impl OnDisk {
+    /// Lists the workspace's blob, upload, attachment, and scratch files.
+    fn scan(dir: &Path, blobs: &Path) -> io::Result<Self> {
+        let mut digests = Vec::new();
+        let mut orphans = Vec::new();
+        for (prefix, shard) in list_child_entries(&blobs.join("sha256"))? {
+            if shard.is_dir() {
+                Self::scan_shard(&prefix, &shard, &mut digests, &mut orphans)?;
+            }
+        }
+        Ok(Self {
+            digests,
+            candidates: Candidates {
+                orphans,
+                uploads: list_child_entries(&blobs.join("uploads"))?,
+                attachments: list_child_entries(&dir.join("attachments"))?,
+                scratch: ScratchDir::list_stale(&dir.join("scratch"))?,
+            },
+        })
+    }
+
+    /// Sorts one `sha256/<prefix>` shard into digests and stray files.
+    fn scan_shard(
+        prefix: &str,
+        shard: &Path,
+        digests: &mut Vec<String>,
+        orphans: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
+        for (id, path) in list_child_entries(shard)? {
+            if BlobDigest::is_valid(&id) && prefix == &id[..2] {
+                digests.push(id);
+            } else {
+                orphans.push(path);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Candidates {
+    /// Removes every candidate the database does not reference.
+    fn sweep(self, references: &References) {
+        for path in self.orphans {
+            sweep(&path, "orphaned blob temporary");
+        }
+        for (name, path) in self.uploads {
+            if !references.stages.contains(&name) {
+                sweep(&path, "unreferenced upload");
+            }
+        }
+        for (name, path) in self.attachments {
+            if !references.threads.contains(&name) {
+                sweep(&path, "orphaned attachment directory");
+            }
+        }
+        for dir in self.scratch {
+            if !dir.is_used(&references.paths) {
+                sweep(&dir.path, "orphaned scratch directory");
+            }
+        }
+    }
 }
 
 /// Why startup reconciliation stopped.
@@ -162,82 +262,24 @@ impl Workspace {
 
 /// Reused digest paths need an intent to exclude a new publisher while the
 /// unlink runs. Unique paths are listed before taking their reference snapshot.
-#[expect(
-    clippy::too_many_lines,
-    clippy::excessive_nesting,
-    reason = "blob reconciliation scans shards and computes orphans in one pass"
-)]
 async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
-    let attachments = dir.join("attachments");
-    let scratch = dir.join("scratch");
-    let sha = blobs.join("sha256");
-    let uploads = blobs.join("uploads");
-    let (digests, orphans, uploads, attachments, scratch) =
-        tokio::task::spawn_blocking(move || {
-            let mut digests = Vec::new();
-            let mut orphans = Vec::new();
-            for (prefix, shard) in list_child_entries(&sha)? {
-                if shard.is_dir() {
-                    for (id, path) in list_child_entries(&shard)? {
-                        if BlobDigest::is_valid(&id) && prefix == id[..2] {
-                            digests.push(id);
-                        } else {
-                            orphans.push(path);
-                        }
-                    }
-                }
-            }
-            let scratch = ScratchDir::list_stale(&scratch)?;
-            Ok::<_, io::Error>((
-                digests,
-                orphans,
-                list_child_entries(&uploads)?,
-                list_child_entries(&attachments)?,
-                scratch,
-            ))
-        })
+    let scan_dir = dir.to_owned();
+    let scan_blobs = blobs.to_owned();
+    let OnDisk {
+        digests,
+        candidates,
+    } = tokio::task::spawn_blocking(move || OnDisk::scan(&scan_dir, &scan_blobs))
         .await
         .map_err(Error::worker("orphan scan"))?
         .map_err(Error::storage("listing files for collection"))?;
-
     let intents = db
         .write(async move |tx| plan_collection(tx, &digests).await)
         .await?;
     finish_collection(blobs, db, intents).await?;
-
-    let (stages, live_threads, live_paths) = db
-        .read(async |db| {
-            let stages: HashSet<String> = sqlx::query_scalar!("SELECT id FROM blob_stages")
-                .fetch_all(&mut *db)
-                .await?
-                .into_iter()
-                .collect();
-            let (threads, paths) = live_workspace_paths(db).await?;
-            Ok((stages, threads, paths))
-        })
-        .await?;
-    tokio::task::spawn_blocking(move || {
-        for path in orphans {
-            sweep(&path, "orphaned blob temporary");
-        }
-        for (name, path) in uploads {
-            if !stages.contains(&name) {
-                sweep(&path, "unreferenced upload");
-            }
-        }
-        for (name, path) in attachments {
-            if !live_threads.contains(&name) {
-                sweep(&path, "orphaned attachment directory");
-            }
-        }
-        for dir in scratch {
-            if !dir.is_used(&live_paths) {
-                sweep(&dir.path, "orphaned scratch directory");
-            }
-        }
-    })
-    .await
-    .map_err(Error::worker("orphan sweep"))
+    let references = db.read(async |db| References::read(db).await).await?;
+    tokio::task::spawn_blocking(move || candidates.sweep(&references))
+        .await
+        .map_err(Error::worker("orphan sweep"))
 }
 
 async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> Result<(), Error> {

@@ -406,11 +406,6 @@ impl Workspace {
         })?
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        clippy::excessive_nesting,
-        reason = "the thread loop owns session, mailbox, and shutdown ordering"
-    )]
     async fn thread_task(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -430,25 +425,18 @@ impl Workspace {
                 Some(_) = mailbox.events.recv() => continue,
                 changed = slot.changed() => {
                     if changed {
-                        if let Err(error) = self.refresh_session(thread, &slot).await {
-                            tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving ACP session update");
-                        }
+                        self.save_session_update(thread, &slot).await;
                         ready = true;
                     }
                     continue;
                 }
                 () = std::future::ready(()), if ready => {
-                    match self.step(thread, &mut mailbox, &mut slot, prepare).await {
-                        Ok(more) => {
-                            retry = Retry::default();
-                            ready = more;
-                            prepare = false;
-                        }
-                        Err(error) => {
-                            tracing::error!(%thread, error = %viz_rpc::Report(&error), "ACP scheduler failed");
-                            retry.schedule();
-                            ready = false;
-                        }
+                    let stepped = self.step(thread, &mut mailbox, &mut slot, prepare).await;
+                    if let Some(more) = retry.after_step(thread, stepped) {
+                        ready = more;
+                        prepare = false;
+                    } else {
+                        ready = false;
                     }
                     continue;
                 }
@@ -466,17 +454,7 @@ impl Workspace {
                 }
                 Some(ThreadMsg::Close(reply)) => mailbox.close(reply),
                 Some(message) => {
-                    if let Some(session) = &slot.current
-                        && !session.is_alive()
-                    {
-                        session.disconnect().await;
-                        if let Err(error) = self.continue_idle(thread, &mut mailbox, session).await
-                        {
-                            tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
-                        } else {
-                            slot.close().await;
-                        }
-                    }
+                    self.close_dead_session(thread, &mut mailbox, &mut slot).await;
                     if !mailbox.lifetime.is_cancelled() {
                         prepare |= self
                             .handle_thread_message(thread, &mut mailbox, &mut slot, message)
@@ -489,6 +467,35 @@ impl Workspace {
         }
         slot.close().await;
         mailbox
+    }
+
+    async fn save_session_update(self: &Arc<Self>, thread: ThreadId, slot: &SessionSlot) {
+        if let Err(error) = self.refresh_session(thread, slot).await {
+            tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving ACP session update");
+        }
+    }
+
+    /// Saves what a session that died while idle last reported, then closes
+    /// it, so the next message runs against a fresh session.
+    async fn close_dead_session(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        mailbox: &mut ThreadInbox,
+        slot: &mut SessionSlot,
+    ) {
+        let Some(session) = &slot.current else {
+            return;
+        };
+        if session.is_alive() {
+            return;
+        }
+        session.disconnect().await;
+        match self.continue_idle(thread, mailbox, session).await {
+            Ok(()) => slot.close().await,
+            Err(error) => {
+                tracing::error!(%thread, error = %viz_rpc::Report(&error), "saving idle ACP output");
+            }
+        }
     }
 
     async fn handle_thread_message(
@@ -700,6 +707,23 @@ struct Retry {
 }
 
 impl Retry {
+    /// Resets the backoff after a successful step and returns whether more
+    /// work is ready; after a failed one, logs it, schedules a retry, and
+    /// returns `None`.
+    fn after_step(&mut self, thread: ThreadId, stepped: Result<bool, Error>) -> Option<bool> {
+        match stepped {
+            Ok(more) => {
+                *self = Self::default();
+                Some(more)
+            }
+            Err(error) => {
+                tracing::error!(%thread, error = %viz_rpc::Report(&error), "ACP scheduler failed");
+                self.schedule();
+                None
+            }
+        }
+    }
+
     fn schedule(&mut self) {
         self.delay = (self.delay * 2).clamp(Duration::from_secs(1), Duration::from_mins(1));
         self.at = Some(Instant::now() + self.delay);
