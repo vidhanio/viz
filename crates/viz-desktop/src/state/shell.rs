@@ -56,8 +56,8 @@ impl WatchState {
             Self::Loading {
                 previous: Some((_, thread)),
                 ..
-            } => Some(thread),
-            Self::Live { thread, .. } => Some(thread),
+            }
+            | Self::Live { thread, .. } => Some(thread),
         }
     }
 
@@ -70,8 +70,8 @@ impl WatchState {
             Self::Loading {
                 previous: Some((request, _)),
                 ..
-            } => Some(request),
-            Self::Live { request, .. } => Some(request),
+            }
+            | Self::Live { request, .. } => Some(request),
         }
     }
 
@@ -98,8 +98,7 @@ impl WatchState {
     pub const fn latest(self) -> Option<ThreadId> {
         match self {
             Self::Closed => None,
-            Self::Loading { thread, .. } => Some(thread),
-            Self::Live { thread, .. } => Some(thread),
+            Self::Loading { thread, .. } | Self::Live { thread, .. } => Some(thread),
         }
     }
 
@@ -109,10 +108,9 @@ impl WatchState {
         *self = Self::Loading {
             request,
             thread,
-            previous: match self.live_request() {
-                Some(request) => self.live().map(|thread| (request, thread)),
-                None => None,
-            },
+            previous: self
+                .live_request()
+                .and_then(|request| self.live().map(|thread| (request, thread))),
         };
     }
 
@@ -132,13 +130,13 @@ impl WatchState {
         if self.requested_id() != Some(request) {
             return false;
         }
-        *self = match self.live() {
-            Some(thread) => Self::Live {
-                request: self.live_request().unwrap_or_default(),
+        *self = self
+            .live_request()
+            .zip(self.live())
+            .map_or(Self::Closed, |(request, thread)| Self::Live {
+                request,
                 thread,
-            },
-            None => Self::Closed,
-        };
+            });
         true
     }
 
