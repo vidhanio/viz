@@ -21,7 +21,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
-use viz_protocol::ToolCall;
+use viz_protocol::{Exit, ToolCall};
 
 use crate::{
     process::{ExitWatcher, ProcessGroup, runtime_env},
@@ -30,7 +30,7 @@ use crate::{
         ReleaseTerminalRequest, ReleaseTerminalResponse, SessionId, TerminalExitStatus, TerminalId,
         TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitResponse,
     },
-    tool::{TerminalExt, ToolCallExt},
+    tool::normalize_output,
 };
 
 const TERMINAL_HISTORY: usize = 16;
@@ -387,14 +387,19 @@ impl Host {
         for terminal in &mut tool.terminals {
             if let Some(output) = self.tool_output(session, &TerminalId::new(terminal.id.clone())) {
                 updated = true;
-                terminal.host_output(output);
+                terminal.output = output.output;
+                terminal.truncated = output.truncated;
+                terminal.exit = output.exit_status.map(|status| Exit {
+                    code: status.exit_code.map(i64::from),
+                    signal: status.signal,
+                });
                 if terminal.exit.is_some() {
                     tool.exit.clone_from(&terminal.exit);
                 }
             }
         }
         if updated {
-            tool.normalize_output();
+            normalize_output(tool);
         }
     }
 

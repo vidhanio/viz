@@ -12,7 +12,7 @@ use crate::{
         PlanEntryPriority, PlanEntryStatus, PlanUpdate, PlanUpdateContent, SessionUpdate,
         ToolCallStatus as AcpStatus, ToolCallUpdate,
     },
-    tool::{ToolCallExt, ToolFields, block},
+    tool::{ToolFields, block},
 };
 
 /// Commit streamed text at a chunk boundary once this many bytes accumulate.
@@ -506,7 +506,7 @@ impl Transcript {
                 self.tools.len() - 1
             });
         let call = &mut self.tools[index].body;
-        call.report(fields, observed_at);
+        ToolPatch::report(call, fields, observed_at);
         let settled = call.status.is_settled();
         if settled {
             self.commit_text(output);
