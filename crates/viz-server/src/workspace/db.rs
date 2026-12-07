@@ -322,7 +322,10 @@ impl<T> Committed<T> {
 
     fn dispatch_hook(hook: impl FnOnce()) {
         if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(hook)) {
-            tracing::error!(panic = panic_message(payload.as_ref()), "post-commit hook panicked");
+            tracing::error!(
+                panic = panic_message(payload.as_ref()),
+                "post-commit hook panicked"
+            );
         }
     }
 }
@@ -343,19 +346,24 @@ where
         after: Vec::new(),
         views,
     };
-        let value = write(&mut tx).await?;
-        let paths_changed = sqlx::query!("DELETE FROM change_keys WHERE kind = 'checkout_paths'")
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            != 0;
-        if paths_changed {
-            super::git::sync_checkout_paths(&mut tx).await?;
-        }
-        let changes = journal.record(&mut tx).await?;
-        let hooks = tx.after;
-        transaction.commit().await?;
-        Ok(Committed {value, changes, paths_changed, hooks})
+    let value = write(&mut tx).await?;
+    let paths_changed = sqlx::query!("DELETE FROM change_keys WHERE kind = 'checkout_paths'")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        != 0;
+    if paths_changed {
+        super::git::sync_checkout_paths(&mut tx).await?;
+    }
+    let changes = journal.record(&mut tx).await?;
+    let hooks = tx.after;
+    transaction.commit().await?;
+    Ok(Committed {
+        value,
+        changes,
+        paths_changed,
+        hooks,
+    })
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {

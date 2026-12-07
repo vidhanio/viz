@@ -296,10 +296,7 @@ impl Workspace {
         Ok((workspace, supervisor))
     }
 
-    pub(crate) fn resume(
-        self: &Arc<Self>,
-        supervisor: impl Future<Output = ()> + Send + 'static,
-    ) {
+    pub(crate) fn resume(self: &Arc<Self>, supervisor: impl Future<Output = ()> + Send + 'static) {
         self.jobs.spawn(supervisor);
         self.jobs.spawn(Arc::clone(self).reconcile_forever());
         self.jobs.spawn(Arc::clone(self).watch_branches());
