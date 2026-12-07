@@ -61,9 +61,9 @@ impl Repository {
     /// # Errors
     /// Returns an error when references or worktrees cannot be listed.
     pub async fn branches(&self, cancel: &CancellationToken) -> Result<Branches, Error> {
-        let refs = for_each_ref(self, cancel).await?;
+        let refs = self.for_each_ref(cancel).await?;
         let worktrees = self.worktrees(cancel).await?;
-        let configured = configured_default(self, cancel).await?;
+        let configured = self.configured_default(cancel).await?;
         let current = self.identity.checkout.as_deref();
         let elsewhere = worktrees
             .iter()
@@ -98,7 +98,7 @@ impl Repository {
         let mut git = command(self.open_path());
         git.args(["worktree", "list", "--porcelain", "-z"]);
         let output = run(git, cancel).await?;
-        Ok(parse_worktrees(&output))
+        Ok(Worktree::parse_all(&output))
     }
 
     /// Create a branch at `base` and check it out at `path`, running Git's
@@ -120,14 +120,14 @@ impl Repository {
         if !path.is_absolute() {
             return Err(Error::Invalid("absolute worktree path"));
         }
-        let base_oid = resolve_base(self, base, cancel).await?;
+        let base_oid = self.resolve_base(base, cancel).await?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let claimed = claim_branch(self, branch, &base_oid).await?;
+        let claimed = self.claim_branch(branch, &base_oid).await?;
         if cancel.is_cancelled() {
             if claimed {
-                rollback_claim(self, branch, &base_oid).await;
+                self.rollback_claim(branch, &base_oid).await;
             }
             return Err(Error::Cancelled);
         }
@@ -135,16 +135,16 @@ impl Repository {
             return Err(Error::Invalid("branch already exists"));
         }
         if let Err(error) = reserve_path(path).await {
-            rollback_claim(self, branch, &base_oid).await;
+            self.rollback_claim(branch, &base_oid).await;
             return Err(error);
         }
         let result = async {
-            add_worktree(self, path, branch, cancel).await?;
+            self.add_worktree(path, branch, cancel).await?;
             run_post_checkout(path, cancel).await
         }
         .await;
         if let Err(error) = result {
-            rollback_add(self, path, branch, &base_oid).await;
+            self.rollback_add(path, branch, &base_oid).await;
             return Err(error);
         }
         Ok(())
@@ -198,42 +198,94 @@ fn branch_ref(branch: &str) -> String {
     format!("refs/heads/{branch}")
 }
 
-async fn resolve_base(
-    repo: &Repository,
-    base: &str,
-    cancel: &CancellationToken,
-) -> Result<String, Error> {
-    let mut git = command(repo.open_path());
-    git.args(["rev-parse", "--verify", "--end-of-options"])
-        .arg(format!("{base}^{{commit}}"));
-    let output = run(git, cancel).await?;
-    let oid = String::from_utf8_lossy(trim_newline(&output)).into_owned();
-    if oid.is_empty() {
-        return Err(Error::Invalid("base commit"));
+impl Repository {
+    async fn resolve_base(&self, base: &str, cancel: &CancellationToken) -> Result<String, Error> {
+        let mut git = command(self.open_path());
+        git.args(["rev-parse", "--verify", "--end-of-options"])
+            .arg(format!("{base}^{{commit}}"));
+        let output = run(git, cancel).await?;
+        let oid = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+        if oid.is_empty() {
+            return Err(Error::Invalid("base commit"));
+        }
+        Ok(oid)
     }
-    Ok(oid)
 }
 
-// Claiming runs without cancellation so a completed update can be rolled
-// back by reference value instead of being left behind as unconfirmed work.
-async fn claim_branch(repo: &Repository, branch: &str, base_oid: &str) -> Result<bool, Error> {
-    let mut git = command(repo.open_path());
-    git.args([
-        "update-ref",
-        "--no-deref",
-        &branch_ref(branch),
-        base_oid,
-        "",
-    ]);
-    let output = git.output().await?;
-    if output.status.success() {
-        return Ok(true);
+impl Repository {
+    // Claiming runs without cancellation so a completed update can be rolled
+    // back by reference value instead of being left behind as unconfirmed work.
+    async fn claim_branch(&self, branch: &str, base_oid: &str) -> Result<bool, Error> {
+        let mut git = command(self.open_path());
+        git.args([
+            "update-ref",
+            "--no-deref",
+            &branch_ref(branch),
+            base_oid,
+            "",
+        ]);
+        let output = git.output().await?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("reference already exists") {
+            Ok(false)
+        } else {
+            Err(failure(&git, &output.stderr))
+        }
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("reference already exists") {
-        Ok(false)
-    } else {
-        Err(failure(&git, &output.stderr))
+
+    async fn add_worktree(
+        &self,
+        path: &Path,
+        branch: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        let mut git = command(self.open_path());
+        git.args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--"])
+            .arg(path)
+            .arg(branch);
+        run(git, cancel).await?;
+        Ok(())
+    }
+
+    async fn rollback_add(&self, path: &Path, branch: &str, base_oid: &str) {
+        let cancel = CancellationToken::new();
+        self.remove_worktree(path, &cancel).await;
+        self.rollback_claim(branch, base_oid).await;
+    }
+
+    async fn rollback_claim(&self, branch: &str, base_oid: &str) {
+        let cancel = CancellationToken::new();
+        self.delete_branch(branch, base_oid, &cancel).await;
+    }
+
+    async fn remove_worktree(&self, path: &Path, cancel: &CancellationToken) {
+        let mut git = command(self.open_path());
+        git.args(["worktree", "remove", "--force", "--"]).arg(path);
+        if let Err(error) = run(git, cancel).await {
+            tracing::warn!(%error, "failed to remove worktree after add failure");
+            if let Err(error) = tokio::fs::remove_dir_all(path).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, "failed to remove worktree directory after add failure");
+            }
+        }
+    }
+
+    async fn delete_branch(&self, branch: &str, base_oid: &str, cancel: &CancellationToken) {
+        let mut git = command(self.open_path());
+        git.args([
+            "update-ref",
+            "--no-deref",
+            "-d",
+            &branch_ref(branch),
+            base_oid,
+        ]);
+        if let Err(error) = run(git, cancel).await {
+            tracing::warn!(%error, "failed to delete claimed branch");
+        }
     }
 }
 
@@ -244,63 +296,6 @@ async fn reserve_path(path: &Path) -> Result<(), Error> {
             Err(Error::Invalid("worktree path already exists"))
         }
         Err(error) => Err(error.into()),
-    }
-}
-
-async fn add_worktree(
-    repo: &Repository,
-    path: &Path,
-    branch: &str,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
-    let mut git = command(repo.open_path());
-    git.args(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--"])
-        .arg(path)
-        .arg(branch);
-    run(git, cancel).await?;
-    Ok(())
-}
-
-async fn rollback_add(repo: &Repository, path: &Path, branch: &str, base_oid: &str) {
-    let cancel = CancellationToken::new();
-    remove_worktree(repo, path, &cancel).await;
-    rollback_claim(repo, branch, base_oid).await;
-}
-
-async fn rollback_claim(repo: &Repository, branch: &str, base_oid: &str) {
-    let cancel = CancellationToken::new();
-    delete_branch(repo, branch, base_oid, &cancel).await;
-}
-
-async fn remove_worktree(repo: &Repository, path: &Path, cancel: &CancellationToken) {
-    let mut git = command(repo.open_path());
-    git.args(["worktree", "remove", "--force", "--"]).arg(path);
-    if let Err(error) = run(git, cancel).await {
-        tracing::warn!(%error, "failed to remove worktree after add failure");
-        if let Err(error) = tokio::fs::remove_dir_all(path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error, "failed to remove worktree directory after add failure");
-        }
-    }
-}
-
-async fn delete_branch(
-    repo: &Repository,
-    branch: &str,
-    base_oid: &str,
-    cancel: &CancellationToken,
-) {
-    let mut git = command(repo.open_path());
-    git.args([
-        "update-ref",
-        "--no-deref",
-        "-d",
-        &branch_ref(branch),
-        base_oid,
-    ]);
-    if let Err(error) = run(git, cancel).await {
-        tracing::warn!(%error, "failed to delete claimed branch");
     }
 }
 
@@ -389,109 +384,117 @@ async fn stop_hook(child: &mut Box<dyn ChildWrapper>) {
     }
 }
 
-async fn for_each_ref(repo: &Repository, cancel: &CancellationToken) -> Result<Refs, Error> {
-    let mut git = command(repo.open_path());
-    git.args([
-        "-c",
-        "core.quotePath=false",
-        "for-each-ref",
-        "--format=%(refname)%00%(upstream:short)%00%(symref)",
-        "refs/heads",
-        "refs/remotes",
-    ]);
-    let output = run(git, cancel).await?;
-    parse_refs(&output)
-}
-
-fn parse_refs(output: &[u8]) -> Result<Refs, Error> {
-    let mut refs = Refs::default();
-    for line in output.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let fields = trim_newline(line)
-            .split(|byte| *byte == 0)
-            .collect::<Vec<_>>();
-        let [name, upstream, symref] = fields.as_slice() else {
-            return Err(Error::Invalid("git for-each-ref output"));
-        };
-        if !symref.is_empty() {
-            record_default(&mut refs.default, name, symref);
-            continue;
-        }
-        let (remote, name) = if let Some(name) = name.strip_prefix(b"refs/remotes/") {
-            (true, name)
-        } else if let Some(name) = name.strip_prefix(b"refs/heads/") {
-            (false, name)
-        } else {
-            continue;
-        };
-        let upstream = (!remote && !upstream.is_empty())
-            .then(|| String::from_utf8_lossy(upstream).into_owned());
-        refs.branches.push(Branch {
-            name: String::from_utf8_lossy(name).into_owned(),
-            remote,
-            checked_out_elsewhere: false,
-            upstream,
-        });
-    }
-    refs.branches
-        .sort_by(|left, right| (left.remote, &left.name).cmp(&(right.remote, &right.name)));
-    Ok(refs)
-}
-
-fn record_default(default: &mut Option<String>, name: &[u8], symref: &[u8]) {
-    let Some(remote) = name
-        .strip_prefix(b"refs/remotes/")
-        .and_then(|name| name.strip_suffix(b"/HEAD"))
-    else {
-        return;
-    };
-    let prefix = format!("refs/remotes/{}/", String::from_utf8_lossy(remote));
-    if let Some(branch) = symref.strip_prefix(prefix.as_bytes())
-        && (remote == b"origin" || default.is_none())
-    {
-        *default = Some(String::from_utf8_lossy(branch).into_owned());
+impl Repository {
+    async fn for_each_ref(&self, cancel: &CancellationToken) -> Result<Refs, Error> {
+        let mut git = command(self.open_path());
+        git.args([
+            "-c",
+            "core.quotePath=false",
+            "for-each-ref",
+            "--format=%(refname)%00%(upstream:short)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ]);
+        let output = run(git, cancel).await?;
+        Refs::parse(&output)
     }
 }
 
-async fn configured_default(
-    repo: &Repository,
-    cancel: &CancellationToken,
-) -> Result<Option<String>, Error> {
-    let mut git = command(repo.open_path());
-    git.args(["config", "--get", "--default", "", "init.defaultBranch"]);
-    let output = run(git, cancel).await?;
-    let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
-    Ok((!name.is_empty()).then_some(name))
-}
-
-fn parse_worktrees(output: &[u8]) -> Vec<Worktree> {
-    let mut entries = Vec::new();
-    let mut current: Option<Worktree> = None;
-    for field in output.split(|byte| *byte == 0) {
-        if let Some(path) = field.strip_prefix(b"worktree ") {
-            if let Some(entry) = current.take() {
-                entries.push(entry);
+impl Refs {
+    fn parse(output: &[u8]) -> Result<Self, Error> {
+        let mut refs = Self::default();
+        for line in output.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
             }
-            current = Some(Worktree {
-                path: bytes_path(path),
-                branch: None,
-                main: entries.is_empty(),
-                bare: false,
+            let fields = trim_newline(line)
+                .split(|byte| *byte == 0)
+                .collect::<Vec<_>>();
+            let [name, upstream, symref] = fields.as_slice() else {
+                return Err(Error::Invalid("git for-each-ref output"));
+            };
+            if !symref.is_empty() {
+                refs.record_default(name, symref);
+                continue;
+            }
+            let (remote, name) = if let Some(name) = name.strip_prefix(b"refs/remotes/") {
+                (true, name)
+            } else if let Some(name) = name.strip_prefix(b"refs/heads/") {
+                (false, name)
+            } else {
+                continue;
+            };
+            let upstream = (!remote && !upstream.is_empty())
+                .then(|| String::from_utf8_lossy(upstream).into_owned());
+            refs.branches.push(Branch {
+                name: String::from_utf8_lossy(name).into_owned(),
+                remote,
+                checked_out_elsewhere: false,
+                upstream,
             });
-        } else if let Some(entry) = &mut current
-            && field == b"bare"
+        }
+        refs.branches
+            .sort_by(|left, right| (left.remote, &left.name).cmp(&(right.remote, &right.name)));
+        Ok(refs)
+    }
+
+    fn record_default(&mut self, name: &[u8], symref: &[u8]) {
+        let Some(remote) = name
+            .strip_prefix(b"refs/remotes/")
+            .and_then(|name| name.strip_suffix(b"/HEAD"))
+        else {
+            return;
+        };
+        let prefix = format!("refs/remotes/{}/", String::from_utf8_lossy(remote));
+        if let Some(branch) = symref.strip_prefix(prefix.as_bytes())
+            && (remote == b"origin" || self.default.is_none())
         {
-            entry.bare = true;
-        } else if let Some(entry) = &mut current
-            && let Some(branch) = field.strip_prefix(b"branch refs/heads/")
-        {
-            entry.branch = Some(String::from_utf8_lossy(branch).into_owned());
+            self.default = Some(String::from_utf8_lossy(branch).into_owned());
         }
     }
-    if let Some(entry) = current {
-        entries.push(entry);
+}
+
+impl Repository {
+    async fn configured_default(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, Error> {
+        let mut git = command(self.open_path());
+        git.args(["config", "--get", "--default", "", "init.defaultBranch"]);
+        let output = run(git, cancel).await?;
+        let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+        Ok((!name.is_empty()).then_some(name))
     }
-    entries
+}
+
+impl Worktree {
+    fn parse_all(output: &[u8]) -> Vec<Self> {
+        let mut entries = Vec::new();
+        let mut current: Option<Self> = None;
+        for field in output.split(|byte| *byte == 0) {
+            if let Some(path) = field.strip_prefix(b"worktree ") {
+                if let Some(entry) = current.take() {
+                    entries.push(entry);
+                }
+                current = Some(Self {
+                    path: bytes_path(path),
+                    branch: None,
+                    main: entries.is_empty(),
+                    bare: false,
+                });
+            } else if let Some(entry) = &mut current
+                && field == b"bare"
+            {
+                entry.bare = true;
+            } else if let Some(entry) = &mut current
+                && let Some(branch) = field.strip_prefix(b"branch refs/heads/")
+            {
+                entry.branch = Some(String::from_utf8_lossy(branch).into_owned());
+            }
+        }
+        if let Some(entry) = current {
+            entries.push(entry);
+        }
+        entries
+    }
 }

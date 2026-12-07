@@ -61,9 +61,9 @@ impl Repository {
         }
         let target = Target {
             identity: self.identity().clone(),
-            submodules: submodules(self, cancel).await?,
+            submodules: self.submodules(cancel).await?,
         };
-        let specs = watch_paths(&target, cancel).await?;
+        let specs = target.paths(cancel).await?;
         let initial_paths = specs.iter().map(|spec| spec.path.clone()).collect();
         let overflow = Arc::new(AtomicBool::new(false));
         let callback_overflow = Arc::clone(&overflow);
@@ -103,14 +103,16 @@ struct Target {
     submodules: Vec<PathBuf>,
 }
 
-async fn submodules(repo: &Repository, cancel: &CancellationToken) -> Result<Vec<PathBuf>, Error> {
-    if repo.identity().checkout.is_none() {
-        return Ok(Vec::new());
+impl Repository {
+    async fn submodules(&self, cancel: &CancellationToken) -> Result<Vec<PathBuf>, Error> {
+        if self.identity().checkout.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut git = command(self.open_path());
+        git.args(["ls-files", "--stage", "-z"]);
+        let output = run(git, cancel).await?;
+        Ok(parse_submodules(&output))
     }
-    let mut git = command(repo.open_path());
-    git.args(["ls-files", "--stage", "-z"]);
-    let output = run(git, cancel).await?;
-    Ok(parse_submodules(&output))
 }
 
 fn parse_submodules(output: &[u8]) -> Vec<PathBuf> {
@@ -133,49 +135,53 @@ struct WatchSpec {
     mode: RecursiveMode,
 }
 
-async fn watch_paths(target: &Target, cancel: &CancellationToken) -> Result<Vec<WatchSpec>, Error> {
-    let mut paths = metadata_paths(&target.identity);
-    if let Some(checkout) = &target.identity.checkout {
-        paths.extend(checkout_paths(checkout, cancel).await?);
+impl Target {
+    async fn paths(&self, cancel: &CancellationToken) -> Result<Vec<WatchSpec>, Error> {
+        let mut paths = self.identity.metadata_paths();
+        if let Some(checkout) = &self.identity.checkout {
+            paths.extend(checkout_paths(checkout, cancel).await?);
+        }
+        let mut seen = HashSet::new();
+        paths.retain(|spec| seen.insert(spec.path.clone()));
+        Ok(paths)
     }
-    let mut seen = HashSet::new();
-    paths.retain(|spec| seen.insert(spec.path.clone()));
-    Ok(paths)
 }
 
-fn metadata_paths(identity: &Identity) -> Vec<WatchSpec> {
-    let mut paths = vec![WatchSpec {
-        path: identity.common_dir.clone(),
-        mode: RecursiveMode::NonRecursive,
-    }];
-    let refs = identity.common_dir.join("refs");
-    if refs.is_dir() {
-        paths.push(WatchSpec {
-            path: refs,
-            mode: RecursiveMode::Recursive,
-        });
-    }
-    let info = identity.common_dir.join("info");
-    if info.is_dir() {
-        paths.push(WatchSpec {
-            path: info,
+impl Identity {
+    fn metadata_paths(&self) -> Vec<WatchSpec> {
+        let mut paths = vec![WatchSpec {
+            path: self.common_dir.clone(),
             mode: RecursiveMode::NonRecursive,
-        });
+        }];
+        let refs = self.common_dir.join("refs");
+        if refs.is_dir() {
+            paths.push(WatchSpec {
+                path: refs,
+                mode: RecursiveMode::Recursive,
+            });
+        }
+        let info = self.common_dir.join("info");
+        if info.is_dir() {
+            paths.push(WatchSpec {
+                path: info,
+                mode: RecursiveMode::NonRecursive,
+            });
+        }
+        let worktrees = self.common_dir.join("worktrees");
+        if worktrees.is_dir() {
+            paths.push(WatchSpec {
+                path: worktrees.clone(),
+                mode: RecursiveMode::Recursive,
+            });
+        }
+        if self.git_dir != self.common_dir && !self.git_dir.starts_with(&worktrees) {
+            paths.push(WatchSpec {
+                path: self.git_dir.clone(),
+                mode: RecursiveMode::NonRecursive,
+            });
+        }
+        paths
     }
-    let worktrees = identity.common_dir.join("worktrees");
-    if worktrees.is_dir() {
-        paths.push(WatchSpec {
-            path: worktrees.clone(),
-            mode: RecursiveMode::Recursive,
-        });
-    }
-    if identity.git_dir != identity.common_dir && !identity.git_dir.starts_with(&worktrees) {
-        paths.push(WatchSpec {
-            path: identity.git_dir.clone(),
-            mode: RecursiveMode::NonRecursive,
-        });
-    }
-    paths
 }
 
 async fn checkout_paths(root: &Path, cancel: &CancellationToken) -> Result<Vec<WatchSpec>, Error> {
@@ -228,36 +234,38 @@ enum Relevance {
     Ignore,
 }
 
-fn classify(path: &Path, target: &Target) -> Relevance {
-    let identity = &target.identity;
-    if let Ok(relative) = path.strip_prefix(&identity.git_dir) {
-        return metadata(relative);
-    }
-    if let Ok(relative) = path.strip_prefix(&identity.common_dir) {
-        return metadata(relative);
-    }
-    if let Some(checkout) = &identity.checkout
-        && let Ok(relative) = path.strip_prefix(checkout)
-    {
-        if let Ok(relative) = relative.strip_prefix(".git") {
+impl Target {
+    fn classify(&self, path: &Path) -> Relevance {
+        let identity = &self.identity;
+        if let Ok(relative) = path.strip_prefix(&identity.git_dir) {
             return metadata(relative);
         }
-        if let Some(relative) = nested_git(relative) {
-            return if relative.as_os_str().is_empty() {
-                Relevance::Ignore
-            } else {
-                metadata(relative)
-            };
+        if let Ok(relative) = path.strip_prefix(&identity.common_dir) {
+            return metadata(relative);
         }
-        if target
-            .submodules
-            .iter()
-            .any(|submodule| relative.starts_with(submodule))
+        if let Some(checkout) = &identity.checkout
+            && let Ok(relative) = path.strip_prefix(checkout)
         {
-            return Relevance::Metadata;
+            if let Ok(relative) = relative.strip_prefix(".git") {
+                return metadata(relative);
+            }
+            if let Some(relative) = nested_git(relative) {
+                return if relative.as_os_str().is_empty() {
+                    Relevance::Ignore
+                } else {
+                    metadata(relative)
+                };
+            }
+            if self
+                .submodules
+                .iter()
+                .any(|submodule| relative.starts_with(submodule))
+            {
+                return Relevance::Metadata;
+            }
         }
+        Relevance::Worktree
     }
-    Relevance::Worktree
 }
 
 fn nested_git(path: &Path) -> Option<&Path> {
@@ -339,7 +347,7 @@ impl Batch {
             return;
         }
         for path in event.paths {
-            match classify(&path, target) {
+            match target.classify(&path) {
                 Relevance::Metadata => self.wake = true,
                 Relevance::Worktree => {
                     if self.paths.contains(&path) {
@@ -384,44 +392,46 @@ impl Batch {
             }
             None => HashSet::new(),
         };
-        watch_new_directories(&self.paths, &ignored, state).await;
+        state.watch_new_directories(&self.paths, &ignored).await;
         if self.wake || self.paths.iter().any(|path| !ignored.contains(path)) {
             send(&state.changes, Ok(()));
         }
     }
 }
 
-async fn watch_new_directories(
-    paths: &HashSet<PathBuf>,
-    ignored: &HashSet<PathBuf>,
-    state: &mut WatchState,
-) {
-    for path in paths {
-        if ignored.contains(path) || state.watched.contains(path) {
-            continue;
-        }
-        let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
-            continue;
-        };
-        if !metadata.is_dir() {
-            continue;
-        }
-        let cancel = CancellationToken::new();
-        let specs = match checkout_paths(path, &cancel).await {
-            Ok(specs) => specs,
-            Err(error) => {
-                tracing::debug!(%error, path = %path.display(), "failed to scan new directory");
+impl WatchState {
+    async fn watch_new_directories(
+        &mut self,
+        paths: &HashSet<PathBuf>,
+        ignored: &HashSet<PathBuf>,
+    ) {
+        for path in paths {
+            if ignored.contains(path) || self.watched.contains(path) {
                 continue;
             }
-        };
-        for spec in specs {
-            if state.watched.contains(&spec.path) {
+            let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
+                continue;
+            };
+            if !metadata.is_dir() {
                 continue;
             }
-            if let Err(error) = state.watcher.watch(&spec.path, spec.mode) {
-                tracing::debug!(%error, path = %spec.path.display(), "failed to watch new directory");
-            } else {
-                state.watched.insert(spec.path);
+            let cancel = CancellationToken::new();
+            let specs = match checkout_paths(path, &cancel).await {
+                Ok(specs) => specs,
+                Err(error) => {
+                    tracing::debug!(%error, path = %path.display(), "failed to scan new directory");
+                    continue;
+                }
+            };
+            for spec in specs {
+                if self.watched.contains(&spec.path) {
+                    continue;
+                }
+                if let Err(error) = self.watcher.watch(&spec.path, spec.mode) {
+                    tracing::debug!(%error, path = %spec.path.display(), "failed to watch new directory");
+                } else {
+                    self.watched.insert(spec.path);
+                }
             }
         }
     }
