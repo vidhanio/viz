@@ -93,6 +93,7 @@
           # `crates/xtask/src/main.rs`; the strict pass itself is delegated to
           # xtask so the lint set has one source of truth.
           ratchetedCrates = [
+            "viz"
             "viz-acp"
             "viz-client"
             "viz-config"
@@ -106,6 +107,11 @@
             "viz-tui"
             "xtask"
           ];
+          workspaceCrates = lib.mapAttrsToList (
+            dir: _: (lib.importTOML ./crates/${dir}/Cargo.toml).package.name
+          ) (lib.filterAttrs (_: type: type == "directory") (builtins.readDir ./crates));
+          # Crates outside the ratchet get only the default lints.
+          unratchetedCrates = lib.subtractLists ratchetedCrates workspaceCrates;
           commonArgs = {
             inherit src;
             strictDeps = true;
@@ -219,28 +225,35 @@
           };
 
           checks = {
-            clippy = craneLib.cargoClippy (
+            clippy = craneLib.mkCargoDerivation (
               workspaceArgs
               // {
                 cargoArtifacts = workspaceArtifacts;
+                pnameSuffix = "-clippy";
                 # Match `cargo xtask verify`: debug assertions enable the
                 # desktop scene fixtures that `--all-targets` compiles.
                 CARGO_PROFILE = "dev";
-                cargoClippyExtraArgs =
-                  "--all-targets --no-deps "
-                  + lib.concatMapStringsSep " " (name: "--exclude ${name}") ratchetedCrates
-                  + " -- --deny warnings";
-                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.sqlx-cli ];
+                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
+                  craneLib.clippy
+                  pkgs.sqlx-cli
+                ];
                 preBuild = ''
                   export DATABASE_URL="sqlite:$TMPDIR/sqlx-build.sqlite3"
                   rm -f "$TMPDIR/sqlx-build.sqlite3"*
                   sqlx database create
                   sqlx migrate run --source crates/viz-server/migrations
                 '';
-                # The default pass excluded every ratcheted crate above; run
-                # the strict pass with the same package list and lint set as
-                # `cargo xtask verify`.
-                postBuild = "cargo xtask verify --strict-clippy-only";
+                # Like `cargo xtask verify`: the default lints for crates outside
+                # the ratchet, skipped when there are none, then the strict pass
+                # with xtask's package list and lint set.
+                buildPhaseCargoCommand = lib.concatLines (
+                  lib.optional (unratchetedCrates != [ ]) (
+                    "cargoWithProfile clippy --locked --all-targets --no-deps "
+                    + lib.concatMapStringsSep " " (name: "--package ${name}") unratchetedCrates
+                    + " -- --deny warnings"
+                  )
+                  ++ [ "cargo xtask verify --strict-clippy-only" ]
+                );
               }
             );
           };

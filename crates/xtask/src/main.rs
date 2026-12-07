@@ -6,12 +6,13 @@ use std::{
     process::{Command, ExitCode},
 };
 
-/// Crates that must always pass the full strict Clippy ratchet.
+/// Crates that must always pass the full strict Clippy ratchet. Workspace
+/// crates missing from it get only the default lints.
 ///
-/// Once the remaining workspace crate (`viz`) finishes simplification,
-/// promote these lints directly into `[workspace.lints]` and delete the
-/// per-crate ratchet list.
+/// Every workspace crate is listed: promoting these lints into
+/// `[workspace.lints]` deletes this list and the default pass together.
 const RATCHETED_CRATES: &[&str] = &[
+    "viz",
     "viz-acp",
     "viz-client",
     "viz-config",
@@ -157,26 +158,58 @@ impl Workspace {
         ExitCode::SUCCESS
     }
 
+    /// Lints the workspace crates the strict pass skips with the default
+    /// lints, and passes when there are none.
     fn run_workspace_clippy(&self, strict_packages: &[String], extra_env: &[(&str, &str)]) -> bool {
-        let mut command = vec![
-            "clippy".to_owned(),
-            "--workspace".to_owned(),
-            "--all-targets".to_owned(),
-            "--no-deps".to_owned(),
-        ];
-        let mut excluded = RATCHETED_CRATES.to_vec();
-        for package in strict_packages {
-            if !excluded.contains(&package.as_str()) {
-                excluded.push(package);
+        let packages = match self.unratcheted_packages(strict_packages) {
+            Ok(packages) => packages,
+            Err(error) => {
+                eprintln!("FAILED: workspace clippy: {error}");
+                return false;
             }
+        };
+        if packages.is_empty() {
+            eprintln!("==> workspace clippy: skipped, every workspace crate is ratcheted");
+            return true;
         }
-        for package in excluded {
-            command.push("--exclude".to_owned());
-            command.push(package.to_owned());
+        let mut command = vec!["clippy", "--all-targets", "--no-deps"];
+        for package in &packages {
+            command.extend(["-p", package.as_str()]);
         }
-        command.extend(["--".to_owned(), "-D".to_owned(), "warnings".to_owned()]);
-        let refs: Vec<&str> = command.iter().map(String::as_str).collect();
-        self.run_step("workspace clippy", "cargo", &refs, extra_env)
+        command.extend(["--", "-D", "warnings"]);
+        self.run_step("workspace clippy", "cargo", &command, extra_env)
+    }
+
+    /// Workspace crates in neither the ratchet nor `strict_packages`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `cargo tree` cannot list the workspace.
+    fn unratcheted_packages(&self, strict_packages: &[String]) -> Result<Vec<String>, String> {
+        let output = Command::new("cargo")
+            .current_dir(&self.root)
+            .args(["tree", "--workspace", "--depth", "0", "--prefix", "none"])
+            .args(["--format", "{p}"])
+            .output()
+            .map_err(|error| format!("could not run `cargo tree`: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`cargo tree` exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let members = String::from_utf8(output.stdout)
+            .map_err(|error| format!("`cargo tree` printed invalid UTF-8: {error}"))?;
+        // Each member prints as `name version (path)`, separated by blank
+        // lines.
+        Ok(members
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|name| !RATCHETED_CRATES.contains(name))
+            .filter(|name| !strict_packages.iter().any(|strict| strict == name))
+            .map(str::to_owned)
+            .collect())
     }
 
     fn run_unused_deps(&self, extra_env: &[(&str, &str)]) -> bool {

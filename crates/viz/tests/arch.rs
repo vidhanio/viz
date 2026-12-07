@@ -39,9 +39,8 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Checks crate dependency boundaries declared in `AGENTS.md`.
-#[test]
-fn crate_dependency_dag_matches_architecture() {
+/// Each workspace crate's normal dependencies on other workspace crates.
+fn internal_dependencies() -> BTreeMap<String, BTreeSet<String>> {
     let root = workspace_root();
     let output = Command::new("cargo")
         .current_dir(&root)
@@ -75,7 +74,13 @@ fn crate_dependency_dag_matches_architecture() {
             .collect();
         internal_deps.insert(name, deps);
     }
+    internal_deps
+}
 
+/// Checks crate dependency boundaries declared in `AGENTS.md`.
+#[test]
+fn crate_dependency_dag_matches_architecture() {
+    let internal_deps = internal_dependencies();
     let rules: &[(&str, &[&str])] = &[
         // Leaf crates must not depend on any other workspace crate.
         ("viz-protocol", &[]),
@@ -92,7 +97,7 @@ fn crate_dependency_dag_matches_architecture() {
         let Some(actual) = internal_deps.get(*crate_name) else {
             continue;
         };
-        let allowed_set: BTreeSet<String> = allowed.iter().map(|s| (*s).to_owned()).collect();
+        let allowed_set: BTreeSet<String> = allowed.iter().map(|name| (*name).to_owned()).collect();
         let forbidden: Vec<&String> = actual.difference(&allowed_set).collect();
         assert!(
             forbidden.is_empty(),

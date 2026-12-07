@@ -1,4 +1,9 @@
 //! Exercise the real server and client across the ACP process boundary.
+#![expect(
+    clippy::too_many_lines,
+    reason = "each test is one end-to-end workflow whose steps read in order; \
+              splitting a scenario across helpers hides the sequence it proves"
+)]
 
 use std::{
     collections::BTreeMap,
@@ -37,7 +42,6 @@ use viz_client::{
     },
 };
 
-/// An isolated viz daemon whose state survives restarts within one test.
 /// `viz` exit statuses the tests branch on, as `viz --help` lists them.
 const EXIT_CANCELLED: i32 = 4;
 const EXIT_QUESTION: i32 = 6;
@@ -46,6 +50,7 @@ const EXIT_NOT_FOUND: i32 = 8;
 const EXIT_CONFLICT: i32 = 10;
 const EXIT_PARTIAL: i32 = 11;
 
+/// An isolated viz daemon whose state survives restarts within one test.
 struct Daemon {
     root: tempfile::TempDir,
     config: PathBuf,
@@ -92,11 +97,11 @@ impl Daemon {
             toml_string(&state)?,
             toml_string(root.path())?,
         );
-        let _ = write!(
+        write!(
             contents,
             "[server.harnesses.echo]\ncommand = \"python3\"\nargs = [ {} ]\n{harness_extra}",
             toml_string(&fixture)?,
-        );
+        )?;
         if broken {
             contents.push_str(
                 "[server.harnesses.missing]\ncommand = \"/nonexistent/viz-missing-harness\"\n",
@@ -108,7 +113,7 @@ impl Daemon {
                  if [ -e \"$2\" ]; then exec python3 \"$3\"; fi\n\
                  if [ -e \"$4\" ]; then sleep 5; fi\nexit 1\n",
             )?;
-            let _ = write!(
+            write!(
                 contents,
                 "[server.harnesses.broken]\ncommand = \"sh\"\nargs = [ {}, {}, {}, {}, {} ]\n",
                 toml_string(&script)?,
@@ -116,7 +121,7 @@ impl Daemon {
                 toml_string(&root.path().join("fixed"))?,
                 toml_string(&fixture)?,
                 toml_string(&root.path().join("stall"))?,
-            );
+            )?;
         }
         fs::write(&config, contents)?;
         Ok(Self {
@@ -256,7 +261,7 @@ impl TestClient {
     async fn hydrate_thread_state(
         &self,
         thread: ThreadId,
-        state: &mut viz_client::protocol::ThreadState,
+        state: &mut ThreadState,
     ) -> viz_client::Result<()> {
         state
             .hydrate_thread_state(&self.connection.client, thread)
@@ -266,7 +271,9 @@ impl TestClient {
     async fn start_session(&mut self, selected: Option<ThreadId>) -> Result<()> {
         let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
         let handle = SessionHandle::start(Ok(self.endpoint.clone()), selected, move |event| {
-            let _ = events.send(event);
+            if events.send(event).is_err() {
+                eprintln!("a session event arrived after the test stopped reading");
+            }
         });
         self.session = Some(TestSession {
             handle,
@@ -343,7 +350,11 @@ impl TestClient {
                 } if changed == thread && has_tool_title(&entries, title) => return Ok(()),
                 SessionEvent::Disconnected { error, .. } => return Err(error.into()),
                 SessionEvent::Fatal(detail) => bail!("the test session failed: {detail}"),
-                _ => {}
+                SessionEvent::Endpoint(_)
+                | SessionEvent::Connected { .. }
+                | SessionEvent::Change { .. }
+                | SessionEvent::WatchThreadFailed { .. }
+                | SessionEvent::WatchGitFailed { .. } => {}
             }
         }
     }
@@ -366,7 +377,11 @@ impl TestClient {
                     return Ok(());
                 }
                 SessionEvent::Fatal(detail) => bail!("the test session failed: {detail}"),
-                _ => {}
+                SessionEvent::Endpoint(_)
+                | SessionEvent::Connected { .. }
+                | SessionEvent::Change { .. }
+                | SessionEvent::WatchThreadFailed { .. }
+                | SessionEvent::WatchGitFailed { .. } => {}
             }
         }
     }
@@ -420,7 +435,11 @@ impl TestClient {
                 } if failed == thread => return Err(error.into()),
                 SessionEvent::Disconnected { error, .. } => return Err(error.into()),
                 SessionEvent::Fatal(detail) => bail!("the test session failed: {detail}"),
-                _ => {}
+                SessionEvent::Endpoint(_)
+                | SessionEvent::Connected { .. }
+                | SessionEvent::Change { .. }
+                | SessionEvent::WatchThreadFailed { .. }
+                | SessionEvent::WatchGitFailed { .. } => {}
             }
         }
     }
@@ -489,7 +508,10 @@ impl TestSession {
             match self.next_event().await? {
                 SessionEvent::Change { change, .. } => return Some(change),
                 SessionEvent::Disconnected { .. } | SessionEvent::Fatal(_) => return None,
-                _ => {}
+                SessionEvent::Endpoint(_)
+                | SessionEvent::Connected { .. }
+                | SessionEvent::WatchThreadFailed { .. }
+                | SessionEvent::WatchGitFailed { .. } => {}
             }
         }
     }
@@ -518,7 +540,9 @@ impl SlowSession {
         let callback_delayed = Arc::clone(&delayed);
         let handle = SessionHandle::start(Ok(endpoint.clone()), selected, move |event| {
             let connected = matches!(&event, SessionEvent::Connected { .. });
-            let _ = events.send(event);
+            if events.send(event).is_err() {
+                eprintln!("a session event arrived after the test stopped reading");
+            }
             if connected && !callback_delayed.swap(true, Ordering::SeqCst) {
                 while !callback_gate.load(Ordering::Acquire) {
                     std::thread::yield_now();
@@ -866,7 +890,7 @@ fn attempt_count(daemon: &Daemon, prompt: &str) -> Result<u64> {
 async fn wait_failed(
     client: &TestClient,
     thread: ThreadId,
-    run: viz_client::protocol::RunId,
+    run: RunId,
 ) -> Result<(viz_client::protocol::Run, RunEnd)> {
     let outcome = client
         .request(&WaitThread {
@@ -899,7 +923,12 @@ async fn latest_run_end(client: &TestClient, thread: ThreadId) -> Result<RunEnd>
         .into_iter()
         .filter_map(|entry| match entry.data {
             EntryData::Run(end) => Some(end),
-            _ => None,
+            EntryData::Prompt { .. }
+            | EntryData::Transcript(_)
+            | EntryData::ToolUpdate { .. }
+            | EntryData::Continued
+            | EntryData::Resumed
+            | EntryData::TaskResult { .. } => None,
         })
         .next_back()
         .context("the thread has no run end entry")
@@ -1287,7 +1316,7 @@ async fn reconcile_gc_sweeps_old_unreferenced_blobs_and_keeps_referenced_ones() 
 
         // Age both committed blobs and a disk-only orphan past the 1h GC
         // window.
-        let two_hours_ago = std::time::SystemTime::now() - Duration::from_hours(2);
+        let two_hours_ago = SystemTime::now() - Duration::from_hours(2);
         fs::create_dir_all(&disk_only_dir)?;
         fs::write(&disk_only_path, b"disk only orphan")?;
         for path in [&kept_path, &orphan_path, &disk_only_path] {
@@ -1362,9 +1391,12 @@ async fn pills_reach_the_harness_by_name(client: &TestClient, thread: ThreadId) 
     use viz_client::draft::{DraftData, DraftPill, PillRef, encode};
 
     let text = "check @main.rs with $review";
-    let pill = |label: &str, target| DraftPill {
-        range: text.find(label).expect("label in text")..text.find(label).unwrap() + label.len(),
-        reference: PillRef::new(target),
+    let pill = |label: &str, target| {
+        let start = text.find(label).expect("label in text");
+        DraftPill {
+            range: start..start + label.len(),
+            reference: PillRef::new(target),
+        }
     };
     let prompt = encode(&DraftData {
         text: text.into(),
@@ -1831,7 +1863,12 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
                 && child.parent_environment.as_deref() == Some("smoke")
         }));
 
-        verify_remote_follow_ups(&origin, &client, &peer_client, parent, id, run).await?;
+        let delivered = DeliveredChild {
+            parent,
+            id,
+            first_run: run,
+        };
+        verify_remote_follow_ups(&origin, &client, &peer_client, delivered).await?;
         stop(&mut owner).await?;
         Ok::<_, anyhow::Error>(())
     })
@@ -1840,14 +1877,24 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
     stop(&mut server).await
 }
 
+/// A remote child whose first delegated run completed.
+struct DeliveredChild {
+    parent: ThreadId,
+    id: ThreadId,
+    first_run: RunId,
+}
+
 async fn verify_remote_follow_ups(
     origin: &Daemon,
     client: &TestClient,
     peer_client: &TestClient,
-    parent: ThreadId,
-    id: ThreadId,
-    first_run: RunId,
+    delivered: DeliveredChild,
 ) -> Result<()> {
+    let DeliveredChild {
+        parent,
+        id,
+        first_run,
+    } = delivered;
     let delegate = |text: &str, key: &str, attachments| -> Result<DelegateThread> {
         Ok(DelegateThread {
             parent,
@@ -2292,12 +2339,12 @@ async fn a_thread_wait_reports_questions_and_timeouts() -> Result<()> {
         let release = daemon.root.path().join("release");
         let hold = format!("hold {}", release.display());
         daemon.cli(&["thread", "send", &thread, &hold]).await?;
-        let (code, held) = daemon
+        let (code, waited) = daemon
             .cli_json(&["thread", "wait", "--json", "--timeout", "1", &thread])
             .await?;
         ensure!(
-            code == Some(EXIT_TIMED_OUT) && held["outcome"] == "timed_out",
-            "the wait did not time out: {held}"
+            code == Some(EXIT_TIMED_OUT) && waited["outcome"] == "timed_out",
+            "the wait did not time out: {waited}"
         );
         fs::write(&release, "")?;
         ensure!(
@@ -2339,18 +2386,15 @@ async fn drafts_change_only_at_the_revision_read() -> Result<()> {
             "a draft was overwritten: {conflict}"
         );
         let (_, saved) = draft("set", &["--revision", &first, "second"]).await?;
-        let second = saved["revision"]
-            .as_u64()
-            .context("no revision")?
-            .to_string();
+        let second = saved["revision"].as_u64().context("no revision")?;
         let (_, read) = draft("read", &[]).await?;
-        ensure!(read["revision"].to_string() == second, "{read}");
+        ensure!(read["revision"].as_u64() == Some(second), "{read}");
         let (code, _) = draft("clear", &["--revision", &first]).await?;
         ensure!(
             code == Some(EXIT_CONFLICT),
             "a stale revision discarded the draft"
         );
-        draft("clear", &["--revision", &second]).await?;
+        draft("clear", &["--revision", &second.to_string()]).await?;
         let (_, gone) = draft("read", &[]).await?;
         ensure!(gone.is_null(), "the draft survived: {gone}");
         Ok(())
@@ -2631,10 +2675,7 @@ async fn a_cancelled_delivery_is_never_accepted() -> Result<()> {
     result.context("delivery fence test timed out")?
 }
 
-async fn wait_pending_state(
-    client: &mut TestClient,
-    thread: ThreadId,
-) -> Result<viz_client::protocol::ThreadState> {
+async fn wait_pending_state(client: &mut TestClient, thread: ThreadId) -> Result<ThreadState> {
     loop {
         let change = client.recv().await.context("thread watch closed")?;
         if let Change::Thread {
@@ -2978,9 +3019,19 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
                         .terminals
                         .first()
                         .map(|terminal| terminal.output.clone()),
-                    _ => None,
+                    Body::Text(_)
+                    | Body::Thought(_)
+                    | Body::Media(_)
+                    | Body::Tool(_)
+                    | Body::Plan(_)
+                    | Body::Compaction(_) => None,
                 },
-                _ => None,
+                EntryData::Prompt { .. }
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Run(_)
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. } => None,
             });
             if output
                 .as_deref()
@@ -3046,7 +3097,12 @@ async fn importing_a_saved_session_records_its_turns() -> Result<()> {
             .iter()
             .filter_map(|entry| match &entry.data {
                 EntryData::Run(end) => end.answer.as_deref(),
-                _ => None,
+                EntryData::Prompt { .. }
+                | EntryData::Transcript(_)
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. } => None,
             })
             .collect();
         ensure!(
@@ -3817,7 +3873,12 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
             .iter()
             .find_map(|entry| match &entry.data {
                 EntryData::Run(end) => Some(end),
-                _ => None,
+                EntryData::Prompt { .. }
+                | EntryData::Transcript(_)
+                | EntryData::ToolUpdate { .. }
+                | EntryData::Continued
+                | EntryData::Resumed
+                | EntryData::TaskResult { .. } => None,
             })
             .context("the stopped run has no end entry")?;
         ensure!(
@@ -3842,11 +3903,7 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
     result.context("late-response stop test timed out")?
 }
 
-async fn send(
-    client: &TestClient,
-    thread: ThreadId,
-    prompt: &str,
-) -> Result<viz_client::protocol::RunId> {
+async fn send(client: &TestClient, thread: ThreadId, prompt: &str) -> Result<RunId> {
     Ok(client
         .request(&SendInput {
             thread,
@@ -3857,11 +3914,7 @@ async fn send(
         .run)
 }
 
-async fn wait_answer(
-    client: &TestClient,
-    thread: ThreadId,
-    run: viz_client::protocol::RunId,
-) -> Result<String> {
+async fn wait_answer(client: &TestClient, thread: ThreadId, run: RunId) -> Result<String> {
     let outcome = client
         .request(&WaitThread {
             thread,
@@ -4195,11 +4248,11 @@ async fn daemon_restart_restores_selection() -> Result<()> {
 async fn a_client_starts_the_server() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut config = fs::read_to_string(&daemon.config)?;
-    let _ = write!(
+    write!(
         config,
         "[client.server]\nsocket = {}\n",
         toml_string(&daemon.socket)?
-    );
+    )?;
     fs::write(&daemon.config, config)?;
     let output = Command::new(env!("CARGO_BIN_EXE_viz"))
         .arg("--config")
@@ -4368,7 +4421,14 @@ async fn restore_prompt(
         } => {
             ensure!(answer == "echo: smoke", "unexpected ACP answer: {answer:?}");
         }
-        other => bail!("echo ACP run did not complete with an answer: {other:?}"),
+        other @ (RunState::Queued
+        | RunState::Running
+        | RunState::Completed { .. }
+        | RunState::Failed { .. }
+        | RunState::Cancelled
+        | RunState::Interrupted { .. }) => {
+            bail!("echo ACP run did not complete with an answer: {other:?}")
+        }
     }
     Ok(client)
 }
@@ -4572,9 +4632,31 @@ fn has_tool_title(entries: &[Entry], title: &str) -> bool {
     })
 }
 
+/// Waits for a deleted thread's watch to reset. A state refresh, live delta,
+/// or watermark may arrive before the deletion commits; only the reset
+/// releases the subscription slot.
+async fn deletion_reset(
+    connection: &mut viz_client::Connection,
+    stream: WatchGeneration,
+) -> Result<()> {
+    loop {
+        let notification = connection
+            .notifications
+            .recv()
+            .await
+            .context("socket closed before the deletion reset")?;
+        if let viz_client::protocol::Notification::ThreadDelta(delta) = notification
+            && delta.stream == stream
+            && matches!(delta.change, ThreadChange::Reset)
+        {
+            return Ok(());
+        }
+    }
+}
+
 #[tokio::test]
 async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()> {
-    use viz_client::protocol::{Notification, ThreadChange, Watch, WatchGeneration};
+    use viz_client::protocol::Watch;
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -4607,20 +4689,7 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
                     remove_worktree: false,
                 })
                 .await?;
-            loop {
-                match connection.notifications.recv().await {
-                    Some(Notification::ThreadDelta(delta)) if delta.stream == stream => {
-                        // A state refresh, live delta, or watermark may arrive
-                        // before the deletion is journaled; only the reset
-                        // releases the subscription slot.
-                        if matches!(delta.change, ThreadChange::Reset) {
-                            break;
-                        }
-                    }
-                    Some(_) => {}
-                    None => bail!("socket closed before the deletion reset"),
-                }
-            }
+            deletion_reset(&mut connection, stream).await?;
         }
         Ok::<_, anyhow::Error>(())
     })
@@ -4692,17 +4761,23 @@ impl Editor {
         self.act(action).await
     }
 
+    /// Applies the next workspace change, and does what it asks of the
+    /// editor.
+    async fn follow(&mut self) -> Result<()> {
+        loop {
+            let change = self.driver.recv().await.context("socket closed")?;
+            if let Change::Workspace { seq, changes } = change {
+                self.directory.apply_batch(seq, changes);
+                let action = self.sync.directory(&self.directory, &self.prompt);
+                return self.act(action).await;
+            }
+        }
+    }
+
     /// Follows the directory until the editor shows `text`.
     async fn shows(&mut self, text: &str) -> Result<()> {
         while self.prompt.text != text {
-            match self.driver.recv().await.context("socket closed")? {
-                Change::Workspace { seq, changes } => {
-                    self.directory.apply_batch(seq, changes);
-                }
-                _ => continue,
-            }
-            let action = self.sync.directory(&self.directory, &self.prompt);
-            self.act(action).await?;
+            self.follow().await?;
         }
         Ok(())
     }
@@ -4732,14 +4807,9 @@ async fn two_editors_follow_one_draft() -> Result<()> {
         tui.prompt = Prompt::new("typed, not yet saved");
         desktop.type_and_save("saved elsewhere meanwhile").await?;
         let revision = loop {
-            let incoming = tui.driver.recv().await.context("socket closed")?;
-            if let Change::Workspace { seq, changes } = incoming {
-                tui.directory.apply_batch(seq, changes);
-                let action = tui.sync.directory(&tui.directory, &tui.prompt);
-                tui.act(action).await?;
-                if let Some(summary) = tui.directory.draft_summary(id) {
-                    break summary.revision;
-                }
+            tui.follow().await?;
+            if let Some(summary) = tui.directory.draft_summary(id) {
+                break summary.revision;
             }
         };
         ensure!(revision == 3 && tui.prompt.text == "typed, not yet saved");
