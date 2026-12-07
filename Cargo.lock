@@ -6259,6 +6259,7 @@ version = "0.1.0"
 dependencies = [
  "fontique 0.14.0",
  "lucide-static-svg",
+ "proptest",
  "rune",
  "rune-kit",
  "serde",

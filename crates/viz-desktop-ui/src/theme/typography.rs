@@ -6,7 +6,7 @@ use rune_kit::{
     syntax::{Syntax, SyntaxTheme},
 };
 
-use super::palette::legible;
+use super::{palette::legible, scheme::Scheme};
 
 /// Complete 14-slot typography scale.
 pub(super) struct Typography {
@@ -26,56 +26,59 @@ pub(super) struct Typography {
     pub(super) mono_micro: TextStyle,
 }
 
-/// Builds the syntax highlighting palette from base16 accents, verifying
-/// `>= 4.5:1` contrast against code surfaces and diff word-change washes.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper bundling scheme palette roles for syntax highlighting"
-)]
-pub(super) fn build_syntax(
-    k: &Kit,
-    b: &[Color; 16],
-    surfaces: &[Color],
-    dark: bool,
-    text: Color,
-    muted: Color,
-    faint: Color,
-    success: Color,
-    danger: Color,
-) -> SyntaxTheme {
-    let code = |ink: Color| legible(ink, surfaces, dark, 4.5);
-    let blue = code(b[0xD]);
-    let orange = code(b[0x9]);
-    let neutral = code(text);
-    let punctuation = code(muted);
-    [
-        (Syntax::Keyword, code(b[0xE])),
-        (Syntax::String, code(b[0xB])),
-        (Syntax::Number, orange),
-        (Syntax::Comment, code(faint)),
-        (Syntax::Type, code(b[0xA])),
-        (Syntax::Function, blue),
-        (Syntax::Property, code(b[0x8])),
-        (Syntax::Punctuation, punctuation),
-        (Syntax::Inserted, code(success)),
-        (Syntax::Deleted, code(danger)),
-        (Syntax::Parameter, neutral),
-        (Syntax::Heading, blue),
-        (Syntax::Link, blue),
-        (Syntax::Operator, punctuation),
-        (Syntax::Regex, code(b[0xC])),
-        (Syntax::Attribute, orange),
-        (Syntax::Variable, neutral),
-    ]
-    .into_iter()
-    .fold(SyntaxTheme::from_kit(k), |theme, (kind, c)| {
-        theme.with(kind, c)
-    })
+/// Theme inks that syntax highlighting has to stay legible against.
+pub(super) struct SyntaxInks {
+    pub(super) text: Color,
+    pub(super) muted: Color,
+    pub(super) faint: Color,
+    pub(super) success: Color,
+    pub(super) danger: Color,
 }
 
 impl Typography {
-    /// Populates `k.ty` and returns all [`Typography`] slots.
-    pub(super) fn new(k: &mut Kit) -> Self {
+    /// Builds the syntax highlighting palette from `scheme`'s accents,
+    /// verifying `>= 4.5:1` contrast against code surfaces and diff word-change
+    /// washes.
+    pub(super) fn syntax(
+        kit: &Kit,
+        scheme: &Scheme,
+        surfaces: &[Color],
+        dark: bool,
+        inks: &SyntaxInks,
+    ) -> SyntaxTheme {
+        let base = scheme.base;
+        let code = |ink: Color| legible(ink, surfaces, dark, 4.5);
+        let blue = code(base[0xD]);
+        let orange = code(base[0x9]);
+        let neutral = code(inks.text);
+        let punctuation = code(inks.muted);
+        [
+            (Syntax::Keyword, code(base[0xE])),
+            (Syntax::String, code(base[0xB])),
+            (Syntax::Number, orange),
+            (Syntax::Comment, code(inks.faint)),
+            (Syntax::Type, code(base[0xA])),
+            (Syntax::Function, blue),
+            (Syntax::Property, code(base[0x8])),
+            (Syntax::Punctuation, punctuation),
+            (Syntax::Inserted, code(inks.success)),
+            (Syntax::Deleted, code(inks.danger)),
+            (Syntax::Parameter, neutral),
+            (Syntax::Heading, blue),
+            (Syntax::Link, blue),
+            (Syntax::Operator, punctuation),
+            (Syntax::Regex, code(base[0xC])),
+            (Syntax::Attribute, orange),
+            (Syntax::Variable, neutral),
+        ]
+        .into_iter()
+        .fold(SyntaxTheme::from_kit(kit), |theme, (kind, color)| {
+            theme.with(kind, color)
+        })
+    }
+
+    /// Populates `kit.ty` and returns all [`Typography`] slots.
+    pub(super) fn new(kit: &mut Kit) -> Self {
         let medium = |style: TextStyle| TextStyle {
             weight: 520.0,
             ..style
@@ -103,14 +106,14 @@ impl Typography {
             weight: 500.0,
             ..micro
         };
-        k.ty.ui = ui;
-        k.ty.ui_medium = ui_medium;
-        k.ty.ui_compact = ui.lh(small.line_height);
-        k.ty.small = small;
-        k.ty.small_medium = small_medium;
-        k.ty.body = body;
-        k.ty.body_medium = medium(body);
-        k.ty.mono = mono;
+        kit.ty.ui = ui;
+        kit.ty.ui_medium = ui_medium;
+        kit.ty.ui_compact = ui.lh(small.line_height);
+        kit.ty.small = small;
+        kit.ty.small_medium = small_medium;
+        kit.ty.body = body;
+        kit.ty.body_medium = medium(body);
+        kit.ty.mono = mono;
 
         Self {
             hero: TextStyle::new(30.0, 400.0).lh(36.0).tracking(-0.75),
