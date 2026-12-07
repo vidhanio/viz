@@ -646,7 +646,7 @@ impl Workspace {
         let _ = self.journal.updates.send(Change::Harnesses);
     }
 
-    pub(super) fn relist(&self, thread: ThreadId) {
+    pub(crate) fn relist(&self, thread: ThreadId) {
         self.changed(Some(thread));
     }
 

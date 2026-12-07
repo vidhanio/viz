@@ -733,7 +733,7 @@ fn setup_failure(error: &Error) -> SetupFailure {
 }
 
 impl Workspace {
-    pub(super) async fn harness_sessions(
+    pub(crate) async fn harness_sessions(
         self: &Arc<Self>,
         input: ListHarnessSessions,
     ) -> Result<HarnessSessions, Error> {
@@ -783,7 +783,7 @@ impl Workspace {
     }
 
     /// Imports a session, or returns the thread already bound to it.
-    pub(super) async fn import(self: &Arc<Self>, input: ImportSession) -> Result<Launched, Error> {
+    pub(crate) async fn import(self: &Arc<Self>, input: ImportSession) -> Result<Launched, Error> {
         let (harness, config) = self.harness(Some(&input.harness))?;
         let harness_name = harness.to_owned();
         let session_id = input.session.clone();

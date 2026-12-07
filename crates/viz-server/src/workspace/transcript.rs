@@ -796,7 +796,7 @@ fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
     preview(entry, stored_bytes)
 }
 
-pub(in crate::workspace) async fn search(
+pub(crate) async fn search(
     db: &mut SqliteConnection,
     query: &str,
     limit: usize,

@@ -31,7 +31,7 @@ fn refresh_due(now: i64, checked_at: Option<i64>, failed_at: Option<i64>) -> boo
 impl Workspace {
     /// Every configured harness's stored catalogue. Starts refreshes for the
     /// stale.
-    pub(super) async fn list_harnesses(self: &Arc<Self>) -> Result<Vec<Harness>, Error> {
+    pub(crate) async fn list_harnesses(self: &Arc<Self>) -> Result<Vec<Harness>, Error> {
         let mut harnesses = self
             .stored_harnesses(self.harnesses.keys().map(String::as_str).collect())
             .await?;
@@ -186,7 +186,7 @@ impl Workspace {
     /// The entry is read after the catalogue write, so it is the same
     /// authoritative snapshot the next list returns; a learned profile is also
     /// announced, so every client relists.
-    pub(super) async fn probe_model(
+    pub(crate) async fn probe_model(
         self: &Arc<Self>,
         name: &str,
         model: &str,

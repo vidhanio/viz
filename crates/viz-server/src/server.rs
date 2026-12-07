@@ -1,11 +1,10 @@
 //! The Unix-socket server: hello handshake, local sessions, and peer proxying.
 
-mod socket;
+pub(crate) mod socket;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use serde::Serialize;
-use serde_json::value::RawValue;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
@@ -13,9 +12,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AttachmentContent, Base64Bytes, EntryContent, FileBytes, HELLO, Hello, HelloError,
-    HelloRequest, HostId, ListEnvironments, Method, PROTOCOL_VERSION, PeerHello, ReadAttachment,
-    ReadEntry, ReadFileBytes, ReadRequestBody, RequestBody, StageBlob, limits,
+    HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello, ReadRequestBody,
+    RequestBody, limits,
     rpc::{ErrorCode, Id, IncomingRequest, RpcError},
 };
 use viz_rpc::PeerIdentity;
@@ -26,8 +24,8 @@ use crate::{
     delegations::Delegations,
     environments::Peers,
     error::{Error, RequestError},
-    rpc::{self, CallCtx, Handler, Principal, handlers},
-    wire::{encode, encode_reply, raw_params, rpc_error},
+    rpc::{self, CallCtx, Principal, bounded, whole},
+    wire::{encode_reply, raw_params, rpc_error},
     workspace::Workspace,
 };
 
@@ -58,14 +56,14 @@ impl<T> From<mpsc::error::SendError<T>> for SessionError {
 }
 
 pub(crate) struct Server {
-    workspace: Arc<Workspace>,
-    peers: Arc<Peers>,
-    delegations: Arc<Delegations>,
-    environment: String,
-    host: HostId,
+    pub(crate) workspace: Arc<Workspace>,
+    pub(crate) peers: Arc<Peers>,
+    pub(crate) delegations: Arc<Delegations>,
+    pub(crate) environment: String,
+    pub(crate) host: HostId,
     /// Bounds memory held by concurrent whole-value transfers.
-    bulk: Arc<Semaphore>,
-    stop: CancellationToken,
+    pub(crate) bulk: Arc<Semaphore>,
+    pub(crate) stop: CancellationToken,
 }
 
 impl Server {
@@ -287,7 +285,7 @@ impl Server {
         }
     }
 
-    async fn read_request_body(
+    pub(crate) async fn read_request_body(
         &self,
         thread: viz_protocol::ThreadId,
         request: viz_protocol::HarnessRequestId,
@@ -461,122 +459,3 @@ fn parse_request(data: &[u8]) -> std::result::Result<IncomingRequest<'_>, Reques
     }
     Ok(request)
 }
-
-handlers! {
-    Server {
-        ListEnvironments, sync |server, _| {
-            Ok(viz_protocol::EnvironmentList { environments: server.peers.list() })
-        }
-        ReadAttachment, |server, _ctx, ReadAttachment { thread, attachment, variant, max_bytes }| {
-            let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
-            let (bytes, total, mime) = server
-                .workspace
-                .read_attachment(thread, &attachment, variant, limit)
-                .await?;
-            whole("attachment", total, limit)?;
-            Ok(AttachmentContent { mime, data: Base64Bytes(bytes) })
-        }
-        ReadFileBytes, |server, _ctx, ReadFileBytes { root, path, variant, max_bytes }| {
-            let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
-            let (bytes, total, mime) = server
-                .workspace
-                .read_file(root, &path, variant, limit)
-                .await?;
-            whole("file", total, limit)?;
-            Ok(FileBytes { mime, data: Base64Bytes(bytes) })
-        }
-        ReadEntry, |server, _ctx, ReadEntry { thread, entry, max_bytes }| {
-            let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, max_bytes);
-            let (bytes, total, revision) = server
-                .workspace
-                .read_entry(thread, entry, limit)
-                .await?;
-            whole("entry", total, limit)?;
-            Ok(EntryContent { revision, data: Base64Bytes(bytes) })
-        }
-        ReadRequestBody, |server, _ctx, ReadRequestBody { thread, request, max_bytes }| {
-            server.read_request_body(thread, request, max_bytes).await
-        }
-        StageBlob, |server, ctx, StageBlob { name, mime, data }| {
-            whole("blob", data.0.len() as u64, limits::ATTACHMENT_TOTAL_BYTES)?;
-            server
-                .workspace
-                .stage_blob(&ctx.principal.key(), name, mime, data.0)
-                .await
-        }
-    }
-}
-
-fn bounded(hard: usize, requested: u64) -> usize {
-    usize::try_from(requested).unwrap_or(usize::MAX).min(hard)
-}
-
-fn whole(what: &str, total: u64, limit: usize) -> std::result::Result<(), Error> {
-    if total > limit as u64 {
-        return Err(Error::invalid(format!(
-            "{what} too large to transfer ({} MiB > {} MiB)",
-            total.div_ceil(limits::MIB as u64),
-            (limit as u64).div_ceil(limits::MIB as u64)
-        )));
-    }
-    Ok(())
-}
-
-type RpcResult<'a> =
-    std::pin::Pin<Box<dyn Future<Output = std::result::Result<Box<RawValue>, Error>> + Send + 'a>>;
-type ServiceCall<C> = for<'a> fn(&'a C, &'a CallCtx, &'a str) -> RpcResult<'a>;
-type SessionCall<C> = for<'a> fn(&'a mut C, &'a CallCtx, &'a str) -> RpcResult<'a>;
-
-#[derive(Clone, Copy)]
-enum Route {
-    Service(ServiceCall<Server>),
-    Subscription(SessionCall<socket::Subscriptions>),
-    Checkout(SessionCall<socket::CheckoutWatches>),
-}
-
-async fn call_service<M: Method>(
-    service: &impl Handler<M>,
-    ctx: &CallCtx,
-    raw: &str,
-) -> std::result::Result<Box<RawValue>, Error> {
-    encode(rpc::invoke::<M>(service, ctx, || rpc::parse(raw)).await?)
-}
-
-macro_rules! route_entry {
-    (server, $method:ty) => {
-        Route::Service(|server, ctx, raw| Box::pin(call_service::<$method>(server, ctx, raw)))
-    };
-    (workspace, $method:ty) => {
-        Route::Service(|server, ctx, raw| {
-            Box::pin(call_service::<$method>(&server.workspace, ctx, raw))
-        })
-    };
-    (delegations, $method:ty) => {
-        Route::Service(|server, ctx, raw| {
-            Box::pin(call_service::<$method>(&server.delegations, ctx, raw))
-        })
-    };
-    (session, $method:ty) => {
-        Route::Subscription(|state, ctx, raw| {
-            Box::pin(rpc::session_call::<_, $method>(state, ctx, raw))
-        })
-    };
-    (checkout, $method:ty) => {
-        Route::Checkout(|state, ctx, raw| {
-            Box::pin(rpc::session_call::<_, $method>(state, ctx, raw))
-        })
-    };
-}
-
-macro_rules! routes {
-    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
-        fn route(method: &str) -> Option<Route> {
-            match method {
-                $($name => Some(route_entry!($lane, $params)),)*
-                _ => None,
-            }
-        }
-    };
-}
-
-viz_protocol::with_methods!(routes);

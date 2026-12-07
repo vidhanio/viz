@@ -12,11 +12,11 @@ use super::{
     db::Tx,
     runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
     sessions::{Bound, SessionSlot, persist_snapshot},
+    supervisor::{ThreadInbox, Turn},
     threads,
     threads::{Handoff, StoredThread},
     transcript,
     transcript::{PreparedEntry, Publisher},
-    worker::{ThreadInbox, Turn},
 };
 use crate::{
     acp::{
@@ -422,7 +422,6 @@ async fn handoff_note(
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::workspace::ids::StoredId;
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
     use viz_protocol::{
@@ -437,6 +436,7 @@ mod tests {
         rpc::{CallCtx, Principal},
         wire::RunStatus,
         workspace::{
+            ids::StoredId,
             runs::{Stop, TurnEnd},
             threads,
         },

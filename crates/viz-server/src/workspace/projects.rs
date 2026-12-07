@@ -42,8 +42,8 @@ pub(in crate::workspace) fn path_text(path: &Path) -> Result<&str, Error> {
 
 /// One row of `projects`.
 #[derive(Debug)]
-pub(in crate::workspace) struct StoredProject {
-    pub(in crate::workspace) path: String,
+pub(crate) struct StoredProject {
+    pub(crate) path: String,
     pub(in crate::workspace) name: String,
     pub(in crate::workspace) settings: ProjectSettings,
     id: ProjectId,
@@ -98,10 +98,7 @@ impl StoredProject {
         row.map(ProjectRow::into_project).transpose()
     }
 
-    pub(in crate::workspace) async fn require(
-        db: &mut SqliteConnection,
-        path: &str,
-    ) -> Result<Self, Error> {
+    pub(crate) async fn require(db: &mut SqliteConnection, path: &str) -> Result<Self, Error> {
         Self::find(db, path)
             .await?
             .ok_or_else(|| Error::NoProject(path.to_owned()))
@@ -413,7 +410,7 @@ mod tests {
 }
 
 impl Workspace {
-    pub(super) async fn create_project(
+    pub(crate) async fn create_project(
         &self,
         path: &str,
         name: Option<String>,
@@ -450,7 +447,7 @@ impl Workspace {
         self.read_project(&project).await
     }
 
-    pub(super) async fn update_project(
+    pub(crate) async fn update_project(
         &self,
         path: &str,
         name: Option<String>,
@@ -487,7 +484,7 @@ impl Workspace {
             .await
     }
 
-    pub(super) async fn remove_project(&self, project: &str) -> Result<(), Error> {
+    pub(crate) async fn remove_project(&self, project: &str) -> Result<(), Error> {
         let project = project.to_owned();
         self.db
             .write(async move |tx| {

@@ -239,11 +239,9 @@
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
             shellHook = ''
               export DATABASE_URL="sqlite:$PWD/target/sqlx-check.sqlite3"
-              if [ ! -f target/sqlx-check.sqlite3 ]; then
-                mkdir -p target
-                sqlx database create
-                sqlx migrate run --source crates/viz-server/migrations
-              fi
+              mkdir -p target
+              sqlx database create
+              sqlx migrate run --source crates/viz-server/migrations
             '';
           };
 

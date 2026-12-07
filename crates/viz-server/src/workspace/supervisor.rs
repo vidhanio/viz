@@ -189,12 +189,12 @@ pub(super) fn wake(supervisor: &mpsc::UnboundedSender<SupervisorMsg>, thread: Th
     let _ = supervisor.send(SupervisorMsg::Forward(thread, ThreadMsg::Wake));
 }
 
-pub(super) fn worker_closed() -> Error {
-    Error::unavailable("thread worker stopped")
+pub(super) fn supervisor_closed() -> Error {
+    Error::unavailable("thread supervisor stopped")
 }
 
 impl Workspace {
-    pub(super) fn wake(&self, thread: ThreadId) {
+    pub(crate) fn wake(&self, thread: ThreadId) {
         wake(&self.supervisor, thread);
     }
 
@@ -285,7 +285,7 @@ impl Workspace {
 
     /// Accepts a configuration batch in one commit. During a turn the
     /// receipt acknowledges that commit; an idle caller waits for ACP.
-    pub(super) async fn configure(
+    pub(crate) async fn configure(
         self: &Arc<Self>,
         thread: ThreadId,
         changes: Vec<OptionChange>,
@@ -315,7 +315,7 @@ impl Workspace {
                 Ok(())
             })
             .await?;
-        result.await.map_err(|_| worker_closed())?
+        result.await.map_err(|_| supervisor_closed())?
     }
 
     async fn thread_task(

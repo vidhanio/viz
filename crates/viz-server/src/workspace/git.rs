@@ -24,8 +24,8 @@ use viz_protocol::{
 
 use super::{
     Workspace, projects, runs,
+    supervisor::{ThreadMsg, supervisor_closed},
     threads::{self, Checkout, Handoff, Placed, Site, StoredThread},
-    worker::{ThreadMsg, worker_closed},
 };
 use crate::{error::Error, workspace::StoredId};
 
@@ -154,7 +154,7 @@ impl Workspace {
 }
 
 impl Workspace {
-    pub(super) async fn git_diff(&self, thread: ThreadId) -> Result<GitDiff, Error> {
+    pub(crate) async fn git_diff(&self, thread: ThreadId) -> Result<GitDiff, Error> {
         let repo = self.git_repository(thread).await?;
         let diff = repo.diff(limits::GIT_DIFF_BYTES, &self.closing).await?;
         Ok(GitDiff {
@@ -217,7 +217,7 @@ impl Workspace {
                 }
                 tx.after(move || {
                     for thread in threads {
-                        super::worker::wake(&supervisor, thread);
+                        super::supervisor::wake(&supervisor, thread);
                     }
                 });
                 Ok(())
@@ -820,7 +820,7 @@ impl Workspace {
         }
     }
 
-    pub(super) async fn list_worktrees(&self, project: &str) -> Result<WorktreeList, Error> {
+    pub(crate) async fn list_worktrees(&self, project: &str) -> Result<WorktreeList, Error> {
         let project = project.to_owned();
         let (project, filed) = self
             .db
@@ -906,7 +906,7 @@ impl Workspace {
         Ok(threads::removable(path, user)?)
     }
 
-    pub(super) async fn remove_worktree(
+    pub(crate) async fn remove_worktree(
         self: &Arc<Self>,
         path: &str,
         force: bool,
@@ -953,7 +953,7 @@ impl Workspace {
     /// session in the new directory (see [`threads::SavedSession::handoff`]).
     /// Placement and rebinding run as a tracked job so a new worktree is
     /// either bound or discarded even if the caller stops waiting.
-    pub(super) async fn move_thread(self: &Arc<Self>, args: MoveThread) -> Result<Moved, Error> {
+    pub(crate) async fn move_thread(self: &Arc<Self>, args: MoveThread) -> Result<Moved, Error> {
         let thread = args.thread;
         let (binding, title) = self
             .db
@@ -1019,7 +1019,7 @@ impl Workspace {
                 Ok(())
             })
             .await?;
-        result.await.map_err(|_| worker_closed())?
+        result.await.map_err(|_| supervisor_closed())?
     }
 
     /// Only the session owner may change the binding while the thread is idle.

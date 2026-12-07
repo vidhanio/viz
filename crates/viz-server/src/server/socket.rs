@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    future::{Future, ready},
     sync::Arc,
     time::Duration,
 };
@@ -22,10 +21,10 @@ use viz_protocol::{
     UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, limits,
 };
 
-use super::{Route, Server, SessionError, parse_request, route};
+use super::{Server, SessionError, parse_request};
 use crate::{
     error::Error,
-    rpc::{CallCtx, SessionHandler, unknown},
+    rpc::{CallCtx, Route, route, unknown},
     wire::{Id, Notification, ThreadId, encode_reply, raw_params, rpc_error},
     workspace::{
         Change, LiveUpdate, WatchLease,
@@ -529,7 +528,7 @@ struct PendingCall {
     id: Id<'static>,
     method: String,
     raw: String,
-    call: super::ServiceCall<Server>,
+    call: crate::rpc::ServiceCall<Server>,
     /// Reply capacity reserved before the call was accepted.
     permit: mpsc::OwnedPermit<String>,
     /// Held for the whole transfer so bulk requests stay bounded.
@@ -558,7 +557,7 @@ async fn client_call(server: &Server, ctx: &CallCtx, pending: PendingCall) -> Re
     Ok(())
 }
 
-pub(super) struct Subscriptions {
+pub(crate) struct Subscriptions {
     server: Arc<Server>,
     watches: HashMap<ThreadId, ThreadWatch>,
     workspace: Option<WatchCursor>,
@@ -793,8 +792,8 @@ impl Subscriptions {
     }
 }
 
-impl SessionHandler<Watch> for Subscriptions {
-    async fn handle(
+impl Subscriptions {
+    pub(crate) async fn watch(
         &mut self,
         _: &CallCtx,
         Watch {
@@ -841,21 +840,17 @@ impl SessionHandler<Watch> for Subscriptions {
             more: false,
         })
     }
-}
 
-impl SessionHandler<Unwatch> for Subscriptions {
-    fn handle(
+    pub(crate) fn unwatch(
         &mut self,
         _: &CallCtx,
         Unwatch { thread }: Unwatch,
-    ) -> impl Future<Output = Result<Empty, Error>> {
+    ) -> Result<Empty, Error> {
         self.watches.remove(&thread);
-        ready(Ok(Empty {}))
+        Ok(Empty {})
     }
-}
 
-impl SessionHandler<WatchWorkspace> for Subscriptions {
-    async fn handle(
+    pub(crate) async fn watch_workspace(
         &mut self,
         _: &CallCtx,
         WatchWorkspace {
@@ -925,7 +920,7 @@ struct CheckoutWatch {
     changes: broadcast::Receiver<Change>,
 }
 
-pub(super) struct CheckoutWatches {
+pub(crate) struct CheckoutWatches {
     server: Arc<Server>,
     watches: HashMap<ThreadId, AbortHandle>,
     pending: Option<CheckoutWatch>,
@@ -941,8 +936,8 @@ impl CheckoutWatches {
     }
 }
 
-impl SessionHandler<WatchGit> for CheckoutWatches {
-    async fn handle(
+impl CheckoutWatches {
+    pub(crate) async fn watch_git(
         &mut self,
         _: &CallCtx,
         WatchGit { thread, stream }: WatchGit,
@@ -972,16 +967,16 @@ impl SessionHandler<WatchGit> for CheckoutWatches {
     }
 }
 
-impl SessionHandler<UnwatchGit> for CheckoutWatches {
-    fn handle(
+impl CheckoutWatches {
+    pub(crate) fn unwatch_git(
         &mut self,
         _: &CallCtx,
         UnwatchGit { thread }: UnwatchGit,
-    ) -> impl Future<Output = Result<Empty, Error>> {
+    ) -> Result<Empty, Error> {
         if let Some(handle) = self.watches.remove(&thread) {
             handle.abort();
         }
-        ready(Ok(Empty {}))
+        Ok(Empty {})
     }
 }
 

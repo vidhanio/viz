@@ -31,8 +31,8 @@ use super::{
     git::{self, Placement},
     json, now, projects, receipts, requests,
     runs::{self, NewRun, Origin},
+    supervisor::{ThreadMsg, supervisor_closed},
     transcript::{serialized_len, truncate_owned},
-    worker::{ThreadMsg, worker_closed},
 };
 use crate::{
     acp::{Desired, Housekeeping, Selection},
@@ -521,8 +521,8 @@ impl Workspace {
             .await
     }
 
-    /// Asks the worker to open the session again. The surfaced failure stays
-    /// until an open succeeds, so a retry that crashes or fails remains
+    /// Asks the supervisor to open the session again. The surfaced failure
+    /// stays until an open succeeds, so a retry that crashes or fails remains
     /// actionable.
     pub(crate) async fn retry_setup(self: &Arc<Self>, thread: ThreadId) -> Result<(), Error> {
         let ws = Arc::clone(self);
@@ -550,7 +550,7 @@ impl Workspace {
             .await
     }
 
-    pub(super) async fn update(
+    pub(crate) async fn update(
         self: &Arc<Self>,
         args: UpdateThread,
     ) -> Result<ThreadUpdated, Error> {
@@ -607,7 +607,7 @@ impl Workspace {
     /// Deletes a thread, and with `remove_worktree` the clean worktree viz
     /// created for it once its harness has stopped. Runs as a tracked job so
     /// a committed deletion always goes on to remove the worktree.
-    pub(super) async fn delete(
+    pub(crate) async fn delete(
         self: &Arc<Self>,
         thread: ThreadId,
         remove_worktree: bool,
@@ -656,7 +656,7 @@ impl Workspace {
                 })
                 .await?;
             let prepared = async {
-                closed.await.map_err(|_| worker_closed())?;
+                closed.await.map_err(|_| supervisor_closed())?;
                 let token = git::prepare_release(&path, false).await?;
                 let binding = self
                     .delete_record(thread, Some((path.clone(), token.clone())))
@@ -733,7 +733,7 @@ impl Workspace {
             })
             .await?;
         if wait_for_close {
-            closed.await.map_err(|_| worker_closed())?;
+            closed.await.map_err(|_| supervisor_closed())?;
         }
         Ok(binding)
     }
@@ -993,10 +993,7 @@ impl StoredThread {
         row.map(ThreadRow::into_stored).transpose()
     }
 
-    pub(in crate::workspace) async fn require(
-        db: &mut SqliteConnection,
-        id: ThreadId,
-    ) -> Result<Self, Error> {
+    pub(crate) async fn require(db: &mut SqliteConnection, id: ThreadId) -> Result<Self, Error> {
         Self::find(db, id).await?.ok_or(Error::NoThread(id))
     }
 
@@ -1139,10 +1136,7 @@ pub(in crate::workspace) async fn thread_exists(
         != 0)
 }
 
-pub(in crate::workspace) async fn require_thread(
-    db: &mut SqliteConnection,
-    id: ThreadId,
-) -> Result<(), Error> {
+pub(crate) async fn require_thread(db: &mut SqliteConnection, id: ThreadId) -> Result<(), Error> {
     if thread_exists(db, id).await? {
         Ok(())
     } else {
@@ -1265,7 +1259,7 @@ pub(in crate::workspace) async fn mark_read(
         > 0)
 }
 
-pub(in crate::workspace) async fn thread_cwd(
+pub(crate) async fn thread_cwd(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<String, Error> {
@@ -2190,7 +2184,7 @@ mod tests {
 }
 
 impl Workspace {
-    pub(super) async fn triage(self: &Arc<Self>, request: TriageThread) -> Result<Triaged, Error> {
+    pub(crate) async fn triage(self: &Arc<Self>, request: TriageThread) -> Result<Triaged, Error> {
         let TriageThread { thread, action } = request;
         let ws = Arc::clone(self);
         self.db

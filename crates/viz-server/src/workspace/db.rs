@@ -2,10 +2,10 @@
 //!
 //! sqlx drives SQLite from Tokio without blocking the runtime:
 //!
-//! - Writes run one at a time, in submission order, on one writer task, each
-//!   in a transaction. A write's [`Tx::after`] hooks run on that task right
-//!   after its commit, so what they publish leaves in commit order and before
-//!   the next write starts. A write whose caller stops waiting still runs to
+//! - Writes run one at a time, in submission order, on one writer task, each in
+//!   a transaction. A write's [`Tx::after`] hooks run on that task right after
+//!   its commit, so what they publish leaves in commit order and before the
+//!   next write starts. A write whose caller stops waiting still runs to
 //!   completion.
 //! - Reads run on a pool of `query_only` WAL connections, each inside one
 //!   transaction so its statements share a snapshot.
@@ -28,10 +28,7 @@ use sqlx::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{
-    journal::Journal,
-    journal::{LiveViews, Views},
-};
+use super::journal::{Journal, LiveViews, Views};
 use crate::error::Error;
 
 /// Concurrent readers; WAL lets them share the file with the writer.
@@ -328,4 +325,107 @@ fn reader_options(path: &Path) -> SqliteConnectOptions {
         .read_only(true)
         .pragma("query_only", "true")
         .busy_timeout(BUSY_TIMEOUT)
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+
+    use super::*;
+
+    async fn migrated() -> SqlitePool {
+        let options = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("open an in-memory database");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("apply the schema");
+        sqlx::query(
+            "INSERT INTO threads \
+             (id, title, user_title, harness, cwd, updated_at, session) \
+             VALUES (?, 'schema test', 0, 'echo', '/tmp', 0, '{}')",
+        )
+        .bind([1_u8; 16].to_vec())
+        .execute(&pool)
+        .await
+        .expect("insert a thread");
+        pool
+    }
+
+    async fn insert_run(
+        pool: &SqlitePool,
+        id: u8,
+        status: &str,
+        end_entry: Option<Vec<u8>>,
+        error: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO runs \
+             (id, thread, kind, status, prompt, end_entry, error) \
+             VALUES (?, ?, 'prompt', ?, 'schema test', ?, ?)",
+        )
+        .bind([id; 16].to_vec())
+        .bind([1_u8; 16].to_vec())
+        .bind(status)
+        .bind(end_entry)
+        .bind(error)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn terminal_runs_cannot_restart() {
+        let pool = migrated().await;
+        insert_run(&pool, 2, "completed", Some([9_u8; 16].to_vec()), None)
+            .await
+            .expect("insert a completed run");
+
+        for status in ["queued", "running"] {
+            let error = sqlx::query("UPDATE runs SET status = ?, end_entry = NULL WHERE id = ?")
+                .bind(status)
+                .bind([2_u8; 16].to_vec())
+                .execute(&pool)
+                .await
+                .expect_err("a terminal run cannot move back to active");
+            assert!(
+                error.to_string().contains("terminal"),
+                "unexpected error for {status}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_statuses_have_their_required_outcome() {
+        let pool = migrated().await;
+
+        let error = insert_run(&pool, 3, "completed", None, None)
+            .await
+            .expect_err("completed needs an end entry");
+        assert!(error.to_string().contains("CHECK"));
+
+        let error = insert_run(&pool, 4, "failed", None, None)
+            .await
+            .expect_err("failed needs an error");
+        assert!(error.to_string().contains("CHECK"));
+    }
+
+    #[tokio::test]
+    async fn a_thread_has_at_most_one_running_run() {
+        let pool = migrated().await;
+        insert_run(&pool, 5, "running", None, None)
+            .await
+            .expect("insert the first running run");
+
+        let error = insert_run(&pool, 6, "running", None, None)
+            .await
+            .expect_err("a second running run is rejected");
+        assert!(error.to_string().contains("UNIQUE"));
+    }
 }

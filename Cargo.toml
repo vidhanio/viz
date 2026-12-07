@@ -56,7 +56,12 @@ proptest = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false }
 rusqlite = { version = "0.31", features = ["bundled"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "migrate",
+  "macros",
+] }
 rfd = { version = "0.18", default-features = false }
 rustix = "1"
 sd-notify = "0.5"

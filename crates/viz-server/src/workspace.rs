@@ -5,7 +5,7 @@ mod blobs;
 pub(crate) mod db;
 mod delegations;
 mod drafts;
-mod files;
+pub(crate) mod files;
 mod git;
 mod harnesses;
 mod ids;
@@ -14,14 +14,13 @@ pub(crate) mod projects;
 mod receipts;
 mod reconcile;
 pub(crate) mod requests;
-pub(crate) mod rpc;
 pub(crate) mod runs;
 mod runtime;
 mod sessions;
 mod state_dir;
+mod supervisor;
 pub(crate) mod threads;
-mod transcript;
-mod worker;
+pub(crate) mod transcript;
 
 use std::{
     collections::BTreeMap,
@@ -30,18 +29,18 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, RunId, ThreadId};
 
-use self::{db::Database, worker::SupervisorMsg};
+use self::{db::Database, supervisor::SupervisorMsg};
 pub(crate) use self::{
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
     ids::StoredId,
     journal::{Change, LiveUpdate, WatchLease},
 };
-use serde::{Serialize, de::DeserializeOwned};
 
 pub(crate) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     Ok(serde_json::to_string(value)?)
@@ -93,7 +92,7 @@ pub(crate) struct Workspace {
     /// thread.
     pub(crate) delegations: Arc<Notify>,
     agent: sessions::AgentContext,
-    closing: CancellationToken,
+    pub(crate) closing: CancellationToken,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
 }
@@ -201,8 +200,8 @@ impl Workspace {
             reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
         }
         // Settlement, and removal of waits without queued work, run before any
-        // worker can admit queued work, so attempts and dead waits left by a
-        // previous process cannot consume capacity.
+        // supervisor can admit queued work, so attempts and dead waits left by
+        // a previous process cannot consume capacity.
         db.write(async |tx| {
             git::refresh_checkouts(tx).await?;
             runs::recover(tx).await
@@ -233,10 +232,10 @@ impl Workspace {
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
-        let worker = Self::supervise(Arc::downgrade(&workspace), inbox);
+        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox);
         let catalogue = Arc::clone(&workspace).catalogue(catalogue);
         let supervisor = async move {
-            tokio::join!(worker, catalogue);
+            tokio::join!(supervisor, catalogue);
         };
         Ok((workspace, supervisor))
     }
@@ -257,7 +256,7 @@ impl Workspace {
             })
             .await?;
         for (thread, id) in configurations {
-            self.post(thread, worker::ThreadMsg::Configure { id, reply: None });
+            self.post(thread, supervisor::ThreadMsg::Configure { id, reply: None });
         }
         for thread in queued {
             self.wake(thread);

@@ -12,10 +12,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelChild, CancelDelivery,
-    ChildQuestion, ChildThread, ChildThreads, DelegateThread, IdempotencyKey, LaunchThread,
-    Launched, LegacyTaskId, ListChildren, ListRequests, Prompt, PromptAttachment, ReadChild,
-    ReadChildQuestion, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope,
+    AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
+    DelegateThread, IdempotencyKey, LaunchThread, Launched, LegacyTaskId, ListRequests, Prompt,
+    PromptAttachment, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput, StopScope,
     StopThread, ThreadId, WaitResult, WaitThread,
 };
 
@@ -616,21 +615,6 @@ impl Delegations {
             Err(error) if error.rejected() => Ok(()),
             result => result.map(drop),
         }
-    }
-}
-
-crate::rpc::handlers! {
-    Arc<Delegations> {
-        CancelChild, |delegations, CancelChild { thread, parent }| { delegations.cancel(thread, parent).await }
-        DelegateThread, |delegations, input| { delegations.delegate(input).await }
-        ListChildren, |delegations, ListChildren { parent }| {
-            Ok(ChildThreads { children: delegations.list(parent).await? })
-        }
-        ReadChild, |delegations, ReadChild { thread, run }| { delegations.read(thread, run).await }
-        ReadChildQuestion, |delegations, ReadChildQuestion { thread, run }| {
-            Ok(ChildQuestion { question: delegations.question(thread, run).await? })
-        }
-        AnswerChild, |delegations, input| { delegations.answer(input).await }
     }
 }
 

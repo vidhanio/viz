@@ -1064,7 +1064,7 @@ async fn cancel_queued(
 /// # Errors
 /// The run must be a user input that is still queued: one that has started,
 /// ended, or belongs to the server (a task result or resume) is rejected.
-pub(super) async fn remove(
+pub(crate) async fn remove(
     db: &mut SqliteConnection,
     thread: ThreadId,
     run: RunId,
@@ -1225,13 +1225,13 @@ impl Workspace {
     }
 
     /// Passes available capacity to the oldest remaining waiter after commit.
-    pub(super) async fn wake_quota(&self, tx: &mut Tx<'_>, group: &str) -> Result<(), Error> {
+    pub(crate) async fn wake_quota(&self, tx: &mut Tx<'_>, group: &str) -> Result<(), Error> {
         if self.quota_groups.contains_key(group)
             && self.quota_has_room(tx, group).await?
             && let Some(next) = next_waiter(tx, group).await?
         {
             let supervisor = self.supervisor.clone();
-            tx.after(move || super::worker::wake(&supervisor, next));
+            tx.after(move || super::supervisor::wake(&supervisor, next));
         }
         Ok(())
     }
@@ -1261,7 +1261,7 @@ async fn next_waiter(db: &mut SqliteConnection, group: &str) -> Result<Option<Th
     }
 }
 
-pub(super) async fn waiting_group(
+pub(crate) async fn waiting_group(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Option<String>, Error> {

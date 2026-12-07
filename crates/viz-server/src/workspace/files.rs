@@ -19,7 +19,9 @@ use image::{
         png::{CompressionType, FilterType, PngEncoder},
     },
 };
-use viz_protocol::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue, limits};
+use viz_protocol::{
+    BrowseFolders, FileBody, FileContent, FolderEntries, FolderEntry, FolderIssue, ReadFile, limits,
+};
 
 use super::{Workspace, blobs::BlobFile, projects};
 use crate::error::Error;
@@ -616,7 +618,7 @@ mod tests {
 }
 
 impl Workspace {
-    pub(super) async fn browse_folders(&self, args: BrowseFolders) -> Result<FolderEntries, Error> {
+    pub(crate) async fn browse_folders(&self, args: BrowseFolders) -> Result<FolderEntries, Error> {
         let projects: HashSet<_> = self
             .db
             .read(projects::StoredProject::paths)
@@ -1199,4 +1201,78 @@ fn decode_limits() -> Limits {
     limits.max_image_height = Some(MAX_DECODE_DIM);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     limits
+}
+
+impl Workspace {
+    pub(crate) async fn read_file_preview(&self, args: ReadFile) -> Result<FileContent, Error> {
+        let resolved = self.resolve_file_path(args.root, &args.path).await?;
+        let spec = args.window.map_or(
+            LineWindowSpec {
+                start: 1,
+                count: viz_protocol::limits::DEFAULT_FILE_WINDOW_LINES,
+            },
+            |window| LineWindowSpec {
+                start: window.start.max(1),
+                count: window
+                    .count
+                    .clamp(1, viz_protocol::limits::MAX_FILE_WINDOW_LINES),
+            },
+        );
+        tokio::task::spawn_blocking(move || {
+            let mut file = RegularFile::open(&resolved).map_err(Error::file("open the file"))?;
+            let size = file.len();
+            let path_str = resolved.to_string_lossy().into_owned();
+            let guessed = mime_guess::from_path(&resolved)
+                .first_raw()
+                .unwrap_or("application/octet-stream");
+            if guessed.starts_with("image/") {
+                let (header, total) = file
+                    .read_range(0, 4096)
+                    .map_err(Error::file("inspect the image"))?;
+                let mime = sniff_mime(&resolved, &header);
+                let body = if total > viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64 {
+                    FileBody::Binary { too_large: true }
+                } else {
+                    FileBody::Image
+                };
+                return Ok(FileContent {
+                    path: path_str,
+                    mime: mime.to_owned(),
+                    size: total,
+                    body,
+                });
+            }
+            match file.read_line_window(spec, viz_protocol::limits::PREVIEW_TEXT_BYTES) {
+                Ok(window) => {
+                    let mime = if guessed == "application/octet-stream" {
+                        "text/plain"
+                    } else {
+                        guessed
+                    };
+                    Ok(FileContent {
+                        path: path_str,
+                        mime: mime.to_owned(),
+                        size: window.size,
+                        body: FileBody::Text {
+                            text: window.text,
+                            start_line: window.start_line,
+                            line_count: window.line_count,
+                            total_lines: window.total_lines,
+                            truncated: window.truncated,
+                            has_more: window.has_more,
+                        },
+                    })
+                }
+                Err(FileError::InvalidUtf8) => Ok(FileContent {
+                    path: path_str,
+                    mime: guessed.to_owned(),
+                    size,
+                    body: FileBody::Binary { too_large: false },
+                }),
+                Err(error) => Err(Error::File("read the file", error)),
+            }
+        })
+        .await
+        .map_err(Error::worker("file preview"))?
+    }
 }

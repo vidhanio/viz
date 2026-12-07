@@ -6,8 +6,7 @@ use sqlx::SqliteConnection;
 use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId};
 
 use super::{Workspace, threads};
-use crate::error::Error;
-use crate::workspace::StoredId;
+use crate::{error::Error, workspace::StoredId};
 
 /// What a task asks of its child, kept until the child exists.
 #[derive(Debug, Clone, Serialize, Deserialize)]
