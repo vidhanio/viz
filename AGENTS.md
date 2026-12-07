@@ -47,7 +47,7 @@ Push every invariant as high as possible:
 2. **SQLite constraints second:** `STRICT` tables, partial `UNIQUE` indexes for cardinality invariants, cross-column `CHECK` constraints, `BEFORE UPDATE` `RAISE(ABORT, ...)` triggers for illegal transitions, and compile-time typed `sqlx` queries.
 3. **Mechanical lints & arch tests third:** Fix code, never silence lints; an `#[expect(..., reason = "...")]` must carry a concrete reason. No swallowed errors, no `unwrap`/`panic!`/`unreachable!` in place of types, no `#[rustfmt::skip]`.
 4. **Anti-golf (readable beats short):** Simplicity comes from deleting concepts, layers, and duplication — never from compressing names, packing tuples, chaining obscure combinators, or stripping invariant doc comments.
-5. **Active single-user development:** Change wire types, RPCs, CLI flags, and migrations directly without compatibility shims. Commit after each verified change with linear Conventional Commits (recording rationale and alternatives in the commit body).
+5. **Pristine greenfield (active single-user development):** Change wire types, RPCs, CLI flags, and migrations directly — zero backwards-compatibility shims, zero legacy state/schema detectors or upgrade guards, zero `#[serde(alias = ...)]` for old names, and zero comments explaining what previous implementations or state formats used to do. Code and comments describe only the current design. Commit after each verified change with linear Conventional Commits (recording rationale and alternatives in the commit body).
 
 ## Verification
 
