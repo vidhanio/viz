@@ -18,9 +18,9 @@ use tokio::{
     time::timeout,
 };
 use viz_protocol::{
-    HELLO, Hello, HelloError, HelloRequest, ListEnvironments, Method, Notification,
-    PROTOCOL_VERSION, PeerHello,
-    rpc::{Id, Response, RpcError},
+    HELLO, Hello, HelloRequest, ListEnvironments, Method, Notification, PROTOCOL_VERSION,
+    PeerHello,
+    rpc::{Id, Response},
 };
 
 use crate::{
@@ -226,6 +226,103 @@ struct Opened {
 }
 
 impl Opened {
+    /// Opens `endpoint`, buffering the stream for the handshake.
+    async fn open(endpoint: &Endpoint) -> Result<Self> {
+        let name = endpoint.to_string();
+        let (io, ssh): (Box<dyn Io>, _) = match endpoint {
+            Endpoint::Unix { path } => {
+                let stream = UnixStream::connect(path)
+                    .await
+                    .map_err(|source| Error::Connect {
+                        endpoint: name,
+                        source: Box::new(source),
+                    })?;
+                (Box::new(stream), None)
+            }
+            Endpoint::Ssh {
+                destination,
+                command,
+            } => {
+                let (stream, process) = SshStream::spawn(destination, command.as_deref())?;
+                (
+                    Box::new(stream),
+                    Some(SshDial {
+                        destination: destination.clone(),
+                        process,
+                    }),
+                )
+            }
+        };
+        Ok(Self {
+            lines: Lines::new(io),
+            ssh,
+        })
+    }
+
+    /// Completes the handshake within one deadline.
+    ///
+    /// The returned [`Opened`] is the same buffered stream the handshake used,
+    /// so a server that sent the reply and the first notification together does
+    /// not lose the notification.
+    async fn handshake(mut self, request: &HelloRequest) -> Result<(Self, Hello)> {
+        let result = timeout(HELLO_TIMEOUT, self.exchange_hello(request)).await;
+        match result {
+            Ok(Ok(hello)) => Ok((self, hello)),
+            Ok(Err(failed)) => Err(self.failure(failed).await),
+            Err(_) => Err(self.failure(Failed::Timeout).await),
+        }
+    }
+
+    /// Sends hello as request id 0 and validates the reply before returning it.
+    ///
+    /// The environment check compares the reply with the environment named in
+    /// the request, so a proxy cannot silently serve another peer's state.
+    async fn exchange_hello(
+        &mut self,
+        request: &HelloRequest,
+    ) -> std::result::Result<Hello, Failed> {
+        let line = serde_json::to_string(&viz_protocol::rpc::Request::new(
+            Id::Number(0),
+            HELLO,
+            request,
+        ))
+        .map_err(Failed::Encode)?;
+        self.lines.write(&line).await.map_err(Failed::Io)?;
+        let line = self
+            .lines
+            .next()
+            .await
+            .map_err(Failed::Io)?
+            .ok_or(Failed::Eof)?;
+        let ReplyHeader { id } =
+            serde_json::from_str::<ReplyHeader>(&line).map_err(Failed::Malformed)?;
+        if id.and_then(|id| id.as_u64()) != Some(0) {
+            return Err(Failed::Error(Error::Closed(
+                "the server answered another handshake id".into(),
+            )));
+        }
+        let response: Response<'_, Hello> =
+            serde_json::from_str(&line).map_err(Failed::Malformed)?;
+        let hello = response
+            .payload
+            .into_result()
+            .map_err(|error| Failed::Error(Error::from_rpc(HELLO, error)))?;
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(Failed::Error(Error::Protocol {
+                server: hello.protocol,
+            }));
+        }
+        if let Some(expected) = request.environment.as_deref()
+            && expected != hello.environment
+        {
+            return Err(Failed::Error(Error::Environment {
+                expected: expected.to_owned(),
+                actual: hello.environment,
+            }));
+        }
+        Ok(hello)
+    }
+
     async fn failure(self, failed: Failed) -> Error {
         match failed {
             Failed::Error(error) => error,
@@ -300,55 +397,9 @@ pub async fn dial_peer(
     endpoint: &Endpoint,
     hello: &HelloRequest,
 ) -> Result<(BufReader<Box<dyn Io>>, Hello)> {
-    let (opened, hello) = handshake_open(endpoint, hello).await?;
+    let opened = Opened::open(endpoint).await?;
+    let (opened, hello) = opened.handshake(hello).await?;
     Ok((opened.lines.into_inner(), hello))
-}
-
-/// Opens `endpoint` and completes the handshake within one deadline.
-///
-/// The returned [`Opened`] is the same buffered stream the handshake used, so
-/// a server that sent the reply and the first notification together does not
-/// lose the notification.
-async fn handshake_open(endpoint: &Endpoint, hello: &HelloRequest) -> Result<(Opened, Hello)> {
-    let mut opened = open(endpoint).await?;
-    let hello = match timeout(HELLO_TIMEOUT, handshake(&mut opened.lines, hello)).await {
-        Ok(Ok(hello)) => hello,
-        Ok(Err(failed)) => return Err(opened.failure(failed).await),
-        Err(_) => return Err(opened.failure(Failed::Timeout).await),
-    };
-    Ok((opened, hello))
-}
-
-async fn open(endpoint: &Endpoint) -> Result<Opened> {
-    let name = endpoint.to_string();
-    let (io, ssh): (Box<dyn Io>, _) = match endpoint {
-        Endpoint::Unix { path } => {
-            let stream = UnixStream::connect(path)
-                .await
-                .map_err(|source| Error::Connect {
-                    endpoint: name,
-                    source: Box::new(source),
-                })?;
-            (Box::new(stream), None)
-        }
-        Endpoint::Ssh {
-            destination,
-            command,
-        } => {
-            let (stream, process) = SshStream::spawn(destination, command.as_deref())?;
-            (
-                Box::new(stream),
-                Some(SshDial {
-                    destination: destination.clone(),
-                    process,
-                }),
-            )
-        }
-    };
-    Ok(Opened {
-        lines: Lines::new(io),
-        ssh,
-    })
 }
 
 impl Client {
@@ -408,7 +459,8 @@ impl Client {
         hello: &HelloRequest,
         deliver: bool,
     ) -> Result<Connection> {
-        let (opened, hello) = handshake_open(endpoint, hello).await?;
+        let opened = Opened::open(endpoint).await?;
+        let (opened, hello) = opened.handshake(hello).await?;
         // The first lookup reads the machine id; later calls use the cache.
         let local = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
             .await
@@ -430,7 +482,7 @@ impl Client {
         // half while the writer drains its own queue independently.
         let (read, write) = tokio::io::split(opened.lines.into_inner());
         let (outgoing, lines) = mpsc::channel(WRITE_QUEUE);
-        let writer = tokio::spawn(write_lines(write, lines, control));
+        let writer = tokio::spawn(Writer { write, control }.run(lines));
         let actor = Actor {
             reader: Lines::new(read),
             calls: call_rx,
@@ -521,80 +573,6 @@ impl Client {
         .map_err(|source| Error::Encode { method, source })?;
         let value = transport.call(method, line, id).await?;
         serde_json::from_str(value.get()).map_err(|source| Error::Decode { method, source })
-    }
-}
-
-/// Sends hello as request id 0 and validates the reply before returning it.
-///
-/// The environment check compares the reply with the environment named in the
-/// request, so a proxy cannot silently serve another peer's state.
-async fn handshake(
-    lines: &mut Lines<Box<dyn Io>>,
-    request: &HelloRequest,
-) -> std::result::Result<Hello, Failed> {
-    let line = serde_json::to_string(&viz_protocol::rpc::Request::new(
-        Id::Number(0),
-        HELLO,
-        request,
-    ))
-    .map_err(Failed::Encode)?;
-    lines.write(&line).await.map_err(Failed::Io)?;
-    let line = lines.next().await.map_err(Failed::Io)?.ok_or(Failed::Eof)?;
-    let ReplyHeader { id } =
-        serde_json::from_str::<ReplyHeader>(&line).map_err(Failed::Malformed)?;
-    if id.and_then(|id| id.as_u64()) != Some(0) {
-        return Err(Failed::Error(Error::Closed(
-            "the server answered another handshake id".into(),
-        )));
-    }
-    let response: Response<'_, Hello> = serde_json::from_str(&line).map_err(Failed::Malformed)?;
-    let hello = response
-        .payload
-        .into_result()
-        .map_err(|error| Failed::Error(rpc_error(HELLO, error)))?;
-    if hello.protocol != PROTOCOL_VERSION {
-        return Err(Failed::Error(Error::Protocol {
-            server: hello.protocol,
-        }));
-    }
-    if let Some(expected) = request.environment.as_deref()
-        && expected != hello.environment
-    {
-        return Err(Failed::Error(Error::Environment {
-            expected: expected.to_owned(),
-            actual: hello.environment,
-        }));
-    }
-    Ok(hello)
-}
-
-/// Turns a JSON-RPC error into a typed transport error.
-///
-/// Hello carries structured rejection details; mapping them here keeps a
-/// permanent SSH or protocol failure retryable-aware at the caller.
-fn rpc_error(method: &'static str, error: RpcError) -> Error {
-    if method == HELLO
-        && let Some(data) = &error.data
-        && let Ok(reason) = serde_json::from_value::<HelloError>(data.clone())
-    {
-        return match reason {
-            HelloError::Protocol { server } => Error::Protocol { server },
-            HelloError::UnknownEnvironment { expected, actual } => {
-                Error::Environment { expected, actual }
-            }
-            HelloError::Ssh { message } => Error::Ssh {
-                message,
-                permanent: true,
-            },
-        };
-    }
-    Error::Rpc {
-        method,
-        code: error.code,
-        message: error.message,
-        git_failure: error
-            .data
-            .and_then(|data| serde_json::from_value(data).ok()),
     }
 }
 
@@ -722,7 +700,7 @@ impl Actor {
             Ok(response) => response
                 .payload
                 .into_result()
-                .map_err(|error| rpc_error(pending.method, error)),
+                .map_err(|error| Error::from_rpc(pending.method, error)),
             Err(source) => Err(Error::Decode {
                 method: pending.method,
                 source,
@@ -749,29 +727,34 @@ impl Actor {
     }
 }
 
-/// Writes admitted lines until the queue closes or a write fails.
-///
-/// There is deliberately no write timeout: a blocked peer write must not
-/// close a healthy connection, while the reader stays free to notice EOF.
-async fn write_lines(
-    mut write: WriteHalf<BufReader<Box<dyn Io>>>,
-    mut lines: mpsc::Receiver<String>,
+/// Writes encoded lines for one connection, reporting a failed write to the
+/// connection actor.
+struct Writer {
+    /// The write half, split from the buffered reader.
+    write: WriteHalf<BufReader<Box<dyn Io>>>,
+    /// Receives the close reason and cancellation instructions.
     control: mpsc::UnboundedSender<Control>,
-) {
-    while let Some(line) = lines.recv().await {
-        if let Err(error) = write_line(&mut write, &line).await {
-            let _sent = control.send(Control::Close(
-                format!("writing to the server: {error}").into(),
-            ));
-            return;
-        }
-    }
 }
 
-async fn write_line(
-    write: &mut WriteHalf<BufReader<Box<dyn Io>>>,
-    line: &str,
-) -> std::io::Result<()> {
-    write.write_all(line.as_bytes()).await?;
-    write.write_all(b"\n").await
+impl Writer {
+    /// Writes admitted lines until the queue closes or a write fails.
+    ///
+    /// There is deliberately no write timeout: a blocked peer write must not
+    /// close a healthy connection, while the reader stays free to notice EOF.
+    async fn run(mut self, mut lines: mpsc::Receiver<String>) {
+        while let Some(line) = lines.recv().await {
+            if let Err(error) = self.write_line(&line).await {
+                let _sent = self.control.send(Control::Close(
+                    format!("writing to the server: {error}").into(),
+                ));
+                return;
+            }
+        }
+    }
+
+    /// Writes one line, appending the framing newline.
+    async fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.write.write_all(line.as_bytes()).await?;
+        self.write.write_all(b"\n").await
+    }
 }

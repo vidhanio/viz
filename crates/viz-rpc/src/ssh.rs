@@ -55,7 +55,7 @@ impl SshStream {
                 message: format!("invalid remote executable: {error}"),
                 permanent: true,
             })?;
-        let mut child = ssh_command(destination, &executable)
+        let mut child = Self::command(destination, &executable)
             .spawn()
             .map_err(|error| Error::Ssh {
                 message: format!("starting ssh for {destination}: {error}"),
@@ -68,7 +68,14 @@ impl SshStream {
         let stdout = child.stdout.take().expect("piped SSH stdout");
         let pipe = child.stderr.take().expect("piped SSH stderr");
         let (commands, receiver) = mpsc::channel(1);
-        tokio::spawn(supervise(child, tokio::spawn(capture(pipe)), receiver));
+        tokio::spawn(
+            SshChild {
+                child,
+                stderr: tokio::spawn(SshChild::capture_stderr(pipe)),
+                commands: receiver,
+            }
+            .supervise(),
+        );
         let process = SshProcess { commands };
         Ok((
             Self {
@@ -79,34 +86,34 @@ impl SshStream {
             process,
         ))
     }
-}
 
-/// Builds the non-interactive SSH command used for every remote connection.
-fn ssh_command(destination: &str, executable: &str) -> Command {
-    let mut command = Command::new("ssh");
-    command.args([
-        "-T",
-        "-e",
-        "none",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-    ]);
-    #[cfg(unix)]
-    command.process_group(0);
-    command
-        .args(["--", destination, &format!("{executable} server stdio")])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    command
+    /// Builds the non-interactive SSH command used for every remote connection.
+    fn command(destination: &str, executable: &str) -> Command {
+        let mut command = Command::new("ssh");
+        command.args([
+            "-T",
+            "-e",
+            "none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]);
+        #[cfg(unix)]
+        command.process_group(0);
+        command
+            .args(["--", destination, &format!("{executable} server stdio")])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
 }
 
 impl SshProcess {
@@ -155,41 +162,49 @@ impl SshProcess {
 
 /// Owns one SSH child, killing and reaping it on failure or when every handle
 /// is dropped.
-async fn supervise(
-    mut child: Child,
+struct SshChild {
+    child: Child,
+    /// Reads the child's stderr while the connection is open.
     stderr: JoinHandle<Vec<u8>>,
-    mut commands: mpsc::Receiver<FailureReply>,
-) {
-    let Some(reply) = commands.recv().await else {
-        return;
-    };
-    if let Err(error) = child.start_kill() {
-        tracing::debug!(%error, "killing the SSH process");
-    }
-    let status = timeout(Duration::from_millis(250), child.wait())
-        .await
-        .ok()
-        .and_then(std::result::Result::ok);
-    let stderr = timeout(Duration::from_millis(350), stderr)
-        .await
-        .ok()
-        .and_then(std::result::Result::ok)
-        .unwrap_or_default();
-    if reply.send((status, stderr)).is_err() {
-        tracing::debug!("SSH failure had no waiter");
-    }
+    /// Asks for the failure diagnosis; dropping the last handle ends the task.
+    commands: mpsc::Receiver<FailureReply>,
 }
 
-/// Reads stderr until EOF, keeping only the most recent [`STDERR_LIMIT`] bytes.
-async fn capture(mut pipe: ChildStderr) -> Vec<u8> {
-    let mut tail = Vec::new();
-    let mut bytes = [0; 1024];
-    while let Ok(size @ 1..) = pipe.read(&mut bytes).await {
-        let excess = (tail.len() + size).saturating_sub(STDERR_LIMIT);
-        tail.drain(..excess);
-        tail.extend_from_slice(&bytes[..size]);
+impl SshChild {
+    /// Reads stderr until EOF, keeping only the most recent [`STDERR_LIMIT`]
+    /// bytes.
+    async fn capture_stderr(mut pipe: ChildStderr) -> Vec<u8> {
+        let mut tail = Vec::new();
+        let mut bytes = [0; 1024];
+        while let Ok(size @ 1..) = pipe.read(&mut bytes).await {
+            let excess = (tail.len() + size).saturating_sub(STDERR_LIMIT);
+            tail.drain(..excess);
+            tail.extend_from_slice(&bytes[..size]);
+        }
+        tail
     }
-    tail
+
+    /// Kills and reaps the child, then answers the waiting failure diagnosis.
+    async fn supervise(mut self) {
+        let Some(reply) = self.commands.recv().await else {
+            return;
+        };
+        if let Err(error) = self.child.start_kill() {
+            tracing::debug!(%error, "killing the SSH process");
+        }
+        let status = timeout(Duration::from_millis(250), self.child.wait())
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+        let stderr = timeout(Duration::from_millis(350), self.stderr)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default();
+        if reply.send((status, stderr)).is_err() {
+            tracing::debug!("SSH failure had no waiter");
+        }
+    }
 }
 
 impl AsyncRead for SshStream {

@@ -1,6 +1,6 @@
 //! Errors talking to the server.
 
-use crate::protocol::PROTOCOL_VERSION;
+use crate::protocol::{HELLO, HelloError, PROTOCOL_VERSION, rpc::RpcError};
 
 /// Errors talking to the server.
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +92,36 @@ impl Error {
             | Self::Decode { .. }
             | Self::WriteContent(_)
             | Self::Closed(_) => false,
+        }
+    }
+
+    /// Maps a JSON-RPC error to a typed transport error.
+    ///
+    /// Hello carries structured rejection details; mapping them here keeps a
+    /// permanent SSH or protocol failure retryable-aware at the caller.
+    pub(crate) fn from_rpc(method: &'static str, error: RpcError) -> Self {
+        if method == HELLO
+            && let Some(data) = &error.data
+            && let Ok(reason) = serde_json::from_value::<HelloError>(data.clone())
+        {
+            return match reason {
+                HelloError::Protocol { server } => Self::Protocol { server },
+                HelloError::UnknownEnvironment { expected, actual } => {
+                    Self::Environment { expected, actual }
+                }
+                HelloError::Ssh { message } => Self::Ssh {
+                    message,
+                    permanent: true,
+                },
+            };
+        }
+        Self::Rpc {
+            method,
+            code: error.code,
+            message: error.message,
+            git_failure: error
+                .data
+                .and_then(|data| serde_json::from_value(data).ok()),
         }
     }
 }
