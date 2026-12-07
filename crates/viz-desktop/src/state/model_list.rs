@@ -170,10 +170,13 @@ pub fn picker_list<'a>(model: &'a Model) -> Option<PickerList<'a>> {
             }
             let found = catalogs
                 .iter()
-                .find(|c| c.id == wanted.harness)
+                .find(|harness| harness.id == wanted.harness)
                 .and_then(|catalog| {
                     let option = catalog.model_option()?;
-                    let choice = option.choices.iter().find(|c| c.value == wanted.value)?;
+                    let choice = option
+                        .choices
+                        .iter()
+                        .find(|choice| choice.value == wanted.value)?;
                     Some(row(catalog, choice))
                 });
             items.extend(found.map(ListItem::Model));

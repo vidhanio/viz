@@ -25,15 +25,21 @@ const CODE_HEADER_HEIGHT: f32 = 30.0;
 /// Renders an assistant Markdown prose block directly on the canvas (no
 /// bubble), with T3's borderless horizontal-rule tables and framed code-block
 /// headers.
-pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &'static Theme) -> El {
-    let wrapped_set: HashSet<String> = s.model.timeline.wrapped_code.clone();
-    let copied_key = s.model.timeline.copied_key.clone();
+pub fn prose(
+    desktop: &Desktop,
+    key: &str,
+    source: &str,
+    streaming: bool,
+    theme: &'static Theme,
+) -> El {
+    let wrapped_set: HashSet<String> = desktop.model.timeline.wrapped_code.clone();
+    let copied_key = desktop.model.timeline.copied_key.clone();
     let msg_key = key.to_owned();
     let msg_key_wrap = msg_key.clone();
 
-    let style = assistant_markdown_style(t);
-    let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
-    let prepared = super::markdown::prepare_entity_markdown(source, &s.model);
+    let style = assistant_markdown_style(theme);
+    let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
+    let prepared = super::markdown::prepare_entity_markdown(source, &desktop.model);
     let mut md = super::markdown::with_entity_pills(
         Markdown::new(prepared.text.into_owned())
             .style(style)
@@ -43,11 +49,13 @@ pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &'static 
             .scroll_wide(true),
         prepared.tooltips,
         cwd,
-        t,
+        theme,
     )
     .code_wrap(move |index, _| wrapped_set.contains(&format!("{msg_key_wrap}-code-{index}")))
-    .code_frame(move |card, frame| code_frame_card(card, frame, &msg_key, copied_key.as_deref(), t))
-    .build(&t.kit)
+    .code_frame(move |card, frame| {
+        code_frame_card(card, frame, &msg_key, copied_key.as_deref(), theme)
+    })
+    .build(&theme.kit)
     .key(key.to_owned())
     .w_full()
     .px(S4)
@@ -61,7 +69,12 @@ pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &'static 
 
 /// Renders the subtle metadata & action footer beneath a completed assistant
 /// turn: always visible on the trailing turn, hover-revealed on earlier turns.
-pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme) -> Option<El> {
+pub fn turn_footer(
+    desktop: &Desktop,
+    turn: &TurnView<'_>,
+    is_latest: bool,
+    theme: &Theme,
+) -> Option<El> {
     let end = turn.end?;
     let answer = &end.answer;
     let cost = end
@@ -75,7 +88,7 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
     }
 
     let copy_id = format!("copy-{}", end.key);
-    let copied = s.model.timeline.copied_key.as_deref() == Some(copy_id.as_str());
+    let copied = desktop.model.timeline.copied_key.as_deref() == Some(copy_id.as_str());
 
     let mut bar = row()
         .key(format!("{}-actions", end.key))
@@ -94,10 +107,10 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
             "copy-answer",
             "Copy response",
             copied,
-            move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_copy_with_feedback(copy_key.clone(), answer_copy.clone(), tx);
+            move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_copy_with_feedback(copy_key.clone(), answer_copy.clone(), tx);
             },
-            t,
+            theme,
         ));
     }
 
@@ -108,20 +121,20 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
                 .help("Reply to this response")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_reply_to(&reply_source, tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_reply_to(&reply_source, tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("reply"),
         );
     }
 
-    let parts = build_meta_parts(s, turn, cost);
+    let parts = build_meta_parts(desktop, turn, cost);
     if !parts.is_empty() {
         bar = bar.child(
             text(parts.join(" · "))
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .ml(S4)
                 .truncate()
                 .shrink()
@@ -137,34 +150,42 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
             .px(S4)
             .gap(S6)
             .center_y()
-            .children(turn.interrupted.then(|| interrupted_mark(t)))
+            .children(turn.interrupted.then(|| interrupted_mark(theme)))
             .child(bar),
     )
 }
 
 /// Marks a turn the user stopped; unlike the footer's actions it stays
 /// visible on earlier turns.
-fn interrupted_mark(t: &Theme) -> El {
+fn interrupted_mark(theme: &Theme) -> El {
     row()
         .key("interrupted")
         .gap(S4)
         .center_y()
-        .child(icon(&ui::CIRCLE_STOP, 11.0).color(t.faint).a11y_hidden())
-        .child(text("Interrupted").font(t.micro_medium).color(t.muted))
+        .child(
+            icon(&ui::CIRCLE_STOP, 11.0)
+                .color(theme.faint)
+                .a11y_hidden(),
+        )
+        .child(
+            text("Interrupted")
+                .font(theme.micro_medium)
+                .color(theme.muted),
+        )
 }
 
-fn build_meta_parts(s: &Desktop, turn: &TurnView<'_>, cost: Option<String>) -> Vec<String> {
+fn build_meta_parts(desktop: &Desktop, turn: &TurnView<'_>, cost: Option<String>) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(summary) = s
+    if let Some(summary) = desktop
         .model
         .selection
         .selected()
-        .and_then(|id| s.model.summary(id))
+        .and_then(|id| desktop.model.summary(id))
     {
         let label = summary
             .model
             .as_deref()
-            .filter(|m| !m.is_empty())
+            .filter(|message| !message.is_empty())
             .unwrap_or(summary.harness_name.as_str());
         if !label.is_empty() {
             parts.push(label.to_owned());
@@ -184,21 +205,21 @@ fn build_meta_parts(s: &Desktop, turn: &TurnView<'_>, cost: Option<String>) -> V
 
 /// T3-calibrated Markdown styling: borderless horizontal-rule tables, crisp
 /// inline code chips, and clean code bodies ready for `code_frame`.
-fn assistant_markdown_style(t: &Theme) -> MarkdownStyle {
+fn assistant_markdown_style(theme: &Theme) -> MarkdownStyle {
     let table_font = TextStyle {
         size: 13.0,
         line_height: 20.0,
-        ..t.body
+        ..theme.body
     };
-    let style = t
+    let style = theme
         .markdown()
-        .inline_code_bg(t.chip_fill)
+        .inline_code_bg(theme.chip_fill)
         .inline_code_pad(4.0)
         .code_block(Color::TRANSPARENT, Color::TRANSPARENT)
         .code_block_padding(S12, 10.0)
         .code_margin(10.0, 12.0)
         .text_width(2.0_f32.mul_add(-CHAT_LANE_PADDING_X, CHAT_CONTENT_MAX_WIDTH));
-    super::markdown::with_table_style(style, table_font, (12.0, 8.0), (10.0, 12.0), true, t)
+    super::markdown::with_table_style(style, table_font, (12.0, 8.0), (10.0, 12.0), true, theme)
 }
 
 fn code_frame_card(
@@ -206,7 +227,7 @@ fn code_frame_card(
     frame: &rune_kit::CodeFrame<'_>,
     msg_key: &str,
     copied_key: Option<&str>,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let block_key = format!("{msg_key}-code-{}", frame.index);
     let copy_id = format!("copy-{block_key}");
@@ -214,10 +235,10 @@ fn code_frame_card(
     let lang = frame.language.unwrap_or("text");
     let code_source = frame.source.to_owned();
     let wrap_key = block_key.clone();
-    let border = if t.kit.dark {
-        t.hairline
+    let border = if theme.kit.dark {
+        theme.hairline
     } else {
-        t.border_control
+        theme.border_control
     };
     let header = row()
         .key("code-header")
@@ -229,13 +250,13 @@ fn code_frame_card(
         .center_y()
         .child(
             icon(language_icon(frame.language), ICON_MD)
-                .color(t.muted)
+                .color(theme.muted)
                 .a11y_hidden(),
         )
         .child(
             text(lang.to_owned())
-                .font(t.mono_small)
-                .color(t.muted)
+                .font(theme.mono_small)
+                .color(theme.muted)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -251,10 +272,10 @@ fn code_frame_card(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .expanded(frame.wrapped)
-                .on_press(move |s: &mut Desktop| {
-                    s.timeline_toggle_code_wrap(wrap_key.clone());
+                .on_press(move |desktop: &mut Desktop| {
+                    desktop.timeline_toggle_code_wrap(wrap_key.clone());
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("wrap"),
         )
         .child(
@@ -262,21 +283,21 @@ fn code_frame_card(
                 .help("Copy code")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_copy_with_feedback(copy_id.clone(), code_source.clone(), tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_copy_with_feedback(copy_id.clone(), code_source.clone(), tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("copy"),
         );
     col()
         .key(block_key)
         .w_full()
         .radius(RADIUS_CONTROL)
-        .fill(t.surface)
+        .fill(theme.surface)
         .border(HAIRLINE, border)
         .clip_rounded(RADIUS_CONTROL)
         .child(header)
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
         .child(card)
 }
 

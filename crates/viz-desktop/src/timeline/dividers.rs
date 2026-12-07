@@ -20,17 +20,17 @@ use crate::{
 /// Horizontal-rule centered divider for a context compaction event (`before →
 /// after tokens` when known, destructive-tinted rules and inline error on
 /// failure) plus an expandable summary panel when the harness supplies one.
-pub fn compaction_divider(s: &Desktop, notice: &CompactionRow, t: &Theme) -> El {
+pub fn compaction_divider(desktop: &Desktop, notice: &CompactionRow, theme: &Theme) -> El {
     let fold_key = format!("{}-summary", notice.key);
     let has_summary = !notice.summary.trim().is_empty();
-    let open = has_summary && s.model.is_fold_open(&fold_key, false);
+    let open = has_summary && desktop.model.is_fold_open(&fold_key, false);
     let failed = notice.status == CompactionStatus::Failed;
     let rule_color = if failed {
-        t.danger.alpha(0.30)
+        theme.danger.alpha(0.30)
     } else {
-        t.hairline
+        theme.hairline
     };
-    let pill = compaction_pill(notice, fold_key, has_summary, open, t);
+    let pill = compaction_pill(notice, fold_key, has_summary, open, theme);
     let line = row()
         .key(format!("{}-line", notice.key))
         .role("separator")
@@ -64,15 +64,15 @@ pub fn compaction_divider(s: &Desktop, notice: &CompactionRow, t: &Theme) -> El 
                     .w_full()
                     .padding(CARD_INSET)
                     .radius(RADIUS_CARD)
-                    .fill(t.surface_recessed)
-                    .border(HAIRLINE, t.hairline)
+                    .fill(theme.surface_recessed)
+                    .border(HAIRLINE, theme.hairline)
                     .child(
                         text(notice.summary.trim())
-                            .font(t.small)
-                            .color(t.muted)
+                            .font(theme.small)
+                            .color(theme.muted)
                             .wrap()
                             .selectable(true)
-                            .selection_color(t.kit.selection()),
+                            .selection_color(theme.kit.selection()),
                     ),
             ),
         );
@@ -84,13 +84,15 @@ pub fn compaction_divider(s: &Desktop, notice: &CompactionRow, t: &Theme) -> El 
     }
 }
 
-fn compaction_content(notice: &CompactionRow, t: &Theme) -> (El, &'static str) {
+fn compaction_content(notice: &CompactionRow, theme: &Theme) -> (El, &'static str) {
     let failed = notice.status == CompactionStatus::Failed;
     let (glyph, label, color) = match notice.status {
-        CompactionStatus::InProgress => (&ui::MINIMIZE2, "Compacting context…", t.muted),
-        CompactionStatus::Completed => (&ui::MINIMIZE2, "Context compacted", t.muted),
-        CompactionStatus::Failed => (&ui::CIRCLE_ALERT, "Context compaction failed", t.danger),
-        CompactionStatus::Cancelled => (&ui::CIRCLE_STOP, "Context compaction stopped", t.muted),
+        CompactionStatus::InProgress => (&ui::MINIMIZE2, "Compacting context…", theme.muted),
+        CompactionStatus::Completed => (&ui::MINIMIZE2, "Context compacted", theme.muted),
+        CompactionStatus::Failed => (&ui::CIRCLE_ALERT, "Context compaction failed", theme.danger),
+        CompactionStatus::Cancelled => {
+            (&ui::CIRCLE_STOP, "Context compaction stopped", theme.muted)
+        }
     };
     let mut inner = row()
         .gap(S6)
@@ -98,25 +100,25 @@ fn compaction_content(notice: &CompactionRow, t: &Theme) -> (El, &'static str) {
         .shrink()
         .min_w(0.0)
         .child(icon(glyph, ICON_SMALL).color(color).a11y_hidden())
-        .child(text(label).font(t.small).color(color));
+        .child(text(label).font(theme.small).color(color));
     if notice.status == CompactionStatus::Completed
         && let (Some(before), Some(after)) = (notice.tokens_before, notice.tokens_after)
     {
         inner = inner
             .child(
                 text(format_compact_tokens(before))
-                    .font(t.small)
-                    .color(t.muted),
+                    .font(theme.small)
+                    .color(theme.muted),
             )
             .child(
                 icon(&ui::ARROW_RIGHT, ICON_SMALL)
-                    .color(t.faint)
+                    .color(theme.faint)
                     .a11y_hidden(),
             )
             .child(
                 text(format!("{} tokens", format_compact_tokens(after)))
-                    .font(t.small)
-                    .color(t.muted),
+                    .font(theme.small)
+                    .color(theme.muted),
             );
     }
     if failed
@@ -124,12 +126,12 @@ fn compaction_content(notice: &CompactionRow, t: &Theme) -> (El, &'static str) {
             .error
             .as_deref()
             .map(str::trim)
-            .filter(|e| !e.is_empty())
+            .filter(|entry| !entry.is_empty())
     {
         inner = inner.child(
             text(format!("· {err}"))
-                .font(t.small)
-                .color(t.danger.alpha(0.82))
+                .font(theme.small)
+                .color(theme.danger.alpha(0.82))
                 .truncate()
                 .shrink()
                 .min_w(0.0),
@@ -143,9 +145,9 @@ fn compaction_pill(
     fold_key: String,
     has_summary: bool,
     open: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let (content, label) = compaction_content(notice, t);
+    let (content, label) = compaction_content(notice, theme);
     let mut pill = row()
         .key(format!("{}-pill", notice.key))
         .px(S8)
@@ -161,15 +163,15 @@ fn compaction_pill(
             .error
             .as_deref()
             .map(str::trim)
-            .filter(|e| !e.is_empty())
+            .filter(|entry| !entry.is_empty())
     {
         pill = pill.help(err.to_owned());
     }
     if has_summary {
-        pill = ui::disclosure(pill, open, t)
+        pill = ui::disclosure(pill, open, theme)
             .label(label)
             .on_press_tx(super::toggle_fold(fold_key, false, None))
-            .child(ui::disclosure_chevron(open, ICON_SMALL, t));
+            .child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
     pill
 }
@@ -202,19 +204,19 @@ pub fn status_divider(
     key: &str,
     stop_reason: &viz_client::protocol::StopReason,
     words: &str,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let glyph = if *stop_reason == viz_client::protocol::StopReason::Cancelled {
         &ui::CIRCLE_STOP
     } else {
         &ui::INFO
     };
-    hairline_divider(key, glyph, words, t.muted, t).role("status")
+    hairline_divider(key, glyph, words, theme.muted, theme).role("status")
 }
 
 /// Compact surface card for non-text ACP media blocks (`Image`, `Audio`,
 /// `ResourceLink`, `Resource`).
-pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
+pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
     let (label, glyph) = match media.block.kind {
         ContentKind::Image => ("Image", &ui::FILE),
         ContentKind::Audio => ("Audio", &ui::FILE),
@@ -236,7 +238,7 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
         .payload
         .get("uri")
         .and_then(serde_json::Value::as_str)
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
         .map(str::to_owned);
 
     let mut card = row()
@@ -247,37 +249,37 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
         .gap(S8)
         .center_y()
         .radius(RADIUS_CARD)
-        .fill(t.surface)
-        .border(HAIRLINE, t.hairline)
-        .child(icon(glyph, ICON_MD).color(t.muted).a11y_hidden())
-        .child(rune_kit::Badge::new(label).build(&t.kit).key("kind"))
+        .fill(theme.surface)
+        .border(HAIRLINE, theme.hairline)
+        .child(icon(glyph, ICON_MD).color(theme.muted).a11y_hidden())
+        .child(rune_kit::Badge::new(label).build(&theme.kit).key("kind"))
         .child(
             text(name)
-                .font(t.small)
-                .color(t.text)
+                .font(theme.small)
+                .color(theme.text)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
         );
 
-    if let (Some(thread), Some(blob)) = (s.model.selection.selected(), &media.blob) {
+    if let (Some(thread), Some(blob)) = (desktop.model.selection.selected(), &media.blob) {
         let id = blob.id.clone();
         let preview_name = name.to_owned();
         card = card.child(
             rune_kit::Button::new("Preview")
-                .variant(rune_kit::ButtonVariant::GhostMuted)
-                .control_size(crate::theme::Size::Micro.kit())
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(Size::Micro.kit())
                 .icon(&ui::EYE)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_open_attachment_preview(
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_open_attachment_preview(
                         thread,
                         id.clone(),
                         preview_name.clone(),
                         tx,
                     );
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("preview"),
         );
     }
@@ -285,13 +287,13 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
     if let Some(url) = uri {
         card = card.child(
             rune_kit::Button::new("Open")
-                .variant(rune_kit::ButtonVariant::GhostMuted)
-                .control_size(crate::theme::Size::Micro.kit())
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(Size::Micro.kit())
                 .icon(&ui::EXTERNAL_LINK)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_open_url(&url, tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_open_url(&url, tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("open"),
         );
     }
@@ -303,14 +305,14 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
 /// the latest turn a quiet `Continue` that asks the agent to pick up where it
 /// stopped.
 pub fn error_banner(
-    s: &Desktop,
+    desktop: &Desktop,
     key: &str,
     failure: Option<&viz_client::protocol::RunFailure>,
     message: &str,
     latest: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> Option<El> {
-    if s.model.timeline.dismissed_errors.contains(key) {
+    if desktop.model.timeline.dismissed_errors.contains(key) {
         return None;
     }
     let tone = match failure.map(|failure| failure.reason) {
@@ -329,12 +331,12 @@ pub fn error_banner(
         )
         | None => Tone::Danger,
     };
-    let ink = tone.color(t);
+    let ink = tone.color(theme);
     let dismiss_key = key.to_owned();
     let mut actions = row().gap(S2).center_y();
     if latest
-        && s.model.connected()
-        && !s.model.busy()
+        && desktop.model.connected()
+        && !desktop.model.busy()
         && failure.map(|failure| failure.reason) != Some(FailureReason::Auth)
     {
         actions = actions.child(
@@ -342,10 +344,10 @@ pub fn error_banner(
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .icon(&ui::ROTATE_CCW)
-                .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_resume(tx);
+                .on_press_tx(|desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_resume(tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("continue"),
         );
     }
@@ -354,10 +356,10 @@ pub fn error_banner(
             .help("Dismiss")
             .variant(rune_kit::IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_dismiss_error(dismiss_key.clone(), tx);
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_dismiss_error(dismiss_key.clone(), tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("dismiss"),
     );
     let body = col()
@@ -367,13 +369,13 @@ pub fn error_banner(
         .gap(S2)
         .child(
             text(viz_transcript::present::run_error_heading(failure))
-                .font(t.small_medium)
-                .color(t.text),
+                .font(theme.small_medium)
+                .color(theme.text),
         )
         .children((!message.trim().is_empty()).then(|| {
             text(message.trim())
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
                 .wrap_anywhere()
         }))
         .children(
@@ -381,7 +383,12 @@ pub fn error_banner(
                 .and_then(|failure| {
                     viz_transcript::present::run_failure_certainty_note(failure.certainty)
                 })
-                .map(|note| text(note).font(t.small).color(t.muted).wrap_anywhere()),
+                .map(|note| {
+                    text(note)
+                        .font(theme.small)
+                        .color(theme.muted)
+                        .wrap_anywhere()
+                }),
         );
     Some(
         col().key(key.to_owned()).w_full().py(S6).child(
@@ -413,7 +420,7 @@ fn hairline_divider(
     glyph: &'static rune::Icon,
     label: &str,
     color: rune::Color,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     row()
         .key(key.to_owned())
@@ -421,13 +428,13 @@ fn hairline_divider(
         .py(S6)
         .gap(S8)
         .center_y()
-        .child(ui::rule(t).grow(1.0).w(0.0))
+        .child(ui::rule(theme).grow(1.0).w(0.0))
         .child(
             row()
                 .gap(S6)
                 .center_y()
-                .child(icon(glyph, ICON_SMALL).color(t.faint).a11y_hidden())
-                .child(text(label).font(t.micro).color(color)),
+                .child(icon(glyph, ICON_SMALL).color(theme.faint).a11y_hidden())
+                .child(text(label).font(theme.micro).color(color)),
         )
-        .child(ui::rule(t).grow(1.0).w(0.0))
+        .child(ui::rule(theme).grow(1.0).w(0.0))
 }

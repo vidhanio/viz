@@ -33,8 +33,8 @@ enum TabState {
 }
 
 /// The rail column.
-pub(super) fn rail(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
-    let keyboard = s.model.composer.model_menu.column == PickerColumn::Rail;
+pub(super) fn rail(desktop: &Desktop, list: &PickerList<'_>, theme: &Theme) -> El {
+    let keyboard = desktop.model.composer.model_menu.column == PickerColumn::Rail;
     let favorites = list.tab == RailTab::Favorites;
     let mut rail = col()
         .key("model-rail")
@@ -44,7 +44,7 @@ pub(super) fn rail(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
         .h_full()
         .padding(S4)
         .gap(S4)
-        .fill(t.surface_recessed)
+        .fill(theme.surface_recessed)
         .instant_changes()
         .child(button(
             RailTab::Favorites,
@@ -61,15 +61,19 @@ pub(super) fn rail(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
                 TabState::Idle
             },
             keyboard,
-            if favorites { t.warning } else { t.muted },
-            t,
+            if favorites {
+                theme.warning
+            } else {
+                theme.muted
+            },
+            theme,
         ))
         .child(
             row()
                 .w_full()
                 .px(S4)
                 .py(S2)
-                .child(el().w_full().h(HAIRLINE).fill(t.hairline))
+                .child(el().w_full().h(HAIRLINE).fill(theme.hairline))
                 .a11y_hidden(),
         );
     for catalog in &list.catalogs {
@@ -95,8 +99,8 @@ pub(super) fn rail(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
             label,
             state,
             keyboard,
-            if locked_out { t.faint } else { t.text },
-            t,
+            if locked_out { theme.faint } else { theme.text },
+            theme,
         ));
     }
     rail
@@ -114,7 +118,7 @@ fn button(
     state: TabState,
     keyboard: bool,
     ink: Color,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let active = state == TabState::Active;
     let selectable = state != TabState::Locked;
@@ -136,15 +140,15 @@ fn button(
         .center()
         .radius(RADIUS_CONTROL)
         .fill(if active {
-            t.selected
+            theme.selected
         } else {
             Color::TRANSPARENT
         });
     if selectable {
         item = item
-            .hover(t.hover_wash)
+            .hover(theme.hover_wash)
             .hover_group()
-            .on_press_tx(move |s: &mut Desktop, tx| s.model_picker_tab(tab.clone(), tx))
+            .on_press_tx(move |desktop: &mut Desktop, tx| desktop.model_picker_tab(tab.clone(), tx))
             .child(
                 icon(glyph, size)
                     .color(ink)
@@ -160,12 +164,12 @@ fn button(
             el().key("model-rail-pill")
                 .size(PILL_W, PILL_H)
                 .radius(RADIUS_PILL)
-                .fill(t.accent)
+                .fill(theme.accent)
                 .pin(None, Some((BUTTON - PILL_H) / 2.0), Some(-S4), None)
                 .a11y_hidden(),
         ));
         if keyboard {
-            item = item.focus_ring_for(FIELD, HAIRLINE, -HAIRLINE, t.accent);
+            item = item.focus_ring_for(FIELD, HAIRLINE, -HAIRLINE, theme.accent);
         }
     }
     item

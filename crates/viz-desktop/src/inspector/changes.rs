@@ -25,14 +25,14 @@ struct TreeFile {
 }
 
 /// Renders the classic Git changes tree section for threads in a Git project.
-pub(super) fn section(s: &Desktop, t: &Theme) -> Option<El> {
-    let project = s.model.project()?;
+pub(super) fn section(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let project = desktop.model.project()?;
     if !project.git {
         return None;
     }
 
-    let Some(status) = s.model.git.status.as_ref() else {
-        return Some(loading_section(s, t));
+    let Some(status) = desktop.model.git.status.as_ref() else {
+        return Some(loading_section(desktop, theme));
     };
 
     let changes = &status.changes;
@@ -78,7 +78,7 @@ pub(super) fn section(s: &Desktop, t: &Theme) -> Option<El> {
         }
     }
 
-    let trailing = section_trailing(s, total_files, changes.stats, folder_keys, t);
+    let trailing = section_trailing(desktop, total_files, changes.stats, folder_keys, theme);
     let mut body = Vec::new();
     if total_files == 0 {
         body.push(
@@ -91,15 +91,19 @@ pub(super) fn section(s: &Desktop, t: &Theme) -> Option<El> {
                 .center_y()
                 .child(
                     icon(&ui::CIRCLE_CHECK, ICON_MD)
-                        .color(t.faint)
+                        .color(theme.faint)
                         .a11y_hidden(),
                 )
-                .child(text("Working tree clean").font(t.small).color(t.muted)),
+                .child(
+                    text("Working tree clean")
+                        .font(theme.small)
+                        .color(theme.muted),
+                ),
         );
     } else {
         for group in &groups {
             if let Some(tree) = &group.tree {
-                body.push(change_group(s, group, tree, t));
+                body.push(change_group(desktop, group, tree, theme));
             }
         }
     }
@@ -107,25 +111,25 @@ pub(super) fn section(s: &Desktop, t: &Theme) -> Option<El> {
     if changes.incomplete {
         body.push(
             text("Some files or line counts were omitted")
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
                 .px(S8)
                 .py(S4),
         );
     }
 
     Some(collapsible_section(
-        s,
+        desktop,
         "inspector-changes",
         "Changes",
         true,
         trailing,
         body,
-        t,
+        theme,
     ))
 }
 
-fn loading_section(s: &Desktop, t: &Theme) -> El {
+fn loading_section(desktop: &Desktop, theme: &Theme) -> El {
     let loading = row()
         .key("inspector-git-loading")
         .w_full()
@@ -133,9 +137,21 @@ fn loading_section(s: &Desktop, t: &Theme) -> El {
         .py(S6)
         .gap(S6)
         .center_y()
-        .child(ui::spinner(t))
-        .child(text("Checking status…").font(t.small).color(t.muted));
-    collapsible_section(s, "inspector-changes", "Changes", true, None, [loading], t)
+        .child(ui::spinner(theme))
+        .child(
+            text("Checking status…")
+                .font(theme.small)
+                .color(theme.muted),
+        );
+    collapsible_section(
+        desktop,
+        "inspector-changes",
+        "Changes",
+        true,
+        None,
+        [loading],
+        theme,
+    )
 }
 
 struct ChangeGroupSpec {
@@ -160,11 +176,11 @@ impl ChangeGroupSpec {
 }
 
 fn section_trailing(
-    s: &Desktop,
+    desktop: &Desktop,
     total_files: usize,
     stats: GitLineStats,
     folder_keys: Vec<String>,
-    t: &Theme,
+    theme: &Theme,
 ) -> Option<El> {
     let has_stats = stats.added > 0 || stats.removed > 0;
     let has_folders = !folder_keys.is_empty();
@@ -176,20 +192,20 @@ fn section_trailing(
     if has_stats {
         let added = u32::try_from(stats.added).unwrap_or(u32::MAX);
         let removed = u32::try_from(stats.removed).unwrap_or(u32::MAX);
-        strip = strip.child(ui::diff_stat(added, removed, t));
+        strip = strip.child(ui::diff_stat(added, removed, theme));
     }
     if total_files > 0 {
         strip = strip.child(
             text(total_files.to_string())
                 .key("file-count")
-                .font(t.mono_micro)
-                .color(t.faint),
+                .font(theme.mono_micro)
+                .color(theme.faint),
         );
     }
     if has_folders {
         let all_open = folder_keys
             .iter()
-            .all(|key| s.model.is_fold_open(key, true));
+            .all(|key| desktop.model.is_fold_open(key, true));
         let next_expand = !all_open;
         strip = strip.child(
             rune_kit::IconButton::new(if all_open {
@@ -204,10 +220,10 @@ fn section_trailing(
             })
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_toggle_changed_folders(folder_keys.clone(), next_expand, tx);
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_toggle_changed_folders(folder_keys.clone(), next_expand, tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("inspector-git-toggle-folders"),
         );
     }
@@ -258,27 +274,28 @@ fn build_tree(group_key: &str, files: &[TreeFile]) -> TreeModel<FileNode<TreeFil
 }
 
 fn change_group(
-    s: &Desktop,
+    desktop: &Desktop,
     group: &ChangeGroupSpec,
     tree: &TreeModel<FileNode<TreeFile>>,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let prefix = group.prefix;
     let title = group.title;
     let danger = group.danger;
     let files = &group.files;
     let fold_key = format!("{prefix}-group");
-    let open = s.model.is_fold_open(&fold_key, true);
+    let open = desktop.model.is_fold_open(&fold_key, true);
     let toggle_key = fold_key;
-    let (group_added, group_removed) = files.iter().fold((0_u32, 0_u32), |(a, r), file| {
-        let Some(stats) = file.stats else {
-            return (a, r);
-        };
-        (
-            a.saturating_add(u32::try_from(stats.added).unwrap_or(u32::MAX)),
-            r.saturating_add(u32::try_from(stats.removed).unwrap_or(u32::MAX)),
-        )
-    });
+    let (group_added, group_removed) =
+        files.iter().fold((0_u32, 0_u32), |(added, removed), file| {
+            let Some(stats) = file.stats else {
+                return (added, removed);
+            };
+            (
+                added.saturating_add(u32::try_from(stats.added).unwrap_or(u32::MAX)),
+                removed.saturating_add(u32::try_from(stats.removed).unwrap_or(u32::MAX)),
+            )
+        });
 
     let header = ui::disclosure(
         row()
@@ -290,18 +307,22 @@ fn change_group(
             .center_y()
             .radius(RADIUS_SM),
         open,
-        t,
+        theme,
     )
     .label(format!("{title} ({})", files.len()))
-    .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-        s.timeline_toggle_fold(&toggle_key, true, None, Some(tx));
+    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+        desktop.timeline_toggle_fold(&toggle_key, true, None, Some(tx));
     })
-    .child(ui::disclosure_chevron(open, ICON_SMALL, t))
+    .child(ui::disclosure_chevron(open, ICON_SMALL, theme))
     .child(
         text(title)
-            .font(t.small_medium)
-            .color(if danger { t.danger } else { t.text_secondary })
-            .group_color(if danger { t.danger } else { t.text })
+            .font(theme.small_medium)
+            .color(if danger {
+                theme.danger
+            } else {
+                theme.text_secondary
+            })
+            .group_color(if danger { theme.danger } else { theme.text })
             .truncate()
             .shrink()
             .min_w(0.0),
@@ -309,13 +330,13 @@ fn change_group(
     .child(el().grow(1.0).min_w(0.0).a11y_hidden())
     .children(
         (group_added > 0 || group_removed > 0)
-            .then(|| ui::diff_stat(group_added, group_removed, t)),
+            .then(|| ui::diff_stat(group_added, group_removed, theme)),
     )
     .child(
         text(files.len().to_string())
             .key("file-count")
-            .font(t.mono_micro)
-            .color(if danger { t.danger } else { t.faint })
+            .font(theme.mono_micro)
+            .color(if danger { theme.danger } else { theme.faint })
             .ml(S4),
     );
 
@@ -326,7 +347,7 @@ fn change_group(
         .child(header);
     if open {
         let mut rows = Vec::new();
-        render_branch(s, tree, None, 0, prefix, &mut rows, t);
+        render_branch(desktop, tree, None, 0, prefix, &mut rows, theme);
         block = block.child(
             col()
                 .key(format!("{prefix}-rows"))
@@ -355,13 +376,13 @@ fn collect_folder_keys(
 }
 
 fn render_branch(
-    s: &Desktop,
+    desktop: &Desktop,
     tree: &TreeModel<FileNode<TreeFile>>,
     parent: Option<&str>,
     depth: u32,
     prefix: &str,
     out: &mut Vec<El>,
-    t: &Theme,
+    theme: &Theme,
 ) {
     #[expect(
         clippy::cast_precision_loss,
@@ -375,13 +396,13 @@ fn render_branch(
         };
         if node.dir {
             let fold_key = format!("{prefix}-dir-{}", node.path);
-            let open = s.model.is_fold_open(&fold_key, true);
-            out.push(folder_row(node, fold_key, open, indent, t));
+            let open = desktop.model.is_fold_open(&fold_key, true);
+            out.push(folder_row(node, fold_key, open, indent, theme));
             if open {
-                render_branch(s, tree, Some(id), depth + 1, prefix, out, t);
+                render_branch(desktop, tree, Some(id), depth + 1, prefix, out, theme);
             }
         } else if let Some(file) = &node.data {
-            out.push(file_row(node, file, prefix, indent, t));
+            out.push(file_row(node, file, prefix, indent, theme));
         }
     }
 }
@@ -391,7 +412,7 @@ fn folder_row(
     fold_key: String,
     open: bool,
     indent: f32,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let row_key = format!("{fold_key}-row");
     let anchor = row_key.clone();
@@ -406,23 +427,23 @@ fn folder_row(
         .gap(S6)
         .center_y()
         .radius(RADIUS_SM);
-    ui::disclosure(base, open, t)
+    ui::disclosure(base, open, theme)
         .label(format!("Folder {}", node.name))
-        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.timeline_toggle_fold(&toggle_key, true, Some(anchor.clone()), Some(tx));
+        .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            desktop.timeline_toggle_fold(&toggle_key, true, Some(anchor.clone()), Some(tx));
         })
-        .child(ui::disclosure_chevron(open, ICON_SMALL, t))
+        .child(ui::disclosure_chevron(open, ICON_SMALL, theme))
         .child(
             icon(if open { &ui::FOLDER_OPEN } else { &ui::FOLDER }, ICON_MD)
-                .color(t.muted)
-                .group_color(t.text)
+                .color(theme.muted)
+                .group_color(theme.text)
                 .a11y_hidden(),
         )
         .child(
             text(&node.name)
-                .font(t.mono_small)
-                .color(t.muted)
-                .group_color(t.text)
+                .font(theme.mono_small)
+                .color(theme.muted)
+                .group_color(theme.text)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -436,14 +457,14 @@ fn file_row(
     file: &TreeFile,
     prefix: &str,
     indent: f32,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let (badge, badge_color) = status_mark(file.kind, t);
+    let (badge, badge_color) = status_mark(file.kind, theme);
     let deleted = file.kind == GitFileKind::Deleted;
     let name_color = match file.kind {
-        GitFileKind::Deleted => t.muted,
-        GitFileKind::Conflicted => t.danger,
-        _ => t.text,
+        GitFileKind::Deleted => theme.muted,
+        GitFileKind::Conflicted => theme.danger,
+        _ => theme.text,
     };
     let tooltip = file.previous_path.as_ref().map_or_else(
         || file.display_path.clone(),
@@ -468,13 +489,13 @@ fn file_row(
         item = item
             .role("button")
             .label(format!("Preview {}", file.display_path))
-            .hover(t.hover_wash)
-            .press(t.pressed_wash)
+            .hover(theme.hover_wash)
+            .press(theme.pressed_wash)
             .hover_group()
             .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_open_file_preview(open_path.clone(), None, tx);
+            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_open_file_preview(open_path.clone(), None, tx);
             });
     }
 
@@ -482,18 +503,18 @@ fn file_row(
         (stats.added > 0 || stats.removed > 0).then(|| {
             let added = u32::try_from(stats.added).unwrap_or(u32::MAX);
             let removed = u32::try_from(stats.removed).unwrap_or(u32::MAX);
-            ui::diff_stat(added, removed, t)
+            ui::diff_stat(added, removed, theme)
         })
     });
 
     item.child(
         icon(ui::file_icon(&node.name), ICON_MD)
-            .color(t.muted)
+            .color(theme.muted)
             .a11y_hidden(),
     )
     .child(
         text(&node.name)
-            .font(t.mono_small)
+            .font(theme.mono_small)
             .color(name_color)
             .grow(1.0)
             .shrink()
@@ -508,20 +529,20 @@ fn file_row(
             .w(S12)
             .justify_end()
             .a11y_hidden()
-            .child(text(badge).font(t.mono_micro).color(badge_color)),
+            .child(text(badge).font(theme.mono_micro).color(badge_color)),
     )
 }
 
-const fn status_mark(kind: GitFileKind, t: &Theme) -> (&'static str, Color) {
+const fn status_mark(kind: GitFileKind, theme: &Theme) -> (&'static str, Color) {
     match kind {
-        GitFileKind::Added => ("A", t.success),
-        GitFileKind::Untracked => ("U", t.success),
-        GitFileKind::Modified => ("M", t.warning),
-        GitFileKind::Deleted => ("D", t.danger),
-        GitFileKind::Renamed => ("R", t.info),
-        GitFileKind::Copied => ("C", t.info),
-        GitFileKind::TypeChanged => ("T", t.warning),
-        GitFileKind::Conflicted => ("!", t.danger),
-        GitFileKind::Other => ("·", t.muted),
+        GitFileKind::Added => ("A", theme.success),
+        GitFileKind::Untracked => ("U", theme.success),
+        GitFileKind::Modified => ("M", theme.warning),
+        GitFileKind::Deleted => ("D", theme.danger),
+        GitFileKind::Renamed => ("R", theme.info),
+        GitFileKind::Copied => ("C", theme.info),
+        GitFileKind::TypeChanged => ("T", theme.warning),
+        GitFileKind::Conflicted => ("!", theme.danger),
+        GitFileKind::Other => ("·", theme.muted),
     }
 }

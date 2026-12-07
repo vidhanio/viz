@@ -49,8 +49,8 @@ fn toggle_fold(
     default_open: bool,
     anchor: Option<String>,
 ) -> impl Fn(&mut Desktop, &mut Tx) + 'static {
-    move |s: &mut Desktop, tx: &mut Tx| {
-        s.timeline_toggle_fold(&key, default_open, anchor.clone(), Some(tx));
+    move |desktop: &mut Desktop, tx: &mut Tx| {
+        desktop.timeline_toggle_fold(&key, default_open, anchor.clone(), Some(tx));
     }
 }
 
@@ -255,19 +255,19 @@ impl RowIndex {
 
     fn rebuild_all(
         &mut self,
-        s: &Desktop,
+        desktop: &Desktop,
         transcript: &crate::state::Transcript,
         has_status: bool,
     ) {
         self.clear();
-        self.reindex_from_tail(s, transcript, has_status);
+        self.reindex_from_tail(desktop, transcript, has_status);
     }
 
     /// Rebuilds rows from existing pre-projected turns after a fold toggle
     /// without re-scanning transcript items, changed files, or tool diffs.
     fn rebuild_rows_for_folds(
         &mut self,
-        s: &Desktop,
+        desktop: &Desktop,
         transcript: &crate::state::Transcript,
         has_status: bool,
     ) {
@@ -275,7 +275,7 @@ impl RowIndex {
         for (turn_idx, entry) in self.prefix_turns.iter_mut().enumerate() {
             entry.row_start = self.prefix_rows.len();
             push_turn_rows(
-                s,
+                desktop,
                 transcript,
                 &entry.turn,
                 TurnSlot::Prefix(turn_idx),
@@ -284,9 +284,15 @@ impl RowIndex {
         }
         self.tail_rows.clear();
         if let Some(tail) = &self.tail_turn {
-            push_turn_rows(s, transcript, tail, TurnSlot::Tail, &mut self.tail_rows);
+            push_turn_rows(
+                desktop,
+                transcript,
+                tail,
+                TurnSlot::Tail,
+                &mut self.tail_rows,
+            );
         }
-        push_bookends(&s.model, has_status, &mut self.tail_rows);
+        push_bookends(&desktop.model, has_status, &mut self.tail_rows);
     }
 
     /// Re-indexes only from [`Self::prefix_item_end`] onward, promoting any
@@ -297,11 +303,11 @@ impl RowIndex {
     /// refresh `tool_diffs` for newly indexed items.
     fn reindex_from_tail(
         &mut self,
-        s: &Desktop,
+        desktop: &Desktop,
         transcript: &crate::state::Transcript,
         has_status: bool,
     ) -> usize {
-        let m = &s.model;
+        let model = &desktop.model;
         let history_len = transcript.displayed_history().len();
         while self.prefix_item_end() > history_len {
             if let Some(popped) = self.prefix_turns.pop() {
@@ -315,10 +321,10 @@ impl RowIndex {
         let tail_spec = specs.pop();
         for spec in specs {
             let turn_idx = self.prefix_turns.len();
-            let projected = ProjectedTurn::build(m, transcript, spec, false);
+            let projected = ProjectedTurn::build(model, transcript, spec, false);
             let row_start = self.prefix_rows.len();
             push_turn_rows(
-                s,
+                desktop,
                 transcript,
                 &projected,
                 TurnSlot::Prefix(turn_idx),
@@ -331,9 +337,9 @@ impl RowIndex {
         }
         self.tail_rows.clear();
         self.tail_turn = tail_spec.map(|spec| {
-            let projected = ProjectedTurn::build(m, transcript, spec, true);
+            let projected = ProjectedTurn::build(model, transcript, spec, true);
             push_turn_rows(
-                s,
+                desktop,
                 transcript,
                 &projected,
                 TurnSlot::Tail,
@@ -341,26 +347,26 @@ impl RowIndex {
             );
             projected
         });
-        push_bookends(m, has_status, &mut self.tail_rows);
+        push_bookends(model, has_status, &mut self.tail_rows);
         start_offset
     }
 
-    fn build(&self, s: &Desktop, index: usize, t: &'static Theme) -> El {
+    fn build(&self, desktop: &Desktop, index: usize, theme: &'static Theme) -> El {
         let Some(spec) = self.get(index) else {
             return rune::el();
         };
         match spec.kind {
-            RowKind::BareWorking => lane(bare_working(t)),
-            RowKind::StatusLines => status_line::timeline_status(s, t).map_or_else(
+            RowKind::BareWorking => lane(bare_working(theme)),
+            RowKind::StatusLines => status_line::timeline_status(desktop, theme).map_or_else(
                 || lane(rune::el().key("thread-status-lines").h(0.0).a11y_hidden()),
                 lane,
             ),
-            kind => self.build_turn_row(s, kind, t),
+            kind => self.build_turn_row(desktop, kind, theme),
         }
     }
 
-    fn build_turn_row(&self, s: &Desktop, kind: RowKind, t: &'static Theme) -> El {
-        let transcript = s
+    fn build_turn_row(&self, desktop: &Desktop, kind: RowKind, theme: &'static Theme) -> El {
+        let transcript = desktop
             .model
             .transcript()
             .expect("turn rows belong to a loaded transcript");
@@ -369,12 +375,12 @@ impl RowIndex {
                 let Some(item) = item_by_index(transcript, item_index) else {
                     return rune::el();
                 };
-                render_item(s, item, pos, t)
+                render_item(desktop, item, pos, theme)
             }
             RowKind::Continue(item_index) => {
                 let item = item_by_index(transcript, item_index)
                     .expect("continue prompt has a transcript boundary");
-                lane(user_row::continue_prompt(s, item.key(), t).pb(S4))
+                lane(user_row::continue_prompt(desktop, item.key(), theme).pb(S4))
             }
             RowKind::Prose { item, streaming } => {
                 let Some(TimelineItem::Text {
@@ -384,20 +390,23 @@ impl RowIndex {
                     return rune::el();
                 };
                 if streaming {
-                    lane(assistant_row::prose(s, key, source, true, t).pb(S4))
+                    lane(assistant_row::prose(desktop, key, source, true, theme).pb(S4))
                 } else {
-                    let copied = s
+                    let copied = desktop
                         .model
                         .timeline
                         .copied_key
                         .as_deref()
-                        .is_some_and(|k| k.starts_with(key.as_str()));
-                    let wrap_hash = wrapped_hash_for(&s.model.timeline.wrapped_code, key);
-                    let cwd = s.model.thread_state().map_or("", |st| st.cwd.as_str());
+                        .is_some_and(|open_key| open_key.starts_with(key.as_str()));
+                    let wrap_hash = wrapped_hash_for(&desktop.model.timeline.wrapped_code, key);
+                    let cwd = desktop
+                        .model
+                        .thread_state()
+                        .map_or("", |st| st.cwd.as_str());
                     rune::memo(
                         key.as_str(),
-                        (t.kit.dark, copied, wrap_hash, cwd.len(), source.len()),
-                        || lane(assistant_row::prose(s, key, source, false, t).pb(S4)),
+                        (theme.kit.dark, copied, wrap_hash, cwd.len(), source.len()),
+                        || lane(assistant_row::prose(desktop, key, source, false, theme).pb(S4)),
                     )
                 }
             }
@@ -409,9 +418,15 @@ impl RowIndex {
                 };
                 let turn = projected.to_view(transcript);
                 match kind {
-                    RowKind::LiveWorkingHeader(_) => fold::live_working_header(s, &turn, t),
-                    RowKind::WorkFoldHeader(_) => fold::completed_fold_header(s, &turn, t),
-                    RowKind::TurnTrailer(_) => render_turn_trailer(s, &turn, is_latest, t),
+                    RowKind::LiveWorkingHeader(_) => {
+                        fold::live_working_header(desktop, &turn, theme)
+                    }
+                    RowKind::WorkFoldHeader(_) => {
+                        fold::completed_fold_header(desktop, &turn, theme)
+                    }
+                    RowKind::TurnTrailer(_) => {
+                        render_turn_trailer(desktop, &turn, is_latest, theme)
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -427,35 +442,35 @@ impl RowIndex {
                 let Some(group) = projected.work_group(segment) else {
                     return rune::el();
                 };
-                work_log::work_group_header_row(s, group, default_open, in_fold, t)
+                work_log::work_group_header_row(desktop, group, default_open, in_fold, theme)
             }
             RowKind::WorkEntry { item, in_fold } => {
                 let Some((entry, streaming)) = turn_items(transcript, item, item + 1).next() else {
                     return rune::el();
                 };
-                work_log::entry_header_row(s, entry, streaming, in_fold, t)
+                work_log::entry_header_row(desktop, entry, streaming, in_fold, theme)
             }
             RowKind::WorkInspector(item) => {
                 let Some((entry, streaming)) = turn_items(transcript, item, item + 1).next() else {
                     return rune::el();
                 };
-                work_log::entry_inspector_row(s, entry, streaming, t)
+                work_log::entry_inspector_row(desktop, entry, streaming, theme)
             }
             RowKind::WorkThoughtPreview(item) => {
                 let Some(entry) = item_by_index(transcript, item) else {
                     return rune::el();
                 };
-                work_log::thought_live_preview_row(entry, t)
+                work_log::thought_live_preview_row(entry, theme)
             }
             RowKind::BareWorking | RowKind::StatusLines => unreachable!(),
         }
     }
 }
 
-fn push_bookends(m: &crate::state::Model, has_status: bool, rows: &mut Vec<RowSpec>) {
-    let transcript = m.transcript();
+fn push_bookends(model: &crate::state::Model, has_status: bool, rows: &mut Vec<RowSpec>) {
+    let transcript = model.transcript();
     if transcript.is_none_or(|thread| thread.items.is_empty() && thread.acp_partial.is_empty())
-        && m.busy()
+        && model.busy()
     {
         rows.push(RowSpec {
             key: RowKey::BareWorking,
@@ -471,13 +486,13 @@ fn push_bookends(m: &crate::state::Model, has_status: bool, rows: &mut Vec<RowSp
 }
 
 fn push_turn_rows(
-    s: &Desktop,
+    desktop: &Desktop,
     transcript: &crate::state::Transcript,
     projected: &ProjectedTurn,
     slot: TurnSlot,
     rows: &mut Vec<RowSpec>,
 ) {
-    let m = &s.model;
+    let model = &desktop.model;
     let turn = &projected.spec;
 
     // 1. Leading prompt / continuation / task-result rows.
@@ -493,7 +508,7 @@ fn push_turn_rows(
     } else if projected.has_work() {
         let fold_key = format!("{}-fold", turn.key);
         let default_open = projected.interrupted || projected.work.failures > 0;
-        let open = m.is_fold_open(&fold_key, default_open);
+        let open = model.is_fold_open(&fold_key, default_open);
         rows.push(RowSpec {
             key: RowKey::WorkFold(turn.key.clone()),
             kind: RowKind::WorkFoldHeader(slot),
@@ -505,7 +520,7 @@ fn push_turn_rows(
 
     // 3. Interleaved chronological segments: work groups, assistant prose,
     //    plans, media, compaction.
-    push_turn_segments(s, transcript, projected, slot, turn_fold_open, rows);
+    push_turn_segments(desktop, transcript, projected, slot, turn_fold_open, rows);
 
     // 4. Turn trailer: non-default status dividers, error banners, and footer.
     let has_trailer =
@@ -553,14 +568,14 @@ fn push_leading_rows(
 }
 
 fn push_turn_segments(
-    s: &Desktop,
+    desktop: &Desktop,
     transcript: &crate::state::Transcript,
     projected: &ProjectedTurn,
     slot: TurnSlot,
     turn_fold_open: bool,
     rows: &mut Vec<RowSpec>,
 ) {
-    let m = &s.model;
+    let model = &desktop.model;
     let single_work_group = projected.work.groups == 1;
     for (seg_idx, segment) in projected.segments.iter().enumerate() {
         match segment {
@@ -573,7 +588,7 @@ fn push_turn_segments(
                 } else {
                     turn_fold_open
                 };
-                let open = m.is_fold_open(&group.key, default_open);
+                let open = model.is_fold_open(&group.key, default_open);
                 let in_fold = !projected.live && single_work_group;
                 rows.push(RowSpec {
                     key: RowKey::WorkGroupHeader(group.key.clone()),
@@ -589,7 +604,14 @@ fn push_turn_segments(
                         if let Some(item) = item_by_index(transcript, item_index) {
                             let entry_in_fold =
                                 !projected.live || !fold::is_live_work_item(item, streaming);
-                            push_work_entry(s, rows, item_index, item, streaming, entry_in_fold);
+                            push_work_entry(
+                                desktop,
+                                rows,
+                                item_index,
+                                item,
+                                streaming,
+                                entry_in_fold,
+                            );
                         }
                     }
                 }
@@ -637,7 +659,7 @@ fn wrapped_hash_for(wrapped: &HashSet<String>, msg_key: &str) -> u64 {
 }
 
 fn push_work_entry(
-    s: &Desktop,
+    desktop: &Desktop,
     rows: &mut Vec<RowSpec>,
     index: usize,
     item: &TimelineItem,
@@ -652,7 +674,7 @@ fn push_work_entry(
             in_fold,
         },
     });
-    if let Some(detail) = work_log::entry_detail(s, item, streaming) {
+    if let Some(detail) = work_log::entry_detail(desktop, item, streaming) {
         match detail {
             EntryDetail::ToolInspector => rows.push(RowSpec {
                 key: RowKey::WorkToolInspector(key),
@@ -726,22 +748,22 @@ fn rebuild_tool_diffs_all(
 ///   tail-only committed appends, leaving settled prefix turns untouched.
 /// - Rebuilds only row visibility (skipping turn projection and diffing) on
 ///   fold toggles.
-pub fn sync_rows(s: &mut Desktop) {
-    let m = &s.model;
-    let thread = m.transcript();
-    let has_status = status_line::has_timeline_status(m);
+pub fn sync_rows(desktop: &mut Desktop) {
+    let model = &desktop.model;
+    let thread = model.transcript();
+    let has_status = status_line::has_timeline_status(model);
     let scope = TimelineScope {
-        epoch: m.connection.epoch,
-        page: m.timeline_page_key(),
+        epoch: model.connection.epoch,
+        page: model.timeline_page_key(),
         transcript_instance: thread.map(|thread| thread.instance),
     };
     let committed_full_rev = thread.map_or(0, |thread| thread.committed_full_rev);
     let committed_append_rev = thread.map_or(0, |thread| thread.committed_append_rev);
     let live_rev = thread.map_or(0, |thread| thread.live_rev);
-    let fold_rev = m.timeline.fold_rev;
-    let busy = m.busy();
+    let fold_rev = model.timeline.fold_rev;
+    let busy = model.busy();
 
-    let rows = &s.widgets.timeline_rows;
+    let rows = &desktop.widgets.timeline_rows;
     let same_scope = rows.scope.as_ref() == Some(&scope);
     let same_committed_full = same_scope && rows.committed_full_rev == committed_full_rev;
     let same_committed = same_committed_full && rows.committed_append_rev == committed_append_rev;
@@ -752,32 +774,32 @@ pub fn sync_rows(s: &mut Desktop) {
         return;
     }
 
-    let mut index = std::mem::take(&mut s.widgets.timeline_rows.index);
-    let mut tool_diffs = std::mem::take(&mut s.widgets.timeline_rows.tool_diffs);
+    let mut index = std::mem::take(&mut desktop.widgets.timeline_rows.index);
+    let mut tool_diffs = std::mem::take(&mut desktop.widgets.timeline_rows.tool_diffs);
 
     if let Some(thread) = thread {
         if !same_scope {
             tool_diffs.clear();
         }
         if !same_committed_full || thread.acp_start < index.prefix_item_end() {
-            index.rebuild_all(s, thread, has_status);
+            index.rebuild_all(desktop, thread, has_status);
             tool_diffs = rebuild_tool_diffs_all(thread, &mut tool_diffs);
         } else if same_committed && same_live && !same_folds {
-            index.rebuild_rows_for_folds(s, thread, has_status);
+            index.rebuild_rows_for_folds(desktop, thread, has_status);
         } else {
             if !same_folds {
-                index.rebuild_rows_for_folds(s, thread, has_status);
+                index.rebuild_rows_for_folds(desktop, thread, has_status);
             }
-            let start = index.reindex_from_tail(s, thread, has_status);
+            let start = index.reindex_from_tail(desktop, thread, has_status);
             sync_tool_diffs_range(thread, start, &mut tool_diffs);
         }
     } else {
         tool_diffs.clear();
         index.clear();
-        push_bookends(&s.model, has_status, &mut index.tail_rows);
+        push_bookends(&desktop.model, has_status, &mut index.tail_rows);
     }
 
-    let state = &mut s.widgets.timeline_rows;
+    let state = &mut desktop.widgets.timeline_rows;
     state.scope = Some(scope);
     state.committed_full_rev = committed_full_rev;
     state.committed_append_rev = committed_append_rev;
@@ -790,27 +812,27 @@ pub fn sync_rows(s: &mut Desktop) {
     state.tool_diffs = tool_diffs;
 }
 
-fn render_version(s: &Desktop, t: &Theme) -> u64 {
+fn render_version(desktop: &Desktop, theme: &Theme) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
 
-    let m = &s.model;
+    let model = &desktop.model;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    s.widgets.timeline_rows.version.hash(&mut hasher);
-    t.kit.dark.hash(&mut hasher);
-    m.timeline.copied_key.hash(&mut hasher);
-    m.timeline.open_plan_menu.hash(&mut hasher);
-    m.timeline.wrapped_code.len().hash(&mut hasher);
-    for key in &m.timeline.wrapped_code {
+    desktop.widgets.timeline_rows.version.hash(&mut hasher);
+    theme.kit.dark.hash(&mut hasher);
+    model.timeline.copied_key.hash(&mut hasher);
+    model.timeline.open_plan_menu.hash(&mut hasher);
+    model.timeline.wrapped_code.len().hash(&mut hasher);
+    for key in &model.timeline.wrapped_code {
         key.hash(&mut hasher);
     }
-    s.widgets.open_thread_media.len().hash(&mut hasher);
-    std::mem::discriminant(&m.connection.status).hash(&mut hasher);
-    if let Some(selected) = m.selection.selected() {
-        if let Some(summary) = m.summary(selected) {
+    desktop.widgets.open_thread_media.len().hash(&mut hasher);
+    std::mem::discriminant(&model.connection.status).hash(&mut hasher);
+    if let Some(selected) = model.selection.selected() {
+        if let Some(summary) = model.summary(selected) {
             let shelf = summary.shelf;
             std::mem::discriminant(&shelf).hash(&mut hasher);
         }
-        for task in m.delegated() {
+        for task in model.delegated() {
             if task.parent == selected
                 && matches!(
                     task.status,
@@ -823,7 +845,7 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
                 task.open_thread().hash(&mut hasher);
             }
         }
-        for thread in m.cache().threads() {
+        for thread in model.cache().threads() {
             if thread.parent == Some(selected)
                 && matches!(
                     thread.attention,
@@ -838,16 +860,16 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
             }
         }
     }
-    if m.busy() {
-        (m.clock_ms() / 500).hash(&mut hasher);
+    if model.busy() {
+        (model.clock_ms() / 500).hash(&mut hasher);
     }
     hasher.finish()
 }
 
-fn build_rows(s: &Desktop, t: &'static Theme) -> El {
-    let rows = &s.widgets.timeline_rows;
+fn build_rows(desktop: &Desktop, theme: &'static Theme) -> El {
+    let rows = &desktop.widgets.timeline_rows;
     let count = rows.index.len();
-    let version = render_version(s, t);
+    let version = render_version(desktop, theme);
     motion::fold_container(
         col()
             .key("timeline-turns")
@@ -862,8 +884,9 @@ fn build_rows(s: &Desktop, t: &'static Theme) -> El {
     .virtual_rows(
         count,
         84.0,
-        |s: &Desktop, i| {
-            s.widgets
+        |desktop: &Desktop, i| {
+            desktop
+                .widgets
                 .timeline_rows
                 .index
                 .get(i)
@@ -873,27 +896,28 @@ fn build_rows(s: &Desktop, t: &'static Theme) -> El {
                 )
                 .into()
         },
-        move |s: &Desktop, i| s.widgets.timeline_rows.index.build(s, i, t),
+        move |desktop: &Desktop, i| desktop.widgets.timeline_rows.index.build(desktop, i, theme),
     )
     .virtual_rows_version(version)
     .on_visible_rows(visible_rows)
 }
 
-fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
-    if range.is_empty() || !s.model.connected() {
+fn visible_rows(desktop: &mut Desktop, range: std::ops::Range<usize>) -> bool {
+    if range.is_empty() || !desktop.model.connected() {
         return false;
     }
     let paging = range.start <= 2
-        && s.model
+        && desktop
+            .model
             .transcript()
             .is_some_and(|thread| thread.before.is_some())
-        && s.model.history_request().is_none();
+        && desktop.model.history_request().is_none();
     if paging {
-        s.timeline_load_earlier();
+        desktop.timeline_load_earlier();
     }
-    let images = visible_images(s, range.clone());
+    let images = visible_images(desktop, range.clone());
     let mut seen = HashSet::new();
-    let index = &s.widgets.timeline_rows.index;
+    let index = &desktop.widgets.timeline_rows.index;
     let total = index.len();
     let clamped = range.start.min(total)..range.end.min(total);
     let requests: Vec<_> = clamped
@@ -907,48 +931,48 @@ fn visible_rows(s: &mut Desktop, range: std::ops::Range<usize>) -> bool {
             else {
                 return None;
             };
-            let item = item_by_index(s.model.transcript()?, item_index)?;
-            let thread = s.model.selection.selected()?;
+            let item = item_by_index(desktop.model.transcript()?, item_index)?;
+            let thread = desktop.model.selection.selected()?;
             let (entry, full) = item.partial_entry()?;
             let open = match item {
                 TimelineItem::Plan(_)
                 | TimelineItem::Compaction(_)
                 | TimelineItem::TaskResult(_) => true,
-                TimelineItem::User(user) => {
-                    s.model.is_fold_open(&format!("{}-full", user.key), false)
-                }
-                TimelineItem::Tool(tool) => s.model.is_fold_open(&tool.key, false),
+                TimelineItem::User(user) => desktop
+                    .model
+                    .is_fold_open(&format!("{}-full", user.key), false),
+                TimelineItem::Tool(tool) => desktop.model.is_fold_open(&tool.key, false),
                 _ => false,
             };
             (open
                 && full <= viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES
-                && !s.model.connection.live.has_entry_fetch(thread, entry)
+                && !desktop.model.connection.live.has_entry_fetch(thread, entry)
                 && seen.insert(entry))
             .then(|| (item.key().to_owned(), entry))
         })
         .collect();
     if !images.is_empty() {
-        s.timeline_load_images(images);
+        desktop.timeline_load_images(images);
     }
     if requests.is_empty() {
         paging
     } else {
-        s.timeline_hydrate_entries(requests);
+        desktop.timeline_hydrate_entries(requests);
         true
     }
 }
 
 /// Image attachment ids of visible prompts with no decoded image, marking
 /// decoded ones as recently seen so the bounded image cache keeps them.
-fn visible_images(s: &mut Desktop, range: std::ops::Range<usize>) -> Vec<String> {
-    let Some(thread) = s.model.selection.selected() else {
+fn visible_images(desktop: &mut Desktop, range: std::ops::Range<usize>) -> Vec<String> {
+    let Some(thread) = desktop.model.selection.selected() else {
         return Vec::new();
     };
-    let index = &s.widgets.timeline_rows.index;
+    let index = &desktop.widgets.timeline_rows.index;
     let clamped = range.start.min(index.len())..range.end.min(index.len());
-    let media = &mut s.widgets.open_thread_media;
-    media.sync(s.model.active_env_key(), Some(thread));
-    let Some(transcript) = s.model.transcript() else {
+    let media = &mut desktop.widgets.open_thread_media;
+    media.sync(desktop.model.active_env_key(), Some(thread));
+    let Some(transcript) = desktop.model.transcript() else {
         return Vec::new();
     };
     clamped
@@ -968,34 +992,34 @@ fn visible_images(s: &mut Desktop, range: std::ops::Range<usize>) -> Vec<String>
 
 /// The scrolling timeline with a floating jump-to-latest pill and
 /// empty, loading, or offline content when applicable.
-pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
-    let thread = m.transcript();
-    plan_card::mount_menu(s, t, layer);
-    let has_status = status_line::has_timeline_status(m);
+pub fn timeline(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> El {
+    let model = &desktop.model;
+    let thread = model.transcript();
+    plan_card::mount_menu(desktop, theme, layer);
+    let has_status = status_line::has_timeline_status(model);
     let is_empty = thread.is_none_or(|thread| thread.items.is_empty() && thread.before.is_none())
-        && !m.busy()
+        && !model.busy()
         && !has_status
-        && crate::state::requests::pending(m).next().is_none();
+        && crate::state::requests::pending(model).next().is_none();
 
-    let body = if m.is_loading() && m.connected() {
-        ui::reading(empty::loading(t))
+    let body = if model.is_loading() && model.connected() {
+        ui::reading(empty::loading(theme))
             .key("timeline-body")
             .min_h(0.0)
             .pt(S24)
             .pb(S32)
     } else if is_empty {
-        ui::reading(empty::empty_state(s, t).pt(EMPTY_TOP))
+        ui::reading(empty::empty_state(desktop, theme).pt(EMPTY_TOP))
             .key("timeline-body")
             .min_h(0.0)
             .pt(S24)
             .pb(S32)
     } else {
-        build_rows(s, t)
+        build_rows(desktop, theme)
     };
 
-    let page = m.timeline_page_key();
-    let switch = motion_switch(m.selection.switch);
+    let page = model.timeline_page_key();
+    let switch = motion_switch(model.selection.switch);
 
     let mut scroll = col()
         .key(page)
@@ -1004,30 +1028,34 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .transition(switch.enter(motion::TRAVEL_PANE))
         .scroll(ScrollSpec {
-            stick_bottom: !m.detached(),
+            stick_bottom: !model.detached(),
         })
         .scroll_fade(ScrollFade::strength(S24).linear())
         .scroll_anchor()
-        .on_far_from_bottom_if(FAR_FROM_BOTTOM_PX, None, |s: &mut Desktop, far: bool| {
-            if s.model.timeline.far_from_bottom == far {
-                return false;
-            }
-            s.timeline_set_far_from_bottom(far);
-            true
-        })
+        .on_far_from_bottom_if(
+            FAR_FROM_BOTTOM_PX,
+            None,
+            |desktop: &mut Desktop, far: bool| {
+                if desktop.model.timeline.far_from_bottom == far {
+                    return false;
+                }
+                desktop.timeline_set_far_from_bottom(far);
+                true
+            },
+        )
         .child(body)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit));
-    if m.detached() {
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit));
+    if model.detached() {
         scroll = scroll.on_at_bottom_if(detached_bottom);
     }
     if switch == motion::Switch::Fade {
         scroll = scroll.enter_delay(motion::TITLE_ENTER_DELAY);
     }
 
-    let jump_pill = ((m.timeline.far_from_bottom || m.detached())
+    let jump_pill = ((model.timeline.far_from_bottom || model.detached())
         && !is_empty
-        && !(m.is_loading() && m.connected()))
-    .then(|| scroll_to_end_button(m.timeline.unseen_activity, t));
+        && !(model.is_loading() && model.connected()))
+    .then(|| scroll_to_end_button(model.timeline.unseen_activity, theme));
 
     let pages = col()
         .key("timeline-pages")
@@ -1047,11 +1075,17 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
         .children(jump_pill)
 }
 
-fn detached_bottom(s: &mut Desktop, at_bottom: bool) -> bool {
-    let Some(thread) = s.model.selection.selected() else {
+fn detached_bottom(desktop: &mut Desktop, at_bottom: bool) -> bool {
+    let Some(thread) = desktop.model.selection.selected() else {
         return false;
     };
-    let Some(window) = s.model.cache_mut().open_thread_mut(thread).history.as_mut() else {
+    let Some(window) = desktop
+        .model
+        .cache_mut()
+        .open_thread_mut(thread)
+        .history
+        .as_mut()
+    else {
         return false;
     };
     let prior = window.at_bottom.replace(at_bottom);
@@ -1059,26 +1093,26 @@ fn detached_bottom(s: &mut Desktop, at_bottom: bool) -> bool {
     if !at_bottom {
         return false;
     }
-    if has_newer && s.model.connected() && s.model.history_request().is_none() {
-        s.timeline_load_later();
+    if has_newer && desktop.model.connected() && desktop.model.history_request().is_none() {
+        desktop.timeline_load_later();
         true
     } else if prior == Some(false) && !has_newer {
-        s.timeline_scroll_to_end(None);
+        desktop.timeline_scroll_to_end(None);
         true
     } else {
         false
     }
 }
 
-fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El {
+fn render_item(desktop: &Desktop, item: &TimelineItem, pos: StackPos, theme: &Theme) -> El {
     let card = match item {
         TimelineItem::User(user) => {
-            return lane(user_row::user_row(s, user, pos, t).pb(S4));
+            return lane(user_row::user_row(desktop, user, pos, theme).pb(S4));
         }
-        TimelineItem::TaskResult(result) => task_result::task_result(s, result, t),
-        TimelineItem::Compaction(notice) => dividers::compaction_divider(s, notice, t),
-        TimelineItem::Plan(plan) => plan_card::plan_card(s, plan, t),
-        TimelineItem::Media(media) => dividers::media_card(s, media, t),
+        TimelineItem::TaskResult(result) => task_result::task_result(desktop, result, theme),
+        TimelineItem::Compaction(notice) => dividers::compaction_divider(desktop, notice, theme),
+        TimelineItem::Plan(plan) => plan_card::plan_card(desktop, plan, theme),
+        TimelineItem::Media(media) => dividers::media_card(desktop, media, theme),
         _ => unreachable!("only independently rendered items have item rows"),
     };
     if let Some((entry, full)) = item.partial_entry()
@@ -1093,11 +1127,11 @@ fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El
         let action = rune_kit::Button::new(format!("View full {}", title.to_lowercase()))
             .variant(rune_kit::ButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .disabled(!s.model.connected())
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_open_entry_preview(key.clone(), entry, title.into(), tx);
+            .disabled(!desktop.model.connected())
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_open_entry_preview(key.clone(), entry, title.into(), tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("view-entry");
         lane(col().child(card).child(action))
     } else {
@@ -1105,8 +1139,13 @@ fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El
     }
 }
 
-fn render_turn_trailer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme) -> El {
-    let footer = assistant_row::turn_footer(s, turn, is_latest, t);
+fn render_turn_trailer(
+    desktop: &Desktop,
+    turn: &TurnView<'_>,
+    is_latest: bool,
+    theme: &Theme,
+) -> El {
+    let footer = assistant_row::turn_footer(desktop, turn, is_latest, theme);
     let mut trailer = col().w_full().max_w(READING_WIDTH).pb(S16);
     if footer.is_some() {
         trailer = trailer.hover_group();
@@ -1115,23 +1154,25 @@ fn render_turn_trailer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Th
         let redundant_cancel = **reason == viz_client::protocol::StopReason::Cancelled
             && (turn.work.has_work() || turn.end.is_some());
         if !redundant_cancel {
-            trailer = trailer.child(dividers::status_divider(key, reason, words, t));
+            trailer = trailer.child(dividers::status_divider(key, reason, words, theme));
         }
     }
     for (key, failure, message) in &turn.notices {
-        if let Some(banner) = dividers::error_banner(s, key, *failure, message, is_latest, t) {
+        if let Some(banner) =
+            dividers::error_banner(desktop, key, *failure, message, is_latest, theme)
+        {
             trailer = trailer.child(banner);
         }
     }
     trailer.children(footer)
 }
 
-fn bare_working(t: &Theme) -> El {
+fn bare_working(theme: &Theme) -> El {
     let lead = row()
         .gap(S6)
         .center_y()
-        .child(ui::spinner(t))
-        .child(text("Working…").font(t.ui).color(t.muted));
+        .child(ui::spinner(theme))
+        .child(text("Working…").font(theme.ui).color(theme.muted));
     row()
         .key("working-bare")
         .role("status")
@@ -1145,7 +1186,7 @@ fn bare_working(t: &Theme) -> El {
 
 /// Flat opaque floating jump-to-latest pill displayed when scrolled > `120pt`
 /// above the bottom.
-fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
+fn scroll_to_end_button(unseen: bool, theme: &Theme) -> El {
     let mut pill = ui::overlay_surface(
         row()
             .key("scroll-to-end")
@@ -1156,23 +1197,23 @@ fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
             .gap(S6)
             .center_y(),
         RADIUS_PILL,
-        t,
+        theme,
     )
-    .hover(t.hover_wash)
+    .hover(theme.hover_wash)
     .focusable(true)
-    .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-    .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-        s.timeline_scroll_to_end(Some(tx));
+    .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+    .on_press_tx(|desktop: &mut Desktop, tx: &mut Tx| {
+        desktop.timeline_scroll_to_end(Some(tx));
     });
     // Keyed so the arrow and label hold still as the unseen dot comes and goes.
     if unseen {
-        pill = pill.child(ui::dot(t.accent).key("unseen"));
+        pill = pill.child(ui::dot(theme.accent).key("unseen"));
     }
     pill = pill
         .child(
             icon(&ui::ARROW_DOWN, ICON_SMALL)
                 .key("arrow")
-                .color(t.text_secondary)
+                .color(theme.text_secondary)
                 .a11y_hidden(),
         )
         .child(
@@ -1182,8 +1223,8 @@ fn scroll_to_end_button(unseen: bool, t: &Theme) -> El {
                 "Jump to latest"
             })
             .key("label")
-            .font(t.small_medium)
-            .color(t.text),
+            .font(theme.small_medium)
+            .color(theme.text),
         );
     row()
         .key("scroll-to-end-anchor")

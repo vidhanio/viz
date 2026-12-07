@@ -27,8 +27,8 @@ fn option_key(id: &str) -> String {
 }
 
 /// The options column for `column`'s model.
-pub(super) fn column(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> El {
-    let state = &s.model.composer.model_menu;
+pub(super) fn column(desktop: &Desktop, column: &EffortColumn<'_>, theme: &Theme) -> El {
+    let state = &desktop.model.composer.model_menu;
     let keyboard = state.column == PickerColumn::Options && state.submenu.is_none();
     let cursor = keyboard.then_some(state.option_cursor);
     let title = if column.levels.is_empty() && !column.extras.is_empty() {
@@ -43,13 +43,13 @@ pub(super) fn column(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> El {
         .px(S12)
         .gap(S8)
         .center_y()
-        .child(text(title).font(t.small_medium).color(t.muted))
+        .child(text(title).font(theme.small_medium).color(theme.muted))
         .child(rune::spacer())
         .children(column.model_label.map(|name| {
             text(name)
                 .key("model-options-model")
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .min_w(0.0)
                 .shrink()
                 .truncate()
@@ -73,24 +73,24 @@ pub(super) fn column(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> El {
                 .px(S8)
                 .gap(S6)
                 .center_y()
-                .child(ui::spinner(t))
-                .child(text("Loading levels…").font(t.small).color(t.faint)),
+                .child(ui::spinner(theme))
+                .child(text("Loading levels…").font(theme.small).color(theme.faint)),
         );
     } else if column.levels.is_empty() {
         body = body.child(
             text("No effort levels")
                 .key("levels-empty")
-                .font(t.small)
-                .color(t.faint)
+                .font(theme.small)
+                .color(theme.faint)
                 .px(S4)
                 .py(S16),
         );
     }
     for level in column.levels.iter().filter(|_| !column.loading) {
-        body = body.child(level_row(column, level, cursor == Some(level.index), t));
+        body = body.child(level_row(column, level, cursor == Some(level.index), theme));
     }
     if !column.extras.is_empty() {
-        body = body.child(ui::rule(t).mt(S4).mb(S4));
+        body = body.child(ui::rule(theme).mt(S4).mb(S4));
     }
     let offset = column.levels.len();
     for (index, extra) in column.extras.iter().enumerate() {
@@ -99,7 +99,7 @@ pub(super) fn column(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> El {
             *extra,
             cursor == Some(offset + index) || open,
             column.editable,
-            t,
+            theme,
         ));
     }
     col()
@@ -108,16 +108,16 @@ pub(super) fn column(s: &Desktop, column: &EffortColumn<'_>, t: &Theme) -> El {
         .shrink()
         .h_full()
         .child(header)
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
         .child(ui::scroll_viewport(
             "model-options-scroll",
             ui::ScrollMode::Top,
             body,
-            t,
+            theme,
         ))
 }
 
-fn base_row(key: String, label: &str, highlighted: bool, t: &Theme) -> El {
+fn base_row(key: String, label: &str, highlighted: bool, theme: &Theme) -> El {
     let mut item = row()
         .key(key)
         .label(label)
@@ -129,15 +129,15 @@ fn base_row(key: String, label: &str, highlighted: bool, t: &Theme) -> El {
         .center_y()
         .radius(RADIUS_XS)
         .fill(if highlighted {
-            t.selected
+            theme.selected
         } else {
             Color::TRANSPARENT
         })
         .hover_group();
     if highlighted {
-        item = item.focus_ring_for(FIELD, HAIRLINE, -HAIRLINE, t.accent);
+        item = item.focus_ring_for(FIELD, HAIRLINE, -HAIRLINE, theme.accent);
     } else {
-        item = item.hover(t.hover_wash);
+        item = item.hover(theme.hover_wash);
     }
     item
 }
@@ -146,21 +146,29 @@ fn level_row(
     column: &EffortColumn<'_>,
     level: &EffortLevel<'_>,
     highlighted: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let mut item = base_row(
         format!("level-{}", level.value),
         &level.label,
         highlighted,
-        t,
+        theme,
     )
     .role("radio")
     .checked(level.checked)
     .h(S32)
     .child(
         text(level.label.as_ref())
-            .font(if level.checked { t.ui_medium } else { t.ui })
-            .color(if level.checked { t.text_strong } else { t.text })
+            .font(if level.checked {
+                theme.ui_medium
+            } else {
+                theme.ui
+            })
+            .color(if level.checked {
+                theme.text_strong
+            } else {
+                theme.text
+            })
             .min_w(0.0)
             .shrink()
             .truncate()
@@ -171,15 +179,15 @@ fn level_row(
         item = item.child(
             icon(&ui::CHECK, ICON_SMALL)
                 .key("check")
-                .color(t.text_strong)
+                .color(theme.text_strong)
                 .a11y_hidden(),
         );
     } else if level.default {
         item = item.child(
             text("Default")
                 .key("default")
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .a11y_hidden(),
         );
     }
@@ -188,15 +196,15 @@ fn level_row(
             let model = model.clone();
             let option = option.to_owned();
             let value = level.value.to_owned();
-            item.on_press_tx(move |s: &mut Desktop, tx| {
-                s.model_picker_choose_level(&model, option.clone(), value.clone(), tx);
+            item.on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.model_picker_choose_level(&model, option.clone(), value.clone(), tx);
             })
         }
         _ => item.disabled(true),
     }
 }
 
-fn stack(label: &str, value: &str, t: &Theme) -> El {
+fn stack(label: &str, value: &str, theme: &Theme) -> El {
     col()
         .grow(1.0)
         .shrink()
@@ -205,31 +213,31 @@ fn stack(label: &str, value: &str, t: &Theme) -> El {
         .a11y_hidden()
         .child(
             text(sentence_label(label))
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
                 .truncate()
                 .help_when_truncated(label),
         )
         .child(
             text(value)
-                .font(t.ui)
-                .color(t.text)
+                .font(theme.ui)
+                .color(theme.text)
                 .truncate()
                 .help_when_truncated(value),
         )
 }
 
-fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Theme) -> El {
+fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, theme: &Theme) -> El {
     let option = extra.option();
-    let item = base_row(option_key(&option.id), &option.name, highlighted, t)
+    let item = base_row(option_key(&option.id), &option.name, highlighted, theme)
         .min_h(S40)
         .py(S6)
         .disabled(!editable);
     match extra {
         ExtraOption::Toggle { on, .. } => {
             let opt_id = option.id.clone();
-            let toggle = move |s: &mut Desktop, tx: &mut rune::Tx| {
-                s.model_picker_set_option(
+            let toggle = move |desktop: &mut Desktop, tx: &mut rune::Tx| {
+                desktop.model_picker_set_option(
                     opt_id.clone(),
                     viz_client::protocol::OptionValue::Boolean(!on),
                     tx,
@@ -238,12 +246,12 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Them
             item.role("switch")
                 .checked(on)
                 .on_press_tx(toggle.clone())
-                .child(stack(&option.name, if on { "On" } else { "Off" }, t))
+                .child(stack(&option.name, if on { "On" } else { "Off" }, theme))
                 .child(
                     rune_kit::Switch::new(on)
                         .disabled(!editable)
                         .on_toggle_tx(toggle)
-                        .build(&t.kit)
+                        .build(&theme.kit)
                         .a11y_hidden(),
                 )
         }
@@ -251,18 +259,18 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Them
             let opt_id = option.id.clone();
             item.role("button")
                 .a11y_value(value.map_or("", |choice| choice.name.as_str()))
-                .on_press_tx(move |s: &mut Desktop, tx| {
-                    s.model_picker_open_submenu(opt_id.clone(), tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx| {
+                    desktop.model_picker_open_submenu(opt_id.clone(), tx);
                 })
                 .child(stack(
                     &option.name,
                     value.map_or("Choose…", |choice| choice.name.as_str()),
-                    t,
+                    theme,
                 ))
                 .child(
                     icon(&ui::CHEVRON, ICON_SMALL)
-                        .color(t.faint)
-                        .group_color(t.text)
+                        .color(theme.faint)
+                        .group_color(theme.text)
                         .a11y_hidden(),
                 )
         }
@@ -271,12 +279,12 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Them
 
 /// The open select option's side submenu, anchored right of its row.
 pub(super) fn submenu(
-    s: &Desktop,
+    desktop: &Desktop,
     column: &EffortColumn<'_>,
     window: [f32; 2],
-    t: &Theme,
+    theme: &Theme,
 ) -> Option<El> {
-    let state = &s.model.composer.model_menu;
+    let state = &desktop.model.composer.model_menu;
     let open = state.submenu.as_deref()?;
     let (option, value) = column.extras.iter().find_map(|extra| match *extra {
         ExtraOption::Select { option, value } if option.id == open => Some((option, value)),
@@ -298,21 +306,21 @@ pub(super) fn submenu(
             .selected(checked)
             .highlighted(state.submenu_cursor == index)
             .focus_ring_for(FIELD)
-            .on_press_tx(move |s: &mut Desktop, tx| {
-                s.model_picker_set_option(
+            .on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.model_picker_set_option(
                     id.clone(),
                     viz_client::protocol::OptionValue::Select(picked.clone()),
                     tx,
                 );
-                s.model_picker_close_submenu(tx);
+                desktop.model_picker_close_submenu(tx);
             });
         if let Some(description) = &choice.description {
             entry = entry.subtitle(description);
         }
-        items = items.child(entry.build(t).preserve_focus_on_press(true));
+        items = items.child(entry.build(theme).preserve_focus_on_press(true));
     }
     Some(
-        ui::nested_popover_frame("model-submenu", SUBMENU_WIDTH, t)
+        ui::nested_popover_frame("model-submenu", SUBMENU_WIDTH, theme)
             .min_w(0.0)
             .min_h(0.0)
             .max_w((window[0] - S16).max(0.0))

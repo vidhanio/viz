@@ -20,15 +20,20 @@ use crate::{
 /// subagents (matches sidebar hover cards).
 const PREVIEW_WIDTH: f32 = 248.0;
 
-pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
-    let m = &s.model;
+pub(super) fn section(
+    desktop: &Desktop,
+    id: ThreadId,
+    theme: &Theme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let model = &desktop.model;
     let mut rows = Vec::new();
     let mut active_count = 0usize;
 
-    for child in m
+    for child in model
         .cache()
         .workspace
-        .subagents(id, m.connection.environment.as_deref())
+        .subagents(id, model.connection.environment.as_deref())
     {
         let standing = AgentStanding::for_subagent(child.delivery, child.summary);
         active_count += usize::from(standing.active());
@@ -46,7 +51,7 @@ pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>)
                 cancel_subagent: (standing.active() && child.delivery.is_some())
                     .then_some(child.id),
             }
-            .build(s, t, layer),
+            .build(desktop, theme, layer),
         );
     }
 
@@ -60,22 +65,22 @@ pub(super) fn section(s: &Desktop, id: ThreadId, t: &Theme, layer: &mut Vec<El>)
         rows.len().to_string()
     };
     let trailing = text(badge)
-        .font(t.mono_micro)
+        .font(theme.mono_micro)
         .color(if active_count > 0 {
-            t.accent_text
+            theme.accent_text
         } else {
-            t.faint
+            theme.faint
         })
         .pr(S4);
 
     Some(collapsible_section(
-        s,
+        desktop,
         "inspector-subagents",
         "Subagents",
         true,
         Some(trailing),
         rows,
-        t,
+        theme,
     ))
 }
 
@@ -91,33 +96,34 @@ struct SubagentRow<'a> {
 }
 
 impl SubagentRow<'_> {
-    fn status_display(&self, t: &Theme) -> (&'static str, rune::Color, bool) {
+    fn status_display(&self, theme: &Theme) -> (&'static str, rune::Color, bool) {
         let waiting = self
             .child
             .is_some_and(|child| matches!(child.attention, Some(Attention::Question)));
         if waiting {
-            return ("Waiting", t.info, true);
+            return ("Waiting", theme.info, true);
         }
         let ink = match self.standing {
-            AgentStanding::Working | AgentStanding::Question => t.accent,
-            AgentStanding::Failed => t.danger,
-            AgentStanding::Done => t.success,
-            AgentStanding::Queued | AgentStanding::Stopped => t.muted,
+            AgentStanding::Working | AgentStanding::Question => theme.accent,
+            AgentStanding::Failed => theme.danger,
+            AgentStanding::Done => theme.success,
+            AgentStanding::Queued | AgentStanding::Stopped => theme.muted,
         };
         (self.standing.label(true), ink, false)
     }
 
-    fn subtitle_text(&self, s: &Desktop) -> Option<String> {
+    fn subtitle_text(&self, desktop: &Desktop) -> Option<String> {
         let remote_env = self
             .environment
-            .filter(|env| Some(*env) != s.model.connection.environment.as_deref());
+            .filter(|env| Some(*env) != desktop.model.connection.environment.as_deref());
         let branch = self.child.and_then(|child| {
             child
                 .worktree
                 .as_ref()
                 .and_then(|worktree| worktree.branch.as_deref())
                 .or_else(|| {
-                    s.model
+                    desktop
+                        .model
                         .cache()
                         .project(child.project.as_deref()?)?
                         .branch
@@ -134,10 +140,10 @@ impl SubagentRow<'_> {
 
     fn preview_card(
         &self,
-        s: &Desktop,
+        desktop: &Desktop,
         status_word: &'static str,
         ink: rune::Color,
-        t: &Theme,
+        theme: &Theme,
     ) -> El {
         self.child.map_or_else(
             || {
@@ -147,30 +153,30 @@ impl SubagentRow<'_> {
                     .gap(S8)
                     .child(
                         text(self.title)
-                            .font(t.panel_row)
-                            .color(t.text_strong)
+                            .font(theme.panel_row)
+                            .color(theme.text_strong)
                             .wrap()
                             .max_lines(3),
                     )
-                    .child(text(status_word).font(t.small).color(ink))
+                    .child(text(status_word).font(theme.small).color(ink))
                     .children(
                         self.environment
-                            .map(|env| text(env).font(t.small).color(t.muted)),
+                            .map(|env| text(env).font(theme.small).color(theme.muted)),
                     )
                     .children(self.subtitle.map(|summary| {
                         text(summary)
-                            .font(t.small)
-                            .color(t.muted)
+                            .font(theme.small)
+                            .color(theme.muted)
                             .wrap()
                             .max_lines(3)
                     }))
             },
-            |child| crate::sidebar::thread_preview(s, child, s.model.clock_ms(), t),
+            |child| crate::sidebar::thread_preview(desktop, child, desktop.model.clock_ms(), theme),
         )
     }
 
-    fn build(self, s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
-        let (status_word, ink, waiting_question) = self.status_display(t);
+    fn build(self, desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
+        let (status_word, ink, waiting_question) = self.status_display(theme);
         let mark = self
             .child
             .map_or(&ui::BOT, |child| ui::harness_icon(&child.harness));
@@ -179,24 +185,24 @@ impl SubagentRow<'_> {
         // in front of it comes and goes.
         let mut status = row().gap(S4).center_y();
         if waiting_question {
-            status = status.child(ui::dot(t.info).key("question"));
+            status = status.child(ui::dot(theme.info).key("question"));
         } else if self.standing == AgentStanding::Working {
-            status = status.child(ui::spinner(t).key("working"));
+            status = status.child(ui::spinner(theme).key("working"));
         }
-        status = status.child(text(status_word).key("word").font(t.micro).color(ink));
+        status = status.child(text(status_word).key("word").font(theme.micro).color(ink));
 
         if let Some(task_id) = self.cancel_subagent
-            && s.model.connected()
+            && desktop.model.connected()
         {
             status = status.child(
                 rune_kit::IconButton::new(&ui::STOP)
                     .help("Stop subagent")
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(Size::Micro.kit())
-                    .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                        s.timeline_cancel_child(task_id, tx);
+                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                        desktop.timeline_cancel_child(task_id, tx);
                     })
-                    .build(&t.kit)
+                    .build(&theme.kit)
                     .key(format!("{}-stop", self.key))
                     .group_opacity(0.50, 1.0),
             );
@@ -205,25 +211,25 @@ impl SubagentRow<'_> {
         let mut row_builder = ui::list_row(&self.key, self.title)
             .leading_icon(mark)
             .trailing(status);
-        if let Some(subtitle) = self.subtitle_text(s) {
+        if let Some(subtitle) = self.subtitle_text(desktop) {
             row_builder = row_builder.subtitle(subtitle);
         }
         if let Some((thread, environment)) = self.target.clone() {
-            row_builder = row_builder.on_press_tx(move |s: &mut Desktop, tx| {
-                s.widgets.subagent_hover = None;
-                s.timeline_open_thread_link(thread, environment.clone(), tx);
+            row_builder = row_builder.on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.widgets.subagent_hover = None;
+                desktop.timeline_open_thread_link(thread, environment.clone(), tx);
             });
         }
-        let hovered = s.widgets.subagent_hover.as_deref() == Some(self.key.as_str());
+        let hovered = desktop.widgets.subagent_hover.as_deref() == Some(self.key.as_str());
         let key = self.key.clone();
         let trigger = row_builder
-            .build(t)
+            .build(theme)
             .hover_delays(Duration::from_millis(450), Duration::ZERO)
-            .on_hover_change(move |s: &mut Desktop, inside, _| {
+            .on_hover_change(move |desktop: &mut Desktop, inside, _| {
                 if inside {
-                    s.widgets.subagent_hover = Some(key.clone());
-                } else if s.widgets.subagent_hover.as_deref() == Some(key.as_str()) {
-                    s.widgets.subagent_hover = None;
+                    desktop.widgets.subagent_hover = Some(key.clone());
+                } else if desktop.widgets.subagent_hover.as_deref() == Some(key.as_str()) {
+                    desktop.widgets.subagent_hover = None;
                 }
             });
         crate::sidebar::wrap_hover_card(
@@ -231,8 +237,8 @@ impl SubagentRow<'_> {
             trigger,
             Placement::Left,
             hovered,
-            || self.preview_card(s, status_word, ink, t),
-            t,
+            || self.preview_card(desktop, status_word, ink, theme),
+            theme,
             layer,
         )
     }

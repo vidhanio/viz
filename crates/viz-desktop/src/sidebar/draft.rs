@@ -12,12 +12,12 @@ use crate::{
 
 /// Dashed-border card at the top of the triage shelves for an unlaunched
 /// thread's draft: filled while open in the composer, pressable otherwise.
-pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
+pub(super) fn draft_card(desktop: &Desktop, draft: &DraftPreview, theme: &Theme) -> El {
     let project = draft
         .project_path
         .as_deref()
-        .and_then(|path| s.model.cache().project(path));
-    let project_name = project.map_or("No project", |p| p.name.as_str());
+        .and_then(|path| desktop.model.cache().project(path));
+    let project_name = project.map_or("No project", |project| project.name.as_str());
     let id = draft.id;
     let mut card = col()
         .key(format!("draft-{id}"))
@@ -29,11 +29,11 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
         .gap(3.0)
         .radius(RADIUS_CARD)
         .fill(if draft.open {
-            t.selected
+            theme.selected
         } else {
             rune::Color::TRANSPARENT
         })
-        .border(HAIRLINE, t.border_dashed)
+        .border(HAIRLINE, theme.border_dashed)
         .border_dash(4.0, 3.0)
         .hover_group()
         .child(
@@ -42,11 +42,11 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
                 .h(18.0)
                 .gap(S6)
                 .center_y()
-                .child(ui::project_mark(project, ICON_MD, t))
+                .child(ui::project_mark(project, ICON_MD, theme))
                 .child(
                     text(project_name)
-                        .font(t.small)
-                        .color(t.muted)
+                        .font(theme.small)
+                        .color(theme.muted)
                         .truncate()
                         .grow(1.0)
                         .shrink()
@@ -57,10 +57,10 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
                         .help("Discard draft")
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(Size::Tiny.kit())
-                        .on_press_tx(move |s: &mut Desktop, tx| {
-                            s.discard_draft(id, tx);
+                        .on_press_tx(move |desktop: &mut Desktop, tx| {
+                            desktop.discard_draft(id, tx);
                         })
-                        .build(&t.kit)
+                        .build(&theme.kit)
                         .key("discard-draft"),
                 ),
         )
@@ -71,11 +71,11 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
                 .gap(S6)
                 .center_y()
                 .a11y_hidden()
-                .child(icon(&ui::COMPOSE, ICON_SMALL).color(t.accent_text))
+                .child(icon(&ui::COMPOSE, ICON_SMALL).color(theme.accent_text))
                 .child(
                     text(&draft.title)
-                        .font(t.panel_row)
-                        .color(t.text_strong)
+                        .font(theme.panel_row)
+                        .color(theme.text_strong)
                         .truncate()
                         .grow(1.0)
                         .shrink()
@@ -87,8 +87,8 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
         if let Some(branch) = &draft.branch {
             meta = meta.child(
                 text(branch)
-                    .font(t.small)
-                    .color(t.faint)
+                    .font(theme.small)
+                    .color(theme.faint)
                     .truncate()
                     .grow(1.0)
                     .shrink()
@@ -98,18 +98,22 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
             meta = meta.child(rune::spacer());
         }
         if let (Some(id), Some(name)) = (&draft.harness_id, &draft.harness_name) {
-            meta = meta.child(icon(ui::harness_icon(id), ICON_MD).color(t.text).help(name));
+            meta = meta.child(
+                icon(ui::harness_icon(id), ICON_MD)
+                    .color(theme.text)
+                    .help(name),
+            );
         }
         card = card.child(meta);
     }
     if !draft.open {
         card = card
-            .hover(t.hover_wash)
-            .press(t.pressed_wash)
+            .hover(theme.hover_wash)
+            .press(theme.pressed_wash)
             .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx| {
-                s.open_draft(id, tx);
+            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+            .on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.open_draft(id, tx);
             });
     }
     card
@@ -117,17 +121,17 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
 
 /// Loading skeleton or quiet empty state shown when no primary shelves contain
 /// threads.
-pub(super) fn empty_primary_state(s: &Desktop, t: &Theme) -> El {
-    let m = &s.model;
-    if matches!(m.connection.status, Status::Connecting) && m.cache().thread_count() == 0 {
+pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
+    let model = &desktop.model;
+    if matches!(model.connection.status, Status::Connecting) && model.cache().thread_count() == 0 {
         return col()
             .key("sidebar-loading")
             .w_full()
             .px(S4)
             .py(S8)
-            .child(ui::skeleton_rows("sidebar-skeleton", 4, 56.0, t));
+            .child(ui::skeleton_rows("sidebar-skeleton", 4, 56.0, theme));
     }
-    if matches!(m.connection.status, Status::Error(_)) && m.cache().thread_count() == 0 {
+    if matches!(model.connection.status, Status::Error(_)) && model.cache().thread_count() == 0 {
         return col()
             .key("sidebar-offline")
             .role("status")
@@ -137,36 +141,36 @@ pub(super) fn empty_primary_state(s: &Desktop, t: &Theme) -> El {
             .items_center()
             .child(
                 text("Offline")
-                    .font(t.small)
-                    .color(t.faint)
+                    .font(theme.small)
+                    .color(theme.faint)
                     .align(Align::Center),
             );
     }
-    let (message, action) = match &m.sidebar.project_filter {
+    let (message, action) = match &model.sidebar.project_filter {
         ProjectFilter::All => (
             "No active threads".to_owned(),
-            m.connected().then(|| {
+            model.connected().then(|| {
                 rune_kit::Button::new("Start a new thread")
                     .variant(rune_kit::ButtonVariant::Ghost)
-                    .control_size(crate::theme::Size::Micro.kit())
-                    .on_press_tx(|s: &mut Desktop, tx| {
-                        s.sidebar_new_thread(tx);
+                    .control_size(Size::Micro.kit())
+                    .on_press_tx(|desktop: &mut Desktop, tx| {
+                        desktop.sidebar_new_thread(tx);
                     })
-                    .build(&t.kit)
+                    .build(&theme.kit)
             }),
         ),
         ProjectFilter::NoProject => (
             "No threads without a project".to_owned(),
-            Some(clear_filter_button(t)),
+            Some(clear_filter_button(theme)),
         ),
         ProjectFilter::Project(path) => {
-            let name = m
+            let name = model
                 .cache()
                 .project(path)
-                .map_or(path.as_str(), |p| p.name.as_str());
+                .map_or(path.as_str(), |project| project.name.as_str());
             (
                 format!("No threads in {name}"),
-                Some(clear_filter_button(t)),
+                Some(clear_filter_button(theme)),
             )
         }
     };
@@ -180,21 +184,21 @@ pub(super) fn empty_primary_state(s: &Desktop, t: &Theme) -> El {
         .items_center()
         .child(
             text(message)
-                .font(t.small)
-                .color(t.faint)
+                .font(theme.small)
+                .color(theme.faint)
                 .align(Align::Center)
                 .wrap(),
         )
         .children(action)
 }
 
-fn clear_filter_button(t: &Theme) -> El {
+fn clear_filter_button(theme: &Theme) -> El {
     rune_kit::Button::new("Clear filter")
         .variant(rune_kit::ButtonVariant::Ghost)
-        .control_size(crate::theme::Size::Micro.kit())
-        .on_press_tx(|s: &mut Desktop, tx| {
+        .control_size(Size::Micro.kit())
+        .on_press_tx(|desktop: &mut Desktop, tx| {
             tx.instant();
-            s.sidebar_set_project_filter(ProjectFilter::All, tx);
+            desktop.sidebar_set_project_filter(ProjectFilter::All, tx);
         })
-        .build(&t.kit)
+        .build(&theme.kit)
 }

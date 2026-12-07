@@ -10,20 +10,25 @@ use crate::{
 };
 
 /// Renders draft status and the model trigger.
-pub(super) fn toolbar(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
+pub(super) fn toolbar(
+    desktop: &Desktop,
+    window: [f32; 2],
+    theme: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let model = &desktop.model;
     let bar = row()
         .key("settings")
         .h(Size::Default.height())
         .gap(S2)
         .center_y();
-    if !m.connected() {
+    if !model.connected() {
         return bar;
     }
-    let bar = if m.selection.selected().is_none() {
-        draft::status(s, bar, t)
+    let bar = if model.selection.selected().is_none() {
+        draft::status(desktop, bar, theme)
     } else {
         bar
     };
-    bar.children(model_picker::trigger_button(s, window, t, layer))
+    bar.children(model_picker::trigger_button(desktop, window, theme, layer))
 }

@@ -17,7 +17,7 @@ use crate::{
 const SEARCH_MAX_H: f32 = 240.0;
 
 /// Renders a scrollable card of parsed file or URL matches for `tool`.
-pub fn search_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
+pub fn search_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
     let header = row()
         .key("search-header")
         .w_full()
@@ -25,11 +25,11 @@ pub fn search_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
         .py(S6)
         .gap(S8)
         .center_y()
-        .fill(t.surface_recessed)
+        .fill(theme.surface_recessed)
         .child(
             rune_kit::Badge::new(&tool.summary)
                 .variant(rune_kit::BadgeVariant::Subtle)
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("query"),
         )
         .child(
@@ -38,26 +38,26 @@ pub fn search_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
                 tool.search_matches().len(),
                 plural(tool.search_matches().len(), "match", "matches")
             ))
-            .font(t.micro)
-            .color(t.faint),
+            .font(theme.micro)
+            .color(theme.faint),
         );
 
     let list = col().w_full().padding(S6).gap(S2).children(
         tool.search_matches()
             .iter()
             .enumerate()
-            .map(|(i, hit)| search_hit_row(s, i, hit, t)),
+            .map(|(i, hit)| search_hit_row(desktop, i, hit, theme)),
     );
 
     col()
         .key("search-card")
         .w_full()
         .radius(RADIUS_CONTROL)
-        .fill(t.surface)
-        .border(HAIRLINE, t.hairline)
+        .fill(theme.surface)
+        .border(HAIRLINE, theme.hairline)
         .clip_rounded(RADIUS_CONTROL)
         .child(header)
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
         .child(
             col()
                 .key("search-scroll")
@@ -68,16 +68,16 @@ pub fn search_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
                     stick_bottom: false,
                 })
                 .child(list)
-                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit)),
+                .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit)),
         )
 }
 
-fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El {
+fn search_hit_row(desktop: &Desktop, index: usize, hit: &SearchMatch, theme: &Theme) -> El {
     let (display, snippet, glyph, link) = match hit {
         SearchMatch::Web { url, snippet } => (url.clone(), snippet, &ui::EXTERNAL_LINK, true),
         SearchMatch::File { target, snippet } => {
             let path = &target.path;
-            let rel = relative_path(&s.model, path);
+            let rel = relative_path(&desktop.model, path);
             let display = target
                 .location
                 .line
@@ -85,7 +85,7 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
             (display, snippet, ui::file_icon(path), false)
         }
     };
-    let mut r = row()
+    let mut hit_row = row()
         .key(format!("hit-{index}"))
         .w_full()
         .px(S6)
@@ -93,19 +93,19 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
         .gap(S8)
         .center_y()
         .radius(RADIUS_SM)
-        .child(icon(glyph, ICON_SMALL).color(t.muted).a11y_hidden())
+        .child(icon(glyph, ICON_SMALL).color(theme.muted).a11y_hidden())
         .child(
             text(display)
-                .font(t.mono_small)
-                .color(if link { t.accent_text } else { t.text })
+                .font(theme.mono_small)
+                .color(if link { theme.accent_text } else { theme.text })
                 .truncate()
                 .shrink(),
         );
     if !snippet.is_empty() {
-        r = r.child(
+        hit_row = hit_row.child(
             text(snippet)
-                .font(t.mono_small)
-                .color(t.muted)
+                .font(theme.mono_small)
+                .color(theme.muted)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -114,27 +114,27 @@ fn search_hit_row(s: &Desktop, index: usize, hit: &SearchMatch, t: &Theme) -> El
     }
     if let SearchMatch::Web { url, .. } = hit {
         let url = url.clone();
-        r = r
+        hit_row = hit_row
             .role("link")
             .label(&url)
-            .hover(t.hover_wash)
+            .hover(theme.hover_wash)
             .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_open_url(&url, tx);
+            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_open_url(&url, tx);
             });
     } else if let SearchMatch::File { target, .. } = hit {
         let path = target.path.clone();
         let lines = line_range(target.location);
-        r = r
+        hit_row = hit_row
             .role("button")
             .label(format!("Preview {path}"))
-            .hover(t.hover_wash)
+            .hover(theme.hover_wash)
             .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_open_file_preview(path.clone(), lines, tx);
+            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_open_file_preview(path.clone(), lines, tx);
             });
     }
-    r
+    hit_row
 }

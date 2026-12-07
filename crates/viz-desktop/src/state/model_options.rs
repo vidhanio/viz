@@ -352,9 +352,13 @@ pub fn picker_nav(model: &Model) -> Option<PickerNav> {
             },
             ExtraOption::Select { option, value } => ExtraNav::Select {
                 option: option.id.clone(),
-                choices: option.choices.iter().map(|c| c.value.clone()).collect(),
+                choices: option
+                    .choices
+                    .iter()
+                    .map(|choice| choice.value.clone())
+                    .collect(),
                 current: value
-                    .and_then(|value| option.choices.iter().position(|c| c == value))
+                    .and_then(|value| option.choices.iter().position(|choice| choice == value))
                     .unwrap_or_default(),
             },
         })

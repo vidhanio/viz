@@ -37,28 +37,28 @@ fn home_harness() -> Harness {
 }
 
 /// First launch with no projects, threads, or selected target.
-pub(super) fn home_empty(s: &mut Desktop) {
-    seed_empty(s);
-    s.model.cache_mut().harnesses = vec![home_harness()];
-    s.widgets.draft.focused = false;
-    finish_scene(s);
+pub(super) fn home_empty(desktop: &mut Desktop) {
+    seed_empty(desktop);
+    desktop.model.cache_mut().harnesses = vec![home_harness()];
+    desktop.widgets.draft.focused = false;
+    finish_scene(desktop);
 }
 
 /// Home with the Workbench project selected and a fresh draft.
-pub(super) fn home_project(s: &mut Desktop) {
-    seed_workspace(s);
-    s.model.cache_mut().harnesses = vec![home_harness()];
-    let project = s.model.cache().project(PROJECT).cloned();
+pub(super) fn home_project(desktop: &mut Desktop) {
+    seed_workspace(desktop);
+    desktop.model.cache_mut().harnesses = vec![home_harness()];
+    let project = desktop.model.cache().project(PROJECT).cloned();
     let draft = NewThread::new(project.as_ref());
-    s.model.selection.target = ActiveTarget::Draft(Box::new(draft));
-    s.widgets.draft.focused = true;
-    finish_scene(s);
+    desktop.model.selection.target = ActiveTarget::Draft(Box::new(draft));
+    desktop.widgets.draft.focused = true;
+    finish_scene(desktop);
 }
 
 /// Triage sidebar with working, unread, failed, and child threads.
-pub(super) fn sidebar(s: &mut Desktop) {
-    seed_workspace(s);
-    let open = s.model.cache_mut().open_thread_mut(THREAD);
+pub(super) fn sidebar(desktop: &mut Desktop) {
+    seed_workspace(desktop);
+    let open = desktop.model.cache_mut().open_thread_mut(THREAD);
     open.transcript = transcript([
         prompt("Audit error messages for missing trailing newlines."),
         response(
@@ -67,13 +67,13 @@ pub(super) fn sidebar(s: &mut Desktop) {
         ),
         run_end(),
     ]);
-    s.widgets.draft.focused = false;
-    finish_scene(s);
+    desktop.widgets.draft.focused = false;
+    finish_scene(desktop);
 }
 
 /// One settled turn with a plan, a read, a diff, and a failing test.
-pub(super) fn timeline(s: &mut Desktop) {
-    seed_workspace(s);
+pub(super) fn timeline(desktop: &mut Desktop) {
+    seed_workspace(desktop);
     let entries = [
         prompt("Make the markdown export preserve a final newline."),
         response(
@@ -100,46 +100,53 @@ pub(super) fn timeline(s: &mut Desktop) {
         )),
         run_end(),
     ];
-    s.model.cache_mut().open_thread_mut(THREAD).transcript = transcript(entries);
+    desktop.model.cache_mut().open_thread_mut(THREAD).transcript = transcript(entries);
     let turn = EntryId::from_u128(1);
-    s.model
+    desktop
+        .model
         .set_fold(Some(THREAD), format!("acp-{turn}-edit-1"), true);
-    finish_scene(s);
-    s.model.git.status = Some(git_status());
-    if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
+    finish_scene(desktop);
+    desktop.model.git.status = Some(git_status());
+    if let Some(state) = desktop
+        .model
+        .cache_mut()
+        .open_thread_mut(THREAD)
+        .state
+        .as_mut()
+    {
         state.usage = Some(ContextUsage {
             used: 34_817,
             size: 200_000,
         });
     }
-    s.widgets.inspector_pane.set_open(true);
+    desktop.widgets.inspector_pane.set_open(true);
 }
 
 /// A live turn with a running command and streamed prose.
-pub(super) fn timeline_working(s: &mut Desktop) {
-    seed_workspace(s);
+pub(super) fn timeline_working(desktop: &mut Desktop) {
+    seed_workspace(desktop);
     let live = live_turn(NOW - 14_000);
     let mut committed = transcript([
         prompt("Rebuild the timeline view and verify strict clippy passes."),
         response("1:0", "I’ll start by checking the workspace."),
     ]);
     committed.sync_acp(Some(&live));
-    let open = s.model.cache_mut().open_thread_mut(THREAD);
+    let open = desktop.model.cache_mut().open_thread_mut(THREAD);
     open.transcript = committed;
     if let Some(state) = &mut open.state {
         state.status = ThreadStatus::Working;
         state.live = Some(live);
     }
-    if let Some(summary) = s.model.cache_mut().workspace.summary_mut(THREAD) {
+    if let Some(summary) = desktop.model.cache_mut().workspace.summary_mut(THREAD) {
         summary.status = ThreadStatus::Working;
         summary.shelf = Shelf::Working;
     }
-    finish_scene(s);
+    finish_scene(desktop);
 }
 
 /// Composer with Markdown styling and the `@` completion drawer open.
-pub(super) fn composer(s: &mut Desktop) {
-    seed_workspace(s);
+pub(super) fn composer(desktop: &mut Desktop) {
+    seed_workspace(desktop);
     let markdown = r"# Export review
 **Review** the [report](https://example.com/report) and `render`.
 - [x] keep the fence
@@ -153,15 +160,15 @@ fn main() {}
     let draft = format!("{markdown}{token}");
     let completion_end = draft.len();
     let completion_start = completion_end - token.len();
-    s.model.composer.draft.text = draft;
-    s.widgets.draft.focused = true;
-    s.reconcile_completion_scope();
-    s.model.composer.completion.advance(CompletionToken {
+    desktop.model.composer.draft.text = draft;
+    desktop.widgets.draft.focused = true;
+    desktop.reconcile_completion_scope();
+    desktop.model.composer.completion.advance(CompletionToken {
         kind: CompletionKind::File,
         range: completion_start..completion_end,
         query: token.trim_start_matches('@').to_owned(),
     });
-    s.model.composer.completion.files = Some(Ok(vec![
+    desktop.model.composer.completion.files = Some(Ok(vec![
         FileSearchMatch {
             path: "src/export/markdown.rs".into(),
             kind: FileSearchKind::File,
@@ -181,13 +188,13 @@ fn main() {}
             positions: vec![21, 22, 23],
         },
     ]));
-    finish_scene(s);
-    s.widgets.draft.focused = true;
+    finish_scene(desktop);
+    desktop.widgets.draft.focused = true;
 }
 
 /// Unified model picker over two harnesses with an open options column.
-pub(super) fn model_picker(s: &mut Desktop) {
-    seed_workspace(s);
+pub(super) fn model_picker(desktop: &mut Desktop) {
+    seed_workspace(desktop);
     let claude = vec![
         model_option(
             "opus",
@@ -209,7 +216,7 @@ pub(super) fn model_picker(s: &mut Desktop) {
         "gpt-6-codex",
         &[("gpt-6-codex", "GPT-6 Codex"), ("gpt-6-mini", "GPT-6 mini")],
     )];
-    s.model.cache_mut().harnesses = vec![
+    desktop.model.cache_mut().harnesses = vec![
         harness(
             "claude",
             "Claude Code",
@@ -219,24 +226,30 @@ pub(super) fn model_picker(s: &mut Desktop) {
         ),
         harness("codex", "Codex", false, HarnessIcon::Codex, codex),
     ];
-    if let Some(state) = s.model.cache_mut().open_thread_mut(THREAD).state.as_mut() {
+    if let Some(state) = desktop
+        .model
+        .cache_mut()
+        .open_thread_mut(THREAD)
+        .state
+        .as_mut()
+    {
         state.options = claude;
     }
-    s.model.composer.open_picker = Some(Picker::Model);
-    let menu = &mut s.model.composer.model_menu;
+    desktop.model.composer.open_picker = Some(Picker::Model);
+    let menu = &mut desktop.model.composer.model_menu;
     menu.column = PickerColumn::Options;
     menu.option_cursor = 2;
     menu.highlight = Some(ModelRef {
         harness: "claude".into(),
         value: "opus".into(),
     });
-    s.widgets.draft.focused = false;
-    finish_scene(s);
+    desktop.widgets.draft.focused = false;
+    finish_scene(desktop);
 }
 
 /// Command palette with three transcript search hits.
-pub(super) fn palette(s: &mut Desktop) {
-    seed_workspace(s);
+pub(super) fn palette(desktop: &mut Desktop) {
+    seed_workspace(desktop);
     let hits = [
         (
             11_u128,
@@ -261,17 +274,17 @@ pub(super) fn palette(s: &mut Desktop) {
         highlights: Vec::new(),
     })
     .into();
-    s.model.palette.open = true;
-    s.model.palette.query = "newline".into();
-    s.model.palette.filter = "newline".into();
-    s.model.palette.search = PaletteSearch::Complete(Ok(hits));
-    s.widgets.draft.focused = false;
-    finish_scene(s);
+    desktop.model.palette.open = true;
+    desktop.model.palette.query = "newline".into();
+    desktop.model.palette.filter = "newline".into();
+    desktop.model.palette.search = PaletteSearch::Complete(Ok(hits));
+    desktop.widgets.draft.focused = false;
+    finish_scene(desktop);
 }
 
 /// Harness question form awaiting one enum answer.
-pub(super) fn question(s: &mut Desktop) {
-    seed_workspace(s);
+pub(super) fn question(desktop: &mut Desktop) {
+    seed_workspace(desktop);
     let schema = json!({
         "type": "object",
         "required": ["format"],
@@ -286,7 +299,7 @@ pub(super) fn question(s: &mut Desktop) {
             }
         }
     });
-    let state = s
+    let state = desktop
         .model
         .cache_mut()
         .open_thread_mut(THREAD)
@@ -304,5 +317,5 @@ pub(super) fn question(s: &mut Desktop) {
         }),
         state: RequestState::Pending,
     });
-    finish_scene(s);
+    finish_scene(desktop);
 }

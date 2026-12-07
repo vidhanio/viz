@@ -7,17 +7,18 @@ use crate::{app::Desktop, state::SidebarEdit, theme::Theme, ui::DialogForm};
 
 /// Mounts the active delete confirmation dialog independently of
 /// whether the sidebar is open.
-pub(super) fn dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
-    let m = &s.model;
-    let Some(edit) = &m.sidebar.edit else {
+pub(super) fn dialog(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
+    let model = &desktop.model;
+    let Some(edit) = &model.sidebar.edit else {
         return;
     };
     let form = match edit {
         SidebarEdit::DeleteThread(id) => DialogForm {
             title: "Delete thread?",
-            subject: Some(m.title(*id)),
+            subject: Some(model.title(*id)),
             detail: Some(
-                if m.summary(*id)
+                if model
+                    .summary(*id)
                     .is_some_and(|thread| thread.worktree.is_some())
                 {
                     "This can’t be undone. Its worktree stays."
@@ -30,7 +31,7 @@ pub(super) fn dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         },
         SidebarEdit::DeleteWithWorktree(id) => DialogForm {
             title: "Delete thread and worktree?",
-            subject: m
+            subject: model
                 .summary(*id)
                 .and_then(|thread| thread.worktree.as_ref())
                 .map(|worktree| worktree.path.as_str()),
@@ -42,9 +43,9 @@ pub(super) fn dialog(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         },
     };
     form.build(
-        |s: &mut Desktop| s.sidebar_close_edit(),
+        |desktop: &mut Desktop| desktop.sidebar_close_edit(),
         Desktop::sidebar_submit_edit,
-        t,
+        theme,
         layer,
     );
 }

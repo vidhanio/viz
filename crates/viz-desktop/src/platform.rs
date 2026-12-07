@@ -82,10 +82,10 @@ pub fn install_notifications(ui: AppHandle<Desktop>) {
         if let Some(token) = click.activation_token() {
             ui.activate(token);
         }
-        ui.update(move |s, tx| {
+        ui.update(move |desktop, tx| {
             rune_notify::bring_to_front();
             if let Some(id) = thread {
-                s.select_thread(id, Some(tx));
+                desktop.select_thread(id, Some(tx));
             }
         });
     });

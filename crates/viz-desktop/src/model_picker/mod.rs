@@ -47,23 +47,28 @@ const HEADER_HEIGHT: f32 = 33.0;
 /// Widest model name in the trigger.
 const TRIGGER_NAME_MAX: f32 = 224.0;
 
-fn close(s: &mut Desktop) {
-    s.model_picker_close(None);
+fn close(desktop: &mut Desktop) {
+    desktop.model_picker_close(None);
 }
 
 /// Whether the model picker is open.
 #[must_use]
-pub fn is_open(s: &Desktop) -> bool {
-    s.model.composer.open_picker == Some(Picker::Model)
+pub fn is_open(desktop: &Desktop) -> bool {
+    desktop.model.composer.open_picker == Some(Picker::Model)
 }
 
 /// The composer footer's model trigger: harness mark, model short name,
 /// effort suffix, fast bolt and context badge. Mounts the popover into `layer`
 /// while open.
-pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> Option<El> {
-    let scope = picker_scope(&s.model)?;
+pub fn trigger_button(
+    desktop: &Desktop,
+    window: [f32; 2],
+    theme: &Theme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let scope = picker_scope(&desktop.model)?;
     let picker = scope.picker();
-    let open = is_open(s);
+    let open = is_open(desktop);
     let name = picker
         .as_ref()
         .and_then(crate::state::ModelPicker::model_label)
@@ -71,20 +76,20 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
     let label = picker
         .as_ref()
         .map_or_else(|| name.to_owned(), |picker| picker.label().into_owned());
-    let mut trigger = ui::picker_trigger(TRIGGER, open, crate::theme::Size::Compact, t)
+    let mut trigger = ui::picker_trigger(TRIGGER, open, crate::theme::Size::Compact, theme)
         .label("Model")
         .a11y_value(label)
         .shrink()
-        .on_press_tx(|s: &mut Desktop, tx| s.model_picker_toggle(Some(tx)))
+        .on_press_tx(|desktop: &mut Desktop, tx| desktop.model_picker_toggle(Some(tx)))
         .child(
             icon(ui::harness_icon(scope.harness), ICON_SMALL + S4)
-                .color(t.text)
+                .color(theme.text)
                 .a11y_hidden(),
         )
         .child(
             text(name)
-                .font(t.ui_medium)
-                .color(t.text_strong)
+                .font(theme.ui_medium)
+                .color(theme.text_strong)
                 .max_w(TRIGGER_NAME_MAX)
                 .min_w(0.0)
                 .shrink()
@@ -101,9 +106,9 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
         trigger = trigger.child(
             text(level)
                 .key("level")
-                .font(t.ui)
-                .color(t.muted)
-                .group_color(t.text)
+                .font(theme.ui)
+                .color(theme.muted)
+                .group_color(theme.text)
                 .a11y_hidden(),
         );
     }
@@ -111,7 +116,7 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
         trigger = trigger.child(
             icon(&ui::ZAP, ICON_SMALL)
                 .key("fast")
-                .color(t.warning)
+                .color(theme.warning)
                 .a11y_hidden(),
         );
     }
@@ -119,26 +124,26 @@ pub fn trigger_button(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<
         trigger = trigger.child(
             text(badge)
                 .key("context")
-                .font(t.mono_micro)
-                .color(t.muted)
+                .font(theme.mono_micro)
+                .color(theme.muted)
                 .px(S4)
                 .radius(RADIUS_XS)
-                .fill(t.chip_fill)
+                .fill(theme.chip_fill)
                 .a11y_hidden(),
         );
     }
     let trigger = ui::with_tooltip(trigger, "Model", Some(&Bind::ModelPicker.label()));
     if open {
-        popover(s, window, t, layer);
+        popover(desktop, window, theme, layer);
     }
     Some(trigger)
 }
 
-fn popover(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) {
-    let Some(list) = picker_list(&s.model) else {
+fn popover(desktop: &Desktop, window: [f32; 2], theme: &Theme, layer: &mut Vec<El>) {
+    let Some(list) = picker_list(&desktop.model) else {
         return;
     };
-    let state = &s.model.composer.model_menu;
+    let state = &desktop.model.composer.model_menu;
     let column = effort_column(&list, state);
     let width =
         (MODEL_PICKER_RAIL_WIDTH + MODELS_WIDTH + MODEL_PICKER_OPTIONS_WIDTH).min(window[0] - S16);
@@ -148,12 +153,14 @@ fn popover(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) {
         .h(MODEL_PICKER_BODY_HEIGHT)
         .min_h(0.0);
     if !list.searching {
-        body = body.child(rail::rail(s, &list, t)).child(divider(t));
+        body = body
+            .child(rail::rail(desktop, &list, theme))
+            .child(divider(theme));
     }
     body = body
-        .child(models::column(s, &list, t))
-        .child(divider(t))
-        .child(options::column(s, &column, t));
+        .child(models::column(desktop, &list, theme))
+        .child(divider(theme))
+        .child(options::column(desktop, &column, theme));
     let mut content = col()
         .w_full()
         .role("dialog")
@@ -174,38 +181,38 @@ fn popover(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) {
                 )
                 .fit()
                 .label("Speed")
-                .on_pick(|s: &mut Desktop, index, tx| {
-                    s.model_picker_set_fast(index == 1, tx);
+                .on_pick(|desktop: &mut Desktop, index, tx| {
+                    desktop.model_picker_set_fast(index == 1, tx);
                 })
-                .build(&t.kit),
+                .build(&theme.kit),
             );
-        content = content.child(ui::rule(t)).child(footer);
+        content = content.child(ui::rule(theme)).child(footer);
     }
-    let frame = ui::popover_frame("model-picker", width, t)
+    let frame = ui::popover_frame("model-picker", width, theme)
         .child(content)
         .modal(true, close)
         .focus_return(TRIGGER);
     layer.push(scrim("model-scrim", close));
     layer.push(rune_kit::popover::anchored(
-        &t.overlay,
+        &theme.overlay,
         frame,
         TRIGGER,
         Placement::TopStart,
         S8,
     ));
-    if let Some(submenu) = options::submenu(s, &column, window, t) {
+    if let Some(submenu) = options::submenu(desktop, &column, window, theme) {
         layer.push(submenu);
     }
 }
 
 /// Translates a key in the search field into a picker key, leaving text
 /// editing keys to the field.
-fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let edit = &s.widgets.model_query;
+fn on_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let edit = &desktop.widgets.model_query;
     if edit.preedit().is_some() {
         return false;
     }
-    let state = &s.model.composer.model_menu;
+    let state = &desktop.model.composer.model_menu;
     let typing = state.column == PickerColumn::Models && state.submenu.is_none();
     let searching = !edit.text.is_empty();
     let caret = edit.anchor.min(edit.focus);
@@ -236,7 +243,8 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
         },
         (Key::Text(text), _)
             if edit.text.is_empty()
-                && s.model.composer.model_menu.tab == Some(crate::state::RailTab::Favorites) =>
+                && desktop.model.composer.model_menu.tab
+                    == Some(crate::state::RailTab::Favorites) =>
         {
             text.chars()
                 .next()
@@ -250,15 +258,15 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = picked else {
         return !typing && matches!(ev.key, Key::Backspace | Key::Delete);
     };
-    s.model_picker_key(key, tx);
+    desktop.model_picker_key(key, tx);
     true
 }
 
 /// A `1pt` vertical hairline between columns.
-fn divider(t: &Theme) -> El {
+fn divider(theme: &Theme) -> El {
     rune::el()
         .w(HAIRLINE)
         .h_full()
-        .fill(t.hairline)
+        .fill(theme.hairline)
         .a11y_hidden()
 }

@@ -20,13 +20,13 @@ const SETTLED_MAX_HEIGHT: f32 = 120.0;
 /// Primary scrollable shelves: Drafts, Working, and Active. Working
 /// threads sit on top, set off from the rest by a divider rather than a header.
 pub(super) fn primary_shelves(
-    s: &Desktop,
+    desktop: &Desktop,
     outline: &SidebarOutline,
     window_width: f32,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
-    let m = &s.model;
+    let model = &desktop.model;
     let mut stack = motion::fold_container(
         col()
             .key("sidebar-shelves")
@@ -41,18 +41,18 @@ pub(super) fn primary_shelves(
         outline
             .drafts
             .iter()
-            .map(|preview| motion::fold_row(draft::draft_card(s, preview, t))),
+            .map(|preview| motion::fold_row(draft::draft_card(desktop, preview, theme))),
     );
 
     let mut card = |id, shelf| {
-        m.summary(id).map(|thread| {
+        model.summary(id).map(|thread| {
             motion::fold_row(card::thread_card(
-                s,
+                desktop,
                 outline,
                 thread,
                 shelf,
                 window_width,
-                t,
+                theme,
                 layer,
             ))
         })
@@ -64,7 +64,7 @@ pub(super) fn primary_shelves(
             .filter_map(|&id| card(id, Shelf::Working)),
     );
     if !outline.working.is_empty() && !outline.active.is_empty() {
-        stack = stack.child(shelf_divider("working-divider", t));
+        stack = stack.child(shelf_divider("working-divider", theme));
     }
     stack = stack.children(
         outline
@@ -73,7 +73,7 @@ pub(super) fn primary_shelves(
             .filter_map(|&id| card(id, Shelf::Active)),
     );
     if outline.primary_empty() {
-        stack = stack.child(draft::empty_primary_state(s, t));
+        stack = stack.child(draft::empty_primary_state(desktop, theme));
     }
 
     stack
@@ -81,17 +81,17 @@ pub(super) fn primary_shelves(
 
 /// Bottom-anchored Settled drawer always visible above the sidebar footer.
 pub(super) fn settled_drawer(
-    s: &Desktop,
+    desktop: &Desktop,
     outline: &SidebarOutline,
     window_width: f32,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
-    let m = &s.model;
-    let open = m.sidebar.is_shelf_open(SHELF_SETTLED);
+    let model = &desktop.model;
+    let open = model.sidebar.is_shelf_open(SHELF_SETTLED);
     let total = outline.settled.len();
     let mut drawer = motion::fold_container(col().key("shelf-settled-drawer").w_full())
-        .child(ui::rule(t).key("settled-rule"))
+        .child(ui::rule(theme).key("settled-rule"))
         .child(collapsible_shelf_header(
             "shelf-settled-header",
             SHELF_SETTLED,
@@ -100,11 +100,11 @@ pub(super) fn settled_drawer(
             total,
             open,
             32.0,
-            t,
+            theme,
         ));
 
     if open {
-        let limit = m.sidebar.settled_limit;
+        let limit = model.sidebar.settled_limit;
         let visible = outline.settled.len().min(limit);
         let remaining = total.saturating_sub(visible);
         let mut inner = col().key("shelf-settled-list").w_full().pb(S6).gap(S2);
@@ -112,15 +112,23 @@ pub(super) fn settled_drawer(
             inner = inner.child(
                 text("No settled threads")
                     .key("settled-empty")
-                    .font(t.small)
-                    .color(t.faint)
+                    .font(theme.small)
+                    .color(theme.faint)
                     .px(S10)
                     .py(S8),
             );
         } else {
             inner = inner.children(outline.settled[..visible].iter().filter_map(|&id| {
-                m.summary(id).map(|thread| {
-                    card::thread_card(s, outline, thread, Shelf::Settled, window_width, t, layer)
+                model.summary(id).map(|thread| {
+                    card::thread_card(
+                        desktop,
+                        outline,
+                        thread,
+                        Shelf::Settled,
+                        window_width,
+                        theme,
+                        layer,
+                    )
                 })
             }));
             if remaining > 0 {
@@ -134,10 +142,10 @@ pub(super) fn settled_drawer(
                             rune_kit::Button::new(format!("Load more ({remaining})"))
                                 .variant(rune_kit::ButtonVariant::GhostMuted)
                                 .control_size(crate::theme::Size::Micro.kit())
-                                .on_press(|s: &mut Desktop| {
-                                    s.sidebar_load_more_settled();
+                                .on_press(|desktop: &mut Desktop| {
+                                    desktop.sidebar_load_more_settled();
                                 })
-                                .build(&t.kit),
+                                .build(&theme.kit),
                         ),
                 );
             }
@@ -152,21 +160,21 @@ pub(super) fn settled_drawer(
             .scroll_anchor()
             .scroll_fade(ScrollFade::strength(S12).linear())
             .child(inner)
-            .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit));
+            .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit));
         drawer = drawer.child(motion::fold_row(scroll));
     }
     drawer
 }
 
-fn shelf_count(key: impl Into<String>, count: usize, t: &Theme) -> El {
+fn shelf_count(key: impl Into<String>, count: usize, theme: &Theme) -> El {
     #[expect(
         clippy::cast_precision_loss,
         reason = "thread counts fit comfortably within f64 exact range"
     )]
     let value = count as f64;
-    motion::RollingCount::new(key, count.to_string(), value, t.mono_micro, t.faint)
+    motion::RollingCount::new(key, count.to_string(), value, theme.mono_micro, theme.faint)
         .align(motion::RollingAlign::Trailing)
-        .build(&t.kit)
+        .build(&theme.kit)
 }
 
 #[expect(
@@ -181,7 +189,7 @@ fn collapsible_shelf_header(
     count: usize,
     open: bool,
     height: f32,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let base = row()
         .key(header_key)
@@ -191,35 +199,35 @@ fn collapsible_shelf_header(
         .gap(S6)
         .center_y()
         .radius(RADIUS_SM);
-    let mut header = ui::disclosure(base, open, t)
+    let mut header = ui::disclosure(base, open, theme)
         .label(format!("{label} ({count})"))
-        .press(t.pressed_wash)
-        .on_press_tx(move |s: &mut Desktop, tx| {
+        .press(theme.pressed_wash)
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
             motion::toggle_anchored(header_key, tx);
-            s.sidebar_toggle_shelf(shelf_key, tx);
+            desktop.sidebar_toggle_shelf(shelf_key, tx);
         });
     if let Some(glyph) = leading {
-        header = header.child(icon(glyph, 13.0).color(t.faint).a11y_hidden());
+        header = header.child(icon(glyph, 13.0).color(theme.faint).a11y_hidden());
     }
     header
         .child(
             text(label)
-                .font(t.small_medium)
-                .color(t.muted)
-                .group_color(t.text)
+                .font(theme.small_medium)
+                .color(theme.muted)
+                .group_color(theme.text)
                 .a11y_hidden(),
         )
         .child(rune::spacer())
-        .child(shelf_count(format!("{header_key}-count"), count, t))
-        .child(ui::disclosure_chevron(open, ICON_SMALL, t))
+        .child(shelf_count(format!("{header_key}-count"), count, theme))
+        .child(ui::disclosure_chevron(open, ICON_SMALL, theme))
 }
 
-fn shelf_divider(key: &'static str, t: &Theme) -> El {
+fn shelf_divider(key: &'static str, theme: &Theme) -> El {
     row()
         .key(key)
         .w_full()
         .px(S8)
         .py(S6)
         .a11y_hidden()
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
 }

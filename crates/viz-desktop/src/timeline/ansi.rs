@@ -22,11 +22,11 @@ pub enum AnsiColor {
 impl AnsiColor {
     /// Resolves this ANSI color against the active base16 [`Theme`].
     #[must_use]
-    pub fn resolve(self, t: &Theme) -> Color {
+    pub fn resolve(self, theme: &Theme) -> Color {
         match self {
-            Self::Muted => t.muted,
-            Self::Indexed(idx) => indexed_color(idx, t),
-            Self::Rgb(r, g, b) => srgb8(r, g, b),
+            Self::Muted => theme.muted,
+            Self::Indexed(idx) => indexed_color(idx, theme),
+            Self::Rgb(red, green, blue) => srgb8(red, green, blue),
         }
     }
 }
@@ -57,15 +57,15 @@ impl AnsiChunk {
     /// Resolves [`Self::spans`] into Rune text spans for `t`, clamping ranges
     /// to `max_len` bytes when the caller strips a trailing newline.
     #[must_use]
-    pub fn resolve_spans(&self, max_len: usize, t: &Theme) -> Vec<Span> {
-        resolve_spans(&self.spans, max_len, t)
+    pub fn resolve_spans(&self, max_len: usize, theme: &Theme) -> Vec<Span> {
+        resolve_spans(&self.spans, max_len, theme)
     }
 }
 
 /// Strips ANSI escapes using `anstyle-parse` and maps SGR styles onto base16
 /// [`Theme`] spans for terminal output rendering.
 #[must_use]
-pub fn parse_ansi(input: &str, t: &Theme) -> (String, Vec<Span>) {
+pub fn parse_ansi(input: &str, theme: &Theme) -> (String, Vec<Span>) {
     if !input.contains('\x1b') {
         return (input.to_owned(), Vec::new());
     }
@@ -79,7 +79,7 @@ pub fn parse_ansi(input: &str, t: &Theme) -> (String, Vec<Span>) {
         text: String::new(),
         spans: Vec::new(),
     });
-    let spans = chunk.resolve_spans(chunk.text.len(), t);
+    let spans = chunk.resolve_spans(chunk.text.len(), theme);
     (chunk.text, spans)
 }
 
@@ -101,14 +101,14 @@ pub fn parse_ansi_chunks(input: &str, max_chunk_bytes: usize) -> Vec<AnsiChunk> 
     performer.finish()
 }
 
-fn resolve_spans(spans: &[AnsiSpan], max_len: usize, t: &Theme) -> Vec<Span> {
+fn resolve_spans(spans: &[AnsiSpan], max_len: usize, theme: &Theme) -> Vec<Span> {
     spans
         .iter()
         .filter_map(|span| {
             let start = span.range.start.min(max_len);
             let end = span.range.end.min(max_len);
             (end > start).then(|| Span {
-                color: span.color.map(|color| color.resolve(t)),
+                color: span.color.map(|color| color.resolve(theme)),
                 weight: span.bold.then_some(600.0),
                 italic: span.italic,
                 ..Span::new(start, end)
@@ -241,8 +241,8 @@ impl AnsiPerformer {
 }
 
 impl Perform for AnsiPerformer {
-    fn print(&mut self, c: char) {
-        self.push_char(c);
+    fn print(&mut self, character: char) {
+        self.push_char(character);
     }
 
     fn execute(&mut self, byte: u8) {
@@ -326,14 +326,18 @@ fn parse_extended_color<'a>(
                 .and_then(|&n| u8::try_from(n).ok())
                 .map(AnsiColor::Indexed),
             2 => {
-                let (r, g, b) = if param.len() >= 6 {
+                let (red, green, blue) = if param.len() >= 6 {
                     (param[3], param[4], param[5])
                 } else if param.len() >= 5 {
                     (param[2], param[3], param[4])
                 } else {
                     return None;
                 };
-                Some(AnsiColor::Rgb(clamp_u8(r), clamp_u8(g), clamp_u8(b)))
+                Some(AnsiColor::Rgb(
+                    clamp_u8(red),
+                    clamp_u8(green),
+                    clamp_u8(blue),
+                ))
             }
             _ => None,
         };
@@ -345,10 +349,14 @@ fn parse_extended_color<'a>(
             u8::try_from(index).ok().map(AnsiColor::Indexed)
         }
         2 => {
-            let r = iter.next()?.first().copied().unwrap_or(0);
-            let g = iter.next()?.first().copied().unwrap_or(0);
-            let b = iter.next()?.first().copied().unwrap_or(0);
-            Some(AnsiColor::Rgb(clamp_u8(r), clamp_u8(g), clamp_u8(b)))
+            let red = iter.next()?.first().copied().unwrap_or(0);
+            let green = iter.next()?.first().copied().unwrap_or(0);
+            let blue = iter.next()?.first().copied().unwrap_or(0);
+            Some(AnsiColor::Rgb(
+                clamp_u8(red),
+                clamp_u8(green),
+                clamp_u8(blue),
+            ))
         }
         _ => None,
     }
@@ -358,19 +366,19 @@ fn clamp_u8(value: u16) -> u8 {
     u8::try_from(value.min(255)).unwrap_or(255)
 }
 
-fn indexed_color(index: u8, t: &Theme) -> Color {
+fn indexed_color(index: u8, theme: &Theme) -> Color {
     match index {
-        0 | 8 => t.faint,
-        1 | 9 => t.danger,
-        2 | 10 => t.success,
-        3 | 11 => t.warning,
-        4 | 12 => t.accent_text,
-        5 | 13 => t.delegated,
-        6 | 14 => t.info,
-        7 | 15 => t.text,
+        0 | 8 => theme.faint,
+        1 | 9 => theme.danger,
+        2 | 10 => theme.success,
+        3 | 11 => theme.warning,
+        4 | 12 => theme.accent_text,
+        5 | 13 => theme.delegated,
+        6 | 14 => theme.info,
+        7 | 15 => theme.text,
         16..=231 => {
             let n = index - 16;
-            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            let level = |value: u8| if value == 0 { 0 } else { 55 + value * 40 };
             srgb8(level(n / 36), level((n % 36) / 6), level(n % 6))
         }
         232..=255 => {
@@ -380,12 +388,12 @@ fn indexed_color(index: u8, t: &Theme) -> Color {
     }
 }
 
-fn srgb8(r: u8, g: u8, b: u8) -> Color {
+fn srgb8(red: u8, green: u8, blue: u8) -> Color {
     use rune::color::srgb_decode;
     Color {
-        r: srgb_decode(f32::from(r) / 255.0),
-        g: srgb_decode(f32::from(g) / 255.0),
-        b: srgb_decode(f32::from(b) / 255.0),
+        r: srgb_decode(f32::from(red) / 255.0),
+        g: srgb_decode(f32::from(green) / 255.0),
+        b: srgb_decode(f32::from(blue) / 255.0),
         a: 1.0,
     }
 }

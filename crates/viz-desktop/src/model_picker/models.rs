@@ -18,41 +18,41 @@ use crate::{
 const NO_RING: &str = "model-picker-no-ring";
 
 /// The search header and model list.
-pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
-    let state = &s.model.composer.model_menu;
+pub(super) fn column(desktop: &Desktop, list: &PickerList<'_>, theme: &Theme) -> El {
+    let state = &desktop.model.composer.model_menu;
     let preview = list.preview(state).map(|row| row.model.clone());
     let keyboard = state.column == PickerColumn::Models;
     let search = {
-        let input = rune_kit::TextInput::new(&s.widgets.model_query)
+        let input = rune_kit::TextInput::new(&desktop.widgets.model_query)
             .placeholder("Search models…")
             .leading_icon(&ui::SEARCH)
             .width(None)
             .plain()
             .label("Search models")
             .active_descendant(preview.as_ref().map(crate::state::ModelRef::row_key))
-            .on_edit(|s: &mut Desktop| &mut s.widgets.model_query)
-            .on_change(|s: &mut Desktop, tx| {
-                let query = s.widgets.model_query.text.clone();
-                s.model_picker_query(query, tx);
+            .on_edit(|desktop: &mut Desktop| &mut desktop.widgets.model_query)
+            .on_change(|desktop: &mut Desktop, tx| {
+                let query = desktop.widgets.model_query.text.clone();
+                desktop.model_picker_query(query, tx);
             })
             .on_key(super::on_key);
-        if s.widgets.model_query.text.is_empty() {
+        if desktop.widgets.model_query.text.is_empty() {
             input
         } else {
-            input.clear_button().on_action(|s: &mut Desktop, tx| {
-                s.widgets.model_query = TextEdit::new("");
-                s.widgets.model_query.focused = true;
-                s.model_picker_query(String::new(), tx);
+            input.clear_button().on_action(|desktop: &mut Desktop, tx| {
+                desktop.widgets.model_query = TextEdit::new("");
+                desktop.widgets.model_query.focused = true;
+                desktop.model_picker_query(String::new(), tx);
             })
         }
     }
-    .build(&t.kit)
+    .build(&theme.kit)
     .key(FIELD);
     let header = col()
         .w_full()
         .h(HEADER_HEIGHT)
         .child(row().w_full().grow(1.0).px(S4).center_y().child(search))
-        .child(ui::rule(t));
+        .child(ui::rule(theme));
     let mut content = col()
         .key("model-rows")
         .role("listbox")
@@ -65,7 +65,7 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
     let mut index = 0;
     for item in &list.items {
         content = content.child(match item {
-            ListItem::Header { key, label } => ui::list_header(key, label, t),
+            ListItem::Header { key, label } => ui::list_header(key, label, theme),
             ListItem::Model(model) => {
                 index += 1;
                 let highlighted = preview.as_ref() == Some(&model.model);
@@ -76,18 +76,18 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
                     keyboard,
                     hint,
                     list.searching || favorites,
-                    t,
+                    theme,
                 )
             }
             ListItem::Fold {
                 key,
                 expanded,
                 hidden,
-            } => fold(key, *expanded, *hidden, t),
+            } => fold(key, *expanded, *hidden, theme),
         });
     }
     if let Some(empty) = list.empty {
-        content = content.child(empty_state(empty, &state.query, t));
+        content = content.child(empty_state(empty, &state.query, theme));
     }
     col()
         .key("model-column")
@@ -100,7 +100,7 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
             MODEL_LIST,
             ui::ScrollMode::Top,
             content,
-            t,
+            theme,
         ))
 }
 
@@ -110,12 +110,12 @@ fn model_row(
     keyboard: bool,
     hint: Option<usize>,
     mixed: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let key = model.model.row_key();
     let mut trailing = row().gap(S6).center_y();
     if model.disabled {
-        trailing = trailing.child(rune_kit::Badge::new("Unavailable").build(&t.kit));
+        trailing = trailing.child(rune_kit::Badge::new("Unavailable").build(&theme.kit));
     }
     let star = if model.favorite {
         &ui::STAR_FILLED
@@ -137,25 +137,29 @@ fn model_row(
             })
             .variant(rune_kit::IconButtonVariant::GhostMuted)
             .control_size(crate::theme::Size::Micro.kit())
-            .on_press_tx(move |s: &mut Desktop, tx| {
-                s.model_picker_toggle_favorite(&fav_model, tx);
+            .on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.model_picker_toggle_favorite(&fav_model, tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key(format!("{key}-star"))
             .focusable(false)
             .preserve_focus_on_press(true)
-            .color(if model.favorite { t.warning } else { t.faint })
+            .color(if model.favorite {
+                theme.warning
+            } else {
+                theme.faint
+            })
             .group_opacity(rest, 1.0),
     );
     if let Some(hint) = hint {
-        trailing = trailing.child(rune_kit::Keybind::new(&[hint.to_string()]).build(&t.kit));
+        trailing = trailing.child(rune_kit::Keybind::new(&[hint.to_string()]).build(&theme.kit));
     }
     let mut item = ui::list_row(key, model.label)
         .leading(
             icon(ui::harness_icon(&model.model.harness), ICON).color(if mixed {
-                t.text
+                theme.text
             } else {
-                t.icon_muted
+                theme.icon_muted
             }),
         )
         .selected(model.selected)
@@ -168,22 +172,22 @@ fn model_row(
     }
     if !model.disabled {
         let chosen = model.model.clone();
-        item = item.on_press_tx(move |s: &mut Desktop, tx| {
-            s.model_picker_choose(&chosen, tx);
+        item = item.on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.model_picker_choose(&chosen, tx);
         });
     }
     let hovered = model.model.clone();
-    item.build(t)
+    item.build(theme)
         .preserve_focus_on_press(true)
         .description(model.harness_name)
-        .on_hover(move |s: &mut Desktop| {
-            if s.model.composer.model_menu.highlight.as_ref() != Some(&hovered) {
-                s.model_picker_highlight(hovered.clone());
+        .on_hover(move |desktop: &mut Desktop| {
+            if desktop.model.composer.model_menu.highlight.as_ref() != Some(&hovered) {
+                desktop.model_picker_highlight(hovered.clone());
             }
         })
 }
 
-fn fold(key: &str, expanded: bool, hidden: usize, t: &Theme) -> El {
+fn fold(key: &str, expanded: bool, hidden: usize, theme: &Theme) -> El {
     let label = if expanded {
         "Show less".to_owned()
     } else {
@@ -198,26 +202,28 @@ fn fold(key: &str, expanded: bool, hidden: usize, t: &Theme) -> El {
         .center_y()
         .radius(RADIUS_CONTROL);
     let fold_key = key.to_owned();
-    ui::disclosure(base, expanded, t)
+    ui::disclosure(base, expanded, theme)
         .label(&label)
         .focusable(false)
         .preserve_focus_on_press(true)
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.model_picker_toggle_fold(fold_key.clone(), tx);
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.model_picker_toggle_fold(fold_key.clone(), tx);
         })
-        .child(ui::disclosure_chevron(expanded, ICON_SMALL, t))
+        .child(ui::disclosure_chevron(expanded, ICON_SMALL, theme))
         .child(
             text(label)
-                .font(t.small)
-                .color(t.muted)
-                .group_color(t.text)
+                .font(theme.small)
+                .color(theme.muted)
+                .group_color(theme.text)
                 .a11y_hidden(),
         )
 }
 
-fn empty_state(empty: ListEmpty, query: &str, t: &Theme) -> El {
+fn empty_state(empty: ListEmpty, query: &str, theme: &Theme) -> El {
     match empty {
-        ListEmpty::Loading => ui::skeleton_rows("model-skeleton", 5, S24, t).px(S8).py(S4),
+        ListEmpty::Loading => ui::skeleton_rows("model-skeleton", 5, S24, theme)
+            .px(S8)
+            .py(S4),
         ListEmpty::NoFavorites => col()
             .key("model-empty")
             .w_full()
@@ -225,16 +231,16 @@ fn empty_state(empty: ListEmpty, query: &str, t: &Theme) -> El {
             .px(S8)
             .gap(S6)
             .items_center()
-            .child(icon(&ui::STAR, S20).color(t.faint).a11y_hidden())
+            .child(icon(&ui::STAR, S20).color(theme.faint).a11y_hidden())
             .child(
                 text("No favorite models yet")
-                    .font(t.ui_medium)
-                    .color(t.text),
+                    .font(theme.ui_medium)
+                    .color(theme.text),
             )
             .child(
                 text("Star models you use often to pin them here.")
-                    .font(t.small)
-                    .color(t.muted)
+                    .font(theme.small)
+                    .color(theme.muted)
                     .wrap()
                     .align(Align::Center),
             ),
@@ -247,8 +253,8 @@ fn empty_state(empty: ListEmpty, query: &str, t: &Theme) -> El {
             text(message)
                 .key("model-empty")
                 .role("status")
-                .font(t.small)
-                .color(t.faint)
+                .font(theme.small)
+                .color(theme.faint)
                 .w_full()
                 .py(S32)
                 .wrap()

@@ -22,8 +22,8 @@ fn triage(
     action: TriageAction,
     undo_title: Option<&'static str>,
 ) -> MenuItem {
-    MenuItem::new(label).on_select_tx(move |s: &mut Desktop, tx| {
-        s.sidebar_triage(thread, action.clone(), undo_title, tx);
+    MenuItem::new(label).on_select_tx(move |desktop: &mut Desktop, tx| {
+        desktop.sidebar_triage(thread, action.clone(), undo_title, tx);
     })
 }
 
@@ -38,8 +38,8 @@ fn submenu(
     MenuItem::new(label)
         .icon(glyph)
         .submenu(entries, open == Some(kind))
-        .on_submenu(move |s: &mut Desktop, open| {
-            s.sidebar_set_submenu(kind, open);
+        .on_submenu(move |desktop: &mut Desktop, open| {
+            desktop.sidebar_set_submenu(kind, open);
         })
 }
 
@@ -47,25 +47,24 @@ fn submenu(
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
-    clippy::many_single_char_names,
     reason = "single exhaustive thread context menu definition"
 )]
 pub(super) fn thread_context_menu(
-    s: &Desktop,
+    desktop: &Desktop,
     thread: &ThreadSummary,
     target: ContextMenuTarget,
     shelf: Shelf,
     _now: i64,
     window_width: f32,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) {
-    let m = &s.model;
-    let Some(context) = m
+    let model = &desktop.model;
+    let Some(context) = model
         .sidebar
         .menu
         .as_ref()
-        .filter(|context| context.target == target && m.connected())
+        .filter(|context| context.target == target && model.connected())
     else {
         return;
     };
@@ -75,12 +74,12 @@ pub(super) fn thread_context_menu(
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| m.cache().project(path));
+        .and_then(|path| model.cache().project(path));
     let branch = thread
         .worktree
         .as_ref()
         .and_then(|wt| wt.branch.as_deref())
-        .or_else(|| project.and_then(|p| p.branch.as_deref()));
+        .or_else(|| project.and_then(|project| project.branch.as_deref()));
 
     let new_label = match (branch, project) {
         (Some(branch), _) => format!("New thread on {branch}"),
@@ -95,7 +94,7 @@ pub(super) fn thread_context_menu(
 
     let (filter_label, target_filter) = match project {
         Some(project)
-            if m.sidebar.project_filter == ProjectFilter::Project(project.path.clone()) =>
+            if model.sidebar.project_filter == ProjectFilter::Project(project.path.clone()) =>
         {
             ("Clear project filter".to_owned(), ProjectFilter::All)
         }
@@ -103,7 +102,7 @@ pub(super) fn thread_context_menu(
             format!("Filter by {}", project.name),
             ProjectFilter::Project(project.path.clone()),
         ),
-        None if m.sidebar.project_filter == ProjectFilter::NoProject => {
+        None if model.sidebar.project_filter == ProjectFilter::NoProject => {
             ("Clear project filter".to_owned(), ProjectFilter::All)
         }
         None => ("Filter by No project".to_owned(), ProjectFilter::NoProject),
@@ -112,11 +111,11 @@ pub(super) fn thread_context_menu(
     let mut entries = vec![
         MenuEntry::item(
             MenuItem::new(new_label)
-                .on_select_tx(move |s: &mut Desktop, tx| {
-                    s.sidebar_new_thread_in(new_project.as_deref(), new_branch.clone(), tx);
+                .on_select_tx(move |desktop: &mut Desktop, tx| {
+                    desktop.sidebar_new_thread_in(new_project.as_deref(), new_branch.clone(), tx);
                 })
                 .icon(&ui::COMPOSE)
-                .disabled(m.selection.new_thread().is_some()),
+                .disabled(model.selection.new_thread().is_some()),
         ),
         MenuEntry::item(if settled {
             triage("Reopen thread", id, TriageAction::Reopen, None).icon(&ui::ROTATE_CCW)
@@ -135,16 +134,18 @@ pub(super) fn thread_context_menu(
             MenuItem::new("Rename thread")
                 .icon(&ui::PENCIL)
                 .disabled(shelf == Shelf::Archived)
-                .on_select_tx(move |s: &mut Desktop, tx| {
-                    if !s.widgets.sidebar_pane.is_open() {
-                        s.sidebar_toggle_pane(tx);
+                .on_select_tx(move |desktop: &mut Desktop, tx| {
+                    if !desktop.widgets.sidebar_pane.is_open() {
+                        desktop.sidebar_toggle_pane(tx);
                     }
-                    s.sidebar_start_inline_rename(id, tx);
+                    desktop.sidebar_start_inline_rename(id, tx);
                 }),
         ),
         MenuEntry::item(
             MenuItem::new("Regenerate title")
-                .on_select_tx(move |s: &mut Desktop, tx| s.sidebar_retitle_thread(id, tx))
+                .on_select_tx(move |desktop: &mut Desktop, tx| {
+                    desktop.sidebar_retitle_thread(id, tx);
+                })
                 .icon(&ui::REFRESH_CW),
         ),
         MenuEntry::item(if unread {
@@ -155,18 +156,19 @@ pub(super) fn thread_context_menu(
         MenuEntry::item(
             MenuItem::new(filter_label)
                 .icon(&ui::LIST_FILTER)
-                .on_select_tx(move |s: &mut Desktop, tx| {
+                .on_select_tx(move |desktop: &mut Desktop, tx| {
                     tx.instant();
-                    s.sidebar_set_project_filter(target_filter.clone(), tx);
+                    desktop.sidebar_set_project_filter(target_filter.clone(), tx);
                 }),
         ),
         MenuEntry::Separator,
     ];
 
-    if m.cache().has_projects() || thread.project.is_some() {
+    if model.cache().has_projects() || thread.project.is_some() {
         let destinations = std::iter::once(destination(thread, None))
             .chain(
-                m.cache()
+                model
+                    .cache()
                     .projects()
                     .map(|project| destination(thread, Some(project))),
             )
@@ -208,16 +210,18 @@ pub(super) fn thread_context_menu(
         ),
         MenuEntry::item(
             MenuItem::new("Delete")
-                .on_select_tx(move |s: &mut Desktop, tx| s.sidebar_open_delete_thread(id, tx))
+                .on_select_tx(move |desktop: &mut Desktop, tx| {
+                    desktop.sidebar_open_delete_thread(id, tx);
+                })
                 .icon(&ui::TRASH)
                 .danger(true),
         ),
     ]);
     if let Some(worktree) = &thread.worktree {
-        let shared = shares_worktree(m, id, &worktree.path);
+        let shared = shares_worktree(model, id, &worktree.path);
         let mut item = MenuItem::new("Delete with worktree")
-            .on_select_tx(move |s: &mut Desktop, tx| {
-                s.sidebar_open_edit(SidebarEdit::DeleteWithWorktree(id), Some(tx));
+            .on_select_tx(move |desktop: &mut Desktop, tx| {
+                desktop.sidebar_open_edit(SidebarEdit::DeleteWithWorktree(id), Some(tx));
             })
             .icon(&ui::TRASH)
             .danger(true)
@@ -228,7 +232,7 @@ pub(super) fn thread_context_menu(
         entries.push(MenuEntry::item(item));
     }
 
-    let close = |s: &mut Desktop| s.sidebar_close_row_menu();
+    let close = |desktop: &mut Desktop| desktop.sidebar_close_row_menu();
     let (x, y) = context.point;
     let mut menu = Menu::new(format!("{key}-context"))
         .label("Thread actions")
@@ -244,7 +248,7 @@ pub(super) fn thread_context_menu(
             MenuEntry::Custom(row) => menu.custom(row),
         };
     }
-    let anchor = menu.build(&t.overlay, layer);
+    let anchor = menu.build(&theme.overlay, layer);
     layer.push(anchor.absolute(x, y).size(0.0, 0.0));
 }
 
@@ -254,9 +258,9 @@ pub(super) fn thread_context_menu(
 /// Offering "Delete with worktree" there led through the confirmation dialog
 /// to a server rejection (the worktree is still in use) instead of saying so
 /// up front.
-fn shares_worktree(m: &crate::state::Model, thread: ThreadId, path: &str) -> bool {
+fn shares_worktree(model: &crate::state::Model, thread: ThreadId, path: &str) -> bool {
     let path = std::path::Path::new(path);
-    m.cache().threads().any(|other| {
+    model.cache().threads().any(|other| {
         other.id != thread
             && other
                 .worktree
@@ -284,7 +288,7 @@ fn copy_entries(thread: &ThreadSummary, branch: Option<&str>) -> Vec<MenuEntry> 
     .filter_map(|(label, what, value)| {
         let value = value?;
         Some(MenuEntry::item(MenuItem::new(label).on_select_tx(
-            move |s: &mut Desktop, tx| s.sidebar_copy_text(what, value.clone(), tx),
+            move |desktop: &mut Desktop, tx| desktop.sidebar_copy_text(what, value.clone(), tx),
         )))
     })
     .collect()
@@ -295,8 +299,8 @@ fn destination(thread: &ThreadSummary, project: Option<&Project>) -> MenuItem {
     let current = thread.project.as_deref() == project.map(|project| project.path.as_str());
     let project_id = project.map(|project| project.path.clone());
     MenuItem::new(project.map_or("No project", |project| project.name.as_str()))
-        .on_select_tx(move |s: &mut Desktop, tx| {
-            s.sidebar_move_thread_to_project(id, project_id.clone(), tx);
+        .on_select_tx(move |desktop: &mut Desktop, tx| {
+            desktop.sidebar_move_thread_to_project(id, project_id.clone(), tx);
         })
         .checked(current)
         .disabled(current)

@@ -20,21 +20,23 @@ const COMPACT_STRIP_WIDTH: f32 = 460.0;
 
 /// Single-line metadata strip rendered directly underneath the composer card on
 /// the Home / draft screen.
-pub fn home_strip(s: &Desktop, compact_width: f32, t: &Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
+pub fn home_strip(desktop: &Desktop, compact_width: f32, theme: &Theme, layer: &mut Vec<El>) -> El {
+    let model = &desktop.model;
     let compact = compact_width < COMPACT_STRIP_WIDTH;
     let mut left = row().key("context-left").gap(S4).center_y().min_w(0.0);
 
-    if should_show_env(s) {
-        left = left.child(env_selector(s, compact, t, layer));
+    if should_show_env(desktop) {
+        left = left.child(env_selector(desktop, compact, theme, layer));
     }
 
-    if let Some(project) = m.project().filter(|project| project.git) {
-        let draft = m.selection.new_thread();
+    if let Some(project) = model.project().filter(|project| project.git) {
+        let draft = model.selection.new_thread();
         left = left
-            .child(worktree_mode_selector(s, draft, project, compact, t, layer))
+            .child(worktree_mode_selector(
+                desktop, draft, project, compact, theme, layer,
+            ))
             .child(branch_picker::selector(
-                s, draft, project, compact, t, layer,
+                desktop, draft, project, compact, theme, layer,
             ));
     }
 
@@ -49,13 +51,14 @@ pub fn home_strip(s: &Desktop, compact_width: f32, t: &Theme, layer: &mut Vec<El
         .child(left)
 }
 
-fn should_show_env(s: &Desktop) -> bool {
-    let m = &s.model;
-    m.connection.environments.len() >= 2
-        || m.connection
+fn should_show_env(desktop: &Desktop) -> bool {
+    let model = &desktop.model;
+    model.connection.environments.len() >= 2
+        || model
+            .connection
             .environment
             .as_deref()
-            .is_some_and(|env| !m.is_local_env(env))
+            .is_some_and(|env| !model.is_local_env(env))
 }
 
 /// Shared low-chroma context-strip pill trigger (`24px` height, `12px` icon,
@@ -72,11 +75,11 @@ pub(super) fn strip_pill(
     open: bool,
     disabled: bool,
     show_chevron: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let ink = if open { t.text } else { t.muted };
+    let ink = if open { theme.text } else { theme.muted };
     let fill = if open {
-        t.hover_wash
+        theme.hover_wash
     } else {
         Color::TRANSPARENT
     };
@@ -94,26 +97,26 @@ pub(super) fn strip_pill(
         .fill(fill)
         .disabled(disabled)
         .focusable(!disabled)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent);
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent);
     if !disabled {
         trigger = trigger
             .hover_group()
-            .hover(t.hover_wash)
-            .press(t.pressed_wash)
+            .hover(theme.hover_wash)
+            .press(theme.pressed_wash)
             .press_scale(motion::PRESS_SCALE);
     }
     trigger = trigger.child(
         icon(glyph, ICON_SMALL)
             .color(ink)
-            .group_color(t.text)
+            .group_color(theme.text)
             .a11y_hidden(),
     );
     if let Some(label) = label {
         trigger = trigger.child(
             text(label)
-                .font(t.small)
+                .font(theme.small)
                 .color(ink)
-                .group_color(t.text)
+                .group_color(theme.text)
                 .max_w(168.0)
                 .shrink()
                 .truncate()
@@ -125,19 +128,19 @@ pub(super) fn strip_pill(
             motion::chevron(&ui::CHEVRON_OPEN, ICON_SMALL, open, std::f32::consts::PI)
                 .key("chevron")
                 .color(ink)
-                .group_color(t.text)
+                .group_color(theme.text)
                 .a11y_hidden(),
         );
     }
     trigger
 }
 
-fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> El {
+fn env_selector(desktop: &Desktop, compact: bool, theme: &Theme, layer: &mut Vec<El>) -> El {
     const TRIGGER: &str = "home-env-trigger";
-    let m = &s.model;
-    let open = m.composer.open_picker == Some(Picker::HomeEnv);
-    let current = m.active_env_key();
-    let is_local = m.is_local_env(current);
+    let model = &desktop.model;
+    let open = model.composer.open_picker == Some(Picker::HomeEnv);
+    let current = model.active_env_key();
+    let is_local = model.is_local_env(current);
     let display = if is_local { "This device" } else { current };
     let glyph = if is_local { &ui::LAPTOP } else { &ui::SERVER };
     let trigger = strip_pill(
@@ -148,12 +151,12 @@ fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> E
         open,
         false,
         true,
-        t,
+        theme,
     )
-    .on_press(|s: &mut Desktop| {
-        s.composer_toggle_picker(Picker::HomeEnv, None);
+    .on_press(|desktop: &mut Desktop| {
+        desktop.composer_toggle_picker(Picker::HomeEnv, None);
     });
-    let items = m.connection.environments.iter().map(|env| {
+    let items = model.connection.environments.iter().map(|env| {
         let offline = env.status == EnvironmentStatus::Unreachable;
         let name = if env.status == EnvironmentStatus::Local {
             "This device"
@@ -170,9 +173,9 @@ fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> E
             .icon(glyph)
             .checked(current == env.id)
             .disabled(offline)
-            .on_select_tx(move |s: &mut Desktop, tx| {
-                s.composer_close_picker(Some(tx));
-                s.open_in_environment(target.clone(), None, Some(tx));
+            .on_select_tx(move |desktop: &mut Desktop, tx| {
+                desktop.composer_close_picker(Some(tx));
+                desktop.open_in_environment(target.clone(), None, Some(tx));
             });
         if offline {
             item = item.badge("Offline");
@@ -185,27 +188,27 @@ fn env_selector(s: &Desktop, compact: bool, t: &Theme, layer: &mut Vec<El>) -> E
         .placement(Placement::TopStart)
         .min_width(ENV_POPOVER_WIDTH)
         .on_close(close_picker)
-        .build(&t.overlay, layer)
+        .build(&theme.overlay, layer)
 }
 
 fn worktree_mode_selector(
-    s: &Desktop,
+    desktop: &Desktop,
     draft: Option<&NewThread>,
     project: &Project,
     compact: bool,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
     const TRIGGER: &str = "draft-checkout-trigger";
-    let m = &s.model;
-    let sending = m.launch_sending();
-    let open = m.composer.open_picker == Some(Picker::DraftCheckout) && !sending;
-    let checkouts = m.checkouts(&project.path);
+    let model = &desktop.model;
+    let sending = model.launch_sending();
+    let open = model.composer.open_picker == Some(Picker::DraftCheckout) && !sending;
+    let checkouts = model.checkouts(&project.path);
     // An untouched draft shows what the server will launch: the project's
     // default checkout.
     let current = project
         .settings
-        .checkout(draft.and_then(|d| d.launch.worktree.as_ref()));
+        .checkout(draft.and_then(|draft| draft.launch.worktree.as_ref()));
     let (label, glyph) = match &current {
         WorktreeTarget::Local => ("Current checkout".to_owned(), &ui::FOLDER),
         WorktreeTarget::New { .. } => ("New worktree".to_owned(), &ui::GIT_BRANCH),
@@ -223,10 +226,10 @@ fn worktree_mode_selector(
         open,
         sending,
         true,
-        t,
+        theme,
     )
-    .on_press_tx(move |s: &mut Desktop, tx| {
-        s.composer_toggle_checkout_picker(Picker::DraftCheckout, path.clone(), tx);
+    .on_press_tx(move |desktop: &mut Desktop, tx| {
+        desktop.composer_toggle_checkout_picker(Picker::DraftCheckout, path.clone(), tx);
     });
     ui::menu_items(Menu::new("draft-checkout"), mode_items(checkouts, &current))
         .trigger(trigger)
@@ -234,7 +237,7 @@ fn worktree_mode_selector(
         .placement(Placement::TopStart)
         .min_width(MODE_POPOVER_WIDTH)
         .on_close(close_picker)
-        .build(&t.overlay, layer)
+        .build(&theme.overlay, layer)
 }
 
 /// The checkout menu's items: current checkout, new worktree, then each
@@ -261,7 +264,7 @@ fn mode_items(checkouts: Option<&Checkouts>, current: &WorktreeTarget) -> Vec<Me
         ),
     ];
     if let Some(checkouts) = checkouts {
-        for worktree in checkouts.worktrees.iter().filter(|w| !w.main) {
+        for worktree in checkouts.worktrees.iter().filter(|worktree| !worktree.main) {
             let name = worktree_label(Some(checkouts), &worktree.path);
             let active = matches!(
                 current,
@@ -292,12 +295,12 @@ fn mode_item(
         .description(description)
         .icon(glyph)
         .checked(selected)
-        .on_select_tx(move |s: &mut Desktop, tx| {
-            s.choose_draft_worktree(target.clone(), tx);
+        .on_select_tx(move |desktop: &mut Desktop, tx| {
+            desktop.choose_draft_worktree(target.clone(), tx);
         })
 }
 
 /// Closes whichever context strip popover is open.
-pub(super) fn close_picker(s: &mut Desktop) {
-    s.composer_close_picker(None);
+pub(super) fn close_picker(desktop: &mut Desktop) {
+    desktop.composer_close_picker(None);
 }

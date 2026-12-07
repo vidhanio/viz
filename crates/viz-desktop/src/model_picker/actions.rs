@@ -269,7 +269,10 @@ impl Desktop {
                         PickerColumn::Options,
                     ]
                 };
-                let at = order.iter().position(|c| *c == menu.column).unwrap_or(0);
+                let at = order
+                    .iter()
+                    .position(|column| *column == menu.column)
+                    .unwrap_or(0);
                 let next = if back { at + order.len() - 1 } else { at + 1 } % order.len();
                 menu.column = order[next];
                 menu.option_cursor = nav
@@ -610,7 +613,7 @@ impl Desktop {
                     label
                         .chars()
                         .next()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(&ch))
+                        .is_some_and(|first| first.eq_ignore_ascii_case(&ch))
                 }) {
                     menu.option_cursor = at;
                 }

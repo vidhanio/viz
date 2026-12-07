@@ -21,46 +21,55 @@ const HOVER_CARD_DELAY: Duration = Duration::from_millis(450);
 
 /// Renders one flat triage row.
 pub(super) fn thread_card(
-    s: &Desktop,
+    desktop: &Desktop,
     outline: &SidebarOutline,
     thread: &ThreadSummary,
     shelf: Shelf,
     window_width: f32,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
-    let m = &s.model;
-    let now = m.clock_ms();
+    let model = &desktop.model;
+    let now = model.clock_ms();
     let id = thread.id;
     let selected = outline.open == Some(id);
     let key = format!("thread-{id}");
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| m.cache().project(path));
-    let renaming = m
+        .and_then(|path| model.cache().project(path));
+    let renaming = model
         .sidebar
         .inline_rename
         .as_ref()
         .is_some_and(|edit| edit.thread == id);
-    let allow_actions = m.connected() && !renaming;
+    let allow_actions = model.connected() && !renaming;
 
     let menu_target = crate::state::ContextMenuTarget::SidebarThread(id);
-    menu::thread_context_menu(s, thread, menu_target, shelf, now, window_width, t, layer);
+    menu::thread_context_menu(
+        desktop,
+        thread,
+        menu_target,
+        shelf,
+        now,
+        window_width,
+        theme,
+        layer,
+    );
 
-    let title = title_row(s, thread, shelf, selected, renaming, t);
-    let status = row_status(thread, shelf, now, allow_actions, t);
+    let title = title_row(desktop, thread, shelf, selected, renaming, theme);
+    let status = row_status(thread, shelf, now, allow_actions, theme);
     let identity = row()
         .w_full()
         .gap(S6)
         .center_y()
-        .child(ui::project_mark(project, ICON_MD, t))
+        .child(ui::project_mark(project, ICON_MD, theme))
         .child(title.grow(1.0).shrink().min_w(0.0))
         .children(status);
-    let row3 = card_meta::metadata_row(thread, project, selected, t);
+    let row3 = card_meta::metadata_row(thread, project, selected, theme);
 
     let fill = if selected {
-        t.selected
+        theme.selected
     } else {
         Color::TRANSPARENT
     };
@@ -77,10 +86,14 @@ pub(super) fn thread_card(
         .radius(RADIUS_SM)
         .fill(fill)
         .hover_group()
-        .hover(if selected { t.selected } else { t.hover_wash })
-        .press(t.pressed_wash)
+        .hover(if selected {
+            theme.selected
+        } else {
+            theme.hover_wash
+        })
+        .press(theme.pressed_wash)
         .focusable(!renaming)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .child(identity)
         .child(row3);
 
@@ -91,22 +104,22 @@ pub(super) fn thread_card(
         card = card.description("Unread");
     }
     if !renaming {
-        card = card.on_press_tx(move |s: &mut Desktop, tx| {
-            s.sidebar_hover_card(None, Some(tx));
-            s.select_thread(id, Some(tx));
+        card = card.on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.sidebar_hover_card(None, Some(tx));
+            desktop.select_thread(id, Some(tx));
         });
     }
-    if m.connected() && !renaming {
-        card = card.on_secondary_press(move |s: &mut Desktop, at, _| {
-            s.sidebar_open_row_menu_at(menu_target, at.x, at.y);
+    if model.connected() && !renaming {
+        card = card.on_secondary_press(move |desktop: &mut Desktop, at, _| {
+            desktop.sidebar_open_row_menu_at(menu_target, at.x, at.y);
         });
         card = card
             .hover_delays(HOVER_CARD_DELAY, Duration::ZERO)
-            .on_hover_change(move |s: &mut Desktop, inside, tx| {
+            .on_hover_change(move |desktop: &mut Desktop, inside, tx| {
                 if inside {
-                    s.sidebar_hover_card(Some(id), Some(tx));
-                } else if s.model.sidebar.hover_card == Some(id) {
-                    s.sidebar_hover_card(None, Some(tx));
+                    desktop.sidebar_hover_card(Some(id), Some(tx));
+                } else if desktop.model.sidebar.hover_card == Some(id) {
+                    desktop.sidebar_hover_card(None, Some(tx));
                 }
             });
     }
@@ -114,14 +127,14 @@ pub(super) fn thread_card(
     // row's identity in the folding shelf stack, so dropping it would fold the
     // row shut and open a new one in its place.
     let hovered_preview =
-        allow_actions && m.sidebar.hover_card == Some(id) && !m.sidebar.hover_blocked();
+        allow_actions && model.sidebar.hover_card == Some(id) && !model.sidebar.hover_blocked();
     hover_card::wrap_hover_card(
         format!("hover-card-{id}"),
         card,
         Placement::Right,
         hovered_preview,
-        || hover_card::thread_preview(s, thread, now, t),
-        t,
+        || hover_card::thread_preview(desktop, thread, now, theme),
+        theme,
         layer,
     )
 }
@@ -131,11 +144,11 @@ fn row_status(
     shelf: Shelf,
     now: i64,
     allow_actions: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> Option<El> {
-    let rest = resting_status(thread, shelf, now, t);
+    let rest = resting_status(thread, shelf, now, theme);
     let actions = allow_actions
-        .then(|| hover_actions(thread, shelf, now, t))
+        .then(|| hover_actions(thread, shelf, now, theme))
         .flatten();
     match (rest, actions) {
         (Some(rest), Some(actions)) => Some(
@@ -168,20 +181,20 @@ fn row_status(
     }
 }
 
-fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, t: &Theme) -> Option<El> {
+fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, theme: &Theme) -> Option<El> {
     if shelf == Shelf::Working {
         let (mark, label, color) = match thread.attention {
-            Some(Attention::Question) => (ui::dot(t.info), "Question".to_owned(), t.info),
+            Some(Attention::Question) => (ui::dot(theme.info), "Question".to_owned(), theme.info),
             _ if thread.waiting_on > 0 && thread.status != ThreadStatus::Working => (
-                icon(&ui::AGENT, 11.0).color(t.delegated).a11y_hidden(),
+                icon(&ui::AGENT, 11.0).color(theme.delegated).a11y_hidden(),
                 if thread.waiting_on == 1 {
                     "1 task".to_owned()
                 } else {
                     format!("{} tasks", thread.waiting_on)
                 },
-                t.delegated,
+                theme.delegated,
             ),
-            _ => return Some(ui::radar(12.0, t.accent, t).a11y_hidden()),
+            _ => return Some(ui::radar(12.0, theme.accent, theme).a11y_hidden()),
         };
         return Some(
             row()
@@ -189,14 +202,18 @@ fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, t: &Theme) -> 
                 .center_y()
                 .a11y_hidden()
                 .child(mark)
-                .child(text(label).font(t.mono_micro).color(color)),
+                .child(text(label).font(theme.mono_micro).color(color)),
         );
     }
-    viz_transcript::present::relative_age(thread.updated_at, now)
-        .map(|age| text(age).font(t.mono_micro).color(t.faint).a11y_hidden())
+    viz_transcript::present::relative_age(thread.updated_at, now).map(|age| {
+        text(age)
+            .font(theme.mono_micro)
+            .color(theme.faint)
+            .a11y_hidden()
+    })
 }
 
-fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, t: &Theme) -> Option<El> {
+fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, theme: &Theme) -> Option<El> {
     let id = thread.id;
     let action_btn =
         |glyph: &'static rune::Icon, label: &'static str, action: TriageAction, undo| {
@@ -204,10 +221,10 @@ fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, t: &Theme) -> 
                 .help(label)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |s: &mut Desktop, tx| {
-                    s.sidebar_triage(id, action.clone(), undo, tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx| {
+                    desktop.sidebar_triage(id, action.clone(), undo, tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key(format!("quick-{label}-{id}"))
         };
     match shelf {
@@ -228,40 +245,40 @@ fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, t: &Theme) -> 
 }
 
 fn title_row(
-    s: &Desktop,
+    desktop: &Desktop,
     thread: &ThreadSummary,
     shelf: Shelf,
     selected: bool,
     renaming: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     if renaming {
-        let input = text_input(&s.widgets.inline_rename, t.panel_row)
+        let input = text_input(&desktop.widgets.inline_rename, theme.panel_row)
             .single_line()
             .key(INLINE_RENAME_INPUT)
             .label("Rename thread")
-            .color(t.text_strong)
-            .caret(t.text_strong, t.kit.selection())
+            .color(theme.text_strong)
+            .caret(theme.text_strong, theme.kit.selection())
             .no_focus_ring()
             .w_full()
-            .on_edit(|s: &mut Desktop| &mut s.widgets.inline_rename)
-            .on_input_change(|s: &mut Desktop, tx: &mut Tx| {
-                let value = s.widgets.inline_rename.text.clone();
-                s.sidebar_inline_rename_changed(value, tx);
+            .on_edit(|desktop: &mut Desktop| &mut desktop.widgets.inline_rename)
+            .on_input_change(|desktop: &mut Desktop, tx: &mut Tx| {
+                let value = desktop.widgets.inline_rename.text.clone();
+                desktop.sidebar_inline_rename_changed(value, tx);
             })
-            .on_submit(|s: &mut Desktop, tx: &mut Tx| {
-                s.sidebar_commit_inline_rename(tx);
+            .on_submit(|desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.sidebar_commit_inline_rename(tx);
             })
-            .on_input_key(|s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx| {
+            .on_input_key(|desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx| {
                 if ev.key == Key::Escape {
-                    s.sidebar_cancel_inline_rename(tx);
+                    desktop.sidebar_cancel_inline_rename(tx);
                     return true;
                 }
                 false
             })
-            .on_focus_change(|s: &mut Desktop, focused, tx: &mut Tx| {
-                if !focused && s.model.sidebar.inline_rename.is_some() {
-                    s.sidebar_commit_inline_rename(tx);
+            .on_focus_change(|desktop: &mut Desktop, focused, tx: &mut Tx| {
+                if !focused && desktop.model.sidebar.inline_rename.is_some() {
+                    desktop.sidebar_commit_inline_rename(tx);
                 }
             });
         // The field is taller than the title line; the negative margin keeps
@@ -275,22 +292,22 @@ fn title_row(
             .px(S4)
             .center_y()
             .radius(RADIUS_XS)
-            .fill(t.canvas)
-            .border(HAIRLINE, t.accent)
+            .fill(theme.canvas)
+            .border(HAIRLINE, theme.accent)
             .child(input);
     }
 
     let dot_color = match thread.attention {
-        Some(Attention::Question) if shelf != Shelf::Working => Some(t.info),
-        Some(Attention::Failure) => Some(t.danger),
-        Some(Attention::Unread) => Some(t.accent),
-        None if thread.lifecycle.unread => Some(t.accent),
+        Some(Attention::Question) if shelf != Shelf::Working => Some(theme.info),
+        Some(Attention::Failure) => Some(theme.danger),
+        Some(Attention::Unread) => Some(theme.accent),
+        None if thread.lifecycle.unread => Some(theme.accent),
         Some(Attention::Question) | None => None,
     };
     let title_ink = if selected || thread.lifecycle.unread {
-        t.text_strong
+        theme.text_strong
     } else {
-        t.text
+        theme.text
     };
     row()
         .key("row2")
@@ -304,9 +321,9 @@ fn title_row(
         .child(
             text(thread_title(thread))
                 .key("title")
-                .font(t.panel_row)
+                .font(theme.panel_row)
                 .color(title_ink)
-                .group_color(t.text_strong)
+                .group_color(theme.text_strong)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)

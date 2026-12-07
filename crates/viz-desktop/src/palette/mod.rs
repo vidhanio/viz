@@ -41,19 +41,19 @@ const fn command_glyph(command: CommandId) -> &'static Icon {
     }
 }
 
-fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx, choices: &[PaletteChoice]) -> bool {
-    let preedit = s.widgets.palette_query.preedit().is_some();
+fn on_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx, choices: &[PaletteChoice]) -> bool {
+    let preedit = desktop.widgets.palette_query.preedit().is_some();
     let Some(key) = ui::nav_key(ev, preedit, tx).filter(|key| *key != NavKey::Escape) else {
         return false;
     };
     if choices.is_empty() {
         return true;
     }
-    s.palette_key(key, choices, tx);
+    desktop.palette_key(key, choices, tx);
     true
 }
 
-fn snippet(hit: &viz_client::protocol::SearchHit, t: &Theme) -> El {
+fn snippet(hit: &viz_client::protocol::SearchHit, theme: &Theme) -> El {
     let spans = hit
         .highlights
         .iter()
@@ -64,67 +64,75 @@ fn snippet(hit: &viz_client::protocol::SearchHit, t: &Theme) -> El {
                 && end <= hit.snippet.len()
                 && hit.snippet.is_char_boundary(start)
                 && hit.snippet.is_char_boundary(end))
-            .then(|| Span::new(start, end).bold().color(t.accent_text))
+            .then(|| Span::new(start, end).bold().color(theme.accent_text))
         })
         .collect();
     rich(hit.snippet.clone(), spans)
-        .font(t.small)
-        .color(t.muted)
+        .font(theme.small)
+        .color(theme.muted)
         .truncate()
 }
 
-fn result_row(result: PaletteRow<'_>, active: bool, s: &Desktop, t: &Theme) -> El {
-    let m = &s.model;
+fn result_row(result: PaletteRow<'_>, active: bool, desktop: &Desktop, theme: &Theme) -> El {
+    let model = &desktop.model;
     let choice = result.choice();
     let (glyph, title) = match result {
         PaletteRow::Command(command) => (
             command_glyph(command),
-            command.title(m.selection.selected().and_then(|id| m.summary(id))),
+            command.title(model.selection.selected().and_then(|id| model.summary(id))),
         ),
         PaletteRow::Project(_, project) => (&ui::FOLDER, project.name.as_str()),
         PaletteRow::Thread(thread) => (ui::harness_icon(&thread.harness), thread_title(thread)),
-        PaletteRow::Message(hit) => (&ui::SEARCH, m.title(hit.thread)),
+        PaletteRow::Message(hit) => (&ui::SEARCH, model.title(hit.thread)),
     };
     let mark = match result {
-        PaletteRow::Project(_, project) => ui::project_mark(Some(project), ICON, t),
+        PaletteRow::Project(_, project) => ui::project_mark(Some(project), ICON, theme),
         _ => icon(glyph, ICON)
-            .color(if active { t.accent_text } else { t.muted })
-            .group_color(if active { t.accent_text } else { t.text }),
+            .color(if active {
+                theme.accent_text
+            } else {
+                theme.muted
+            })
+            .group_color(if active {
+                theme.accent_text
+            } else {
+                theme.text
+            }),
     };
     let mut item = ui::list_row(choice.key(), title)
         .leading(mark)
         .highlighted(active)
         .focus_ring_for(FIELD)
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.palette_choose(choice, tx);
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.palette_choose(choice, tx);
         });
     if let PaletteRow::Message(hit) = result {
-        item = item.subtitle_el(snippet(hit, t));
+        item = item.subtitle_el(snippet(hit, theme));
     }
     if let PaletteRow::Thread(thread) = result
         && let Some(project) = thread
             .project
             .as_deref()
-            .and_then(|id| m.cache().project(id))
+            .and_then(|id| model.cache().project(id))
     {
         item = item.detail(&project.name);
     }
     if let PaletteRow::Command(command) = result
         && let Some(shortcut) = shortcut(command)
     {
-        item = item.trailing(ui::keybind(shortcut, t));
+        item = item.trailing(ui::keybind(shortcut, theme));
     }
-    item.build(t)
+    item.build(theme)
 }
 
-fn search_note(s: &Desktop, any_choices: bool, t: &Theme) -> Option<El> {
-    let m = &s.model;
-    let (label, detail) = if !m.connected() {
+fn search_note(desktop: &Desktop, any_choices: bool, theme: &Theme) -> Option<El> {
+    let model = &desktop.model;
+    let (label, detail) = if !model.connected() {
         ("Connect to search threads and messages", None)
-    } else if m.palette.filter.is_empty() || m.palette.filter.starts_with('>') {
+    } else if model.palette.filter.is_empty() || model.palette.filter.starts_with('>') {
         return None;
     } else {
-        match &m.palette.search {
+        match &model.palette.search {
             PaletteSearch::Idle | PaletteSearch::Debouncing(_) | PaletteSearch::Pending(_) => {
                 ("Searching messages…", None)
             }
@@ -137,8 +145,8 @@ fn search_note(s: &Desktop, any_choices: bool, t: &Theme) -> Option<El> {
     };
     let hint = text(label)
         .role("status")
-        .font(t.small)
-        .color(t.faint)
+        .font(theme.small)
+        .color(theme.faint)
         .px(S8)
         .py(S8);
     Some(if let Some(detail) = detail {
@@ -148,7 +156,7 @@ fn search_note(s: &Desktop, any_choices: bool, t: &Theme) -> Option<El> {
     })
 }
 
-fn footer(t: &Theme) -> El {
+fn footer(theme: &Theme) -> El {
     ui::hint_bar(
         [
             (&["↑", "↓"][..], "Navigate"),
@@ -157,23 +165,23 @@ fn footer(t: &Theme) -> El {
         ],
         None,
         false,
-        t,
+        theme,
     )
 }
 
 /// Mounts the searchable field and its result list in the shell overlay layer.
-pub fn mount(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
-    let m = &s.model;
-    if !m.palette.open {
+pub fn mount(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
+    let model = &desktop.model;
+    if !model.palette.open {
         return;
     }
-    if let Some(page) = m.palette.pages.stack.last() {
-        page::mount(s, page, t, layer);
+    if let Some(page) = model.palette.pages.stack.last() {
+        page::mount(desktop, page, theme, layer);
         return;
     }
-    let recent = m.palette.filter.is_empty();
-    let results = palette_rows(m, recent);
-    let active = m
+    let recent = model.palette.filter.is_empty();
+    let results = palette_rows(model, recent);
+    let active = model
         .palette
         .active
         .filter(|choice| results.iter().any(|result| result.choice() == *choice))
@@ -197,34 +205,34 @@ pub fn mount(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         let name = result.group(recent);
         if name != group {
             group = name;
-            list = list.child(ui::list_header(name, name, t));
+            list = list.child(ui::list_header(name, name, theme));
         }
         let choice = result.choice();
         choices.push(choice);
-        list = list.child(result_row(result, active == Some(choice), s, t));
+        list = list.child(result_row(result, active == Some(choice), desktop, theme));
     }
-    if let Some(note) = search_note(s, !choices.is_empty(), t) {
+    if let Some(note) = search_note(desktop, !choices.is_empty(), theme) {
         list = list.child(note.key("search-status"));
     }
-    let field = query_input(s, "Search commands, projects, threads, and messages")
+    let field = query_input(desktop, "Search commands, projects, threads, and messages")
         .plain()
         .leading_icon(&ui::SEARCH)
         .width(None)
         .height(Size::Large.height())
         .active_descendant(active.map(PaletteChoice::key))
-        .on_key(move |s, ev, tx| on_key(s, ev, tx, &choices))
-        .build(&t.overlay)
+        .on_key(move |desktop, ev, tx| on_key(desktop, ev, tx, &choices))
+        .build(&theme.overlay)
         .key(FIELD);
     sheet(
-        |s: &mut Desktop| s.palette_close(None),
+        |desktop: &mut Desktop| desktop.palette_close(None),
         [
             row().w_full().px(S8).child(field),
-            ui::rule(t),
+            ui::rule(theme),
             list,
-            ui::rule(t),
-            footer(t),
+            ui::rule(theme),
+            footer(theme),
         ],
-        t,
+        theme,
         layer,
     );
 }
@@ -267,16 +275,16 @@ fn sheet<S: 'static>(
     );
 }
 
-fn query_input(s: &Desktop, label: &str) -> TextInput {
-    rune_kit::TextInput::new(&s.widgets.palette_query)
+fn query_input(desktop: &Desktop, label: &str) -> TextInput {
+    TextInput::new(&desktop.widgets.palette_query)
         .label(label)
         .placeholder(label)
         .width(None)
         .large()
-        .on_edit(|s: &mut Desktop| &mut s.widgets.palette_query)
-        .on_change(|s: &mut Desktop, tx| {
-            let text = s.widgets.palette_query.text.clone();
-            s.palette_query_changed(text, tx.clock(), tx);
+        .on_edit(|desktop: &mut Desktop| &mut desktop.widgets.palette_query)
+        .on_change(|desktop: &mut Desktop, tx| {
+            let text = desktop.widgets.palette_query.text.clone();
+            desktop.palette_query_changed(text, tx.clock(), tx);
         })
 }
 

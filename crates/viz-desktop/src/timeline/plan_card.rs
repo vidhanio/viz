@@ -23,10 +23,10 @@ const PLAN_COLLAPSE_LINES: usize = 16;
 const PLAN_COLLAPSE_CHARS: usize = 1_000;
 
 /// Renders a checklist or proposed Markdown [`PlanRow`].
-pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
-    let menu_el = plan_menu_trigger(s, plan, t);
+pub fn plan_card(desktop: &Desktop, plan: &PlanRow, theme: &Theme) -> El {
+    let menu_el = plan_menu_trigger(desktop, plan, theme);
 
-    let subtitle = plan_header_subtitle(s, plan, t);
+    let subtitle = plan_header_subtitle(desktop, plan, theme);
     let header = row()
         .key("header")
         .w_full()
@@ -34,11 +34,11 @@ pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
         .py(S8)
         .gap(S8)
         .center_y()
-        .fill(t.surface_recessed)
+        .fill(theme.surface_recessed)
         .child(
             rune_kit::Badge::new("Plan")
                 .variant(rune_kit::BadgeVariant::Accent)
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("plan-badge"),
         )
         .child(subtitle)
@@ -50,14 +50,16 @@ pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
         PlanContent::Markdown { text: source, .. } if should_collapse_plan(source)
     );
     let body = match &plan.content {
-        PlanContent::Items { entries: steps } => checklist_body(steps, t),
-        PlanContent::Markdown { text: source, .. } => markdown_body(s, &plan.key, source, t),
+        PlanContent::Items { entries: steps } => checklist_body(steps, theme),
+        PlanContent::Markdown { text: source, .. } => {
+            markdown_body(desktop, &plan.key, source, theme)
+        }
     };
 
-    let border = if t.kit.dark {
-        t.hairline
+    let border = if theme.kit.dark {
+        theme.hairline
     } else {
-        t.border_control
+        theme.border_control
     };
     let card = col()
         .key("card")
@@ -65,11 +67,11 @@ pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
         .label("Plan")
         .w_full()
         .radius(RADIUS_CARD)
-        .fill(t.surface)
+        .fill(theme.surface)
         .border(HAIRLINE, border)
         .clip_rounded(RADIUS_CARD)
         .child(header)
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
         .child(body);
     let row_el = col().key(plan.key.clone()).w_full().py(S6).child(card);
     if collapsible {
@@ -80,9 +82,9 @@ pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
 }
 
 /// Mounts the selected plan's menu in the window overlay layer.
-pub fn mount_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
-    if let Some(key) = &s.model.timeline.open_plan_menu
-        && let Some(transcript) = s.model.transcript()
+pub fn mount_menu(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
+    if let Some(key) = &desktop.model.timeline.open_plan_menu
+        && let Some(transcript) = desktop.model.transcript()
         && let Some(TimelineItem::Plan(plan)) = transcript
             .items
             .iter()
@@ -95,14 +97,14 @@ pub fn mount_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             .placement(Placement::BottomEnd)
             .min_width(164.0)
             .open(true)
-            .on_close(|s: &mut Desktop| s.timeline_close_plan_menu(None))
+            .on_close(|desktop: &mut Desktop| desktop.timeline_close_plan_menu(None))
             .item(MenuItem::new("Copy plan").icon(&ui::COPY).on_select_tx(
-                move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_close_plan_menu(Some(tx));
-                    s.timeline_copy_with_feedback(copy_id.clone(), copy_text.clone(), tx);
+                move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_close_plan_menu(Some(tx));
+                    desktop.timeline_copy_with_feedback(copy_id.clone(), copy_text.clone(), tx);
                 },
             ))
-            .build(&t.overlay, layer);
+            .build(&theme.overlay, layer);
     }
 }
 
@@ -110,22 +112,22 @@ fn plan_menu_key(plan_key: &str) -> String {
     format!("{plan_key}-plan-menu")
 }
 
-fn plan_menu_trigger(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
-    let menu_open = s.model.timeline.open_plan_menu.as_deref() == Some(plan.key.as_str());
+fn plan_menu_trigger(desktop: &Desktop, plan: &PlanRow, theme: &Theme) -> El {
+    let menu_open = desktop.model.timeline.open_plan_menu.as_deref() == Some(plan.key.as_str());
     let toggle_key = plan.key.clone();
     rune_kit::IconButton::new(&ui::MORE)
         .help("Plan actions")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
-        .on_press(move |s: &mut Desktop| {
-            s.timeline_toggle_plan_menu(toggle_key.clone());
+        .on_press(move |desktop: &mut Desktop| {
+            desktop.timeline_toggle_plan_menu(toggle_key.clone());
         })
-        .build(&t.kit)
+        .build(&theme.kit)
         .key(format!("{}-trigger", plan_menu_key(&plan.key)))
         .expanded(menu_open)
 }
 
-fn plan_header_subtitle(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
+fn plan_header_subtitle(desktop: &Desktop, plan: &PlanRow, theme: &Theme) -> El {
     match &plan.content {
         PlanContent::Items { entries: steps } => {
             let done = steps
@@ -146,24 +148,24 @@ fn plan_header_subtitle(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
                         format!("{}-done", plan.key),
                         format!("{done}/{total}"),
                         value,
-                        t.small_medium,
-                        t.text_secondary,
+                        theme.small_medium,
+                        theme.text_secondary,
                     )
-                    .build(&t.kit),
+                    .build(&theme.kit),
                 )
-                .child(text("completed").font(t.small).color(t.muted))
+                .child(text("completed").font(theme.small).color(theme.muted))
         }
         PlanContent::Markdown { path, .. } => {
             let label = path
                 .as_deref()
-                .map_or("Proposed plan", |p| relative_path(&s.model, p));
+                .map_or("Proposed plan", |path| relative_path(&desktop.model, path));
             text(label)
                 .font(if path.is_some() {
-                    t.mono_small
+                    theme.mono_small
                 } else {
-                    t.small_medium
+                    theme.small_medium
                 })
-                .color(t.text_secondary)
+                .color(theme.text_secondary)
                 .truncate()
                 .shrink()
                 .min_w(0.0)
@@ -171,7 +173,7 @@ fn plan_header_subtitle(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
     }
 }
 
-fn checklist_body(steps: &[PlanEntry], t: &Theme) -> El {
+fn checklist_body(steps: &[PlanEntry], theme: &Theme) -> El {
     col()
         .key("steps")
         .role("list")
@@ -180,22 +182,26 @@ fn checklist_body(steps: &[PlanEntry], t: &Theme) -> El {
         .gap(S6)
         .children(steps.iter().enumerate().map(|(index, step)| {
             let (mark, ink) = match step.status {
-                PlanStatus::Completed => {
-                    (icon(&ui::CIRCLE_CHECK, ICON_MD).color(t.success), t.muted)
-                }
-                PlanStatus::InProgress => (ui::spinner(t), t.text),
-                PlanStatus::Pending => (icon(&ui::CIRCLE_DASHED, ICON_MD).color(t.faint), t.text),
+                PlanStatus::Completed => (
+                    icon(&ui::CIRCLE_CHECK, ICON_MD).color(theme.success),
+                    theme.muted,
+                ),
+                PlanStatus::InProgress => (ui::spinner(theme), theme.text),
+                PlanStatus::Pending => (
+                    icon(&ui::CIRCLE_DASHED, ICON_MD).color(theme.faint),
+                    theme.text,
+                ),
             };
-            let mut r = row()
+            let mut step_row = row()
                 .key(format!("step-{index}"))
                 .role("listitem")
                 .w_full()
                 .gap(S8)
                 .items_start()
-                .child(ui::lead(mark, t.ui.line_height))
+                .child(ui::lead(mark, theme.ui.line_height))
                 .child(
                     text(&step.content)
-                        .font(t.ui)
+                        .font(theme.ui)
                         .color(ink)
                         .wrap()
                         .grow(1.0)
@@ -203,28 +209,32 @@ fn checklist_body(steps: &[PlanEntry], t: &Theme) -> El {
                         .min_w(0.0),
                 );
             if step.priority == PlanPriority::High && step.status != PlanStatus::Completed {
-                r = r.child(rune_kit::Badge::new("High").build(&t.kit).key("priority"));
+                step_row = step_row.child(
+                    rune_kit::Badge::new("High")
+                        .build(&theme.kit)
+                        .key("priority"),
+                );
             }
-            r
+            step_row
         }))
 }
 
-fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
+fn markdown_body(desktop: &Desktop, key: &str, source: &str, theme: &Theme) -> El {
     let collapsible = should_collapse_plan(source);
     let fold_key = format!("{key}-expanded");
-    let expanded = !collapsible || s.model.is_fold_open(&fold_key, false);
-    let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
-    let prepared = super::markdown::prepare_entity_markdown(source, &s.model);
+    let expanded = !collapsible || desktop.model.is_fold_open(&fold_key, false);
+    let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
+    let prepared = super::markdown::prepare_entity_markdown(source, &desktop.model);
     let md = super::markdown::with_entity_pills(
         Markdown::new(prepared.text.into_owned())
-            .style(t.markdown().body_font(t.ui))
+            .style(theme.markdown().body_font(theme.ui))
             .selectable(true)
             .copy_source(true),
         prepared.tooltips,
         cwd,
-        t,
+        theme,
     )
-    .build(&t.kit)
+    .build(&theme.kit)
     .w_full();
 
     let mut content = col().w_full().padding(CARD_INSET).child(md);
@@ -254,16 +264,21 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
                 "Expand plan"
             })
             .variant(rune_kit::ButtonVariant::GhostMuted)
-            .control_size(crate::theme::Size::Micro.kit())
+            .control_size(Size::Micro.kit())
             .icon(if expanded {
                 &ui::CHEVRON_UP
             } else {
                 &ui::CHEVRON_OPEN
             })
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_toggle_fold(&toggle_key, false, Some(anchor_key.clone()), Some(tx));
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_toggle_fold(
+                    &toggle_key,
+                    false,
+                    Some(anchor_key.clone()),
+                    Some(tx),
+                );
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("toggle"),
         );
 
@@ -271,7 +286,7 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
         .key("markdown-body")
         .w_full()
         .child(content)
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
         .child(footer)
 }
 

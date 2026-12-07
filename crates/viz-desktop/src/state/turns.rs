@@ -438,9 +438,9 @@ impl<'a> TurnAccumulator<'a> {
             }
             TimelineItem::Compaction(notice) => {
                 self.finish_work_group();
-                let s = (notice.started_at > 0).then_some(notice.started_at);
-                let e = (notice.ended_at > 0).then_some(notice.ended_at);
-                record_span_opt(&mut self.started_at, &mut self.ended_at, s, e);
+                let started = (notice.started_at > 0).then_some(notice.started_at);
+                let ended = (notice.ended_at > 0).then_some(notice.ended_at);
+                record_span_opt(&mut self.started_at, &mut self.ended_at, started, ended);
                 if self.compaction != Some(CompactionStatus::InProgress) {
                     self.compaction = Some(notice.status);
                 }
@@ -561,11 +561,11 @@ fn record_span_opt(
     start: Option<i64>,
     end: Option<i64>,
 ) {
-    if let Some(s) = start.filter(|&v| v > 0) {
-        *started_at = Some(started_at.map_or(s, |prev| prev.min(s)));
+    if let Some(started) = start.filter(|&value| value > 0) {
+        *started_at = Some(started_at.map_or(started, |prev| prev.min(started)));
     }
-    if let Some(e) = end.or(start).filter(|&v| v > 0) {
-        *ended_at = Some(ended_at.map_or(e, |prev| prev.max(e)));
+    if let Some(ended) = end.or(start).filter(|&value| value > 0) {
+        *ended_at = Some(ended_at.map_or(ended, |prev| prev.max(ended)));
     }
 }
 

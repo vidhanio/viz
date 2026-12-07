@@ -22,23 +22,23 @@ const COMPACT_ROW: f32 = 28.0;
 /// Renders the Branch / Base-ref selector pill in the Home Context Strip and
 /// mounts its searchable combobox popover when open.
 pub(super) fn selector(
-    s: &Desktop,
+    desktop: &Desktop,
     draft: Option<&NewThread>,
     project: &Project,
     compact: bool,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
     const TRIGGER: &str = "draft-branch-trigger";
-    let m = &s.model;
-    let sending = m.launch_sending();
-    let open = m.composer.open_picker == Some(Picker::DraftBranch) && !sending;
-    let checkouts = m.checkouts(&project.path);
+    let model = &desktop.model;
+    let sending = model.launch_sending();
+    let open = model.composer.open_picker == Some(Picker::DraftBranch) && !sending;
+    let checkouts = model.checkouts(&project.path);
     let checkout = project
         .settings
-        .checkout(draft.and_then(|d| d.launch.worktree.as_ref()));
+        .checkout(draft.and_then(|draft| draft.launch.worktree.as_ref()));
     let is_new_worktree = matches!(checkout, WorktreeTarget::New { .. });
-    let remote_base = draft.is_some_and(|d| d.launch.remote_base);
+    let remote_base = draft.is_some_and(|draft| draft.launch.remote_base);
     let current_ref = match &checkout {
         // Without a base, the server starts from the source checkout's HEAD;
         // the project's branch is a snapshot that may no longer be HEAD.
@@ -53,7 +53,7 @@ pub(super) fn selector(
                 false,
                 true,
                 false,
-                t,
+                theme,
             );
         }
         WorktreeTarget::Local => project.branch.as_deref(),
@@ -73,20 +73,20 @@ pub(super) fn selector(
         open,
         sending,
         true,
-        t,
+        theme,
     )
-    .on_press_tx(move |s: &mut Desktop, tx| {
-        s.toggle_draft_branch_picker(path.clone(), tx);
+    .on_press_tx(move |desktop: &mut Desktop, tx| {
+        desktop.toggle_draft_branch_picker(path.clone(), tx);
     });
     if open {
         popover(
-            s,
+            desktop,
             project,
             current_ref,
             is_new_worktree,
             remote_base,
             TRIGGER,
-            t,
+            theme,
             layer,
         );
     }
@@ -98,42 +98,44 @@ pub(super) fn selector(
     reason = "anchored draft branch combobox receives trigger key and resolved draft state"
 )]
 fn popover(
-    s: &Desktop,
+    desktop: &Desktop,
     project: &Project,
     current: Option<&str>,
     is_new_worktree: bool,
     remote_base: bool,
     anchor: &str,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) {
-    let branches = draft_branch_options(&s.model, project);
-    let active_idx = s
+    let branches = draft_branch_options(&desktop.model, project);
+    let active_idx = desktop
         .model
         .composer
         .draft_branch
         .highlighted
         .min(branches.len().saturating_sub(1));
     let active_key = (!branches.is_empty()).then(|| ui::option_key(DRAFT_BRANCH_LIST, active_idx));
-    let search = rune_kit::TextInput::new(&s.widgets.draft_branch_query)
+    let search = rune_kit::TextInput::new(&desktop.widgets.draft_branch_query)
         .placeholder("Search refs…")
         .leading_icon(&ui::SEARCH)
         .width(None)
         .plain()
         .label("Search branches")
         .active_descendant(active_key)
-        .on_edit(|s: &mut Desktop| &mut s.widgets.draft_branch_query)
-        .on_change(|s: &mut Desktop, tx| {
-            let query = s.widgets.draft_branch_query.text.clone();
-            s.draft_branch_query_changed(query, tx);
+        .on_edit(|desktop: &mut Desktop| &mut desktop.widgets.draft_branch_query)
+        .on_change(|desktop: &mut Desktop, tx| {
+            let query = desktop.widgets.draft_branch_query.text.clone();
+            desktop.draft_branch_query_changed(query, tx);
         })
         .on_key(on_branch_key)
-        .build(&t.kit)
+        .build(&theme.kit)
         .key(DRAFT_BRANCH_SEARCH);
     let items: Vec<PopupItem> = branches
         .iter()
         .enumerate()
-        .map(|(index, branch)| branch_item(index, branch, project, current, index == active_idx, t))
+        .map(|(index, branch)| {
+            branch_item(index, branch, project, current, index == active_idx, theme)
+        })
         .collect();
     let choices: Rc<[(String, Option<String>)]> = branches
         .iter()
@@ -143,17 +145,17 @@ fn popover(
         .label("Branches")
         .items(items)
         .active(Some(active_idx))
-        .on_active(|s: &mut Desktop, index| {
-            s.draft_branch_hover(index);
+        .on_active(|desktop: &mut Desktop, index| {
+            desktop.draft_branch_hover(index);
         })
-        .on_choose(move |s: &mut Desktop, id, tx| {
+        .on_choose(move |desktop: &mut Desktop, id, tx| {
             let Some((name, upstream)) = id.parse::<usize>().ok().and_then(|i| choices.get(i))
             else {
                 return;
             };
-            s.choose_draft_branch(name.clone(), upstream.as_deref(), tx);
+            desktop.choose_draft_branch(name.clone(), upstream.as_deref(), tx);
         });
-    let (empty_text, loading) = match s.model.cache().checkouts.get(&project.path) {
+    let (empty_text, loading) = match desktop.model.cache().checkouts.get(&project.path) {
         None | Some(crate::state::AsyncSlot::Idle | crate::state::AsyncSlot::Loading(_)) => {
             ("Loading refs…", true)
         }
@@ -164,18 +166,18 @@ fn popover(
         .width(BRANCH_POPOVER_WIDTH)
         .search(search);
     shell = if branches.is_empty() {
-        shell.empty(ui::list_status(empty_text, loading, t))
+        shell.empty(ui::list_status(empty_text, loading, theme))
     } else {
-        shell.list(ui::option_list(list, COMPACT_ROW, 224.0, t))
+        shell.list(ui::option_list(list, COMPACT_ROW, 224.0, theme))
     };
     if is_new_worktree {
         shell = shell.footer(
             rune_kit::Switch::new(remote_base)
                 .label("Start from remote")
-                .on_toggle_tx(|s: &mut Desktop, tx| {
-                    s.toggle_draft_remote_base(tx);
+                .on_toggle_tx(|desktop: &mut Desktop, tx| {
+                    desktop.toggle_draft_remote_base(tx);
                 })
-                .build(&t.kit),
+                .build(&theme.kit),
         );
     }
     shell.mount(
@@ -184,7 +186,7 @@ fn popover(
         S6,
         "Choose branch",
         close_picker,
-        t,
+        theme,
         layer,
     );
 }
@@ -195,7 +197,7 @@ fn branch_item(
     project: &Project,
     current: Option<&str>,
     highlighted: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> PopupItem {
     let selected = current == Some(branch.name.as_str());
     let tag = if selected {
@@ -210,19 +212,23 @@ fn branch_item(
         ""
     };
     PopupItem::new(index.to_string(), &branch.name)
-        .label_with(ui::option_title(&branch.name, highlighted || selected, t))
+        .label_with(ui::option_title(
+            &branch.name,
+            highlighted || selected,
+            theme,
+        ))
         .trailing(ui::option_trailing(
             (!tag.is_empty()).then_some(tag),
             selected,
-            t,
+            theme,
         ))
 }
 
-fn on_branch_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let preedit = s.widgets.draft_branch_query.preedit().is_some();
+fn on_branch_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let preedit = desktop.widgets.draft_branch_query.preedit().is_some();
     let Some(key) = ui::nav_key(ev, preedit, tx) else {
         return false;
     };
-    s.draft_branch_key(key, tx);
+    desktop.draft_branch_key(key, tx);
     true
 }

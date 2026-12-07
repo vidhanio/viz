@@ -13,13 +13,13 @@ pub(super) fn metadata_row(
     thread: &ThreadSummary,
     project: Option<&Project>,
     selected: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let worktree_branch = thread
         .worktree
         .as_ref()
         .map(|wt| wt.branch.as_deref().unwrap_or("detached"));
-    let branch = worktree_branch.or_else(|| project.and_then(|p| p.branch.as_deref()));
+    let branch = worktree_branch.or_else(|| project.and_then(|project| project.branch.as_deref()));
 
     let mut left = row()
         .grow(1.0)
@@ -33,14 +33,14 @@ pub(super) fn metadata_row(
             left = left.child(
                 icon(&ui::GIT_BRANCH, 11.0)
                     .key("branch-icon")
-                    .color(t.faint),
+                    .color(theme.faint),
             );
         }
         left = left.child(
             text(branch)
                 .key("branch")
-                .font(t.small)
-                .color(t.faint)
+                .font(theme.small)
+                .color(theme.faint)
                 .truncate()
                 .shrink()
                 .min_w(0.0),
@@ -51,15 +51,19 @@ pub(super) fn metadata_row(
         right = right.child(
             icon(&ui::CIRCLE_ALERT, ICON_SMALL)
                 .key("failed")
-                .color(t.danger)
+                .color(theme.danger)
                 .help("Last run failed"),
         );
     }
     right = right.child(
         icon(ui::harness_icon(&thread.harness), ICON_MD)
             .key("harness")
-            .color(if selected { t.text } else { t.icon_muted })
-            .group_color(t.text)
+            .color(if selected {
+                theme.text
+            } else {
+                theme.icon_muted
+            })
+            .group_color(theme.text)
             .help(&thread.harness_name),
     );
 

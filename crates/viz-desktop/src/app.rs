@@ -55,7 +55,7 @@ const MAX_DECODED_IMAGES: usize = 32;
 #[derive(Default)]
 pub struct OpenThreadMedia {
     env: String,
-    thread: Option<viz_client::protocol::ThreadId>,
+    thread: Option<ThreadId>,
     images: HashMap<String, Image>,
     /// Decoded attachment ids, least recently visible first.
     recency: std::collections::VecDeque<String>,
@@ -63,7 +63,7 @@ pub struct OpenThreadMedia {
 
 impl OpenThreadMedia {
     /// Drops all decoded GPU handles whenever `(env, thread)` changes.
-    pub fn sync(&mut self, env: &str, thread: Option<viz_client::protocol::ThreadId>) {
+    pub fn sync(&mut self, env: &str, thread: Option<ThreadId>) {
         if self.env != env || self.thread != thread {
             self.env.clear();
             self.env.push_str(env);
@@ -223,8 +223,7 @@ pub struct Desktop {
     ui: Option<AppHandle<Self>>,
     /// Pending debounced `SaveDraft` / `DeleteDraft` tasks, aborted when a
     /// newer edit supersedes them for the same draft.
-    draft_write_tasks:
-        std::collections::HashMap<viz_client::protocol::DraftId, tokio::task::AbortHandle>,
+    draft_write_tasks: HashMap<viz_client::protocol::DraftId, tokio::task::AbortHandle>,
     prefs_saver: Option<PrefsSaver>,
     /// The preferences last handed to [`Self::prefs_saver`] (or restored).
     /// `PaneState` has no change callback, so the frame poll compares the
@@ -244,7 +243,7 @@ impl Desktop {
             widgets: ShellWidgets::default(),
             session,
             ui,
-            draft_write_tasks: std::collections::HashMap::new(),
+            draft_write_tasks: HashMap::new(),
             prefs_saver: None,
             persisted: Prefs::default(),
             last_selected: None,
@@ -617,11 +616,7 @@ impl Desktop {
     /// Returns the decoded image for a stored thread attachment in the active
     /// open thread, if decoded.
     #[must_use]
-    pub fn thread_attachment_image(
-        &self,
-        thread: viz_client::protocol::ThreadId,
-        id: &str,
-    ) -> Option<&Image> {
+    pub fn thread_attachment_image(&self, thread: ThreadId, id: &str) -> Option<&Image> {
         (self.widgets.open_thread_media.env == self.model.active_env_key()
             && self.widgets.open_thread_media.thread == Some(thread))
         .then(|| self.widgets.open_thread_media.images.get(id))
@@ -633,7 +628,7 @@ impl Desktop {
     pub(crate) fn decode_thread_attachment_image(
         &mut self,
         environment: &str,
-        thread: viz_client::protocol::ThreadId,
+        thread: ThreadId,
         id: String,
         media_type: &str,
         bytes: Vec<u8>,

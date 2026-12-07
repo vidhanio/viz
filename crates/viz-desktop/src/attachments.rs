@@ -15,41 +15,42 @@ use crate::{
 };
 
 /// Opens the OS file picker for attachments.
-pub fn choose(s: &mut Desktop, tx: &mut Tx) {
-    s.composer_start_attachments(AttachmentSource::Picker, tx);
+pub fn choose(desktop: &mut Desktop, tx: &mut Tx) {
+    desktop.composer_start_attachments(AttachmentSource::Picker, tx);
 }
 
 /// Loads attachments for paths dropped onto the composer card.
-pub fn drop_files(s: &mut Desktop, paths: &[PathBuf], tx: &mut Tx) {
+pub fn drop_files(desktop: &mut Desktop, paths: &[PathBuf], tx: &mut Tx) {
     if !paths.is_empty() {
-        s.composer_start_attachments(AttachmentSource::Files(paths.to_vec()), tx);
+        desktop.composer_start_attachments(AttachmentSource::Files(paths.to_vec()), tx);
     }
 }
 
 /// Intercepts pasted files or clipboard images and attaches them to the active
 /// draft.
-pub fn paste(s: &mut Desktop, clip: &ClipboardContent, tx: &mut Tx) -> bool {
-    let can_attach = s.model.can_attach_here();
+pub fn paste(desktop: &mut Desktop, clip: &ClipboardContent, tx: &mut Tx) -> bool {
+    let can_attach = desktop.model.can_attach_here();
     if !clip.files().is_empty() {
         if !can_attach {
             return false;
         }
-        s.composer_start_attachments(AttachmentSource::Files(clip.files().to_vec()), tx);
+        desktop.composer_start_attachments(AttachmentSource::Files(clip.files().to_vec()), tx);
         return true;
     }
     if let Some(image) = clip.image() {
         if !can_attach {
             return false;
         }
-        s.composer_start_attachments(AttachmentSource::ClipboardPng(image.png().to_vec()), tx);
+        desktop
+            .composer_start_attachments(AttachmentSource::ClipboardPng(image.png().to_vec()), tx);
         return true;
     }
     false
 }
 
 /// Paperclip attach button inside the composer toolbar (`28×28` `icon-sm`).
-pub fn button(s: &Desktop, t: &Theme) -> El {
-    let title = if s
+pub fn button(desktop: &Desktop, theme: &Theme) -> El {
+    let title = if desktop
         .model
         .thread_state()
         .is_some_and(|state| state.attachments.images)
@@ -58,14 +59,14 @@ pub fn button(s: &Desktop, t: &Theme) -> El {
     } else {
         "Attach files"
     };
-    let can_attach = s.model.can_attach_here();
+    let can_attach = desktop.model.can_attach_here();
     rune_kit::IconButton::new(&ui::PAPERCLIP)
         .help(title)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .disabled(!can_attach)
         .on_press_tx(choose)
-        .build(&t.kit)
+        .build(&theme.kit)
         .key("attach")
 }
 
@@ -113,7 +114,8 @@ impl DraftImages {
             return;
         }
         self.ids.clear();
-        self.ids.extend(attachments.iter().map(|a| a.id));
+        self.ids
+            .extend(attachments.iter().map(|attachment| attachment.id));
         self.handles = attachments
             .iter()
             .map(|attachment| decode(attachment, decoder))
@@ -134,12 +136,12 @@ fn decode(attachment: &DraftAttachment, decoder: &mut Option<ImageCache>) -> Opt
 }
 
 /// Drops a failed thumbnail and asks the decoder to try again.
-pub fn retry_draft_image(s: &mut Desktop, index: usize) {
-    if let Some(attachment) = s.model.composer.draft.attachments.get(index)
-        && let Some(handle) = s.widgets.attachment_images.handles.get_mut(index)
+pub fn retry_draft_image(desktop: &mut Desktop, index: usize) {
+    if let Some(attachment) = desktop.model.composer.draft.attachments.get(index)
+        && let Some(handle) = desktop.widgets.attachment_images.handles.get_mut(index)
     {
         *handle = None;
-        *handle = decode(attachment, &mut s.widgets.images);
+        *handle = decode(attachment, &mut desktop.widgets.images);
     }
 }
 

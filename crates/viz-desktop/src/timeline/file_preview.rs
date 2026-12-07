@@ -160,12 +160,18 @@ impl FilePreviewBody {
 }
 
 /// Mounts the file or image preview modal into `layer` when open.
-pub fn modal(s: &Desktop, window: [f32; 2], reduced: bool, t: &'static Theme, layer: &mut Vec<El>) {
-    let Some(preview) = &s.widgets.file_preview else {
+pub fn modal(
+    desktop: &Desktop,
+    window: [f32; 2],
+    reduced: bool,
+    theme: &'static Theme,
+    layer: &mut Vec<El>,
+) {
+    let Some(preview) = &desktop.widgets.file_preview else {
         return;
     };
     if matches!(preview.body, FilePreviewBody::Image { .. }) {
-        mount_image_lightbox(s, preview, window, reduced, t, layer);
+        mount_image_lightbox(desktop, preview, window, reduced, theme, layer);
         return;
     }
 
@@ -175,22 +181,22 @@ pub fn modal(s: &Desktop, window: [f32; 2], reduced: bool, t: &'static Theme, la
     let card_h = (window_h - 80.0).clamp(240.0, MODAL_MAX_H);
 
     layer.push(
-        rune_kit::scrim_tx("file-preview-scrim", |s: &mut Desktop, tx| {
-            s.timeline_close_file_preview(Some(tx));
+        rune_kit::scrim_tx("file-preview-scrim", |desktop: &mut Desktop, tx| {
+            desktop.timeline_close_file_preview(Some(tx));
         })
-        .fill(t.scrim)
+        .fill(theme.scrim)
         .transition(motion::scrim()),
     );
 
     let body_max_h = (card_h - 48.0).max(160.0);
     let body = match &preview.body {
-        FilePreviewBody::Loading => loading_body(t),
-        FilePreviewBody::Text { lines, .. } => code_body(preview, lines, body_max_h, t),
+        FilePreviewBody::Loading => loading_body(theme),
+        FilePreviewBody::Text { lines, .. } => code_body(preview, lines, body_max_h, theme),
         FilePreviewBody::EntryText { chunks, .. } => {
-            entry_body(preview.request, chunks.len(), body_max_h, t)
+            entry_body(preview.request, chunks.len(), body_max_h, theme)
         }
-        FilePreviewBody::Binary { mime, size } => binary_body(&preview.path, mime, *size, t),
-        FilePreviewBody::Error(message) => error_body(message, t),
+        FilePreviewBody::Binary { mime, size } => binary_body(&preview.path, mime, *size, theme),
+        FilePreviewBody::Error(message) => error_body(message, theme),
         FilePreviewBody::Image { .. } => unreachable!(),
     };
 
@@ -203,13 +209,13 @@ pub fn modal(s: &Desktop, window: [f32; 2], reduced: bool, t: &'static Theme, la
             .max_h(card_h)
             .clip_rounded(RADIUS_CARD),
         RADIUS_CARD,
-        t,
+        theme,
     )
-    .child(header(s, preview, t))
-    .child(ui::rule(t))
+    .child(header(desktop, preview, theme))
+    .child(ui::rule(theme))
     .child(body)
-    .modal(true, |s: &mut Desktop| {
-        s.timeline_close_file_preview(None);
+    .modal(true, |desktop: &mut Desktop| {
+        desktop.timeline_close_file_preview(None);
     });
 
     let centered = col()
@@ -221,14 +227,14 @@ pub fn modal(s: &Desktop, window: [f32; 2], reduced: bool, t: &'static Theme, la
     layer.push(centered);
 }
 
-fn entry_body(request: crate::state::Ticket, count: usize, max_h: f32, t: &'static Theme) -> El {
+fn entry_body(request: Ticket, count: usize, max_h: f32, theme: &'static Theme) -> El {
     let body = motion::fold_container(col().key("entry-output-rows").w_full().padding(S12))
         .virtual_rows(
             count,
             220.0,
             |_: &Desktop, index| format!("output-{index}").into(),
-            move |s: &Desktop, index| {
-                if let Some(FilePreviewBody::EntryText { chunks, .. }) = s
+            move |desktop: &Desktop, index| {
+                if let Some(FilePreviewBody::EntryText { chunks, .. }) = desktop
                     .widgets
                     .file_preview
                     .as_ref()
@@ -237,19 +243,19 @@ fn entry_body(request: crate::state::Ticket, count: usize, max_h: f32, t: &'stat
                     && let Some(chunk) = chunks.get(index)
                 {
                     let plain = chunk.text.strip_suffix('\n').unwrap_or(&chunk.text);
-                    let spans = chunk.resolve_spans(plain.len(), t);
+                    let spans = chunk.resolve_spans(plain.len(), theme);
                     return rich(plain, spans)
-                        .font(t.mono_small)
-                        .color(t.text)
+                        .font(theme.mono_small)
+                        .color(theme.text)
                         .w_full()
                         .wrap_anywhere()
                         .selectable(true)
-                        .selection_color(t.kit.selection());
+                        .selection_color(theme.kit.selection());
                 }
                 el()
             },
         )
-        .virtual_rows_version((request, t.kit.dark));
+        .virtual_rows_version((request, theme.kit.dark));
     col()
         .key(format!("entry-output-{}", request.number()))
         .w_full()
@@ -259,18 +265,18 @@ fn entry_body(request: crate::state::Ticket, count: usize, max_h: f32, t: &'stat
             stick_bottom: false,
         })
         .child(body)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
 fn mount_image_lightbox(
-    s: &Desktop,
+    desktop: &Desktop,
     preview: &FilePreview,
     window: [f32; 2],
     reduced: bool,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) {
-    let (natural, picture) = s
+    let (natural, picture) = desktop
         .preview_image()
         .filter(|img| img.is_ready() && img.error().is_none())
         .map_or_else(
@@ -281,9 +287,9 @@ fn mount_image_lightbox(
                         .key("file-preview-img-loading")
                         .center()
                         .gap(S6)
-                        .fill(t.surface_raised)
-                        .child(ui::spinner(t))
-                        .child(text(&preview.path).font(t.ui).color(t.muted)),
+                        .fill(theme.surface_raised)
+                        .child(ui::spinner(theme))
+                        .child(text(&preview.path).font(theme.ui).color(theme.muted)),
                 )
             },
             |image| {
@@ -291,9 +297,9 @@ fn mount_image_lightbox(
                     clippy::cast_precision_loss,
                     reason = "decoded image dimensions fit cleanly in f32 lightbox sizing"
                 )]
-                let dims = image
-                    .size()
-                    .map_or([320.0, 240.0], |[w, h]| [w as f32, h as f32]);
+                let dims = image.size().map_or([320.0, 240.0], |[width, height]| {
+                    [width as f32, height as f32]
+                });
                 (
                     dims,
                     el().key(format!("file-preview-img-{}", preview.request.number()))
@@ -301,11 +307,11 @@ fn mount_image_lightbox(
                 )
             },
         );
-    let action_overlay = file_action(s, preview, t).map(|button| {
+    let action_overlay = file_action(desktop, preview, theme).map(|button| {
         ui::overlay_surface(
             row().pin(None, Some(S16), Some(S16), None).padding(S4),
             RADIUS_SM,
-            t,
+            theme,
         )
         .child(button)
     });
@@ -314,14 +320,14 @@ fn mount_image_lightbox(
         window,
         natural,
         picture,
-        &s.widgets.image_zoom,
-        |s: &mut Desktop| &mut s.widgets.image_zoom,
-        |s: &mut Desktop, tx| {
-            s.timeline_close_file_preview(Some(tx));
+        &desktop.widgets.image_zoom,
+        |desktop: &mut Desktop| &mut desktop.widgets.image_zoom,
+        |desktop: &mut Desktop, tx| {
+            desktop.timeline_close_file_preview(Some(tx));
         },
         action_overlay,
         reduced,
-        t,
+        theme,
         layer,
     );
 }
@@ -330,11 +336,11 @@ fn mount_image_lightbox(
     clippy::too_many_lines,
     reason = "single preview sheet header bar with path, line badge, size, and actions"
 )]
-fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
-    let rel = relative_path(&s.model, &preview.path);
+fn header(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> El {
+    let rel = relative_path(&desktop.model, &preview.path);
     let (dir, name) = split_path(rel);
     let copy_key = format!("preview-copy-{}", preview.request.number());
-    let copied = s.model.timeline.copied_key.as_deref() == Some(copy_key.as_str());
+    let copied = desktop.model.timeline.copied_key.as_deref() == Some(copy_key.as_str());
     let copy_path = preview.path.clone();
     let request = preview.request;
     let is_output = matches!(&preview.body, FilePreviewBody::EntryText { .. });
@@ -346,10 +352,10 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
         .py(S8)
         .gap(S8)
         .center_y()
-        .fill(t.surface)
+        .fill(theme.surface)
         .child(
             icon(ui::file_icon(name), ICON_MD)
-                .color(t.muted)
+                .color(theme.muted)
                 .a11y_hidden(),
         )
         .child(
@@ -361,16 +367,16 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
                 .center_y()
                 .child(
                     text(name)
-                        .font(t.ui_medium)
-                        .color(t.text_strong)
+                        .font(theme.ui_medium)
+                        .color(theme.text_strong)
                         .shrink()
                         .min_w(0.0)
                         .truncate(),
                 )
                 .children((!dir.is_empty()).then(|| {
                     text(dir)
-                        .font(t.small)
-                        .color(t.faint)
+                        .font(theme.small)
+                        .color(theme.faint)
                         .shrink()
                         .min_w(0.0)
                         .truncate()
@@ -389,9 +395,13 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
                 .px(S6)
                 .py(S2)
                 .radius(RADIUS_SM)
-                .fill(t.chip_fill)
-                .border(HAIRLINE, t.hairline)
-                .child(text(label).font(t.mono_micro).color(t.text_secondary)),
+                .fill(theme.chip_fill)
+                .border(HAIRLINE, theme.hairline)
+                .child(
+                    text(label)
+                        .font(theme.mono_micro)
+                        .color(theme.text_secondary),
+                ),
         );
     }
 
@@ -402,7 +412,11 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
         FilePreviewBody::EntryText { text, .. } => Some(text.len() as u64),
         FilePreviewBody::Loading | FilePreviewBody::Error(_) => None,
     } {
-        bar = bar.child(text(compact_bytes(size)).font(t.mono_micro).color(t.faint));
+        bar = bar.child(
+            text(compact_bytes(size))
+                .font(theme.mono_micro)
+                .color(theme.faint),
+        );
     }
 
     bar = bar.child(
@@ -414,14 +428,14 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
             })
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
                 let source = if is_output {
-                    match s
+                    match desktop
                         .widgets
                         .file_preview
                         .as_ref()
-                        .filter(|p| p.request == request)
-                        .map(|p| &p.body)
+                        .filter(|pending| pending.request == request)
+                        .map(|pending| &pending.body)
                     {
                         Some(FilePreviewBody::EntryText { text, .. }) => text.clone(),
                         _ => return,
@@ -429,31 +443,31 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
                 } else {
                     copy_path.clone()
                 };
-                s.timeline_copy_with_feedback(copy_key.clone(), source, tx);
+                desktop.timeline_copy_with_feedback(copy_key.clone(), source, tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("copy-path"),
     );
 
-    bar = bar.children(file_action(s, preview, t));
+    bar = bar.children(file_action(desktop, preview, theme));
 
     bar.child(
         rune_kit::IconButton::new(&ui::CLOSE)
             .help("Close (Esc)")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
-            .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_close_file_preview(Some(tx));
+            .on_press_tx(|desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_close_file_preview(Some(tx));
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("close-preview"),
     )
 }
 
-fn file_action(s: &Desktop, preview: &FilePreview, t: &Theme) -> Option<El> {
+fn file_action(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> Option<El> {
     let file = preview.source.as_ref()?;
-    if !s.model.connected()
-        || file.session != s.model.connection.live.id
+    if !desktop.model.connected()
+        || file.session != desktop.model.connection.live.id
         || matches!(
             preview.body,
             FilePreviewBody::Loading | FilePreviewBody::Error(_)
@@ -473,14 +487,14 @@ fn file_action(s: &Desktop, preview: &FilePreview, t: &Theme) -> Option<El> {
             .help(label)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
                 if local {
-                    s.timeline_open_local_file(request, tx);
+                    desktop.timeline_open_local_file(request, tx);
                 } else {
-                    s.timeline_download_file(request, tx);
+                    desktop.timeline_download_file(request, tx);
                 }
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("preview-file-action"),
     )
 }
@@ -493,7 +507,7 @@ pub fn scroll_to_line_tx(index: usize, tx: &mut Tx) {
     tx.scroll_center_in_instant(PREVIEW_SCROLL_KEY, format!("preview-line-{}", index + 1));
 }
 
-fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'static Theme) -> El {
+fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, theme: &'static Theme) -> El {
     let request = preview.request;
     let range = preview.lines;
     let digits = lines.count.to_string().len().max(3);
@@ -504,11 +518,19 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
             lines.count,
             LINE_HEIGHT,
             |_: &Desktop, index| format!("preview-line-{}", index + 1).into(),
-            move |s: &Desktop, index| code_line(s, request, index, range, gutter, t),
+            move |desktop: &Desktop, index| {
+                code_line(desktop, request, index, range, gutter, theme)
+            },
         )
-        .virtual_rows_version((request, lines.start, lines.rows.len(), digits, t.kit.dark))
-        .on_visible_rows(move |s: &mut Desktop, rows| {
-            let Some(preview) = s.widgets.file_preview.as_ref() else {
+        .virtual_rows_version((
+            request,
+            lines.start,
+            lines.rows.len(),
+            digits,
+            theme.kit.dark,
+        ))
+        .on_visible_rows(move |desktop: &mut Desktop, rows| {
+            let Some(preview) = desktop.widgets.file_preview.as_ref() else {
                 return false;
             };
             if preview.request == request
@@ -516,7 +538,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
                 && let FilePreviewBody::Text { lines, .. } = &preview.body
                 && (lines.pending || lines.next_start(&rows).is_some())
             {
-                s.timeline_file_preview_visible(request, rows);
+                desktop.timeline_file_preview_visible(request, rows);
             }
             false
         });
@@ -529,20 +551,20 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
             stick_bottom: false,
         })
         .child(rows)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
 fn code_line(
-    s: &Desktop,
-    request: crate::state::Ticket,
+    desktop: &Desktop,
+    request: Ticket,
     index: usize,
     range: Option<(usize, usize)>,
     gutter: f32,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let line_no = index + 1;
     let selected = range.is_some_and(|(start, end)| (start..=end).contains(&line_no));
-    let line = s
+    let line = desktop
         .widgets
         .file_preview
         .as_ref()
@@ -558,12 +580,12 @@ fn code_line(
         .gap(S8)
         .items_stretch()
         .fill(if selected {
-            t.accent.alpha(if t.kit.dark { 0.15 } else { 0.10 })
+            theme.accent.alpha(if theme.kit.dark { 0.15 } else { 0.10 })
         } else {
             Color::TRANSPARENT
         })
         .child(el().w(S2).fill(if selected {
-            t.accent
+            theme.accent
         } else {
             Color::TRANSPARENT
         }))
@@ -571,36 +593,40 @@ fn code_line(
             row().w(gutter).justify_end().pr(S4).a11y_hidden().child(
                 text(line_no.to_string())
                     .py(2.0)
-                    .font(t.mono_micro)
-                    .color(if selected { t.accent_text } else { t.faint }),
+                    .font(theme.mono_micro)
+                    .color(if selected {
+                        theme.accent_text
+                    } else {
+                        theme.faint
+                    }),
             ),
         )
         .children(line.map(|line| {
-            rich(&line.text, t.syntax.spans(&line.highlights, 0))
-                .font(t.mono_small)
+            rich(&line.text, theme.syntax.spans(&line.highlights, 0))
+                .font(theme.mono_small)
                 .py(2.0)
-                .color(t.text)
+                .color(theme.text)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .wrap_anywhere()
                 .selectable(true)
-                .selection_color(t.kit.selection())
+                .selection_color(theme.kit.selection())
         }))
 }
 
-fn loading_body(t: &Theme) -> El {
+fn loading_body(theme: &Theme) -> El {
     row()
         .key("file-preview-loading")
         .w_full()
         .h(180.0)
         .center()
         .gap(S8)
-        .child(ui::spinner(t))
-        .child(text("Loading file…").font(t.ui).color(t.muted))
+        .child(ui::spinner(theme))
+        .child(text("Loading file…").font(theme.ui).color(theme.muted))
 }
 
-fn binary_body(path: &str, mime: &str, size: u64, t: &Theme) -> El {
+fn binary_body(path: &str, mime: &str, size: u64, theme: &Theme) -> El {
     let size_text = compact_bytes(size);
     col()
         .key("file-preview-binary")
@@ -611,22 +637,22 @@ fn binary_body(path: &str, mime: &str, size: u64, t: &Theme) -> El {
         .gap(S8)
         .child(
             icon(ui::file_icon(path), ICON + S8)
-                .color(t.muted)
+                .color(theme.muted)
                 .a11y_hidden(),
         )
         .child(
             text("Binary file preview unavailable")
-                .font(t.ui_medium)
-                .color(t.text),
+                .font(theme.ui_medium)
+                .color(theme.text),
         )
         .child(
             text(format!("{mime} · {size_text}"))
-                .font(t.small)
-                .color(t.faint),
+                .font(theme.small)
+                .color(theme.faint),
         )
 }
 
-fn error_body(message: &str, t: &Theme) -> El {
+fn error_body(message: &str, theme: &Theme) -> El {
     col()
         .key("file-preview-error")
         .w_full()
@@ -636,18 +662,18 @@ fn error_body(message: &str, t: &Theme) -> El {
         .gap(S8)
         .child(
             icon(&ui::TRIANGLE_ALERT, ICON + S4)
-                .color(t.danger)
+                .color(theme.danger)
                 .a11y_hidden(),
         )
         .child(
             text("Couldn’t preview file")
-                .font(t.ui_medium)
-                .color(t.text),
+                .font(theme.ui_medium)
+                .color(theme.text),
         )
         .child(
             text(message)
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
                 .wrap()
                 .max_w(480.0),
         )
@@ -655,7 +681,7 @@ fn error_body(message: &str, t: &Theme) -> El {
 
 /// Renders a subtle inline preview icon cue on clickable non-expandable file
 /// tool rows (like `Read File`).
-pub fn row_preview_cue(t: &Theme) -> El {
+pub fn row_preview_cue(theme: &Theme) -> El {
     row()
         .key("preview-cue")
         .px(S4)
@@ -663,5 +689,5 @@ pub fn row_preview_cue(t: &Theme) -> El {
         .radius(RADIUS_SM)
         .group_opacity(0.0, 1.0)
         .a11y_hidden()
-        .child(icon(&ui::EXTERNAL_LINK, ICON_SMALL).color(t.faint))
+        .child(icon(&ui::EXTERNAL_LINK, ICON_SMALL).color(theme.faint))
 }

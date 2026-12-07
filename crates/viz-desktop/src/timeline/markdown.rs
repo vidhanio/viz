@@ -146,20 +146,20 @@ pub fn with_table_style(
     cell_pad: (f32, f32),
     margin: (f32, f32),
     full_width: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> rune_kit::MarkdownStyle {
     let style = style
         .table_outline(None)
         .table_header_fill(rune::Color::TRANSPARENT)
-        .table_header_text(t.text_strong)
+        .table_header_text(theme.text_strong)
         .table_header_weight(600.0)
-        .table_rules(t.hairline)
+        .table_rules(theme.hairline)
         .table_flush_left(true)
         .table_font(font)
         .table_cell_padding(cell_pad.0, cell_pad.1)
         .table_header_pad(cell_pad.0, cell_pad.1)
         .table_margin(margin.0, margin.1)
-        .table_scroll_bar(t.faint.alpha(0.35), t.muted.alpha(0.55));
+        .table_scroll_bar(theme.faint.alpha(0.35), theme.muted.alpha(0.55));
     if full_width {
         style.table_full_width(true)
     } else {
@@ -173,13 +173,13 @@ pub fn with_entity_pills(
     md: Markdown,
     tooltips: HashMap<String, String>,
     cwd: Option<&str>,
-    t: &Theme,
+    theme: &Theme,
 ) -> Markdown {
-    let palette = crate::ui::EntityPalette::from_theme(t);
-    let cwd_owned = cwd.map(|p| p.trim_end_matches('/').to_owned());
+    let palette = crate::ui::EntityPalette::from_theme(theme);
+    let cwd_owned = cwd.map(|path| path.trim_end_matches('/').to_owned());
 
-    md.on_link_tx(|s: &mut Desktop, url: &str, tx: &mut Tx| {
-        s.timeline_open_url(url, tx);
+    md.on_link_tx(|desktop: &mut Desktop, url: &str, tx: &mut Tx| {
+        desktop.timeline_open_url(url, tx);
     })
     .link_style(move |url| pill_style(url, &palette))
     .link_help(move |url| pill_help(url, cwd_owned.as_deref(), &tooltips))
@@ -209,8 +209,8 @@ fn pill_help(url: &str, cwd: Option<&str>, tooltips: &HashMap<String, String>) -
 
 fn format_file_preview_help(path: &str, lines: Option<(usize, usize)>) -> String {
     match lines {
-        Some((a, b)) if a == b => format!("Preview {path} (L{a})"),
-        Some((a, b)) => format!("Preview {path} (L{a}–L{b})"),
+        Some((start, end)) if start == end => format!("Preview {path} (L{start})"),
+        Some((start, end)) => format!("Preview {path} (L{start}–L{end})"),
         None => format!("Preview {path}"),
     }
 }
@@ -391,8 +391,8 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(path);
             match lines {
-                Some((a, b)) if a == b => format!("{short}:L{a}"),
-                Some((a, b)) => format!("{short}:L{a}–L{b}"),
+                Some((start, end)) if start == end => format!("{short}:L{start}"),
+                Some((start, end)) => format!("{short}:L{start}–L{end}"),
                 None => truncate_label(short, MAX_PILL_LABEL_CHARS),
             }
         }
@@ -412,7 +412,7 @@ fn resolve_model_display<'a>(model: &'a Model, harness: Option<&str>, value: &'a
             .options
             .iter()
             .find(|opt| opt.role() == OptionRole::Model && opt.kind == OptionKind::Select)
-            && let Some(choice) = opt.choices.iter().find(|c| c.value == value)
+            && let Some(choice) = opt.choices.iter().find(|choice| choice.value == value)
         {
             return model_name(choice);
         }
@@ -480,14 +480,17 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
                 model
                     .harnesses()
                     .iter()
-                    .find(|h| h.id == id)
-                    .map_or(id, |h| h.name.as_str())
+                    .find(|harness| harness.id == id)
+                    .map_or(id, |harness| harness.name.as_str())
             });
             match (harness_prefix, thinking) {
-                (Some(h), Some(level)) => {
-                    format!("{h} · {display_model} · {} thinking", thinking_label(level))
+                (Some(harness), Some(level)) => {
+                    format!(
+                        "{harness} · {display_model} · {} thinking",
+                        thinking_label(level)
+                    )
                 }
-                (Some(h), None) => format!("{h} · {display_model}"),
+                (Some(harness), None) => format!("{harness} · {display_model}"),
                 (None, Some(level)) => {
                     format!("{display_model} · {} thinking", thinking_label(level))
                 }

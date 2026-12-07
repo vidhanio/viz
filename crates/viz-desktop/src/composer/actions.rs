@@ -18,18 +18,18 @@ const PRIMARY_CIRCLE: f32 = S32;
 const STOP_GLYPH: f32 = 11.0;
 
 /// Renders the composer footer's right-most primary action cluster.
-pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
-    let m = &s.model;
+pub(super) fn primary_actions(desktop: &Desktop, theme: &Theme) -> El {
+    let model = &desktop.model;
     let actions = row()
         .key("composer-actions")
         .gap(S6)
         .center_y()
         .instant_changes();
 
-    let sending_draft = m.launch_sending();
-    let reading_attachments = m
+    let sending_draft = model.launch_sending();
+    let reading_attachments = model
         .attachment_target()
-        .is_some_and(|target| m.connection.live.attachment_reads.contains(&target));
+        .is_some_and(|target| model.connection.live.attachment_reads.contains(&target));
     if sending_draft || reading_attachments {
         let tip = if sending_draft {
             "Opening session…"
@@ -44,21 +44,21 @@ pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
             .size(PRIMARY_CIRCLE, PRIMARY_CIRCLE)
             .center()
             .radius(RADIUS_PILL)
-            .fill(t.text.alpha(0.12))
+            .fill(theme.text.alpha(0.12))
             .disabled(true)
-            .child(ui::radar(ICON_MD, t.muted, t));
+            .child(ui::radar(ICON_MD, theme.muted, theme));
         return actions.child(held);
     }
 
-    if m.busy() {
-        return busy_actions(actions, s, t);
+    if model.busy() {
+        return busy_actions(actions, desktop, theme);
     }
 
-    let enabled = m.can_send(&s.widgets.draft.text);
+    let enabled = model.can_send(&desktop.widgets.draft.text);
     let (fill, ink) = if enabled {
-        (t.accent, t.on_accent)
+        (theme.accent, theme.on_accent)
     } else {
-        (t.text.alpha(0.12), t.faint)
+        (theme.text.alpha(0.12), theme.faint)
     };
     let mut send = circle_action(
         "send",
@@ -68,19 +68,19 @@ pub(super) fn primary_actions(s: &Desktop, t: &Theme) -> El {
         fill,
         ink,
         enabled,
-        t,
+        theme,
     );
     if enabled {
-        send = send.on_press_tx(|s: &mut Desktop, tx| {
-            s.composer_send_input(tx);
+        send = send.on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.composer_send_input(tx);
         });
     }
     actions.child(send)
 }
 
-fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
-    let m = &s.model;
-    if !m.can_send(&s.widgets.draft.text) {
+fn busy_actions(actions: El, desktop: &Desktop, theme: &Theme) -> El {
+    let model = &desktop.model;
+    if !model.can_send(&desktop.widgets.draft.text) {
         let stop = row()
             .key("send")
             .role("button")
@@ -90,19 +90,19 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
             .size(PRIMARY_CIRCLE, PRIMARY_CIRCLE)
             .center()
             .radius(RADIUS_PILL)
-            .fill(t.danger.alpha(0.92))
-            .hover(t.danger)
-            .disabled(!m.connected())
-            .focusable(m.connected())
-            .focus_ring(HAIRLINE, S2, t.accent)
+            .fill(theme.danger.alpha(0.92))
+            .hover(theme.danger)
+            .disabled(!model.connected())
+            .focusable(model.connected())
+            .focus_ring(HAIRLINE, S2, theme.accent)
             .press_scale(motion::PRESS_SCALE)
-            .on_press_tx(|s: &mut Desktop, tx| {
-                s.composer_abort(tx);
+            .on_press_tx(|desktop: &mut Desktop, tx| {
+                desktop.composer_abort(tx);
             })
             .child(
                 el().size(STOP_GLYPH, STOP_GLYPH)
                     .radius(2.0)
-                    .fill(t.on_danger)
+                    .fill(theme.on_danger)
                     .a11y_hidden(),
             );
         return actions.child(stop);
@@ -116,29 +116,34 @@ fn busy_actions(actions: El, s: &Desktop, t: &Theme) -> El {
         .size(Size::Compact.height(), Size::Compact.height())
         .center()
         .radius(RADIUS_PILL)
-        .fill(t.text.alpha(0.10))
-        .hover(t.hover_wash)
-        .disabled(!m.connected())
-        .focusable(m.connected())
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .fill(theme.text.alpha(0.10))
+        .hover(theme.hover_wash)
+        .disabled(!model.connected())
+        .focusable(model.connected())
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .press_scale(motion::PRESS_SCALE)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.composer_abort(tx);
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.composer_abort(tx);
         })
-        .child(el().size(9.0, 9.0).radius(2.0).fill(t.danger).a11y_hidden());
+        .child(
+            el().size(9.0, 9.0)
+                .radius(2.0)
+                .fill(theme.danger)
+                .a11y_hidden(),
+        );
 
     let steer = circle_action(
         "send",
         "Steer active turn",
         "Steer active turn (Enter)",
         &ui::CORNER_UP_RIGHT,
-        t.steer,
-        t.on_steer,
+        theme.steer,
+        theme.on_steer,
         true,
-        t,
+        theme,
     )
-    .on_press_tx(|s: &mut Desktop, tx| {
-        s.composer_send_input(tx);
+    .on_press_tx(|desktop: &mut Desktop, tx| {
+        desktop.composer_send_input(tx);
     });
 
     actions.child(stop_btn).child(steer)
@@ -156,7 +161,7 @@ fn circle_action(
     fill: Color,
     ink: Color,
     enabled: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let mut button = row()
         .key(key)
@@ -169,7 +174,7 @@ fn circle_action(
         .fill(fill)
         .disabled(!enabled)
         .focusable(enabled)
-        .focus_ring(HAIRLINE, S2, t.accent)
+        .focus_ring(HAIRLINE, S2, theme.accent)
         .child(icon(glyph, ICON_MD + 1.0).color(ink).a11y_hidden());
     if enabled {
         button = button.hover_group().press_scale(motion::PRESS_SCALE);
@@ -183,8 +188,8 @@ pub(super) struct PillPalette(ui::EntityPalette);
 
 impl PillPalette {
     /// Resolves the shared [`ui::EntityPalette`] from the active [`Theme`].
-    pub(super) fn from_theme(t: &Theme) -> Self {
-        Self(ui::EntityPalette::from_theme(t))
+    pub(super) fn from_theme(theme: &Theme) -> Self {
+        Self(ui::EntityPalette::from_theme(theme))
     }
 
     /// Styles the typed target carried by the editor mark.

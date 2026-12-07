@@ -102,12 +102,13 @@ impl DraftOutline {
     }
 }
 
-fn push_decoration(range: Range<usize>, kind: SpanKind, t: &Theme, out: &mut Decorations) {
-    let (s, e) = (range.start, range.end);
+fn push_decoration(range: Range<usize>, kind: SpanKind, theme: &Theme, out: &mut Decorations) {
+    let (start, end) = (range.start, range.end);
     match kind {
-        SpanKind::Syntax => out.spans.push(Span::new(s, e).color(t.faint)),
+        SpanKind::Syntax => out.spans.push(Span::new(start, end).color(theme.faint)),
         SpanKind::FenceSyntax | SpanKind::ImageSyntax | SpanKind::RefUrl => {
-            out.spans.push(Span::new(s, e).mono().color(t.faint));
+            out.spans
+                .push(Span::new(start, end).mono().color(theme.faint));
         }
         SpanKind::Heading(level) => {
             let bump = match level {
@@ -116,36 +117,48 @@ fn push_decoration(range: Range<usize>, kind: SpanKind, t: &Theme, out: &mut Dec
                 3 => 0.5,
                 _ => 0.0,
             };
-            let mut span = Span::new(s, e).weight(680.0);
+            let mut span = Span::new(start, end).weight(680.0);
             if bump > 0.0 {
-                span = span.size(t.body.size + bump);
+                span = span.size(theme.body.size + bump);
             }
             out.spans.push(span);
         }
         SpanKind::QuoteMarker => {
-            out.spans
-                .push(Span::new(s, e).bold().color(t.accent_text.alpha(0.8)));
+            out.spans.push(
+                Span::new(start, end)
+                    .bold()
+                    .color(theme.accent_text.alpha(0.8)),
+            );
         }
-        SpanKind::QuoteText => out.spans.push(Span::new(s, e).color(t.muted)),
+        SpanKind::QuoteText => out.spans.push(Span::new(start, end).color(theme.muted)),
         SpanKind::ListMarker => {
-            out.spans
-                .push(Span::new(s, e).bold().color(t.accent_text.alpha(0.85)));
+            out.spans.push(
+                Span::new(start, end)
+                    .bold()
+                    .color(theme.accent_text.alpha(0.85)),
+            );
         }
         SpanKind::TaskMarker { checked } => {
-            let color = if checked { t.accent_text } else { t.muted };
-            out.spans.push(Span::new(s, e).mono().color(color));
+            let color = if checked {
+                theme.accent_text
+            } else {
+                theme.muted
+            };
+            out.spans.push(Span::new(start, end).mono().color(color));
         }
         SpanKind::TaskDone | SpanKind::Strikethrough => {
-            out.spans.push(Span::new(s, e).color(t.muted));
-            out.strikes.push((s, e, Some(t.muted)));
+            out.spans.push(Span::new(start, end).color(theme.muted));
+            out.strikes.push((start, end, Some(theme.muted)));
         }
-        SpanKind::Emphasis => out.spans.push(Span::new(s, e).italic()),
-        SpanKind::Strong => out.spans.push(Span::new(s, e).weight(680.0)),
+        SpanKind::Emphasis => out.spans.push(Span::new(start, end).italic()),
+        SpanKind::Strong => out.spans.push(Span::new(start, end).weight(680.0)),
         SpanKind::InlineCode => {
-            out.spans.push(Span::new(s, e).mono().bg(t.chip_fill, 2.0));
+            out.spans
+                .push(Span::new(start, end).mono().bg(theme.chip_fill, 2.0));
         }
         SpanKind::FileLinkPill | SpanKind::ImageChip => {
-            out.spans.push(Span::new(s, e).bg(flat_pill_bg(t), 2.0));
+            out.spans
+                .push(Span::new(start, end).bg(flat_pill_bg(theme), 2.0));
         }
         SpanKind::LinkLabel {
             is_file: true,
@@ -153,16 +166,16 @@ fn push_decoration(range: Range<usize>, kind: SpanKind, t: &Theme, out: &mut Dec
         }
         | SpanKind::ImageAlt => {
             out.spans
-                .push(Span::new(s, e).weight(500.0).color(t.text_strong));
+                .push(Span::new(start, end).weight(500.0).color(theme.text_strong));
         }
         SpanKind::LinkLabel {
             is_file: false,
             bare: false,
         } => {
             out.spans.push(
-                Span::new(s, e)
-                    .color(t.accent_text)
-                    .underline(t.accent_text.alpha(0.55)),
+                Span::new(start, end)
+                    .color(theme.accent_text)
+                    .underline(theme.accent_text.alpha(0.55)),
             );
         }
         SpanKind::LinkLabel {
@@ -170,38 +183,44 @@ fn push_decoration(range: Range<usize>, kind: SpanKind, t: &Theme, out: &mut Dec
             bare: true,
         } => {
             out.spans.push(
-                Span::new(s, e)
+                Span::new(start, end)
                     .color(if is_file {
-                        t.text_strong
+                        theme.text_strong
                     } else {
-                        t.accent_text
+                        theme.accent_text
                     })
                     .underline(if is_file {
-                        t.text.alpha(0.35)
+                        theme.text.alpha(0.35)
                     } else {
-                        t.accent_text.alpha(0.55)
+                        theme.accent_text.alpha(0.55)
                     }),
             );
         }
         SpanKind::RefLabel => {
-            out.spans
-                .push(Span::new(s, e).mono().color(t.accent_text.alpha(0.75)));
+            out.spans.push(
+                Span::new(start, end)
+                    .mono()
+                    .color(theme.accent_text.alpha(0.75)),
+            );
         }
         SpanKind::IndentedCode => {
             out.spans
-                .push(Span::new(s, e).mono().color(t.text_secondary));
+                .push(Span::new(start, end).mono().color(theme.text_secondary));
         }
         SpanKind::FenceInfo => {
-            out.spans
-                .push(Span::new(s, e).mono().color(t.accent_text.alpha(0.85)));
+            out.spans.push(
+                Span::new(start, end)
+                    .mono()
+                    .color(theme.accent_text.alpha(0.85)),
+            );
         }
-        SpanKind::FenceBody => out.spans.push(Span::new(s, e).mono()),
+        SpanKind::FenceBody => out.spans.push(Span::new(start, end).mono()),
     }
 }
 
 /// Resting background of neutral (file and image) markdown pills.
-fn flat_pill_bg(t: &Theme) -> Color {
-    crate::ui::EntityInk::neutral(t).rest
+fn flat_pill_bg(theme: &Theme) -> Color {
+    crate::ui::EntityInk::neutral(theme).rest
 }
 
 /// Handles Markdown keyboard ergonomics on the composer [`TextEdit`]:
@@ -312,13 +331,13 @@ fn apply_replacement(edit: &mut TextEdit, rep: &TextReplacement) {
         edit.insert(&rep.text);
         return;
     }
-    edit.undo_group(|e| {
-        e.set_selection(rep.range.start, rep.range.end);
-        e.insert(&rep.text);
+    edit.undo_group(|edit| {
+        edit.set_selection(rep.range.start, rep.range.end);
+        edit.insert(&rep.text);
         if rep.selection.start == rep.selection.end {
-            e.set_caret(rep.selection.start);
+            edit.set_caret(rep.selection.start);
         } else {
-            e.set_selection(rep.selection.start, rep.selection.end);
+            edit.set_selection(rep.selection.start, rep.selection.end);
         }
     });
 }

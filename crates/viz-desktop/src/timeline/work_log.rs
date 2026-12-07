@@ -30,13 +30,17 @@ pub enum EntryDetail {
 
 /// Returns the optional detail row variant for a work-log entry when its
 /// inspector is expanded or when a streaming thought shows its live preview.
-pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option<EntryDetail> {
+pub fn entry_detail(
+    desktop: &Desktop,
+    item: &TimelineItem,
+    streaming: bool,
+) -> Option<EntryDetail> {
     match item {
         TimelineItem::Thinking {
             key, text: body, ..
         } => {
             let expandable = !body.trim().is_empty();
-            if expandable && s.model.is_fold_open(key, false) {
+            if expandable && desktop.model.is_fold_open(key, false) {
                 Some(EntryDetail::ThoughtInspector)
             } else if streaming && expandable {
                 Some(EntryDetail::ThoughtPreview)
@@ -46,7 +50,7 @@ pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option
         }
         TimelineItem::Tool(tool) => match subagent_call(tool) {
             Some(_) if tool.status != ToolBadge::Failed => None,
-            _ => (inspector::has_inspector(tool) && s.model.is_fold_open(&tool.key, false))
+            _ => (inspector::has_inspector(tool) && desktop.model.is_fold_open(&tool.key, false))
                 .then_some(EntryDetail::ToolInspector),
         },
         _ => None,
@@ -56,13 +60,13 @@ pub fn entry_detail(s: &Desktop, item: &TimelineItem, streaming: bool) -> Option
 /// Renders one collapsible work-group header (`"Explored files, ran commands
 /// ∨"`), nested under the turn header.
 pub fn work_group_header_row(
-    s: &Desktop,
+    desktop: &Desktop,
     group: &WorkGroup,
     default_open: bool,
     in_fold: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let open = s.model.is_fold_open(&group.key, default_open);
+    let open = desktop.model.is_fold_open(&group.key, default_open);
     let header_key = format!("{}-head", group.key);
     let toggle_key = group.key.clone();
     let anchor = header_key.clone();
@@ -78,7 +82,7 @@ pub fn work_group_header_row(
         .gap(S6)
         .center_y()
         .radius(RADIUS_SM);
-    let mut trigger = ui::disclosure(base, open, t)
+    let mut trigger = ui::disclosure(base, open, theme)
         .hover(rune::Color::TRANSPARENT)
         .label(group.summary.clone())
         .on_press_tx(super::toggle_fold(toggle_key, default_open, Some(anchor)))
@@ -90,14 +94,14 @@ pub fn work_group_header_row(
                 .min_w(0.0)
                 .child(
                     text(group.summary.clone())
-                        .font(t.ui)
-                        .color(t.muted)
-                        .group_color(t.text)
+                        .font(theme.ui)
+                        .color(theme.muted)
+                        .group_color(theme.text)
                         .shrink()
                         .min_w(0.0)
                         .truncate(),
                 )
-                .child(ui::disclosure_chevron(open, ICON_SMALL, t)),
+                .child(ui::disclosure_chevron(open, ICON_SMALL, theme)),
         )
         .child(rune::spacer());
 
@@ -105,16 +109,16 @@ pub fn work_group_header_row(
         trigger = trigger.child(
             text(format!("{} failed", group.failures))
                 .key("failures")
-                .font(t.micro)
-                .color(t.danger),
+                .font(theme.micro)
+                .color(theme.danger),
         );
     }
     if let Some(clock) = clock {
         trigger = trigger.child(
             text(clock)
                 .key("clock")
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .group_opacity(0.0, 1.0),
         );
     }
@@ -130,11 +134,11 @@ pub fn work_group_header_row(
 /// Renders one indented `WorkLogRow` header as a direct row of the timeline's
 /// flat growth stack.
 pub fn entry_header_row(
-    s: &Desktop,
+    desktop: &Desktop,
     item: &TimelineItem,
     streaming: bool,
     in_fold: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let row_el = match item {
         TimelineItem::Thinking {
@@ -146,12 +150,17 @@ pub fn entry_header_row(
         } => {
             let trimmed = body.trim();
             let expandable = !trimmed.is_empty();
-            let open = expandable && s.model.is_fold_open(key, false);
+            let open = expandable && desktop.model.is_fold_open(key, false);
             let duration_ms = match (*started_at, *ended_at) {
                 (Some(start), Some(end)) if end >= start => Some(end - start),
-                (Some(start), None) if streaming => {
-                    Some(s.model.disclosure.tool_clock.saturating_sub(start).max(0))
-                }
+                (Some(start), None) if streaming => Some(
+                    desktop
+                        .model
+                        .disclosure
+                        .tool_clock
+                        .saturating_sub(start)
+                        .max(0),
+                ),
                 _ => None,
             };
             lane(
@@ -166,28 +175,25 @@ pub fn entry_header_row(
                         streaming,
                         expandable,
                         open,
-                        t,
+                        theme,
                     )),
             )
         }
         TimelineItem::Tool(tool) => match subagent_call(tool) {
-            Some(call) if tool.status != ToolBadge::Failed => lane(
-                col()
-                    .key(tool.key.clone())
-                    .w_full()
-                    .pl(S32)
-                    .pb(S2)
-                    .child(subagents::subagent_interaction_row(s, tool, call, t)),
-            ),
+            Some(call) if tool.status != ToolBadge::Failed => {
+                lane(col().key(tool.key.clone()).w_full().pl(S32).pb(S2).child(
+                    subagents::subagent_interaction_row(desktop, tool, call, theme),
+                ))
+            }
             _ => {
                 let expandable = inspector::has_inspector(tool);
-                let open = expandable && s.model.is_fold_open(&tool.key, false);
+                let open = expandable && desktop.model.is_fold_open(&tool.key, false);
                 lane(
                     col()
                         .key(tool.key.clone())
                         .w_full()
                         .pb(S2)
-                        .child(tool_header(s, tool, expandable, open, t)),
+                        .child(tool_header(desktop, tool, expandable, open, theme)),
                 )
             }
         },
@@ -202,24 +208,31 @@ pub fn entry_header_row(
 
 /// Renders an expanded tool or reasoning inspector as a direct fold-gliding
 /// row of the timeline's flat growth stack.
-pub fn entry_inspector_row(s: &Desktop, item: &TimelineItem, streaming: bool, t: &Theme) -> El {
+pub fn entry_inspector_row(
+    desktop: &Desktop,
+    item: &TimelineItem,
+    streaming: bool,
+    theme: &Theme,
+) -> El {
     match item {
         TimelineItem::Thinking {
             key, text: body, ..
         } => motion::fold_row(lane(inspector::thought_inspector(
-            s,
+            desktop,
             key,
             body.trim(),
             streaming,
-            t,
+            theme,
         ))),
-        TimelineItem::Tool(tool) => motion::fold_row(lane(inspector::tool_inspector(s, tool, t))),
+        TimelineItem::Tool(tool) => {
+            motion::fold_row(lane(inspector::tool_inspector(desktop, tool, theme)))
+        }
         _ => unreachable!("only thinking and tool items have inspectors"),
     }
 }
 
 /// Renders the compact streaming preview row beneath a collapsed live thought.
-pub fn thought_live_preview_row(item: &TimelineItem, t: &Theme) -> El {
+pub fn thought_live_preview_row(item: &TimelineItem, theme: &Theme) -> El {
     let TimelineItem::Thinking {
         key, text: body, ..
     } = item
@@ -232,7 +245,7 @@ pub fn thought_live_preview_row(item: &TimelineItem, t: &Theme) -> El {
             .w_full()
             .pl(S32 + S12_INDENT)
             .pb(S4)
-            .child(inspector::thought_preview(body.trim(), t)),
+            .child(inspector::thought_preview(body.trim(), theme)),
     )
 }
 
@@ -245,7 +258,7 @@ fn thinking_header(
     streaming: bool,
     expandable: bool,
     open: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let label_text = format_thought_label(duration_ms, streaming);
     let header_key = format!("{key}-row");
@@ -256,25 +269,25 @@ fn thinking_header(
         .min_w(0.0)
         .child(
             icon(&ui::BRAIN, ICON_MD)
-                .color(if streaming { t.muted } else { t.faint })
-                .group_color(t.text)
+                .color(if streaming { theme.muted } else { theme.faint })
+                .group_color(theme.text)
                 .a11y_hidden(),
         )
         .child(
             text(label_text.clone())
-                .font(t.ui)
+                .font(theme.ui)
                 .color(if expandable || streaming {
-                    t.muted
+                    theme.muted
                 } else {
-                    t.faint
+                    theme.faint
                 })
-                .group_color(t.text)
+                .group_color(theme.text)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
         );
     if expandable {
-        lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, t));
+        lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
 
     let mut head = row()
@@ -293,13 +306,13 @@ fn thinking_header(
     if let Some(clock) = ended_at.and_then(format_clock_hm) {
         head = head.child(
             text(clock)
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .group_opacity(0.0, 1.0),
         );
     }
     if expandable {
-        head = ui::disclosure(head, open, t)
+        head = ui::disclosure(head, open, theme)
             .hover(rune::Color::TRANSPARENT)
             .label(label_text)
             .on_press_tx(super::toggle_fold(key.to_owned(), false, Some(header_key)));
@@ -325,16 +338,16 @@ fn tool_lead(
     full_label: &str,
     diff_totals: Option<(u32, u32)>,
     disclosure: Option<bool>,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let failed = tool.status == ToolBadge::Failed;
     let running = tool.status == ToolBadge::Running;
     let icon_color = if failed {
-        t.danger
+        theme.danger
     } else if running {
-        t.muted
+        theme.muted
     } else {
-        t.faint
+        theme.faint
     };
     let mut lead = row()
         .gap(S6)
@@ -344,21 +357,21 @@ fn tool_lead(
         .child(
             icon(action_icon(pres.action), ICON_MD)
                 .color(icon_color)
-                .group_color(if failed { t.danger } else { t.text })
+                .group_color(if failed { theme.danger } else { theme.text })
                 .a11y_hidden(),
         )
         .child(
             text(pres.verb.clone())
-                .font(t.ui)
-                .color(if failed { t.danger } else { t.muted })
-                .group_color(if failed { t.danger } else { t.text }),
+                .font(theme.ui)
+                .color(if failed { theme.danger } else { theme.muted })
+                .group_color(if failed { theme.danger } else { theme.text }),
         );
 
     if let Some(file_path) = &pres.file_path {
         lead = lead.child(
             icon(ui::file_icon(file_path), ICON_MD)
                 .key("file-icon")
-                .color(t.muted)
+                .color(theme.muted)
                 .a11y_hidden(),
         );
     }
@@ -368,13 +381,17 @@ fn tool_lead(
     if let Some(target_text) = &pres.target {
         let mut target_el = text(target_text.clone())
             .key("target")
-            .font(if pres.mono_target { t.mono_small } else { t.ui })
-            .color(if pres.file_path.is_some() {
-                t.text_secondary
+            .font(if pres.mono_target {
+                theme.mono_small
             } else {
-                t.muted
+                theme.ui
             })
-            .group_color(t.text)
+            .color(if pres.file_path.is_some() {
+                theme.text_secondary
+            } else {
+                theme.muted
+            })
+            .group_color(theme.text)
             .shrink()
             .min_w(0.0)
             .truncate();
@@ -389,27 +406,38 @@ fn tool_lead(
         lead = lead.child(
             text(range.clone())
                 .key("range")
-                .font(t.small)
-                .color(t.faint),
+                .font(theme.small)
+                .color(theme.faint),
         );
     }
     if let Some((add, del)) = diff_totals {
-        lead = lead.child(ui::diff_stat(add, del, t));
+        lead = lead.child(ui::diff_stat(add, del, theme));
     }
     if let Some(open) = disclosure {
-        lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, t));
+        lead = lead.child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
     lead
 }
 
-fn tool_header(s: &Desktop, tool: &ToolRow, expandable: bool, open: bool, t: &Theme) -> El {
-    let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
+fn tool_header(
+    desktop: &Desktop,
+    tool: &ToolRow,
+    expandable: bool,
+    open: bool,
+    theme: &Theme,
+) -> El {
+    let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
     let pres = describe_tool(&tool.record, cwd);
     let full_label = pres.label();
     let diff_totals = (tool.record.diffs().next().is_some()).then(|| {
-        tool.record.diffs().fold((0_u32, 0_u32), |(a, d), diff| {
-            (a.saturating_add(diff.added), d.saturating_add(diff.removed))
-        })
+        tool.record
+            .diffs()
+            .fold((0_u32, 0_u32), |(added, removed), diff| {
+                (
+                    added.saturating_add(diff.added),
+                    removed.saturating_add(diff.removed),
+                )
+            })
     });
     let header_key = format!("{}-row", tool.key);
     let lead = tool_lead(
@@ -418,7 +446,7 @@ fn tool_header(s: &Desktop, tool: &ToolRow, expandable: bool, open: bool, t: &Th
         &full_label,
         diff_totals,
         expandable.then_some(open),
-        t,
+        theme,
     );
 
     let mut head = row()
@@ -434,7 +462,7 @@ fn tool_header(s: &Desktop, tool: &ToolRow, expandable: bool, open: bool, t: &Th
         .child(lead)
         .child(rune::spacer());
 
-    if let Some(status_el) = tool_status_meta(tool, s.model.disclosure.tool_clock, t) {
+    if let Some(status_el) = tool_status_meta(tool, desktop.model.disclosure.tool_clock, theme) {
         head = head.child(status_el);
     }
     if let Some(clock) = tool
@@ -446,13 +474,13 @@ fn tool_header(s: &Desktop, tool: &ToolRow, expandable: bool, open: bool, t: &Th
         head = head.child(
             text(clock)
                 .key("clock")
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .group_opacity(0.0, 1.0),
         );
     }
     if expandable {
-        head = ui::disclosure(head, open, t)
+        head = ui::disclosure(head, open, theme)
             .hover(rune::Color::TRANSPARENT)
             .label(full_label)
             .on_press_tx(super::toggle_fold(
@@ -466,14 +494,14 @@ fn tool_header(s: &Desktop, tool: &ToolRow, expandable: bool, open: bool, t: &Th
         head = head
             .role("button")
             .label(format!("Preview {full_label}"))
-            .hover(t.hover_wash)
+            .hover(theme.hover_wash)
             .hover_group()
             .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_open_file_preview(preview_path.clone(), preview_lines, tx);
+            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_open_file_preview(preview_path.clone(), preview_lines, tx);
             })
-            .child(file_preview::row_preview_cue(t));
+            .child(file_preview::row_preview_cue(theme));
     }
     head
 }
@@ -487,14 +515,14 @@ pub fn icon_slot(glyph: El) -> El {
 ///
 /// Keyed by state so a spinner swaps for a failure tag instead of morphing
 /// into it, and so siblings after it keep their identity when it clears.
-pub fn tool_status_meta(tool: &ToolRow, now: i64, t: &Theme) -> Option<El> {
+pub fn tool_status_meta(tool: &ToolRow, now: i64, theme: &Theme) -> Option<El> {
     let status = match tool.status {
         ToolBadge::Running if tool.timeout_ms.is_some() => tool.timeout_ms.map(|limit| {
             let label = format!("Timeout: {}", theme::duration(limit));
             tool.record.started_at.map_or_else(
                 || {
                     icon(&ui::TIMER, ICON_SMALL)
-                        .color(t.muted)
+                        .color(theme.muted)
                         .help(label.clone())
                 },
                 |start| {
@@ -502,20 +530,20 @@ pub fn tool_status_meta(tool: &ToolRow, now: i64, t: &Theme) -> Option<El> {
                     ProgressCircle::new(theme::fraction(elapsed, limit))
                         .size(ICON_SMALL)
                         .label("Command time limit")
-                        .build(&t.kit)
+                        .build(&theme.kit)
                         .help(label.clone())
                 },
             )
         }),
-        ToolBadge::Running => Some(ui::spinner(t)),
-        ToolBadge::Pending => Some(text("Queued").font(t.micro).color(t.faint)),
-        ToolBadge::Abandoned => Some(text("Stopped").font(t.micro).color(t.faint)),
+        ToolBadge::Running => Some(ui::spinner(theme)),
+        ToolBadge::Pending => Some(text("Queued").font(theme.micro).color(theme.faint)),
+        ToolBadge::Abandoned => Some(text("Stopped").font(theme.micro).color(theme.faint)),
         ToolBadge::Failed => {
             let msg = tool
                 .exit_code
                 .filter(|&code| code != 0)
                 .map_or_else(|| "Failed".to_owned(), |code| format!("Exit {code}"));
-            Some(text(msg).font(t.micro).color(t.danger))
+            Some(text(msg).font(theme.micro).color(theme.danger))
         }
         ToolBadge::Done => None,
     };

@@ -24,8 +24,8 @@ pub const fn is_live_work_item(item: &TimelineItem, streaming: bool) -> bool {
 
 /// Renders the live Working header (`"● Working for 14s"`) as a direct row of
 /// the timeline's flat growth stack.
-pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
-    let now = s.model.disclosure.tool_clock;
+pub fn live_working_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme) -> El {
+    let now = desktop.model.disclosure.tool_clock;
     let compacting = turn.compaction == Some(viz_client::protocol::CompactionStatus::InProgress);
     let elapsed_ms = turn.elapsed_ms(now);
     let prefix = if compacting {
@@ -37,7 +37,7 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
     };
 
     let label_el = elapsed_ms.map_or_else(
-        || text(prefix).font(t.ui).color(t.muted),
+        || text(prefix).font(theme.ui).color(theme.muted),
         |ms| {
             let secs = (ms / 1_000).max(0);
             let label = format_duration(ms);
@@ -48,16 +48,16 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
             let value = secs as f64;
             row()
                 .center_y()
-                .child(text(prefix).font(t.ui).color(t.muted))
+                .child(text(prefix).font(theme.ui).color(theme.muted))
                 .child(
                     motion::RollingCount::new(
                         format!("{}-elapsed", turn.key),
                         label,
                         value,
-                        t.ui,
-                        t.muted,
+                        theme.ui,
+                        theme.muted,
                     )
-                    .build(&t.kit),
+                    .build(&theme.kit),
                 )
         },
     );
@@ -77,7 +77,7 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
             row()
                 .gap(S6)
                 .center_y()
-                .child(ui::radar(ICON_SMALL, t.accent, t))
+                .child(ui::radar(ICON_SMALL, theme.accent, theme))
                 .child(label_el),
         );
 
@@ -92,11 +92,11 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
 
 /// Renders the Completed Turn Fold (`"Worked for 22m ∨"`) header as a direct
 /// row of the timeline's flat growth stack.
-pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
-    let m = &s.model;
+pub fn completed_fold_header(desktop: &Desktop, turn: &TurnView<'_>, theme: &Theme) -> El {
+    let model = &desktop.model;
     let fold_key = turn.fold_key();
     let default_open = turn.interrupted || turn.work.failures > 0;
-    let open = m.is_fold_open(&fold_key, default_open);
+    let open = model.is_fold_open(&fold_key, default_open);
 
     let state = if turn.interrupted {
         WorkedState::Interrupted
@@ -123,7 +123,7 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
         .gap(S12)
         .center_y()
         .radius(RADIUS_SM);
-    let mut header = ui::disclosure(base, open, t)
+    let mut header = ui::disclosure(base, open, theme)
         .hover(rune::Color::TRANSPARENT)
         .label(label.clone())
         .on_press_tx(super::toggle_fold(toggle_key, default_open, Some(anchor)))
@@ -135,13 +135,13 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
                 .min_w(0.0)
                 .child(
                     text(label)
-                        .font(t.ui)
-                        .color(t.muted)
-                        .group_color(t.text)
+                        .font(theme.ui)
+                        .color(theme.muted)
+                        .group_color(theme.text)
                         .truncate()
                         .shrink(),
                 )
-                .child(ui::disclosure_chevron(open, ICON_SMALL, t)),
+                .child(ui::disclosure_chevron(open, ICON_SMALL, theme)),
         )
         .child(el().grow(1.0).min_w(0.0).a11y_hidden());
 
@@ -149,16 +149,16 @@ pub fn completed_fold_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El 
         header = header.child(
             text(format!("{} failed", turn.work.failures))
                 .key("failures")
-                .font(t.micro)
-                .color(t.danger),
+                .font(theme.micro)
+                .color(theme.danger),
         );
     }
     if let Some(clock) = clock {
         header = header.child(
             text(clock)
                 .key("clock")
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .group_opacity(0.0, 1.0),
         );
     }

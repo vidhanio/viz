@@ -169,7 +169,10 @@ impl GitState {
     pub fn branch_choice(&self, index: usize) -> Option<BranchChoice> {
         let page = self.branches.as_ref()?;
         if let Some(branch) = page.branches.get(index) {
-            let current = self.status.as_ref().and_then(|s| s.branch.as_deref());
+            let current = self
+                .status
+                .as_ref()
+                .and_then(|status| status.branch.as_deref());
             let tag = if current == Some(&branch.name) {
                 "current"
             } else if branch.checked_out_elsewhere {

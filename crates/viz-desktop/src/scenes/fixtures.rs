@@ -148,7 +148,7 @@ pub(super) fn thread_state() -> ThreadState {
 }
 
 /// Seeds two projects, the sidebar list, and the selected thread.
-pub(super) fn seed_workspace(s: &mut Desktop) {
+pub(super) fn seed_workspace(desktop: &mut Desktop) {
     let projects = [
         ("Workbench", PROJECT, true),
         ("Field notes", "/work/field-notes", false),
@@ -166,7 +166,7 @@ pub(super) fn seed_workspace(s: &mut Desktop) {
     .into_iter()
     .collect();
     connect(
-        s,
+        desktop,
         projects,
         list(),
         Some((
@@ -181,18 +181,18 @@ pub(super) fn seed_workspace(s: &mut Desktop) {
 }
 
 /// Seeds the zero-project first-launch state.
-pub(super) fn seed_empty(s: &mut Desktop) {
-    connect(s, Vec::new(), Vec::new(), None);
+pub(super) fn seed_empty(desktop: &mut Desktop) {
+    connect(desktop, Vec::new(), Vec::new(), None);
 }
 
 fn connect(
-    s: &mut Desktop,
+    desktop: &mut Desktop,
     projects: Vec<Project>,
     threads: Vec<ThreadSummary>,
     thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
 ) {
-    s.model.disclosure.tool_clock = NOW;
-    s.handle_session_event(
+    desktop.model.disclosure.tool_clock = NOW;
+    desktop.handle_session_event(
         SessionEvent::Connected {
             session: SessionId(1),
             hello: Hello {

@@ -19,57 +19,60 @@ use crate::{
 
 /// Fast pure check matching [`timeline_status`] without building any elements.
 #[must_use]
-pub fn has_timeline_status(m: &crate::state::Model) -> bool {
-    let Some(selected) = m.selection.selected() else {
+pub fn has_timeline_status(model: &crate::state::Model) -> bool {
+    let Some(selected) = model.selection.selected() else {
         return false;
     };
-    if !matches!(m.connection.status, Status::Connected { .. }) {
+    if !matches!(model.connection.status, Status::Connected { .. }) {
         return true;
     }
-    if m.summary(selected)
+    if model
+        .summary(selected)
         .is_some_and(|summary| matches!(summary.shelf, Shelf::Settled | Shelf::Archived))
     {
         return true;
     }
-    if m.thread_state()
+    if model
+        .thread_state()
         .is_some_and(|state| state.setup_failure.is_some() || state.held)
     {
         return true;
     }
-    if has_delegated_work(m, selected) {
+    if has_delegated_work(model, selected) {
         return true;
     }
-    crate::state::requests::pending(m).next().is_none()
-        && m.cache()
+    crate::state::requests::pending(model).next().is_none()
+        && model
+            .cache()
             .workspace
-            .children(selected, m.connection.environment.as_deref())
+            .children(selected, model.connection.environment.as_deref())
             .any(|thread| matches!(thread.attention, Some(Attention::Question)))
 }
 
 /// Renders the stack of active bottom-of-chat status lines for the currently
 /// selected thread, or `None` when nothing needs attention or lifecycle chrome.
-pub fn timeline_status(s: &Desktop, t: &Theme) -> Option<El> {
-    let m = &s.model;
-    let selected = m.selection.selected()?;
+pub fn timeline_status(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let model = &desktop.model;
+    let selected = model.selection.selected()?;
     let mut lines = Vec::new();
 
-    if let Some(line) = attention_line(s, selected, t) {
+    if let Some(line) = attention_line(desktop, selected, theme) {
         lines.push(line);
     }
-    if let Some(line) = setup_line(s, selected, t) {
+    if let Some(line) = setup_line(desktop, selected, theme) {
         lines.push(line);
     }
-    if let Some(line) = queue_hold_line(s, selected, t) {
+    if let Some(line) = queue_hold_line(desktop, selected, theme) {
         lines.push(line);
     }
-    if let Some(line) = work_line(s, selected, t) {
+    if let Some(line) = work_line(desktop, selected, theme) {
         lines.push(line);
     }
-    if let Some(line) = sync_line(s, t) {
+    if let Some(line) = sync_line(desktop, theme) {
         lines.push(line);
     }
-    if let Some(summary) = m.summary(selected)
-        && let Some(line) = lifecycle_line(s, summary, t)
+    if let Some(summary) = model.summary(selected)
+        && let Some(line) = lifecycle_line(desktop, summary, theme)
     {
         lines.push(line);
     }
@@ -88,15 +91,15 @@ pub fn timeline_status(s: &Desktop, t: &Theme) -> Option<El> {
     )
 }
 
-fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
-    let m = &s.model;
-    if crate::state::requests::pending(m).next().is_some() {
+fn attention_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El> {
+    let model = &desktop.model;
+    if crate::state::requests::pending(model).next().is_some() {
         return None;
     }
-    let waiting: Vec<&ThreadSummary> = m
+    let waiting: Vec<&ThreadSummary> = model
         .cache()
         .workspace
-        .children(selected, m.connection.environment.as_deref())
+        .children(selected, model.connection.environment.as_deref())
         .filter(|thread| matches!(thread.attention, Some(Attention::Question)))
         .collect();
     let first = *waiting.first()?;
@@ -115,52 +118,56 @@ fn attention_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     Some(status_line(
         "status-subagent-attention",
         Some("alert"),
-        icon_box(icon(&ui::THREAD, ICON_MD).color(t.info)),
+        icon_box(icon(&ui::THREAD, ICON_MD).color(theme.info)),
         title,
         (!description.is_empty()).then_some(description),
         vec![inline_action(
             "open-subagent-attention",
             "Open question",
             false,
-            move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_open_thread_link(target, None, tx);
+            move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_open_thread_link(target, None, tx);
             },
-            t,
+            theme,
         )],
-        t,
+        theme,
     ))
 }
 
-fn setup_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
-    let failure = s.model.thread_state()?.setup_failure.as_ref()?;
+fn setup_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El> {
+    let failure = desktop.model.thread_state()?.setup_failure.as_ref()?;
     let title = setup_failure_heading(failure.reason);
     let detail = failure.detail.trim();
     Some(status_line(
         "status-setup-failure",
         Some("alert"),
-        icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(t.danger)),
+        icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(theme.danger)),
         title.to_owned(),
         (!detail.is_empty()).then(|| detail.to_owned()),
         vec![inline_action(
             "retry-setup",
             "Retry setup",
-            !s.model.connected(),
-            move |s: &mut Desktop, tx: &mut Tx| {
-                s.spawn_rpc_toast("Could not retry setup", Some(tx), move |live| async move {
-                    live.client
-                        .request(&RetrySetup { thread: selected })
-                        .await
-                        .map(drop)
-                });
+            !desktop.model.connected(),
+            move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.spawn_rpc_toast(
+                    "Could not retry setup",
+                    Some(tx),
+                    move |live| async move {
+                        live.client
+                            .request(&RetrySetup { thread: selected })
+                            .await
+                            .map(drop)
+                    },
+                );
             },
-            t,
+            theme,
         )],
-        t,
+        theme,
     ))
 }
 
-fn queue_hold_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
-    let state = s.model.thread_state()?;
+fn queue_hold_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El> {
+    let state = desktop.model.thread_state()?;
     if !state.held {
         return None;
     }
@@ -169,15 +176,15 @@ fn queue_hold_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
     Some(status_line(
         "status-queue-held",
         Some("status"),
-        icon_box(icon(&ui::CIRCLE_STOP, ICON_MD).color(t.warning)),
+        icon_box(icon(&ui::CIRCLE_STOP, ICON_MD).color(theme.warning)),
         "Queue held after an interrupt".to_owned(),
         Some(format!("{count} {queued} waiting for release")),
         vec![inline_action(
             "release-queue",
             "Release queue",
-            !s.model.connected(),
-            move |s: &mut Desktop, tx: &mut Tx| {
-                s.spawn_rpc_toast(
+            !desktop.model.connected(),
+            move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.spawn_rpc_toast(
                     "Could not release queue",
                     Some(tx),
                     move |live| async move {
@@ -188,27 +195,28 @@ fn queue_hold_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
                     },
                 );
             },
-            t,
+            theme,
         )],
-        t,
+        theme,
     ))
 }
 
-fn has_delegated_work(m: &crate::state::Model, selected: ThreadId) -> bool {
-    m.delegated()
+fn has_delegated_work(model: &crate::state::Model, selected: ThreadId) -> bool {
+    model
+        .delegated()
         .iter()
         .any(|child| child.parent == selected && !child.status.is_settled())
 }
 
-fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
-    let m = &s.model;
-    if !has_delegated_work(m, selected) {
+fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El> {
+    let model = &desktop.model;
+    if !has_delegated_work(model, selected) {
         return None;
     }
-    let active: Vec<_> = m
+    let active: Vec<_> = model
         .cache()
         .workspace
-        .subagents(selected, m.connection.environment.as_deref())
+        .subagents(selected, model.connection.environment.as_deref())
         .into_iter()
         .filter_map(|child| {
             child
@@ -244,55 +252,55 @@ fn work_line(s: &Desktop, selected: ThreadId, t: &Theme) -> Option<El> {
                 "open-delegated-task",
                 "Open",
                 false,
-                move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_open_thread_link(child, env.clone(), tx);
+                move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_open_thread_link(child, env.clone(), tx);
                 },
-                t,
+                theme,
             ));
         }
-        if !m.busy() {
+        if !model.busy() {
             let task_id = first.id;
             actions.push(inline_action(
                 "stop-delegated-task",
                 "Stop",
-                !m.connected(),
-                move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_cancel_child(task_id, tx);
+                !model.connected(),
+                move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_cancel_child(task_id, tx);
                 },
-                t,
+                theme,
             ));
         }
     }
     Some(status_line(
         "status-background-work",
         Some("status"),
-        icon_box(ui::radar(ICON_SMALL, t.muted, t)),
+        icon_box(ui::radar(ICON_SMALL, theme.muted, theme)),
         title,
         (!description.is_empty()).then_some(description),
         actions,
-        t,
+        theme,
     ))
 }
 
-fn sync_line(s: &Desktop, t: &Theme) -> Option<El> {
-    match &s.model.connection.status {
+fn sync_line(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    match &desktop.model.connection.status {
         Status::Connected { .. } => None,
         Status::Connecting => Some(status_line(
             "status-sync",
             Some("status"),
-            icon_box(icon(&ui::REFRESH_CW, ICON_MD).color(t.muted)),
+            icon_box(icon(&ui::REFRESH_CW, ICON_MD).color(theme.muted)),
             "Connecting…".to_owned(),
             None,
             Vec::new(),
-            t,
+            theme,
         )),
         Status::Error(reason) | Status::Incompatible(reason) => {
             let detail = reason.trim();
             Some(status_line(
                 "status-sync",
                 Some("alert"),
-                icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(t.warning)),
-                if matches!(s.model.connection.status, Status::Incompatible(_)) {
+                icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(theme.warning)),
+                if matches!(desktop.model.connection.status, Status::Incompatible(_)) {
                     "Incompatible protocol"
                 } else {
                     "Offline"
@@ -300,17 +308,17 @@ fn sync_line(s: &Desktop, t: &Theme) -> Option<El> {
                 .to_owned(),
                 (!detail.is_empty()).then(|| detail.to_owned()),
                 Vec::new(),
-                t,
+                theme,
             ))
         }
     }
 }
 
-fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El> {
-    let m = &s.model;
-    let now = m.clock_ms();
+fn lifecycle_line(desktop: &Desktop, summary: &ThreadSummary, theme: &Theme) -> Option<El> {
+    let model = &desktop.model;
+    let now = model.clock_ms();
     let thread = summary.id;
-    let disabled = !m.connected();
+    let disabled = !model.connected();
 
     match summary.shelf {
         Shelf::Settled => {
@@ -323,7 +331,7 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
             Some(status_line(
                 "status-lifecycle-settled",
                 None,
-                icon_box(icon(&ui::CIRCLE_CHECK, ICON_MD).color(t.muted)),
+                icon_box(icon(&ui::CIRCLE_CHECK, ICON_MD).color(theme.muted)),
                 label,
                 None,
                 vec![triage_action(
@@ -332,15 +340,15 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
                     thread,
                     TriageAction::Reopen,
                     disabled,
-                    t,
+                    theme,
                 )],
-                t,
+                theme,
             ))
         }
         Shelf::Archived => Some(status_line(
             "status-lifecycle-archived",
             None,
-            icon_box(icon(&ui::ARCHIVE, ICON_MD).color(t.muted)),
+            icon_box(icon(&ui::ARCHIVE, ICON_MD).color(theme.muted)),
             "Archived".to_owned(),
             None,
             vec![triage_action(
@@ -349,9 +357,9 @@ fn lifecycle_line(s: &Desktop, summary: &ThreadSummary, t: &Theme) -> Option<El>
                 thread,
                 TriageAction::Unarchive,
                 disabled,
-                t,
+                theme,
             )],
-            t,
+            theme,
         )),
         Shelf::Working | Shelf::Active => None,
     }
@@ -363,16 +371,16 @@ fn triage_action(
     thread: ThreadId,
     action: TriageAction,
     disabled: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     inline_action(
         key,
         label,
         disabled,
-        move |s: &mut Desktop, tx: &mut Tx| {
-            s.sidebar_triage(thread, action.clone(), None, tx);
+        move |desktop: &mut Desktop, tx: &mut Tx| {
+            desktop.sidebar_triage(thread, action.clone(), None, tx);
         },
-        t,
+        theme,
     )
 }
 
@@ -387,7 +395,7 @@ fn status_line(
     title: String,
     description: Option<String>,
     actions: Vec<El>,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let mut summary = row()
         .grow(1.0)
@@ -396,12 +404,17 @@ fn status_line(
         .gap(S6)
         .center_y()
         .child(lead)
-        .child(text(title).font(t.small_medium).color(t.text).truncate());
+        .child(
+            text(title)
+                .font(theme.small_medium)
+                .color(theme.text)
+                .truncate(),
+        );
     if let Some(desc) = description {
         summary = summary.child(
             text(desc)
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
@@ -412,7 +425,7 @@ fn status_line(
         .w_full()
         .min_h(S20)
         .px(S6)
-        .py(crate::theme::S4)
+        .py(S4)
         .gap(S6)
         .center_y()
         .child(summary);
@@ -430,13 +443,13 @@ fn inline_action(
     label: &'static str,
     disabled: bool,
     on_press: impl Fn(&mut Desktop, &mut Tx) + 'static,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     rune_kit::Button::new(label)
         .variant(ButtonVariant::Outline)
         .control_size(Size::Micro.kit())
         .disabled(disabled)
         .on_press_tx(on_press)
-        .build(&t.kit)
+        .build(&theme.kit)
         .key(key)
 }

@@ -65,7 +65,7 @@ impl StackPos {
     }
 }
 
-pub(super) fn continue_prompt(s: &Desktop, boundary: &str, t: &Theme) -> El {
+pub(super) fn continue_prompt(desktop: &Desktop, boundary: &str, theme: &Theme) -> El {
     let user = User {
         key: format!("{boundary}-continue"),
         entry_id: None,
@@ -73,29 +73,29 @@ pub(super) fn continue_prompt(s: &Desktop, boundary: &str, t: &Theme) -> El {
         prompt: Prompt::new("Continue"),
         steered: false,
     };
-    user_row(s, &user, StackPos::Single, t)
+    user_row(desktop, &user, StackPos::Single, theme)
 }
 
 /// Renders one right-aligned fit-content user prompt bubble with full Markdown,
 /// inline `@file` and attachment rendering, long-message collapse, and hover
 /// actions.
-pub fn user_row(s: &Desktop, user: &User, pos: StackPos, t: &Theme) -> El {
-    let m = &s.model;
+pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) -> El {
+    let model = &desktop.model;
     let fold_key = format!("{}-full", user.key);
     let collapsible = should_collapse(&user.prompt.text) || user.full.is_some();
-    let expanded = !collapsible || m.is_fold_open(&fold_key, false);
+    let expanded = !collapsible || model.is_fold_open(&fold_key, false);
 
     let side_actions = matches!(pos, StackPos::First | StackPos::Middle);
-    let actions = hover_actions(s, user, t);
+    let actions = hover_actions(desktop, user, theme);
 
     let mut column = col().w_full().min_w(0.0).items_end().gap(S4);
 
     if user.steered {
-        column = column.child(steer_header(t));
+        column = column.child(steer_header(theme));
     }
 
     if !user.prompt.text.is_empty() {
-        let card = bubble(s, user, pos, collapsible, expanded, &fold_key, t);
+        let card = bubble(desktop, user, pos, collapsible, expanded, &fold_key, theme);
         // The bubble always sits under the same keyed parent so its identity
         // holds when a prompt sent after it moves the actions beside it (`pos`
         // turning `Single` into `First`); re-parenting would fade it out and
@@ -135,32 +135,36 @@ pub fn user_row(s: &Desktop, user: &User, pos: StackPos, t: &Theme) -> El {
     }
 }
 
-fn steer_header(t: &Theme) -> El {
+fn steer_header(theme: &Theme) -> El {
     row()
         .key("steer-header")
         .gap(S4)
         .px(S4)
         .center_y()
-        .child(icon(&ui::REDO2, ICON_SMALL).color(t.steer).a11y_hidden())
-        .child(text("Steer").font(t.micro_medium).color(t.muted))
+        .child(
+            icon(&ui::REDO2, ICON_SMALL)
+                .color(theme.steer)
+                .a11y_hidden(),
+        )
+        .child(text("Steer").font(theme.micro_medium).color(theme.muted))
 }
 
 fn bubble(
-    s: &Desktop,
+    desktop: &Desktop,
     user: &User,
     pos: StackPos,
     collapsible: bool,
     expanded: bool,
     fold_key: &str,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let thread = s
+    let thread = desktop
         .model
         .selection
         .selected()
         .unwrap_or(ThreadId::from_u128(0));
-    let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
-    let prepared_md = prepare_user_markdown(s, user, thread, cwd);
+    let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
+    let prepared_md = prepare_user_markdown(desktop, user, thread, cwd);
     let corners = pos.corners();
     let mut card = col()
         .key(&user.key)
@@ -171,13 +175,13 @@ fn bubble(
         .padding(CARD_INSET)
         .gap(S8)
         .corners(corners)
-        .fill(t.mine);
-    if !t.kit.dark {
-        card = card.border(HAIRLINE, t.hairline);
+        .fill(theme.mine);
+    if !theme.kit.dark {
+        card = card.border(HAIRLINE, theme.hairline);
     }
 
     if !prepared_md.is_empty() {
-        let body = user_markdown_body(s, user, thread, cwd, &prepared_md, t);
+        let body = user_markdown_body(desktop, user, thread, cwd, &prepared_md, theme);
 
         if collapsible && !expanded {
             let clipped = col()
@@ -209,16 +213,16 @@ fn bubble(
                 rune_kit::Button::new(label)
                     .variant(rune_kit::ButtonVariant::GhostMuted)
                     .control_size(Size::Micro.kit())
-                    .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
+                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
                         if let Some(entry) = preview_entry {
-                            s.timeline_open_entry_preview(
+                            desktop.timeline_open_entry_preview(
                                 anchor_key.clone(),
                                 entry,
                                 "Prompt".into(),
                                 tx,
                             );
                         } else {
-                            s.timeline_toggle_fold(
+                            desktop.timeline_toggle_fold(
                                 &toggle_key,
                                 false,
                                 Some(anchor_key.clone()),
@@ -226,7 +230,7 @@ fn bubble(
                             );
                         }
                     })
-                    .build(&t.kit)
+                    .build(&theme.kit)
                     .key("toggle-full"),
             ),
         );
@@ -236,17 +240,17 @@ fn bubble(
 }
 
 fn user_markdown_body(
-    s: &Desktop,
+    desktop: &Desktop,
     user: &User,
     thread: ThreadId,
     cwd: Option<&str>,
     source: &str,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let mut image_map: HashMap<String, Image> = HashMap::new();
     for att in user.prompt.attachments() {
         if att.mime.starts_with("image/")
-            && let Some(img) = s.thread_attachment_image(thread, &att.id)
+            && let Some(img) = desktop.thread_attachment_image(thread, &att.id)
             && img.is_ready()
             && img.error().is_none()
         {
@@ -261,77 +265,85 @@ fn user_markdown_body(
         }
     }
 
-    let border = t.hairline;
-    let prepared = timeline_md::prepare_entity_markdown(source, &s.model);
+    let border = theme.hairline;
+    let prepared = timeline_md::prepare_entity_markdown(source, &desktop.model);
     let mut md = timeline_md::with_entity_pills(
         Markdown::new(prepared.text.into_owned())
-            .style(user_markdown_style(t))
+            .style(user_markdown_style(theme))
             .selectable(true)
             .copy_source(true)
             .scroll_wide(true),
         prepared.tooltips,
         cwd,
-        t,
+        theme,
     );
 
     if !image_map.is_empty() {
         md = md
             .images(move |src| image_map.get(src).cloned())
             .image_frame(move |el, frame| {
-                let cap_w = frame.image.size().map_or(INLINE_IMAGE_MAX_W, |[w, h]| {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "image dimensions fit comfortably in f32 layout bounds"
-                    )]
-                    let (wf, hf) = (w as f32, (h.max(1)) as f32);
-                    let aspect = wf / hf;
-                    wf.min(INLINE_IMAGE_MAX_W).min(INLINE_IMAGE_MAX_H * aspect)
-                });
+                let cap_w = frame
+                    .image
+                    .size()
+                    .map_or(INLINE_IMAGE_MAX_W, |[width, height]| {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "image dimensions fit comfortably in f32 layout bounds"
+                        )]
+                        let (wf, hf) = (width as f32, (height.max(1)) as f32);
+                        let aspect = wf / hf;
+                        wf.min(INLINE_IMAGE_MAX_W).min(INLINE_IMAGE_MAX_H * aspect)
+                    });
                 let open_src = frame.src.to_owned();
                 el.max_w(cap_w)
                     .radius(RADIUS_CONTROL)
                     .clip_rounded(RADIUS_CONTROL)
                     .border(HAIRLINE, border)
-                    .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                        s.timeline_open_url(&open_src, tx);
+                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                        desktop.timeline_open_url(&open_src, tx);
                     })
             });
     }
 
-    md.build(&t.kit).key("text").min_w(0.0)
+    md.build(&theme.kit).key("text").min_w(0.0)
 }
 
-fn user_markdown_style(t: &Theme) -> MarkdownStyle {
+fn user_markdown_style(theme: &Theme) -> MarkdownStyle {
     let table_font = TextStyle {
         size: 13.0,
         line_height: 20.0,
-        ..t.body
+        ..theme.body
     };
-    let code_bg = if t.kit.dark {
-        t.canvas.alpha(0.55)
+    let code_bg = if theme.kit.dark {
+        theme.canvas.alpha(0.55)
     } else {
-        t.text.alpha(0.06)
+        theme.text.alpha(0.06)
     };
-    let code_border = if t.kit.dark {
-        t.hairline
+    let code_border = if theme.kit.dark {
+        theme.hairline
     } else {
-        t.border_control
+        theme.border_control
     };
-    let style = t
+    let style = theme
         .markdown()
-        .body_font(t.body)
-        .text(t.text)
+        .body_font(theme.body)
+        .text(theme.text)
         .inline_code_bg(code_bg)
         .inline_code_pad(4.0)
         .code_block(code_bg, code_border)
         .code_block_padding(S12, 8.0)
         .code_margin(6.0, 8.0)
         .text_width(2.0_f32.mul_add(-CARD_INSET, BUBBLE_MAX_W));
-    timeline_md::with_table_style(style, table_font, (10.0, 6.0), (6.0, 8.0), false, t)
+    timeline_md::with_table_style(style, table_font, (10.0, 6.0), (6.0, 8.0), false, theme)
 }
 
 /// Resolves canonical prompt anchors to timeline links and images.
-fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option<&str>) -> String {
+fn prepare_user_markdown(
+    desktop: &Desktop,
+    user: &User,
+    thread: ThreadId,
+    cwd: Option<&str>,
+) -> String {
     let mut md = String::new();
     let mut end = 0;
     for anchor in user.prompt.anchors() {
@@ -363,7 +375,8 @@ fn prepare_user_markdown(s: &Desktop, user: &User, thread: ThreadId, cwd: Option
             ),
             PromptRef::Attachment { id, mime, .. } => {
                 image = mime.starts_with("image/")
-                    && s.thread_attachment_image(thread, id)
+                    && desktop
+                        .thread_attachment_image(thread, id)
                         .is_some_and(|img| img.is_ready() && img.error().is_none());
                 Some(
                     VizUri::Attachment {
@@ -407,12 +420,12 @@ fn context_file_url(path: &str, cwd: Option<&str>) -> String {
     .to_string()
 }
 
-fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {
+fn hover_actions(desktop: &Desktop, user: &User, theme: &Theme) -> Option<El> {
     if user.prompt.text.is_empty() && user.entry_id.is_none() {
         return None;
     }
     let copy_key = format!("copy-{}", user.key);
-    let copied = s.model.timeline.copied_key.as_deref() == Some(copy_key.as_str());
+    let copied = desktop.model.timeline.copied_key.as_deref() == Some(copy_key.as_str());
 
     let actions = row()
         .key(format!("{}-actions", user.key))
@@ -422,20 +435,20 @@ fn hover_actions(s: &Desktop, user: &User, t: &Theme) -> Option<El> {
         .center_y()
         .group_opacity(0.0, 1.0);
 
-    Some(actions.children(copy_action(user, copied, t)))
+    Some(actions.children(copy_action(user, copied, theme)))
 }
 
-fn copy_action(user: &User, copied: bool, t: &Theme) -> Option<El> {
+fn copy_action(user: &User, copied: bool, theme: &Theme) -> Option<El> {
     if let Some(entry) = user.entry_id.filter(|_| user.full.is_some()) {
         let key = user.key.clone();
         return Some(copy_morph_button(
             "copy-user",
             "Copy message",
             copied,
-            move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_copy_prompt(key.clone(), entry, tx);
+            move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_copy_prompt(key.clone(), entry, tx);
             },
-            t,
+            theme,
         ));
     }
     if user.prompt.text.is_empty() {
@@ -447,10 +460,10 @@ fn copy_action(user: &User, copied: bool, t: &Theme) -> Option<El> {
         "copy-user",
         "Copy message",
         copied,
-        move |s: &mut Desktop, tx: &mut Tx| {
-            s.timeline_copy_with_feedback(copy_id.clone(), text_copy.clone(), tx);
+        move |desktop: &mut Desktop, tx: &mut Tx| {
+            desktop.timeline_copy_with_feedback(copy_id.clone(), text_copy.clone(), tx);
         },
-        t,
+        theme,
     );
     Some(copy_btn)
 }
@@ -461,10 +474,10 @@ pub fn copy_morph_button(
     label: &'static str,
     copied: bool,
     on_press: impl Fn(&mut Desktop, &mut Tx) + 'static,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let glyph = if copied { &ui::CHECK } else { &ui::COPY };
-    let color = if copied { t.success } else { t.muted };
+    let color = if copied { theme.success } else { theme.muted };
     let state_key = if copied { "done" } else { "copy" };
     let side = Size::Small.height();
     row()
@@ -475,10 +488,10 @@ pub fn copy_morph_button(
         .size(side, side)
         .center()
         .radius(Size::Small.radius())
-        .hover(t.hover_wash)
-        .press(t.pressed_wash)
+        .hover(theme.hover_wash)
+        .press(theme.pressed_wash)
         .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .press_scale(motion::PRESS_SCALE)
         .on_press_tx(on_press)
         .child({

@@ -12,34 +12,34 @@ use crate::{
 /// Handles `Up`/`Down`, `Left`/`Right` (for `^` thinking chips),
 /// `Ctrl+P`/`Ctrl+N`, `Enter`/`Tab`, and `Escape` while a completion panel is
 /// open.
-pub(super) fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.widgets.draft.preedit().is_some()
-        || s.model.composer.completion.dismissed
+pub(super) fn on_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if desktop.widgets.draft.preedit().is_some()
+        || desktop.model.composer.completion.dismissed
         || ev.mods.cmd
         || ev.mods.alt
         || ev.mods.shift
     {
         return false;
     }
-    let cursor = s.draft_cursor();
+    let cursor = desktop.draft_cursor();
     let Some(token) = completion_token_at(
-        &s.widgets.draft.text,
+        &desktop.widgets.draft.text,
         &cursor,
-        &s.widgets.draft_outline.pills,
+        &desktop.widgets.draft_outline.pills,
     )
-    .filter(|token| s.model.composer.completion.matches(token)) else {
+    .filter(|token| desktop.model.composer.completion.matches(token)) else {
         return false;
     };
     let (count, has_thinking) = if token.kind == CompletionKind::Model {
-        let list = matching_models(&s.model, &token.query);
+        let list = matching_models(&desktop.model, &token.query);
         let count = list.len();
         let has_thinking = count > 0
             && list
-                .get(s.model.composer.completion.highlighted.min(count - 1))
+                .get(desktop.model.composer.completion.highlighted.min(count - 1))
                 .is_some_and(|entry| !entry.thinking_levels.is_empty());
         (count, has_thinking)
     } else {
-        (completion_count(&s.model, &token), false)
+        (completion_count(&desktop.model, &token), false)
     };
     let key = if ev.mods.ctrl {
         (count > 0).then(|| ui::ctrl_nav_key(&ev.key)).flatten()
@@ -58,6 +58,6 @@ pub(super) fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(key) = key else {
         return false;
     };
-    s.composer_completion_key(key, &cursor, tx);
+    desktop.composer_completion_key(key, &cursor, tx);
     true
 }

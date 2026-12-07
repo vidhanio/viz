@@ -30,24 +30,24 @@ const USAGE_DANGER_FRACTION: f32 = 0.90;
 
 /// Renders the trailing inspector pane whenever a thread is selected so
 /// `SplitView::inspector` can animate open/close and resize smoothly.
-pub fn pane(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
-    let id = s.model.selection.selected()?;
+pub fn pane(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
+    let id = desktop.model.selection.selected()?;
     let sections = [
-        changes::section(s, t),
-        plan(s, t),
-        subagents::section(s, id, t, layer),
-        usage(s, t),
-        workspace(s, t),
+        changes::section(desktop, theme),
+        plan(desktop, theme),
+        subagents::section(desktop, id, theme, layer),
+        usage(desktop, theme),
+        workspace(desktop, theme),
     ];
     let mut body = col().w_full().pb(S12);
     for (index, item) in sections.into_iter().flatten().enumerate() {
         if index > 0 {
-            body = body.child(ui::rule(t).key(format!("inspector-rule-{index}")));
+            body = body.child(ui::rule(theme).key(format!("inspector-rule-{index}")));
         }
         body = body.child(item);
     }
 
-    let scroll = ui::scroll_viewport("inspector-scroll", ScrollMode::Top, body, t);
+    let scroll = ui::scroll_viewport("inspector-scroll", ScrollMode::Top, body, theme);
 
     Some(
         col()
@@ -55,13 +55,13 @@ pub fn pane(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
             .w_full()
             .h_full()
             .min_h(0.0)
-            .child(header(t))
-            .child(ui::rule(t).key("inspector-header-rule"))
+            .child(header(theme))
+            .child(ui::rule(theme).key("inspector-header-rule"))
             .child(scroll),
     )
 }
 
-fn header(t: &Theme) -> El {
+fn header(theme: &Theme) -> El {
     row()
         .key("inspector-header")
         .w_full()
@@ -72,8 +72,8 @@ fn header(t: &Theme) -> El {
         .window_drag()
         .child(
             text("Inspector")
-                .font(t.ui_medium)
-                .color(t.text_strong)
+                .font(theme.ui_medium)
+                .color(theme.text_strong)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -85,8 +85,8 @@ fn header(t: &Theme) -> El {
                 .shortcut(Bind::Inspector.label())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(|s: &mut Desktop, tx| s.inspector_toggle_pane(tx))
-                .build(&t.kit)
+                .on_press_tx(|desktop: &mut Desktop, tx| desktop.inspector_toggle_pane(tx))
+                .build(&theme.kit)
                 .key("inspector-close")
                 .no_window_drag(),
         )
@@ -95,15 +95,15 @@ fn header(t: &Theme) -> El {
 /// Collapsible inspector section with a disclosure header, optional trailing
 /// metadata/actions, and body children when open.
 fn collapsible_section(
-    s: &Desktop,
+    desktop: &Desktop,
     fold_key: &str,
     label: &str,
     default_open: bool,
     trailing: Option<El>,
     body: impl IntoIterator<Item = El>,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let open = s.model.is_fold_open(fold_key, default_open);
+    let open = desktop.model.is_fold_open(fold_key, default_open);
     let toggle_key = fold_key.to_owned();
     let header_trigger = ui::disclosure(
         row()
@@ -117,18 +117,18 @@ fn collapsible_section(
             .shrink()
             .min_w(0.0),
         open,
-        t,
+        theme,
     )
     .label(format!("{label} section"))
-    .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-        s.timeline_toggle_fold(&toggle_key, default_open, None, Some(tx));
+    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+        desktop.timeline_toggle_fold(&toggle_key, default_open, None, Some(tx));
     })
-    .child(ui::disclosure_chevron(open, ICON_SMALL, t))
+    .child(ui::disclosure_chevron(open, ICON_SMALL, theme))
     .child(
         text(label)
-            .font(t.small_medium)
-            .color(t.muted)
-            .group_color(t.text)
+            .font(theme.small_medium)
+            .color(theme.muted)
+            .group_color(theme.text)
             .truncate()
             .shrink()
             .min_w(0.0),
@@ -156,8 +156,8 @@ fn collapsible_section(
     root
 }
 
-fn plan(s: &Desktop, t: &Theme) -> Option<El> {
-    let transcript = s.model.transcript()?;
+fn plan(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let transcript = desktop.model.transcript()?;
     let steps = transcript
         .displayed_history()
         .iter()
@@ -176,9 +176,13 @@ fn plan(s: &Desktop, t: &Theme) -> Option<El> {
         .filter(|step| step.status == PlanStatus::Completed)
         .count();
     let total = steps.len();
-    let count_color = if done == total { t.success } else { t.muted };
+    let count_color = if done == total {
+        theme.success
+    } else {
+        theme.muted
+    };
     let trailing = text(format!("{done}/{total}"))
-        .font(t.mono_micro)
+        .font(theme.mono_micro)
         .color(count_color)
         .pr(S4);
 
@@ -190,11 +194,15 @@ fn plan(s: &Desktop, t: &Theme) -> Option<El> {
         .gap(S6)
         .children(steps.iter().enumerate().map(|(index, step)| {
             let (mark, ink) = match step.status {
-                PlanStatus::Completed => {
-                    (icon(&ui::CIRCLE_CHECK, ICON_MD).color(t.success), t.muted)
-                }
-                PlanStatus::InProgress => (ui::spinner(t), t.text),
-                PlanStatus::Pending => (icon(&ui::CIRCLE_DASHED, ICON_MD).color(t.faint), t.text),
+                PlanStatus::Completed => (
+                    icon(&ui::CIRCLE_CHECK, ICON_MD).color(theme.success),
+                    theme.muted,
+                ),
+                PlanStatus::InProgress => (ui::spinner(theme), theme.text),
+                PlanStatus::Pending => (
+                    icon(&ui::CIRCLE_DASHED, ICON_MD).color(theme.faint),
+                    theme.text,
+                ),
             };
             let mut item = row()
                 .key(format!("inspector-plan-step-{index}"))
@@ -202,10 +210,10 @@ fn plan(s: &Desktop, t: &Theme) -> Option<El> {
                 .w_full()
                 .gap(S6)
                 .items_start()
-                .child(ui::lead(mark, t.small.line_height))
+                .child(ui::lead(mark, theme.small.line_height))
                 .child(
                     text(&step.content)
-                        .font(t.small)
+                        .font(theme.small)
                         .color(ink)
                         .wrap()
                         .grow(1.0)
@@ -213,35 +221,40 @@ fn plan(s: &Desktop, t: &Theme) -> Option<El> {
                         .min_w(0.0),
                 );
             if step.priority == PlanPriority::High && step.status != PlanStatus::Completed {
-                item = item.child(text("High").font(t.mono_micro).color(t.warning).pt(S2));
+                item = item.child(
+                    text("High")
+                        .font(theme.mono_micro)
+                        .color(theme.warning)
+                        .pt(S2),
+                );
             }
             item
         }));
 
     Some(collapsible_section(
-        s,
+        desktop,
         "inspector-plan",
         "Plan",
         true,
         Some(trailing),
         [rows],
-        t,
+        theme,
     ))
 }
 
-fn usage(s: &Desktop, t: &Theme) -> Option<El> {
-    let usage = s.model.thread_state()?.usage.as_ref()?;
+fn usage(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let usage = desktop.model.thread_state()?.usage.as_ref()?;
     if usage.size == 0 {
         return None;
     }
     let frac = crate::theme::fraction(usage.used, usage.size).clamp(0.0, 1.0);
     let pct = (frac * 100.0).round();
     let (fill_color, pct_color) = if frac >= USAGE_DANGER_FRACTION {
-        (t.danger, t.danger)
+        (theme.danger, theme.danger)
     } else if frac >= USAGE_WARN_FRACTION {
-        (t.warning, t.warning)
+        (theme.warning, theme.warning)
     } else {
-        (t.accent, t.muted)
+        (theme.accent, theme.muted)
     };
     let label = format!(
         "{} / {} tokens",
@@ -256,8 +269,8 @@ fn usage(s: &Desktop, t: &Theme) -> Option<El> {
         .w_full()
         .h(S6)
         .radius(RADIUS_PILL)
-        .fill(t.surface_recessed)
-        .border(HAIRLINE, t.hairline)
+        .fill(theme.surface_recessed)
+        .border(HAIRLINE, theme.hairline)
         .clip_rounded(RADIUS_PILL)
         .child(
             el().key("inspector-usage-fill")
@@ -276,35 +289,40 @@ fn usage(s: &Desktop, t: &Theme) -> Option<El> {
         .gap(S6)
         .child(
             text(label)
-                .font(t.mono_micro)
-                .color(t.text_secondary)
+                .font(theme.mono_micro)
+                .color(theme.text_secondary)
                 .truncate(),
         )
         .child(track);
 
     Some(collapsible_section(
-        s,
+        desktop,
         "inspector-usage",
         "Context Window",
         true,
-        Some(text(pct_label).font(t.mono_micro).color(pct_color).pr(S4)),
+        Some(
+            text(pct_label)
+                .font(theme.mono_micro)
+                .color(pct_color)
+                .pr(S4),
+        ),
         [body],
-        t,
+        theme,
     ))
 }
 
-fn workspace(s: &Desktop, t: &Theme) -> Option<El> {
-    let state = s.model.thread_state()?;
+fn workspace(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let state = desktop.model.thread_state()?;
     let path = state.cwd.clone();
     let copy_path = path.clone();
-    let copied = s.model.timeline.copied_key.as_deref() == Some(COPY_CWD_KEY);
+    let copied = desktop.model.timeline.copied_key.as_deref() == Some(COPY_CWD_KEY);
     let copy_glyph = if copied { &ui::CHECK } else { &ui::COPY };
-    let copy_color = if copied { t.success } else { t.muted };
+    let copy_color = if copied { theme.success } else { theme.muted };
 
     let title = if state.worktree.is_some() {
-        format!("{} · Worktree", s.model.active_env_key())
+        format!("{} · Worktree", desktop.model.active_env_key())
     } else {
-        s.model.active_env_key().to_owned()
+        desktop.model.active_env_key().to_owned()
     };
 
     let copy_row = ui::list_row("workspace-path", title)
@@ -315,31 +333,31 @@ fn workspace(s: &Desktop, t: &Theme) -> Option<El> {
             &ui::FOLDER
         })
         .trailing(ui::lead(icon(copy_glyph, ICON_MD).color(copy_color), 18.0))
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.timeline_copy_with_feedback(COPY_CWD_KEY.into(), copy_path.clone(), tx);
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.timeline_copy_with_feedback(COPY_CWD_KEY.into(), copy_path.clone(), tx);
         })
-        .build(t);
+        .build(theme);
 
-    let trailing = s.model.connection.live.local_host.then(|| {
+    let trailing = desktop.model.connection.live.local_host.then(|| {
         let open_path = path.clone();
         rune_kit::IconButton::new(&ui::EXTERNAL_LINK)
             .help("Open folder")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |s: &mut Desktop, tx| {
-                s.inspector_open_local_dir(open_path.clone(), tx);
+            .on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.inspector_open_local_dir(open_path.clone(), tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("inspector-open-folder")
     });
 
     Some(collapsible_section(
-        s,
+        desktop,
         "inspector-workspace",
         "Workspace",
         true,
         trailing,
         [copy_row],
-        t,
+        theme,
     ))
 }

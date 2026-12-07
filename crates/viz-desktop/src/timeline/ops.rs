@@ -272,12 +272,7 @@ impl Desktop {
         }
         let Some(mut page) = page else {
             self.finish_history_request(thread);
-            self.show_toast(
-                tx,
-                "Couldn’t load message history",
-                None,
-                crate::ui::Tone::Danger,
-            );
+            self.show_toast(tx, "Couldn’t load message history", None, Tone::Danger);
             return;
         };
         {
@@ -326,12 +321,7 @@ impl Desktop {
                     self.end_history_recall();
                     self.reveal_message_direct(thread, target, Some(tx));
                 } else {
-                    self.show_toast(
-                        tx,
-                        "Message is no longer available",
-                        None,
-                        crate::ui::Tone::Warning,
-                    );
+                    self.show_toast(tx, "Message is no longer available", None, Tone::Warning);
                 }
             }
             EntryAnchor::After { .. } => {
@@ -533,17 +523,12 @@ impl Desktop {
             move || crate::platform::open_local_file(&path),
             move |desktop, tx, res| {
                 if let Err(detail) = res {
-                    desktop.show_toast(
-                        tx,
-                        "Couldn’t open file",
-                        Some(detail),
-                        crate::ui::Tone::Warning,
-                    );
+                    desktop.show_toast(tx, "Couldn’t open file", Some(detail), Tone::Warning);
                 }
             },
         );
         if !spawned {
-            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
+            self.show_toast(tx, "Offline", None, Tone::Warning);
         }
     }
 
@@ -558,17 +543,12 @@ impl Desktop {
             move |live| async move { save_file(&live.client, root, &path).await },
             move |desktop, tx, res| {
                 if let Err(detail) = res {
-                    desktop.show_toast(
-                        tx,
-                        "Couldn’t download file",
-                        Some(detail),
-                        crate::ui::Tone::Warning,
-                    );
+                    desktop.show_toast(tx, "Couldn’t download file", Some(detail), Tone::Warning);
                 }
             },
         );
         if !sent {
-            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
+            self.show_toast(tx, "Offline", None, Tone::Warning);
         }
     }
 
@@ -737,7 +717,7 @@ impl Desktop {
                         tx,
                         "Historical subagent is unavailable",
                         Some(task.short()),
-                        crate::ui::Tone::Neutral,
+                        Tone::Neutral,
                     );
                 }
             }
@@ -751,7 +731,7 @@ impl Desktop {
                         tx,
                         "Open a thread to jump to this entry",
                         Some(entry.short()),
-                        crate::ui::Tone::Neutral,
+                        Tone::Neutral,
                     );
                 }
             }
@@ -773,8 +753,8 @@ impl Desktop {
                 thinking,
             } => {
                 let detail = match (harness, thinking) {
-                    (Some(h), Some(level)) => format!("{h} · {model_value} · {level}"),
-                    (Some(h), None) => format!("{h} · {model_value}"),
+                    (Some(harness), Some(level)) => format!("{harness} · {model_value} · {level}"),
+                    (Some(harness), None) => format!("{harness} · {model_value}"),
                     (None, Some(level)) => format!("{model_value} · {level}"),
                     (None, None) => model_value,
                 };
@@ -812,7 +792,7 @@ impl Desktop {
                     tx,
                     "Subagent has not started",
                     Some(thread.short()),
-                    crate::ui::Tone::Neutral,
+                    Tone::Neutral,
                 );
             }
             None => self.select_thread(thread, Some(tx)),
@@ -835,7 +815,7 @@ impl Desktop {
                 tx,
                 "Project not found in this environment",
                 Some(project.short()),
-                crate::ui::Tone::Warning,
+                Tone::Warning,
             );
         }
     }
@@ -918,7 +898,7 @@ impl Desktop {
                         .widgets
                         .file_preview
                         .as_mut()
-                        .filter(|p| p.request == request)
+                        .filter(|pending| pending.request == request)
                     {
                         preview.body = entry_preview_text(&loaded).map_or_else(
                             || {
@@ -954,16 +934,11 @@ impl Desktop {
                         .widgets
                         .file_preview
                         .as_mut()
-                        .filter(|p| p.request == request)
+                        .filter(|pending| pending.request == request)
                 {
                     preview.body = FilePreviewBody::Error(error);
                 } else {
-                    self.show_toast(
-                        tx,
-                        "Couldn’t load full entry",
-                        Some(error),
-                        crate::ui::Tone::Danger,
-                    );
+                    self.show_toast(tx, "Couldn’t load full entry", Some(error), Tone::Danger);
                 }
             }
         }
@@ -1329,9 +1304,9 @@ fn resolve_preview_file(model: &Model, path: &str) -> Result<(String, PreviewFil
     ))
 }
 
-fn active_preview_file(s: &Desktop, request: Ticket) -> Option<&FilePreview> {
-    let model = &s.model;
-    s.widgets.file_preview.as_ref().filter(|preview| {
+fn active_preview_file(desktop: &Desktop, request: Ticket) -> Option<&FilePreview> {
+    let model = &desktop.model;
+    desktop.widgets.file_preview.as_ref().filter(|preview| {
         model.connected()
             && preview.request == request
             && preview
@@ -1345,7 +1320,10 @@ fn lookup_attachment_meta(model: &Model, thread: ThreadId, id: &str) -> (String,
     if let Some(open) = model.cache().open_thread(thread) {
         for item in &open.transcript.items {
             if let TimelineItem::User(user) = item
-                && let Some(att) = user.prompt.attachments().find(|a| a.id == id)
+                && let Some(att) = user
+                    .prompt
+                    .attachments()
+                    .find(|attachment| attachment.id == id)
             {
                 return (att.name, att.mime);
             }

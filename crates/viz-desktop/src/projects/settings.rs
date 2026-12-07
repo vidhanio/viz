@@ -49,7 +49,7 @@ fn icon(project: &str, icon: ProjectIcon) -> Action {
 
 pub(super) fn options(project: &Project) -> Vec<OptionRow> {
     let id = &project.path;
-    let s = &project.settings;
+    let settings = &project.settings;
     let mut rows = vec![
         OptionRow::new(
             "Display name",
@@ -62,10 +62,10 @@ pub(super) fn options(project: &Project) -> Vec<OptionRow> {
             .section("General"),
     ];
     for (field, value) in [
-        (Field::Harness, s.default_harness.as_deref()),
-        (Field::Model, s.default_model.as_deref()),
-        (Field::Base, s.base_branch.as_deref()),
-        (Field::Prefix, s.branch_prefix.as_deref()),
+        (Field::Harness, settings.default_harness.as_deref()),
+        (Field::Model, settings.default_model.as_deref()),
+        (Field::Base, settings.base_branch.as_deref()),
+        (Field::Prefix, settings.branch_prefix.as_deref()),
     ] {
         rows.push(
             OptionRow::new(
@@ -77,10 +77,10 @@ pub(super) fn options(project: &Project) -> Vec<OptionRow> {
             .detail(value.unwrap_or("Inherited")),
         );
     }
-    let options = if s.default_options.is_empty() {
+    let options = if settings.default_options.is_empty() {
         String::new()
     } else {
-        serde_json::to_string(&s.default_options).unwrap_or_default()
+        serde_json::to_string(&settings.default_options).unwrap_or_default()
     };
     rows.push(
         OptionRow::new(
@@ -89,7 +89,7 @@ pub(super) fn options(project: &Project) -> Vec<OptionRow> {
             edit(id, Field::Options, options),
         )
         .section("Model & Harness")
-        .detail(format!("{} overrides", s.default_options.len())),
+        .detail(format!("{} overrides", settings.default_options.len())),
     );
     checkout_options(project, &mut rows);
     lifecycle_options(project, &mut rows);
@@ -98,7 +98,7 @@ pub(super) fn options(project: &Project) -> Vec<OptionRow> {
 
 fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
     let id = &project.path;
-    let s = &project.settings;
+    let settings = &project.settings;
     for (label, mode) in [
         ("Local checkout", DefaultCheckout::Local),
         ("New worktree", DefaultCheckout::NewWorktree),
@@ -116,7 +116,7 @@ fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
                 ),
             )
             .section("Checkout & Directories")
-            .badges(if s.default_checkout == mode {
+            .badges(if settings.default_checkout == mode {
                 vec!["Default"]
             } else {
                 Vec::new()
@@ -132,7 +132,7 @@ fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
         )
         .section("Checkout & Directories"),
     );
-    for path in &s.additional_directories {
+    for path in &settings.additional_directories {
         rows.push(
             OptionRow::new(
                 "Remove additional directory",
@@ -153,10 +153,10 @@ fn checkout_options(project: &Project, rows: &mut Vec<OptionRow>) {
 
 fn lifecycle_options(project: &Project, rows: &mut Vec<OptionRow>) {
     let id = &project.path;
-    let s = &project.settings;
+    let settings = &project.settings;
     rows.extend([
         OptionRow::new(
-            if s.archived {
+            if settings.archived {
                 "Unarchive project"
             } else {
                 "Archive project"
@@ -165,7 +165,7 @@ fn lifecycle_options(project: &Project, rows: &mut Vec<OptionRow>) {
             save(
                 id,
                 Patch {
-                    archived: Some(!s.archived),
+                    archived: Some(!settings.archived),
                     ..Patch::default()
                 },
             ),
@@ -233,8 +233,8 @@ pub(super) fn colors(project: &str, glyph: &str) -> Vec<OptionRow> {
     .collect()
 }
 
-pub(super) fn preview(project: &Project, t: &Theme) -> El {
-    let icon = ui::project_mark(Some(project), S24, t);
+pub(super) fn preview(project: &Project, theme: &Theme) -> El {
+    let icon = ui::project_mark(Some(project), S24, theme);
     row()
         .center_y()
         .gap(S8)
@@ -245,14 +245,14 @@ pub(super) fn preview(project: &Project, t: &Theme) -> El {
                 .min_w(0.0)
                 .child(
                     text(&project.name)
-                        .font(t.ui_medium)
-                        .color(t.text)
+                        .font(theme.ui_medium)
+                        .color(theme.text)
                         .truncate(),
                 )
                 .child(
                     text(&project.path)
-                        .font(t.mono_small)
-                        .color(t.muted)
+                        .font(theme.mono_small)
+                        .color(theme.muted)
                         .truncate(),
                 ),
         )

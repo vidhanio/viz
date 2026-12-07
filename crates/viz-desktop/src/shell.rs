@@ -37,7 +37,13 @@ pub struct ShellSlots {
 
 /// Composes `slots` into the root window element with pane motion, titlebar
 /// insets, drag guards, resize accent hairlines, and floating toasts.
-pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool, t: &Theme) -> El {
+pub fn build(
+    desktop: &Desktop,
+    slots: ShellSlots,
+    titlebar_inset: f32,
+    reduced: bool,
+    theme: &Theme,
+) -> El {
     let ShellSlots {
         sidebar,
         toolbar,
@@ -51,7 +57,10 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
             .h_full()
             .min_h(0.0)
             .mt(crate::header::CHAT_HEADER_HEIGHT - TOOLBAR_HEIGHT)
-            .children((!crate::home::is_active(&s.model)).then(|| ui::rule(t).key("header-rule")))
+            .children(
+                (!crate::home::is_active(&desktop.model))
+                    .then(|| ui::rule(theme).key("header-rule")),
+            )
             .child(main.grow(1.0)),
     );
     let mut sidebar = sidebar.child(
@@ -64,19 +73,19 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
             )
             .h(TOOLBAR_HEIGHT),
     );
-    if s.widgets.sidebar_pane.is_resizing() {
+    if desktop.widgets.sidebar_pane.is_resizing() {
         sidebar = sidebar.child(
             el().key("sidebar-resize-accent")
                 .pin(None, Some(-TOOLBAR_HEIGHT), Some(-SIDEBAR_PAD), Some(0.0))
                 .w(HAIRLINE)
-                .fill(t.accent)
+                .fill(theme.accent)
                 .a11y_hidden(),
         );
     }
     let mut split = SplitView::new(main)
         .sidebar(
-            &s.widgets.sidebar_pane,
-            |s: &mut Desktop| &mut s.widgets.sidebar_pane,
+            &desktop.widgets.sidebar_pane,
+            |desktop: &mut Desktop| &mut desktop.widgets.sidebar_pane,
             sidebar,
         )
         .toolbar(toolbar)
@@ -90,7 +99,7 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
                 .edge(S12)
                 .gap(S8)
                 .shortcut(&SIDEBAR_CHORD)
-                .unread(s.model.has_unread()),
+                .unread(desktop.model.has_unread()),
         )
         .sidebar_peek(
             SidebarPeek::new()
@@ -101,52 +110,52 @@ pub fn build(s: &Desktop, slots: ShellSlots, titlebar_inset: f32, reduced: bool,
         .pane_motion(motion::pane_motion())
         .reduced_motion(reduced);
     if let Some(mut inspector) = inspector {
-        if s.widgets.inspector_pane.is_resizing() {
+        if desktop.widgets.inspector_pane.is_resizing() {
             inspector = inspector.child(
                 el().key("inspector-resize-accent")
                     .pin(Some(0.0), Some(0.0), None, Some(0.0))
                     .w(HAIRLINE)
-                    .fill(t.accent)
+                    .fill(theme.accent)
                     .a11y_hidden(),
             );
         }
         split = split.inspector(
-            &s.widgets.inspector_pane,
-            |s: &mut Desktop| &mut s.widgets.inspector_pane,
+            &desktop.widgets.inspector_pane,
+            |desktop: &mut Desktop| &mut desktop.widgets.inspector_pane,
             inspector,
         );
     }
-    let split = split.build(&t.shell);
-    overlays.extend(toasts(s, t));
-    popup_menu(s, t, &mut overlays);
+    let split = split.build(&theme.shell);
+    overlays.extend(toasts(desktop, theme));
+    popup_menu(desktop, theme, &mut overlays);
     rune_kit::root(split, overlays).hover_motion_within(motion::INSTANT, motion::HOVER_OUT)
 }
 
 /// Holds a context menu Rune can't show natively, replacing any still open.
-pub fn open_popup_menu(s: &mut Desktop, request: rune::PopupMenuRequest, _: &mut rune::Tx) {
-    s.widgets.popup_menu = Some(request);
+pub fn open_popup_menu(desktop: &mut Desktop, request: rune::PopupMenuRequest, _: &mut rune::Tx) {
+    desktop.widgets.popup_menu = Some(request);
 }
 
 /// Draws the pending [`open_popup_menu`] request in-window.
-fn popup_menu(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
-    let Some(request) = &s.widgets.popup_menu else {
+fn popup_menu(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
+    let Some(request) = &desktop.widgets.popup_menu else {
         return;
     };
     let anchor = rune_kit::Menu::from_popup_menu(
         "popup-menu",
         request,
-        |s: &mut Desktop, picked, tx: &mut rune::Tx| {
-            s.widgets.popup_menu = None;
+        |desktop: &mut Desktop, picked, tx: &mut rune::Tx| {
+            desktop.widgets.popup_menu = None;
             tx.resolve_popup_menu(picked);
         },
     )
-    .build(&t.overlay, layer);
+    .build(&theme.overlay, layer);
     layer.push(anchor);
 }
 
 /// The floating toast stack, including triage undo toasts, when non-empty.
-fn toasts(s: &Desktop, t: &Theme) -> Option<El> {
-    let entries = s.widgets.toasts.entries();
+fn toasts(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let entries = desktop.widgets.toasts.entries();
     if entries.is_empty() {
         return None;
     }
@@ -156,20 +165,25 @@ fn toasts(s: &Desktop, t: &Theme) -> Option<El> {
         .fold(ToastRegion::new(), |region, entry| {
             let id = entry.id;
             let mut card = Toast::new(format!("toast-{id}"), &entry.options.title)
-                .lead(entry.options.tone.mark(t))
-                .on_close(move |s: &mut Desktop| s.dismiss_toast_local(id));
+                .lead(entry.options.tone.mark(theme))
+                .on_close(move |desktop: &mut Desktop| desktop.dismiss_toast_local(id));
             if let Some(detail) = &entry.options.detail {
                 card = card.description(detail);
             }
             if let Some(undo) = entry.options.undo.clone() {
-                card = card.action(&t.overlay, "Undo", true, move |s: &mut Desktop, tx| {
-                    s.dismiss_toast(id, tx);
-                    s.sidebar_undo_triage(undo.clone(), tx);
-                });
+                card = card.action(
+                    &theme.overlay,
+                    "Undo",
+                    true,
+                    move |desktop: &mut Desktop, tx| {
+                        desktop.dismiss_toast(id, tx);
+                        desktop.sidebar_undo_triage(undo.clone(), tx);
+                    },
+                );
             }
-            region.toast(card.build(&t.overlay))
+            region.toast(card.build(&theme.overlay))
         });
-    let region = region.build(&t.kit);
+    let region = region.build(&theme.kit);
     let region = if entries[start..]
         .iter()
         .any(|entry| entry.options.undo.is_some())
@@ -178,8 +192,8 @@ fn toasts(s: &Desktop, t: &Theme) -> Option<El> {
     } else {
         region
     };
-    Some(region.on_hover_change(|s: &mut Desktop, inside, tx| {
-        s.toast_hover(inside, tx);
+    Some(region.on_hover_change(|desktop: &mut Desktop, inside, tx| {
+        desktop.toast_hover(inside, tx);
         tx.live_only();
     }))
 }

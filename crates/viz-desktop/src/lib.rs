@@ -66,22 +66,22 @@ use crate::{
 /// rendering.
 const HEADLESS_CONNECT_WAIT: Duration = Duration::from_secs(5);
 
-fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
+fn view(desktop: &Desktop, cx: &mut Cx<Desktop>) -> El {
     let reduced = cx.is_reduced_motion();
-    let t = Theme::get(cx.system_dark());
+    let theme = Theme::get(cx.system_dark());
     let (window_width, window_height) = cx.window_size();
     let window = [window_width, window_height];
-    s.widgets.last_dark.set(t.kit.dark);
-    cx.help_look(t.help_look());
+    desktop.widgets.last_dark.set(theme.kit.dark);
+    cx.help_look(theme.help_look());
     let mut overlays = Vec::new();
-    let (main, inspector) = if home::is_active(&s.model) {
+    let (main, inspector) = if home::is_active(&desktop.model) {
         (
             col()
                 .key("main")
                 .w_full()
                 .h_full()
                 .min_h(0.0)
-                .child(home::view(s, window, t, &mut overlays)),
+                .child(home::view(desktop, window, theme, &mut overlays)),
             None,
         )
     } else {
@@ -90,17 +90,23 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
             .w_full()
             .h_full()
             .min_h(0.0)
-            .child(timeline::timeline(s, t, &mut overlays))
-            .children(composer::composer(s, window, t, &mut overlays));
-        let inspector = inspector::pane(s, t, &mut overlays);
+            .child(timeline::timeline(desktop, theme, &mut overlays))
+            .children(composer::composer(desktop, window, theme, &mut overlays));
+        let inspector = inspector::pane(desktop, theme, &mut overlays);
         (conversation, inspector)
     };
-    let sidebar = sidebar::sidebar(s, cx.titlebar_inset(), window_width, t, &mut overlays);
-    let toolbar = header::toolbar(s, t, &mut overlays);
-    sidebar::overlays(s, window_width, t, &mut overlays);
-    palette::mount(s, t, &mut overlays);
-    composer::attachments::lightbox(s, window, reduced, t, &mut overlays);
-    timeline::file_preview::modal(s, window, reduced, t, &mut overlays);
+    let sidebar = sidebar::sidebar(
+        desktop,
+        cx.titlebar_inset(),
+        window_width,
+        theme,
+        &mut overlays,
+    );
+    let toolbar = header::toolbar(desktop, theme, &mut overlays);
+    sidebar::overlays(desktop, window_width, theme, &mut overlays);
+    palette::mount(desktop, theme, &mut overlays);
+    composer::attachments::lightbox(desktop, window, reduced, theme, &mut overlays);
+    timeline::file_preview::modal(desktop, window, reduced, theme, &mut overlays);
     let slots = ShellSlots {
         sidebar,
         toolbar,
@@ -108,108 +114,109 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         inspector,
         overlays,
     };
-    shell::build(s, slots, cx.titlebar_inset(), reduced, t)
+    shell::build(desktop, slots, cx.titlebar_inset(), reduced, theme)
 }
 
-fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn on_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if Bind::Palette.matches(ev, tx) {
-        s.palette_toggle(tx);
+        desktop.palette_toggle(tx);
         return true;
     }
-    if s.model.palette.open {
+    if desktop.model.palette.open {
         return false;
     }
-    if Bind::ModelPicker.matches(ev, tx) && state::picker_scope(&s.model).is_some() {
-        s.model_picker_toggle(Some(tx));
+    if Bind::ModelPicker.matches(ev, tx) && state::picker_scope(&desktop.model).is_some() {
+        desktop.model_picker_toggle(Some(tx));
         return true;
     }
-    if s.shortcuts_blocked() {
+    if desktop.shortcuts_blocked() {
         return false;
     }
-    if Bind::HomeProjectPicker.matches(ev, tx) && home::is_active(&s.model) {
-        s.toggle_home_project_picker(tx);
+    if Bind::HomeProjectPicker.matches(ev, tx) && home::is_active(&desktop.model) {
+        desktop.toggle_home_project_picker(tx);
         return true;
     }
-    if Bind::NewThreadWithoutProject.matches(ev, tx) && s.model.connected() {
-        s.start_without_project(tx);
+    if Bind::NewThreadWithoutProject.matches(ev, tx) && desktop.model.connected() {
+        desktop.start_without_project(tx);
         return true;
     }
-    if Bind::Inspector.matches(ev, tx) && s.model.selection.selected().is_some() {
-        s.inspector_toggle_pane(tx);
+    if Bind::Inspector.matches(ev, tx) && desktop.model.selection.selected().is_some() {
+        desktop.inspector_toggle_pane(tx);
         return true;
     }
     // A text selection in the draft keeps mod+b for bold.
     if Bind::Sidebar.matches(ev, tx)
-        && !(s.widgets.draft.focused && s.widgets.draft.anchor != s.widgets.draft.focus)
+        && !(desktop.widgets.draft.focused
+            && desktop.widgets.draft.anchor != desktop.widgets.draft.focus)
     {
-        s.sidebar_toggle_pane(tx);
+        desktop.sidebar_toggle_pane(tx);
         return true;
     }
     if Bind::Back.matches(ev, tx) {
-        s.go_back(tx);
+        desktop.go_back(tx);
         return true;
     }
     if Bind::Forward.matches(ev, tx) {
-        s.go_forward(tx);
+        desktop.go_forward(tx);
         return true;
     }
     if Bind::NewThread.matches(ev, tx) {
-        s.sidebar_new_thread(tx);
+        desktop.sidebar_new_thread(tx);
         return true;
     }
-    if Bind::Stop.matches(ev, tx) && s.model.busy() {
-        s.composer_abort(tx);
+    if Bind::Stop.matches(ev, tx) && desktop.model.busy() {
+        desktop.composer_abort(tx);
         return true;
     }
     if let Some(index) = keymap::jump_digit(ev, tx) {
-        s.sidebar_jump_to_index(index, tx);
+        desktop.sidebar_jump_to_index(index, tx);
         return true;
     }
     if Bind::Rename.matches(ev, tx)
-        && s.model.sidebar.edit.is_none()
-        && let Some(id) = s.model.selection.selected()
+        && desktop.model.sidebar.edit.is_none()
+        && let Some(id) = desktop.model.selection.selected()
     {
-        s.sidebar_start_inline_rename(id, tx);
+        desktop.sidebar_start_inline_rename(id, tx);
         return true;
     }
     // Focused overlays (palette, pickers, completion) take Escape first;
     // what reaches here closes the topmost one left, and only that one.
     if ev.key == Key::Escape && !ev.mods.shift && !ev.mods.alt {
-        return s.dismiss_top_overlay(tx);
+        return desktop.dismiss_top_overlay(tx);
     }
     false
 }
 
-fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
-    let pane_changed = s.flush_pane_prefs(tx);
-    let zoom = s.widgets.image_zoom.poll(clock, tx);
-    let draft_marks_changed = s.refresh_draft_marks()
-        || (!s
+fn poll(desktop: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
+    let pane_changed = desktop.flush_pane_prefs(tx);
+    let zoom = desktop.widgets.image_zoom.poll(clock, tx);
+    let draft_marks_changed = desktop.refresh_draft_marks()
+        || (!desktop
             .widgets
             .draft_outline
-            .matches_theme(s.widgets.last_dark.get())
+            .matches_theme(desktop.widgets.last_dark.get())
             && {
-                s.update_draft_outline();
+                desktop.update_draft_outline();
                 true
             });
-    let completion = if s.widgets.draft.focused
-        || s.model.composer.completion.token.is_some()
-        || s.model.composer.completion.due.is_some()
+    let completion = if desktop.widgets.draft.focused
+        || desktop.model.composer.completion.token.is_some()
+        || desktop.model.composer.completion.due.is_some()
     {
-        poll_completion(s, clock, tx)
+        poll_completion(desktop, clock, tx)
     } else {
         false
     };
-    let palette = poll_palette(s, clock, tx);
-    let has_tool_timeout = s.model.transcript().into_iter().flat_map(|transcript| &transcript.acp_partial).any(|item| {
+    let palette = poll_palette(desktop, clock, tx);
+    let has_tool_timeout = desktop.model.transcript().into_iter().flat_map(|transcript| &transcript.acp_partial).any(|item| {
         matches!(item, state::TimelineItem::Tool(tool) if tool.status == state::ToolBadge::Running
             && tool.record.started_at.is_some() && tool.timeout_ms.is_some())
     });
     let tick_ms: Option<i64> = if has_tool_timeout {
         Some(500)
-    } else if s.model.busy() {
+    } else if desktop.model.busy() {
         Some(1_000)
-    } else if s.model.cache().threads().next().is_some() {
+    } else if desktop.model.cache().threads().next().is_some() {
         Some(60_000)
     } else {
         None
@@ -219,8 +226,8 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(
             u64::try_from(tick_ms).unwrap_or(1_000),
         ));
-        if now.saturating_sub(s.model.disclosure.tool_clock) >= tick_ms {
-            s.timeline_tick_tool_clock(now, tx);
+        if now.saturating_sub(desktop.model.disclosure.tool_clock) >= tick_ms {
+            desktop.timeline_tick_tool_clock(now, tx);
             true
         } else {
             false
@@ -228,7 +235,7 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     } else {
         false
     };
-    s.expire_toasts(clock, tx)
+    desktop.expire_toasts(clock, tx)
         || pane_changed
         || zoom
         || draft_marks_changed
@@ -240,52 +247,59 @@ fn poll(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
 /// Re-derives the completion token after caret moves that change no text
 /// (arrow keys, clicks) and fires debounced file searches when due. Focus
 /// changes arrive through the draft field's `on_focus_change` instead.
-fn poll_completion(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
-    let before_token = s.model.composer.completion.token.clone();
-    let before_due = s.model.composer.completion.due;
-    let cursor = s.draft_cursor();
-    let token = (s.model.connected() && s.model.composer.open_picker.is_none())
+fn poll_completion(desktop: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
+    let before_token = desktop.model.composer.completion.token.clone();
+    let before_due = desktop.model.composer.completion.due;
+    let cursor = desktop.draft_cursor();
+    let token = (desktop.model.connected() && desktop.model.composer.open_picker.is_none())
         .then(|| {
             state::completion_token_at(
-                &s.widgets.draft.text,
+                &desktop.widgets.draft.text,
                 &cursor,
-                &s.widgets.draft_outline.pills,
+                &desktop.widgets.draft_outline.pills,
             )
         })
         .flatten();
     if token == before_token && before_due.is_none_or(|due| clock < due) {
         return false;
     }
-    s.composer_poll_completion(clock, &cursor, tx);
-    s.model.composer.completion.token != before_token
-        || s.model.composer.completion.due != before_due
+    desktop.composer_poll_completion(clock, &cursor, tx);
+    desktop.model.composer.completion.token != before_token
+        || desktop.model.composer.completion.due != before_due
 }
 
-fn poll_palette(s: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
-    if !s.model.palette.pages.stack.is_empty() {
-        if s.model.palette.pages.stack.last().is_some_and(|page| {
-            use crate::state::projects::PagePhase;
-            matches!(page.phase, PagePhase::Debouncing(due) if clock >= due)
-        }) {
-            s.palette_poll(clock, tx);
+fn poll_palette(desktop: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
+    if !desktop.model.palette.pages.stack.is_empty() {
+        if desktop
+            .model
+            .palette
+            .pages
+            .stack
+            .last()
+            .is_some_and(|page| {
+                use crate::state::projects::PagePhase;
+                matches!(page.phase, PagePhase::Debouncing(due) if clock >= due)
+            })
+        {
+            desktop.palette_poll(clock, tx);
             return true;
         }
         return false;
     }
-    if !s.model.palette.open
-        || s.model.palette.filter.is_empty()
-        || s.model.palette.filter.starts_with('>')
+    if !desktop.model.palette.open
+        || desktop.model.palette.filter.is_empty()
+        || desktop.model.palette.filter.starts_with('>')
     {
         return false;
     }
-    let should_step = if s.model.connected() {
-        matches!(s.model.palette.search, PaletteSearch::Idle)
-            || matches!(s.model.palette.search, PaletteSearch::Debouncing(due) if clock >= due)
+    let should_step = if desktop.model.connected() {
+        matches!(desktop.model.palette.search, PaletteSearch::Idle)
+            || matches!(desktop.model.palette.search, PaletteSearch::Debouncing(due) if clock >= due)
     } else {
-        !matches!(s.model.palette.search, PaletteSearch::Idle)
+        !matches!(desktop.model.palette.search, PaletteSearch::Idle)
     };
     if should_step {
-        s.palette_poll(clock, tx);
+        desktop.palette_poll(clock, tx);
     }
     should_step
 }
@@ -310,7 +324,8 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
     } else {
         match Component::Desktop.load_client::<DesktopConfig>(config) {
             Ok((client, config)) => {
-                let endpoint = Endpoint::from_connection(&client.server).map_err(|e| e.to_string());
+                let endpoint =
+                    Endpoint::from_connection(&client.server).map_err(|error| error.to_string());
                 (
                     theme::install(&config.theme, scene_theme.as_deref()),
                     endpoint,
@@ -330,8 +345,8 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
         families: theme::families(),
         #[cfg(debug_assertions)]
         scenes: scenes::SCENES,
-        setup: Some(|s: &mut Desktop, waker| {
-            s.widgets.images = Some(ImageCache::new(waker));
+        setup: Some(|desktop: &mut Desktop, waker| {
+            desktop.widgets.images = Some(ImageCache::new(waker));
         }),
         on_key: Some(on_key),
         poll: (!preview).then_some(poll),
@@ -351,8 +366,8 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
     // events and the shell can both be wired up front.
     let ui = app.handle();
     if let Some(detail) = theme_error {
-        ui.update(move |s, tx| {
-            s.show_toast(
+        ui.update(move |desktop, tx| {
+            desktop.show_toast(
                 tx,
                 "Invalid desktop configuration",
                 Some(detail),
@@ -366,7 +381,7 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
         platform::install_notifications(ui.clone());
         let events = ui.clone();
         let (session, connected) = SessionHandle::spawn(endpoint, None, move |event| {
-            events.update(move |s, tx| s.on_session_event(event, tx));
+            events.update(move |desktop, tx| desktop.on_session_event(event, tx));
         });
         if headless {
             _ = connected.recv_timeout(HEADLESS_CONNECT_WAIT);

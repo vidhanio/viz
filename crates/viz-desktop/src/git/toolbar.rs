@@ -17,21 +17,21 @@ const THREAD_CHECKOUT: &str = "thread-checkout";
 
 /// The open thread's branch in the toolbar, for a Git project; its menu
 /// moves the thread between the project checkout and worktrees.
-pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
-    let m = &s.model;
-    let id = m.selection.selected()?;
-    let thread = m.summary(id)?;
+pub fn thread(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
+    let model = &desktop.model;
+    let id = model.selection.selected()?;
+    let thread = model.summary(id)?;
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| m.cache().project(path))
+        .and_then(|path| model.cache().project(path))
         .filter(|project| project.git)?;
-    let open = m.composer.open_picker == Some(Picker::ThreadCheckout) && m.connected();
+    let open = model.composer.open_picker == Some(Picker::ThreadCheckout) && model.connected();
     let worktree = thread.worktree.as_ref();
     let branch = worktree.map_or(project.branch.as_deref(), |worktree| {
         worktree.branch.as_deref()
     });
-    let current_branch = m
+    let current_branch = model
         .git
         .status
         .as_ref()
@@ -48,15 +48,15 @@ pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El>
     } else {
         &ui::GIT_BRANCH
     };
-    let disabled = !m.connected() || m.busy();
-    let mut trigger = trigger(THREAD_CHECKOUT, label, glyph, open, disabled, t);
+    let disabled = !model.connected() || model.busy();
+    let mut trigger = trigger(THREAD_CHECKOUT, label, glyph, open, disabled, theme);
     if !disabled {
         trigger = trigger.on_press_tx(toggle(Picker::ThreadCheckout, &project.path));
     }
     let mismatch = worktree.is_none() && current_branch != branch;
-    let trigger = if m.busy() {
+    let trigger = if model.busy() {
         ui::with_tooltip(trigger, "Stop the thread to move it", None)
-    } else if mismatch && m.git.status.is_some() {
+    } else if mismatch && model.git.status.is_some() {
         ui::with_tooltip(
             trigger,
             "The checkout branch changed outside this thread",
@@ -69,23 +69,29 @@ pub fn thread(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> Option<El>
         .placement(Placement::Bottom)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|s: &mut Desktop| s.composer_close_picker(None))
+        .on_close(|desktop: &mut Desktop| desktop.composer_close_picker(None))
         .trigger(trigger);
     if open {
-        menu = move_items(menu, s, id, project, worktree.map(|w| w.path.as_str()));
+        menu = move_items(
+            menu,
+            desktop,
+            id,
+            project,
+            worktree.map(|worktree| worktree.path.as_str()),
+        );
     }
-    super::branch_picker::mount(s, "thread-checkout-trigger", t, layer);
-    Some(menu.build(&t.overlay, layer).min_w(0.0).shrink())
+    super::branch_picker::mount(desktop, "thread-checkout-trigger", theme, layer);
+    Some(menu.build(&theme.overlay, layer).min_w(0.0).shrink())
 }
 
 fn move_items(
     mut menu: Menu,
-    s: &Desktop,
+    desktop: &Desktop,
     id: ThreadId,
     project: &Project,
     current: Option<&str>,
 ) -> Menu {
-    let busy = s.model.busy();
+    let busy = desktop.model.busy();
     let action = |label: &str,
                   detail: Option<&str>,
                   glyph: &'static Icon,
@@ -97,8 +103,8 @@ fn move_items(
         }
         item.checked(here)
             .disabled(here || busy)
-            .on_select_tx(move |s: &mut Desktop, tx| {
-                s.move_thread(id, target.clone(), tx);
+            .on_select_tx(move |desktop: &mut Desktop, tx| {
+                desktop.move_thread(id, target.clone(), tx);
             })
     };
     menu = menu.group_label(if busy {
@@ -118,11 +124,11 @@ fn move_items(
             MenuItem::new("New worktree")
                 .icon(&ui::GIT_BRANCH_PLUS)
                 .disabled(busy)
-                .on_select_tx(|s: &mut Desktop, tx| {
-                    s.git_new_worktree(tx);
+                .on_select_tx(|desktop: &mut Desktop, tx| {
+                    desktop.git_new_worktree(tx);
                 }),
         );
-    if let Some(checkouts) = s.model.checkouts(&project.path) {
+    if let Some(checkouts) = desktop.model.checkouts(&project.path) {
         for worktree in checkouts.worktrees.iter().filter(|worktree| !worktree.main) {
             menu = menu.item(action(
                 &worktree_label(Some(checkouts), &worktree.path),
@@ -141,8 +147,8 @@ fn move_items(
 /// Opens or closes `picker`, loading `project`'s checkouts on open.
 fn toggle(picker: Picker, project: &str) -> impl Fn(&mut Desktop, &mut Tx) + 'static {
     let project = project.to_owned();
-    move |s: &mut Desktop, tx| {
-        s.composer_toggle_checkout_picker(picker, project.clone(), tx);
+    move |desktop: &mut Desktop, tx| {
+        desktop.composer_toggle_checkout_picker(picker, project.clone(), tx);
     }
 }
 
@@ -153,10 +159,10 @@ fn trigger(
     glyph: &'static Icon,
     open: bool,
     disabled: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let ink = if disabled { t.faint } else { t.muted };
-    let mut trigger = ui::picker_trigger(format!("{key}-trigger"), open, Size::Default, t)
+    let ink = if disabled { theme.faint } else { theme.muted };
+    let mut trigger = ui::picker_trigger(format!("{key}-trigger"), open, Size::Default, theme)
         .label(format!("Checkout: {label}"))
         .disabled(disabled)
         .focusable(!disabled)
@@ -168,18 +174,18 @@ fn trigger(
         .child(
             icon(glyph, ICON_SMALL)
                 .color(ink)
-                .group_color(if disabled { ink } else { t.text })
+                .group_color(if disabled { ink } else { theme.text })
                 .a11y_hidden(),
         )
         .child(
             text(label)
-                .font(t.ui_medium)
+                .font(theme.ui_medium)
                 .color(ink)
-                .group_color(if disabled { ink } else { t.text })
+                .group_color(if disabled { ink } else { theme.text })
                 .min_w(0.0)
                 .shrink()
                 .truncate()
                 .a11y_hidden(),
         )
-        .child(ui::picker_chevron(open, t))
+        .child(ui::picker_chevron(open, theme))
 }

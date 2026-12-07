@@ -634,7 +634,9 @@ impl Desktop {
         self.model.composer.home_project.query.clear();
         self.model.composer.home_project.highlighted = 0;
         self.widgets.home_project_query.clear();
-        let project = path.and_then(|p| self.model.cache().project(p)).cloned();
+        let project = path
+            .and_then(|path| self.model.cache().project(path))
+            .cloned();
         if let Some(thread) = self.model.editable_launch() {
             thread.set_project(project.as_ref());
         } else if self.model.selection.selected().is_none() && self.model.connected() {

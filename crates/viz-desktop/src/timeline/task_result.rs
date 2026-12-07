@@ -15,37 +15,43 @@ use crate::{
 };
 
 /// Delegated task outcome card delivered back into its parent thread.
-pub fn task_result(s: &Desktop, result: &TaskResultRow, t: &Theme) -> El {
-    let m = &s.model;
+pub fn task_result(desktop: &Desktop, result: &TaskResultRow, theme: &Theme) -> El {
+    let model = &desktop.model;
     let fold_key = format!("{}-detail", result.key);
     let has_detail = !result.detail.is_empty();
-    let open = has_detail && m.is_fold_open(&fold_key, false);
-    let heading = task_result_heading(s, result, fold_key, has_detail, open, t);
+    let open = has_detail && model.is_fold_open(&fold_key, false);
+    let heading = task_result_heading(desktop, result, fold_key, has_detail, open, theme);
 
     let mut card = col()
         .key("card")
         .w_full()
         .radius(RADIUS_CARD)
-        .fill(t.surface)
-        .border(HAIRLINE, t.hairline)
+        .fill(theme.surface)
+        .border(HAIRLINE, theme.hairline)
         .clip_rounded(RADIUS_CARD)
         .child(heading);
 
     if open {
-        let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
-        let prepared = super::markdown::prepare_entity_markdown(&result.detail, &s.model);
+        let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
+        let prepared = super::markdown::prepare_entity_markdown(&result.detail, &desktop.model);
         card = card.child(
-            col().key("detail").w_full().child(ui::rule(t)).child(
+            col().key("detail").w_full().child(ui::rule(theme)).child(
                 col().w_full().padding(S12).child(
                     super::markdown::with_entity_pills(
                         Markdown::new(prepared.text.into_owned())
-                            .style(t.markdown().body_font(t.ui).text(t.muted).link(t.text))
+                            .style(
+                                theme
+                                    .markdown()
+                                    .body_font(theme.ui)
+                                    .text(theme.muted)
+                                    .link(theme.text),
+                            )
                             .selectable(true),
                         prepared.tooltips,
                         cwd,
-                        t,
+                        theme,
                     )
-                    .build(&t.kit)
+                    .build(&theme.kit)
                     .w_full(),
                 ),
             ),
@@ -61,14 +67,14 @@ pub fn task_result(s: &Desktop, result: &TaskResultRow, t: &Theme) -> El {
 }
 
 fn task_result_heading(
-    s: &Desktop,
+    desktop: &Desktop,
     result: &TaskResultRow,
     fold_key: String,
     has_detail: bool,
     open: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let task = s
+    let task = desktop
         .model
         .delegated()
         .iter()
@@ -83,12 +89,12 @@ fn task_result_heading(
         })
         .unwrap_or("Delegated task");
     let (word, ink) = match outcome.map(|outcome| outcome.status) {
-        Some(RunStatus::Completed) => ("finished", t.success),
-        Some(RunStatus::Interrupted) => (delegation_status(RunStatus::Interrupted), t.danger),
-        Some(RunStatus::Failed) => (delegation_status(RunStatus::Failed), t.danger),
-        Some(RunStatus::Cancelled) => ("was stopped", t.muted),
-        Some(status) => (delegation_status(status), t.muted),
-        None => ("ended", t.muted),
+        Some(RunStatus::Completed) => ("finished", theme.success),
+        Some(RunStatus::Interrupted) => (delegation_status(RunStatus::Interrupted), theme.danger),
+        Some(RunStatus::Failed) => (delegation_status(RunStatus::Failed), theme.danger),
+        Some(RunStatus::Cancelled) => ("was stopped", theme.muted),
+        Some(status) => (delegation_status(status), theme.muted),
+        None => ("ended", theme.muted),
     };
     let preview = (!open)
         .then(|| first_non_empty_line(&result.detail))
@@ -103,19 +109,23 @@ fn task_result_heading(
         .py(S8)
         .gap(S6)
         .center_y()
-        .child(icon(&ui::INBOX, ICON_MD).color(t.delegated).a11y_hidden())
+        .child(
+            icon(&ui::INBOX, ICON_MD)
+                .color(theme.delegated)
+                .a11y_hidden(),
+        )
         .child(
             text(title)
-                .font(t.ui_medium)
-                .color(t.text)
+                .font(theme.ui_medium)
+                .color(theme.text)
                 .truncate()
                 .shrink(),
         )
-        .child(text(word).font(t.small_medium).color(ink))
+        .child(text(word).font(theme.small_medium).color(ink))
         .child(
             text(preview.unwrap_or_default())
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
                 .truncate()
                 .shrink()
                 .grow(1.0)
@@ -123,9 +133,9 @@ fn task_result_heading(
         );
 
     if has_detail {
-        heading = ui::disclosure(heading, open, t)
+        heading = ui::disclosure(heading, open, theme)
             .on_press_tx(super::toggle_fold(fold_key, false, Some(header_key)))
-            .child(ui::disclosure_chevron(open, ICON_SMALL, t));
+            .child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
 
     if let Some((child, environment)) = task.filter(|task| task.reachable).and_then(|task| {
@@ -136,10 +146,10 @@ fn task_result_heading(
             rune_kit::Button::new("Open")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_open_thread_link(child, Some(environment.clone()), tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_open_thread_link(child, Some(environment.clone()), tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("open"),
         );
     }

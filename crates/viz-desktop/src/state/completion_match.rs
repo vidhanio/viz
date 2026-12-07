@@ -77,7 +77,12 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
             });
         }
     }
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| left.name.cmp(&right.name))
+    });
     out
 }
 
@@ -112,15 +117,15 @@ pub fn matching_models(model: &Model, query: &str) -> Vec<ModelEntry> {
 #[must_use]
 pub fn matching_models_counted(model: &Model, query: &str) -> (Vec<ModelEntry>, usize) {
     let scope = picker_scope(model);
-    let active_harness = scope.map(|s| s.harness);
-    let active_model = scope.and_then(|s| s.selected());
+    let active_harness = scope.map(|scope| scope.harness);
+    let active_model = scope.and_then(|scope| scope.selected());
 
     let mut sources: Vec<HarnessModels<'_>> = rail_harnesses(model.harnesses())
         .into_iter()
         .map(|harness| {
             let own = active_harness == Some(harness.id.as_str());
             let options = if own {
-                scope.map_or(harness.options.as_slice(), |s| s.options)
+                scope.map_or(harness.options.as_slice(), |scope| scope.options)
             } else {
                 harness.options.as_slice()
             };

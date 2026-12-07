@@ -767,7 +767,7 @@ fn replace_draft_range(draft: &mut TextEdit, start: usize, end: usize, insertion
         .text
         .floor_char_boundary(draft.focus.min(draft.text.len()));
     if !insertion.ends_with(' ')
-        && let Some(separator) = draft.text.get(focus..).and_then(|s| s.chars().next())
+        && let Some(separator) = draft.text.get(focus..).and_then(|rest| rest.chars().next())
     {
         draft.set_caret(focus + separator.len_utf8());
     }
@@ -780,7 +780,7 @@ fn insert_draft_refs(draft: &mut TextEdit, refs: Vec<(viz_client::draft::PillRef
     let leading_space = draft
         .text
         .get(..start)
-        .and_then(|s| s.chars().next_back())
+        .and_then(|before| before.chars().next_back())
         .is_some_and(|ch| !ch.is_whitespace());
     draft.undo_group(|edit| {
         if leading_space {
@@ -797,7 +797,7 @@ fn insert_draft_refs(draft: &mut TextEdit, refs: Vec<(viz_client::draft::PillRef
             if let Some(separator) = edit
                 .text
                 .get(focus..)
-                .and_then(|s| s.chars().next())
+                .and_then(|rest| rest.chars().next())
                 .filter(|ch| ch.is_whitespace())
             {
                 edit.set_caret(focus + separator.len_utf8());
@@ -826,7 +826,8 @@ fn insert_draft_pill(
             .floor_char_boundary(edit.focus.min(edit.text.len()));
         if trailing_space {
             edit.insert(" ");
-        } else if let Some(separator) = edit.text.get(focus..).and_then(|s| s.chars().next()) {
+        } else if let Some(separator) = edit.text.get(focus..).and_then(|rest| rest.chars().next())
+        {
             edit.set_caret(focus + separator.len_utf8());
         }
     });

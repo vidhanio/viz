@@ -111,18 +111,18 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn prose(source: &str, t: &Theme) -> El {
+fn prose(source: &str, theme: &Theme) -> El {
     Markdown::new(source.to_owned())
-        .style(t.markdown())
+        .style(theme.markdown())
         .selectable(true)
-        .build(&t.kit)
+        .build(&theme.kit)
 }
 
 fn action(
     label: &str,
     variant: ButtonVariant,
     disabled: bool,
-    t: &Theme,
+    theme: &Theme,
     handler: impl Fn(&mut Desktop, &mut Tx) + 'static,
 ) -> El {
     rune_kit::Button::new(label)
@@ -130,7 +130,7 @@ fn action(
         .control_size(Size::Compact.kit())
         .disabled(disabled)
         .on_press_tx(handler)
-        .build(&t.kit)
+        .build(&theme.kit)
 }
 
 fn editor(
@@ -138,7 +138,7 @@ fn editor(
     id: HarnessRequestId,
     field: &QuestionField<'_>,
     disabled: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let options = &field.options;
     let label = field.title;
@@ -146,11 +146,15 @@ fn editor(
         return col()
             .w_full()
             .gap(S4)
-            .child(text(label).font(t.small_medium).color(t.text_strong))
+            .child(
+                text(label)
+                    .font(theme.small_medium)
+                    .color(theme.text_strong),
+            )
             .child(
                 text("This field type isn’t supported in the inline form. Use Decline to skip.")
-                    .font(t.small)
-                    .color(t.muted)
+                    .font(theme.small)
+                    .color(theme.muted)
                     .wrap(),
             );
     }
@@ -169,11 +173,11 @@ fn editor(
                 let value = app.widgets.request_edit.text.clone();
                 app.request_next(id, value, tx);
             })
-            .build(&t.kit);
+            .build(&theme.kit);
         return rune_kit::Field::new()
             .label(label)
             .control(input)
-            .build(&t.kit);
+            .build(&theme.kit);
     }
     let selected = app
         .model
@@ -188,7 +192,7 @@ fn editor(
         .collect();
     col()
         .gap(S4)
-        .child(text(label).font(t.small).color(t.text))
+        .child(text(label).font(theme.small).color(theme.text))
         .children(options.iter().copied().enumerate().map(|(index, option)| {
             let active = match selected {
                 Some(FormValue::Choices(values)) => {
@@ -217,13 +221,13 @@ fn editor(
                         .on_press_tx(move |app: &mut Desktop, tx| {
                             select(app, id, kind, &value, tx);
                         })
-                        .build(&t.kit)
+                        .build(&theme.kit)
                         .checked(active),
                 )
                 .children(
                     option
                         .description
-                        .map(|hint| text(hint).font(t.small).color(t.muted).grow(1.0)),
+                        .map(|hint| text(hint).font(theme.small).color(theme.muted).grow(1.0)),
                 )
         }))
         .on_key(move |app: &mut Desktop, event, tx| {
@@ -239,7 +243,7 @@ fn editor(
         })
 }
 
-pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
+pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
     let request = pending(&app.model).next()?;
     if let RequestBodyView::Deferred { message_preview } = &request.body {
         return Some(deferred(
@@ -247,7 +251,7 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
             request.id,
             request.thread,
             message_preview,
-            t,
+            theme,
         ));
     }
     let RequestBody::Question { message, schema } = request
@@ -267,20 +271,20 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
         .gap(S8)
         .px(S12)
         .center_y()
-        .child(icon(&ui::INFO, ICON_SMALL).color(t.accent))
+        .child(icon(&ui::INFO, ICON_SMALL).color(theme.accent))
         .child(
             text(if sending {
                 "Sending answer…"
             } else {
                 "Question from agent"
             })
-            .font(t.small)
-            .color(t.text),
+            .font(theme.small)
+            .color(theme.text),
         )
         .children((fields.len() > 1).then(|| {
             text(format!("{}/{}", step + 1, fields.len()))
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
         }))
         .child(rune::el().grow(1.0))
         .child(
@@ -297,24 +301,33 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
             .variant(IconButtonVariant::Ghost)
             .control_size(Size::Compact.kit())
             .on_press_tx(move |app: &mut Desktop, tx| app.toggle_request_collapse(id, tx))
-            .build(&t.kit),
+            .build(&theme.kit),
         );
-    let mut content = col().gap(S8).w_full().padding(S12).child(prose(message, t));
+    let mut content = col()
+        .gap(S8)
+        .w_full()
+        .padding(S12)
+        .child(prose(message, theme));
     if let Some(field) = fields.get(step) {
         content = content
-            .children(field.description.map(|description| prose(description, t)))
-            .child(editor(app, id, field, disabled, t));
+            .children(
+                field
+                    .description
+                    .map(|description| prose(description, theme)),
+            )
+            .child(editor(app, id, field, disabled, theme));
     }
     let error = form.and_then(|form| form.error.as_deref());
-    content = content.children(error.map(|message| text(message).font(t.small).color(t.danger)));
-    let controls = controls(id, step, last, disabled, t);
+    content =
+        content.children(error.map(|message| text(message).font(theme.small).color(theme.danger)));
+    let controls = controls(id, step, last, disabled, theme);
     Some(
         ui::tucked_drawer(
             format!("question-{id}"),
             10,
             col().child(header).children((!collapsed).then(|| {
                 col()
-                    .child(ui::rule(t))
+                    .child(ui::rule(theme))
                     .child(
                         col()
                             .key(format!("question-body-{step}"))
@@ -327,20 +340,26 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
                     )
                     .child(controls)
             })),
-            t,
+            theme,
         )
         .transition(crate::motion::tucked_deck()),
     )
 }
 
-fn deferred(app: &Desktop, id: HarnessRequestId, thread: ThreadId, message: &str, t: &Theme) -> El {
+fn deferred(
+    app: &Desktop,
+    id: HarnessRequestId,
+    thread: ThreadId,
+    message: &str,
+    theme: &Theme,
+) -> El {
     let loading = app.model.requests.loading.contains(&id);
     let status = if loading {
-        row()
-            .gap(S8)
-            .center_y()
-            .child(ui::spinner(t))
-            .child(text("Loading question…").font(t.small).color(t.muted))
+        row().gap(S8).center_y().child(ui::spinner(theme)).child(
+            text("Loading question…")
+                .font(theme.small)
+                .color(theme.muted),
+        )
     } else {
         row()
             .gap(S8)
@@ -349,13 +368,13 @@ fn deferred(app: &Desktop, id: HarnessRequestId, thread: ThreadId, message: &str
                 "Retry",
                 ButtonVariant::Ghost,
                 !app.model.connected(),
-                t,
+                theme,
                 move |app, _tx| app.load_request_bodies(thread),
             ))
             .child(
                 text("The full question could not be loaded.")
-                    .font(t.small)
-                    .color(t.muted),
+                    .font(theme.small)
+                    .color(theme.muted),
             )
     };
     let content = col()
@@ -367,16 +386,20 @@ fn deferred(app: &Desktop, id: HarnessRequestId, thread: ThreadId, message: &str
             row()
                 .gap(S8)
                 .center_y()
-                .child(icon(&ui::INFO, ICON_SMALL).color(t.accent))
-                .child(text("Question from agent").font(t.small).color(t.text)),
+                .child(icon(&ui::INFO, ICON_SMALL).color(theme.accent))
+                .child(
+                    text("Question from agent")
+                        .font(theme.small)
+                        .color(theme.text),
+                ),
         )
-        .child(prose(message, t))
+        .child(prose(message, theme))
         .child(status);
-    ui::tucked_drawer(format!("question-{id}"), 10, content, t)
+    ui::tucked_drawer(format!("question-{id}"), 10, content, theme)
         .transition(crate::motion::tucked_deck())
 }
 
-fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &Theme) -> El {
+fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, theme: &Theme) -> El {
     row()
         .key("question-actions")
         .gap(S4)
@@ -386,7 +409,7 @@ fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &T
             "Decline",
             ButtonVariant::Ghost,
             disabled,
-            t,
+            theme,
             move |app, tx| {
                 app.answer_request(id, RequestAnswer::Decline, Some(tx));
             },
@@ -394,10 +417,16 @@ fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &T
         .child(rune::el().grow(1.0))
         // Keyed so Next keeps its identity when Back appears on the second step.
         .children((step > 0).then(|| {
-            action("Back", ButtonVariant::Ghost, disabled, t, move |app, tx| {
-                let text = app.widgets.request_edit.text.clone();
-                app.request_back(id, text, tx);
-            })
+            action(
+                "Back",
+                ButtonVariant::Ghost,
+                disabled,
+                theme,
+                move |app, tx| {
+                    let text = app.widgets.request_edit.text.clone();
+                    app.request_back(id, text, tx);
+                },
+            )
             .key("back")
         }))
         .child(
@@ -405,7 +434,7 @@ fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, t: &T
                 if last { "Submit" } else { "Next" },
                 ButtonVariant::Submit,
                 disabled,
-                t,
+                theme,
                 move |app, tx| {
                     let text = app.widgets.request_edit.text.clone();
                     app.request_next(id, text, tx);

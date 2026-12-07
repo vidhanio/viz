@@ -11,8 +11,13 @@ use crate::{
 };
 
 /// Compact `24pt` work-log row for a `viz agent` call.
-pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall, t: &Theme) -> El {
-    let m = &s.model;
+pub fn subagent_interaction_row(
+    desktop: &Desktop,
+    tool: &ToolRow,
+    call: SubagentCall,
+    theme: &Theme,
+) -> El {
+    let model = &desktop.model;
     let verb = match call {
         SubagentCall::Spawn => "Started",
         SubagentCall::Message => "Messaged",
@@ -20,8 +25,8 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall,
         SubagentCall::List => "Listed tasks",
         SubagentCall::Cancel => "Stopped",
     };
-    let task = delegated_child(m, tool);
-    let thread = task.and_then(|task| local_child(m, task));
+    let task = delegated_child(model, tool);
+    let thread = task.and_then(|task| local_child(model, task));
     let glyph = thread.map_or(&ui::BOT, |thread| ui::harness_icon(&thread.harness));
     let name = task
         .map(|task| subagent_title(tool, Some(task), thread))
@@ -45,18 +50,20 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall,
         .center_y()
         .radius(RADIUS_SM)
         .child(work_log::icon_slot(
-            icon(glyph, ICON_MD).color(t.faint).group_color(t.text),
+            icon(glyph, ICON_MD)
+                .color(theme.faint)
+                .group_color(theme.text),
         ))
         .child(
             text(verb)
-                .font(t.ui)
-                .color(t.text_secondary)
-                .group_color(t.text),
+                .font(theme.ui)
+                .color(theme.text_secondary)
+                .group_color(theme.text),
         )
         .children(name.map(|name| {
             text(name)
-                .font(t.ui)
-                .color(t.text)
+                .font(theme.ui)
+                .color(theme.text)
                 .truncate()
                 .shrink()
                 .min_w(0.0)
@@ -70,21 +77,25 @@ pub fn subagent_interaction_row(s: &Desktop, tool: &ToolRow, call: SubagentCall,
         line = line
             .role("link")
             .help("Open thread")
-            .hover(t.hover_wash)
+            .hover(theme.hover_wash)
             .hover_group()
             .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_open_thread_link(child, environment.clone(), tx);
+            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_open_thread_link(child, environment.clone(), tx);
             })
             .child(
                 icon(&ui::CHEVRON, ICON_SMALL)
-                    .color(t.faint)
-                    .group_color(t.text)
+                    .color(theme.faint)
+                    .group_color(theme.text)
                     .a11y_hidden(),
             );
     }
 
     line.child(el().grow(1.0).min_w(0.0).a11y_hidden())
-        .children(work_log::tool_status_meta(tool, m.disclosure.tool_clock, t))
+        .children(work_log::tool_status_meta(
+            tool,
+            model.disclosure.tool_clock,
+            theme,
+        ))
 }

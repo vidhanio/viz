@@ -178,7 +178,10 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
     Some(PickerScope {
         target: OptionTarget::Thread(thread),
         harness: &state.harness,
-        entry: model.harnesses().iter().find(|h| h.id == state.harness),
+        entry: model
+            .harnesses()
+            .iter()
+            .find(|harness| harness.id == state.harness),
         options: &state.options,
         locked: true,
     })

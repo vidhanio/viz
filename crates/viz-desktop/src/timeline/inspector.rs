@@ -31,18 +31,18 @@ pub fn has_inspector(tool: &ToolRow) -> bool {
 }
 
 /// Renders the indented inspector panel for an expanded `tool` row.
-pub fn tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
+pub fn tool_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
     let action = tool.action;
     let content = if tool.record.diffs().next().is_some() {
-        file_diffs_inspector(s, tool, t)
+        file_diffs_inspector(desktop, tool, theme)
     } else if action == ToolAction::Command {
-        command_inspector(s, tool, t)
+        command_inspector(desktop, tool, theme)
     } else if !tool.search_matches().is_empty() {
-        search_inspector(s, tool, t)
+        search_inspector(desktop, tool, theme)
     } else if action == ToolAction::Other && tool.record.arguments.is_some() {
-        dynamic_tool_inspector(s, tool, t)
+        dynamic_tool_inspector(desktop, tool, theme)
     } else {
-        plain_output_inspector(s, tool, action == ToolAction::Read, t)
+        plain_output_inspector(desktop, tool, action == ToolAction::Read, theme)
     };
     col()
         .key(format!("{}-inspector", tool.key))
@@ -51,12 +51,18 @@ pub fn tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
         .pt(S2)
         .pb(S6)
         .child(content)
-        .children(full_output_status(s, tool, t))
+        .children(full_output_status(desktop, tool, theme))
 }
 
 /// Renders an expanded reasoning trace indented under its `Thought for Xs ∨`
 /// header.
-pub fn thought_inspector(s: &Desktop, key: &str, body: &str, streaming: bool, t: &Theme) -> El {
+pub fn thought_inspector(
+    desktop: &Desktop,
+    key: &str,
+    body: &str,
+    streaming: bool,
+    theme: &Theme,
+) -> El {
     let scrolled = col()
         .key(format!("{key}-thought-scroll"))
         .w_full()
@@ -66,15 +72,15 @@ pub fn thought_inspector(s: &Desktop, key: &str, body: &str, streaming: bool, t:
             stick_bottom: streaming,
         })
         .child(activity_markdown(
-            s,
+            desktop,
             body,
-            t.ui,
-            t.text_secondary,
+            theme.ui,
+            theme.text_secondary,
             streaming,
             true,
-            t,
+            theme,
         ))
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit));
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit));
     row()
         .key(format!("{key}-thought-detail"))
         .w_full()
@@ -87,11 +93,11 @@ pub fn thought_inspector(s: &Desktop, key: &str, body: &str, streaming: bool, t:
 
 /// Shows a compact 4-line preview of a streaming thought that breaks cleanly
 /// on line boundaries without slicing glyphs mid-line.
-pub(super) fn thought_preview(body: &str, t: &Theme) -> El {
+pub(super) fn thought_preview(body: &str, theme: &Theme) -> El {
     let preview = compact_thought_preview(body);
     text(preview)
-        .font(t.small)
-        .color(t.muted)
+        .font(theme.small)
+        .color(theme.muted)
         .w_full()
         .wrap()
         .max_lines(4)
@@ -123,38 +129,38 @@ fn compact_thought_preview(body: &str) -> String {
 }
 
 fn activity_markdown(
-    s: &Desktop,
+    desktop: &Desktop,
     body: &str,
     font: TextStyle,
     color: Color,
     streaming: bool,
     interactive: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let prepared = super::markdown::prepare_entity_markdown(body, &s.model);
+    let prepared = super::markdown::prepare_entity_markdown(body, &desktop.model);
     let mut markdown = Markdown::new(prepared.text.into_owned())
-        .style(t.markdown().body_font(font).text(color))
+        .style(theme.markdown().body_font(font).text(color))
         .streaming(streaming)
         .selectable(interactive)
         .scroll_wide(interactive)
         .copy_source(interactive);
     if interactive {
-        let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
-        markdown = super::markdown::with_entity_pills(markdown, prepared.tooltips, cwd, t);
+        let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
+        markdown = super::markdown::with_entity_pills(markdown, prepared.tooltips, cwd, theme);
     }
-    markdown.build(&t.kit).w_full()
+    markdown.build(&theme.kit).w_full()
 }
 
-fn command_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
-    let mut card = inspector_frame("cmd-card", t)
-        .child(cmd_header(s, tool, t))
-        .child(ui::rule(t));
+fn command_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
+    let mut card = inspector_frame("cmd-card", theme)
+        .child(cmd_header(desktop, tool, theme))
+        .child(ui::rule(theme));
 
     if tool.terminal_truncated {
         card = card.child(
             text("Earlier output not shown")
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .px(S10)
                 .pt(S6),
         );
@@ -162,17 +168,17 @@ fn command_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
 
     let trimmed = tool.output.trim_end();
     if !trimmed.is_empty() {
-        let (plain, spans) = parse_ansi(trimmed, t);
+        let (plain, spans) = parse_ansi(trimmed, theme);
         let output_el = if spans.is_empty() {
-            ui::code(&plain, t).font(t.mono_small)
+            ui::code(&plain, theme).font(theme.mono_small)
         } else {
             rich(plain, spans)
-                .font(t.mono_small)
-                .color(t.text)
+                .font(theme.mono_small)
+                .color(theme.text)
                 .wrap_anywhere()
                 .w_full()
                 .selectable(true)
-                .selection_color(t.kit.selection())
+                .selection_color(theme.kit.selection())
         };
         card = card.child(
             col()
@@ -184,25 +190,25 @@ fn command_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
                     stick_bottom: tool.status == ToolBadge::Running,
                 })
                 .child(col().w_full().padding(S10).child(output_el))
-                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit)),
+                .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit)),
         );
     }
 
     if let Some(exit_text) = exit_footer_text(tool) {
-        card = card.child(ui::rule(t)).child(
+        card = card.child(ui::rule(theme)).child(
             row()
                 .key("cmd-exit")
                 .w_full()
                 .px(S10)
                 .py(S4)
-                .child(text(exit_text).font(t.mono_small).color(t.danger)),
+                .child(text(exit_text).font(theme.mono_small).color(theme.danger)),
         );
     }
 
     card
 }
 
-fn cmd_header(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
+fn cmd_header(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
     let cmd = tool
         .input
         .as_deref()
@@ -210,7 +216,7 @@ fn cmd_header(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
         .trim_start_matches("$ ");
     let cmd_copy = cmd.to_owned();
     let copy_id = format!("copy-cmd-{}", tool.key);
-    let copied = s.model.timeline.copied_key.as_deref() == Some(copy_id.as_str());
+    let copied = desktop.model.timeline.copied_key.as_deref() == Some(copy_id.as_str());
 
     let header = row()
         .key("cmd-header")
@@ -219,11 +225,11 @@ fn cmd_header(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
         .py(S6)
         .gap(S6)
         .center_y()
-        .fill(t.surface_recessed)
+        .fill(theme.surface_recessed)
         .child(
             text(format!("$ {cmd}"))
-                .font(t.mono_small)
-                .color(t.text_secondary)
+                .font(theme.mono_small)
+                .color(theme.text_secondary)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -236,66 +242,66 @@ fn cmd_header(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
             .help("Copy command")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                s.timeline_copy_with_feedback(copy_id.clone(), cmd_copy.clone(), tx);
+            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                desktop.timeline_copy_with_feedback(copy_id.clone(), cmd_copy.clone(), tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("copy-cmd"),
     )
 }
 
-fn dynamic_tool_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
-    let mut card = inspector_frame("mcp-card", t);
+fn dynamic_tool_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
+    let mut card = inspector_frame("mcp-card", theme);
 
     if let Some(args) = &tool.record.arguments {
         card = card
-            .child(section_head("Arguments", t))
-            .child(ui::rule(t))
+            .child(section_head("Arguments", theme))
+            .child(ui::rule(theme))
             .child(output_scroll(
                 "mcp-args",
-                literal_output(args, t),
+                literal_output(args, theme),
                 180.0,
                 false,
-                t,
+                theme,
             ));
     }
 
     let trimmed = tool.output.trim_end();
     if !trimmed.is_empty() {
         if tool.record.arguments.is_some() {
-            card = card.child(ui::rule(t));
+            card = card.child(ui::rule(theme));
         }
         let streaming = tool.status == ToolBadge::Running;
         card = card
-            .child(section_head("Output", t))
-            .child(ui::rule(t))
+            .child(section_head("Output", theme))
+            .child(ui::rule(theme))
             .child(output_scroll(
                 "mcp-out",
-                tool_output(s, trimmed, tool.output_is_json, streaming, t),
+                tool_output(desktop, trimmed, tool.output_is_json, streaming, theme),
                 240.0,
                 streaming,
-                t,
+                theme,
             ));
     }
 
     card
 }
 
-fn inspector_frame(key: &str, t: &Theme) -> El {
+fn inspector_frame(key: &str, theme: &Theme) -> El {
     col()
         .key(key)
         .w_full()
         .radius(RADIUS_CONTROL)
-        .fill(t.surface)
-        .border(HAIRLINE, t.hairline)
+        .fill(theme.surface)
+        .border(HAIRLINE, theme.hairline)
         .clip_rounded(RADIUS_CONTROL)
 }
 
-fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) -> El {
+fn plain_output_inspector(desktop: &Desktop, tool: &ToolRow, mono: bool, theme: &Theme) -> El {
     let copied = tool.output.clone();
     let header_title = tool.target.as_ref().filter(|_| mono).map_or_else(
         || "Output".to_owned(),
-        |target| relative_path(&s.model, &target.path).to_owned(),
+        |target| relative_path(&desktop.model, &target.path).to_owned(),
     );
     let head = row()
         .w_full()
@@ -303,11 +309,11 @@ fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) ->
         .py(S6)
         .gap(S6)
         .center_y()
-        .fill(t.surface_recessed)
+        .fill(theme.surface_recessed)
         .child(
             text(header_title)
-                .font(t.mono_small)
-                .color(t.muted)
+                .font(theme.mono_small)
+                .color(theme.muted)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -321,57 +327,57 @@ fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) ->
                 .on_press_tx(move |_: &mut Desktop, tx: &mut Tx| {
                     tx.copy(copied.clone());
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("copy"),
         );
     let streaming = tool.status == ToolBadge::Running;
-    inspector_frame("plain-card", t)
+    inspector_frame("plain-card", theme)
         .child(head)
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
         .child(output_scroll(
             "plain-scroll",
             tool_output(
-                s,
+                desktop,
                 tool.output.trim_end(),
                 mono || tool.output_is_json,
                 streaming,
-                t,
+                theme,
             ),
             CMD_OUTPUT_MAX_H,
             streaming,
-            t,
+            theme,
         ))
 }
 
-fn section_head(label: &str, t: &Theme) -> El {
+fn section_head(label: &str, theme: &Theme) -> El {
     row()
         .w_full()
         .px(S10)
         .py(S6)
-        .fill(t.surface_recessed)
-        .child(text(label).font(t.micro_medium).color(t.muted))
+        .fill(theme.surface_recessed)
+        .child(text(label).font(theme.micro_medium).color(theme.muted))
 }
 
 /// Keep source reads and structured JSON literal. Text results from other
 /// tools use the same Markdown renderer as reasoning.
-fn tool_output(s: &Desktop, body: &str, literal: bool, streaming: bool, t: &Theme) -> El {
+fn tool_output(desktop: &Desktop, body: &str, literal: bool, streaming: bool, theme: &Theme) -> El {
     if literal {
-        literal_output(body, t)
+        literal_output(body, theme)
     } else {
-        activity_markdown(s, body, t.ui, t.text, streaming, true, t)
+        activity_markdown(desktop, body, theme.ui, theme.text, streaming, true, theme)
     }
 }
 
-fn literal_output(body: &str, t: &Theme) -> El {
+fn literal_output(body: &str, theme: &Theme) -> El {
     text(body)
-        .font(t.mono_small)
-        .color(t.text)
+        .font(theme.mono_small)
+        .color(theme.text)
         .wrap_anywhere()
         .selectable(true)
-        .selection_color(t.kit.selection())
+        .selection_color(theme.kit.selection())
 }
 
-fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, t: &Theme) -> El {
+fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, theme: &Theme) -> El {
     col()
         .key(key)
         .w_full()
@@ -380,22 +386,22 @@ fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, t: &Them
         .scroll(ScrollSpec { stick_bottom })
         .scroll_fade(rune::ScrollFade::strength(crate::theme::S16).linear())
         .child(col().w_full().padding(S10).child(output))
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
-fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
+fn full_output_status(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> Option<El> {
     let full = tool.full?;
     let entry = tool.entry?;
     if full <= viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES {
-        return s
+        return desktop
             .model
             .connection
             .live
-            .has_entry_fetch(s.model.selection.selected()?, entry)
+            .has_entry_fetch(desktop.model.selection.selected()?, entry)
             .then(|| {
                 text("Loading full output…")
-                    .font(t.small)
-                    .color(t.muted)
+                    .font(theme.small)
+                    .color(theme.muted)
                     .px(S10)
                     .py(S6)
             });
@@ -408,12 +414,12 @@ fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
             crate::attachments::compact_bytes(full)
         ))
         .variant(rune_kit::ButtonVariant::GhostMuted)
-        .control_size(crate::theme::Size::Micro.kit())
-        .disabled(!s.model.connected())
-        .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-            s.timeline_open_entry_preview(key.clone(), entry, title.clone(), tx);
+        .control_size(Size::Micro.kit())
+        .disabled(!desktop.model.connected())
+        .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            desktop.timeline_open_entry_preview(key.clone(), entry, title.clone(), tx);
         })
-        .build(&t.kit)
+        .build(&theme.kit)
         .key("view-full-output"),
     )
 }

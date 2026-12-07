@@ -245,7 +245,9 @@ impl LiveSession {
             || self
                 .queued_entries
                 .iter()
-                .any(|(t, _, e, _)| *t == thread && *e == entry)
+                .any(|(pending_thread, _, pending_entry, _)| {
+                    *pending_thread == thread && *pending_entry == entry
+                })
     }
 
     /// Enqueues or starts an entry hydration up to

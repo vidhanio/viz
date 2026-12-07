@@ -18,14 +18,14 @@ const INFO_TRIGGER_KEY: &str = "sidebar-info-trigger";
 const FOOTER_HEIGHT: f32 = 40.0;
 
 /// Clean `40px` footer bar anchored below the Settled drawer.
-pub(super) fn footer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
-    let multi = m.connection.environments.len() > 1;
-    let transcript = m.transcript();
+pub(super) fn footer(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
+    let model = &desktop.model;
+    let multi = model.connection.environments.len() > 1;
+    let transcript = model.transcript();
     let main_has_retry = transcript
         .is_none_or(|thread| thread.items.is_empty() && thread.before.is_none())
-        && !m.busy();
-    let show_retry = matches!(m.connection.status, Status::Error(_)) && !main_has_retry;
+        && !model.busy();
+    let show_retry = matches!(model.connection.status, Status::Error(_)) && !main_has_retry;
 
     let mut bar = row()
         .key("sidebar-footer-bar")
@@ -36,10 +36,10 @@ pub(super) fn footer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .center_y();
 
     if multi {
-        bar = bar.child(environment_switcher(s, t, layer));
+        bar = bar.child(environment_switcher(desktop, theme, layer));
     } else {
         bar = bar
-            .child(single_env_status(s, t, layer))
+            .child(single_env_status(desktop, theme, layer))
             .child(rune::spacer());
     }
 
@@ -48,30 +48,30 @@ pub(super) fn footer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
             rune_kit::Button::new("Retry")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(|s: &mut Desktop, tx| {
-                    s.reconnect(tx);
+                .on_press_tx(|desktop: &mut Desktop, tx| {
+                    desktop.reconnect(tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("retry"),
         );
     }
 
-    bar = bar.child(info_button(s, t, layer));
+    bar = bar.child(info_button(desktop, theme, layer));
 
     col()
         .key("sidebar-footer")
         .w_full()
-        .child(ui::rule(t).key("footer-rule"))
+        .child(ui::rule(theme).key("footer-rule"))
         .child(bar)
 }
 
-fn single_env_status(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
-    let open = m.sidebar.env_menu;
-    let (dot_color, label, detail) = connection_summary(s, t);
-    let current = m.active_env_key();
-    let display = if m.connected() { current } else { label };
-    let machine = match m
+fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
+    let model = &desktop.model;
+    let open = model.sidebar.env_menu;
+    let (dot_color, label, detail) = connection_summary(desktop, theme);
+    let current = model.active_env_key();
+    let display = if model.connected() { current } else { label };
+    let machine = match model
         .connection
         .environments
         .iter()
@@ -93,22 +93,26 @@ fn single_env_status(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .center_y()
         .radius(RADIUS_CONTROL)
         .hover_group()
-        .hover(t.hover_wash)
-        .press(t.pressed_wash)
+        .hover(theme.hover_wash)
+        .press(theme.pressed_wash)
         .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
-        .on_press(|s: &mut Desktop| s.sidebar_toggle_env_menu())
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+        .on_press(|desktop: &mut Desktop| desktop.sidebar_toggle_env_menu())
         .child(ui::dot(dot_color))
         .child(
             icon(machine, ICON_SMALL + 1.0)
-                .color(if open { t.text } else { t.icon_muted })
-                .group_color(t.text)
+                .color(if open { theme.text } else { theme.icon_muted })
+                .group_color(theme.text)
                 .a11y_hidden(),
         )
         .child(
             text(display)
-                .font(t.small_medium)
-                .color(if m.connected() { t.text } else { t.muted })
+                .font(theme.small_medium)
+                .color(if model.connected() {
+                    theme.text
+                } else {
+                    theme.muted
+                })
                 .truncate()
                 .a11y_hidden(),
         );
@@ -117,7 +121,7 @@ fn single_env_status(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .placement(Placement::TopStart)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|s: &mut Desktop| s.sidebar_close_env_menu())
+        .on_close(|desktop: &mut Desktop| desktop.sidebar_close_env_menu())
         .trigger(trigger);
     if open {
         let mut item = MenuItem::new(current)
@@ -125,58 +129,68 @@ fn single_env_status(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
             .checked(true);
         item = item.description(detail);
         menu = menu.item(item);
-        if matches!(m.connection.status, Status::Error(_)) {
+        if matches!(model.connection.status, Status::Error(_)) {
             menu = menu.separator().item(
                 MenuItem::new("Reconnect")
                     .icon(&ui::REFRESH_CW)
-                    .on_select_tx(|s: &mut Desktop, tx| {
-                        s.sidebar_close_env_menu();
-                        s.reconnect(tx);
+                    .on_select_tx(|desktop: &mut Desktop, tx| {
+                        desktop.sidebar_close_env_menu();
+                        desktop.reconnect(tx);
                     }),
             );
         }
     }
-    menu.build(&t.overlay, layer)
+    menu.build(&theme.overlay, layer)
 }
 
-fn environment_switcher(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
-    let open = m.sidebar.env_menu;
-    let current = m
+fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
+    let model = &desktop.model;
+    let open = model.sidebar.env_menu;
+    let current = model
         .connection
         .environment
         .as_deref()
-        .or_else(|| m.connection.environments.first().map(|env| env.id.as_str()))
-        .unwrap_or_else(|| m.active_env_key());
-    let active_env = m
+        .or_else(|| {
+            model
+                .connection
+                .environments
+                .first()
+                .map(|env| env.id.as_str())
+        })
+        .unwrap_or_else(|| model.active_env_key());
+    let active_env = model
         .connection
         .environments
         .iter()
         .find(|env| env.id == current);
-    let (color, note, help) = match &m.connection.status {
+    let (color, note, help) = match &model.connection.status {
         Status::Connecting => (
-            t.warning,
+            theme.warning,
             Some("Connecting…"),
-            m.connection.endpoint.as_deref().unwrap_or("Connecting…"),
+            model
+                .connection
+                .endpoint
+                .as_deref()
+                .unwrap_or("Connecting…"),
         ),
-        Status::Incompatible(message) => (t.danger, Some("Incompatible"), message.as_str()),
-        Status::Error(message) => (t.danger, Some("Offline"), message.as_str()),
+        Status::Incompatible(message) => (theme.danger, Some("Incompatible"), message.as_str()),
+        Status::Error(message) => (theme.danger, Some("Offline"), message.as_str()),
         Status::Connected { .. } => match active_env.map(|env| env.status) {
             Some(EnvironmentStatus::Unreachable) => (
-                t.faint,
+                theme.faint,
                 Some("Unreachable"),
                 active_env
                     .and_then(|env| env.url.as_deref())
                     .unwrap_or("Unreachable"),
             ),
             Some(EnvironmentStatus::Reachable) => (
-                t.success,
+                theme.success,
                 None,
                 active_env
                     .and_then(|env| env.url.as_deref())
                     .unwrap_or("Reachable"),
             ),
-            Some(EnvironmentStatus::Local) | None => (t.success, None, "Local"),
+            Some(EnvironmentStatus::Local) | None => (theme.success, None, "Local"),
         },
     };
     let machine = match active_env.map(|env| env.status) {
@@ -191,71 +205,82 @@ fn environment_switcher(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .help(help)
         .expanded(open)
         .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .hover_group()
-        .hover(t.hover_wash)
-        .press(t.pressed_wash)
+        .hover(theme.hover_wash)
+        .press(theme.pressed_wash)
         .w_full()
         .h(Size::Compact.height())
         .px(S8)
         .gap(S6)
         .center_y()
         .radius(RADIUS_CONTROL)
-        .on_press(|s: &mut Desktop| s.sidebar_toggle_env_menu())
+        .on_press(|desktop: &mut Desktop| desktop.sidebar_toggle_env_menu())
         .child(ui::dot(color))
         .child(
             icon(machine, ICON_SMALL + 1.0)
-                .color(if open { t.text } else { t.muted })
-                .group_color(t.text)
+                .color(if open { theme.text } else { theme.muted })
+                .group_color(theme.text)
                 .a11y_hidden(),
         )
         .child(
             text(current)
-                .font(t.small_medium)
-                .color(t.text)
+                .font(theme.small_medium)
+                .color(theme.text)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .truncate()
                 .a11y_hidden(),
         )
-        .children(note.map(|note| text(note).font(t.micro).color(t.faint).a11y_hidden()))
+        .children(note.map(|note| {
+            text(note)
+                .font(theme.micro)
+                .color(theme.faint)
+                .a11y_hidden()
+        }))
         .child(
             icon(&ui::CHEVRONS_UP_DOWN, ICON_SMALL)
                 .key("chevron")
-                .color(if open { t.text } else { t.faint })
-                .group_color(t.text)
+                .color(if open { theme.text } else { theme.faint })
+                .group_color(theme.text)
                 .a11y_hidden(),
         );
     let mut menu = Menu::new("environment-picker")
         .placement(Placement::TopStart)
         .min_width(ui::MENU_WIDTH)
         .open(open)
-        .on_close(|s: &mut Desktop| s.sidebar_close_env_menu())
+        .on_close(|desktop: &mut Desktop| desktop.sidebar_close_env_menu())
         .trigger(trigger);
     if open {
-        menu = ui::menu_items(menu, environment_items(s, t));
+        menu = ui::menu_items(menu, environment_items(desktop, theme));
     }
-    menu.build(&t.overlay, layer).grow(1.0).shrink().min_w(0.0)
+    menu.build(&theme.overlay, layer)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
 }
 
-fn environment_items<'a>(s: &'a Desktop, t: &'a Theme) -> impl Iterator<Item = MenuItem> + 'a {
-    let m = &s.model;
-    m.connection.environments.iter().map(move |env| {
+fn environment_items<'a>(
+    desktop: &'a Desktop,
+    theme: &'a Theme,
+) -> impl Iterator<Item = MenuItem> + 'a {
+    let model = &desktop.model;
+    model.connection.environments.iter().map(move |env| {
         let id = env.id.clone();
-        let selected = m.connection.environment.as_deref() == Some(env.id.as_str());
+        let selected = model.connection.environment.as_deref() == Some(env.id.as_str());
         let offline = env.status == EnvironmentStatus::Unreachable;
         let (status_label, dot_color) = match env.status {
-            EnvironmentStatus::Local => ("Local", t.success),
-            EnvironmentStatus::Reachable => ("Reachable", t.success),
-            EnvironmentStatus::Unreachable => ("Offline", t.faint),
+            EnvironmentStatus::Local => ("Local", theme.success),
+            EnvironmentStatus::Reachable => ("Reachable", theme.success),
+            EnvironmentStatus::Unreachable => ("Offline", theme.faint),
         };
         let mut item = MenuItem::new(&env.id)
             .lead(ui::dot(dot_color))
             .checked(selected)
             .disabled(offline)
-            .on_select_tx(move |s: &mut Desktop, tx| {
-                s.open_in_environment(id.clone(), None, Some(tx));
+            .on_select_tx(move |desktop: &mut Desktop, tx| {
+                desktop.open_in_environment(id.clone(), None, Some(tx));
             });
         if let Some(url) = &env.url {
             item = item.description(url);
@@ -269,21 +294,21 @@ fn environment_items<'a>(s: &'a Desktop, t: &'a Theme) -> impl Iterator<Item = M
     })
 }
 
-fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
-    let open = s.model.sidebar.info_menu;
+fn info_button(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
+    let open = desktop.model.sidebar.info_menu;
     let trigger = rune_kit::IconButton::new(&ui::SETTINGS)
         .help("Shortcuts & config")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .expanded(open)
-        .on_press_tx(|s: &mut Desktop, tx| s.sidebar_toggle_info_menu(tx))
-        .build(&t.kit)
+        .on_press_tx(|desktop: &mut Desktop, tx| desktop.sidebar_toggle_info_menu(tx))
+        .build(&theme.kit)
         .key(INFO_TRIGGER_KEY);
 
     if !open {
         return trigger;
     }
-    let close = |s: &mut Desktop| s.sidebar_close_info_menu();
+    let close = |desktop: &mut Desktop| desktop.sidebar_close_info_menu();
     let shortcuts = [
         ("Command palette", Bind::Palette),
         ("Toggle sidebar", Bind::Sidebar),
@@ -299,14 +324,14 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(S8)
                 .center_y()
-                .child(text(label).font(t.small).color(t.muted).grow(1.0))
-                .child(ui::keybind(caps, t)),
+                .child(text(label).font(theme.small).color(theme.muted).grow(1.0))
+                .child(ui::keybind(caps, theme)),
         );
     }
-    body = body.child(ui::rule(t)).child(
+    body = body.child(ui::rule(theme)).child(
         text("Process settings live in config.toml")
-            .font(t.micro)
-            .color(t.faint),
+            .font(theme.micro)
+            .color(theme.faint),
     );
     Popover::new("sidebar-info-popover")
         .trigger(trigger)
@@ -317,23 +342,34 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .open(true)
         .on_close(close)
         .child(body)
-        .build(&t.overlay, layer)
+        .build(&theme.overlay, layer)
 }
 
-fn connection_summary<'a>(s: &'a Desktop, t: &Theme) -> (rune::Color, &'static str, &'a str) {
-    let m = &s.model;
-    match &m.connection.status {
+fn connection_summary<'a>(
+    desktop: &'a Desktop,
+    theme: &Theme,
+) -> (rune::Color, &'static str, &'a str) {
+    let model = &desktop.model;
+    match &model.connection.status {
         Status::Connecting => (
-            t.warning,
+            theme.warning,
             "Connecting…",
-            m.connection.endpoint.as_deref().unwrap_or("Connecting…"),
+            model
+                .connection
+                .endpoint
+                .as_deref()
+                .unwrap_or("Connecting…"),
         ),
         Status::Connected { version } => (
-            t.success,
+            theme.success,
             "Connected",
-            m.connection.endpoint.as_deref().unwrap_or(version.as_str()),
+            model
+                .connection
+                .endpoint
+                .as_deref()
+                .unwrap_or(version.as_str()),
         ),
-        Status::Incompatible(message) => (t.danger, "Incompatible", message.as_str()),
-        Status::Error(message) => (t.danger, "Offline", message.as_str()),
+        Status::Incompatible(message) => (theme.danger, "Incompatible", message.as_str()),
+        Status::Error(message) => (theme.danger, "Offline", message.as_str()),
     }
 }

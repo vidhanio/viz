@@ -386,7 +386,10 @@ impl Model {
         }
         let id = self.selection.selected()?;
         self.summary(id).map_or_else(
-            || self.thread_state().and_then(|s| s.project.as_deref()),
+            || {
+                self.thread_state()
+                    .and_then(|thread| thread.project.as_deref())
+            },
             |summary| summary.project.as_deref(),
         )
     }
@@ -402,7 +405,7 @@ impl Model {
     #[must_use]
     pub fn busy(&self) -> bool {
         matches!(
-            self.thread_state().map(|s| s.status),
+            self.thread_state().map(|thread| thread.status),
             Some(ThreadStatus::Working)
         )
     }
@@ -525,7 +528,7 @@ impl Model {
     pub fn window_title(&self) -> &'static str {
         match (
             &self.connection.status,
-            self.thread_state().map(|s| s.status),
+            self.thread_state().map(|thread| thread.status),
         ) {
             (Status::Incompatible(_), _) => "viz — Incompatible",
             (Status::Error(_), _) => "viz — Offline",
@@ -574,8 +577,8 @@ impl Model {
         let from = top_level(self.cache(), from, environment);
         let to = top_level(self.cache(), to, environment);
         match outline.positions(from, to) {
-            (Some(a), Some(b)) if b > a => PaneSwitch::Down,
-            (Some(a), Some(b)) if b < a => PaneSwitch::Up,
+            (Some(previous), Some(next)) if next > previous => PaneSwitch::Down,
+            (Some(previous), Some(next)) if next < previous => PaneSwitch::Up,
             _ => PaneSwitch::Fade,
         }
     }
@@ -607,8 +610,13 @@ pub fn thread_title(thread: &ThreadSummary) -> &str {
 #[must_use]
 pub fn worktree_label(checkouts: Option<&Checkouts>, path: &str) -> String {
     checkouts
-        .and_then(|c| c.worktrees.iter().find(|w| w.path == path))
-        .and_then(|w| w.branch.clone())
+        .and_then(|checkouts| {
+            checkouts
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.path == path)
+        })
+        .and_then(|worktree| worktree.branch.clone())
         .unwrap_or_else(|| {
             std::path::Path::new(path)
                 .file_name()

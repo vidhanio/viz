@@ -41,19 +41,19 @@ const NARROW_WIDTH: f32 = 640.0;
 
 /// Whether the main pane should render the centered Home / Draft Hero screen.
 #[must_use]
-pub const fn is_active(m: &Model) -> bool {
-    m.connected() && m.selection.selected().is_none()
+pub const fn is_active(model: &Model) -> bool {
+    model.connected() && model.selection.selected().is_none()
 }
 
 /// Renders the centered Home / Draft Hero surface and mounts its project
 /// picker / context strip overlays into `layer`.
-pub fn view(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
-    if m.selection.new_thread().is_none() && !m.cache().has_projects() {
-        return zero_projects_hero(t);
+pub fn view(desktop: &Desktop, window: [f32; 2], theme: &Theme, layer: &mut Vec<El>) -> El {
+    let model = &desktop.model;
+    if model.selection.new_thread().is_none() && !model.cache().has_projects() {
+        return zero_projects_hero(theme);
     }
 
-    let sidebar_w = s.widgets.sidebar_pane.shown_width();
+    let sidebar_w = desktop.widgets.sidebar_pane.shown_width();
     let main_width = (window[0] - sidebar_w).max(320.0);
     let lane_width = CHAT_LANE_PADDING_X
         .mul_add(-2.0, main_width)
@@ -65,14 +65,14 @@ pub fn view(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El
         .combined(Transition::opacity())
         .springs(motion::TITLE_PAIR);
 
-    let hero = match m.project() {
-        Some(project) => state_b_hero(s, project, lane_width, narrow, t, layer),
-        None => state_a_hero(s, narrow, t, layer),
+    let hero = match model.project() {
+        Some(project) => state_b_hero(desktop, project, lane_width, narrow, theme, layer),
+        None => state_a_hero(desktop, narrow, theme, layer),
     }
     .key("home-hero-heading")
     .transition(hero_exit);
 
-    let dock = composer::home_composer(s, lane_width, window, t, layer);
+    let dock = composer::home_composer(desktop, lane_width, window, theme, layer);
 
     let content = col()
         .key("home-column")
@@ -110,9 +110,13 @@ pub fn view(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El
 }
 
 /// State A: No project selected (`"What should we work on?"` + `"No project"`).
-fn state_a_hero(s: &Desktop, narrow: bool, t: &Theme, layer: &mut Vec<El>) -> El {
-    let open = is_project_picker_open(s);
-    let headline_font = if narrow { t.hero_narrow } else { t.hero };
+fn state_a_hero(desktop: &Desktop, narrow: bool, theme: &Theme, layer: &mut Vec<El>) -> El {
+    let open = is_project_picker_open(desktop);
+    let headline_font = if narrow {
+        theme.hero_narrow
+    } else {
+        theme.hero
+    };
 
     let trigger = row()
         .key(PROJECT_TRIGGER_KEY)
@@ -120,12 +124,12 @@ fn state_a_hero(s: &Desktop, narrow: bool, t: &Theme, layer: &mut Vec<El>) -> El
         .label("Project: No project")
         .expanded(open)
         .focusable(true)
-        .focus_ring(HAIRLINE, S2, t.accent)
+        .focus_ring(HAIRLINE, S2, theme.accent)
         .hover_group()
         .radius(RADIUS_SM)
         .px(S4)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.toggle_home_project_picker(tx);
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.toggle_home_project_picker(tx);
         })
         .child(
             col()
@@ -134,15 +138,15 @@ fn state_a_hero(s: &Desktop, narrow: bool, t: &Theme, layer: &mut Vec<El>) -> El
                 .a11y_hidden()
                 .child(
                     text("No project")
-                        .font(t.ui)
-                        .color(if open { t.text } else { t.muted })
-                        .group_color(t.text),
+                        .font(theme.ui)
+                        .color(if open { theme.text } else { theme.muted })
+                        .group_color(theme.text),
                 )
-                .child(hover_underline(open, t.text, t.muted)),
+                .child(hover_underline(open, theme.text, theme.muted)),
         );
 
     if open {
-        project_picker::popover(s, t, layer);
+        project_picker::popover(desktop, theme, layer);
     }
 
     col()
@@ -152,7 +156,7 @@ fn state_a_hero(s: &Desktop, narrow: bool, t: &Theme, layer: &mut Vec<El>) -> El
         .child(
             text("What should we work on?")
                 .font(headline_font)
-                .color(t.text_strong)
+                .color(theme.text_strong)
                 .align(Align::Center),
         )
         .child(row().mt(S8).h(S24).center().child(trigger))
@@ -161,14 +165,14 @@ fn state_a_hero(s: &Desktop, narrow: bool, t: &Theme, layer: &mut Vec<El>) -> El
 /// State B: Project selected (`"What should we build in <project>?"` +
 /// `"or start without a project"`).
 fn state_b_hero(
-    s: &Desktop,
+    desktop: &Desktop,
     project: &Project,
     lane_width: f32,
     narrow: bool,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
-    let open = is_project_picker_open(s);
+    let open = is_project_picker_open(desktop);
     let approx_chars = "What should we build in ?".len() + project.name.chars().count();
     #[expect(
         clippy::cast_precision_loss,
@@ -178,13 +182,13 @@ fn state_b_hero(
     let inline_fit = !narrow && estimated_w <= lane_width - 16.0;
 
     let heading = if inline_fit {
-        state_b_inline_heading(project, open, t)
+        state_b_inline_heading(project, open, theme)
     } else {
-        state_b_stacked_heading(project, lane_width, narrow, open, t)
+        state_b_stacked_heading(project, lane_width, narrow, open, theme)
     };
 
     if open {
-        project_picker::popover(s, t, layer);
+        project_picker::popover(desktop, theme, layer);
     }
 
     let without_shortcut = Bind::NewThreadWithoutProject.label();
@@ -195,12 +199,12 @@ fn state_b_hero(
         .help(format!("Start without a project ({without_shortcut})"))
         .shortcut_hint(&without_shortcut)
         .focusable(true)
-        .focus_ring(HAIRLINE, S2, t.accent)
+        .focus_ring(HAIRLINE, S2, theme.accent)
         .hover_group()
         .radius(RADIUS_SM)
         .px(S4)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.start_without_project(tx);
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.start_without_project(tx);
         })
         .child(
             col()
@@ -209,11 +213,11 @@ fn state_b_hero(
                 .a11y_hidden()
                 .child(
                     text("or start without a project")
-                        .font(t.ui)
-                        .color(t.faint)
-                        .group_color(t.muted),
+                        .font(theme.ui)
+                        .color(theme.faint)
+                        .group_color(theme.muted),
                 )
-                .child(hover_underline(false, t.muted, t.muted)),
+                .child(hover_underline(false, theme.muted, theme.muted)),
         );
 
     col()
@@ -224,10 +228,10 @@ fn state_b_hero(
         .child(row().mt(S8).h(S24).center().child(without))
 }
 
-fn state_b_inline_heading(project: &Project, open: bool, t: &Theme) -> El {
+fn state_b_inline_heading(project: &Project, open: bool, theme: &Theme) -> El {
     let project_font = TextStyle {
         weight: 520.0,
-        ..t.hero
+        ..theme.hero
     };
     let trigger = row()
         .key(PROJECT_TRIGGER_KEY)
@@ -235,12 +239,12 @@ fn state_b_inline_heading(project: &Project, open: bool, t: &Theme) -> El {
         .label(format!("Project: {}", project.name))
         .expanded(open)
         .focusable(true)
-        .focus_ring(HAIRLINE, S2, t.accent)
+        .focus_ring(HAIRLINE, S2, theme.accent)
         .hover_group()
         .radius(RADIUS_SM)
         .px(S4)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.toggle_home_project_picker(tx);
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.toggle_home_project_picker(tx);
         })
         .child(
             col()
@@ -251,21 +255,25 @@ fn state_b_inline_heading(project: &Project, open: bool, t: &Theme) -> El {
                     row()
                         .center_y()
                         .gap(S8)
-                        .child(ui::project_mark(Some(project), 22.0, t))
-                        .child(text(&project.name).font(project_font).color(t.text_strong)),
+                        .child(ui::project_mark(Some(project), 22.0, theme))
+                        .child(
+                            text(&project.name)
+                                .font(project_font)
+                                .color(theme.text_strong),
+                        ),
                 )
-                .child(hover_underline(open, t.text_strong, t.muted)),
+                .child(hover_underline(open, theme.text_strong, theme.muted)),
         );
     row()
         .w_full()
         .center()
         .child(
             text("What should we build in ")
-                .font(t.hero)
-                .color(t.text_strong),
+                .font(theme.hero)
+                .color(theme.text_strong),
         )
         .child(trigger)
-        .child(text("?").font(t.hero).color(t.text_strong))
+        .child(text("?").font(theme.hero).color(theme.text_strong))
 }
 
 fn state_b_stacked_heading(
@@ -273,14 +281,18 @@ fn state_b_stacked_heading(
     lane_width: f32,
     narrow: bool,
     open: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let headline_font = if narrow { t.hero_narrow } else { t.hero };
+    let headline_font = if narrow {
+        theme.hero_narrow
+    } else {
+        theme.hero
+    };
     let trigger_font = TextStyle {
         size: 16.0,
         line_height: 22.0,
         weight: 520.0,
-        ..t.ui_medium
+        ..theme.ui_medium
     };
     let trigger = row()
         .key(PROJECT_TRIGGER_KEY)
@@ -288,13 +300,13 @@ fn state_b_stacked_heading(
         .label(format!("Project: {}", project.name))
         .expanded(open)
         .focusable(true)
-        .focus_ring(HAIRLINE, S2, t.accent)
+        .focus_ring(HAIRLINE, S2, theme.accent)
         .hover_group()
         .radius(RADIUS_SM)
         .px(S6)
         .py(S2)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.toggle_home_project_picker(tx);
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.toggle_home_project_picker(tx);
         })
         .child(
             col()
@@ -305,21 +317,21 @@ fn state_b_stacked_heading(
                     row()
                         .center_y()
                         .gap(S6)
-                        .child(ui::project_mark(Some(project), 16.0, t))
+                        .child(ui::project_mark(Some(project), 16.0, theme))
                         .child(
                             text(&project.name)
                                 .font(trigger_font)
-                                .color(t.text_strong)
+                                .color(theme.text_strong)
                                 .max_w(lane_width - 64.0)
                                 .truncate(),
                         )
                         .child(
                             motion::chevron(&ui::CHEVRON_OPEN, ICON_MD, open, std::f32::consts::PI)
-                                .color(t.muted)
-                                .group_color(t.text),
+                                .color(theme.muted)
+                                .group_color(theme.text),
                         ),
                 )
-                .child(hover_underline(open, t.text, t.muted)),
+                .child(hover_underline(open, theme.text, theme.muted)),
         );
     col()
         .w_full()
@@ -328,32 +340,32 @@ fn state_b_stacked_heading(
         .child(
             text("What should we build?")
                 .font(headline_font)
-                .color(t.text_strong)
+                .color(theme.text_strong)
                 .align(Align::Center),
         )
         .child(trigger)
 }
 
 /// State C: Zero projects configured on first launch.
-fn zero_projects_hero(t: &Theme) -> El {
+fn zero_projects_hero(theme: &Theme) -> El {
     let add = rune_kit::Button::new("Add project")
         .variant(ButtonVariant::Submit)
         .control_size(Size::Default.kit())
         .icon(&ui::PLUS)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.project_pick_folder(crate::state::projects::Destination::Add, tx);
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.project_pick_folder(crate::state::projects::Destination::Add, tx);
         })
-        .build(&t.kit)
+        .build(&theme.kit)
         .key("hero-add-project");
 
     let without = rune_kit::Button::new("Start without a project")
         .variant(ButtonVariant::Neutral)
         .control_size(Size::Default.kit())
         .icon(&ui::MESSAGE_SQUARE_DASHED)
-        .on_press_tx(|s: &mut Desktop, tx| {
-            s.sidebar_new_thread_in(None, None, tx);
+        .on_press_tx(|desktop: &mut Desktop, tx| {
+            desktop.sidebar_new_thread_in(None, None, tx);
         })
-        .build(&t.kit)
+        .build(&theme.kit)
         .key("hero-without-project");
 
     col()
@@ -370,14 +382,14 @@ fn zero_projects_hero(t: &Theme) -> El {
                 .items_center()
                 .child(
                     text("What should we work on?")
-                        .font(t.hero)
-                        .color(t.text_strong)
+                        .font(theme.hero)
+                        .color(theme.text_strong)
                         .align(Align::Center),
                 )
                 .child(
                     text("Add a project, or start without one.")
-                        .font(t.ui)
-                        .color(t.muted)
+                        .font(theme.ui)
+                        .color(theme.muted)
                         .align(Align::Center)
                         .mt(S8),
                 )
@@ -402,7 +414,7 @@ fn hover_underline(always_visible: bool, open_color: Color, hover_color: Color) 
     }
 }
 
-fn is_project_picker_open(s: &Desktop) -> bool {
-    let sending = s.model.launch_sending();
-    s.model.composer.open_picker == Some(crate::state::Picker::HomeProject) && !sending
+fn is_project_picker_open(desktop: &Desktop) -> bool {
+    let sending = desktop.model.launch_sending();
+    desktop.model.composer.open_picker == Some(crate::state::Picker::HomeProject) && !sending
 }

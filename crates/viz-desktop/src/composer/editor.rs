@@ -22,28 +22,34 @@ const DRAFT_SCROLL_KEY: &str = "composer-draft-scroll";
 
 /// Builds the flat composer card with inline chips, attachments strip,
 /// drag-over highlight, footer controls, and circular primary CTA.
-pub fn card(s: &Desktop, is_home: bool, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) -> El {
-    let m = &s.model;
-    let placeholder = if m.connected() {
+pub fn card(
+    desktop: &Desktop,
+    is_home: bool,
+    window: [f32; 2],
+    theme: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let model = &desktop.model;
+    let placeholder = if model.connected() {
         "Ask anything. @ files, ^ models, & threads, $ skills, / commands"
     } else {
         "Offline"
     };
 
-    let field = draft_field(s, placeholder, t);
+    let field = draft_field(desktop, placeholder, theme);
 
-    let has_attachments = !m.composer.draft.attachments.is_empty();
-    let border = if m.composer.drag_over {
-        t.accent
-    } else if s.widgets.draft.focused {
-        t.border_strong
+    let has_attachments = !model.composer.draft.attachments.is_empty();
+    let border = if model.composer.drag_over {
+        theme.accent
+    } else if desktop.widgets.draft.focused {
+        theme.border_strong
     } else {
-        t.border_control
+        theme.border_control
     };
 
-    let attach = (m.connected()
-        && (is_home || m.selection.new_thread().is_some() || m.thread_state().is_some()))
-    .then(|| attachment_io::button(s, t));
+    let attach = (model.connected()
+        && (is_home || model.selection.new_thread().is_some() || model.thread_state().is_some()))
+    .then(|| attachment_io::button(desktop, theme));
 
     let footer = row()
         .key("composer-toolbar")
@@ -63,8 +69,12 @@ pub fn card(s: &Desktop, is_home: bool, window: [f32; 2], t: &Theme, layer: &mut
                 .center_y()
                 .min_w(0.0)
                 .shrink()
-                .child(toolbar::toolbar(s, window, t, layer).shrink().min_w(0.0))
-                .child(primary_actions(s, t)),
+                .child(
+                    toolbar::toolbar(desktop, window, theme, layer)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(primary_actions(desktop, theme)),
         );
 
     let card = col()
@@ -72,9 +82,9 @@ pub fn card(s: &Desktop, is_home: bool, window: [f32; 2], t: &Theme, layer: &mut
         .paint_order(30)
         .w_full()
         .radius(RADIUS_SURFACE)
-        .fill(t.surface)
+        .fill(theme.surface)
         .border(HAIRLINE, border)
-        .children(attachments::strip(s, t))
+        .children(attachments::strip(desktop, theme))
         .child(
             col()
                 .w_full()
@@ -82,25 +92,26 @@ pub fn card(s: &Desktop, is_home: bool, window: [f32; 2], t: &Theme, layer: &mut
                 .pt(if has_attachments { S8 } else { S14 })
                 .pb(S8)
                 .min_h(S44)
-                .child(draft_scroll(field, t)),
+                .child(draft_scroll(field, theme)),
         )
-        .children(length_warning(s, t))
+        .children(length_warning(desktop, theme))
         .child(footer);
 
     let card = motion::shared_surface("composer-shell", card);
 
-    if m.can_attach_here() {
-        card.on_drop_files(attachment_io::drop_files)
-            .on_drop_hover(|s: &mut Desktop, over, tx| {
-                s.composer_set_drag_over(over, tx);
-            })
+    if model.can_attach_here() {
+        card.on_drop_files(attachment_io::drop_files).on_drop_hover(
+            |desktop: &mut Desktop, over, tx| {
+                desktop.composer_set_drag_over(over, tx);
+            },
+        )
     } else {
         card
     }
 }
 
-fn draft_scroll(field: El, t: &Theme) -> El {
-    let line = t.body.line_px();
+fn draft_scroll(field: El, theme: &Theme) -> El {
+    let line = theme.body.line_px();
     #[expect(
         clippy::cast_precision_loss,
         reason = "MAX_LINES is a small single-digit constant"
@@ -116,23 +127,23 @@ fn draft_scroll(field: El, t: &Theme) -> El {
         .child(field.animate_edit_layout())
 }
 
-fn draft_changed(s: &mut Desktop, tx: &mut Tx) {
-    s.update_draft_outline();
-    s.composer_draft_changed(Some(tx));
-    let cursor = s.draft_cursor();
-    s.composer_poll_completion(tx.clock(), &cursor, tx);
+fn draft_changed(desktop: &mut Desktop, tx: &mut Tx) {
+    desktop.update_draft_outline();
+    desktop.composer_draft_changed(Some(tx));
+    let cursor = desktop.draft_cursor();
+    desktop.composer_poll_completion(tx.clock(), &cursor, tx);
 }
 
-fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
-    let pill_theme = PillPalette::from_theme(t);
-    let md = s.widgets.draft_outline.decorations();
-    let mut input = text_input(&s.widgets.draft, t.body)
+fn draft_field(desktop: &Desktop, placeholder: &'static str, theme: &Theme) -> El {
+    let pill_theme = PillPalette::from_theme(theme);
+    let md = desktop.widgets.draft_outline.decorations();
+    let mut input = text_input(&desktop.widgets.draft, theme.body)
         .key("draft")
         .label("Message")
         .w_full()
-        .color(t.text)
-        .caret(t.accent, t.kit.selection())
-        .placeholder(placeholder, t.faint);
+        .color(theme.text)
+        .caret(theme.accent, theme.kit.selection())
+        .placeholder(placeholder, theme.faint);
     if !md.spans.is_empty() {
         input = input.decorations(md.spans.as_slice());
     }
@@ -142,31 +153,31 @@ fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
     input
         .pill_style(move |id| pill_theme.style(id))
         .spellcheck(true)
-        .on_edit(|s: &mut Desktop| &mut s.widgets.draft)
+        .on_edit(|desktop: &mut Desktop| &mut desktop.widgets.draft)
         .on_input_change(draft_changed)
         .on_input_paste(attachment_io::paste)
         .on_input_key(on_draft_key)
         .on_focus_change(draft_focus_changed)
-        .on_submit(|s: &mut Desktop, tx| {
-            s.composer_send_input(tx);
+        .on_submit(|desktop: &mut Desktop, tx| {
+            desktop.composer_send_input(tx);
         })
 }
 
 /// Reports a draft focus change immediately so completion opens or closes with
 /// focus without the frame poll comparing focus state.
-fn draft_focus_changed(s: &mut Desktop, focused: bool, tx: &mut Tx) {
+fn draft_focus_changed(desktop: &mut Desktop, focused: bool, tx: &mut Tx) {
     let cursor = crate::state::DraftCursor {
         focused,
-        ..s.draft_cursor()
+        ..desktop.draft_cursor()
     };
-    s.composer_poll_completion(tx.clock(), &cursor, tx);
+    desktop.composer_poll_completion(tx.clock(), &cursor, tx);
 }
 
-fn length_warning(s: &Desktop, t: &Theme) -> Option<El> {
-    let char_count = s.widgets.draft_outline.char_count;
+fn length_warning(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let char_count = desktop.widgets.draft_outline.char_count;
     (char_count > PROMPT_WARN_LIMIT).then(|| {
         let over = char_count > PROMPT_CHAR_LIMIT;
-        let color = if over { t.danger } else { t.warning };
+        let color = if over { theme.danger } else { theme.warning };
         let label = if over {
             format!("Prompt exceeds limit ({char_count} / {PROMPT_CHAR_LIMIT} chars)")
         } else {
@@ -177,49 +188,50 @@ fn length_warning(s: &Desktop, t: &Theme) -> Option<El> {
             .w_full()
             .px(S16)
             .pb(S4)
-            .child(text(label).font(t.small).color(color).role("status"))
+            .child(text(label).font(theme.small).color(color).role("status"))
     })
 }
 
-fn on_draft_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    s.refresh_draft_marks();
-    if crate::requests::on_draft_key(s, ev, tx) || completion::on_key(s, ev, tx) {
+fn on_draft_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    desktop.refresh_draft_marks();
+    if crate::requests::on_draft_key(desktop, ev, tx) || completion::on_key(desktop, ev, tx) {
         return true;
     }
-    let edit = &mut s.widgets.draft;
+    let edit = &mut desktop.widgets.draft;
     let before = (edit.text.len(), edit.anchor, edit.focus);
-    if markdown::handle_key(edit, &s.widgets.draft_outline, ev) {
+    if markdown::handle_key(edit, &desktop.widgets.draft_outline, ev) {
         if before != (edit.text.len(), edit.anchor, edit.focus) {
-            draft_changed(s, tx);
+            draft_changed(desktop, tx);
         }
         return true;
     }
     if ev.key == Key::Escape
-        && s.model.busy()
-        && s.widgets.draft.text.is_empty()
-        && s.model.composer.open_picker.is_none()
+        && desktop.model.busy()
+        && desktop.widgets.draft.text.is_empty()
+        && desktop.model.composer.open_picker.is_none()
     {
-        s.composer_abort(tx);
+        desktop.composer_abort(tx);
         return true;
     }
     if !ev.mods.ctrl
         && !ev.mods.cmd
         && !ev.mods.alt
         && !ev.mods.shift
-        && s.widgets.draft.preedit().is_none()
+        && desktop.widgets.draft.preedit().is_none()
     {
-        let empty = s.widgets.draft.text.is_empty();
-        let browsing_single_line = s.model.composer.history_cursor.is_some()
-            && !s.widgets.draft.text.contains('\n')
-            && s.widgets.draft.anchor == s.widgets.draft.focus
-            && (s.widgets.draft.focus == 0 || s.widgets.draft.focus == s.widgets.draft.text.len());
+        let empty = desktop.widgets.draft.text.is_empty();
+        let browsing_single_line = desktop.model.composer.history_cursor.is_some()
+            && !desktop.widgets.draft.text.contains('\n')
+            && desktop.widgets.draft.anchor == desktop.widgets.draft.focus
+            && (desktop.widgets.draft.focus == 0
+                || desktop.widgets.draft.focus == desktop.widgets.draft.text.len());
         match ev.key {
             Key::Up if empty || browsing_single_line => {
-                s.composer_history_step(true, tx);
+                desktop.composer_history_step(true, tx);
                 return true;
             }
             Key::Down if browsing_single_line => {
-                s.composer_history_step(false, tx);
+                desktop.composer_history_step(false, tx);
                 return true;
             }
             _ => {}

@@ -22,8 +22,8 @@ const PREVIEW_LINES: usize = 3;
 const MAX_HEIGHT: f32 = 220.0;
 
 /// The selected thread's queued messages, or `None` when nothing waits.
-pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
-    let state = s.model.thread_state()?;
+pub(super) fn stack(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let state = desktop.model.thread_state()?;
     let queue = state.queue.as_slice();
     if queue.is_empty() {
         return None;
@@ -31,7 +31,7 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
     let held = state.held;
     let front = queue[0].run;
     let capacity = state.capacity.as_ref();
-    let connected = s.model.connected();
+    let connected = desktop.model.connected();
     let items = col()
         .key("queued-list")
         .role("list")
@@ -40,7 +40,7 @@ pub(super) fn stack(s: &Desktop, t: &Theme) -> Option<El> {
         .gap(S8)
         .children(queue.iter().map(|input| {
             let waiting = capacity.filter(|_| input.run == front);
-            card(input, held, waiting, connected, t)
+            card(input, held, waiting, connected, theme)
         }));
     Some(
         col()
@@ -59,7 +59,7 @@ fn card(
     held: bool,
     capacity: Option<&CapacityWait>,
     connected: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let run = input.run;
     let display = input.text.clone();
@@ -87,8 +87,10 @@ fn card(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .disabled(!connected)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| s.composer_edit_queued(run, tx))
-                .build(&t.kit)
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.composer_edit_queued(run, tx);
+                })
+                .build(&theme.kit)
                 .key("edit"),
         )
         .child(
@@ -97,10 +99,10 @@ fn card(
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .disabled(!connected)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.composer_remove_queued(run, tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.composer_remove_queued(run, tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("remove"),
         );
     let header = row()
@@ -110,8 +112,8 @@ fn card(
         .center_y()
         .child(
             text(label)
-                .font(t.micro_medium)
-                .color(t.faint)
+                .font(theme.micro_medium)
+                .color(theme.faint)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -129,13 +131,13 @@ fn card(
         .pt(S4)
         .pb(S8)
         .radius(RADIUS_SURFACE)
-        .border(HAIRLINE, t.border_dashed)
+        .border(HAIRLINE, theme.border_dashed)
         .border_dash(4.0, 3.0)
         .child(header)
         .children((!display.is_empty()).then(|| {
             text(display)
-                .font(t.ui)
-                .color(t.muted)
+                .font(theme.ui)
+                .color(theme.muted)
                 .pr(S4)
                 .wrap()
                 .max_lines(PREVIEW_LINES)

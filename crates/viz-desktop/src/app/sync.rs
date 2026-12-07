@@ -112,9 +112,9 @@ impl Desktop {
         session: SessionId,
         hello: viz_client::protocol::Hello,
         same_host: bool,
-        environments: Vec<viz_client::protocol::Environment>,
-        harnesses: Vec<viz_client::protocol::Harness>,
-        workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
+        environments: Vec<Environment>,
+        harnesses: Vec<Harness>,
+        workspace: viz_client::protocol::Snapshot<WorkspaceSnapshot>,
         thread: Option<ConnectedThread>,
         mut tx: Option<&mut Tx>,
     ) {
@@ -343,9 +343,9 @@ impl Desktop {
                 }
                 None
             });
-        workspace
-            .projects
-            .sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
+        workspace.projects.sort_unstable_by(|left, right| {
+            left.name.cmp(&right.name).then(left.path.cmp(&right.path))
+        });
         self.model
             .cache_mut()
             .workspace

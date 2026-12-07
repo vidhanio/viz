@@ -25,7 +25,7 @@ pub fn wrap_hover_card(
     placement: Placement,
     open: bool,
     body: impl FnOnce() -> El,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
     let mut card = HoverCard::new(key)
@@ -35,24 +35,24 @@ pub fn wrap_hover_card(
     if open {
         card = card.child(body().a11y_hidden());
     }
-    card.build(&t.overlay, layer)
+    card.build(&theme.overlay, layer)
 }
 
 /// Shared title, standing, and metadata body for a hovered thread card.
-pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, _now: i64, t: &Theme) -> El {
+pub fn thread_preview(desktop: &Desktop, thread: &ThreadSummary, _now: i64, theme: &Theme) -> El {
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| s.model.cache().project(path));
+        .and_then(|path| desktop.model.cache().project(path));
     let standing = match thread.status {
-        ThreadStatus::Working => Some(("Working", t.accent)),
-        ThreadStatus::Failed => Some(("Failed", t.danger)),
+        ThreadStatus::Working => Some(("Working", theme.accent)),
+        ThreadStatus::Failed => Some(("Failed", theme.danger)),
         ThreadStatus::Idle => None,
     };
     let mut header = col().w_full().gap(S4).child(
         text(thread_title(thread))
-            .font(t.panel_row)
-            .color(t.text_strong)
+            .font(theme.panel_row)
+            .color(theme.text_strong)
             .wrap()
             .max_lines(3)
             .w_full(),
@@ -63,7 +63,7 @@ pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, _now: i64, t: &Theme)
                 .gap(S6)
                 .center_y()
                 .child(ui::dot(ink))
-                .child(text(word).font(t.small).color(ink)),
+                .child(text(word).font(theme.small).color(ink)),
         );
     }
     col()
@@ -71,26 +71,27 @@ pub fn thread_preview(s: &Desktop, thread: &ThreadSummary, _now: i64, t: &Theme)
         .padding(S12)
         .gap(S8)
         .child(header)
-        .child(ui::rule(t))
-        .child(hover_metadata(s, thread, project, t))
+        .child(ui::rule(theme))
+        .child(hover_metadata(desktop, thread, project, theme))
 }
 
 fn hover_metadata(
-    s: &Desktop,
+    desktop: &Desktop,
     thread: &ThreadSummary,
     project: Option<&viz_client::protocol::Project>,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
-    let m = &s.model;
+    let model = &desktop.model;
     let env_name = thread
         .parent_environment
         .as_deref()
-        .unwrap_or_else(|| m.active_env_key());
+        .unwrap_or_else(|| model.active_env_key());
     let is_remote = thread
         .parent_environment
         .as_deref()
-        .is_some_and(|env| env != m.active_env_key())
-        || m.connection
+        .is_some_and(|env| env != model.active_env_key())
+        || model
+            .connection
             .environments
             .iter()
             .find(|env| env.id == env_name)
@@ -99,7 +100,7 @@ fn hover_metadata(
         .worktree
         .as_ref()
         .and_then(|wt| wt.branch.as_deref())
-        .or_else(|| project.and_then(|p| p.branch.as_deref()));
+        .or_else(|| project.and_then(|project| project.branch.as_deref()));
 
     let mut meta = col().w_full().gap(5.0);
     meta = meta.child(
@@ -107,11 +108,11 @@ fn hover_metadata(
             .w_full()
             .gap(S6)
             .center_y()
-            .child(ui::project_mark(project, ICON_MD, t))
+            .child(ui::project_mark(project, ICON_MD, theme))
             .child(
-                text(project.map_or("No project", |p| p.name.as_str()))
-                    .font(t.small)
-                    .color(t.muted)
+                text(project.map_or("No project", |project| project.name.as_str()))
+                    .font(theme.small)
+                    .color(theme.muted)
                     .truncate()
                     .shrink()
                     .min_w(0.0),
@@ -119,9 +120,9 @@ fn hover_metadata(
     );
     meta = meta.child(meta_row(
         if is_remote { &ui::SERVER } else { &ui::MONITOR },
-        if is_remote { t.remote } else { t.faint },
+        if is_remote { theme.remote } else { theme.faint },
         env_name,
-        t,
+        theme,
     ));
     if let Some(branch) = branch {
         let label = if thread.worktree.is_some() {
@@ -129,14 +130,14 @@ fn hover_metadata(
         } else {
             branch.to_owned()
         };
-        meta = meta.child(meta_row(&ui::GIT_BRANCH, t.faint, &label, t));
+        meta = meta.child(meta_row(&ui::GIT_BRANCH, theme.faint, &label, theme));
     }
     let model_label = model_summary(thread);
     meta = meta.child(meta_row(
         ui::harness_icon(&thread.harness),
-        t.muted,
+        theme.muted,
         &model_label,
-        t,
+        theme,
     ));
     if thread.waiting_on > 0 {
         let label = if thread.waiting_on == 1 {
@@ -144,12 +145,12 @@ fn hover_metadata(
         } else {
             format!("{} delegated tasks running", thread.waiting_on)
         };
-        meta = meta.child(meta_row(&ui::AGENT, t.delegated, &label, t));
+        meta = meta.child(meta_row(&ui::AGENT, theme.delegated, &label, theme));
     }
     meta
 }
 
-fn meta_row(glyph: &'static Icon, ink: rune::Color, label: &str, t: &Theme) -> El {
+fn meta_row(glyph: &'static Icon, ink: rune::Color, label: &str, theme: &Theme) -> El {
     row()
         .w_full()
         .gap(S6)
@@ -157,8 +158,8 @@ fn meta_row(glyph: &'static Icon, ink: rune::Color, label: &str, t: &Theme) -> E
         .child(icon(glyph, 13.0).color(ink).a11y_hidden())
         .child(
             text(label)
-                .font(t.small)
-                .color(t.muted)
+                .font(theme.small)
+                .color(theme.muted)
                 .truncate()
                 .shrink()
                 .min_w(0.0),

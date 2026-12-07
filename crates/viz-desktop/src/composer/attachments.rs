@@ -24,8 +24,8 @@ const MEDIA_CLOSE: f32 = 18.0;
 
 /// Renders the two-row attachment strip inside the top of the composer card
 /// when at least one attachment is present.
-pub fn strip(s: &Desktop, t: &Theme) -> Option<El> {
-    let draft = &s.model.composer.draft;
+pub fn strip(desktop: &Desktop, theme: &Theme) -> Option<El> {
+    let draft = &desktop.model.composer.draft;
     if draft.attachments.is_empty() {
         return None;
     }
@@ -54,7 +54,7 @@ pub fn strip(s: &Desktop, t: &Theme) -> Option<El> {
                 .children(
                     media
                         .into_iter()
-                        .map(|(index, file)| media_tile(s, index, file, t)),
+                        .map(|(index, file)| media_tile(desktop, index, file, theme)),
                 ),
         );
     }
@@ -63,21 +63,21 @@ pub fn strip(s: &Desktop, t: &Theme) -> Option<El> {
             col().key("draft-files-row").w_full().gap(S4).children(
                 files
                     .into_iter()
-                    .map(|(index, file)| file_row(index, file, t)),
+                    .map(|(index, file)| file_row(index, file, theme)),
             ),
         );
     }
     Some(stack)
 }
 
-fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
-    let decode_error = image_decode_error(s, index);
+fn media_tile(desktop: &Desktop, index: usize, attachment: &DraftAttachment, theme: &Theme) -> El {
+    let decode_error = image_decode_error(desktop, index);
     let border = if decode_error.is_some() {
-        t.danger
+        theme.danger
     } else {
-        t.hairline
+        theme.hairline
     };
-    let preview = s
+    let preview = desktop
         .attachment_image(index)
         .filter(|img| img.is_ready() && img.error().is_none())
         .map_or_else(
@@ -85,9 +85,9 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
                 row()
                     .size(MEDIA_TILE, MEDIA_TILE)
                     .center()
-                    .fill(t.surface_recessed)
+                    .fill(theme.surface_recessed)
                     .a11y_hidden()
-                    .child(icon(&ui::EYE, ICON).color(t.muted))
+                    .child(icon(&ui::EYE, ICON).color(theme.muted))
             },
             |image| {
                 el().size(MEDIA_TILE, MEDIA_TILE)
@@ -103,15 +103,15 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         .size(MEDIA_TILE, MEDIA_TILE)
         .radius(RADIUS_CONTROL)
         .clip_rounded(RADIUS_CONTROL)
-        .fill(t.surface_recessed)
+        .fill(theme.surface_recessed)
         .border(HAIRLINE, border)
         .hover_group()
         .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .transition(motion::chip_enter())
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.widgets.image_zoom.reset();
-            s.composer_open_lightbox(Some(index), Some(tx));
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.widgets.image_zoom.reset();
+            desktop.composer_open_lightbox(Some(index), Some(tx));
         })
         .child(preview);
 
@@ -124,37 +124,42 @@ fn media_tile(s: &Desktop, index: usize, attachment: &DraftAttachment, t: &Theme
         .size(MEDIA_CLOSE, MEDIA_CLOSE)
         .center()
         .radius(RADIUS_PILL)
-        .fill(t.surface_raised)
-        .border(HAIRLINE, t.border_control)
+        .fill(theme.surface_raised)
+        .border(HAIRLINE, theme.border_control)
         .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .group_opacity(0.0, 1.0)
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.composer_remove_attachment(index, tx);
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.composer_remove_attachment(index, tx);
         })
-        .child(icon(&ui::CLOSE, 11.0).color(t.text_strong).a11y_hidden());
+        .child(
+            icon(&ui::CLOSE, 11.0)
+                .color(theme.text_strong)
+                .a11y_hidden(),
+        );
 
-    let insert = insert_reference(index, &attachment.name, t).pin(Some(S4), None, None, Some(S4));
+    let insert =
+        insert_reference(index, &attachment.name, theme).pin(Some(S4), None, None, Some(S4));
     let mut tile = tile.child(insert).child(close);
     if let Some(message) = decode_error {
-        tile = tile.child(retry_thumbnail(index, &message, t));
+        tile = tile.child(retry_thumbnail(index, &message, theme));
     }
     tile
 }
 
-fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
+fn insert_reference(index: usize, name: &str, theme: &Theme) -> El {
     rune_kit::IconButton::new(&ui::LINK)
         .help(format!("Insert {name} at cursor"))
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.composer_insert_attachment_ref(index, tx);
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.composer_insert_attachment_ref(index, tx);
         })
-        .build(&t.kit)
+        .build(&theme.kit)
         .key("insert-reference")
 }
 
-fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
+fn file_row(index: usize, attachment: &DraftAttachment, theme: &Theme) -> El {
     let bytes = attachment.bytes.len();
     let size_label = (bytes > 0).then(|| compact_bytes(bytes as u64));
     let glyph = ui::file_icon(&attachment.name);
@@ -167,14 +172,14 @@ fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
         .gap(S8)
         .center_y()
         .radius(RADIUS_SM)
-        .fill(t.chip_fill)
-        .border(HAIRLINE, t.hairline)
+        .fill(theme.chip_fill)
+        .border(HAIRLINE, theme.hairline)
         .transition(motion::chip_enter())
-        .child(icon(glyph, ICON_MD).color(t.muted).a11y_hidden())
+        .child(icon(glyph, ICON_MD).color(theme.muted).a11y_hidden())
         .child(
             text(&attachment.name)
-                .font(t.panel_row)
-                .color(t.text)
+                .font(theme.panel_row)
+                .color(theme.text)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -182,13 +187,13 @@ fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
                 .help_when_truncated(&attachment.name),
         );
 
-    item = item.child(insert_reference(index, &attachment.name, t));
+    item = item.child(insert_reference(index, &attachment.name, theme));
 
     if let Some(size_label) = size_label {
         item = item.child(
             text(size_label)
-                .font(t.mono_micro)
-                .color(t.faint)
+                .font(theme.mono_micro)
+                .color(theme.faint)
                 .a11y_hidden(),
         );
     }
@@ -198,24 +203,30 @@ fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
             .help("Remove attachment")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |s: &mut Desktop, tx| {
-                s.composer_remove_attachment(index, tx);
+            .on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.composer_remove_attachment(index, tx);
             })
-            .build(&t.kit)
+            .build(&theme.kit)
             .key("remove"),
     )
 }
 
 /// Mounts the full-size `rune_kit::Preview` lightbox overlay when an image
 /// attachment thumbnail is open.
-pub fn lightbox(s: &Desktop, window: [f32; 2], reduced: bool, t: &Theme, layer: &mut Vec<El>) {
-    let Some(index) = s.model.composer.lightbox else {
+pub fn lightbox(
+    desktop: &Desktop,
+    window: [f32; 2],
+    reduced: bool,
+    theme: &Theme,
+    layer: &mut Vec<El>,
+) {
+    let Some(index) = desktop.model.composer.lightbox else {
         return;
     };
-    let Some(attachment) = s.model.composer.draft.attachments.get(index) else {
+    let Some(attachment) = desktop.model.composer.draft.attachments.get(index) else {
         return;
     };
-    let (natural, picture) = s
+    let (natural, picture) = desktop
         .attachment_image(index)
         .filter(|img| img.is_ready() && img.error().is_none())
         .map_or_else(
@@ -228,10 +239,10 @@ pub fn lightbox(s: &Desktop, window: [f32; 2], reduced: bool, t: &Theme, layer: 
                             .center()
                             .gap(S6),
                         0.0,
-                        t,
+                        theme,
                     )
-                    .child(icon(&ui::EYE, ICON_SMALL + S8).color(t.muted))
-                    .child(text(&attachment.name).font(t.ui).color(t.text)),
+                    .child(icon(&ui::EYE, ICON_SMALL + S8).color(theme.muted))
+                    .child(text(&attachment.name).font(theme.ui).color(theme.text)),
                 )
             },
             |image| {
@@ -247,14 +258,14 @@ pub fn lightbox(s: &Desktop, window: [f32; 2], reduced: bool, t: &Theme, layer: 
         window,
         natural,
         picture,
-        &s.widgets.image_zoom,
-        |s: &mut Desktop| &mut s.widgets.image_zoom,
-        |s: &mut Desktop, tx| {
-            s.composer_open_lightbox(None, Some(tx));
+        &desktop.widgets.image_zoom,
+        |desktop: &mut Desktop| &mut desktop.widgets.image_zoom,
+        |desktop: &mut Desktop, tx| {
+            desktop.composer_open_lightbox(None, Some(tx));
         },
         None,
         reduced,
-        t,
+        theme,
         layer,
     );
 }
@@ -264,30 +275,32 @@ pub fn lightbox(s: &Desktop, window: [f32; 2], reduced: bool, t: &Theme, layer: 
     reason = "decoded image dimensions are small enough for f32 lightbox sizing"
 )]
 fn image_dims(size: Option<[u32; 2]>) -> [f32; 2] {
-    size.map_or([320.0, 240.0], |[w, h]| [w as f32, h as f32])
+    size.map_or([320.0, 240.0], |[width, height]| {
+        [width as f32, height as f32]
+    })
 }
 
-fn image_decode_error(s: &Desktop, index: usize) -> Option<String> {
-    let error = s.attachment_image(index)?.error()?;
+fn image_decode_error(desktop: &Desktop, index: usize) -> Option<String> {
+    let error = desktop.attachment_image(index)?.error()?;
     Some(viz_client::report(&error))
 }
 
 /// A retry badge over a thumbnail whose decoder reported an error, pinned at
 /// bottom-right so it never overlaps the bottom-left insert button or top-right
 /// close badge.
-fn retry_thumbnail(index: usize, message: &str, t: &Theme) -> El {
+fn retry_thumbnail(index: usize, message: &str, theme: &Theme) -> El {
     rune_kit::IconButton::new(&ui::ROTATE_CW)
         .label("Retry attachment")
         .help(format!("Retry ({message})"))
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
-        .on_press(move |s: &mut Desktop| {
-            crate::attachments::retry_draft_image(s, index);
+        .on_press(move |desktop: &mut Desktop| {
+            crate::attachments::retry_draft_image(desktop, index);
         })
-        .build(&t.kit)
+        .build(&theme.kit)
         .key("retry")
         .pin(None, None, Some(S4), Some(S4))
         .radius(RADIUS_PILL)
-        .fill(t.surface_raised)
-        .border(HAIRLINE, t.danger)
+        .fill(theme.surface_raised)
+        .border(HAIRLINE, theme.danger)
 }

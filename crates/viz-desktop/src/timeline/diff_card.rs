@@ -22,19 +22,23 @@ const DIFF_SCROLL_MAX_H: f32 = 260.0;
 
 /// Renders the file changes reported by a mounted tool inspector using the
 /// [`FileDiff`]s precomputed when the tool row was built or updated.
-pub fn file_diffs_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
+pub fn file_diffs_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
     col()
         .role("group")
         .label("File changes")
         .w_full()
         .gap(S8)
         .children(tool.record.diffs().enumerate().map(|(index, diff)| {
-            let header = diff_header(s, diff, &tool.key, index, t);
-            if let Some(file) = s.widgets.timeline_rows.tool_diff(&tool.key, index, diff) {
-                diff_card(file, header, diff.skip != 0, t).key(format!("diff-{index}"))
+            let header = diff_header(desktop, diff, &tool.key, index, theme);
+            if let Some(file) = desktop
+                .widgets
+                .timeline_rows
+                .tool_diff(&tool.key, index, diff)
+            {
+                diff_card(file, header, diff.skip != 0, theme).key(format!("diff-{index}"))
             } else {
                 let file = projected_diff(diff);
-                diff_card(&file, header, diff.skip != 0, t).key(format!("diff-{index}"))
+                diff_card(&file, header, diff.skip != 0, theme).key(format!("diff-{index}"))
             }
         }))
 }
@@ -54,9 +58,9 @@ pub(super) fn projected_diff(diff: &ToolDiff) -> FileDiff {
     file
 }
 
-fn diff_card(file: &FileDiff, header: El, offset: bool, t: &Theme) -> El {
+fn diff_card(file: &FileDiff, header: El, offset: bool, theme: &Theme) -> El {
     let mut body = col().w_full().py(S4);
-    let total: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
     let mut shown = 0;
     for (idx, hunk) in file.hunks.iter().enumerate() {
         if shown >= MAX_DIFF_LINES {
@@ -65,22 +69,22 @@ fn diff_card(file: &FileDiff, header: El, offset: bool, t: &Theme) -> El {
         if offset || idx > 0 {
             body = body.child(
                 text(hunk.header())
-                    .font(t.mono_small)
-                    .color(t.faint)
+                    .font(theme.mono_small)
+                    .color(theme.faint)
                     .px(CARD_INSET)
                     .py(S2),
             );
         }
         for line in hunk.lines.iter().take(MAX_DIFF_LINES - shown) {
-            body = body.child(diff_line(line, t));
+            body = body.child(diff_line(line, theme));
             shown += 1;
         }
     }
     if total > shown {
         body = body.child(
             text(format!("{} more lines", total - shown))
-                .font(t.micro)
-                .color(t.faint)
+                .font(theme.micro)
+                .color(theme.faint)
                 .px(CARD_INSET)
                 .pt(S4),
         );
@@ -89,11 +93,11 @@ fn diff_card(file: &FileDiff, header: El, offset: bool, t: &Theme) -> El {
     col()
         .w_full()
         .radius(RADIUS_CONTROL)
-        .fill(t.surface)
-        .border(HAIRLINE, t.hairline)
+        .fill(theme.surface)
+        .border(HAIRLINE, theme.hairline)
         .clip_rounded(RADIUS_CONTROL)
         .child(header)
-        .child(ui::rule(t))
+        .child(ui::rule(theme))
         .child(
             col()
                 .key("diff-scroll")
@@ -104,13 +108,19 @@ fn diff_card(file: &FileDiff, header: El, offset: bool, t: &Theme) -> El {
                     stick_bottom: false,
                 })
                 .child(body)
-                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit)),
+                .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit)),
         )
 }
 
-fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &Theme) -> El {
+fn diff_header(
+    desktop: &Desktop,
+    diff: &ToolDiff,
+    tool_key: &str,
+    index: usize,
+    theme: &Theme,
+) -> El {
     let path = &diff.path;
-    let rel = relative_path(&s.model, path).to_owned();
+    let rel = relative_path(&desktop.model, path).to_owned();
     let (dir, name) = split_path(&rel);
     let open_path = rel.clone();
     let tool_key = tool_key.to_owned();
@@ -123,10 +133,10 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
         .py(S6)
         .gap(S6)
         .center_y()
-        .fill(t.surface_recessed)
+        .fill(theme.surface_recessed)
         .child(
             icon(ui::file_icon(name), ICON_MD)
-                .color(t.muted)
+                .color(theme.muted)
                 .a11y_hidden(),
         )
         .child(
@@ -139,30 +149,30 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                 .help(path)
                 .child(
                     text(name)
-                        .font(t.mono_small)
-                        .color(t.text)
+                        .font(theme.mono_small)
+                        .color(theme.text)
                         .truncate()
                         .min_w(0.0),
                 )
                 .children((!dir.is_empty()).then(|| {
                     text(dir.trim_end_matches('/'))
-                        .font(t.mono_small)
-                        .color(t.faint)
+                        .font(theme.mono_small)
+                        .color(theme.faint)
                         .truncate()
                         .shrink()
                         .min_w(0.0)
                 })),
         )
-        .child(ui::diff_stat(diff.added, diff.removed, t))
+        .child(ui::diff_stat(diff.added, diff.removed, theme))
         .child(
             rune_kit::Button::new("Open file")
                 .variant(rune_kit::ButtonVariant::GhostMuted)
-                .control_size(crate::theme::Size::Micro.kit())
+                .control_size(Size::Micro.kit())
                 .icon(&ui::FILE)
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_open_file_preview(open_path.clone(), None, tx);
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_open_file_preview(open_path.clone(), None, tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("open-file"),
         )
         .child(
@@ -170,8 +180,8 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                 .help("Copy patch")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
-                    let Some(transcript) = s.model.transcript() else {
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    let Some(transcript) = desktop.model.transcript() else {
                         return;
                     };
                     let diff = transcript
@@ -186,7 +196,7 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                         })
                         .filter(|diff| diff.path == diff_path);
                     if let Some(diff) = diff {
-                        let text = s
+                        let text = desktop
                             .widgets
                             .timeline_rows
                             .tool_diff(&tool_key, index, diff)
@@ -194,16 +204,28 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                         tx.copy(text);
                     }
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("copy-patch"),
         )
 }
 
-fn diff_line(line: &rune_kit::diff::Line, t: &Theme) -> El {
+fn diff_line(line: &rune_kit::diff::Line, theme: &Theme) -> El {
     let (sign, sign_ink, wash, word_wash, ink) = match line.kind {
-        LineKind::Added => ("+", t.success, Some(t.added), Some(t.added_word), t.text),
-        LineKind::Removed => ("−", t.danger, Some(t.removed), Some(t.removed_word), t.text),
-        LineKind::Context => (" ", t.faint, None, None, t.muted),
+        LineKind::Added => (
+            "+",
+            theme.success,
+            Some(theme.added),
+            Some(theme.added_word),
+            theme.text,
+        ),
+        LineKind::Removed => (
+            "−",
+            theme.danger,
+            Some(theme.removed),
+            Some(theme.removed_word),
+            theme.text,
+        ),
+        LineKind::Context => (" ", theme.faint, None, None, theme.muted),
     };
     let spans = word_wash.map_or_else(Vec::new, |word| {
         line.changes
@@ -215,31 +237,31 @@ fn diff_line(line: &rune_kit::diff::Line, t: &Theme) -> El {
             })
             .collect()
     });
-    let mut r = row()
+    let mut line_row = row()
         .w_full()
         .px(CARD_INSET)
         .gap(S4)
         .items_start()
         .child(
             text(sign)
-                .font(t.mono_small)
+                .font(theme.mono_small)
                 .color(sign_ink)
                 .w(S10)
                 .a11y_hidden(),
         )
         .child(
             rich(line.text.clone(), spans)
-                .font(t.mono_small)
+                .font(theme.mono_small)
                 .color(ink)
                 .wrap_anywhere()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .selectable(true)
-                .selection_color(t.kit.selection()),
+                .selection_color(theme.kit.selection()),
         );
     if let Some(wash) = wash {
-        r = r.fill(wash);
+        line_row = line_row.fill(wash);
     }
-    r
+    line_row
 }

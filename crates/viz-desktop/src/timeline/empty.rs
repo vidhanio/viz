@@ -14,7 +14,7 @@ use crate::{
 
 /// A thread whose transcript hasn't arrived: nothing, then a quiet radar
 /// spinner and caption if it takes a while.
-pub fn loading(t: &Theme) -> El {
+pub fn loading(theme: &Theme) -> El {
     col()
         .key("loading")
         .w_full()
@@ -23,17 +23,21 @@ pub fn loading(t: &Theme) -> El {
         .gap(S8)
         .role("status")
         .label("Opening transcript")
-        .child(ui::radar(crate::theme::ICON, t.accent, t))
-        .child(text("Opening transcript…").font(t.small).color(t.faint))
+        .child(ui::radar(crate::theme::ICON, theme.accent, theme))
+        .child(
+            text("Opening transcript…")
+                .font(theme.small)
+                .color(theme.faint),
+        )
         .transition(motion::fade(motion::QUICK_PAIR))
         .enter_delay(motion::LOADING_DELAY)
 }
 
 /// What to show when the timeline has no messages (disconnected, connecting, or
 /// an empty open thread).
-pub fn empty_state(s: &Desktop, t: &Theme) -> El {
-    let m = &s.model;
-    match &m.connection.status {
+pub fn empty_state(desktop: &Desktop, theme: &Theme) -> El {
+    let model = &desktop.model;
+    match &model.connection.status {
         Status::Error(message) | Status::Incompatible(message) => {
             let detail = if message.trim().is_empty() {
                 "Start `viz server` to reconnect."
@@ -43,10 +47,10 @@ pub fn empty_state(s: &Desktop, t: &Theme) -> El {
             let retry = rune_kit::Button::new("Retry")
                 .variant(ButtonVariant::Neutral)
                 .control_size(Size::Default.kit())
-                .on_press_tx(|s: &mut Desktop, tx| {
-                    s.reconnect(tx);
+                .on_press_tx(|desktop: &mut Desktop, tx| {
+                    desktop.reconnect(tx);
                 })
-                .build(&t.kit)
+                .build(&theme.kit)
                 .key("retry");
             let mut body = col()
                 .key("empty")
@@ -55,28 +59,30 @@ pub fn empty_state(s: &Desktop, t: &Theme) -> El {
                 .gap(S8)
                 .items_center()
                 .child(
-                    text(if matches!(m.connection.status, Status::Incompatible(_)) {
-                        "Incompatible protocol"
-                    } else {
-                        "Offline"
-                    })
-                    .font(t.title)
-                    .color(t.text),
+                    text(
+                        if matches!(model.connection.status, Status::Incompatible(_)) {
+                            "Incompatible protocol"
+                        } else {
+                            "Offline"
+                        },
+                    )
+                    .font(theme.title)
+                    .color(theme.text),
                 )
                 .child(
                     text(detail)
-                        .font(t.ui)
-                        .color(t.muted)
+                        .font(theme.ui)
+                        .color(theme.muted)
                         .wrap_anywhere()
                         .max_lines(3)
                         .align(rune::Align::Center)
                         .w_full(),
                 );
-            if let Some(endpoint) = &m.connection.endpoint {
+            if let Some(endpoint) = &model.connection.endpoint {
                 body = body.child(
                     text(endpoint)
-                        .font(t.mono_small)
-                        .color(t.faint)
+                        .font(theme.mono_small)
+                        .color(theme.faint)
                         .truncate_middle()
                         .w_full()
                         .align(rune::Align::Center),
@@ -84,11 +90,11 @@ pub fn empty_state(s: &Desktop, t: &Theme) -> El {
             }
             return body.child(retry.mt(S8));
         }
-        Status::Connecting => return ui::empty(None, "Connecting…", "", None, t),
+        Status::Connecting => return ui::empty(None, "Connecting…", "", None, theme),
         Status::Connected { .. } => {}
     }
-    let title = m
+    let title = model
         .project()
         .map_or("New thread", |project| project.name.as_str());
-    ui::empty(None, title, "", None, t)
+    ui::empty(None, title, "", None, theme)
 }

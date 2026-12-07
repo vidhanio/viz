@@ -6,7 +6,7 @@ mod question;
 pub use question::{on_draft_key, sync};
 
 /// Shows pending requests alongside the composer, independent of scrollback.
-pub fn dock(app: &crate::app::Desktop, theme: &crate::theme::Theme) -> Option<rune::El> {
+pub fn dock(app: &Desktop, theme: &crate::theme::Theme) -> Option<rune::El> {
     let question = question::drawer(app, theme)?;
     Some(
         rune::col()
@@ -48,8 +48,8 @@ fn digit(event: &KeyEvent, tx: &Tx, digits: Digits) -> Option<usize> {
     }
     ('1'..='9')
         .zip(1..)
-        .find(|&(c, _)| {
-            Chord::new(ChordKey::Char(c))
+        .find(|&(candidate, _)| {
+            Chord::new(ChordKey::Char(candidate))
                 .with(ChordMod::Alt)
                 .matches_tx(event, tx)
         })

@@ -80,14 +80,20 @@ impl OptionRow {
         self.action.clone()
     }
 
-    pub fn build(self, index: usize, active: bool, t: &Theme) -> El {
+    pub fn build(self, index: usize, active: bool, theme: &Theme) -> El {
         let mut item = ui::list_row(option_key(index), self.title)
             .leading_icon(self.glyph)
             .focus_ring_for("palette-query")
             .highlighted(active)
             .disabled(self.action.is_none() && !self.notice);
         if let Some(color) = self.color {
-            item = item.leading(ui::project_icon("", Some(self.glyph), 24.0, Some(color), t));
+            item = item.leading(ui::project_icon(
+                "",
+                Some(self.glyph),
+                24.0,
+                Some(color),
+                theme,
+            ));
         }
         if let Some(subtitle) = self.subtitle {
             item = item.subtitle(subtitle);
@@ -97,16 +103,16 @@ impl OptionRow {
                 row().gap(S4).children(
                     self.badges
                         .into_iter()
-                        .map(|tag| rune_kit::Badge::new(tag).build(&t.kit)),
+                        .map(|tag| rune_kit::Badge::new(tag).build(&theme.kit)),
                 ),
             );
         }
         if let Some(action) = self.action {
-            item = item.on_press_tx(move |s: &mut Desktop, tx| {
-                s.project_action(action.clone(), tx);
+            item = item.on_press_tx(move |desktop: &mut Desktop, tx| {
+                desktop.project_action(action.clone(), tx);
             });
         }
-        let item = item.build(t).preserve_focus_on_press(true);
+        let item = item.build(theme).preserve_focus_on_press(true);
         if self.notice {
             item.role("status")
         } else {
@@ -304,33 +310,39 @@ pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action, ButtonV
     })
 }
 
-fn button(label: &str, variant: ButtonVariant, action: Action, disabled: bool, t: &Theme) -> El {
+fn button(
+    label: &str,
+    variant: ButtonVariant,
+    action: Action,
+    disabled: bool,
+    theme: &Theme,
+) -> El {
     rune_kit::Button::new(label)
         .variant(variant)
         .control_size(Size::Compact.kit())
         .disabled(disabled)
-        .on_press_tx(move |s: &mut Desktop, tx| {
-            s.project_action(action.clone(), tx);
+        .on_press_tx(move |desktop: &mut Desktop, tx| {
+            desktop.project_action(action.clone(), tx);
         })
-        .build(&t.overlay)
+        .build(&theme.overlay)
 }
 
-fn status(message: &str, t: &Theme) -> El {
+fn status(message: &str, theme: &Theme) -> El {
     text(message)
-        .font(t.small)
-        .color(t.muted)
+        .font(theme.small)
+        .color(theme.muted)
         .wrap()
         .role("status")
 }
 
-pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
+pub fn context(desktop: &Desktop, page: &ProjectPage, count: usize, theme: &Theme) -> El {
     let mut body = col().gap(S8).px(S16);
     if let Some(error) = &page.error {
         body = body.child(
             text(error)
                 .key("error")
-                .font(t.small)
-                .color(t.danger)
+                .font(theme.small)
+                .color(theme.danger)
                 .wrap()
                 .role("alert"),
         );
@@ -338,30 +350,30 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
     // Keyed so the view's own content below keeps its identity while the
     // error and pending lines come and go.
     if page.pending() {
-        body = body.child(status("Working…", t).key("pending"));
+        body = body.child(status("Working…", theme).key("pending"));
     }
     match (&page.view, &page.data) {
         (View::Folders(_), Some(ProjectReply::Folders(data))) => {
-            body = folders_context(body, data, page, count, t);
+            body = folders_context(body, data, page, count, theme);
         }
         (View::Settings(project) | View::Icon(project), _) => {
-            if let Some(project) = s.model.cache().project(project) {
-                body = body.child(settings::preview(project, t));
+            if let Some(project) = desktop.model.cache().project(project) {
+                body = body.child(settings::preview(project, theme));
             }
         }
         (View::Remove(project), _) => {
             body = body.child(status(
                 &format!("Remove {project} from viz? The folder remains on disk."),
-                t,
+                theme,
             ));
         }
         (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if !result.supported => {
-            body = body.child(status("This harness cannot list saved sessions.", t));
+            body = body.child(status("This harness cannot list saved sessions.", theme));
         }
         (View::Sessions { .. }, Some(ProjectReply::Sessions(result)))
             if result.sessions.is_empty() =>
         {
-            body = body.child(status("No saved sessions", t));
+            body = body.child(status("No saved sessions", theme));
         }
         (
             View::Edit {
@@ -375,7 +387,7 @@ pub fn context(s: &Desktop, page: &ProjectPage, count: usize, t: &Theme) -> El {
                     "Use a JSON object with option IDs and string or boolean values. ",
                     "Clear the field to use harness defaults."
                 ),
-                t,
+                theme,
             ));
         }
         _ => {}
@@ -388,18 +400,18 @@ fn folders_context(
     data: &viz_client::protocol::FolderEntries,
     page: &ProjectPage,
     count: usize,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let mut location = row().gap(S8).center_y().child(
         text(&data.path)
-            .font(t.mono_small)
-            .color(t.muted)
+            .font(theme.mono_small)
+            .color(theme.muted)
             .truncate()
             .grow(1.0)
             .min_w(0.0),
     );
     for tag in folder_badges(data.git, data.project) {
-        location = location.child(rune_kit::Badge::new(tag).build(&t.kit));
+        location = location.child(rune_kit::Badge::new(tag).build(&theme.kit));
     }
     body = body.child(location);
     let mut tools = row().gap(S4);
@@ -410,7 +422,7 @@ fn folders_context(
                 ButtonVariant::Outline,
                 Action::Browse(path.clone()),
                 page.pending(),
-                t,
+                theme,
             ));
         }
     }
@@ -423,20 +435,20 @@ fn folders_context(
         ButtonVariant::Outline,
         Action::Hidden,
         page.pending(),
-        t,
+        theme,
     ));
     body = body.child(tools);
     if let Some(issue) = data.issue {
-        body = body.child(status(issue_label(issue), t));
+        body = body.child(status(issue_label(issue), theme));
     } else if count == 0 {
-        body = body.child(status("No matching directories", t));
+        body = body.child(status("No matching directories", theme));
     }
     body
 }
 
-pub fn footer(page: &ProjectPage, t: &Theme) -> Option<El> {
+pub fn footer(page: &ProjectPage, theme: &Theme) -> Option<El> {
     if let Some((label, action, variant)) = submit(page) {
-        return Some(button(label, variant, action, page.pending(), t));
+        return Some(button(label, variant, action, page.pending(), theme));
     }
     if matches!(&page.data, Some(ProjectReply::Sessions(result)) if result.next.is_some()) {
         return Some(button(
@@ -444,7 +456,7 @@ pub fn footer(page: &ProjectPage, t: &Theme) -> Option<El> {
             ButtonVariant::Outline,
             Action::MoreSessions,
             page.pending(),
-            t,
+            theme,
         ));
     }
     None

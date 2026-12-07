@@ -234,15 +234,15 @@ impl Desktop {
             .git
             .status
             .as_ref()
-            .and_then(|s| s.branch.as_deref())
-            != status.as_ref().and_then(|s| s.branch.as_deref());
+            .and_then(|status| status.branch.as_deref())
+            != status.as_ref().and_then(|status| status.branch.as_deref());
         self.model.git.status = status;
         if branch_changed {
             self.model.git.bump_branches_rev();
         }
         if initial {
             self.fetch_git_branches(None);
-            if let Some(project) = self.model.project().map(|p| p.path.clone()) {
+            if let Some(project) = self.model.project().map(|project| project.path.clone()) {
                 self.load_project_checkouts(project);
             }
         }
@@ -394,7 +394,7 @@ impl Desktop {
         else {
             return;
         };
-        let Some(project) = self.model.project().map(|p| p.path.clone()) else {
+        let Some(project) = self.model.project().map(|project| project.path.clone()) else {
             return;
         };
         let query = self.model.git.query.clone();
