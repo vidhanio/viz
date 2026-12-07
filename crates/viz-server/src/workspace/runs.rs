@@ -16,7 +16,9 @@ use super::{
     attachments::ExtractedMedia,
     requests,
     sessions::persist_snapshot,
-    store::{self, PreparedEntry, Publication, StoredThread},
+    store::{self, StoredThread},
+    transcript,
+    transcript::{PreparedEntry, Publication},
 };
 use crate::{
     acp::SessionSnapshot,
@@ -574,7 +576,9 @@ impl Head {
             return Ok(None);
         };
         let entry = match (&self.start, staged) {
-            (Some(data), Some(staged)) => store::append_entry(db, thread, data, staged).await?,
+            (Some(data), Some(staged)) => {
+                transcript::append_entry(db, thread, data, staged).await?
+            }
             (None, _) => {
                 let entry: Option<Vec<u8>> =
                     sqlx::query_scalar("SELECT prompt_entry FROM runs WHERE id = ?1")
@@ -619,7 +623,7 @@ pub(super) async fn begin_unprompted(
     thread: ThreadId,
 ) -> Result<(RunId, EntryId), Error> {
     let data = NewEntry::Continued;
-    let entry = store::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?).await?;
+    let entry = transcript::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?).await?;
     let run = RunId::new();
     let __sqlx_arg76_0 = run.stored();
     let __sqlx_arg76_1 = thread.stored();
@@ -894,7 +898,7 @@ async fn settle(
         late_outcome,
     } = settlement;
     let ended: RunStatus = status.into();
-    let entry = store::append_entry(db, thread, &NewEntry::Run(end.clone()), prepared).await?;
+    let entry = transcript::append_entry(db, thread, &NewEntry::Run(end.clone()), prepared).await?;
     let failure = end.failure.as_ref();
     let __sqlx_arg82_0 = run.stored();
     let __sqlx_arg82_1 = encode_status(ended);

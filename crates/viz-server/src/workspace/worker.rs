@@ -21,7 +21,8 @@ use super::{
     requests::Replies,
     runs,
     sessions::{self, SessionSlot},
-    store::{self, Configuration, PreparedEntry},
+    store::{self, Configuration},
+    transcript::PreparedEntry,
     worktree::Placement,
 };
 use crate::{

@@ -14,7 +14,7 @@ use viz_protocol::{
     WorkspaceChange, limits,
 };
 
-use super::{Change, StoredId, delegations, drafts, projects, store};
+use super::{Change, StoredId, delegations, drafts, projects, store, transcript};
 use crate::{config::HarnessConfig, error::Error};
 
 const MAX_ROWS: u64 = 8192;
@@ -271,14 +271,15 @@ impl Journal {
             }
             "entry" => {
                 let entry = viz_protocol::EntryId::from_stored(key)?;
-                thread_change = store::changed_entry(db, entry)
-                    .await?
-                    .map(|(thread, entry)| {
-                        (
-                            Some(thread),
-                            Payload::Thread(ThreadChange::Upsert(vec![entry])),
-                        )
-                    });
+                thread_change =
+                    transcript::changed_entry(db, entry)
+                        .await?
+                        .map(|(thread, entry)| {
+                            (
+                                Some(thread),
+                                Payload::Thread(ThreadChange::Upsert(vec![entry])),
+                            )
+                        });
                 None
             }
             "draft" => {
@@ -393,7 +394,7 @@ async fn head(db: &mut SqliteConnection) -> Result<u64, Error> {
 fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
     let mut used = 0;
     items.retain(|item| {
-        let next = used + store::serialized_len(item) + 1;
+        let next = used + transcript::serialized_len(item) + 1;
         if next <= budget {
             used = next;
             true

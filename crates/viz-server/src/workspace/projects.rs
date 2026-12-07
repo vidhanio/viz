@@ -12,7 +12,7 @@ use viz_protocol::{
     ProjectSettingsPatch,
 };
 
-use super::{Workspace, from_json, json, now, store::serialized_len};
+use super::{Workspace, from_json, json, now, transcript::serialized_len};
 use crate::{error::Error, wire::Project, workspace::StoredId};
 
 pub(in crate::workspace) async fn directory(path: &Path) -> Result<PathBuf, Error> {

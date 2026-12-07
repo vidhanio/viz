@@ -12,7 +12,9 @@ use super::{
     db::Tx,
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
-    store::{Handoff, PreparedEntry, Publisher, StoredThread},
+    store::{Handoff, StoredThread},
+    transcript,
+    transcript::{PreparedEntry, Publisher},
     worker::{ThreadInbox, Turn},
 };
 use crate::{
@@ -579,7 +581,7 @@ mod tests {
             &self,
             thread: ThreadId,
             run: RunId,
-            publications: Vec<store::Publication>,
+            publications: Vec<transcript::Publication>,
             natural: Settlement,
         ) -> Result<(), Error> {
             self.ws
@@ -689,7 +691,7 @@ mod tests {
         )
     }
 
-    async fn stage(ws: &Arc<Workspace>, thread: ThreadId) -> Vec<store::Publication> {
+    async fn stage(ws: &Arc<Workspace>, thread: ThreadId) -> Vec<transcript::Publication> {
         let mut publisher = Publisher::default();
         publisher
             .push(ws, Some(thread), "session", answer())

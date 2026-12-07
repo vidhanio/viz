@@ -33,6 +33,7 @@ mod state_wire;
 pub(crate) mod store;
 mod thread;
 mod thumbs;
+mod transcript;
 mod triage;
 mod worker;
 mod worktree;
@@ -391,7 +392,7 @@ impl Workspace {
             _ => viz_protocol::limits::PAGE_WIRE_BYTES,
         };
         self.db
-            .read(async move |db| store::entries(db, thread, anchor, limit, budget).await)
+            .read(async move |db| transcript::entries(db, thread, anchor, limit, budget).await)
             .await
     }
 
@@ -402,7 +403,7 @@ impl Workspace {
         entry: EntryId,
         limit: usize,
     ) -> Result<(Vec<u8>, u64, u64), Error> {
-        store::read_entry(self, thread, entry, limit).await
+        transcript::read_entry(self, thread, entry, limit).await
     }
 
     pub(crate) async fn watch_snapshot(
@@ -414,7 +415,7 @@ impl Workspace {
             .read(async move |db| {
                 let cursor = journal.cursor(db).await?;
                 let state = journal::Journal::state(db, thread).await?;
-                let page = store::entries(
+                let page = transcript::entries(
                     db,
                     thread,
                     viz_protocol::EntryAnchor::Latest,

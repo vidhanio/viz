@@ -17,7 +17,9 @@ use super::{
     Workspace,
     decisions::runs::Settlement,
     runs,
-    store::{self, NewThread, PreparedEntry, Publication, Publisher, SavedSession},
+    store::{self, NewThread, SavedSession},
+    transcript,
+    transcript::{PreparedEntry, Publication, Publisher},
 };
 use crate::{acp, error::Error, wire::NewEntry};
 
@@ -220,7 +222,7 @@ async fn persist_turns(
     imported: &ImportedTurns,
 ) -> Result<(), Error> {
     for turn in &imported.turns {
-        let prompt = store::append_entry(db, thread, &turn.start.0, &turn.start.1).await?;
+        let prompt = transcript::append_entry(db, thread, &turn.start.0, &turn.start.1).await?;
         for entry in &imported.entries[turn.entries.clone()] {
             entry.publish(db, thread, session).await?;
         }

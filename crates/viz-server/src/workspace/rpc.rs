@@ -16,7 +16,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     files::{FileError, LineWindowSpec, RegularFile, sniff_mime},
-    projects, runs, store,
+    projects, runs, store, transcript,
 };
 use crate::{error::Error, rpc::handlers};
 
@@ -39,7 +39,7 @@ handlers! {
         }
         SearchThreads, |workspace, SearchThreads { query, limit }| {
             let limit = page_limit(limit, 50)?;
-            let hits = workspace.db.read(async move |db| store::search(db, &query, limit).await).await?;
+            let hits = workspace.db.read(async move |db| transcript::search(db, &query, limit).await).await?;
             Ok(SearchHits { hits })
         }
         SearchFiles, |workspace, SearchFiles { root, query, limit }| {

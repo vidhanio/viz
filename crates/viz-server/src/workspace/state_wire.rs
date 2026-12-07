@@ -12,7 +12,7 @@ use viz_protocol::{
     ThreadState, limits,
 };
 
-use super::store::{serialized_len, truncate_owned};
+use super::transcript::{serialized_len, truncate_owned};
 
 /// Upper bound for one projected request body.
 const REQUEST_BYTES: usize = limits::ENTRY_WIRE_BUDGET;

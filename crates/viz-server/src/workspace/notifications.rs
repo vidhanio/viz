@@ -10,7 +10,7 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{broadcast, oneshot, watch};
 use viz_protocol::LiveDelta;
 
-use super::{Workspace, store};
+use super::{Workspace, store, transcript};
 use crate::{
     error::Error,
     wire::{LiveTurn, ThreadId},
@@ -116,7 +116,7 @@ impl Views {
 
     /// Trims and diffs each live turn once, outside the watch borrow.
     pub(super) fn live(&self, thread: ThreadId, live: Option<LiveTurn>) -> Option<Arc<LiveUpdate>> {
-        let preview = live.map(store::live_preview);
+        let preview = live.map(transcript::live_preview);
         let current = Arc::clone(&self.live.borrow());
         let prior = current.previews.get(&thread);
         let base = prior.map_or(0, |prior| prior.version);
