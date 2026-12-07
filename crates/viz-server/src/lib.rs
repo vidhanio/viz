@@ -30,7 +30,6 @@ use crate::{
     daemon::DaemonError,
     delegations::Delegations,
     environments::Peers,
-    error::Error,
     server::Server,
     workspace::{OpenError, Workspace},
 };
@@ -54,8 +53,6 @@ pub(crate) enum Failure {
     Runtime(#[source] std::io::Error),
     #[error(transparent)]
     Workspace(#[from] OpenError),
-    #[error("resuming threads and delegations")]
-    Resume(#[source] Error),
     #[error("serving viz Unix RPC")]
     Serve(#[source] std::io::Error),
     #[error("connecting to server socket {path}")]
@@ -135,10 +132,7 @@ async fn run(
     let mut peer_links = None;
     let result = async {
         peer_links = Some(peers.resume(&stop));
-        workspace
-            .resume(thread_supervisor)
-            .await
-            .map_err(Failure::Resume)?;
+        workspace.resume(thread_supervisor);
         supervisor = Some(delegations.resume(dispatch));
         server.run(&config, unix).await
     }

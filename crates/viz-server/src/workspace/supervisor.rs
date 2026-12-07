@@ -61,11 +61,6 @@ pub(super) enum SupervisorMsg {
         group: Option<String>,
         reply: oneshot::Sender<Option<QuotaSlot>>,
     },
-    /// Restores a waiting thread's place in its group's line after a restart.
-    Enqueue {
-        thread: ThreadId,
-        group: String,
-    },
     /// The run claim committed: the provisional slot becomes a held one.
     Confirm(ThreadId),
     /// The run claim did not commit: give up the provisional slot but keep the
@@ -351,10 +346,6 @@ impl Workspace {
                     group,
                     reply,
                 } => supervisor.admit(&ws, thread, group, reply),
-                SupervisorMsg::Enqueue { thread, group } => {
-                    supervisor.capacity.enqueue(thread, group);
-                    supervisor.publish_waits(&ws);
-                }
                 SupervisorMsg::Confirm(thread) => {
                     supervisor.capacity.confirm(thread);
                     supervisor.publish_waits(&ws);
@@ -362,6 +353,7 @@ impl Workspace {
                 }
                 SupervisorMsg::Rollback(thread) => {
                     supervisor.capacity.rollback(thread);
+                    supervisor.publish_waits(&ws);
                     supervisor.wake_startable(&ws);
                 }
                 SupervisorMsg::Release(thread) | SupervisorMsg::Withdraw(thread) => {

@@ -6,8 +6,12 @@
 //! its SQLite claim is written; if the claim fails or the head changed, it
 //! rolls the provisional slot back and retries, so leaving the line and
 //! starting a run are not separate decisions. Nothing here is durable: startup
-//! settles every run a previous process left running and refills the lines in
-//! the order the queued runs were sent.
+//! settles every run a previous process left running and refills every line,
+//! in the order the queued runs were sent, before any thread can ask.
+//!
+//! Only runs take slots. Output a harness sends on its own between runs (a
+//! background task reporting in) is recorded as it arrives and never waits
+//! for or holds a slot.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -86,7 +90,16 @@ impl Capacity {
         }
         let first = self.first_in(&group).is_none_or(|front| front == thread);
         if first && self.has_room(&group) {
+            // A provisional slot keeps a place at the front of the line, so
+            // a claim that rolls back is still first.
+            if !waiting_here {
+                self.lines
+                    .entry(group.clone())
+                    .or_default()
+                    .push_back(thread);
+            }
             self.provisional.insert(thread, group);
+            self.publish(thread);
             return Decision::Admitted;
         }
         if waiting_here {
@@ -122,7 +135,9 @@ impl Capacity {
     /// Gives up a provisional slot without leaving the line, so the thread
     /// keeps its FIFO place while it retries or waits for a wake.
     pub(super) fn rollback(&mut self, thread: ThreadId) {
-        self.provisional.remove(&thread);
+        if self.provisional.remove(&thread).is_some() {
+            self.publish(thread);
+        }
     }
 
     /// Frees the slot `thread` holds, if any, and takes it out of any line.
@@ -196,11 +211,15 @@ impl Capacity {
         self.changed.insert(thread);
     }
 
+    /// The threads waiting in each line; one holding a provisional slot is
+    /// starting, not waiting.
     fn waiting(&self) -> HashMap<ThreadId, String> {
         let mut waiting = HashMap::new();
         for (group, line) in &self.lines {
             for thread in line {
-                waiting.insert(*thread, group.clone());
+                if !self.provisional.contains_key(thread) {
+                    waiting.insert(*thread, group.clone());
+                }
             }
         }
         waiting
@@ -307,27 +326,9 @@ impl Workspace {
         drop(self.supervisor.send(SupervisorMsg::Withdraw(thread)));
     }
 
-    /// Restores the lines after a restart: each thread with runnable queued
-    /// work rejoins its group in the order its oldest such run was sent.
-    pub(super) async fn restore_lines(&self, queued: &[ThreadId]) -> Result<(), Error> {
-        for thread in queued.iter().copied() {
-            let record = self
-                .db
-                .read(async move |db| StoredThread::require(db, thread).await)
-                .await?;
-            if let Some(group) = self.quota_group(&record) {
-                drop(
-                    self.supervisor
-                        .send(SupervisorMsg::Enqueue { thread, group }),
-                );
-            }
-        }
-        Ok(())
-    }
-
     /// The quota group the thread's next run belongs to, from its harness's
     /// configuration and the model the session last chose.
-    fn quota_group(&self, record: &StoredThread) -> Option<String> {
+    pub(super) fn quota_group(&self, record: &StoredThread) -> Option<String> {
         let harness = self.harnesses.get(&record.harness)?;
         let model = record.chosen_model().or(harness.model.as_deref());
         model

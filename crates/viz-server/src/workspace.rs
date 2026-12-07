@@ -203,7 +203,7 @@ impl Workspace {
         let (catalogue, catalogue_owner) = harnesses::Catalogue::new(config.harnesses.keys());
         let (reservations, reservation_owner) = reservations::Reservations::new();
         tokio::spawn(reservation_owner);
-        let (capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
+        let (mut capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
         let journal = Arc::new(journal::Journal::new(
             config.environment.clone(),
             &config.harnesses,
@@ -266,6 +266,28 @@ impl Workspace {
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
+        let (configurations, queued) = workspace
+            .db
+            .read(async |db| {
+                let mut queued = Vec::new();
+                for thread in runs::queued_threads(db).await? {
+                    queued.push(threads::StoredThread::require(db, thread).await?);
+                }
+                Ok((threads::pending_configurations(db).await?, queued))
+            })
+            .await
+            .map_err(OpenError::Recover)?;
+        for record in &queued {
+            if let Some(group) = workspace.quota_group(record) {
+                capacity.enqueue(record.id, group);
+            }
+        }
+        for (thread, id) in configurations {
+            workspace.post(thread, supervisor::ThreadMsg::Configure { id, reply: None });
+        }
+        for record in queued {
+            workspace.wake(record.id);
+        }
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, capacity);
         let catalogue = Arc::clone(&workspace).catalogue(catalogue_owner, check_inbox);
         let supervisor = async move {
@@ -274,30 +296,13 @@ impl Workspace {
         Ok((workspace, supervisor))
     }
 
-    pub(crate) async fn resume(
+    pub(crate) fn resume(
         self: &Arc<Self>,
         supervisor: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), Error> {
+    ) {
         self.jobs.spawn(supervisor);
-        let (configurations, queued) = self
-            .db
-            .read(async |db| {
-                Ok((
-                    threads::pending_configurations(db).await?,
-                    runs::queued_threads(db).await?,
-                ))
-            })
-            .await?;
-        for (thread, id) in configurations {
-            self.post(thread, supervisor::ThreadMsg::Configure { id, reply: None });
-        }
-        self.restore_lines(&queued).await?;
-        for thread in queued {
-            self.wake(thread);
-        }
         self.jobs.spawn(Arc::clone(self).reconcile_forever());
         self.jobs.spawn(Arc::clone(self).watch_branches());
-        Ok(())
     }
 
     pub(crate) async fn list_projects(&self) -> Result<viz_protocol::ProjectList, Error> {
