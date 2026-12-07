@@ -72,12 +72,11 @@ pub use requests::{
     AttachmentContent, Base64Bytes, BlobInfo, BranchList, ConfigureThread, CreateProject,
     DeleteThread, Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot,
     FileSearchKind, FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult,
-    LineWindow, ListBranches, ListHarnesses, ListProjects, ListQueue, ListRequests, ListWorktrees,
-    MoveThread, Moved, OptionChange, Patch, ProjectList, ProjectResult, QueuePage, QueuedInput,
-    ReadAttachment, ReadEntry, ReadFile, ReadFileBytes, ReadRequestBody, ReleaseQueue,
-    RemoveProject, RemoveQueuedInput, RemoveWorktree, RenameProject, RequestPage, RetrySetup,
-    SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread, Stopped, UpdateThread,
-    Worktree, WorktreeList,
+    LineWindow, ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread,
+    Moved, OptionChange, Patch, ProjectList, ProjectResult, ReadAttachment, ReadEntry, ReadFile,
+    ReadFileBytes, ReadRequestBody, RemoveProject, RemoveWorktree, RenameProject, RequestPage,
+    RetrySetup, SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread, Stopped,
+    UpdateThread, Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -87,8 +86,8 @@ pub use stream::{
 pub use threads::{
     CapacityWait, CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread,
     Launched, ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement,
-    QueuedInputSummary, SetupFailure, SetupFailureReason, SlashCommand, ThreadList, ThreadState,
-    ThreadStatus, ThreadSummary,
+    SetupFailure, SetupFailureReason, SlashCommand, ThreadList, ThreadState, ThreadStatus,
+    ThreadSummary,
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
@@ -225,14 +224,12 @@ macro_rules! with_methods {
             workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
             workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
             workspace $crate::ListRequests => "requests.list", RequestPage, OP_PEER;
-            workspace $crate::ListQueue => "queue.list", QueuePage, OP_PEER;
             workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;
             workspace $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
             workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
             workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
             workspace $crate::StopThread => "thread.stop", Stopped, OP_PEER;
             workspace $crate::RetrySetup => "thread.retrySetup", Empty, OP;
-            workspace $crate::ReleaseQueue => "thread.releaseQueue", Empty, OP;
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
             workspace $crate::ReadDraft => "draft.read", Option<DraftBody>, OP;
@@ -253,7 +250,6 @@ macro_rules! with_methods {
             workspace $crate::ReadFile => "files.read", FileContent, OP;
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
             workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
-            workspace $crate::RemoveQueuedInput => "thread.dequeue", QueuedInput, OP_PEER;
             session $crate::Watch => "thread.watch", WatchPage<ThreadSnapshot, ThreadChange>, OP;
             session $crate::WatchWorkspace => "workspace.watch", WatchPage<Vec<WorkspaceChange>, WorkspaceChange>, OP;
             session $crate::Unwatch => "thread.unwatch", Empty, OP;

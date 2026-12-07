@@ -12,7 +12,6 @@ mod editor;
 pub mod markdown;
 mod menus;
 mod ops;
-mod queued;
 mod toolbar;
 
 pub use ops::COMPLETION_LIST;
@@ -24,9 +23,9 @@ use crate::{
     ui,
 };
 
-/// Renders the bottom-docked composer stack (queued messages, tucked request
-/// dock, and composer card, with the completion popup in `layer`) when an
-/// active thread is selected.
+/// Renders the bottom-docked composer stack (tucked request dock and composer
+/// card, with the completion popup in `layer`) when an active thread is
+/// selected.
 pub fn composer(
     desktop: &Desktop,
     window: [f32; 2],
@@ -36,9 +35,6 @@ pub fn composer(
     let model = &desktop.model;
     model.selection.selected()?;
     let mut column = col().w_full();
-    if let Some(queued) = queued::stack(desktop, theme) {
-        column = column.child(queued);
-    }
     if let Some(drawer) = crate::requests::dock(desktop, theme) {
         column = column.child(drawer);
     }

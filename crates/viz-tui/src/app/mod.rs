@@ -18,10 +18,10 @@ use viz_client::{
         FormValue, GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey,
         ImportSession, Launched, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
         ListHarnesses, ListWorktrees, Method, OptionValue, PromptAttachment, PromptRef,
-        QueuedInput, RemoveQueuedInput, RemoveWorktree, RequestBody, RequestBodyView, RequestState,
-        RunId, RunRequest, SearchFiles, SearchHit, SearchThreads, SendInput, StopScope, StopThread,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost,
-        WorkspaceChange, Worktree, WorktreeTarget, limits,
+        RemoveWorktree, RequestBody, RequestBodyView, RequestState, RunRequest, SearchFiles,
+        SearchHit, SearchThreads, SendInput, StopScope, StopThread, ThreadChange, ThreadId,
+        ThreadState, ThreadStatus, ThreadSummary, UsageCost, WorkspaceChange, Worktree,
+        WorktreeTarget, limits,
     },
     submission_id,
     workspace::WorkspaceReplica,
@@ -32,7 +32,6 @@ pub mod agents;
 pub mod command;
 pub mod draft;
 pub mod options;
-pub mod queue;
 pub mod requests;
 
 use options::{ImportBrowser, ResumeView};
@@ -110,11 +109,6 @@ pub enum Update {
         generation: u64,
         files: Vec<FileSearchMatch>,
     },
-    Unqueued {
-        thread: ThreadId,
-        input: QueuedInput,
-        edit: bool,
-    },
     RequestBody {
         thread: ThreadId,
         request: HarnessRequestId,
@@ -183,10 +177,6 @@ pub enum Choice {
     },
     Environment(String),
     Detach(Option<usize>),
-    Unqueue {
-        run: RunId,
-        edit: bool,
-    },
     Delete(ThreadId),
     ChildThread(ThreadId),
     CancelChild(ThreadId),
@@ -698,11 +688,6 @@ impl App {
             } => self.on_harness_options(generation, harness),
             Update::Environments(environments) => self.on_environments(environments),
             Update::Files { generation, files } => self.on_files(generation, files),
-            Update::Unqueued {
-                thread,
-                input,
-                edit,
-            } => queue::on_unqueued(self, thread, &input, edit),
             Update::RequestBody {
                 thread,
                 request,
@@ -1196,22 +1181,6 @@ impl App {
         });
     }
 
-    fn unqueue_request(&mut self, thread: ThreadId, run: RunId, edit: bool) {
-        let action = if edit {
-            "edit the queued message"
-        } else {
-            "remove the queued message"
-        };
-        self.fetch(action, move |client| async move {
-            let input = client.request(&RemoveQueuedInput { thread, run }).await?;
-            Ok(Update::Unqueued {
-                thread,
-                input,
-                edit,
-            })
-        });
-    }
-
     fn clear_thread(&mut self) {
         self.thread = None;
         self.state = None;
@@ -1374,9 +1343,7 @@ impl App {
         let width = usize::from(self.editor_width);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if key.code == KeyCode::Up && alt {
-            queue::edit_last_queued(self);
-        } else if key.code == KeyCode::Up {
+        if key.code == KeyCode::Up {
             if !self.editor.up(width) {
                 self.editor.history_previous();
             }

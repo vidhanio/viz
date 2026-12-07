@@ -4,8 +4,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    EntryId, Harness, HarnessRequestId, OptionValue, Project, QueuedInputSummary, RunId,
-    RunRequest, RunState, ThreadId, ThreadWorktree, WorktreeTarget,
+    EntryId, Harness, HarnessRequestId, OptionValue, Project, RunId, RunRequest, RunState,
+    ThreadId, ThreadWorktree, WorktreeTarget,
 };
 
 /// A tri-state field patch: omit to keep, `null` to clear, or a value to set.
@@ -131,25 +131,18 @@ pub struct RetrySetup {
     pub thread: ThreadId,
 }
 
-/// Release queued inputs held by an interrupt so they run now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseQueue {
-    /// The thread whose held queue to release.
-    pub thread: ThreadId,
-}
-
 /// What [`StopThread`] stops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StopScope {
-    /// Interrupt the running turn. Queued inputs stay queued but are held:
-    /// they wait for the next input, which runs together with them.
+    /// Interrupt the running turn and move any pending user input into the
+    /// thread's draft.
     #[default]
     Turn,
     /// Stop one run, running or queued.
     Run { run: RunId },
-    /// Stop the running turn, cancel every queued input, and stop the
-    /// thread's delegated tasks.
+    /// Stop the running turn, cancel pending runs (moving any pending user
+    /// input into the thread's draft), and stop the thread's delegated tasks.
     All,
 }
 
@@ -470,9 +463,11 @@ pub struct BlobInfo {
     pub size: u64,
 }
 
-/// `thread.send` params. Input sent to a busy thread steers it: the running
-/// turn stops, and this input waits in the thread state's `queue`, after any
-/// inputs already waiting, until the turn has stopped.
+/// `thread.send` params.
+///
+/// Input sent to a busy thread steers it: the running turn stops at the next
+/// point with no open tool call, and this input runs next. Sending again before
+/// it starts appends to that single pending input.
 ///
 /// Without a prompt, asks the agent to pick up where its last turn stopped,
 /// as after a rate limit or a failure: the thread shows a `resumed` marker in
@@ -486,14 +481,6 @@ pub struct SendInput {
     /// the same input and returns the original result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
-}
-
-/// A user input waiting for the thread's running turn to stop. It has no
-/// transcript entry until its run starts.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct QueuedInput {
-    pub run: RunId,
-    pub prompt: crate::Prompt,
 }
 
 /// `requests.list` params: pending questions after `after`, in id order.
@@ -513,34 +500,6 @@ pub struct RequestPage {
     pub requests: Vec<RunRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<HarnessRequestId>,
-}
-
-/// `queue.list` params: queued inputs after `after`, in run order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListQueue {
-    pub thread: ThreadId,
-    /// Return inputs whose run is greater than this one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<RunId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u16>,
-}
-
-/// One page of queued inputs. `next` is the cursor for the following page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueuePage {
-    pub inputs: Vec<QueuedInputSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next: Option<RunId>,
-}
-
-/// `queue.remove` params: cancel a queued input before it runs. Fails once its
-/// run has started. Returns the removed input, so a client can put it back in
-/// the composer to edit and resend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoveQueuedInput {
-    pub thread: ThreadId,
-    pub run: RunId,
 }
 
 /// `thread.send` result.

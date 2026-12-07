@@ -5,8 +5,7 @@
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
 use viz_client::protocol::{
-    Attention, ReleaseQueue, RetrySetup, RunStatus, Shelf, Standing, ThreadId, ThreadSummary,
-    TriageAction,
+    Attention, RetrySetup, RunStatus, Shelf, Standing, ThreadId, ThreadSummary, TriageAction,
 };
 use viz_transcript::present::{relative_ago, setup_failure_heading};
 
@@ -34,7 +33,7 @@ pub fn has_timeline_status(model: &crate::state::Model) -> bool {
     }
     if model
         .thread_state()
-        .is_some_and(|state| state.setup_failure.is_some() || state.held)
+        .is_some_and(|state| state.setup_failure.is_some())
     {
         return true;
     }
@@ -60,9 +59,6 @@ pub fn timeline_status(desktop: &Desktop, theme: &Theme) -> Option<El> {
         lines.push(line);
     }
     if let Some(line) = setup_line(desktop, selected, theme) {
-        lines.push(line);
-    }
-    if let Some(line) = queue_hold_line(desktop, selected, theme) {
         lines.push(line);
     }
     if let Some(line) = work_line(desktop, selected, theme) {
@@ -155,41 +151,6 @@ fn setup_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El
                     move |live| async move {
                         live.client
                             .request(&RetrySetup { thread: selected })
-                            .await
-                            .map(drop)
-                    },
-                );
-            },
-            theme,
-        )],
-        theme,
-    ))
-}
-
-fn queue_hold_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El> {
-    let state = desktop.model.thread_state()?;
-    if !state.held {
-        return None;
-    }
-    let count = state.queue.len();
-    let queued = if count == 1 { "input" } else { "inputs" };
-    Some(status_line(
-        "status-queue-held",
-        Some("status"),
-        icon_box(icon(&ui::CIRCLE_STOP, ICON_MD).color(theme.warning)),
-        "Queue held after an interrupt".to_owned(),
-        Some(format!("{count} {queued} waiting for release")),
-        vec![inline_action(
-            "release-queue",
-            "Release queue",
-            !desktop.model.connected(),
-            move |desktop: &mut Desktop, tx: &mut Tx| {
-                desktop.spawn_rpc_toast(
-                    "Could not release queue",
-                    Some(tx),
-                    move |live| async move {
-                        live.client
-                            .request(&ReleaseQueue { thread: selected })
                             .await
                             .map(drop)
                     },

@@ -16,9 +16,9 @@ use viz_client::{
         AnswerChild, AnswerRequest, CancelChild, ChildThread, DelegateThread, EntryAnchor,
         EntryData, FormValue, HarnessRequestId, IdempotencyKey, ListChildren, ListEntries,
         ListEnvironments, ListHarnesses, ListProjects, ListThreads, Placement, Prompt, ReadChild,
-        ReadChildQuestion, ReadThreadState, ReleaseQueue, RequestAnswer, RequestBody, RequestState,
-        RetrySetup, RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId,
-        WaitThread, question_fields,
+        ReadChildQuestion, ReadThreadState, RequestAnswer, RequestBody, RequestState, RetrySetup,
+        RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitThread,
+        question_fields,
     },
 };
 use viz_transcript::present::{delegation_status, setup_failure_heading};
@@ -157,7 +157,7 @@ pub enum ThreadCommand {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Send a message, queued behind any current turn.
+    /// Send a message; steers the running turn if one is active.
     Send {
         #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
@@ -172,22 +172,17 @@ pub enum ThreadCommand {
         #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
     },
-    /// Stop the current turn. Queued messages stay until the next one.
+    /// Stop the current turn and move any pending input into the thread's
+    /// draft.
     Stop {
         #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
-        /// Also drop queued messages.
+        /// Also stop the thread's delegated subagents.
         #[arg(long)]
         all: bool,
     },
     /// Retry opening a thread's ACP session after setup failed.
     RetrySetup {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
-        thread: ThreadId,
-    },
-    /// Run a queue held by an interrupt instead of waiting for the next
-    /// message.
-    ReleaseQueue {
         #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
     },
@@ -435,10 +430,6 @@ pub async fn thread(client: &Client, command: ThreadCommand, out: Output) -> Res
             client.request(&RetrySetup { thread }).await?;
             out.print(&thread, |w| writeln!(w, "retrying setup {thread}"))
         }
-        ThreadCommand::ReleaseQueue { thread } => {
-            client.request(&ReleaseQueue { thread }).await?;
-            out.print(&thread, |w| writeln!(w, "released queue {thread}"))
-        }
         ThreadCommand::Answer { thread, answer } => {
             answer_thread(client, thread, answer, out).await
         }
@@ -466,12 +457,6 @@ async fn show_thread(client: &Client, thread: ThreadId, out: Output) -> Result<(
                 "setup:   {}: {}",
                 setup_failure_heading(failure.reason),
                 failure.detail
-            )?;
-        }
-        if state.held {
-            writeln!(
-                w,
-                "queue:   held until the next message or `viz thread release-queue`"
             )?;
         }
         for request in pending(&state.requests) {

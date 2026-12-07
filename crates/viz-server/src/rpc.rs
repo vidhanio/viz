@@ -14,20 +14,19 @@ use viz_protocol::{
     DelegateThread, DeleteDraft, DeleteThread, DraftSaved, Empty, EntryContent, EnvironmentList,
     FileBytes, FileList, FileRoot, HarnessList, HarnessOptions, HarnessOptionsResult,
     ImportSession, LaunchThread, ListBranches, ListChildren, ListEntries, ListEnvironments,
-    ListHarnessSessions, ListHarnesses, ListProjects, ListQueue, ListRequests, ListThreads,
-    ListWorktrees, Method, MoveThread, ProjectResult, ReadAttachment, ReadChild, ReadChildQuestion,
-    ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadRequestBody, ReadThreadState,
-    ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RenameProject, RetrySetup,
-    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StageBlob, StopThread,
-    ThreadStateResult, TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch,
-    WatchGit, WatchWorkspace, limits,
+    ListHarnessSessions, ListHarnesses, ListProjects, ListRequests, ListThreads, ListWorktrees,
+    Method, MoveThread, ProjectResult, ReadAttachment, ReadChild, ReadChildQuestion, ReadDraft,
+    ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadRequestBody, ReadThreadState,
+    RemoveProject, RemoveWorktree, RenameProject, RetrySetup, SaveDraft, SearchFiles, SearchHits,
+    SearchThreads, SendInput, StageBlob, StopThread, ThreadStateResult, TriageThread, Unwatch,
+    UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace, limits,
 };
 
 use crate::{
     error::{Error, RequestError},
     server::{Server, socket},
     wire::encode_response,
-    workspace::{projects, runs, threads, transcript},
+    workspace::{projects, threads, transcript},
 };
 
 /// Authenticated transport principal established by the connection handshake.
@@ -316,17 +315,6 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 )
             })
         })),
-        ListQueue::NAME => Some(Route::Service(|server, ctx, raw| {
-            Box::pin(async move {
-                let input = ctx.params::<ListQueue>(raw)?;
-                encode_response::<ListQueue>(
-                    server
-                        .workspace
-                        .queue(input.thread, input.after, page_limit(input.limit, 50)?)
-                        .await?,
-                )
-            })
-        })),
         SearchThreads::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<SearchThreads>(raw)?;
@@ -531,29 +519,6 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 encode_response::<SendInput>(server.workspace.send(ctx, input).await?)
             })
         })),
-        RemoveQueuedInput::NAME => Some(Route::Service(|server, ctx, raw| {
-            Box::pin(async move {
-                let input = ctx.params::<RemoveQueuedInput>(raw)?;
-                let workspace = Arc::clone(&server.workspace);
-                let db = Arc::clone(&workspace.db);
-                let removed = db
-                    .write(async move |tx| {
-                        threads::require_thread(tx, input.thread).await?;
-                        let removed = runs::remove(tx, input.thread, input.run).await?;
-                        let working = runs::is_working(tx, input.thread).await?;
-                        let relist = Arc::clone(&workspace);
-                        tx.after(move || relist.relist(input.thread));
-                        if !working {
-                            let withdraw = Arc::clone(&workspace);
-                            tx.after(move || withdraw.withdraw(input.thread));
-                        }
-                        tx.after(move || workspace.wake(input.thread));
-                        Ok(removed)
-                    })
-                    .await?;
-                encode_response::<RemoveQueuedInput>(removed)
-            })
-        })),
         WaitThread::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<WaitThread>(raw)?;
@@ -588,13 +553,6 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 let input = ctx.params::<RetrySetup>(raw)?;
                 server.workspace.retry_setup(input.thread).await?;
                 encode_response::<RetrySetup>(Empty {})
-            })
-        })),
-        ReleaseQueue::NAME => Some(Route::Service(|server, ctx, raw| {
-            Box::pin(async move {
-                let input = ctx.params::<ReleaseQueue>(raw)?;
-                server.workspace.release_queue(input.thread).await?;
-                encode_response::<ReleaseQueue>(Empty {})
             })
         })),
         UpdateThread::NAME => Some(Route::Service(|server, ctx, raw| {

@@ -43,7 +43,6 @@ const fn command_glyph(command: CommandId) -> &'static Icon {
         | CommandId::Branch
         | CommandId::Attach
         | CommandId::Detach
-        | CommandId::Queue
         | CommandId::Name
         | CommandId::Session
         | CommandId::Diff
@@ -330,7 +329,6 @@ const fn shortcut(command: CommandId) -> Option<Bind> {
         | CommandId::Branch
         | CommandId::Attach
         | CommandId::Detach
-        | CommandId::Queue
         | CommandId::Name
         | CommandId::Session
         | CommandId::Diff

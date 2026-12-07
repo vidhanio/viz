@@ -65,7 +65,7 @@ pub fn skills<'a>(query: &str, commands: &'a [SlashCommand]) -> Vec<&'a SlashCom
 pub const HOTKEYS: &[(&str, &str)] = &[
     (
         "enter",
-        "Send; while a turn runs, interrupt it and queue the message",
+        "Send; while a turn runs, steer it with this message",
     ),
     ("shift+enter, alt+enter, ctrl+j", "New line"),
     ("esc", "Interrupt the running turn"),
@@ -80,10 +80,6 @@ pub const HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+t", "Show or hide thinking"),
     ("ctrl+o", "Expand or collapse tool output"),
     ("up, down", "Move, or browse prompt history at the edges"),
-    (
-        "alt+up",
-        "Move the newest queued message back into the editor",
-    ),
     (
         "tab",
         "Complete /command, @file, $skill, ^model, or &thread",

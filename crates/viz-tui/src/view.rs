@@ -58,7 +58,6 @@ pub fn document(app: &mut App, width: u16) -> Document {
                 });
         let thinking =
             super::app::options::current_value(app, viz_client::protocol::OptionRole::Thinking);
-        bottom.extend(queued(app, width));
         bottom.extend(attachments_strip(app, width));
         bottom.push(rule(width, theme::thinking_level(thinking.as_deref())));
         let (lines, (row, column)) = editor(app, width);
@@ -378,42 +377,6 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
             u16::try_from(column + 2).unwrap_or(u16::MAX),
         ),
     )
-}
-
-fn queued(app: &App, width: u16) -> Vec<Line<'static>> {
-    let queue = super::app::queue::queue(app);
-    if queue.is_empty() {
-        return Vec::new();
-    }
-    let room = usize::from(width).saturating_sub(4);
-    let mut lines: Vec<Line<'static>> = queue
-        .iter()
-        .map(|input| {
-            let text = input.text.replace('\n', " ");
-            Line::from(vec![
-                Span::styled("  ⧗ ", theme::dim()),
-                Span::styled(truncate(&text, room), theme::dim()),
-            ])
-        })
-        .collect();
-    let footer = if app.state.as_ref().is_some_and(|state| state.held) {
-        "    held after an interrupt · run `viz thread release-queue` or send a message".to_owned()
-    } else {
-        app.state
-            .as_ref()
-            .and_then(|state| state.capacity.as_ref())
-            .map_or_else(
-                || "    queued until the turn stops · alt+↑ edit · /queue".to_owned(),
-                |wait| {
-                    format!(
-                        "    waiting for {} capacity · alt+↑ edit · /queue",
-                        wait.group
-                    )
-                },
-            )
-    };
-    lines.push(Line::from(Span::styled(footer, theme::dim())));
-    lines
 }
 
 fn attachments_strip(app: &App, width: u16) -> Vec<Line<'static>> {

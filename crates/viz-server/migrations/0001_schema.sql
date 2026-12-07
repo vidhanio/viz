@@ -26,7 +26,6 @@ CREATE TABLE threads (
     thinking TEXT,
     settled_at INTEGER,
     last_input_at INTEGER,
-    queue_held INTEGER NOT NULL DEFAULT 0 CHECK (queue_held IN (0, 1)),
     setup_failure TEXT
 ) STRICT;
 
@@ -61,21 +60,13 @@ CREATE TABLE runs (
     CHECK (retry_at IS NULL OR failure_reason IS NOT NULL)
 ) STRICT;
 
--- A thread runs one attempt at a time; the queue holds the rest.
+-- A thread runs one attempt at a time and holds at most one pending user input.
 CREATE UNIQUE INDEX runs_one_running_per_thread ON runs(thread) WHERE status = 'running';
+CREATE UNIQUE INDEX runs_one_pending_user_input ON runs(thread) WHERE status = 'queued' AND kind = 'prompt';
 CREATE INDEX runs_thread ON runs(thread, id DESC);
 CREATE INDEX runs_queue ON runs(thread, id) WHERE status = 'queued';
 CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
 CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
-
--- Work a thread has under way: running, or queued and not a user input held
--- by an interrupt.
-CREATE VIEW pending_runs AS
-    SELECT r.id, r.thread
-    FROM runs AS r
-    JOIN threads AS t ON t.id = r.thread
-    WHERE r.status = 'running'
-       OR (r.status = 'queued' AND NOT (r.kind = 'prompt' AND t.queue_held));
 
 -- A run that ended never starts again; recovery and settlement only move a
 -- run forward.

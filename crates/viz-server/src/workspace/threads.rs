@@ -19,15 +19,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
     Attention, CancelDelivery, CancelledDelivery, ConfigOption, HarnessRequestId, LaunchThread,
-    Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, QueuedInputSummary,
-    RequestBody, RequestBodyView, RunId, RunRequest, RunStatus, SendInput, Sent, Shelf, Standing,
-    StopScope, StopThread, Stopped, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
-    ThreadUpdated, ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal,
-    limits,
+    Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBody,
+    RequestBodyView, RunId, RunRequest, RunStatus, SendInput, Sent, Shelf, Standing, StopScope,
+    StopThread, Stopped, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
+    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
 
 use super::{
-    OpenError, Workspace, blobs, canonical, delegations,
+    OpenError, Workspace, blobs, canonical, delegations, drafts,
     git::{self, Placement},
     json, now, projects, receipts, requests,
     reservations::Reservation,
@@ -246,8 +245,10 @@ impl Workspace {
         written
     }
 
-    /// Queues an input, steering a running turn. Without a prompt, asks the
-    /// agent to continue where it stopped.
+    /// Sends input to a thread, steering a running turn. If user input is
+    /// already waiting to start, appends to it so everything reaches the agent
+    /// as one prompt. Without a prompt, asks the agent to continue where it
+    /// stopped.
     pub(crate) async fn send(
         self: &Arc<Self>,
         ctx: &CallCtx,
@@ -268,22 +269,22 @@ impl Workspace {
                     return Ok(sent);
                 }
                 let steer = runs::active_run_from(tx, thread).await?;
-                if let Some(prompt) = &args.prompt {
+                let run = if let Some(prompt) = &args.prompt {
                     blobs::claim_prompt(tx, &principal.key(), thread, prompt).await?;
-                }
-                let held = runs::take_held(tx, thread).await?;
-                let (prompt, origin) = merge_held(&held, args.prompt);
-                let prompt = &prompt;
-                let run = runs::enqueue(
-                    tx,
-                    thread,
-                    NewRun {
-                        origin,
-                        steers: steer,
-                        ..NewRun::new(prompt)
-                    },
-                )
-                .await?;
+                    runs::enqueue_user_input(tx, thread, prompt, steer).await?
+                } else {
+                    let resume = Prompt::new(runs::RESUME_PROMPT);
+                    runs::enqueue(
+                        tx,
+                        thread,
+                        NewRun {
+                            prompt: &resume,
+                            origin: Origin::Resume,
+                            steers: steer,
+                        },
+                    )
+                    .await?
+                };
                 let sent = Sent { run };
                 if let Some(submission) = &submission {
                     submission.record(tx, thread, &sent).await?;
@@ -416,6 +417,9 @@ impl Workspace {
                     return Err(Error::NoRun { thread, run });
                 }
                 let cancellation = runs::cancel(tx, thread, scope).await?;
+                if let Some(prompt) = &cancellation.returned_prompt {
+                    drafts::append_to_thread(tx, thread, prompt).await?;
+                }
                 let active = cancellation.active;
                 if let Some(active) = active {
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
@@ -471,21 +475,6 @@ impl Workspace {
             .write(async move |tx| {
                 require_thread(tx, thread).await?;
                 tx.after(move || ws.prepare(thread));
-                Ok(())
-            })
-            .await
-    }
-
-    /// Starts a held queue now instead of waiting for the next input.
-    pub(crate) async fn release_queue(self: &Arc<Self>, thread: ThreadId) -> Result<(), Error> {
-        let ws = Arc::clone(self);
-        self.db
-            .write(async move |tx| {
-                runs::release(tx, thread).await?;
-                tx.after(move || {
-                    ws.relist(thread);
-                    ws.wake(thread);
-                });
                 Ok(())
             })
             .await
@@ -784,23 +773,6 @@ impl LaunchRequest {
     fn local_parent(&self) -> Option<ThreadId> {
         self.args.parent.filter(|_| self.ctx.delegator().is_none())
     }
-}
-
-/// The input a send runs: inputs an interrupt held, oldest first, then the
-/// new one. A send without a prompt releases held inputs as they are, or
-/// asks the agent to continue when none are held.
-fn merge_held(held: &[Prompt], prompt: Option<Prompt>) -> (Prompt, Origin) {
-    if held.is_empty() {
-        return prompt.map_or_else(
-            || (Prompt::new(runs::RESUME_PROMPT), Origin::Resume),
-            |prompt| (prompt, Origin::Prompt),
-        );
-    }
-    let mut merged = Prompt::default();
-    for input in held.iter().chain(&prompt) {
-        merged.append(input);
-    }
-    (merged, Origin::Prompt)
 }
 
 /// Why a thread continues in a new session whose first prompt carries its
@@ -1394,8 +1366,6 @@ pub(in crate::workspace) async fn state_row(
     let projected = super::sessions::projected_options(&record.harness, &session, catalogue);
     let status = runs::read_status(db, thread, record.setup_failed()).await?;
     let requests = requests::pending_requests(db, thread).await?;
-    let queue = runs::read_queue(db, thread).await?;
-    let held = !queue.is_empty() && runs::is_held(db, thread).await?;
     let setup_failure = record.setup_failure()?;
     Ok(ThreadState {
         harness: record.harness,
@@ -1415,9 +1385,6 @@ pub(in crate::workspace) async fn state_row(
         live: None,
         requests,
         requests_next: None,
-        queue: queue.into_iter().map(Into::into).collect(),
-        queue_next: None,
-        held,
         setup_failure,
         capacity: waits.of(thread, status),
     })
@@ -1460,7 +1427,7 @@ pub(super) async fn activities(
     let project_value_3 = project;
     let rows = sqlx::query!(
         "SELECT t.id,
-            EXISTS (SELECT 1 FROM pending_runs AS p WHERE p.thread = t.id)
+            EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued', 'running'))
                 AS \"working!: bool\",
             (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL
                 ORDER BY end_entry DESC LIMIT 1) AS last,
@@ -1986,19 +1953,12 @@ const REQUEST_BYTES: usize = limits::ENTRY_WIRE_BUDGET;
 /// Room for pending requests in a thread-state notification, matching the
 /// budget the unbounded implementation used.
 const STATE_REQUESTS_BYTES: usize = 768 * limits::KIB;
-/// Room for queued inputs in a thread-state notification.
-const STATE_QUEUE_BYTES: usize = 64 * limits::KIB;
 /// Applies the thread-state projection in place.
 pub(in crate::workspace) fn project(state: &mut ThreadState) {
     let requests = std::mem::take(&mut state.requests);
     let (requests, requests_next) = request_page(requests, usize::MAX, STATE_REQUESTS_BYTES);
     state.requests = requests;
     state.requests_next = requests_next;
-
-    let queue = std::mem::take(&mut state.queue);
-    let (queue, queue_next) = queue_page(queue, usize::MAX, STATE_QUEUE_BYTES);
-    state.queue = queue;
-    state.queue_next = queue_next;
 }
 
 /// Projects one request body to [`REQUEST_BYTES`]. A form that does not fit
@@ -2046,30 +2006,9 @@ pub(in crate::workspace) fn request_page(
     (page, None)
 }
 
-/// Projects and caps one queued-input page, using the same lookahead rule as
-/// [`request_page`].
-pub(in crate::workspace) fn queue_page(
-    inputs: Vec<QueuedInputSummary>,
-    limit: usize,
-    budget: usize,
-) -> (Vec<QueuedInputSummary>, Option<RunId>) {
-    let mut page: Vec<QueuedInputSummary> = Vec::new();
-    let mut used = 0;
-    for input in inputs {
-        let bytes = serialized_len(&input) + 1;
-        if page.len() >= limit || (!page.is_empty() && used + bytes > budget) {
-            let next = page.last().map(|input| input.run);
-            return (page, next);
-        }
-        used += bytes;
-        page.push(input);
-    }
-    (page, None)
-}
-
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{HarnessRequestId, Prompt, QueuedInput, RunId, ThreadId, ThreadStatus};
+    use viz_protocol::{HarnessRequestId, RunId, ThreadId, ThreadStatus};
 
     use super::*;
 
@@ -2092,7 +2031,7 @@ mod tests {
         }
     }
 
-    fn state(requests: Vec<RunRequest>, queue: Vec<QueuedInputSummary>) -> ThreadState {
+    fn state(requests: Vec<RunRequest>) -> ThreadState {
         ThreadState {
             status: ThreadStatus::Working,
             harness: "echo".into(),
@@ -2106,9 +2045,6 @@ mod tests {
             usage: None,
             requests,
             requests_next: None,
-            queue,
-            queue_next: None,
-            held: false,
             setup_failure: None,
             capacity: None,
         }
@@ -2117,7 +2053,7 @@ mod tests {
     #[test]
     fn a_large_pending_form_is_deferred_without_fabricating_a_schema() {
         let original = request(1, 300 * limits::KIB);
-        let mut state = state(vec![original.clone()], Vec::new());
+        let mut state = state(vec![original.clone()]);
         project(&mut state);
 
         assert_eq!(state.requests.len(), 1);
@@ -2143,7 +2079,7 @@ mod tests {
     #[test]
     fn requests_beyond_the_state_page_are_reachable_by_cursor() {
         let requests: Vec<_> = (1..=40).map(|id| request(id, 40 * limits::KIB)).collect();
-        let mut state = state(requests.clone(), Vec::new());
+        let mut state = state(requests.clone());
         project(&mut state);
 
         assert_ne!(state.requests, Vec::new());
@@ -2167,42 +2103,6 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), requests.len());
-    }
-
-    #[test]
-    fn every_queued_input_beyond_the_state_budget_is_reachable() {
-        let queue: Vec<_> = (1..=600)
-            .map(|id| {
-                QueuedInputSummary::from(QueuedInput {
-                    run: RunId::from_u128(id),
-                    prompt: Prompt::new("x".repeat(512)),
-                })
-            })
-            .collect();
-        let mut state = state(Vec::new(), queue.clone());
-        project(&mut state);
-
-        assert_ne!(state.queue, Vec::new());
-        assert!(state.queue_next.is_some());
-        assert!(state.queue.len() < queue.len());
-
-        let mut seen: Vec<_> = state.queue.iter().map(|input| input.run).collect();
-        let mut after = state.queue_next;
-        while let Some(cursor) = after {
-            let rows: Vec<_> = queue
-                .iter()
-                .filter(|input| input.run > cursor)
-                .take(51)
-                .cloned()
-                .collect();
-            let (page, next) = queue_page(rows, 50, limits::PAGE_WIRE_BYTES);
-            assert_ne!(page, Vec::new());
-            seen.extend(page.iter().map(|input| input.run));
-            after = next;
-        }
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), queue.len());
     }
 }
 

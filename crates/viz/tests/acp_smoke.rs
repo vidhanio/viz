@@ -28,13 +28,13 @@ use viz_client::{
         CreateProject, DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData, FormValue,
         Harness, HarnessOptions, IdempotencyKey, ImportSession, JournalCursor, LaunchThread,
         Launched, ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses,
-        ListQueue, ListRequests, ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue,
+        ListRequests, ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue,
         PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild, ReadThreadState,
-        ReleaseQueue, RemoveQueuedInput, RenameProject, RequestAnswer, RequestBody,
-        RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId,
-        RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope, StopThread,
-        StreamId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
-        UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
+        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
+        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        SetupFailureReason, StopReason, StopScope, StopThread, StreamId, ThreadChange, ThreadId,
+        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitThread, Watch,
+        WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
     },
 };
 
@@ -2126,11 +2126,10 @@ async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
     result.context("steered subagent test timed out")?
 }
 
-/// Input sent while a turn is stuck in a long command waits in the thread's
-/// queue in send order, can be removed until it starts, and runs once the turn
-/// lets go.
+/// Sending twice while a turn is held merges both inputs into one steering
+/// prompt, which runs once the held turn ends.
 #[tokio::test]
-async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
+async fn sending_twice_while_busy_merges_into_one_steering_prompt() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
 
@@ -2147,57 +2146,22 @@ async fn steered_inputs_queue_until_the_turn_stops() -> Result<()> {
 
         let first = send(&client, thread, "first").await?;
         let second = send(&client, thread, "second").await?;
-        let third = send(&client, thread, "third").await?;
         ensure!(
-            queued(&client, thread).await? == [first, second, third],
-            "steered inputs did not wait in send order"
-        );
-
-        let removed = client
-            .request(&RemoveQueuedInput {
-                thread,
-                run: second,
-            })
-            .await?;
-        ensure!(
-            removed.run == second && removed.prompt.text == "second",
-            "removing a queued input did not return it: {removed:?}"
-        );
-        ensure!(
-            queued(&client, thread).await? == [first, third],
-            "the removed input stayed queued"
-        );
-        ensure!(
-            client
-                .request(&RemoveQueuedInput {
-                    thread,
-                    run: second
-                })
-                .await
-                .is_err(),
-            "removing an input twice succeeded"
+            first == second,
+            "second send while busy created a separate run ({second}) instead of appending to {first}"
         );
 
         fs::write(&release, "")?;
         let answer = wait_answer(&client, thread, first).await?;
         ensure!(
-            answer == "echo: first",
-            "the first queued input ran as {answer:?}"
-        );
-        let answer = wait_answer(&client, thread, third).await?;
-        ensure!(
-            answer == "echo: third",
-            "the last queued input ran as {answer:?}"
-        );
-        ensure!(
-            queued(&client, thread).await?.is_empty(),
-            "the queue did not drain"
+            answer == "echo: first\n\nsecond",
+            "merged steering prompt answered {answer:?}"
         );
         Ok(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("queue test timed out")?
+    result.context("merged steering test timed out")?
 }
 
 async fn wait_pending_state(
@@ -2464,172 +2428,6 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
     result.context("oversized form test timed out")?
 }
 
-/// Fills a thread's queue past the old 256 KiB state budget. Each input is a
-/// held turn, so one that starts cannot finish while later pages are read.
-async fn queue_past_budget(
-    client: &TestClient,
-    thread: ThreadId,
-    root: &Path,
-) -> Result<Vec<viz_client::protocol::RunId>> {
-    let requests = client.requests();
-    let mut sent = Vec::new();
-    for batch in (0..500).collect::<Vec<_>>().chunks(30) {
-        let mut jobs = tokio::task::JoinSet::new();
-        for &index in batch {
-            let client = requests.clone();
-            let text = format!("hold {}/queued-{index} {}", root.display(), "x".repeat(450));
-            jobs.spawn(async move {
-                client
-                    .request(&SendInput {
-                        thread,
-                        prompt: Some(Prompt::new(text)),
-                        request_id: None,
-                    })
-                    .await
-                    .map(|sent| sent.run)
-            });
-        }
-        while let Some(result) = jobs.join_next().await {
-            sent.push(result.context("queue send task")??);
-        }
-    }
-    // A turn that ended between the last two sends can leave the queue
-    // momentarily unclaimed; one more input kicks the worker.
-    sent.push(send(client, thread, "hold kick").await?);
-    sent.sort_unstable();
-    sent.dedup();
-    Ok(sent)
-}
-
-/// Stops the running turn until the server reports the queue held, pinning it
-/// for the reads that follow.
-async fn hold_queue(
-    client: &TestClient,
-    thread: ThreadId,
-) -> Result<viz_client::protocol::ThreadState> {
-    let mut state = client.request(&ReadThreadState { thread }).await?.state;
-    for _ in 0..300 {
-        if !state.queue.is_empty() && !state.held {
-            client
-                .request(&StopThread {
-                    thread,
-                    scope: StopScope::Turn,
-                    request_id: None,
-                })
-                .await?;
-        }
-        if state.held && !state.queue.is_empty() {
-            break;
-        }
-        time::sleep(Duration::from_millis(10)).await;
-        state = client.request(&ReadThreadState { thread }).await?.state;
-    }
-    Ok(state)
-}
-
-/// Every queued input beyond the state page has a cursor and can be read,
-/// including its original prompt, without first dequeuing it.
-#[tokio::test]
-async fn queued_inputs_beyond_the_state_page_are_reachable() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-    let result = time::timeout(Duration::from_secs(60), async {
-        let endpoint = daemon.endpoint();
-        let mut client = connect(&mut server, &endpoint).await?;
-        let thread = client.request(&LaunchThread::default()).await?.thread;
-        let release = daemon.root.path().join("queue-release");
-        let started = daemon.root.path().join("queue-release.started");
-        send(&client, thread, &format!("hold {}", release.display())).await?;
-        while !started.exists() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Fill the queue past the old 256 KiB budget, then hold it so the
-        // pages cannot change under the test.
-        let sent = queue_past_budget(&client, thread, daemon.root.path()).await?;
-        let state = hold_queue(&client, thread).await?;
-        ensure!(
-            state.queue.len() < sent.len() && state.queue_next.is_some(),
-            "the queue state was not paged: sent {} waiting {} next {:?}",
-            sent.len(),
-            state.queue.len(),
-            state.queue_next
-        );
-
-        let watched = match client.watch_thread(thread).await? {
-            Some(Change::ThreadSnapshot { state, .. }) => state.state,
-            other => bail!("thread watch returned {other:?}"),
-        };
-        ensure!(
-            watched.queue_next.is_none(),
-            "the watched state still had a queue cursor"
-        );
-        let mut queued: Vec<_> = watched.queue.iter().map(|input| input.run).collect();
-        queued.sort_unstable();
-        ensure!(
-            queued.iter().all(|run| sent.binary_search(run).is_ok()),
-            "the watched state invented a queued input"
-        );
-        ensure!(
-            serde_json::to_vec(&watched.queue)?.len() > 256 * limits::KIB,
-            "the test did not exceed the old queue budget"
-        );
-
-        let mut reachable: Vec<_> = state.queue.iter().map(|input| input.run).collect();
-        let mut after = state.queue_next;
-        while let Some(cursor) = after {
-            let page = client
-                .request(&ListQueue {
-                    thread,
-                    after: Some(cursor),
-                    limit: Some(200),
-                })
-                .await?;
-            ensure!(!page.inputs.is_empty(), "a queue page was empty");
-            reachable.extend(page.inputs.iter().map(|input| input.run));
-            after = page.next;
-        }
-        reachable.sort_unstable();
-        reachable.dedup();
-        ensure!(
-            reachable.len() > state.queue.len(),
-            "the state cursor exposed no queued input beyond the first page"
-        );
-        ensure!(
-            reachable == queued,
-            "the watched snapshot and the paged state disagree"
-        );
-
-        let mut hydrated = client.request(&ReadThreadState { thread }).await?.state;
-        client.hydrate_thread_state(thread, &mut hydrated).await?;
-        ensure!(
-            hydrated.queue.len() == queued.len() && hydrated.queue_next.is_none(),
-            "the shared driver did not finish the queue pages"
-        );
-
-        let last = *queued.last().expect("queued inputs");
-        let removed = client
-            .request(&RemoveQueuedInput { thread, run: last })
-            .await?;
-        ensure!(
-            removed.run == last && removed.prompt.text.starts_with("hold "),
-            "removing a queued input returned the wrong original prompt"
-        );
-
-        client
-            .request(&StopThread {
-                thread,
-                scope: StopScope::All,
-                request_id: None,
-            })
-            .await?;
-        Ok(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("queued input test timed out")?
-}
-
 /// A request-page read finds the deleted thread without ending the watch
 /// session.
 #[tokio::test]
@@ -2644,20 +2442,15 @@ async fn a_thread_deleted_during_live_state_hydration_is_survivable() -> Result<
             bail!("missing thread baseline before the race");
         };
         send(&writer, thread, "big-form").await?;
-        queue_past_budget(&writer, thread, daemon.root.path()).await?;
-        let mut paged = writer.request(&ReadThreadState { thread }).await?.state;
+        let mut state = writer.request(&ReadThreadState { thread }).await?.state;
         for _ in 0..300 {
-            if paged.queue_next.is_some() {
+            if !state.requests.is_empty() {
                 break;
             }
             time::sleep(Duration::from_millis(10)).await;
-            paged = writer.request(&ReadThreadState { thread }).await?.state;
+            state = writer.request(&ReadThreadState { thread }).await?.state;
         }
-        ensure!(
-            paged.queue_next.is_some(),
-            "the queue did not have a continuation page for the deletion race: {} queued",
-            paged.queue.len()
-        );
+        ensure!(!state.requests.is_empty(), "the pending form never arrived");
 
         let mut pending = 0_u32;
         while let Ok(Some(_)) = time::timeout(Duration::from_millis(250), viewer.recv()).await {
@@ -3327,101 +3120,13 @@ async fn permanent_spawn_failure_is_an_invalid_option() -> Result<()> {
 
 /// An interrupt's queue hold survives a restart, and releasing it runs each
 /// queued input without waiting for another message.
+/// Stopping a busy thread with pending steering input cancels that pending run
+/// and moves its prompt into the thread's server draft (appended to any
+/// existing draft) in the same transaction.
 #[tokio::test]
-async fn held_queue_survives_restart_and_can_be_released() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
+async fn stop_moves_pending_input_into_thread_draft() -> Result<()> {
+    use viz_client::protocol::{Draft, DraftId, DraftTarget, ReadDraft, SaveDraft};
 
-    let result = time::timeout(Duration::from_secs(60), async {
-        let endpoint = daemon.endpoint();
-        let client = connect(&mut server, &endpoint).await?;
-        let thread = client.request(&LaunchThread::default()).await?.thread;
-        let release = daemon.root.path().join("release");
-        let started = daemon.root.path().join("release.started");
-        let interrupted = send(&client, thread, &format!("hold {}", release.display())).await?;
-        while !started.exists() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-        let first = send(&client, thread, "first").await?;
-        let second = send(&client, thread, "second").await?;
-        client
-            .request(&StopThread {
-                thread,
-                scope: StopScope::Turn,
-                request_id: None,
-            })
-            .await?;
-        fs::write(&release, "")?;
-        let outcome = client
-            .request(&WaitThread {
-                thread,
-                run: Some(interrupted),
-                timeout_ms: Some(10_000),
-            })
-            .await?;
-        ensure!(!outcome.timed_out, "the interrupted turn did not end");
-        let state =
-            wait_for_state(&client, thread, Duration::from_secs(10), |state| state.held).await?;
-        ensure!(
-            state
-                .queue
-                .iter()
-                .map(|input| input.run)
-                .collect::<Vec<_>>()
-                == [first, second],
-            "the held queue changed before the restart: {:?}",
-            state.queue
-        );
-
-        stop(&mut server).await?;
-        drop(client);
-        server = daemon.spawn()?;
-        let endpoint = daemon.endpoint();
-        let client = connect(&mut server, &endpoint).await?;
-        let state = client.request(&ReadThreadState { thread }).await?.state;
-        ensure!(
-            state.held,
-            "the restart lost the queue hold: {:?}",
-            state.held
-        );
-        ensure!(
-            state
-                .queue
-                .iter()
-                .map(|input| input.run)
-                .collect::<Vec<_>>()
-                == [first, second],
-            "the restart lost the held inputs: {:?}",
-            state.queue
-        );
-
-        client.request(&ReleaseQueue { thread }).await?;
-        let first_answer = wait_answer(&client, thread, first).await?;
-        ensure!(
-            first_answer.ends_with("first"),
-            "the first released input did not run: {first_answer:?}"
-        );
-        let second_answer = wait_answer(&client, thread, second).await?;
-        ensure!(
-            second_answer.ends_with("second"),
-            "the second released input did not run: {second_answer:?}"
-        );
-        let state = client.request(&ReadThreadState { thread }).await?.state;
-        ensure!(
-            !state.held && state.queue.is_empty(),
-            "the queue stayed held after release: {:?}",
-            state.held
-        );
-        Ok(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("queue hold restart test timed out")?
-}
-
-/// Interrupting a turn holds the queue; the next input runs merged with it.
-#[tokio::test]
-async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
 
@@ -3429,14 +3134,29 @@ async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
         let endpoint = daemon.endpoint();
         let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
+        let draft_id = DraftId::new();
+        client
+            .request(&SaveDraft {
+                draft: Draft {
+                    id: draft_id,
+                    target: DraftTarget::Thread { thread },
+                    prompt: Prompt::new("existing draft"),
+                    updated_at: 1,
+                },
+            })
+            .await?;
+
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
         let held = send(&client, thread, &format!("hold {}", release.display())).await?;
         while !started.exists() {
             time::sleep(Duration::from_millis(10)).await;
         }
-        let first = send(&client, thread, "first").await?;
-        let second = send(&client, thread, "second").await?;
+
+        let pending = send(&client, thread, "first").await?;
+        let merged = send(&client, thread, "second").await?;
+        ensure!(pending == merged, "second send did not merge into pending");
+
         client
             .request(&StopThread {
                 thread,
@@ -3452,32 +3172,34 @@ async fn interrupt_holds_the_queue_for_the_next_input() -> Result<()> {
                 timeout_ms: Some(10_000),
             })
             .await?;
-        ensure!(!outcome.timed_out, "the interrupted turn did not end");
+        ensure!(!outcome.timed_out, "the stopped turn did not end");
 
-        let state = client.request(&ReadThreadState { thread }).await?.state;
-        let waiting: Vec<_> = state.queue.iter().map(|input| input.run).collect();
+        let pending_wait = client
+            .request(&WaitThread {
+                thread,
+                run: Some(pending),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
         ensure!(
-            state.held && waiting == [first, second],
-            "the interrupt did not hold the queue: held {:?}, {waiting:?}",
-            state.held
+            pending_wait.run.as_ref().map(|run| &run.state) == Some(&RunState::Cancelled),
+            "pending input was not cancelled on stop: {pending_wait:?}"
         );
 
-        let merged = send(&client, thread, "third").await?;
-        let answer = wait_answer(&client, thread, merged).await?;
+        let draft = client
+            .request(&ReadDraft { draft: draft_id })
+            .await?
+            .context("thread draft disappeared")?;
         ensure!(
-            answer == "echo: first\n\nsecond\n\nthird",
-            "the held inputs did not run with the next one: {answer:?}"
-        );
-        let state = client.request(&ReadThreadState { thread }).await?.state;
-        ensure!(
-            !state.held && state.queue.is_empty(),
-            "the queue stayed held"
+            draft.prompt.text == "existing draft\n\nfirst\n\nsecond",
+            "stop did not append pending input to the thread draft: {:?}",
+            draft.prompt.text
         );
         Ok(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("interrupt test timed out")?
+    result.context("stop-to-draft test timed out")?
 }
 
 /// A stop committed while the harness is still working wins the run. The
@@ -3588,17 +3310,6 @@ async fn send(
         })
         .await?
         .run)
-}
-
-async fn queued(client: &TestClient, thread: ThreadId) -> Result<Vec<viz_client::protocol::RunId>> {
-    Ok(client
-        .request(&ReadThreadState { thread })
-        .await?
-        .state
-        .queue
-        .into_iter()
-        .map(|input| input.run)
-        .collect())
 }
 
 async fn wait_answer(
@@ -3786,10 +3497,6 @@ async fn quota_capacity_survives_restart() -> Result<()> {
             ensure!(
                 wait.as_ref().is_some_and(|wait| wait.group == "limit"),
                 "queued run {index} did not report capacity wait: {wait:?}"
-            );
-            ensure!(
-                queued(&client, *thread).await? == [runs[index].1],
-                "the capacity wait hid the pending input"
             );
         }
 

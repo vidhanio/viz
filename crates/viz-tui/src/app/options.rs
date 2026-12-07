@@ -1124,7 +1124,6 @@ pub fn chose(app: &mut App, pick: Pick) {
         }
         Choice::Environment(environment) => choose_environment(app, &environment),
         Choice::Detach(index) => choose_detach(app, index),
-        Choice::Unqueue { run, edit } => super::queue::unqueue(app, run, edit),
         Choice::Delete(thread) => choose_delete(app, thread),
         Choice::ChildThread(task) => super::agents::describe_subagent(app, task),
         Choice::CancelChild(task) => super::agents::cancel_subagent(app, task),

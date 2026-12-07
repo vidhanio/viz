@@ -249,7 +249,6 @@ impl Desktop {
             | CommandId::Branch
             | CommandId::Attach
             | CommandId::Detach
-            | CommandId::Queue
             | CommandId::Name
             | CommandId::Session
             | CommandId::Diff
@@ -364,7 +363,6 @@ const fn command_view(command: CommandId) -> Option<ProjectView> {
         | CommandId::Branch
         | CommandId::Attach
         | CommandId::Detach
-        | CommandId::Queue
         | CommandId::Name
         | CommandId::Session
         | CommandId::Diff

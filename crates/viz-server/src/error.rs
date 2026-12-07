@@ -5,11 +5,7 @@
 
 use viz_protocol::{RunId, ThreadId};
 
-use crate::workspace::{
-    FileError, projects, requests, reservations,
-    runs::{Busy, NotQueued},
-    threads,
-};
+use crate::workspace::{FileError, projects, requests, reservations, runs::Busy, threads};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -25,8 +21,6 @@ pub(crate) enum Error {
     NotFound(String),
     #[error(transparent)]
     Busy(#[from] Busy),
-    #[error(transparent)]
-    NotQueued(#[from] NotQueued),
     #[error(transparent)]
     Thread(#[from] threads::TitleRejection),
     #[error(transparent)]
@@ -180,7 +174,6 @@ impl Error {
             | Self::NotFound(_)
             | Self::MissingBlob(_) => Kind::NotFound,
             Self::Busy(_)
-            | Self::NotQueued(_)
             | Self::Thread(_)
             | Self::Answer(_)
             | Self::Triage(_)

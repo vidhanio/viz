@@ -1,17 +1,17 @@
-//! Durable runs: queueing, the single running slot, and how runs end.
+//! Durable runs: steering input, the single running slot, and how runs end.
 //!
-//! A run's kind says who queued it. User inputs run before the server's own
-//! runs (resumes), each group in the order queued. Quota admission happens
-//! before a claim, in memory; see `capacity`.
+//! A thread runs one attempt at a time and holds at most one pending user input
+//! (`runs_one_pending_user_input`). User input runs before server-originated
+//! runs (resumes). Quota admission happens before a claim, in memory; see
+//! `capacity`.
 
 use sqlx::SqliteConnection;
 use viz_protocol::{
-    Prompt, QueuePage, QueuedInput, QueuedInputSummary, RunEnd, RunFailure, RunFailureCertainty,
-    RunFailureReason, RunId, RunState, RunStatus, StopScope, ThreadId, ThreadStatus, limits,
+    Prompt, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus,
+    StopScope, ThreadId, ThreadStatus,
 };
 
 use super::{
-    Workspace,
     blobs::ExtractedMedia,
     harnesses::Catalogue,
     requests,
@@ -36,25 +36,6 @@ pub(super) enum Origin {
     Resume,
     /// The agent continuing on its own after its turn ended.
     Unprompted,
-}
-
-impl Workspace {
-    /// One page of queued inputs, oldest first. `next` is the cursor for the
-    /// following page; the state notification only carries the first page.
-    pub(crate) async fn queue(
-        &self,
-        thread: ThreadId,
-        after: Option<RunId>,
-        limit: usize,
-    ) -> Result<QueuePage, Error> {
-        let inputs = self
-            .db
-            .read(async move |db| queued_inputs(db, thread, after, limit).await)
-            .await?;
-        let inputs: Vec<QueuedInputSummary> = inputs.into_iter().map(Into::into).collect();
-        let (inputs, next) = threads::queue_page(inputs, limit, limits::PAGE_WIRE_BYTES);
-        Ok(QueuePage { inputs, next })
-    }
 }
 
 impl Origin {
@@ -110,67 +91,6 @@ pub(super) fn decode_status(value: &str) -> Result<RunStatus, Error> {
     })
 }
 
-/// Whether the thread's queued user inputs are held by an interrupt.
-pub(super) async fn is_held(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
-    let thread_key = thread.stored();
-    let held: Option<i64> =
-        sqlx::query_scalar!("SELECT queue_held FROM threads WHERE id = ?1", thread_key,)
-            .fetch_optional(db)
-            .await?;
-    Ok(held.is_some_and(|held| held != 0))
-}
-
-async fn set_held(db: &mut SqliteConnection, thread: ThreadId, held: bool) -> Result<(), Error> {
-    let thread_key = thread.stored();
-    let held_value = held;
-    sqlx::query!(
-        "UPDATE threads SET queue_held = ?2 WHERE id = ?1",
-        thread_key,
-        held_value,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// Releases a held queue so its inputs run as they are. Idempotent: releasing
-/// a queue that is not held does nothing.
-pub(super) async fn release(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
-    threads::require_thread(db, thread).await?;
-    set_held(db, thread, false).await
-}
-
-/// Takes the held user inputs out of the queue, oldest first, and releases
-/// the hold. The caller sends them on merged with the new input.
-pub(super) async fn take_held(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Vec<Prompt>, Error> {
-    if !is_held(db, thread).await? {
-        return Ok(Vec::new());
-    }
-    set_held(db, thread, false).await?;
-    let thread_key_2 = thread.stored();
-    let held = sqlx::query!(
-        "SELECT id, prompt FROM runs
-         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt' ORDER BY id",
-        thread_key_2,
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    let mut runs = Vec::with_capacity(held.len());
-    let mut prompts = Vec::with_capacity(held.len());
-    for row in held {
-        runs.push(RunId::from_stored(&row.id)?);
-        prompts.push(row.prompt);
-    }
-    cancel_queued(db, &runs, "merged into a later input").await?;
-    prompts
-        .into_iter()
-        .map(|prompt| super::from_json(&prompt))
-        .collect()
-}
-
 pub(super) async fn read_status(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -195,68 +115,16 @@ pub(super) async fn read_status(
 
 /// Whether a run is queued or running.
 pub(crate) async fn is_working(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
-    let thread_key_3 = thread.stored();
+    let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
-        "SELECT EXISTS (SELECT 1 FROM pending_runs WHERE thread = ?1) != 0",
-        thread_key_3,
+        "SELECT EXISTS (
+             SELECT 1 FROM runs WHERE thread = ?1 AND status IN ('queued', 'running')
+         ) != 0",
+        thread_key,
     )
     .fetch_one(db)
     .await?
         != 0)
-}
-
-/// Queued user inputs, in run order. The server's own continuation runs
-/// are omitted.
-pub(super) async fn read_queue(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Vec<QueuedInput>, Error> {
-    queue_rows(db, thread, None, None).await
-}
-
-/// Reads at most `limit` queued inputs after `after`, plus one lookahead row.
-/// The caller applies its byte budget and keeps the lookahead as the
-/// continuation signal.
-pub(super) async fn queued_inputs(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    after: Option<RunId>,
-    limit: usize,
-) -> Result<Vec<QueuedInput>, Error> {
-    queue_rows(db, thread, after, Some(limit)).await
-}
-
-async fn queue_rows(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    after: Option<RunId>,
-    limit: Option<usize>,
-) -> Result<Vec<QueuedInput>, Error> {
-    let limit = limit.map_or(i64::MAX, |limit| {
-        i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX)
-    });
-    let thread_key_4 = thread.stored();
-    let after_key = after.map(StoredId::stored);
-    let limit_value = limit;
-    let rows = sqlx::query!(
-        "SELECT id, prompt FROM runs
-         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
-           AND (?2 IS NULL OR id > ?2)
-         ORDER BY id LIMIT ?3",
-        thread_key_4,
-        after_key,
-        limit_value,
-    )
-    .fetch_all(db)
-    .await?;
-    let mut inputs = Vec::with_capacity(rows.len());
-    for row in rows {
-        inputs.push(QueuedInput {
-            run: RunId::from_stored(&row.id)?,
-            prompt: super::from_json(&row.prompt)?,
-        });
-    }
-    Ok(inputs)
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -316,9 +184,6 @@ pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) origin: Origin,
     pub(super) steers: Option<RunId>,
-    /// An entry already appended that stands in for the prompt, such as a
-    /// task's result.
-    pub(super) existing_entry: Option<EntryId>,
 }
 
 impl<'a> NewRun<'a> {
@@ -326,10 +191,53 @@ impl<'a> NewRun<'a> {
         Self {
             prompt,
             origin: Origin::Prompt,
-            existing_entry: None,
             steers: None,
         }
     }
+}
+
+/// Records user input on `thread`: appends to its single pending user input
+/// if one is already waiting, otherwise inserts a new queued prompt run.
+pub(super) async fn enqueue_user_input(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    prompt: &Prompt,
+    steers: Option<RunId>,
+) -> Result<RunId, Error> {
+    let thread_key = thread.stored();
+    let pending = sqlx::query!(
+        "SELECT id, prompt FROM runs
+         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'",
+        thread_key,
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(row) = pending else {
+        return enqueue(
+            db,
+            thread,
+            NewRun {
+                steers,
+                ..NewRun::new(prompt)
+            },
+        )
+        .await;
+    };
+    let id = RunId::from_stored(&row.id)?;
+    let mut merged: Prompt = super::from_json(&row.prompt)?;
+    merged.append(prompt);
+    let prompt_json = super::json(&merged)?;
+    let steers_key = steers.map(StoredId::stored);
+    sqlx::query!(
+        "UPDATE runs SET prompt = ?2, steers = COALESCE(steers, ?3) WHERE id = ?1",
+        row.id,
+        prompt_json,
+        steers_key,
+    )
+    .execute(&mut *db)
+    .await?;
+    record_input_activity(db, thread, &merged, Origin::Prompt).await?;
+    Ok(id)
 }
 
 pub(super) async fn enqueue(
@@ -339,39 +247,47 @@ pub(super) async fn enqueue(
 ) -> Result<RunId, Error> {
     let id = RunId::new();
     let id_key = id.stored();
-    let thread_key_6 = thread.stored();
+    let thread_key = thread.stored();
     let origin_text = new.origin.as_str();
     let prompt_json = super::json(new.prompt)?;
-    let prompt_entry_key = new.existing_entry.map(StoredId::stored);
     let steers_key = new.steers.map(StoredId::stored);
     sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry, steers)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+        "INSERT INTO runs (id, thread, kind, status, prompt, steers)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
         id_key,
-        thread_key_6,
+        thread_key,
         origin_text,
         prompt_json,
-        prompt_entry_key,
         steers_key,
     )
     .execute(&mut *db)
     .await?;
+    record_input_activity(db, thread, new.prompt, new.origin).await?;
+    Ok(id)
+}
+
+async fn record_input_activity(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    prompt: &Prompt,
+    origin: Origin,
+) -> Result<(), Error> {
     let record = StoredThread::require(db, thread).await?;
-    let title = threads::enqueue(record.title, &new.prompt.display_text());
+    let title = threads::enqueue(record.title, &prompt.display_text());
     threads::set_title(db, thread, &title).await?;
-    if new.origin == Origin::Prompt {
+    if origin == Origin::Prompt {
         threads::touch(db, thread, threads::on_input).await?;
-        let thread_key_7 = thread.stored();
+        let thread_key = thread.stored();
         sqlx::query!(
             "UPDATE threads SET last_input_at = updated_at WHERE id = ?1",
-            thread_key_7,
+            thread_key,
         )
         .execute(&mut *db)
         .await?;
     } else {
         threads::touch(db, thread, threads::on_agent_activity).await?;
     }
-    Ok(id)
+    Ok(())
 }
 
 pub(crate) async fn active_run_from(
@@ -489,21 +405,20 @@ pub(super) struct Head {
     start: Option<NewEntry>,
 }
 
-/// What an idle worker should do: the run at the head of its queue, or an
-/// orphaned running run to settle.
+/// What an idle worker should do: the next runnable queued run, or an orphaned
+/// running run to settle.
 pub(super) async fn next(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<(Claim, Option<Head>), Error> {
     let active = active_run(db, thread).await?;
-    let thread_key_10 = thread.stored();
+    let thread_key = thread.stored();
     let head = sqlx::query!(
-        "SELECT r.id, r.kind, r.prompt, r.prompt_entry
-         FROM runs AS r
-         WHERE r.thread = ?1 AND r.status = 'queued'
-           AND r.id IN (SELECT id FROM pending_runs)
-         ORDER BY r.kind <> 'prompt', r.id LIMIT 1",
-        thread_key_10,
+        "SELECT id, kind, prompt, prompt_entry
+         FROM runs
+         WHERE thread = ?1 AND status = 'queued'
+         ORDER BY kind <> 'prompt', id LIMIT 1",
+        thread_key,
     )
     .fetch_optional(&mut *db)
     .await?;
@@ -543,8 +458,10 @@ impl Head {
         self.start.as_ref()
     }
 
-    /// Starts this run, if it still heads an idle thread's queue, with its
-    /// staged start entry.
+    /// Starts this run, if it still heads an idle thread's pending work with
+    /// the same prompt that was staged. If another send appended to the prompt
+    /// while staging ran, returns `None` so the worker re-stages and claims
+    /// the merged prompt.
     pub(super) async fn start(
         self,
         db: &mut SqliteConnection,
@@ -552,7 +469,10 @@ impl Head {
         staged: Option<&PreparedEntry>,
     ) -> Result<Option<Claimed>, Error> {
         let (claim, head) = next(db, thread).await?;
-        if claim != Claim::Start(self.id) || head.is_none() {
+        let Some(current) = head else {
+            return Ok(None);
+        };
+        if claim != Claim::Start(self.id) || current.prompt != self.prompt {
             return Ok(None);
         }
         let entry = match (&self.start, staged) {
@@ -1005,11 +925,12 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
 /// The hidden instruction a resumed run sends the agent.
 pub(super) const RESUME_PROMPT: &str = "Continue from where you left off.";
 
-/// The threads with runnable queued work, in the order their oldest such run
-/// was queued.
+/// The threads with open work, in the order their oldest open run was queued.
 pub(super) async fn queued_threads(db: &mut SqliteConnection) -> Result<Vec<ThreadId>, Error> {
     let threads: Vec<Vec<u8>> = sqlx::query_scalar!(
-        r#"SELECT thread AS "thread!" FROM pending_runs GROUP BY thread ORDER BY MIN(id)"#
+        r#"SELECT thread AS "thread!" FROM runs
+           WHERE status IN ('queued', 'running')
+           GROUP BY thread ORDER BY MIN(id)"#
     )
     .fetch_all(db)
     .await?;
@@ -1019,95 +940,68 @@ pub(super) async fn queued_threads(db: &mut SqliteConnection) -> Result<Vec<Thre
         .collect()
 }
 
-async fn queue(db: &mut SqliteConnection, thread: ThreadId) -> Result<Vec<RunId>, Error> {
-    let thread_key = thread.stored();
-    let runs: Vec<Vec<u8>> = sqlx::query_scalar!(
-        "SELECT id FROM runs WHERE thread = ?1 AND status = 'queued'
-         ORDER BY kind <> 'prompt', id",
-        thread_key,
-    )
-    .fetch_all(db)
-    .await?;
-    runs.iter().map(|run| RunId::from_stored(run)).collect()
-}
-
-async fn cancel_queued(
-    db: &mut SqliteConnection,
-    runs: &[RunId],
-    reason: &str,
-) -> Result<(), Error> {
-    for run in runs {
-        let run_key_9 = run.stored();
-        let reason_value = reason;
-        sqlx::query!(
-            "UPDATE runs SET status = 'cancelled', error = ?2
-             WHERE id = ?1 AND status = 'queued'",
-            run_key_9,
-            reason_value,
-        )
-        .execute(&mut *db)
-        .await?;
-    }
-    Ok(())
-}
-
-/// Cancels a queued user input before it runs and returns it.
-///
-/// # Errors
-/// The run must be a user input that is still queued: one that has started,
-/// ended, or belongs to the server (a task result or resume) is rejected.
-pub(crate) async fn remove(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    run: RunId,
-) -> Result<QueuedInput, Error> {
-    let run_key = run.stored();
-    let thread_key = thread.stored();
-    let prompt: String = sqlx::query_scalar!(
-        "SELECT prompt FROM runs
-         WHERE id = ?1 AND thread = ?2 AND status = 'queued' AND kind = 'prompt'",
-        run_key,
-        thread_key,
-    )
-    .fetch_optional(&mut *db)
-    .await?
-    .ok_or(NotQueued)?;
-    cancel_queued(db, &[run], "removed from queue").await?;
-    if read_queue(db, thread).await?.is_empty() {
-        set_held(db, thread, false).await?;
-    }
-    Ok(QueuedInput {
-        run,
-        prompt: super::from_json(&prompt)?,
-    })
-}
-
-/// Cancels what `scope` covers and returns the runs to stop. Interrupting
-/// the turn holds any queued user inputs; stopping everything releases them
-/// by cancelling them.
+/// Cancels what `scope` covers and returns the running attempt (if any) and
+/// any pending user prompt cancelled by the stop so the caller can move it
+/// into the thread's draft in the same transaction.
 pub(super) async fn cancel(
     db: &mut SqliteConnection,
     thread: ThreadId,
     scope: StopScope,
 ) -> Result<Cancellation, Error> {
-    let cancellation = decide_cancel(
-        queue(db, thread).await?,
-        active_run_from(db, thread).await?,
-        scope,
-    );
-    cancel_queued(db, &cancellation.queued, "cancelled before dispatch").await?;
-    if let Some(active) = cancellation.active {
-        request_stop(db, active).await?;
-    }
+    let active = active_run_from(db, thread).await?;
     match scope {
-        StopScope::Turn => {
-            let waiting = !read_queue(db, thread).await?.is_empty();
-            set_held(db, thread, waiting).await?;
+        StopScope::Turn | StopScope::All => {
+            let thread_key = thread.stored();
+            let pending_prompt: Option<String> = sqlx::query_scalar!(
+                "SELECT prompt FROM runs
+                 WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'",
+                thread_key,
+            )
+            .fetch_optional(&mut *db)
+            .await?;
+            let returned_prompt = pending_prompt
+                .as_deref()
+                .map(super::from_json::<Prompt>)
+                .transpose()?;
+            sqlx::query!(
+                "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
+                 WHERE thread = ?1 AND status = 'queued'",
+                thread_key,
+            )
+            .execute(&mut *db)
+            .await?;
+            if let Some(active) = active {
+                request_stop(db, active).await?;
+            }
+            Ok(Cancellation {
+                active,
+                returned_prompt,
+            })
         }
-        StopScope::All => set_held(db, thread, false).await?,
-        StopScope::Run { .. } => {}
+        StopScope::Run { run } => {
+            if active == Some(run) {
+                request_stop(db, run).await?;
+                return Ok(Cancellation {
+                    active: Some(run),
+                    returned_prompt: None,
+                });
+            }
+            let run_key = run.stored();
+            let thread_key = thread.stored();
+            sqlx::query!(
+                "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
+                 WHERE id = ?1 AND thread = ?2 AND status = 'queued'",
+                run_key,
+                thread_key,
+            )
+            .execute(&mut *db)
+            .await?;
+            Ok(Cancellation {
+                active: None,
+                returned_prompt: None,
+            })
+        }
     }
-    Ok(cancellation)
 }
 
 pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
@@ -1135,7 +1029,7 @@ pub(super) async fn has_history(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Claim {
     Nothing,
-    /// Take the queue's head.
+    /// Take the next pending run.
     Start(RunId),
     /// End a run no worker is on: settling it failed. It holds the slot until
     /// then.
@@ -1152,45 +1046,19 @@ pub(super) const fn claim(active: Option<RunId>, next: Option<RunId>) -> Claim {
     }
 }
 
-/// What stopping a thread, or one of its runs, does.
+/// What stopping a thread, or one of its runs, touched.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Cancellation {
-    /// Queued inputs to cancel where they are.
-    pub(super) queued: Vec<RunId>,
-    /// The running run, for its worker to stop.
+    /// The running run, if one was marked for stop.
     pub(super) active: Option<RunId>,
-}
-
-/// What a stop of `scope` cancels: the running run, and queued runs only
-/// when named or when stopping everything.
-#[must_use]
-pub(super) fn decide_cancel(
-    mut queued: Vec<RunId>,
-    active: Option<RunId>,
-    scope: StopScope,
-) -> Cancellation {
-    match scope {
-        StopScope::Turn => queued.clear(),
-        StopScope::Run { run } => queued.retain(|&queued| queued == run),
-        StopScope::All => {}
-    }
-    Cancellation {
-        queued,
-        active: active.filter(|&active| match scope {
-            StopScope::Run { run } => run == active,
-            StopScope::Turn | StopScope::All => true,
-        }),
-    }
+    /// The pending user input cancelled by the stop, to move into the thread
+    /// draft.
+    pub(super) returned_prompt: Option<Prompt>,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("the thread is working; stop it first")]
 pub(crate) struct Busy;
-
-/// The input already started, ended, or is not a user's queued input.
-#[derive(Debug, thiserror::Error)]
-#[error("input is no longer queued")]
-pub(crate) struct NotQueued;
 
 /// A terminal status is required wherever the shell persists a run end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

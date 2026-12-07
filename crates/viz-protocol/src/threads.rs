@@ -373,16 +373,6 @@ pub struct ThreadState {
     /// Cursor for the last request in this page; `None` when complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests_next: Option<crate::HarnessRequestId>,
-    /// User inputs waiting for the running turn to stop, in the order they
-    /// will run.
-    pub queue: Vec<QueuedInputSummary>,
-    /// Cursor for the last queued input in this page; `None` when complete.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_next: Option<RunId>,
-    /// The queue is held after an interrupt: it runs merged with the next
-    /// input once one is sent, or when the queue is released.
-    #[serde(default)]
-    pub held: bool,
     /// Why setup failed, until a session opens successfully or the thread moves
     /// to another checkout.
     #[serde(default)]
@@ -399,28 +389,4 @@ pub struct ThreadState {
 pub struct CapacityWait {
     /// The quota group that is full or has an earlier run ahead.
     pub group: String,
-}
-
-/// A display preview. Dequeue returns the original prompt for editing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueuedInputSummary {
-    pub run: RunId,
-    pub text: String,
-    pub attachments: usize,
-}
-
-impl From<crate::QueuedInput> for QueuedInputSummary {
-    fn from(input: crate::QueuedInput) -> Self {
-        let mut text = input.prompt.display_text();
-        let limit = text.floor_char_boundary(512);
-        if limit < text.len() {
-            text.truncate(limit);
-            text.push('…');
-        }
-        Self {
-            run: input.run,
-            text,
-            attachments: input.prompt.attachments().count(),
-        }
-    }
 }

@@ -7,7 +7,7 @@
 use sqlx::SqliteConnection;
 use viz_protocol::{Draft, DraftBody, DraftId, DraftSummary, DraftTarget, Prompt, ThreadId};
 
-use super::{StoredId, Workspace, from_json, json, threads};
+use super::{StoredId, Workspace, from_json, json, now, threads};
 use crate::error::Error;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -99,6 +99,53 @@ pub(super) async fn summary(
     .fetch_optional(db)
     .await?;
     row.map(DraftRow::into_summary).transpose()
+}
+
+/// Appends `prompt` to `thread`'s server draft, creating one if absent.
+pub(super) async fn append_to_thread(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    prompt: &Prompt,
+) -> Result<(), Error> {
+    if prompt.is_blank() {
+        return Ok(());
+    }
+    let thread_key = thread.stored();
+    let updated_at = now();
+    let existing = sqlx::query!(
+        "SELECT id, prompt FROM drafts WHERE thread = ?1",
+        thread_key,
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(row) = existing {
+        let mut merged: Prompt = from_json(&row.prompt)?;
+        merged.append(prompt);
+        let prompt_json = json(&merged)?;
+        sqlx::query!(
+            "UPDATE drafts SET prompt = ?2, updated_at = ?3, revision = revision + 1
+             WHERE id = ?1",
+            row.id,
+            prompt_json,
+            updated_at,
+        )
+        .execute(&mut *db)
+        .await?;
+    } else {
+        let draft_key = DraftId::new().stored();
+        let prompt_json = json(prompt)?;
+        sqlx::query!(
+            "INSERT INTO drafts (id, thread, prompt, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            draft_key,
+            thread_key,
+            prompt_json,
+            updated_at,
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
 }
 
 impl Workspace {

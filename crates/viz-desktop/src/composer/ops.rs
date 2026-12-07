@@ -62,8 +62,9 @@ impl Desktop {
         self.submit_composer_input(tx);
     }
 
-    /// Interrupts the selected thread's running turn; queued inputs stay,
-    /// held for the next send. A guard swallows repeats right after a stop.
+    /// Interrupts the selected thread's running turn and returns any pending
+    /// input to the thread's draft. A guard swallows repeats right after a
+    /// stop.
     pub fn composer_abort(&mut self, tx: &mut Tx) {
         let clock = tx.clock();
         if self

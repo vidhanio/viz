@@ -764,16 +764,25 @@ mod tests {
                 .expect("stop");
             assert_eq!(stopped.run, Some(active), "scope {scope:?}");
             assert_eq!(stopped.state, Some(RunState::Running), "scope {scope:?}");
-            let expected = if scope == StopScope::All {
-                RunStatus::Cancelled
-            } else {
-                RunStatus::Queued
-            };
             assert_eq!(
                 fixture.row(queued).await.0,
-                Some(expected),
+                Some(RunStatus::Cancelled),
                 "scope {scope:?}"
             );
+            let draft_id = fixture
+                .ws
+                .db
+                .read(async move |db| super::super::drafts::thread_draft_id(db, thread).await)
+                .await
+                .expect("read thread draft id")
+                .expect("stop should move pending user input into the thread draft");
+            let draft = fixture
+                .ws
+                .read_draft(draft_id)
+                .await
+                .expect("read draft body")
+                .expect("draft body");
+            assert_eq!(draft.prompt.text, "queued prompt");
         }
     }
 

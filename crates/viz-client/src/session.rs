@@ -26,10 +26,10 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use viz_protocol::{
-    Delta, Environment, GitStatus, Harness, Hello, ListEnvironments, ListHarnesses, ListQueue,
-    ListRequests, Notification, Snapshot, StreamId, ThreadChange, ThreadId, ThreadSnapshot,
-    ThreadState, Unwatch, UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange,
-    WorkspaceSnapshot, limits, rpc::ErrorCode,
+    Delta, Environment, GitStatus, Harness, Hello, ListEnvironments, ListHarnesses, ListRequests,
+    Notification, Snapshot, StreamId, ThreadChange, ThreadId, ThreadSnapshot, ThreadState, Unwatch,
+    UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, WorkspaceSnapshot,
+    limits, rpc::ErrorCode,
 };
 
 use crate::{Client, Connection, Endpoint, Error, Result, SessionId, workspace::WorkspaceReplica};
@@ -1416,9 +1416,9 @@ async fn workspace_baseline(client: &Client) -> Result<Snapshot<WorkspaceSnapsho
     }
 }
 
-/// Paging for thread state that arrives with only its first pages.
+/// Paging for thread state that arrives with only its first page of requests.
 pub trait HydrateThreadState {
-    /// Fills the remaining request and queue pages for `thread`.
+    /// Fills the remaining request pages for `thread`.
     fn hydrate_thread_state<'a>(
         &'a mut self,
         client: &'a Client,
@@ -1437,11 +1437,11 @@ impl HydrateThreadState for ThreadState {
         thread: ThreadId,
     ) -> impl Future<Output = Result<()>> + Send + 'a {
         async move {
-            if self.requests_next.is_none() && self.queue_next.is_none() {
+            let mut requests_next = self.requests_next;
+            if requests_next.is_none() {
                 return Ok(());
             }
             let mut requests = self.requests.clone();
-            let mut requests_next = self.requests_next;
             while let Some(after) = requests_next {
                 let page = client
                     .request(&ListRequests {
@@ -1453,23 +1453,8 @@ impl HydrateThreadState for ThreadState {
                 requests.extend(page.requests);
                 requests_next = page.next;
             }
-            let mut queue = self.queue.clone();
-            let mut queue_next = self.queue_next;
-            while let Some(after) = queue_next {
-                let page = client
-                    .request(&ListQueue {
-                        thread,
-                        after: Some(after),
-                        limit: Some(limits::MAX_PAGE_LIMIT),
-                    })
-                    .await?;
-                queue.extend(page.inputs);
-                queue_next = page.next;
-            }
             self.requests = requests;
             self.requests_next = requests_next;
-            self.queue = queue;
-            self.queue_next = queue_next;
             Ok(())
         }
     }

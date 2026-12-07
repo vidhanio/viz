@@ -24,7 +24,6 @@ pub enum CommandId {
     Branch,
     Attach,
     Detach,
-    Queue,
     Env,
     Name,
     Session,
@@ -225,15 +224,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         args: None,
         description: "Remove a pending attachment",
-        surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Queue,
-        title: "Edit queue",
-        slash: Some("queue"),
-        aliases: &["queued", "unqueue"],
-        args: None,
-        description: "Edit or remove messages waiting for the turn to stop",
         surfaces: TUI_ONLY,
     },
     CommandSpec {
@@ -462,7 +452,6 @@ impl CommandId {
             | Self::Branch
             | Self::Attach
             | Self::Detach
-            | Self::Queue
             | Self::Diff
             | Self::Agents
             | Self::Parent
