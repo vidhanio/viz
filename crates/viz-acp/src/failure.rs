@@ -232,59 +232,62 @@ impl std::fmt::Display for TurnFailure {
 
 impl std::error::Error for TurnFailure {}
 
-/// Classifies a failed prompt.
-///
-/// `progress` comes from the turn loop: only a prompt that was never queued
-/// proves `not_delivered`. Once queued, the harness may have received and run
-/// it. The current adapters provide no signal that a queued prompt was rejected
-/// before execution, so this never returns
-/// [`RunFailureCertainty::RejectedBeforeExecution`].
-pub fn classify(error: Error, prose: &str, progress: PromptProgress) -> Error {
-    let certainty = progress.certainty();
-    match error {
-        Error::Closed(message) => Error::Turn(TurnFailure {
-            reason: RunFailureReason::HarnessLost,
-            certainty,
-            retry_at: None,
-            detail: format!("ACP harness exited before completing the turn: {message}"),
-        }),
-        Error::Protocol { source, .. } => {
-            Error::Turn(TurnFailure::from_protocol(&source, prose, certainty))
-        }
-        Error::CancelTimeout => Error::Turn(TurnFailure {
-            reason: RunFailureReason::HarnessLost,
-            certainty: RunFailureCertainty::PossiblyExecuted,
-            retry_at: None,
-            detail: "the ACP harness did not end the cancelled turn".to_owned(),
-        }),
-        Error::Publish(source) => Error::Turn(TurnFailure {
-            reason: RunFailureReason::HarnessLost,
-            certainty: RunFailureCertainty::PossiblyExecuted,
-            retry_at: None,
-            detail: format!("publishing ACP updates: {source}"),
-        }),
-        Error::Turn(failure) => Error::Turn(failure),
-        other @ (Error::FrameTooLarge
-        | Error::Json(_)
-        | Error::Version(_)
-        | Error::Unsupported(_)
-        | Error::Cancelled
-        | Error::Timeout(_)
-        | Error::Spawn { .. }
-        | Error::MissingPipe(_)
-        | Error::Path(_)
-        | Error::Io { .. }
-        | Error::Environment(_)
-        | Error::Unavailable(_)
-        | Error::Selection(_)
-        | Error::InvalidOption(_)) => {
-            let detail = other.to_string();
-            Error::Turn(TurnFailure {
-                reason: run_failure(&other).reason,
+impl Error {
+    /// Classifies a failed prompt.
+    ///
+    /// `progress` comes from the turn loop: only a prompt that was never queued
+    /// proves `not_delivered`. Once queued, the harness may have received and
+    /// run it. The current adapters provide no signal that a queued prompt was
+    /// rejected before execution, so this never returns
+    /// [`RunFailureCertainty::RejectedBeforeExecution`].
+    #[must_use]
+    pub fn classify(self, prose: &str, progress: PromptProgress) -> Self {
+        let certainty = progress.certainty();
+        match self {
+            Self::Closed(message) => Self::Turn(TurnFailure {
+                reason: RunFailureReason::HarnessLost,
                 certainty,
                 retry_at: None,
-                detail,
-            })
+                detail: format!("ACP harness exited before completing the turn: {message}"),
+            }),
+            Self::Protocol { source, .. } => {
+                Self::Turn(TurnFailure::from_protocol(&source, prose, certainty))
+            }
+            Self::CancelTimeout => Self::Turn(TurnFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+                detail: "the ACP harness did not end the cancelled turn".to_owned(),
+            }),
+            Self::Publish(source) => Self::Turn(TurnFailure {
+                reason: RunFailureReason::HarnessLost,
+                certainty: RunFailureCertainty::PossiblyExecuted,
+                retry_at: None,
+                detail: format!("publishing ACP updates: {source}"),
+            }),
+            Self::Turn(failure) => Self::Turn(failure),
+            other @ (Self::FrameTooLarge
+            | Self::Json(_)
+            | Self::Version(_)
+            | Self::Unsupported(_)
+            | Self::Cancelled
+            | Self::Timeout(_)
+            | Self::Spawn { .. }
+            | Self::MissingPipe(_)
+            | Self::Path(_)
+            | Self::Io { .. }
+            | Self::Environment(_)
+            | Self::Unavailable(_)
+            | Self::Selection(_)
+            | Self::InvalidOption(_)) => {
+                let detail = other.to_string();
+                Self::Turn(TurnFailure {
+                    reason: run_failure(&other).reason,
+                    certainty,
+                    retry_at: None,
+                    detail,
+                })
+            }
         }
     }
 }
@@ -539,7 +542,7 @@ mod tests {
             "session/prompt",
             source(-32603, "Internal error", Value::Null),
         );
-        let Error::Turn(failure) = classify(error, "", PromptProgress::Queued) else {
+        let Error::Turn(failure) = error.classify("", PromptProgress::Queued) else {
             panic!("a protocol failure must become a turn failure");
         };
         assert_eq!(failure.reason, RunFailureReason::Transient);
@@ -553,7 +556,7 @@ mod tests {
             "session/prompt",
             source(-32603, "Internal error", Value::Null),
         );
-        let Error::Turn(failure) = classify(error, "", PromptProgress::Unqueued) else {
+        let Error::Turn(failure) = error.classify("", PromptProgress::Unqueued) else {
             panic!("a protocol failure must become a turn failure");
         };
         assert_eq!(failure.reason, RunFailureReason::Transient);

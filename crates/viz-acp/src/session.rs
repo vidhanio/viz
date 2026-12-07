@@ -1042,7 +1042,7 @@ fn prompt_error(error: Error, prose: &str, queued: &mut oneshot::Receiver<()>) -
     } else {
         PromptProgress::Unqueued
     };
-    crate::failure::classify(error, prose, progress)
+    error.classify(prose, progress)
 }
 
 /// The session state viz persists and shows, as last reported by the runner.
