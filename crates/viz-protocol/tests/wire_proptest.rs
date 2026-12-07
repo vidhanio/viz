@@ -1,0 +1,476 @@
+//! Property tests for `viz-protocol` wire round-trips, independent
+//! `snake_case` JSON shapes, and invalid-input rejection.
+
+use std::{collections::BTreeMap, num::NonZeroU32};
+
+use proptest::prelude::*;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use viz_protocol::{
+    AnswerRequest, AnsweredBy, BlobDigest, CancelDelivery, DeliveryCancelled, Draft, DraftId,
+    DraftLaunch, DraftTarget, DraftWritten, EntryId, FormValue, HarnessRequestId, HostId,
+    IdempotencyKey, Launched, Placement, ProjectId, Prompt, PromptAttachment, RequestAnswer,
+    RequestBody, RequestBodyView, RequestState, RunId, RunState, RunStatus, SaveDraft, StopScope,
+    StopThread, ThreadId, VizUri, Withdrawal, WorktreeTarget,
+};
+
+fn assert_round_trip<T>(value: &T) -> Value
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let encoded = serde_json::to_value(value).expect("serialize wire value");
+    let decoded: T = serde_json::from_value(encoded.clone()).expect("deserialize wire value");
+    assert_eq!(&decoded, value, "round-trip mismatch for {encoded}");
+    encoded
+}
+
+/// Asserts that every object key outside user-controlled maps is lowercase
+/// `snake_case` (no uppercase ASCII letters).
+fn assert_snake_case_keys(value: &Value, skip_map_keys: &[&str]) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                assert!(
+                    !key.bytes().any(|byte| byte.is_ascii_uppercase()),
+                    "non-snake_case wire key `{key}` in {value}"
+                );
+                if !skip_map_keys.contains(&key.as_str()) {
+                    assert_snake_case_keys(child, skip_map_keys);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_snake_case_keys(item, skip_map_keys);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+fn arb_thread_id() -> impl Strategy<Value = ThreadId> {
+    any::<u128>().prop_map(ThreadId::from_u128)
+}
+
+fn arb_run_id() -> impl Strategy<Value = RunId> {
+    any::<u128>().prop_map(RunId::from_u128)
+}
+
+fn arb_entry_id() -> impl Strategy<Value = EntryId> {
+    any::<u128>().prop_map(EntryId::from_u128)
+}
+
+fn arb_request_id() -> impl Strategy<Value = HarnessRequestId> {
+    any::<u128>().prop_map(HarnessRequestId::from_u128)
+}
+
+fn arb_project_id() -> impl Strategy<Value = ProjectId> {
+    any::<u128>().prop_map(ProjectId::from_u128)
+}
+
+fn arb_blob_digest() -> impl Strategy<Value = BlobDigest> {
+    prop::collection::vec(0_u8..16, 64).prop_map(|nibbles| {
+        let hex: String = nibbles
+            .into_iter()
+            .map(|nibble| char::from_digit(u32::from(nibble), 16).expect("hex nibble"))
+            .collect();
+        BlobDigest::try_from(hex).expect("64 lowercase hex chars")
+    })
+}
+
+fn arb_idempotency_key() -> impl Strategy<Value = IdempotencyKey> {
+    "[A-Za-z0-9_.:/-]{1,64}".prop_map(|text| IdempotencyKey::try_from(text).expect("valid key"))
+}
+
+fn arb_host_id() -> impl Strategy<Value = HostId> {
+    "[A-Za-z0-9_.:/-]{1,64}".prop_map(|text| HostId::try_from(text).expect("valid host id"))
+}
+
+fn arb_segment() -> impl Strategy<Value = String> {
+    "[a-zA-Z0-9._-]{1,24}"
+}
+
+fn arb_viz_uri() -> impl Strategy<Value = VizUri> {
+    let thread = (arb_thread_id(), prop::option::of(arb_entry_id()))
+        .prop_map(|(thread, entry)| VizUri::Thread { thread, entry });
+    let entry = arb_entry_id().prop_map(|entry| VizUri::Entry { entry });
+    let run = arb_run_id().prop_map(|run| VizUri::Run { run });
+    let request = arb_request_id().prop_map(|request| VizUri::Request { request });
+    let project = arb_project_id().prop_map(|project| VizUri::Project { project });
+    let file = (
+        arb_segment(),
+        arb_segment(),
+        prop::option::of((1_u32..500, 0_u32..100)),
+    )
+        .prop_map(|(dir, name, span)| VizUri::File {
+            path: format!("{dir}/{name}"),
+            lines: span.map(|(start, delta)| {
+                (
+                    NonZeroU32::new(start).expect("non-zero"),
+                    NonZeroU32::new(start + delta).expect("non-zero"),
+                )
+            }),
+        });
+    let attachment =
+        (arb_thread_id(), arb_segment()).prop_map(|(thread, id)| VizUri::Attachment { thread, id });
+    let model = (
+        prop::option::of(arb_segment().prop_filter("not wildcard", |seg| seg != "_")),
+        arb_segment(),
+        prop::option::of(arb_segment()),
+    )
+        .prop_map(|(harness, model, thinking)| VizUri::Model {
+            harness,
+            model,
+            thinking,
+        });
+    let skill = arb_segment().prop_map(|name| VizUri::Skill { name });
+
+    prop_oneof![
+        thread, entry, run, request, project, file, attachment, model, skill,
+    ]
+}
+
+fn arb_run_state() -> impl Strategy<Value = RunState> {
+    prop_oneof![
+        Just(RunState::Queued),
+        Just(RunState::Running),
+        prop::option::of(".{0,40}").prop_map(|answer| RunState::Completed { answer }),
+        prop::option::of(".{0,40}").prop_map(|error| RunState::Failed { error }),
+        Just(RunState::Cancelled),
+        prop::option::of(".{0,40}").prop_map(|error| RunState::Interrupted { error }),
+    ]
+}
+
+fn arb_form_value() -> impl Strategy<Value = FormValue> {
+    prop_oneof![
+        any::<bool>().prop_map(FormValue::Boolean),
+        (-10_000_i64..10_000_i64)
+            .prop_map(|number| FormValue::Number(serde_json::Number::from(number))),
+        "[a-zA-Z0-9 _-]{0,32}".prop_map(FormValue::Text),
+        prop::collection::vec("[a-zA-Z0-9_-]{1,12}", 0..4).prop_map(FormValue::Choices),
+    ]
+}
+
+fn arb_request_state() -> impl Strategy<Value = RequestState> {
+    let answered_by = prop_oneof![
+        Just(AnsweredBy::User),
+        arb_thread_id().prop_map(AnsweredBy::Agent),
+    ];
+    let answer = prop_oneof![
+        prop::collection::btree_map("[a-z_]{1,12}", arb_form_value(), 0..3)
+            .prop_map(|fields| RequestAnswer::Accept { fields }),
+        Just(RequestAnswer::Decline),
+    ];
+    let withdrawal = prop_oneof![
+        Just(Withdrawal::Cancelled),
+        Just(Withdrawal::Steered),
+        Just(Withdrawal::Harness),
+        Just(Withdrawal::TurnEnded),
+        Just(Withdrawal::Restarted),
+    ];
+    prop_oneof![
+        Just(RequestState::Pending),
+        (0_i64..10_000_000, answered_by, answer)
+            .prop_map(|(at, by, answer)| RequestState::Answered { at, by, answer }),
+        (0_i64..10_000_000, withdrawal)
+            .prop_map(|(at, reason)| RequestState::Withdrawn { at, reason }),
+    ]
+}
+
+fn arb_worktree_target() -> impl Strategy<Value = WorktreeTarget> {
+    prop_oneof![
+        Just(WorktreeTarget::Local),
+        prop::option::of(arb_segment()).prop_map(|base| WorktreeTarget::New { base, branch: None }),
+        arb_segment().prop_map(|path| WorktreeTarget::Existing {
+            path: format!("/tmp/{path}"),
+        }),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn prefixed_ids_and_keys_round_trip(
+        thread in arb_thread_id(),
+        run in arb_run_id(),
+        entry in arb_entry_id(),
+        request in arb_request_id(),
+        project in arb_project_id(),
+        digest in arb_blob_digest(),
+        key in arb_idempotency_key(),
+        host in arb_host_id(),
+    ) {
+        let draft = DraftId::for_thread(thread);
+        assert_eq!(draft.as_uuid(), thread.as_uuid());
+
+        for (encoded, prefix) in [
+            (assert_round_trip(&thread), "thr_"),
+            (assert_round_trip(&run), "run_"),
+            (assert_round_trip(&entry), "ent_"),
+            (assert_round_trip(&request), "req_"),
+            (assert_round_trip(&project), "prj_"),
+            (assert_round_trip(&draft), "drf_"),
+        ] {
+            let text = encoded.as_str().expect("id serializes as string");
+            prop_assert!(text.starts_with(prefix), "missing prefix {prefix}: {text}");
+            prop_assert_eq!(text.len(), prefix.len() + 36);
+        }
+        assert_round_trip(&digest);
+        assert_round_trip(&key);
+        assert_round_trip(&host);
+    }
+
+    #[test]
+    fn viz_uri_display_and_parse_round_trip(uri in arb_viz_uri()) {
+        let rendered = uri.to_string();
+        prop_assert!(rendered.starts_with("viz://"), "unexpected URI: {rendered}");
+        let parsed = VizUri::parse(&rendered);
+        prop_assert_eq!(parsed, Some(uri));
+    }
+
+    #[test]
+    fn wire_envelopes_round_trip_with_snake_case_keys(
+        thread in arb_thread_id(),
+        run in arb_run_id(),
+        request in arb_request_id(),
+        digest in arb_blob_digest(),
+        key in arb_idempotency_key(),
+        run_state in arb_run_state(),
+        req_state in arb_request_state(),
+        worktree in arb_worktree_target(),
+        revision in prop::option::of(1_u64..10_000),
+    ) {
+        let mut prompt = Prompt::new("hello world");
+        prompt.append_attachment(PromptAttachment {
+            id: digest.to_string(),
+            name: "note.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+        });
+        assert_snake_case_keys(&assert_round_trip(&prompt), &[]);
+        assert_snake_case_keys(&assert_round_trip(&run_state), &[]);
+        assert_snake_case_keys(&assert_round_trip(&req_state), &["fields"]);
+
+        let save_draft = SaveDraft {
+            draft: Draft {
+                id: DraftId::for_thread(thread),
+                target: DraftTarget::Thread { thread },
+                prompt: prompt.clone(),
+                updated_at: 1_700_000_000_000,
+            },
+            expected_revision: revision,
+        };
+        assert_snake_case_keys(&assert_round_trip(&save_draft), &[]);
+
+        let launch_draft = Draft {
+            id: DraftId::from_u128(thread.as_uuid().as_u128()),
+            target: DraftTarget::Launch(Box::new(DraftLaunch {
+                placement: Placement {
+                    harness: Some("echo".to_owned()),
+                    project: Some("/repo".to_owned()),
+                    worktree: Some(worktree),
+                    model: None,
+                    thinking: None,
+                },
+                remote_base: revision.is_some(),
+                options: BTreeMap::new(),
+            })),
+            prompt,
+            updated_at: 42,
+        };
+        assert_snake_case_keys(&assert_round_trip(&launch_draft), &["options"]);
+
+        let cancel = CancelDelivery { thread, request_id: key };
+        assert_snake_case_keys(&assert_round_trip(&cancel), &[]);
+
+        let decision = DeliveryCancelled::Accepted {
+            launched: Launched { thread, run: Some(run) },
+        };
+        assert_snake_case_keys(&assert_round_trip(&decision), &[]);
+
+        let stop = StopThread {
+            thread,
+            scope: StopScope::Run { run },
+        };
+        assert_snake_case_keys(&assert_round_trip(&stop), &[]);
+
+        let answer = AnswerRequest {
+            thread,
+            request,
+            answer: RequestAnswer::Decline,
+            on_behalf_of: Some(thread),
+        };
+        assert_snake_case_keys(&assert_round_trip(&answer), &[]);
+    }
+
+    #[test]
+    fn rejects_malformed_prefixed_ids(
+        raw in "[A-Za-z0-9_ -]{0,48}",
+        thread in arb_thread_id(),
+    ) {
+        // Wrong prefix: a valid run_ string never parses as ThreadId or DraftId.
+        let run_str = RunId::from_uuid(thread.as_uuid()).to_string();
+        prop_assert!(run_str.parse::<ThreadId>().is_err());
+        prop_assert!(run_str.parse::<DraftId>().is_err());
+
+        // Uppercase hex UUID digits are rejected on wire even with valid prefix.
+        let upper = format!(
+            "thr_{}",
+            thread.as_uuid().hyphenated().to_string().to_uppercase()
+        );
+        prop_assert!(upper.parse::<ThreadId>().is_err());
+
+        // Arbitrary non-UUID strings are rejected by serde too.
+        if !raw.starts_with("thr_") || raw.len() != 40 {
+            let as_json = Value::String(raw);
+            prop_assert!(serde_json::from_value::<ThreadId>(as_json).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_blob_digests_and_keys(
+        bad_len in "[0-9a-f]{0,63}|[0-9a-f]{65,80}",
+        upper_hex in "[0-9a-f]{63}[A-F]",
+        overlong in "[a-z]{257,300}",
+        with_ctrl in "[a-z]{1,8}[\x00-\x1f][a-z]{0,8}",
+    ) {
+        prop_assert!(BlobDigest::try_from(bad_len).is_err());
+        prop_assert!(BlobDigest::try_from(upper_hex).is_err());
+        prop_assert!(serde_json::from_value::<BlobDigest>(json!("not-a-digest")).is_err());
+
+        prop_assert!(IdempotencyKey::try_from(String::new()).is_err());
+        prop_assert!(IdempotencyKey::try_from(overlong.clone()).is_err());
+        prop_assert!(IdempotencyKey::try_from(with_ctrl.clone()).is_err());
+        prop_assert!(HostId::try_from(String::new()).is_err());
+        prop_assert!(HostId::try_from(overlong).is_err());
+        prop_assert!(HostId::try_from(with_ctrl).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_viz_uris(
+        scheme in "(http|https|file|ftp|ssh)",
+        host in "[a-z]{1,12}",
+        path in "[a-z0-9/_-]{0,24}",
+    ) {
+        prop_assert_eq!(VizUri::parse(&format!("{scheme}://{host}/{path}")), None);
+        prop_assert_eq!(VizUri::parse(&format!("viz://unknown/{path}")), None);
+        prop_assert_eq!(VizUri::parse("viz://thread/not-a-uuid"), None);
+        prop_assert_eq!(VizUri::parse("viz://skill/"), None);
+        prop_assert_eq!(VizUri::parse(" viz://skill/ok"), None);
+    }
+}
+
+/// Independent expected `snake_case` JSON shapes for runs and deliveries so
+/// serializer and deserializer cannot silently agree on the wrong wire format.
+#[test]
+fn independent_expected_run_and_delivery_wire_shapes() {
+    let thread = ThreadId::from_u128(1);
+    let run = RunId::from_u128(2);
+    let key = IdempotencyKey::try_from("req-key-1".to_owned()).expect("valid key");
+
+    let expected_state = json!({ "status": "cancelled" });
+    assert_eq!(
+        serde_json::to_value(RunState::Cancelled).expect("encode"),
+        expected_state
+    );
+    assert_eq!(
+        serde_json::from_value::<RunState>(expected_state).expect("decode"),
+        RunState::Cancelled
+    );
+
+    let expected_fenced = json!({ "outcome": "fenced" });
+    assert_eq!(
+        serde_json::to_value(DeliveryCancelled::Fenced).expect("encode"),
+        expected_fenced
+    );
+    let expected_accepted = json!({
+        "outcome": "accepted",
+        "launched": {
+            "thread": thread.to_string(),
+            "run": run.to_string(),
+        }
+    });
+    assert_eq!(
+        serde_json::to_value(DeliveryCancelled::Accepted {
+            launched: Launched {
+                thread,
+                run: Some(run),
+            },
+        })
+        .expect("encode"),
+        expected_accepted
+    );
+
+    let extra_field = json!({
+        "thread": thread.to_string(),
+        "request_id": key.as_str(),
+        "unexpected": true,
+    });
+    serde_json::from_value::<CancelDelivery>(extra_field).expect_err("extra field rejected");
+    serde_json::from_value::<RunStatus>(json!("bogus")).expect_err("unknown status rejected");
+}
+
+/// Independent expected `snake_case` JSON shapes for requests and drafts.
+#[test]
+fn independent_expected_request_and_draft_wire_shapes() {
+    let thread = ThreadId::from_u128(1);
+    let draft_id = DraftId::for_thread(thread);
+
+    let expected_deferred = json!({
+        "state": "deferred",
+        "message_preview": "Big form",
+    });
+    assert_eq!(
+        serde_json::to_value(RequestBodyView::Deferred {
+            message_preview: "Big form".to_owned(),
+        })
+        .expect("encode"),
+        expected_deferred
+    );
+
+    let expected_inline = json!({
+        "state": "inline",
+        "type": "question",
+        "message": "Pick one",
+        "schema": { "type": "object" },
+    });
+    assert_eq!(
+        serde_json::to_value(RequestBodyView::Inline(RequestBody::Question {
+            message: "Pick one".to_owned(),
+            schema: json!({ "type": "object" }),
+        }))
+        .expect("encode"),
+        expected_inline
+    );
+
+    let expected_conflict = json!({ "outcome": "conflict", "revision": 7 });
+    assert_eq!(
+        serde_json::to_value(DraftWritten::Conflict { revision: Some(7) }).expect("encode"),
+        expected_conflict
+    );
+
+    let expected_save = json!({
+        "draft": {
+            "id": draft_id.to_string(),
+            "for": "thread",
+            "thread": thread.to_string(),
+            "prompt": { "text": "draft text", "refs": [] },
+            "updated_at": 100,
+        },
+        "expected_revision": 3,
+    });
+    assert_eq!(
+        serde_json::to_value(SaveDraft {
+            draft: Draft {
+                id: draft_id,
+                target: DraftTarget::Thread { thread },
+                prompt: Prompt::new("draft text"),
+                updated_at: 100,
+            },
+            expected_revision: Some(3),
+        })
+        .expect("encode"),
+        expected_save
+    );
+
+    serde_json::from_value::<DraftWritten>(json!({ "outcome": "unknown" }))
+        .expect_err("unknown draft outcome rejected");
+}
