@@ -238,9 +238,10 @@ impl Desktop {
             CommandId::NewScratch => self.sidebar_new_thread_in(None, None, tx),
             CommandId::Sidebar => self.sidebar_toggle_pane(tx),
             CommandId::Inspector => self.inspector_toggle_pane(tx),
-            CommandId::Settle | CommandId::Read | CommandId::Archive | CommandId::Delete => {
-                self.run_thread_command(command, tx);
-            }
+            CommandId::Settle => self.run_thread_command(ThreadCommand::Settle, tx),
+            CommandId::Read => self.run_thread_command(ThreadCommand::Read, tx),
+            CommandId::Archive => self.run_thread_command(ThreadCommand::Archive, tx),
+            CommandId::Delete => self.run_thread_command(ThreadCommand::Delete, tx),
             // Opened as palette pages above, or not offered on a desktop
             // surface.
             CommandId::AddProject
@@ -287,11 +288,7 @@ impl Desktop {
     }
 
     /// Triage commands on the selected thread.
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only the four triage commands reach this helper; every other palette command is handled by its caller"
-    )]
-    fn run_thread_command(&mut self, command: CommandId, tx: &mut Tx) {
+    fn run_thread_command(&mut self, command: ThreadCommand, tx: &mut Tx) {
         let thread = self
             .model
             .selection
@@ -299,7 +296,7 @@ impl Desktop {
             .and_then(|id| self.model.summary(id))
             .map(|thread| (thread.id, thread.shelf, thread.lifecycle.clone()));
         match command {
-            CommandId::Settle => {
+            ThreadCommand::Settle => {
                 if let Some((id, shelf, _)) = thread {
                     let (action, undo_title) = if shelf == Shelf::Settled {
                         (TriageAction::Reopen, None)
@@ -309,7 +306,7 @@ impl Desktop {
                     self.sidebar_triage(id, action, undo_title, tx);
                 }
             }
-            CommandId::Read => {
+            ThreadCommand::Read => {
                 if let Some((id, _, lifecycle)) = thread {
                     let action = if lifecycle.unread {
                         TriageAction::MarkRead
@@ -319,7 +316,7 @@ impl Desktop {
                     self.sidebar_triage(id, action, None, tx);
                 }
             }
-            CommandId::Archive => {
+            ThreadCommand::Archive => {
                 if let Some((id, _, lifecycle)) = thread {
                     let action = if lifecycle.archived {
                         TriageAction::Unarchive
@@ -329,12 +326,11 @@ impl Desktop {
                     self.sidebar_triage(id, action, None, tx);
                 }
             }
-            CommandId::Delete => {
+            ThreadCommand::Delete => {
                 if let Some((id, ..)) = thread {
                     self.sidebar_open_delete_thread(id, tx);
                 }
             }
-            _ => {}
         }
     }
 
@@ -344,10 +340,14 @@ impl Desktop {
     }
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "only commands that open a project page map to a view; the rest deliberately return none"
-)]
+#[derive(Clone, Copy)]
+enum ThreadCommand {
+    Settle,
+    Read,
+    Archive,
+    Delete,
+}
+
 fn command_view(model: &Model, command: CommandId) -> Option<ProjectView> {
     match command {
         CommandId::Projects => Some(ProjectView::Projects),
@@ -356,6 +356,35 @@ fn command_view(model: &Model, command: CommandId) -> Option<ProjectView> {
             .map(|project| ProjectView::Settings(project.path.clone())),
         CommandId::Import => Some(ProjectView::Harnesses),
         CommandId::Env => Some(ProjectView::Environments),
-        _ => None,
+        CommandId::AddProject
+        | CommandId::New
+        | CommandId::NewScratch
+        | CommandId::Model
+        | CommandId::Sidebar
+        | CommandId::Inspector
+        | CommandId::Stop
+        | CommandId::Settle
+        | CommandId::Read
+        | CommandId::Archive
+        | CommandId::Delete
+        | CommandId::Resume
+        | CommandId::Search
+        | CommandId::Thinking
+        | CommandId::HarnessSettings
+        | CommandId::Worktree
+        | CommandId::Branch
+        | CommandId::Attach
+        | CommandId::Detach
+        | CommandId::Queue
+        | CommandId::Name
+        | CommandId::Session
+        | CommandId::Diff
+        | CommandId::Agents
+        | CommandId::Parent
+        | CommandId::Cancel
+        | CommandId::Continue
+        | CommandId::Copy
+        | CommandId::Hotkeys
+        | CommandId::Quit => None,
     }
 }

@@ -21,10 +21,6 @@ const LIST: &str = "palette-results";
 /// The result list's height: eight one-line rows.
 const LIST_HEIGHT: f32 = S32 * 8.0;
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "unmapped commands share the generic command glyph"
-)]
 const fn command_glyph(command: CommandId) -> &'static Icon {
     match command {
         CommandId::Projects => &ui::FOLDER,
@@ -41,7 +37,22 @@ const fn command_glyph(command: CommandId) -> &'static Icon {
         CommandId::Read => &ui::MAIL,
         CommandId::Delete => &ui::TRASH,
         CommandId::Stop | CommandId::Cancel => &ui::STOP,
-        _ => &ui::ZAP,
+        CommandId::Resume
+        | CommandId::Search
+        | CommandId::Worktree
+        | CommandId::Branch
+        | CommandId::Attach
+        | CommandId::Detach
+        | CommandId::Queue
+        | CommandId::Name
+        | CommandId::Session
+        | CommandId::Diff
+        | CommandId::Agents
+        | CommandId::Parent
+        | CommandId::Continue
+        | CommandId::Copy
+        | CommandId::Hotkeys
+        | CommandId::Quit => &ui::ZAP,
     }
 }
 
@@ -299,10 +310,6 @@ fn query_input(desktop: &Desktop, label: &str) -> TextInput {
 }
 
 /// The chord bound to a palette command, when there is one.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "only commands with a global chord appear here; the rest have no shortcut"
-)]
 const fn shortcut(command: CommandId) -> Option<Bind> {
     match command {
         CommandId::New => Some(Bind::NewThread),
@@ -311,6 +318,33 @@ const fn shortcut(command: CommandId) -> Option<Bind> {
         CommandId::Stop => Some(Bind::Stop),
         CommandId::NewScratch => Some(Bind::NewThreadWithoutProject),
         CommandId::Model => Some(Bind::ModelPicker),
-        _ => None,
+        CommandId::Projects
+        | CommandId::ProjectSettings
+        | CommandId::AddProject
+        | CommandId::Import
+        | CommandId::Env
+        | CommandId::Resume
+        | CommandId::Search
+        | CommandId::Thinking
+        | CommandId::HarnessSettings
+        | CommandId::Worktree
+        | CommandId::Branch
+        | CommandId::Attach
+        | CommandId::Detach
+        | CommandId::Queue
+        | CommandId::Name
+        | CommandId::Session
+        | CommandId::Diff
+        | CommandId::Agents
+        | CommandId::Parent
+        | CommandId::Cancel
+        | CommandId::Continue
+        | CommandId::Copy
+        | CommandId::Hotkeys
+        | CommandId::Quit
+        | CommandId::Settle
+        | CommandId::Read
+        | CommandId::Archive
+        | CommandId::Delete => None,
     }
 }
