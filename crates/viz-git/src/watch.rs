@@ -92,7 +92,7 @@ impl Repository {
             target,
             changes,
         };
-        tokio::spawn(change_loop(state, events, debounce, overflow));
+        tokio::spawn(state.drive(events, debounce, overflow));
         Ok(StatusWatch { changes: receiver })
     }
 }
@@ -400,6 +400,55 @@ impl Batch {
 }
 
 impl WatchState {
+    /// Debounces filesystem events and reports changes until the receiver
+    /// closes.
+    async fn drive(
+        mut self,
+        mut events: mpsc::Receiver<notify::Result<Event>>,
+        debounce: Duration,
+        overflow: Arc<AtomicBool>,
+    ) {
+        loop {
+            if self.changes.is_closed() {
+                return;
+            }
+            if overflow.swap(false, Ordering::AcqRel) {
+                send(&self.changes, Ok(()));
+            }
+            let first = tokio::select! {
+                biased;
+                () = self.changes.closed() => return,
+                event = events.recv() => event,
+            };
+            let Some(first) = first else {
+                return;
+            };
+            let started = Instant::now();
+            let mut last = started;
+            let mut batch = Batch::default();
+            batch.add(first, &self.target);
+            loop {
+                let deadline = (started + debounce.saturating_mul(4)).min(last + debounce);
+                tokio::select! {
+                    biased;
+                    () = self.changes.closed() => return,
+                    () = tokio::time::sleep_until(deadline) => break,
+                    event = events.recv() => {
+                        let Some(event) = event else {
+                            return;
+                        };
+                        last = Instant::now();
+                        batch.add(event, &self.target);
+                    }
+                }
+            }
+            if overflow.swap(false, Ordering::AcqRel) {
+                batch.wake = true;
+            }
+            batch.send(&mut self).await;
+        }
+    }
+
     async fn watch_new_directories(
         &mut self,
         paths: &HashSet<PathBuf>,
@@ -502,49 +551,3 @@ async fn ignored_paths(root: &Path, paths: &HashSet<PathBuf>) -> Result<HashSet<
     }
 }
 
-async fn change_loop(
-    mut state: WatchState,
-    mut events: mpsc::Receiver<notify::Result<Event>>,
-    debounce: Duration,
-    overflow: Arc<AtomicBool>,
-) {
-    loop {
-        if state.changes.is_closed() {
-            return;
-        }
-        if overflow.swap(false, Ordering::AcqRel) {
-            send(&state.changes, Ok(()));
-        }
-        let first = tokio::select! {
-            biased;
-            () = state.changes.closed() => return,
-            event = events.recv() => event,
-        };
-        let Some(first) = first else {
-            return;
-        };
-        let started = Instant::now();
-        let mut last = started;
-        let mut batch = Batch::default();
-        batch.add(first, &state.target);
-        loop {
-            let deadline = (started + debounce.saturating_mul(4)).min(last + debounce);
-            tokio::select! {
-                biased;
-                () = state.changes.closed() => return,
-                () = tokio::time::sleep_until(deadline) => break,
-                event = events.recv() => {
-                    let Some(event) = event else {
-                        return;
-                    };
-                    last = Instant::now();
-                    batch.add(event, &state.target);
-                }
-            }
-        }
-        if overflow.swap(false, Ordering::AcqRel) {
-            batch.wake = true;
-        }
-        batch.send(&mut state).await;
-    }
-}
