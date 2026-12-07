@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
     DelegateThread, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched, ListRequests,
-    Prompt, PromptAttachment, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput,
-    StopScope, StopThread, ThreadId, WaitResult, WaitThread,
+    Prompt, PromptAttachment, ReadRequestBody, RequestBodyView, RequestState, RunId, RunRequest,
+    RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitResult, WaitThread,
 };
 
 use crate::{
@@ -580,16 +580,40 @@ impl Delegations {
                     )
                     .await?
             };
-            if let Some(question) = page.requests.into_iter().find(|request| {
+            if let Some(mut question) = page.requests.into_iter().find(|request| {
                 matches!(request.state, RequestState::Pending)
                     && task.run.is_none_or(|run| request.run == run)
             }) {
+                if question.body.inline().is_none() {
+                    let body = self
+                        .read_request_body(&task.environment, thread, question.id)
+                        .await?;
+                    question.body = RequestBodyView::Inline(body);
+                }
                 return Ok(Some(question));
             }
             let Some(next) = page.next else {
                 return Ok(None);
             };
             after = Some(next);
+        }
+    }
+
+    async fn read_request_body(
+        &self,
+        environment: &str,
+        thread: ThreadId,
+        request: viz_protocol::HarnessRequestId,
+    ) -> Result<viz_protocol::RequestBody, Error> {
+        let read = ReadRequestBody {
+            thread,
+            request,
+            max_bytes: viz_protocol::limits::REQUEST_BODY_BYTES as u64,
+        };
+        if environment == self.peers.local {
+            self.workspace.request_body(read).await
+        } else {
+            self.peers.call(environment, &read, Duration::ZERO).await
         }
     }
 

@@ -1792,66 +1792,102 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
                 && child.parent_environment.as_deref() == Some("smoke")
         }));
 
-        // An attachment reaches the peer under its own name and media type.
-        let notes = b"remote notes\n";
-        let stored =
-            viz_client::content::put_blob(&client.requests(), "notes.txt", "text/plain", notes)
-                .await?;
-        let mut second = delegate(Some(id), "second delivery", "second-delivery")?;
-        second.attachments = vec![viz_client::protocol::BlobRef {
-            blob: stored.reference.blob.clone(),
-            name: "notes.txt".into(),
-            mime: "text/plain".into(),
-        }];
-        let next = client.request(&second).await?;
-        ensure!(next.id == id);
-        let waited = origin.cli(&["agent", "wait", &id.to_string()]).await?;
-        ensure!(
-            waited.trim().starts_with("echo: second delivery") && waited.contains("notes.txt"),
-            "the child's prompt lost the attachment's name: {waited:?}"
-        );
-        let pushed = viz_client::content::read_blob(
-            &peer_client.requests(),
-            &stored.reference.blob,
-            notes.len(),
-        )
-        .await?;
-        ensure!(
-            pushed.mime == "text/plain" && pushed.bytes == notes,
-            "the peer stored the attachment as {:?}",
-            pushed.mime
-        );
-        let earlier = client
-            .request(&ReadChild {
-                thread: id,
-                run: Some(run),
-            })
-            .await?;
-        ensure!(earlier.result.as_deref() == Some("echo: first delivery"));
-        ensure!(
-            client
-                .request(&ListChildren {
-                    parent: Some(parent)
-                })
-                .await?
-                .children
-                .len()
-                == 1
-        );
-        ensure!(
-            peer_client
-                .request(&ListThreads::default())
-                .await?
-                .threads
-                .len()
-                == 1
-        );
+        verify_remote_follow_ups(&origin, &client, &peer_client, parent, id, run).await?;
         stop(&mut owner).await?;
         Ok::<_, anyhow::Error>(())
     })
     .await
     .context("remote delegation test timed out")??;
     stop(&mut server).await
+}
+
+async fn verify_remote_follow_ups(
+    origin: &Daemon,
+    client: &TestClient,
+    peer_client: &TestClient,
+    parent: ThreadId,
+    id: ThreadId,
+    first_run: RunId,
+) -> Result<()> {
+    let delegate = |text: &str, key: &str, attachments| -> Result<DelegateThread> {
+        Ok(DelegateThread {
+            parent,
+            title: Some("Remote child".into()),
+            text: text.into(),
+            environment: Some("peer".into()),
+            placement: Placement::default(),
+            thread: Some(id),
+            attachments,
+            request_id: Some(IdempotencyKey::try_from(key.to_owned())?),
+        })
+    };
+    // An attachment reaches the peer under its own name and media type.
+    let notes = b"remote notes\n";
+    let stored =
+        viz_client::content::put_blob(&client.requests(), "notes.txt", "text/plain", notes).await?;
+    let second = delegate(
+        "second delivery",
+        "second-delivery",
+        vec![viz_client::protocol::BlobRef {
+            blob: stored.reference.blob.clone(),
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+        }],
+    )?;
+    ensure!(client.request(&second).await?.id == id);
+    let task = id.to_string();
+    let waited = origin.cli(&["agent", "wait", &task]).await?;
+    ensure!(
+        waited.trim().starts_with("echo: second delivery") && waited.contains("notes.txt"),
+        "the child's prompt lost the attachment's name: {waited:?}"
+    );
+    let pushed = viz_client::content::read_blob(
+        &peer_client.requests(),
+        &stored.reference.blob,
+        notes.len(),
+    )
+    .await?;
+    ensure!(
+        pushed.mime == "text/plain" && pushed.bytes == notes,
+        "the peer stored the attachment as {:?}",
+        pushed.mime
+    );
+    let earlier = client
+        .request(&ReadChild {
+            thread: id,
+            run: Some(first_run),
+        })
+        .await?;
+    ensure!(earlier.result.as_deref() == Some("echo: first delivery"));
+    ensure!(
+        client
+            .request(&ListChildren {
+                parent: Some(parent)
+            })
+            .await?
+            .children
+            .len()
+            == 1
+    );
+    ensure!(
+        peer_client
+            .request(&ListThreads::default())
+            .await?
+            .threads
+            .len()
+            == 1
+    );
+    client
+        .request(&delegate("big-form", "large-question", Vec::new())?)
+        .await?;
+    let waited = origin.cli_status(&["agent", "wait", &task]).await?;
+    ensure!(
+        String::from_utf8_lossy(&waited.stderr).contains("A large form"),
+        "{waited:?}"
+    );
+    origin.cli(&["agent", "answer", &task, "ok"]).await?;
+    ensure!(origin.cli(&["agent", "wait", &task]).await?.trim() == "echo: big-form ok");
+    Ok(())
 }
 
 /// The owner commits the launch but the bridge drops the reply. Cancellation

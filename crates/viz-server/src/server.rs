@@ -12,8 +12,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello, ReadRequestBody,
-    RequestBody, limits,
+    HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello,
     rpc::{ErrorCode, Id, IncomingRequest, RpcError},
 };
 use viz_rpc::PeerIdentity;
@@ -24,7 +23,7 @@ use crate::{
     delegations::Delegations,
     environments::Peers,
     error::{Error, RequestError},
-    rpc::{self, CallCtx, Principal, bounded, whole},
+    rpc::{self, CallCtx, Principal},
     wire::{encode_reply, raw_params, rpc_error},
     workspace::Workspace,
 };
@@ -287,44 +286,6 @@ impl Server {
             environment: self.environment.clone(),
             host: self.host.clone(),
         }
-    }
-
-    pub(crate) async fn read_request_body(
-        &self,
-        thread: viz_protocol::ThreadId,
-        request: viz_protocol::HarnessRequestId,
-        max_bytes: u64,
-    ) -> std::result::Result<RequestBody, Error> {
-        let limit = bounded(limits::REQUEST_BODY_BYTES, max_bytes);
-        if let Some((bytes, total)) = self
-            .workspace
-            .read_request_body(thread, request, limit)
-            .await?
-        {
-            whole("request body", total, limit)?;
-            return serde_json::from_slice(&bytes).map_err(Error::corrupt);
-        }
-        let environment = self
-            .workspace
-            .child_environment(thread)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("no request {request} in thread {thread}")))?;
-        if environment == self.environment {
-            return Err(Error::not_found(format!(
-                "no request {request} in thread {thread}"
-            )));
-        }
-        self.peers
-            .call(
-                &environment,
-                &ReadRequestBody {
-                    thread,
-                    request,
-                    max_bytes: max_bytes.min(limits::REQUEST_BODY_BYTES as u64),
-                },
-                Duration::ZERO,
-            )
-            .await
     }
 }
 

@@ -655,17 +655,13 @@ async fn child_question(client: &Client, task: &ChildThread) -> Result<Option<Ru
     if !task.reachable || !task.started || task.status != RunStatus::Running {
         return Ok(None);
     }
-    let mut question = client
+    Ok(client
         .request(&ReadChildQuestion {
             thread: task.id,
             run: task.run,
         })
         .await?
-        .question;
-    if let Some(question) = &mut question {
-        hydrate_question(client, question).await?;
-    }
-    Ok(question)
+        .question)
 }
 
 async fn pending_question(client: &Client, thread: ThreadId) -> Result<Option<RunRequest>> {

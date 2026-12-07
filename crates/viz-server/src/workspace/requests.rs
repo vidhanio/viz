@@ -540,16 +540,28 @@ impl Workspace {
         Ok(RequestPage { requests, next })
     }
 
-    /// Reads a request's serialized body, bounded to `limit` bytes.
-    pub(crate) async fn read_request_body(
+    /// Reads the complete question on its owning environment within the
+    /// caller's limit.
+    pub(crate) async fn request_body(
         &self,
-        thread: ThreadId,
-        id: HarnessRequestId,
-        limit: usize,
-    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
-        self.db
-            .read(async move |db| read_request_body(db, thread, id, limit).await)
-            .await
+        input: viz_protocol::ReadRequestBody,
+    ) -> Result<RequestBody, Error> {
+        let limit = crate::rpc::bounded(limits::REQUEST_BODY_BYTES, input.max_bytes);
+        let (bytes, total) = self
+            .db
+            .read(async move |db| {
+                read_request_body(db, input.thread, input.request, limit)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::not_found(format!(
+                            "no request {} in thread {}",
+                            input.request, input.thread
+                        ))
+                    })
+            })
+            .await?;
+        crate::rpc::whole("request body", total, limit)?;
+        serde_json::from_slice(&bytes).map_err(Error::corrupt)
     }
 
     /// Resolves a pending request even if the RPC caller disconnects while

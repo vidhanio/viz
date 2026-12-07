@@ -196,11 +196,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         ReadRequestBody::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<ReadRequestBody>(raw)?;
-                encode_response::<ReadRequestBody>(
-                    server
-                        .read_request_body(input.thread, input.request, input.max_bytes)
-                        .await?,
-                )
+                encode_response::<ReadRequestBody>(server.workspace.request_body(input).await?)
             })
         })),
         PutBlob::NAME => Some(Route::Service(|server, ctx, raw| {

@@ -351,6 +351,7 @@ fn is_bulk(method: &str) -> bool {
         ReadBlob::NAME
             | ReadEntry::NAME
             | ReadFileBytes::NAME
+            | viz_protocol::ReadChildQuestion::NAME
             | ReadRequestBody::NAME
             | PutBlob::NAME
     )
