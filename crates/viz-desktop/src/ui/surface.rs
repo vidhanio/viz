@@ -1,11 +1,12 @@
 //! Cards, flat popovers, combobox shells, tucked drawers, scroll viewports,
 //! and inline pickers.
 
-use rune::{Color, El, ScrollFade, ScrollSpec, col, row, text};
+use rune::{Color, El, ScrollFade, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Keybind, Menu, MenuItem, Placement, ScrollBar, ScrollBarStyle, scrim};
 
 use super::rule;
 use crate::{
+    app::Desktop,
     motion,
     theme::{
         COMPOSER_DRAWER_INSET, COMPOSER_DRAWER_OVERLAP, DIALOG_INSET, HAIRLINE, ICON_SMALL,
@@ -53,27 +54,6 @@ pub fn picker_chevron(open: bool, theme: &Theme) -> El {
         .color(theme.muted)
         .group_color(theme.text)
         .a11y_hidden()
-}
-
-/// Flat base16 container card variants (zero blur, zero drop shadows).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Card {
-    /// Elevated surface with a hairline: tool output, composer shell, panels.
-    Surface,
-}
-
-impl Card {
-    /// The surface alone, for compound cards whose children own their insets.
-    #[must_use]
-    pub fn frame(self, theme: &Theme) -> El {
-        match self {
-            Self::Surface => col()
-                .w_full()
-                .radius(RADIUS_CARD)
-                .fill(theme.surface)
-                .border(HAIRLINE, theme.hairline),
-        }
-    }
 }
 
 /// Flat overlay surface matching borderless dark-mode context menus.
@@ -131,20 +111,37 @@ pub fn nested_popover_frame(key: impl Into<String>, width: f32, theme: &Theme) -
 /// or loading fallback, optional pinned strip, and optional footer.
 pub struct ComboboxShell {
     key: String,
+    label: String,
     width: f32,
     header: Option<El>,
     search: Option<El>,
     list: Option<El>,
     empty: Option<El>,
     strip: Option<El>,
-    footer: Option<El>,
-    footer_padded: bool,
+    footer: Option<ShellFooter>,
+}
+
+/// A [`ComboboxShell`]'s sticky footer below a hairline rule.
+enum ShellFooter {
+    /// Padded by `8×6pt` (toggles or action buttons).
+    Padded(El),
+    /// Full-bleed (a [`hint_bar`]).
+    FullBleed(El),
+}
+
+/// Where a mounted [`ComboboxShell`] anchors: the trigger element keyed `key`,
+/// the side it opens toward, and the gap between them.
+pub struct ShellAnchor<'a> {
+    pub key: &'a str,
+    pub placement: Placement,
+    pub gap: f32,
 }
 
 /// Starts a flat [`ComboboxShell`] keyed `key`.
 pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
     ComboboxShell {
         key: key.into(),
+        label: String::new(),
         width: 280.0,
         header: None,
         search: None,
@@ -152,11 +149,17 @@ pub fn combobox_shell(key: impl Into<String>) -> ComboboxShell {
         empty: None,
         strip: None,
         footer: None,
-        footer_padded: true,
     }
 }
 
 impl ComboboxShell {
+    /// Sets the accessible label of the mounted dialog.
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
     /// Sets the shell's fixed width in points (default `280pt`).
     #[must_use]
     pub const fn width(mut self, points: f32) -> Self {
@@ -205,17 +208,15 @@ impl ComboboxShell {
     /// (e.g., toggles or action buttons).
     #[must_use]
     pub fn footer(mut self, footer: El) -> Self {
-        self.footer = Some(footer);
-        self.footer_padded = true;
+        self.footer = Some(ShellFooter::Padded(footer));
         self
     }
 
     /// Optional full-bleed sticky footer separated by a hairline (e.g.,
     /// [`hint_bar`]).
     #[must_use]
-    pub fn footer_raw(mut self, footer: El) -> Self {
-        self.footer = Some(footer);
-        self.footer_padded = false;
+    pub fn footer_full_bleed(mut self, footer: El) -> Self {
+        self.footer = Some(ShellFooter::FullBleed(footer));
         self
     }
 
@@ -248,45 +249,39 @@ impl ComboboxShell {
         }
 
         if let Some(footer) = self.footer {
-            shell = shell.child(rule(theme)).child(if self.footer_padded {
-                row().w_full().px(S8).py(S6).child(footer)
-            } else {
-                footer
+            shell = shell.child(rule(theme)).child(match footer {
+                ShellFooter::Padded(footer) => row().w_full().px(S8).py(S6).child(footer),
+                ShellFooter::FullBleed(footer) => footer,
             });
         }
         overlay_fill_surface(shell, RADIUS_CONTROL, theme.surface_raised, theme)
     }
 
-    /// Builds the combobox shell as a modal anchored dialog with a
-    /// click-outside scrim, focus return to `anchor`, and `Escape` dismissal.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "combines anchor placement, accessible label, dismiss handler, theme, and overlay layer"
-    )]
-    pub fn mount<S: 'static>(
+    /// Builds the combobox shell as a modal dialog at `anchor` with a
+    /// click-outside scrim, focus return to the anchor, and `Escape`
+    /// dismissal through `close`.
+    pub fn mount(
         self,
-        anchor: &str,
-        placement: Placement,
-        gap: f32,
-        a11y_label: &str,
-        close: fn(&mut S),
+        anchor: &ShellAnchor<'_>,
+        close: fn(&mut Desktop),
         theme: &Theme,
         layer: &mut Vec<El>,
     ) {
         let scrim_key = format!("{}-scrim", self.key);
+        let label = self.label.clone();
         let dialog = self
             .build(theme)
             .role("dialog")
-            .label(a11y_label)
-            .focus_return(anchor)
+            .label(label)
+            .focus_return(anchor.key)
             .modal(true, close);
         layer.push(scrim(scrim_key, close));
         layer.push(rune_kit::popover::anchored(
             &theme.overlay,
             dialog,
-            anchor,
-            placement,
-            gap,
+            anchor.key,
+            anchor.placement,
+            anchor.gap,
         ));
     }
 }
@@ -375,37 +370,58 @@ pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, th
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
-/// Mounts a full-screen flat image lightbox backed by `rune_kit::Preview` with
-/// scrim, zoom/pan controls, and optional floating overlay children.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared lightbox helper bridges image state, its lens, close handler, optional overlay, and theme"
-)]
-pub fn image_lightbox<S: 'static>(
-    scrim_key: &'static str,
-    window: [f32; 2],
-    natural: [f32; 2],
-    picture: El,
-    zoom: &rune_kit::ImageZoom,
-    lens: fn(&mut S) -> &mut rune_kit::ImageZoom,
-    on_close: fn(&mut S, &mut rune::Tx),
-    overlay: Option<El>,
-    reduced: bool,
-    theme: &Theme,
-    layer: &mut Vec<El>,
-) {
-    layer.push(
-        rune::el()
-            .key(scrim_key)
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(theme.scrim)
-            .transition(motion::scrim()),
-    );
-    let viewer = rune_kit::Preview::new(lens, natural, picture)
+/// A full-screen flat image lightbox backed by `rune_kit::Preview`, zoomed
+/// through [`crate::app::ShellWidgets::image_zoom`].
+pub struct Lightbox {
+    pub scrim_key: &'static str,
+    /// The window size in points.
+    pub window: [f32; 2],
+    /// The image's natural size in points (see [`natural_size`]).
+    pub natural: [f32; 2],
+    pub picture: El,
+    /// Floating controls drawn over the image.
+    pub overlay: Option<El>,
+    pub on_close: fn(&mut Desktop, &mut Tx),
+    pub reduced_motion: bool,
+}
+
+impl Lightbox {
+    /// Mounts the scrim and the zoomable viewer into `layer`.
+    pub fn mount(self, desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
+        layer.push(
+            rune::el()
+                .key(self.scrim_key)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(theme.scrim)
+                .transition(motion::scrim()),
+        );
+        let viewer = rune_kit::Preview::new(
+            |desktop: &mut Desktop| &mut desktop.widgets.image_zoom,
+            self.natural,
+            self.picture,
+        )
         .icons(&super::MINUS, &super::PLUS)
-        .on_close(on_close)
-        .build(zoom, &theme.overlay, window, reduced);
-    layer.push(viewer.children(overlay));
+        .on_close(self.on_close)
+        .build(
+            &desktop.widgets.image_zoom,
+            &theme.overlay,
+            self.window,
+            self.reduced_motion,
+        );
+        layer.push(viewer.children(self.overlay));
+    }
+}
+
+/// A decoded image's natural size in points, or a `320×240` placeholder while
+/// its size is unknown.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "decoded image dimensions fit exactly in f32"
+)]
+pub fn natural_size(size: Option<[u32; 2]>) -> [f32; 2] {
+    size.map_or([320.0, 240.0], |[width, height]| {
+        [width as f32, height as f32]
+    })
 }
 
 /// Appends an iterator of [`MenuItem`]s onto `menu`.

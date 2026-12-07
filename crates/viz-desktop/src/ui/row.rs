@@ -4,9 +4,13 @@
 use rune::{Color, El, Icon, Tx, col, icon, row, text};
 
 use super::{CHECK, section};
-use crate::theme::{HAIRLINE, ICON, ICON_SMALL, RADIUS_XS, S2, S8, S24, Theme};
+use crate::{
+    app::Desktop,
+    theme::{HAIRLINE, ICON, ICON_SMALL, RADIUS_XS, S2, S8, S24, Theme},
+};
 
-type ElHook = Box<dyn FnOnce(El) -> El>;
+/// A row's press handler.
+type PressHandler = Box<dyn Fn(&mut Desktop, &mut Tx)>;
 
 /// Vertical row density for [`ListRow`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -108,7 +112,7 @@ pub struct ListRow {
     emphasis: Emphasis,
     disabled: bool,
     focus_for: Option<String>,
-    press: Option<ElHook>,
+    press: Option<PressHandler>,
 }
 
 /// Starts a [`ListRow`] keyed by `key` with primary `title`.
@@ -231,8 +235,8 @@ impl ListRow {
     }
 
     /// Registers a transaction-aware click/activation callback.
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.press = Some(Box::new(move |el| el.on_press_tx(f)));
+    pub fn on_press_tx(mut self, on_press: impl Fn(&mut Desktop, &mut Tx) + 'static) -> Self {
+        self.press = Some(Box::new(on_press));
         self
     }
 
@@ -374,7 +378,7 @@ impl ListRow {
         if self.disabled {
             item.layer_opacity(0.50)
         } else if let Some(press) = self.press.take() {
-            press(item)
+            item.on_press_tx(press)
         } else {
             item
         }

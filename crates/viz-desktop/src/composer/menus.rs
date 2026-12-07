@@ -168,7 +168,7 @@ pub(super) fn popup(desktop: &Desktop, window_width: f32, theme: &Theme, layer: 
     let mut shell = ui::combobox_shell(COMPLETION_LIST)
         .width(width)
         .header(header)
-        .footer_raw(footer);
+        .footer_full_bleed(footer);
     shell = if rows.is_empty() {
         shell.empty(ui::list_status(empty, loading, theme))
     } else {

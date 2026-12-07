@@ -4,7 +4,10 @@
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant};
 
-use crate::theme::{DIALOG_INSET, S8, Size, Theme};
+use crate::{
+    app::Desktop,
+    theme::{DIALOG_INSET, S8, Size, Theme},
+};
 
 /// A dialog's quiet middle-truncated subject (a path or thread title), placed
 /// first in its body.
@@ -35,7 +38,7 @@ pub fn dialog_actions(buttons: impl IntoIterator<Item = El>) -> El {
 }
 
 /// The standard ghost `Cancel` button that dismisses a dialog via `close`.
-pub fn dialog_cancel<S: 'static>(close: impl Fn(&mut S) + 'static, theme: &Theme) -> El {
+pub fn dialog_cancel(close: impl Fn(&mut Desktop) + 'static, theme: &Theme) -> El {
     Button::new("Cancel")
         .variant(ButtonVariant::Ghost)
         .control_size(Size::Default.kit())
@@ -56,10 +59,10 @@ pub struct DialogForm<'a> {
 
 impl DialogForm<'_> {
     /// Builds and mounts the confirmation form into `layer`.
-    pub fn build<S: 'static>(
+    pub fn build(
         self,
-        close: impl Fn(&mut S) + Clone + 'static,
-        submit: impl Fn(&mut S, &mut Tx) + Clone + 'static,
+        close: impl Fn(&mut Desktop) + Clone + 'static,
+        submit: impl Fn(&mut Desktop, &mut Tx) + Clone + 'static,
         theme: &Theme,
         layer: &mut Vec<El>,
     ) {

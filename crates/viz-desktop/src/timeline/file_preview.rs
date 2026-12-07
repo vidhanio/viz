@@ -293,15 +293,8 @@ fn mount_image_lightbox(
                 )
             },
             |image| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "decoded image dimensions fit cleanly in f32 lightbox sizing"
-                )]
-                let dims = image.size().map_or([320.0, 240.0], |[width, height]| {
-                    [width as f32, height as f32]
-                });
                 (
-                    dims,
+                    ui::natural_size(image.size()),
                     el().key(format!("file-preview-img-{}", preview.request.number()))
                         .pixels(image.pixels()),
                 )
@@ -315,21 +308,18 @@ fn mount_image_lightbox(
         )
         .child(button)
     });
-    ui::image_lightbox(
-        "file-preview-img-scrim",
+    ui::Lightbox {
+        scrim_key: "file-preview-img-scrim",
         window,
         natural,
         picture,
-        &desktop.widgets.image_zoom,
-        |desktop: &mut Desktop| &mut desktop.widgets.image_zoom,
-        |desktop: &mut Desktop, tx| {
+        overlay: action_overlay,
+        on_close: |desktop: &mut Desktop, tx| {
             desktop.timeline_close_file_preview(Some(tx));
         },
-        action_overlay,
-        reduced,
-        theme,
-        layer,
-    );
+        reduced_motion: reduced,
+    }
+    .mount(desktop, theme, layer);
 }
 
 #[expect(

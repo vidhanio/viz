@@ -242,9 +242,12 @@ fn grouped_option_cards(
     let mut out = Vec::with_capacity(groups.len());
     for (group_index, (section, items)) in groups.into_iter().enumerate() {
         let len = items.len();
-        let mut card = ui::Card::Surface
-            .frame(theme)
+        let mut card = col()
             .key(format!("settings-card-{group_index}"))
+            .w_full()
+            .radius(crate::theme::RADIUS_CARD)
+            .fill(theme.surface)
+            .border(crate::theme::HAIRLINE, theme.hairline)
             .padding(crate::theme::S4);
         for (pos, (index, option)) in items.into_iter().enumerate() {
             card = card.child(option.build(index, Some(index) == active, theme));

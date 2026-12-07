@@ -20,15 +20,18 @@ pub(super) fn mount(
     overlays: &mut Vec<El>,
 ) {
     if desktop.model.git.popup == Some(Popup::Branch) {
-        picker(desktop, theme).mount(
-            anchor,
-            Placement::BottomEnd,
-            S4,
-            "New worktree from branch",
-            super::close_popup,
-            theme,
-            overlays,
-        );
+        picker(desktop, theme)
+            .label("New worktree from branch")
+            .mount(
+                &ui::ShellAnchor {
+                    key: anchor,
+                    placement: Placement::BottomEnd,
+                    gap: S4,
+                },
+                super::close_popup,
+                theme,
+                overlays,
+            );
     }
 }
 

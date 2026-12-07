@@ -96,11 +96,12 @@ pub(super) fn combobox(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     } else {
         shell.list(ui::option_list(list, COMPACT_ROW, 280.0, theme))
     };
-    shell.mount(
-        FILTER_TRIGGER_KEY,
-        Placement::BottomStart,
-        S6,
-        "Filter by project",
+    shell.label("Filter by project").mount(
+        &ui::ShellAnchor {
+            key: FILTER_TRIGGER_KEY,
+            placement: Placement::BottomStart,
+            gap: S6,
+        },
         close,
         theme,
         layer,

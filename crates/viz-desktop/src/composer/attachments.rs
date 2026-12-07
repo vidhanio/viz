@@ -247,37 +247,24 @@ pub fn lightbox(
             },
             |image| {
                 (
-                    image_dims(image.size()),
+                    ui::natural_size(image.size()),
                     el().key(format!("lightbox-img-{index}"))
                         .pixels(image.pixels()),
                 )
             },
         );
-    ui::image_lightbox(
-        "lightbox-scrim",
+    ui::Lightbox {
+        scrim_key: "lightbox-scrim",
         window,
         natural,
         picture,
-        &desktop.widgets.image_zoom,
-        |desktop: &mut Desktop| &mut desktop.widgets.image_zoom,
-        |desktop: &mut Desktop, tx| {
+        overlay: None,
+        on_close: |desktop: &mut Desktop, tx| {
             desktop.composer_open_lightbox(None, Some(tx));
         },
-        None,
-        reduced,
-        theme,
-        layer,
-    );
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "decoded image dimensions are small enough for f32 lightbox sizing"
-)]
-fn image_dims(size: Option<[u32; 2]>) -> [f32; 2] {
-    size.map_or([320.0, 240.0], |[width, height]| {
-        [width as f32, height as f32]
-    })
+        reduced_motion: reduced,
+    }
+    .mount(desktop, theme, layer);
 }
 
 fn image_decode_error(desktop: &Desktop, index: usize) -> Option<String> {

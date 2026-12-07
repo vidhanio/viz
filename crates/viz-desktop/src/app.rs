@@ -40,10 +40,8 @@ const INSPECTOR_MAX_WIDTH: f32 = 480.0;
 
 /// Most decoded inline images [`OpenThreadMedia`] holds for the open thread.
 ///
-/// Every image prompt in a long thread used to be fetched and decoded up
-/// front and kept until the thread closed; a screenshot-heavy thread held
-/// hundreds of textures. The timeline requests images for visible rows only,
-/// so this bounds the handles to what scrolling near the viewport needs.
+/// The timeline requests images for visible rows only, so this bounds the
+/// handles to what scrolling near the viewport needs.
 const MAX_DECODED_IMAGES: usize = 32;
 
 /// GPU-decoded inline image handles strictly scoped to the currently open

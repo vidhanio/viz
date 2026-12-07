@@ -45,10 +45,9 @@ impl Requests {
     /// Drops resolved ids and form drafts for `gone`, requests that left one
     /// thread's pending list.
     ///
-    /// Pruning used to keep only the requests of whichever thread's state
-    /// arrived last, so opening thread B discarded the half-filled question
-    /// form of thread A; returning to A showed it blank. Forms of other
-    /// threads now stay, bounded by [`MAX_REQUEST_ENTRIES`].
+    /// Forms of other threads stay, so switching threads never discards a
+    /// half-filled question form; they are bounded by
+    /// [`MAX_REQUEST_ENTRIES`].
     pub fn forget(&mut self, gone: &[HarnessRequestId]) {
         for id in gone {
             self.resolved.remove(id);

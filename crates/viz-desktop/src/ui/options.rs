@@ -7,13 +7,16 @@ use rune::{El, icon, row, text};
 use rune_kit::{PopupList, PopupRowMetrics};
 
 use super::{CHECK, MENU_INSET};
-use crate::theme::{ICON_SMALL, RADIUS_XS, S8, Theme};
+use crate::{
+    app::Desktop,
+    theme::{ICON_SMALL, RADIUS_XS, S8, Theme},
+};
 
 /// Builds `list` inside the shell's [`MENU_INSET`] padding, every row
 /// `row_height` tall, the list at most `max_height` with its padding.
 #[must_use]
-pub fn option_list<S: 'static>(
-    list: PopupList<S>,
+pub fn option_list(
+    list: PopupList<Desktop>,
     row_height: f32,
     max_height: f32,
     theme: &Theme,

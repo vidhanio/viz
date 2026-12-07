@@ -93,15 +93,19 @@ pub(super) fn popover(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     } else {
         shell.list(ui::option_list(list, COMPACT_ROW, 240.0, theme))
     };
-    shell.footer(add_project_row(theme)).mount(
-        PROJECT_TRIGGER_KEY,
-        Placement::Bottom,
-        S6,
-        "Choose project",
-        close_project_picker,
-        theme,
-        layer,
-    );
+    shell
+        .footer(add_project_row(theme))
+        .label("Choose project")
+        .mount(
+            &ui::ShellAnchor {
+                key: PROJECT_TRIGGER_KEY,
+                placement: Placement::Bottom,
+                gap: S6,
+            },
+            close_project_picker,
+            theme,
+            layer,
+        );
 }
 
 /// The footer row that opens the folder picker to add a project.

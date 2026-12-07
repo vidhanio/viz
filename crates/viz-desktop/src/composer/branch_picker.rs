@@ -180,11 +180,12 @@ fn popover(
                 .build(&theme.kit),
         );
     }
-    shell.mount(
-        anchor,
-        Placement::TopStart,
-        S6,
-        "Choose branch",
+    shell.label("Choose branch").mount(
+        &ui::ShellAnchor {
+            key: anchor,
+            placement: Placement::TopStart,
+            gap: S6,
+        },
         close_picker,
         theme,
         layer,
