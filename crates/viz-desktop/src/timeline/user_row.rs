@@ -383,7 +383,6 @@ fn prepare_user_markdown(
                 }
                 .to_string(),
             ),
-            PromptRef::Task { task } => Some(VizUri::Task { task: *task }.to_string()),
             PromptRef::Model {
                 harness,
                 model,

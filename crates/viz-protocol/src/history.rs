@@ -10,7 +10,7 @@ use std::{borrow::Cow, fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{EntryId, LegacyTaskId, ThreadId, ToolCall, TranscriptEntry};
+use super::{EntryId, ThreadId, ToolCall, TranscriptEntry};
 
 /// Content digest and presentation metadata for a named attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,10 +135,9 @@ pub enum EntryData {
     Resumed,
     /// A delegated task's outcome, delivered to the thread that delegated it.
     TaskResult {
-        task: LegacyTaskId,
-        /// The child's answer, or why it failed. Entries recorded before
-        /// outcomes were structured carry the whole report here instead, and
-        /// no [`TaskOutcome`].
+        /// The child thread that did the work.
+        thread: ThreadId,
+        /// The child's answer, or why it failed.
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<TaskOutcome>,
@@ -267,7 +266,6 @@ impl<'de> Deserialize<'de> for StopReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RunEnd {
     pub stop_reason: Option<StopReason>,
     /// The human-readable failure detail, when the run failed.
@@ -321,7 +319,6 @@ pub enum RunFailureCertainty {
 
 /// The classification of a failed run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RunFailure {
     pub reason: RunFailureReason,
     pub certainty: RunFailureCertainty,
@@ -332,7 +329,6 @@ pub struct RunFailure {
 
 /// The last usage update inside a turn and the tokens reported at its end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TurnUsage {
     pub context: Option<crate::ContextUsage>,
     pub cost: Option<UsageCost>,
@@ -349,7 +345,6 @@ pub struct UsageCost {
 /// The harness's prompt response token account. Some harnesses report session
 /// totals here, so the fields retain the values exactly as reported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TurnTokens {
     pub total_tokens: u64,
     pub input_tokens: u64,

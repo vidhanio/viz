@@ -1,6 +1,6 @@
 //! Pure inline composer completion types, token parsing, and choice mapping
-//! for `@` files, `^` models & thinking levels, `&` threads & tasks, `/`
-//! commands and `$` skills.
+//! for `@` files, `^` models & thinking levels, `&` threads, `/` commands and
+//! `$` skills.
 
 pub use viz_client::completion::{ModelEntry, SkillEntry, ThreadMentionEntry, ThreadMentionKind};
 use viz_client::{

@@ -9,7 +9,6 @@ use crate::{HarnessRequestId, RunId, ThreadId};
 
 /// A durable request issued by a harness while a run is under way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RunRequest {
     pub id: HarnessRequestId,
     pub thread: ThreadId,
@@ -89,11 +88,7 @@ pub enum AnsweredBy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum RequestState {
     Pending,
     Answered {
@@ -129,7 +124,6 @@ pub enum Withdrawal {
 /// full body, which stays on the inline reply so an answer response cannot
 /// exceed the message budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AnsweredRequest {
     pub thread: ThreadId,
     pub request: HarnessRequestId,
@@ -139,7 +133,6 @@ pub struct AnsweredRequest {
 
 /// `thread.answer`: resolve one of a thread's pending requests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AnswerRequest {
     pub thread: ThreadId,
     pub request: HarnessRequestId,

@@ -15,7 +15,6 @@ pub struct ContextUsage {
 
 /// A working directory shared by a group of threads.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Project {
     /// Stable managed id.
     pub id: crate::ProjectId,
@@ -77,7 +76,6 @@ pub enum HarnessIcon {
 
 /// A configured ACP runner.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Harness {
     /// Configuration key used to select this harness.
     pub id: String,
@@ -115,7 +113,6 @@ pub struct HarnessSessions {
 
 /// A session a harness saved.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct HarnessSession {
     pub id: String,
     pub cwd: String,

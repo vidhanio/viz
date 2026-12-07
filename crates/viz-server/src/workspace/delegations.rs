@@ -65,7 +65,6 @@ impl DelegatedRun {
             environment: self.environment.clone(),
             started: self.started,
             run: self.run,
-            legacy_task_ids: Vec::new(),
             status: self.status,
             reachable,
             title: self.title.clone(),

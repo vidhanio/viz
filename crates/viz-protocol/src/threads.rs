@@ -27,7 +27,6 @@ pub struct ThreadList {
 
 /// A `threads.list` item.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
     /// Its id.
     pub id: ThreadId,
@@ -95,7 +94,6 @@ impl Placement {
 
 /// `thread.launch` params.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct LaunchThread {
     /// Preallocated identity for a delegated child. A parent and an
     /// idempotency key are required when supplying it.
@@ -203,9 +201,7 @@ pub struct DependentChoice {
 
 /// A setting offered by the server or ACP session.
 ///
-/// Retains the flat `{ type, value, choices }` shape rather than a tagged enum
-/// because existing SQLite `harness_catalogs.data` JSON rows persist
-/// `Vec<ConfigOption>` directly.
+/// `kind` selects how `value` and `choices` are interpreted.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ConfigOption {
     /// Identifier for `thread.configure`.
@@ -226,8 +222,8 @@ pub struct ConfigOption {
 }
 
 /// What an option controls, from its ACP category. viz-acp writes canonical
-/// categories (`model`, `thought_level`, `mode`); the aliases cover catalogs
-/// recorded before that.
+/// categories (`model`, `thought_level`, `mode`); the alternatives accept
+/// harnesses that use other names for the same control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionRole {
     Model,

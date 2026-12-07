@@ -1058,8 +1058,8 @@ fn minimal_data(data: &EntryData) -> EntryData {
         }),
         EntryData::Continued => EntryData::Continued,
         EntryData::Resumed => EntryData::Resumed,
-        EntryData::TaskResult { task, .. } => EntryData::TaskResult {
-            task: *task,
+        EntryData::TaskResult { thread, .. } => EntryData::TaskResult {
+            thread: *thread,
             text: String::new(),
             outcome: None,
         },

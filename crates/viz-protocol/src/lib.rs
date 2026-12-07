@@ -58,7 +58,7 @@ pub use history::{
 };
 pub use ids::{
     BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
-    InvalidKey, JournalEpoch, LegacyTaskId, ProjectId, RunId, ThreadId,
+    InvalidKey, JournalEpoch, ProjectId, RunId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,

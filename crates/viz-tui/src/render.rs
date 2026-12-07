@@ -105,7 +105,7 @@ fn media_line(media: &viz_transcript::MediaRow) -> Vec<Line<'static>> {
 
 fn task_lines(result: &viz_transcript::TaskResultRow, width: u16) -> Vec<Line<'static>> {
     let heading = result.outcome.as_ref().map_or_else(
-        || format!("Result of {}", result.task.short()),
+        || format!("Result of {}", result.thread.short()),
         |outcome| {
             format!(
                 "{} {}",

@@ -1029,7 +1029,6 @@ mod tests {
             environment: "peer".into(),
             started: false,
             run: None,
-            legacy_task_ids: Vec::new(),
             status,
             reachable: false,
             title: "remote".into(),

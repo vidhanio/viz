@@ -84,7 +84,7 @@ fn task_result_heading(
         .model
         .delegated()
         .iter()
-        .find(|task| task.legacy_task_ids.contains(&result.task));
+        .find(|task| task.id == result.thread);
     let outcome = result.outcome.as_ref();
     let title = outcome
         .map(|outcome| outcome.title.as_str())

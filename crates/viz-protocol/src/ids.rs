@@ -155,8 +155,6 @@ ids! {
     EntryId => "ent_", "entry";
     /// A harness request's id.
     HarnessRequestId => "req_", "request";
-    /// A retired delegation ID, retained for transcripts and saved links.
-    LegacyTaskId => "tsk_", "task";
     /// A project id.
     ProjectId => "prj_", "project";
     /// An unsent draft's id.
@@ -187,7 +185,7 @@ pub struct IdempotencyKey(String);
 pub enum InvalidKey {
     #[error("blob digest must contain 64 lowercase hexadecimal characters")]
     BlobDigest,
-    #[error("requestId must contain 1 to 256 non-control characters")]
+    #[error("request_id must contain 1 to 256 non-control characters")]
     IdempotencyKey,
     #[error("host id must contain 1 to 256 non-control characters")]
     HostId,

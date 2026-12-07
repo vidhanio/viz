@@ -9,7 +9,7 @@ use rune::{LinkPaint, Span, Tx};
 use rune_kit::Markdown;
 use viz_client::{
     pill::Pill,
-    protocol::{EntityRef, OptionKind, RunStatus, VizUri},
+    protocol::{EntityRef, OptionKind, VizUri},
 };
 
 use super::file_preview;
@@ -50,7 +50,7 @@ pub fn escape_link_label(label: &str) -> Cow<'_, str> {
     )
 }
 
-/// Rewrites bare `viz://` URIs and bare prefixed entity IDs (`thr_…`, `tsk_…`,
+/// Rewrites bare `viz://` URIs and bare prefixed entity IDs (`thr_…`,
 /// `ent_…`, `prj_…`) in Markdown prose and exact single-ID inline code spans
 /// into canonical Markdown links with live titles and tooltips resolved from
 /// `model` in a single `pulldown_cmark` pass.
@@ -230,7 +230,6 @@ fn format_file_preview_help(path: &str, lines: Option<(usize, usize)>) -> String
 fn might_contain_viz_entity(source: &str) -> bool {
     source.contains("viz://")
         || source.contains("thr_")
-        || source.contains("tsk_")
         || source.contains("ent_")
         || source.contains("prj_")
 }
@@ -240,10 +239,9 @@ fn parse_exact_entity(token: &str) -> Option<VizUri> {
         return Some(uri);
     }
     match EntityRef::parse(token)? {
-        entity @ (EntityRef::Thread(_)
-        | EntityRef::Task(_)
-        | EntityRef::Entry(_)
-        | EntityRef::Project(_)) => Some(entity.to_uri()),
+        entity @ (EntityRef::Thread(_) | EntityRef::Entry(_) | EntityRef::Project(_)) => {
+            Some(entity.to_uri())
+        }
         EntityRef::Run(_) | EntityRef::Request(_) => None,
     }
 }
@@ -281,7 +279,7 @@ fn scan_prose_entities(
                 continue;
             }
         } else if i + ENTITY_ID_LEN <= bytes.len()
-            && matches!(&bytes[i..i + 4], b"thr_" | b"tsk_" | b"ent_" | b"prj_")
+            && matches!(&bytes[i..i + 4], b"thr_" | b"ent_" | b"prj_")
             && is_id_start_boundary(slice, i)
             && is_id_end_boundary(slice, i + ENTITY_ID_LEN)
             && let Some(entity) = EntityRef::parse(&slice[i..i + ENTITY_ID_LEN])
@@ -346,10 +344,6 @@ fn format_entity_link(
     format!("[{escaped}]({uri_str})")
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "resolving a label from every model source keeps fallback order in one place"
-)]
 fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
     match uri {
         VizUri::Thread { thread, entry } => {
@@ -368,16 +362,6 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
                 None => base,
             }
         }
-        VizUri::Task { task } => model
-            .delegated()
-            .iter()
-            .find(|item| item.legacy_task_ids.contains(task))
-            .map(|item| item.title.trim())
-            .filter(|title| !title.is_empty())
-            .map_or_else(
-                || task.short(),
-                |title| truncate_label(title, MAX_PILL_LABEL_CHARS),
-            ),
         VizUri::Entry { entry } => entry.short(),
         VizUri::Project { project } => model
             .cache
@@ -456,29 +440,6 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
                 |entry| format!("Jump to {} in “{title}”", entry.short()),
             )
         }
-        VizUri::Task { task } => model
-            .delegated()
-            .iter()
-            .find(|item| item.legacy_task_ids.contains(task))
-            .map_or_else(
-                || format!("Open subagent {}", task.short()),
-                |item| {
-                    let status = match item.status {
-                        RunStatus::Running => "running",
-                        RunStatus::Queued => "queued",
-                        RunStatus::Completed => "completed",
-                        RunStatus::Failed => "failed",
-                        RunStatus::Interrupted => "interrupted",
-                        RunStatus::Cancelled => "stopped",
-                    };
-                    let title = if item.title.trim().is_empty() {
-                        task.short()
-                    } else {
-                        item.title.trim().to_owned()
-                    };
-                    format!("Open subagent “{title}” ({status})")
-                },
-            ),
         VizUri::Entry { entry } => format!("Jump to message {}", entry.short()),
         VizUri::Project { project } => model
             .cache
@@ -530,7 +491,6 @@ fn fallback_viz_tooltip(uri: &VizUri) -> String {
     match uri {
         VizUri::Thread { entry: Some(_), .. } => "Jump to message in thread".into(),
         VizUri::Thread { entry: None, .. } => "Open thread".into(),
-        VizUri::Task { .. } => "Open subagent".into(),
         VizUri::Entry { .. } => "Jump to message".into(),
         VizUri::Project { .. } => "Filter by project".into(),
         VizUri::File { path, lines } => format_file_preview_help(

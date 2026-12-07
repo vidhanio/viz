@@ -10,7 +10,6 @@ use crate::{DraftId, OptionValue, Placement, Prompt, ThreadId};
 /// An unsent prompt: in an existing thread's composer, or for a thread not yet
 /// launched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Draft {
     pub id: DraftId,
     #[serde(flatten)]
@@ -32,7 +31,6 @@ pub enum DraftTarget {
 
 /// How a draft's new thread launches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DraftLaunch {
     #[serde(flatten)]
     pub placement: Placement,
@@ -59,7 +57,6 @@ pub struct DeleteDraft {
 /// A saved draft as the workspace directory lists it: everything but its
 /// prompt, which [`ReadDraft`] loads when an editor opens the draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DraftSummary {
     pub id: DraftId,
     #[serde(flatten)]

@@ -105,7 +105,7 @@ pub struct StopThread {
     pub scope: StopScope,
     /// Idempotency key scoped to the caller and operation. A retry must use
     /// the same input and returns the original result.
-    #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
 }
 
@@ -155,7 +155,6 @@ pub enum StopScope {
 
 /// Delete a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DeleteThread {
     /// The thread to delete.
     pub thread: ThreadId,
@@ -212,7 +211,6 @@ pub struct BranchList {
 
 /// A branch usable as a worktree base.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GitBranch {
     /// Short name, such as `main` or `origin/main`.
     pub name: String,
@@ -433,11 +431,7 @@ pub struct FileContent {
 
 /// Typed content payload returned by `files.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileBody {
     /// UTF-8 text or source code (possibly windowed).
     Text {
@@ -490,7 +484,7 @@ pub struct SendInput {
     pub prompt: Option<crate::Prompt>,
     /// Idempotency key scoped to the caller and operation. A retry must use
     /// the same input and returns the original result.
-    #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
 }
 

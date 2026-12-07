@@ -1,6 +1,5 @@
 //! Pure fuzzy ranking and metadata types for inline `@` files, `$` skills,
-//! `^` models & thinking levels, and `&` threads & tasks shared across viz
-//! clients.
+//! `^` models & thinking levels, and `&` threads shared across viz clients.
 
 use viz_protocol::{
     Attention, CommandSource, ConfigOption, FileSearchMatch, OptionChoice, OptionKind, OptionValue,

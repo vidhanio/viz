@@ -559,7 +559,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 let input = ctx.params::<WaitThread>(raw)?;
                 let timeout = input.timeout_ms.unwrap_or(30_000);
                 if timeout > 120_000 {
-                    return Err(Error::invalid("timeoutMs must not exceed 120000"));
+                    return Err(Error::invalid("timeout_ms must not exceed 120000"));
                 }
                 encode_response::<WaitThread>(
                     server

@@ -14,9 +14,9 @@ use crate::{
 
 /// Builds text and resource blocks from the prompt's typed Markdown links.
 ///
-/// Threads, tasks, and models stay inline links to their canonical `viz://`
-/// URIs, which the harness can pass back to viz tools, without a resource
-/// block the harness could not fetch. Skills become `$name`.
+/// Threads and models stay inline links to their canonical `viz://` URIs,
+/// which the harness can pass back to viz tools, without a resource block the
+/// harness could not fetch. Skills become `$name`.
 ///
 /// # Errors
 /// Returns an error for an invalid attachment path or unreadable attachment.
@@ -83,7 +83,6 @@ fn inline_uri(target: &PromptRef) -> Option<VizUri> {
             thread: *thread,
             entry: None,
         }),
-        PromptRef::Task { task } => Some(VizUri::Task { task: *task }),
         PromptRef::Model {
             harness,
             model,
@@ -124,7 +123,6 @@ fn resource_link(
             })
             .transpose(),
         PromptRef::Thread { .. }
-        | PromptRef::Task { .. }
         | PromptRef::Model { .. }
         | PromptRef::Skill { .. }
         | PromptRef::Environment { .. } => Ok(None),

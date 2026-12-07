@@ -12,8 +12,8 @@ use std::{
 };
 
 use viz_protocol::{
-    Compaction, Entry, EntryId, FileTarget, LegacyTaskId, Media, Plan, Prompt, RunEnd, SearchMatch,
-    Segment, StopReason, ToolCall, ToolPayload,
+    Compaction, Entry, EntryId, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch, Segment,
+    StopReason, ThreadId, ToolCall, ToolPayload,
 };
 
 use crate::present::ToolAction;
@@ -392,10 +392,9 @@ pub struct TaskResultRow {
     pub entry_id: Option<EntryId>,
     /// Stored byte size when the wire task result was trimmed.
     pub full: Option<u64>,
-    /// The task's id, to find it among the thread's tasks.
-    pub task: LegacyTaskId,
-    /// How the task ended. Results recorded before outcomes were structured
-    /// have none, and carry their whole report in [`Self::detail`].
+    /// The child thread that did the work.
+    pub thread: ThreadId,
+    /// How the task ended, when the harness reported it.
     pub outcome: Option<viz_protocol::TaskOutcome>,
     /// The task's result or error.
     pub detail: String,
@@ -405,7 +404,7 @@ impl TaskResultRow {
     pub(crate) fn from_wire(
         id: EntryId,
         full: Option<u64>,
-        task: LegacyTaskId,
+        thread: ThreadId,
         text: &str,
         outcome: Option<viz_protocol::TaskOutcome>,
     ) -> Self {
@@ -413,7 +412,7 @@ impl TaskResultRow {
             key: format!("e{id}"),
             entry_id: Some(id),
             full,
-            task,
+            thread,
             outcome,
             detail: text.trim().to_owned(),
         }

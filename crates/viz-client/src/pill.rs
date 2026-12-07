@@ -24,8 +24,6 @@ pub enum Pill {
         name: Option<String>,
     },
     Thread,
-    /// A delegated task.
-    Task,
     /// A model, with the harness that runs it when pinned.
     Model {
         harness: Option<String>,
@@ -53,7 +51,6 @@ impl Pill {
             },
             PromptRef::Link { .. } => Self::Link,
             PromptRef::Thread { .. } => Self::Thread,
-            PromptRef::Task { .. } => Self::Task,
             PromptRef::Skill { .. } => Self::Skill,
             PromptRef::Environment { .. } => Self::Environment,
             PromptRef::Model { harness, .. } => Self::Model {
@@ -67,7 +64,6 @@ impl Pill {
     pub fn of_uri(uri: &VizUri) -> Self {
         match uri {
             VizUri::Thread { .. } => Self::Thread,
-            VizUri::Task { .. } => Self::Task,
             VizUri::Entry { .. } | VizUri::Run { .. } | VizUri::Request { .. } => Self::Item,
             VizUri::Project { .. } => Self::Project,
             VizUri::File { path, .. } => Self::File { path: path.clone() },
@@ -94,7 +90,7 @@ impl Pill {
     pub const fn sigil(&self) -> Option<char> {
         match self {
             Self::File { .. } | Self::Directory => Some('@'),
-            Self::Thread | Self::Task => Some('&'),
+            Self::Thread => Some('&'),
             Self::Model { .. } => Some('^'),
             Self::Skill => Some('$'),
             Self::Attachment { .. }

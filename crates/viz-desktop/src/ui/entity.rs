@@ -1,5 +1,5 @@
 //! Inline entity pill inks shared by composer pills and timeline links, so a
-//! thread, task, model, skill, project, or file reads the same in both.
+//! thread, model, skill, project, or file reads the same in both.
 
 use rune::Color;
 
@@ -10,7 +10,7 @@ use crate::theme::Theme;
 pub enum EntityKind {
     /// A thread (`&` mention, `viz://thread`).
     Thread,
-    /// A delegated task or a model (`viz://task`, `^` model).
+    /// A model (`^` mention, `viz://model`).
     Delegated,
     /// A registered project.
     Project,

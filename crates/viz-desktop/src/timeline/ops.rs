@@ -692,10 +692,6 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one URI dispatch keeps entity navigation targets and focus changes ordered"
-    )]
     fn open_viz_uri(&mut self, uri: VizUri, tx: &mut Tx) {
         match uri {
             VizUri::Thread {
@@ -718,21 +714,6 @@ impl Desktop {
                 } else {
                     let detail = Some(entry.short());
                     let title = "Open a thread to jump to this entry";
-                    self.show_toast(tx, title, detail, Tone::Neutral);
-                }
-            }
-            VizUri::Task { task } => {
-                let child = self
-                    .model
-                    .delegated()
-                    .iter()
-                    .find(|child| child.legacy_task_ids.contains(&task))
-                    .map(|child| child.id);
-                if let Some(child) = child {
-                    self.open_delegated_thread(child, tx);
-                } else {
-                    let detail = Some(task.short());
-                    let title = "Historical subagent is unavailable";
                     self.show_toast(tx, title, detail, Tone::Neutral);
                 }
             }

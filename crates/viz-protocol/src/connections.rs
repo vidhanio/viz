@@ -109,7 +109,6 @@ pub enum EnvironmentStatus {
 /// go idle: no run open and no delegated task still owed. Returns the run
 /// waited for, or the thread's latest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct WaitThread {
     pub thread: ThreadId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,7 +118,6 @@ pub struct WaitThread {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct WaitResult {
     pub run: Option<Run>,
     pub timed_out: bool,
@@ -183,7 +181,6 @@ pub enum RunKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
-    #[serde(alias = "pending")]
     Queued,
     Running,
     Completed,
@@ -221,9 +218,6 @@ pub struct ChildThread {
     pub started: bool,
     /// The specific run delivered to the child, once acknowledged.
     pub run: Option<RunId>,
-    /// Historical links written before subagents used thread IDs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub legacy_task_ids: Vec<crate::LegacyTaskId>,
     pub status: RunStatus,
     /// Whether its environment can be reached now: live presentation for
     /// gating links to the child, republished on every link transition. It
@@ -269,7 +263,6 @@ pub struct CancelChild {
 /// `thread.delegate`: start a child thread or send a new run to an existing
 /// child. The parent can read the run's outcome through its child record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DelegateThread {
     /// The delegating thread.
     pub parent: ThreadId,

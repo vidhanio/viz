@@ -1147,7 +1147,7 @@ async fn stdio_bridge_finishes_accepted_work_after_stdin_eof() -> Result<()> {
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
              \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
              {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"thread.wait\",\
-             \"params\":{{\"thread\":\"{thread}\",\"timeoutMs\":3000}}}}\n"
+             \"params\":{{\"thread\":\"{thread}\",\"timeout_ms\":3000}}}}\n"
         );
         stdin.write_all(requests.as_bytes()).await?;
         drop(stdin);
@@ -1160,7 +1160,7 @@ async fn stdio_bridge_finishes_accepted_work_after_stdin_eof() -> Result<()> {
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         ensure!(
-            stdout.contains(r#""timedOut":true"#),
+            stdout.contains(r#""timed_out":true"#),
             "an accepted wait did not answer after EOF: {stdout:?}"
         );
         Ok::<_, anyhow::Error>(())

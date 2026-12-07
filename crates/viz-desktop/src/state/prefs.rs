@@ -24,7 +24,7 @@ pub fn default_collapsed_shelves() -> BTreeSet<String> {
 
 /// Client-local desktop preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 pub struct Prefs {
     /// Schema version (currently [`PREFS_VERSION`]).
     #[serde(deserialize_with = "lenient")]
@@ -131,8 +131,8 @@ mod tests {
     #[test]
     fn a_malformed_field_keeps_its_siblings() {
         let prefs = Prefs::from_bytes(
-            br#"{"sidebarWidth":"wide","sidebarOpen":true,"collapsedShelves":7,
-                "favoriteModels":["a","b","a"],"window":{"width":800,"height":-1},
+            br#"{"sidebar_width":"wide","sidebar_open":true,"collapsed_shelves":7,
+                "favorite_models":["a","b","a"],"window":{"width":800,"height":-1},
                 "unknown":{"nested":[1]}}"#,
         );
         assert_eq!(

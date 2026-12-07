@@ -17,7 +17,6 @@ pub fn look(pill: &Pill) -> (EntityKind, &'static Icon) {
             name.as_deref().map_or(&ui::PAPERCLIP, ui::file_icon),
         ),
         Pill::Thread => (EntityKind::Thread, &ui::THREAD),
-        Pill::Task => (EntityKind::Delegated, &ui::BOT),
         Pill::Model { harness } => (
             EntityKind::Delegated,
             harness.as_deref().map_or(&ui::CPU, ui::harness_icon),

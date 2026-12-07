@@ -1,8 +1,8 @@
 //! Canonical `viz://` URIs and bare entity references.
 //!
-//! Every managed entity has one URI, such as `viz://thread/thr_…`,
-//! `viz://thread/thr_…#ent_…`, or `viz://task/tsk_…`, so links written by a
-//! harness or pasted by the user resolve to the same thing in every client.
+//! Every managed entity has one URI, such as `viz://thread/thr_…` or
+//! `viz://thread/thr_…#ent_…`, so links written by a harness or pasted by
+//! the user resolve to the same thing in every client.
 //! Free-form segments (attachment ids, harness and model names, thinking
 //! levels) are percent-encoded outside RFC 3986's unreserved set.
 
@@ -10,7 +10,7 @@ use std::{fmt, num::NonZeroU32, str::FromStr};
 
 use url::Url;
 
-use crate::{EntryId, HarnessRequestId, LegacyTaskId, ProjectId, RunId, ThreadId};
+use crate::{EntryId, HarnessRequestId, ProjectId, RunId, ThreadId};
 
 /// The scheme and authority separator every viz URI starts with.
 const SCHEME: &str = "viz://";
@@ -26,8 +26,6 @@ pub enum VizUri {
         thread: ThreadId,
         entry: Option<EntryId>,
     },
-    /// `viz://task/<tsk_…>`.
-    Task { task: LegacyTaskId },
     /// `viz://entry/<ent_…>`.
     Entry { entry: EntryId },
     /// `viz://run/<run_…>`.
@@ -88,9 +86,6 @@ impl VizUri {
                     entry,
                 }
             }
-            "task" => Self::Task {
-                task: plain_id?.parse().ok()?,
-            },
             "entry" => Self::Entry {
                 entry: plain_id?.parse().ok()?,
             },
@@ -261,7 +256,6 @@ impl fmt::Display for VizUri {
                 }
                 Ok(())
             }
-            Self::Task { task } => write!(f, "task/{task}"),
             Self::Entry { entry } => write!(f, "entry/{entry}"),
             Self::Run { run } => write!(f, "run/{run}"),
             Self::Request { request } => write!(f, "request/{request}"),
@@ -338,7 +332,6 @@ impl FromStr for VizUri {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntityRef {
     Thread(ThreadId),
-    Task(LegacyTaskId),
     Entry(EntryId),
     Run(RunId),
     Request(HarnessRequestId),
@@ -353,7 +346,6 @@ impl EntityRef {
         let (prefix, _) = token.split_at_checked(4)?;
         Some(match prefix {
             "thr_" => Self::Thread(token.parse().ok()?),
-            "tsk_" => Self::Task(token.parse().ok()?),
             "ent_" => Self::Entry(token.parse().ok()?),
             "run_" => Self::Run(token.parse().ok()?),
             "req_" => Self::Request(token.parse().ok()?),
@@ -370,7 +362,6 @@ impl EntityRef {
                 thread,
                 entry: None,
             },
-            Self::Task(task) => VizUri::Task { task },
             Self::Entry(entry) => VizUri::Entry { entry },
             Self::Run(run) => VizUri::Run { run },
             Self::Request(request) => VizUri::Request { request },
@@ -383,7 +374,6 @@ impl EntityRef {
     pub fn short(self) -> String {
         match self {
             Self::Thread(id) => id.short(),
-            Self::Task(id) => id.short(),
             Self::Entry(id) => id.short(),
             Self::Run(id) => id.short(),
             Self::Request(id) => id.short(),
@@ -396,7 +386,6 @@ impl fmt::Display for EntityRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Thread(id) => id.fmt(f),
-            Self::Task(id) => id.fmt(f),
             Self::Entry(id) => id.fmt(f),
             Self::Run(id) => id.fmt(f),
             Self::Request(id) => id.fmt(f),

@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use viz_protocol::{
-    Body, Compaction, Entry, EntryData, EntryId, EntryPage, LegacyTaskId, LiveDelta, LiveTurn,
-    Plan, Prompt, RunEnd, Segment, StopReason, TaskOutcome, ToolCall, TranscriptEntry,
+    Body, Compaction, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, Plan, Prompt,
+    RunEnd, Segment, StopReason, TaskOutcome, ThreadId, ToolCall, TranscriptEntry,
 };
 
 use super::{
@@ -871,11 +871,11 @@ impl Transcript {
                 false
             }
             EntryData::TaskResult {
-                task,
+                thread,
                 text,
                 outcome,
             } => {
-                self.fold_task_result(entry, *task, text, outcome.clone());
+                self.fold_task_result(entry, *thread, text, outcome.clone());
                 false
             }
             EntryData::ToolUpdate { entry, record } => {
@@ -939,14 +939,14 @@ impl Transcript {
     fn fold_task_result(
         &mut self,
         entry: &Entry,
-        task: LegacyTaskId,
+        thread: ThreadId,
         text: &str,
         outcome: Option<TaskOutcome>,
     ) {
         let id = entry.id;
         self.message_rows.insert(id, format!("e{id}"));
         let index = self.push_item(TimelineItem::TaskResult(TaskResultRow::from_wire(
-            id, entry.full, task, text, outcome,
+            id, entry.full, thread, text, outcome,
         )));
         self.entry_indices.insert(id, index);
         self.start(id, false);
@@ -1274,7 +1274,7 @@ fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
         }
         EntryData::ToolUpdate { record, .. } => hydrate_tool(item, id, &record),
         EntryData::TaskResult {
-            task,
+            thread,
             text,
             outcome,
         } => {
@@ -1286,7 +1286,7 @@ fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
                 key,
                 entry_id: Some(id),
                 full: None,
-                task,
+                thread,
                 outcome,
                 detail: text.trim().to_owned(),
             };

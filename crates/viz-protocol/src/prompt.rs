@@ -5,7 +5,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
-use crate::{LegacyTaskId, PromptAttachment, ThreadId};
+use crate::{PromptAttachment, ThreadId};
 
 /// Markdown with inline links into an ordered list of typed targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -34,9 +34,6 @@ pub enum PromptRef {
     },
     Thread {
         thread: ThreadId,
-    },
-    Task {
-        task: LegacyTaskId,
     },
     Skill {
         name: String,
@@ -81,7 +78,6 @@ impl Prompt {
             PromptRef::File { .. }
             | PromptRef::Link { .. }
             | PromptRef::Thread { .. }
-            | PromptRef::Task { .. }
             | PromptRef::Skill { .. }
             | PromptRef::Environment { .. }
             | PromptRef::Model { .. } => None,

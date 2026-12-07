@@ -7,7 +7,6 @@ use super::ThreadId;
 /// A thread's place in triage. Every change returns the lifecycle before it,
 /// which [`TriageAction::Restore`] puts back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Lifecycle {
     pub standing: Standing,
     pub archived: bool,
@@ -17,7 +16,7 @@ pub struct Lifecycle {
 
 /// Whether the user is done with a thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum Standing {
     #[default]
     Open,
@@ -53,7 +52,7 @@ pub enum Attention {
 
 /// A change to a thread's [`Lifecycle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase")]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum TriageAction {
     /// Done with it. Refused while it works.
     Settle,
@@ -87,7 +86,6 @@ pub struct Triaged {
 
 /// Result of renaming, refiling or retitling a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ThreadUpdated {
     pub title: String,
     pub project: Option<String>,

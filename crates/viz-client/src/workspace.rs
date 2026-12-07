@@ -601,7 +601,6 @@ mod tests {
             environment: environment.to_owned(),
             started: true,
             run: None,
-            legacy_task_ids: Vec::new(),
             status: viz_protocol::RunStatus::Completed,
             reachable,
             title: "Launch title".into(),
