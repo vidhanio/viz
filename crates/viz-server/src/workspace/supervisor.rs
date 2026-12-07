@@ -308,9 +308,13 @@ impl Workspace {
         let (reply, result) = oneshot::channel();
         self.db
             .write(async move |tx| {
-                let relist =
-                    sessions::stage_configuration(tx, thread, Configuration { id, changes })
-                        .await?;
+                let relist = sessions::stage_configuration(
+                    tx,
+                    thread,
+                    Configuration { id, changes },
+                    &ws.catalogue,
+                )
+                .await?;
                 let active = runs::active_run_from(tx, thread).await?.is_some();
                 tx.after(move || {
                     ws.session_changed(thread, relist);

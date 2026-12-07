@@ -95,6 +95,7 @@ pub(crate) struct Workspace {
     harnesses: BTreeMap<String, HarnessConfig>,
     quota_groups: BTreeMap<String, i64>,
     supervisor: tokio::sync::mpsc::UnboundedSender<SupervisorMsg>,
+    catalogue: harnesses::Catalogue,
     checks: tokio::sync::mpsc::UnboundedSender<String>,
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
@@ -194,9 +195,11 @@ impl Workspace {
             .await
             .unwrap_or_else(|_| config.cwd.clone());
         let path = state.database().to_owned();
+        let catalogue = harnesses::Catalogue::new();
         let journal = Arc::new(journal::Journal::new(
             config.environment.clone(),
             &config.harnesses,
+            catalogue.clone(),
         ));
         let writer_journal = Arc::clone(&journal);
         let db = Database::open(&path, writer_journal).await?;
@@ -221,7 +224,7 @@ impl Workspace {
         .await
         .map_err(OpenError::Recover)?;
         let (supervisor, inbox) = tokio::sync::mpsc::unbounded_channel();
-        let (checks, catalogue) = tokio::sync::mpsc::unbounded_channel();
+        let (checks, check_inbox) = tokio::sync::mpsc::unbounded_channel();
         let workspace = Arc::new(Self {
             db,
             journal,
@@ -237,6 +240,7 @@ impl Workspace {
             harnesses: config.harnesses.clone(),
             quota_groups: config.quota_groups.clone(),
             supervisor,
+            catalogue,
             checks,
             delegations: Arc::new(Notify::new()),
             agent: sessions::AgentContext::new(&config.environment, &config.socket),
@@ -245,7 +249,7 @@ impl Workspace {
             harness_processes: Arc::default(),
         });
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox);
-        let catalogue = Arc::clone(&workspace).catalogue(catalogue);
+        let catalogue = Arc::clone(&workspace).catalogue(check_inbox);
         let supervisor = async move {
             tokio::join!(supervisor, catalogue);
         };
@@ -359,10 +363,11 @@ impl Workspace {
 
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
         let views = Arc::clone(&self.db);
+        let catalogue = self.catalogue.clone();
         let mut state = self
             .db
             .read(async move |db| {
-                let mut state = threads::state_row(db, thread).await?;
+                let mut state = threads::state_row(db, thread, &catalogue).await?;
                 state.live = views.live().snapshot(thread).3;
                 Ok(state)
             })
@@ -406,7 +411,7 @@ impl Workspace {
         self.db
             .read(async move |db| {
                 let cursor = journal.cursor(db).await?;
-                let state = journal::Journal::state(db, thread).await?;
+                let state = journal.state(db, thread).await?;
                 let page = transcript::entries(
                     db,
                     thread,

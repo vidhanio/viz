@@ -18,7 +18,7 @@ use viz_protocol::{
     ThreadSummary, WorkspaceChange, limits,
 };
 
-use super::{StoredId, Workspace, delegations, drafts, projects, threads, transcript};
+use super::{StoredId, Workspace, delegations, drafts, harnesses, projects, threads, transcript};
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
 const MAX_ROWS: u64 = 8192;
@@ -54,10 +54,15 @@ pub(crate) struct Journal {
     pub(super) updates: broadcast::Sender<Change>,
     environment: String,
     names: HashMap<String, String>,
+    catalogue: harnesses::Catalogue,
 }
 
 impl Journal {
-    pub(super) fn new(environment: String, harnesses: &BTreeMap<String, HarnessConfig>) -> Self {
+    pub(super) fn new(
+        environment: String,
+        harnesses: &BTreeMap<String, HarnessConfig>,
+        catalogue: harnesses::Catalogue,
+    ) -> Self {
         Self {
             epoch: JournalEpoch::new(),
             checkout_paths: Notify::new(),
@@ -67,6 +72,7 @@ impl Journal {
                 .iter()
                 .filter_map(|(id, harness)| Some((id.clone(), harness.name.clone()?)))
                 .collect(),
+            catalogue,
         }
     }
 
@@ -272,7 +278,7 @@ impl Journal {
                 let thread = ThreadId::from_stored(key)?;
                 thread_change = Some((
                     Some(thread),
-                    Payload::Thread(match Self::state(db, thread).await {
+                    Payload::Thread(match self.state(db, thread).await {
                         Ok(state) => ThreadChange::State(Box::new(state)),
                         Err(Error::NoThread(_)) => ThreadChange::Reset,
                         Err(error) => return Err(error),
@@ -332,10 +338,11 @@ impl Journal {
     }
 
     pub(super) async fn state(
+        &self,
         db: &mut SqliteConnection,
         thread: ThreadId,
     ) -> Result<ThreadState, Error> {
-        let mut state = threads::state_row(db, thread).await?;
+        let mut state = threads::state_row(db, thread, &self.catalogue).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         threads::project(&mut state);

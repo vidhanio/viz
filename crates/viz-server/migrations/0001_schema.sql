@@ -1,14 +1,6 @@
 -- The complete workspace schema. One migration file: single-user development
 -- squashes rather than accreting incremental migrations.
 
-CREATE TABLE harness_catalogs (
-    name TEXT PRIMARY KEY,
-    data TEXT NOT NULL,
-    commands TEXT,
-    checked_at INTEGER,
-    failed_at INTEGER
-) STRICT;
-
 CREATE TABLE projects (
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     path TEXT PRIMARY KEY,

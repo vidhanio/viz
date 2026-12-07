@@ -800,6 +800,13 @@ pub(in crate::workspace) struct SavedSession {
 }
 
 impl SavedSession {
+    /// Records the choices a configured session now holds, which replace any
+    /// launch selection.
+    pub(in crate::workspace) fn adopt(&mut self, desired: &Desired) {
+        self.desired.clone_from(desired);
+        self.selection = None;
+    }
+
     /// The raw model id the thread last chose, if any. The `threads.model`
     /// column is the display label, so quota groups must resolve this instead.
     pub(in crate::workspace) fn model(&self) -> Option<&str> {
@@ -1365,10 +1372,11 @@ pub(in crate::workspace) async fn thread_row(
 pub(in crate::workspace) async fn state_row(
     db: &mut SqliteConnection,
     thread: ThreadId,
+    catalogue: &super::harnesses::Catalogue,
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
-    let projected = super::sessions::projected_options(db, &record.harness, &session).await?;
+    let projected = super::sessions::projected_options(&record.harness, &session, catalogue);
     let status = runs::read_status(db, thread, record.setup_failed()).await?;
     let requests = requests::pending_requests(db, thread).await?;
     let queue = runs::read_queue(db, thread).await?;

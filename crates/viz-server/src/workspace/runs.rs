@@ -18,6 +18,7 @@ use super::{
     Workspace,
     blobs::ExtractedMedia,
     db::Tx,
+    harnesses::Catalogue,
     requests,
     sessions::persist_snapshot,
     threads::{self, StoredThread},
@@ -790,6 +791,8 @@ pub(super) struct SettlementBatch<'a> {
     pub(super) publications: &'a [Publication],
     pub(super) media: &'a [ExtractedMedia],
     pub(super) snapshot: Option<SessionSnapshot>,
+    /// What pending configuration in the snapshot projects against.
+    pub(super) catalogue: &'a Catalogue,
     /// The settlement implied by the harness response and the shell signals.
     pub(super) natural: Settlement,
     /// The end entry staged from `natural`.
@@ -811,7 +814,7 @@ pub(super) async fn settle_turn(
 ) -> Result<bool, Error> {
     super::blobs::link_media_blobs(db, thread, batch.media).await?;
     let relist = match batch.snapshot {
-        Some(snapshot) => persist_snapshot(db, thread, snapshot, None).await?,
+        Some(snapshot) => persist_snapshot(db, thread, snapshot, None, batch.catalogue).await?,
         None => false,
     };
     for publication in batch.publications {

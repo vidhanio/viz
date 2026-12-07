@@ -175,6 +175,7 @@ impl Workspace {
                             publications: &publications,
                             media: &extracted,
                             snapshot,
+                            catalogue: &ws.catalogue,
                             natural: settlement,
                             natural_end: &natural_end,
                             watched,
@@ -345,7 +346,9 @@ impl Workspace {
                 let persisted = !prepared.is_empty() || snapshot.is_some();
                 blobs::link_media_blobs(tx, thread, &extracted).await?;
                 let relist = match snapshot {
-                    Some(snapshot) => persist_snapshot(tx, thread, snapshot, None).await?,
+                    Some(snapshot) => {
+                        persist_snapshot(tx, thread, snapshot, None, &ws.catalogue).await?
+                    }
                     None => false,
                 };
                 for entry in &prepared {
@@ -592,6 +595,7 @@ mod tests {
             publications: Vec<transcript::Publication>,
             natural: Settlement,
         ) -> Result<(), Error> {
+            let catalogue = self.ws.catalogue.clone();
             self.ws
                 .db
                 .write(async move |tx| {
@@ -605,6 +609,7 @@ mod tests {
                             publications: &publications,
                             media: &[],
                             snapshot: None,
+                            catalogue: &catalogue,
                             natural,
                             natural_end: &natural_end,
                             watched: false,

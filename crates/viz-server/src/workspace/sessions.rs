@@ -19,7 +19,9 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, projects, runs,
+    Workspace,
+    harnesses::Catalogue,
+    projects, runs,
     threads::{
         self, Binding, Checkout, Configuration, Handoff, NewThread, SavedSession, StoredThread,
     },
@@ -309,6 +311,9 @@ impl Workspace {
         if cancel.is_cancelled() {
             return Err(Error::unavailable("ACP configuration cancelled"));
         }
+        if let Some((harness, snapshot)) = &snapshot {
+            self.catalogue.learn(harness, snapshot);
+        }
         let (desired, result) = match outcome {
             Ok(desired) => (Some(desired), Ok(())),
             Err(error) => (None, Err(error)),
@@ -321,11 +326,14 @@ impl Workspace {
                 saved
                     .configurations
                     .retain(|batch| batch.id != configuration.id);
-                let relist = if let Some((harness, snapshot)) = snapshot {
-                    update_catalog(tx, &harness, &snapshot).await?;
-                    save_snapshot(tx, &record, saved, snapshot, desired.as_ref()).await?
+                let catalogue = &ws.catalogue;
+                let relist = if let Some((_, snapshot)) = snapshot {
+                    if let Some(desired) = &desired {
+                        saved.adopt(desired);
+                    }
+                    save_snapshot(tx, &record, saved, snapshot, catalogue).await?
                 } else {
-                    save_configuration_queue(tx, &record, &saved).await?
+                    save_configuration_queue(tx, &record, &saved, catalogue).await?
                 };
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
@@ -342,13 +350,13 @@ impl Workspace {
         desired: &Desired,
     ) -> Result<(), Error> {
         let snapshot = session.snapshot().await;
-        let harness = harness.to_owned();
+        self.catalogue.learn(harness, &snapshot);
         let desired = desired.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                update_catalog(tx, &harness, &snapshot).await?;
-                let relist = persist_snapshot(tx, thread, snapshot, Some(&desired)).await?;
+                let relist =
+                    persist_snapshot(tx, thread, snapshot, Some(&desired), &ws.catalogue).await?;
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
             })
@@ -387,7 +395,7 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                let relist = persist_snapshot(tx, thread, snapshot, None).await?;
+                let relist = persist_snapshot(tx, thread, snapshot, None, &ws.catalogue).await?;
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
             })
@@ -454,76 +462,17 @@ pub(super) struct Bound<'slot> {
     desired: Desired,
 }
 
-/// The options and commands each harness last reported, which new threads
-/// start from. A cache: a row this version cannot read counts as absent.
-pub(super) async fn load_catalog(
-    db: &mut SqliteConnection,
-    name: &str,
-) -> Result<Option<Catalog>, Error> {
-    let data: Option<String> =
-        sqlx::query_scalar!("SELECT data FROM harness_catalogs WHERE name = ?1", name)
-            .fetch_optional(db)
-            .await?;
-    Ok(data.and_then(|data| {
-        serde_json::from_str::<Option<Catalog>>(&data)
-            .ok()
-            .flatten()
-    }))
-}
-
-pub(super) async fn save_catalog(
-    db: &mut SqliteConnection,
-    name: &str,
-    data: &Catalog,
-) -> Result<(), Error> {
-    let name_value = name;
-    let data_json = super::json(data)?;
-    sqlx::query!(
-        "INSERT INTO harness_catalogs (name, data) VALUES (?1, ?2)
-         ON CONFLICT (name) DO UPDATE SET data = excluded.data",
-        name_value,
-        data_json,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-async fn update_catalog(
-    db: &mut SqliteConnection,
-    name: &str,
-    snapshot: &SessionSnapshot,
-) -> Result<(), Error> {
-    let stored = load_catalog(db, name).await?;
-    if let Some(updated) = Catalog::merge(stored.as_ref(), &snapshot.options, &snapshot.opened)
-        && stored.as_ref() != Some(&updated)
-    {
-        save_catalog(db, name, &updated).await?;
-    }
-    if !snapshot.commands.is_empty() {
-        let name_value_2 = name;
-        let commands_json = super::json(&snapshot.commands)?;
-        sqlx::query!(
-            "UPDATE harness_catalogs SET commands = ?2 WHERE name = ?1",
-            name_value_2,
-            commands_json,
-        )
-        .execute(db)
-        .await?;
-    }
-    Ok(())
-}
-
 /// Validates all changes against the options available at their position in
 /// the batch, then records the intent before the owner can apply it.
 pub(super) async fn stage_configuration(
     db: &mut SqliteConnection,
     thread: ThreadId,
     batch: Configuration,
+    catalogue: &Catalogue,
 ) -> Result<bool, Error> {
     let record = StoredThread::require(db, thread).await?;
     let mut session = record.saved_session();
-    let catalog = load_catalog(db, &record.harness).await?;
+    let catalog = catalogue.catalog(&record.harness);
     let mut options = session.options.clone();
     for pending in &session.configurations {
         for change in &pending.changes {
@@ -564,30 +513,31 @@ fn project_option(
 
 /// The controls shown to the client while the owner is applying accepted
 /// choices. The saved harness snapshot remains the starting point.
-pub(super) async fn projected_options(
-    db: &mut SqliteConnection,
+pub(super) fn projected_options(
     harness: &str,
     session: &SavedSession,
-) -> Result<Option<Vec<ConfigOption>>, Error> {
+    catalogue: &Catalogue,
+) -> Option<Vec<ConfigOption>> {
     if session.configurations.is_empty() {
-        return Ok(None);
+        return None;
     }
-    let catalog = load_catalog(db, harness).await?;
+    let catalog = catalogue.catalog(harness);
     let mut options = session.options.clone();
     for batch in &session.configurations {
         for change in &batch.changes {
             project_option(&mut options, catalog.as_ref(), change);
         }
     }
-    Ok(Some(options))
+    Some(options)
 }
 
 async fn save_configuration_queue(
     db: &mut SqliteConnection,
     record: &StoredThread,
     session: &SavedSession,
+    catalogue: &Catalogue,
 ) -> Result<bool, Error> {
-    let projected = projected_options(db, &record.harness, session).await?;
+    let projected = projected_options(&record.harness, session, catalogue);
     let labels = Labels::from_options(projected.as_deref().unwrap_or(&session.options));
     write_configuration_queue(db, record, session, labels).await
 }
@@ -635,12 +585,16 @@ pub(super) async fn persist_snapshot(
     thread: ThreadId,
     snapshot: SessionSnapshot,
     desired: Option<&Desired>,
+    catalogue: &Catalogue,
 ) -> Result<bool, Error> {
     let Some(record) = StoredThread::find(db, thread).await? else {
         return Ok(false);
     };
-    let session = record.saved_session();
-    save_snapshot(db, &record, session, snapshot, desired).await
+    let mut session = record.saved_session();
+    if let Some(desired) = desired {
+        session.adopt(desired);
+    }
+    save_snapshot(db, &record, session, snapshot, catalogue).await
 }
 
 async fn save_snapshot(
@@ -648,7 +602,7 @@ async fn save_snapshot(
     record: &StoredThread,
     mut session: SavedSession,
     snapshot: SessionSnapshot,
-    desired: Option<&Desired>,
+    catalogue: &Catalogue,
 ) -> Result<bool, Error> {
     let title = observed(
         record.title.clone(),
@@ -665,11 +619,7 @@ async fn save_snapshot(
     if snapshot.title.is_some() {
         session.title = snapshot.title;
     }
-    if let Some(desired) = desired {
-        session.desired = desired.clone();
-        session.selection = None;
-    }
-    let projected = projected_options(db, &record.harness, &session).await?;
+    let projected = projected_options(&record.harness, &session, catalogue);
     let Labels { model, thinking } =
         Labels::from_options(projected.as_deref().unwrap_or(&session.options));
     let relist = title != record.title

@@ -658,7 +658,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
             Box::pin(async move {
                 let _: ListHarnesses = ctx.params::<ListHarnesses>(raw)?;
                 encode_response::<ListHarnesses>(HarnessList {
-                    harnesses: server.workspace.list_harnesses().await?,
+                    harnesses: server.workspace.list_harnesses(),
                 })
             })
         })),
