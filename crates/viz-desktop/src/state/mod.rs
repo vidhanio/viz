@@ -127,13 +127,16 @@ pub const fn step_index(current: Option<usize>, len: usize, down: bool) -> Optio
 pub struct Model {
     pub requests: requests::Requests,
     pub git: git::GitState,
-    ticket: Ticket,
+    /// Issues every request [`Ticket`].
+    pub tickets: Ticket,
     pub submissions:
         std::collections::HashMap<submission::SubmissionKey, submission::PendingSubmission>,
     /// Connection status, endpoint, active session, and environment roster.
     pub connection: ConnectionState,
-    cache: EnvState,
-    inactive_views: BTreeMap<String, EnvironmentView>,
+    /// The active environment's replica and open thread.
+    pub cache: EnvState,
+    /// Editor state of environments other than the active one.
+    pub inactive_views: BTreeMap<String, EnvironmentView>,
     /// Active thread or draft and back/forward history.
     pub selection: SelectionState,
     /// Sidebar filter, mode, collapses, menus, and dialogs.
@@ -161,7 +164,7 @@ impl Model {
     pub fn new(now_ms: i64) -> Self {
         Self {
             git: git::GitState::default(),
-            ticket: Ticket::default(),
+            tickets: Ticket::default(),
             submissions: std::collections::HashMap::new(),
             connection: ConnectionState::default(),
             cache: EnvState::default(),
@@ -177,10 +180,6 @@ impl Model {
             },
             timeline: TimelineState::default(),
         }
-    }
-
-    pub const fn ticket(&mut self) -> Ticket {
-        self.ticket.next()
     }
 
     /// Identity used for local editor state and pending submissions.
@@ -221,7 +220,7 @@ impl Model {
             .selection
             .selected()
             .map_or(Some(&self.timeline.draft_folds), |id| {
-                self.cache().local.folds.get(&id)
+                self.cache.local.folds.get(&id)
             });
         folds
             .and_then(|folds| folds.get(key).copied())
@@ -233,7 +232,7 @@ impl Model {
     /// maps bounded.
     pub fn set_fold(&mut self, thread: Option<ThreadId>, key: String, open: bool) {
         if let Some(id) = thread {
-            let cache = self.cache_mut();
+            let cache = &mut self.cache;
             if !cache.local.folds.contains_key(&id) {
                 while cache.local.folds.len() >= cache::MAX_FOLD_THREADS {
                     cache.local.folds.pop_first();
@@ -257,14 +256,6 @@ impl Model {
 
     /// Active environment's state.
     #[must_use]
-    pub const fn cache(&self) -> &EnvState {
-        &self.cache
-    }
-
-    pub const fn cache_mut(&mut self) -> &mut EnvState {
-        &mut self.cache
-    }
-
     pub fn environment_view_mut(&mut self, environment: String) -> &mut EnvironmentView {
         if self.active_env_key() == environment {
             &mut self.cache.local
@@ -297,19 +288,19 @@ impl Model {
     /// Delegated tasks in the active environment.
     #[must_use]
     pub fn delegated(&self) -> &[ChildThread] {
-        self.cache().workspace.delegated()
+        self.cache.workspace.delegated()
     }
 
     /// Harnesses advertised by the active environment.
     #[must_use]
     pub fn harnesses(&self) -> &[Harness] {
-        &self.cache().harnesses
+        &self.cache.harnesses
     }
 
     /// Branches and worktrees loaded for `project_path`, if ready.
     #[must_use]
     pub fn checkouts(&self, project_path: &str) -> Option<&Checkouts> {
-        self.cache()
+        self.cache
             .checkouts
             .get(project_path)
             .and_then(AsyncSlot::as_ready)
@@ -319,7 +310,7 @@ impl Model {
     #[must_use]
     pub fn open_thread(&self) -> Option<&OpenThread> {
         let id = self.selection.selected()?;
-        self.cache().open_thread(id)
+        self.cache.open_thread(id)
     }
 
     /// Transcript of the selected thread, if loaded.
@@ -348,7 +339,7 @@ impl Model {
     #[must_use]
     pub fn history_request(&self) -> Option<viz_client::protocol::EntryAnchor> {
         let pending = self.open_thread()?.pending_history.as_ref()?;
-        Some(pending.request.anchor)
+        Some(pending.request().anchor)
     }
 
     /// Whether the viewport is showing a detached search window.
@@ -372,7 +363,7 @@ impl Model {
     /// Summary of `thread` in the active environment, once listed.
     #[must_use]
     pub fn summary(&self, thread: ThreadId) -> Option<&ThreadSummary> {
-        self.cache().summary(thread)
+        self.cache.summary(thread)
     }
 
     /// Display title for `thread` in the sidebar and header.
@@ -401,7 +392,7 @@ impl Model {
     #[must_use]
     pub fn project(&self) -> Option<&Project> {
         let path = self.project_path()?;
-        self.cache().project(path)
+        self.cache.project(path)
     }
 
     /// Whether the currently selected thread has an active running turn.
@@ -493,7 +484,7 @@ impl Model {
             self.can_attach()
         } else {
             self.connected()
-                && self.cache().has_projects()
+                && self.cache.has_projects()
                 && self.connection.live.harness_request.is_none()
                 && self.resolve_launch_harness(None).is_some()
         };
@@ -510,7 +501,7 @@ impl Model {
     pub fn resolve_launch_harness(&self, draft: Option<&NewThread>) -> Option<&Harness> {
         let project = draft
             .and_then(|thread| thread.launch.project.as_deref())
-            .and_then(|path| self.cache().project(path));
+            .and_then(|path| self.cache.project(path));
         viz_client::placement::launch_harness(
             draft.and_then(|thread| thread.launch.harness.as_deref()),
             project,
@@ -521,7 +512,7 @@ impl Model {
     /// Whether any non-archived thread in the active environment is unread.
     #[must_use]
     pub fn has_unread(&self) -> bool {
-        self.cache()
+        self.cache
             .threads()
             .any(|thread| thread.lifecycle.unread && !thread.lifecycle.archived)
     }
@@ -546,7 +537,7 @@ impl Model {
     #[must_use]
     pub fn descends(&self, thread: ThreadId, ancestor: ThreadId) -> bool {
         let mut seen = 0;
-        let limit = self.cache().thread_count();
+        let limit = self.cache.thread_count();
         let mut at = self.summary(thread).and_then(|summary| summary.parent);
         while let Some(parent) = at {
             if parent == ancestor {
@@ -577,8 +568,8 @@ impl Model {
             return PaneSwitch::Out;
         }
         let environment = self.connection.environment.as_deref();
-        let from = top_level(self.cache(), from, environment);
-        let to = top_level(self.cache(), to, environment);
+        let from = top_level(&self.cache, from, environment);
+        let to = top_level(&self.cache, to, environment);
         match outline.positions(from, to) {
             (Some(previous), Some(next)) if next > previous => PaneSwitch::Down,
             (Some(previous), Some(next)) if next < previous => PaneSwitch::Up,

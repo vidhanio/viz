@@ -119,7 +119,7 @@ impl Desktop {
         if let Some(thread) = self.model.selection.selected()
             && self.model.detached()
         {
-            let open = self.model.cache_mut().open_thread_mut(thread);
+            let open = self.model.cache.open_thread_mut(thread);
             open.history = None;
             open.pending_history = None;
             self.model.timeline.bump_fold_rev();
@@ -214,7 +214,7 @@ impl Desktop {
         }
         let request = HistoryRequest {
             anchor,
-            ticket: self.model.ticket(),
+            ticket: self.model.tickets.next(),
         };
         self.begin_history_request(thread, request);
         let sent = self.spawn_rpc(
@@ -245,14 +245,14 @@ impl Desktop {
     /// thread watch delivers until that page is installed.
     fn begin_history_request(&mut self, thread: ThreadId, request: HistoryRequest) {
         self.model
-            .cache_mut()
+            .cache
             .open_thread_mut(thread)
             .pending_history = Some(PendingHistory::new(request));
     }
 
     /// Drops the outstanding request.
     fn finish_history_request(&mut self, thread: ThreadId) {
-        if let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) {
+        if let Some(open) = self.model.cache.open_thread_existing_mut(thread) {
             open.pending_history = None;
         }
     }
@@ -269,7 +269,7 @@ impl Desktop {
             .model
             .open_thread()
             .and_then(|open| open.pending_history.as_ref())
-            .is_some_and(|pending| pending.request == request);
+            .is_some_and(|pending| pending.request() == request);
         if self.model.selection.selected() != Some(thread) || !outstanding {
             return;
         }
@@ -285,7 +285,7 @@ impl Desktop {
         // The page and the live watch travel over different streams, so the
         // page may carry a row older than a revision the watch already
         // applied. Reconcile before any anchor path builds a window from it.
-        let open = self.model.cache_mut().open_thread_mut(thread);
+        let open = self.model.cache.open_thread_mut(thread);
         open.reconcile_page(&mut page.entries);
         open.pending_history = None;
         match request.anchor {
@@ -299,7 +299,7 @@ impl Desktop {
     /// Prepends an older page; a detached window parked at its bottom keeps
     /// reading forward.
     fn install_earlier_page(&mut self, thread: ThreadId, before: EntryId, page: &EntryPage) {
-        let open = self.model.cache_mut().open_thread_mut(thread);
+        let open = self.model.cache.open_thread_mut(thread);
         let transcript = open
             .history
             .as_mut()
@@ -331,7 +331,7 @@ impl Desktop {
             self.show_toast(tx, "Message is no longer available", None, Tone::Warning);
             return;
         };
-        self.model.cache_mut().open_thread_mut(thread).history = Some(HistoryWindow {
+        self.model.cache.open_thread_mut(thread).history = Some(HistoryWindow {
             transcript,
             after: page.after,
             at_bottom: None,
@@ -345,7 +345,7 @@ impl Desktop {
     /// Appends a newer page to the detached window, reattaching to the live
     /// transcript once the window reaches its tail.
     fn install_later_page(&mut self, thread: ThreadId, page: &EntryPage, tx: &mut Tx) {
-        let open = self.model.cache_mut().open_thread_mut(thread);
+        let open = self.model.cache.open_thread_mut(thread);
         let Some(window) = &mut open.history else {
             return;
         };
@@ -392,10 +392,10 @@ impl Desktop {
             return;
         };
         for id in ids {
-            let ticket = self.model.ticket();
+            let ticket = self.model.tickets.next();
             let slot = self
                 .model
-                .cache_mut()
+                .cache
                 .open_thread_mut(thread)
                 .media_slots
                 .entry(id.clone())
@@ -445,7 +445,7 @@ impl Desktop {
         else {
             return;
         };
-        let request = self.model.ticket();
+        let request = self.model.tickets.next();
         self.widgets.file_preview = Some(FilePreview {
             request,
             path: title,
@@ -602,7 +602,7 @@ impl Desktop {
         lines: Option<(usize, usize)>,
         tx: &mut Tx,
     ) {
-        let request = self.model.ticket();
+        let request = self.model.tickets.next();
         self.widgets.preview_image = None;
         let mut preview = FilePreview {
             request,
@@ -641,7 +641,7 @@ impl Desktop {
         name: String,
         tx: &mut Tx,
     ) {
-        let request = self.model.ticket();
+        let request = self.model.tickets.next();
         self.widgets.preview_image = None;
         self.widgets.file_preview = Some(FilePreview {
             request,
@@ -803,7 +803,7 @@ impl Desktop {
     fn open_viz_project_uri(&mut self, project: viz_client::protocol::ProjectId, tx: &mut Tx) {
         let found = self
             .model
-            .cache()
+            .cache
             .projects()
             .find(|item| item.id == project)
             .map(|item| item.path.clone());
@@ -834,7 +834,7 @@ impl Desktop {
             thread,
             entry,
             key,
-            ticket: self.model.ticket(),
+            ticket: self.model.tickets.next(),
         };
         if self.model.connection.live.request_entry(fetch.clone()) {
             self.spawn_read_entry(fetch);
@@ -946,7 +946,7 @@ impl Desktop {
         if oversized {
             return;
         }
-        let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) else {
+        let Some(open) = self.model.cache.open_thread_existing_mut(thread) else {
             return;
         };
         let HydratedEntry { rev, data } = hydrated;
@@ -1211,7 +1211,7 @@ impl Desktop {
             &result,
             Ok(content) if content.mime.starts_with("image/") && !content.bytes.is_empty()
         );
-        if let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) {
+        if let Some(open) = self.model.cache.open_thread_existing_mut(thread) {
             let slot = open.media_slots.entry(id.clone()).or_default();
             match &result {
                 Ok(_) if decodable => slot.set_ready(()),
@@ -1365,7 +1365,7 @@ fn active_preview_file(desktop: &Desktop, request: Ticket) -> Option<&FilePrevie
 /// An attachment's file name from the open transcript, or its id when the
 /// prompt that carried it is not loaded.
 fn attachment_name(model: &Model, thread: ThreadId, id: &str) -> String {
-    let Some(open) = model.cache().open_thread(thread) else {
+    let Some(open) = model.cache.open_thread(thread) else {
         return id.to_owned();
     };
     for item in &open.transcript.items {
@@ -1487,7 +1487,7 @@ mod tests {
         };
         let request = HistoryRequest {
             anchor: EntryAnchor::Around { entry: ENTRY },
-            ticket: desktop.model.ticket(),
+            ticket: desktop.model.tickets.next(),
         };
         desktop.begin_history_request(THREAD, request);
         desktop.handle_session_event(
@@ -1514,7 +1514,7 @@ mod tests {
 
         let open = desktop
             .model
-            .cache()
+            .cache
             .open_thread(THREAD)
             .expect("open thread");
         let window = open.history.as_ref().expect("history window");
@@ -1532,7 +1532,7 @@ mod tests {
         };
         let request = HistoryRequest {
             anchor: EntryAnchor::Around { entry: ENTRY },
-            ticket: desktop.model.ticket(),
+            ticket: desktop.model.tickets.next(),
         };
         desktop.begin_history_request(THREAD, request);
 
@@ -1569,7 +1569,7 @@ mod tests {
         );
         let request = HistoryRequest {
             anchor: EntryAnchor::Around { entry: ENTRY },
-            ticket: desktop.model.ticket(),
+            ticket: desktop.model.tickets.next(),
         };
         desktop.begin_history_request(THREAD, request);
         // This row is outside the installed transcript, so only the pending
@@ -1598,7 +1598,7 @@ mod tests {
 
         let open = desktop
             .model
-            .cache()
+            .cache
             .open_thread(THREAD)
             .expect("open thread");
         let window = open.history.as_ref().expect("history window");

@@ -23,7 +23,7 @@ pub fn command_context(model: &Model) -> CommandContext<'_> {
         thread: selected.and_then(|id| model.summary(id)),
         busy: model.busy(),
         project: model.project().is_some(),
-        has_projects: model.cache().has_projects(),
+        has_projects: model.cache.has_projects(),
         has_harnesses: !model.harnesses().is_empty(),
         can_pick_model: super::picker_scope(model).is_some(),
         environments: model.connection.environments.len(),
@@ -91,7 +91,7 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
     let mut rows: Vec<_> = commands.into_iter().map(|(_, row)| row).collect();
     if model.connected() && !actions_only {
         let mut threads: Vec<_> = model
-            .cache()
+            .cache
             .threads()
             // Recent threads is a list, so nested children stay under their
             // parent there; a query searches every thread.
@@ -99,14 +99,14 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                 !recent
                     || !thread.lifecycle.archived
                         && model
-                            .cache()
+                            .cache
                             .workspace
                             .is_top_level(thread, model.connection.environment.as_deref())
             })
             .filter_map(|thread| {
                 let title = thread_title(thread);
                 let path = thread.project.as_deref().unwrap_or_default();
-                let project = model.cache().project(path);
+                let project = model.cache.project(path);
                 let name = project.map_or("", |project| project.name.as_str());
                 let branch = thread
                     .worktree
@@ -135,7 +135,7 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                 .map(|(_, row)| row),
         );
         let mut projects: Vec<_> = model
-            .cache()
+            .cache
             .projects()
             .enumerate()
             .filter_map(|(index, project)| {

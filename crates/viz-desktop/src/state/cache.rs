@@ -72,7 +72,7 @@ pub struct HistoryRequest {
 /// in flight.
 #[derive(Debug, Clone)]
 pub struct PendingHistory {
-    pub request: HistoryRequest,
+    request: HistoryRequest,
     observed: HashMap<EntryId, Entry>,
 }
 
@@ -83,6 +83,11 @@ impl PendingHistory {
             request,
             observed: HashMap::new(),
         }
+    }
+
+    #[must_use]
+    pub const fn request(&self) -> HistoryRequest {
+        self.request
     }
 
     /// Retains the newest revision of every entry delivered while waiting.
@@ -137,7 +142,7 @@ pub struct EnvState {
     /// `drafts`, and optimistic `edits`).
     pub workspace: WorkspaceReplica,
     /// Active open transcript and live state (at most one thread at a time).
-    open_thread: Option<(ThreadId, OpenThread)>,
+    pub open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
     pub checkouts: BTreeMap<String, AsyncSlot<Checkouts>>,
     /// Configured ACP harnesses advertised by this environment.

@@ -195,7 +195,7 @@ fn filter_trigger(desktop: &Desktop, theme: &Theme) -> El {
         ProjectFilter::NoProject => "Filtered: No project".to_owned(),
         ProjectFilter::Project(path) => {
             let name = model
-                .cache()
+                .cache
                 .project(path)
                 .map_or(path.as_str(), |project| project.name.as_str());
             format!("Filtered: {name}")

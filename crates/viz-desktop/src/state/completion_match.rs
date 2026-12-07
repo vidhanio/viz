@@ -162,7 +162,7 @@ pub fn matching_models_counted(model: &Model, query: &str) -> (Vec<ModelEntry>, 
 #[must_use]
 pub fn matching_threads(model: &Model, query: &str) -> Vec<ThreadMentionEntry> {
     rank_threads(
-        &model.cache().workspace,
+        &model.cache.workspace,
         model.selection.selected(),
         query,
         MAX_THREAD_MENTIONS,

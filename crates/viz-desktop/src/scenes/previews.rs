@@ -39,7 +39,7 @@ fn home_harness() -> Harness {
 /// First launch with no projects, threads, or selected target.
 pub(super) fn home_empty(desktop: &mut Desktop) {
     seed_empty(desktop);
-    desktop.model.cache_mut().harnesses = vec![home_harness()];
+    desktop.model.cache.harnesses = vec![home_harness()];
     desktop.widgets.draft.focused = false;
     finish_scene(desktop);
 }
@@ -47,8 +47,8 @@ pub(super) fn home_empty(desktop: &mut Desktop) {
 /// Home with the Workbench project selected and a fresh draft.
 pub(super) fn home_project(desktop: &mut Desktop) {
     seed_workspace(desktop);
-    desktop.model.cache_mut().harnesses = vec![home_harness()];
-    let project = desktop.model.cache().project(PROJECT).cloned();
+    desktop.model.cache.harnesses = vec![home_harness()];
+    let project = desktop.model.cache.project(PROJECT).cloned();
     let draft = NewThread::new(project.as_ref());
     desktop.model.selection.target = ActiveTarget::Draft(Box::new(draft));
     desktop.widgets.draft.focused = true;
@@ -58,7 +58,7 @@ pub(super) fn home_project(desktop: &mut Desktop) {
 /// Triage sidebar with working, unread, failed, and child threads.
 pub(super) fn sidebar(desktop: &mut Desktop) {
     seed_workspace(desktop);
-    let open = desktop.model.cache_mut().open_thread_mut(THREAD);
+    let open = desktop.model.cache.open_thread_mut(THREAD);
     open.transcript = transcript([
         prompt("Audit error messages for missing trailing newlines."),
         response(
@@ -100,7 +100,7 @@ pub(super) fn timeline(desktop: &mut Desktop) {
         )),
         run_end(),
     ];
-    desktop.model.cache_mut().open_thread_mut(THREAD).transcript = transcript(entries);
+    desktop.model.cache.open_thread_mut(THREAD).transcript = transcript(entries);
     let turn = EntryId::from_u128(1);
     desktop
         .model
@@ -109,7 +109,7 @@ pub(super) fn timeline(desktop: &mut Desktop) {
     desktop.model.git.status = Some(git_status());
     if let Some(state) = desktop
         .model
-        .cache_mut()
+        .cache
         .open_thread_mut(THREAD)
         .state
         .as_mut()
@@ -131,13 +131,13 @@ pub(super) fn timeline_working(desktop: &mut Desktop) {
         response("1:0", "I’ll start by checking the workspace."),
     ]);
     committed.sync_acp(Some(&live));
-    let open = desktop.model.cache_mut().open_thread_mut(THREAD);
+    let open = desktop.model.cache.open_thread_mut(THREAD);
     open.transcript = committed;
     if let Some(state) = &mut open.state {
         state.status = ThreadStatus::Working;
         state.live = Some(live);
     }
-    if let Some(summary) = desktop.model.cache_mut().workspace.summary_mut(THREAD) {
+    if let Some(summary) = desktop.model.cache.workspace.summary_mut(THREAD) {
         summary.status = ThreadStatus::Working;
         summary.shelf = Shelf::Working;
     }
@@ -216,7 +216,7 @@ pub(super) fn model_picker(desktop: &mut Desktop) {
         "gpt-6-codex",
         &[("gpt-6-codex", "GPT-6 Codex"), ("gpt-6-mini", "GPT-6 mini")],
     )];
-    desktop.model.cache_mut().harnesses = vec![
+    desktop.model.cache.harnesses = vec![
         harness(
             "claude",
             "Claude Code",
@@ -228,7 +228,7 @@ pub(super) fn model_picker(desktop: &mut Desktop) {
     ];
     if let Some(state) = desktop
         .model
-        .cache_mut()
+        .cache
         .open_thread_mut(THREAD)
         .state
         .as_mut()
@@ -301,7 +301,7 @@ pub(super) fn question(desktop: &mut Desktop) {
     });
     let state = desktop
         .model
-        .cache_mut()
+        .cache
         .open_thread_mut(THREAD)
         .state
         .as_mut()

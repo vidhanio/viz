@@ -99,7 +99,7 @@ impl Desktop {
                 self.finish_mutation(Some(tx), true);
             }
             PaletteSearch::Debouncing(due) if clock >= due => {
-                let request = self.model.ticket();
+                let request = self.model.tickets.next();
                 let query = self.model.palette.query.trim().to_owned();
                 self.model.palette.search = PaletteSearch::Pending(request);
                 let sent = self.spawn_rpc(
@@ -178,7 +178,7 @@ impl Desktop {
             PaletteChoice::Project(index) => {
                 let path = self
                     .model
-                    .cache()
+                    .cache
                     .projects()
                     .nth(index)
                     .map(|project| project.path.clone());

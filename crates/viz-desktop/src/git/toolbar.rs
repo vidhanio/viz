@@ -24,7 +24,7 @@ pub fn thread(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> 
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| model.cache().project(path))
+        .and_then(|path| model.cache.project(path))
         .filter(|project| project.git)?;
     let open = model.composer.open_picker == Some(Picker::ThreadCheckout) && model.connected();
     let worktree = thread.worktree.as_ref();

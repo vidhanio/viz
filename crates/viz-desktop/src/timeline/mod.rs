@@ -876,7 +876,7 @@ fn render_version(desktop: &Desktop, theme: &Theme) -> u64 {
                 task.open_thread().hash(&mut hasher);
             }
         }
-        for thread in model.cache().threads() {
+        for thread in model.cache.threads() {
             if thread.parent == Some(selected) && thread.attention == Some(Attention::Question) {
                 thread.id.hash(&mut hasher);
             }
@@ -1120,7 +1120,7 @@ fn detached_bottom(desktop: &mut Desktop, at_bottom: bool) -> bool {
     };
     let Some(window) = desktop
         .model
-        .cache_mut()
+        .cache
         .open_thread_mut(thread)
         .history
         .as_mut()

@@ -43,7 +43,7 @@ pub fn has_timeline_status(model: &crate::state::Model) -> bool {
     }
     crate::state::requests::pending(model).next().is_none()
         && model
-            .cache()
+            .cache
             .workspace
             .children(selected, model.connection.environment.as_deref())
             .any(|thread| matches!(thread.attention, Some(Attention::Question)))
@@ -97,7 +97,7 @@ fn attention_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Optio
         return None;
     }
     let waiting: Vec<&ThreadSummary> = model
-        .cache()
+        .cache
         .workspace
         .children(selected, model.connection.environment.as_deref())
         .filter(|thread| matches!(thread.attention, Some(Attention::Question)))
@@ -214,7 +214,7 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
         return None;
     }
     let active: Vec<_> = model
-        .cache()
+        .cache
         .workspace
         .subagents(selected, model.connection.environment.as_deref())
         .into_iter()

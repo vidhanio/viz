@@ -96,7 +96,7 @@ impl SidebarOutline {
     /// quick-jump, and triage follow the order the user sees.
     #[must_use]
     pub fn with_draft(model: &Model, text: &str) -> Self {
-        let cache = model.cache();
+        let cache = &model.cache;
         let known_projects: HashSet<_> = cache
             .projects()
             .map(|project| project.path.as_str())
@@ -238,7 +238,7 @@ fn draft_preview(
     attachments: usize,
     open: bool,
 ) -> DraftPreview {
-    let cache = model.cache();
+    let cache = &model.cache;
     let project = new_thread
         .launch
         .project
@@ -293,7 +293,7 @@ fn draft_preview(
 /// and `"No project"`.
 #[must_use]
 pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
-    let cache = model.cache();
+    let cache = &model.cache;
     let known: HashSet<_> = cache
         .projects()
         .map(|project| project.path.as_str())

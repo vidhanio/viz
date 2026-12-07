@@ -76,7 +76,7 @@ impl Model {
     /// lists, under any unacknowledged local write.
     #[must_use]
     pub fn waiting_launches(&self) -> Vec<WaitingLaunch> {
-        let cache = self.cache();
+        let cache = &self.cache;
         let open = self.selection.new_thread().map(|thread| thread.id);
         let listed = cache
             .workspace

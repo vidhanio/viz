@@ -43,7 +43,7 @@ pub fn thread_preview(desktop: &Desktop, thread: &ThreadSummary, _now: i64, them
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| desktop.model.cache().project(path));
+        .and_then(|path| desktop.model.cache.project(path));
     let standing = match thread.status {
         ThreadStatus::Working => Some(("Working", theme.accent)),
         ThreadStatus::Failed => Some(("Failed", theme.danger)),

@@ -38,7 +38,7 @@ impl HomeProjectOption<'_> {
 #[must_use]
 pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
     let ranker = FuzzyRanker::new(&model.composer.home_project.query, true);
-    let cache = model.cache();
+    let cache = &model.cache;
     let mut recent_by_project = std::collections::HashMap::<&str, i64>::new();
     for thread in cache.threads() {
         if let Some(path) = thread.project.as_deref() {

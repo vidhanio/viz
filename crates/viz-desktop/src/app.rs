@@ -682,11 +682,11 @@ impl Desktop {
     /// Opens the selected draft for syncing when it is not already open.
     pub(crate) fn open_selected_draft(&mut self) {
         let id = self.model.open_draft_target().map(|(id, _)| id);
-        if self.model.cache().local.sync.open_id() == id {
+        if self.model.cache.local.sync.open_id() == id {
             return;
         }
         let current = self.open_draft_prompt();
-        let cache = self.model.cache_mut();
+        let cache = &mut self.model.cache;
         let action = if let Some(id) = id {
             cache.local.sync.open(id, &cache.workspace, &current)
         } else {
@@ -699,7 +699,7 @@ impl Desktop {
     /// Follows the workspace directory after it changed.
     pub(crate) fn follow_draft_directory(&mut self) {
         let current = self.open_draft_prompt();
-        let cache = self.model.cache_mut();
+        let cache = &mut self.model.cache;
         let action = cache.local.sync.directory(&cache.workspace, &current);
         self.draft_action(action);
     }
@@ -722,7 +722,7 @@ impl Desktop {
                             let current = desktop.open_draft_prompt();
                             let action = desktop
                                 .model
-                                .cache_mut()
+                                .cache
                                 .local
                                 .sync
                                 .loaded(id, body, &current);
@@ -750,7 +750,7 @@ impl Desktop {
         if let Some(thread) = self.model.selection.new_thread()
             && let Some(viz_client::protocol::DraftTarget::Launch(launch)) = self
                 .model
-                .cache()
+                .cache
                 .workspace
                 .draft_summary(thread.id)
                 .map(|summary| summary.target.clone())
@@ -789,7 +789,7 @@ impl Desktop {
         let current = self.open_draft_prompt();
         let action =
             self.model
-                .cache_mut()
+                .cache
                 .local
                 .sync
                 .save(&current, target, viz_client::time::now_ms());
@@ -804,7 +804,7 @@ impl Desktop {
         id: viz_client::protocol::DraftId,
         draft: Option<viz_client::protocol::Draft>,
     ) {
-        let write = self.model.cache_mut().local.sync.write(id, draft);
+        let write = self.model.cache.local.sync.write(id, draft);
         self.spawn_write_draft(write, Duration::ZERO);
     }
 
@@ -852,7 +852,7 @@ impl Desktop {
                         let current = desktop.open_draft_prompt();
                         let action = desktop
                             .model
-                            .cache_mut()
+                            .cache
                             .local
                             .sync
                             .saved(id, ticket, revision, &current);
@@ -860,7 +860,7 @@ impl Desktop {
                     }
                     Err(viz_client::Error::Closed(_)) => {}
                     Err(error) => {
-                        if desktop.model.cache_mut().local.sync.failed(id, ticket) {
+                        if desktop.model.cache.local.sync.failed(id, ticket) {
                             desktop.show_toast(
                                 tx,
                                 "Couldn’t save draft change",

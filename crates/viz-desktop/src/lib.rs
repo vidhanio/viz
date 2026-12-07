@@ -216,7 +216,7 @@ fn poll(desktop: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
         Some(500)
     } else if desktop.model.busy() {
         Some(1_000)
-    } else if desktop.model.cache().threads().next().is_some() {
+    } else if desktop.model.cache.threads().next().is_some() {
         Some(60_000)
     } else {
         None

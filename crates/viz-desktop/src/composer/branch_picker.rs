@@ -155,7 +155,7 @@ fn popover(
             };
             desktop.choose_draft_branch(name.clone(), upstream.as_deref(), tx);
         });
-    let (empty_text, loading) = match desktop.model.cache().checkouts.get(&project.path) {
+    let (empty_text, loading) = match desktop.model.cache.checkouts.get(&project.path) {
         None | Some(crate::state::AsyncSlot::Idle | crate::state::AsyncSlot::Loading(_)) => {
             ("Loading refs…", true)
         }

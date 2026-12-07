@@ -161,7 +161,7 @@ pub fn picker_scope(model: &Model) -> Option<PickerScope<'_>> {
         });
     }
     if model.selection.selected().is_none() {
-        if !model.cache().has_projects() {
+        if !model.cache.has_projects() {
             return None;
         }
         let entry = model.resolve_launch_harness(None)?;

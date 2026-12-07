@@ -175,7 +175,7 @@ pub(super) fn active_chip_parts<'a>(desktop: &'a Desktop, theme: &Theme) -> Opti
         ProjectFilter::All => None,
         ProjectFilter::NoProject => Some((ui::project_mark(None, ICON_MD, theme), "No project")),
         ProjectFilter::Project(path) => {
-            let project = desktop.model.cache().project(path);
+            let project = desktop.model.cache.project(path);
             let name = project.map_or(path.as_str(), |project| project.name.as_str());
             Some((ui::project_mark(project, ICON_MD, theme), name))
         }

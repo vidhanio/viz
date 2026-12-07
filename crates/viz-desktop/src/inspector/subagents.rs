@@ -31,7 +31,7 @@ pub(super) fn section(
     let mut active_count = 0usize;
 
     for child in model
-        .cache()
+        .cache
         .workspace
         .subagents(id, model.connection.environment.as_deref())
     {
@@ -124,7 +124,7 @@ impl SubagentRow<'_> {
                 .or_else(|| {
                     desktop
                         .model
-                        .cache()
+                        .cache
                         .project(child.project.as_deref()?)?
                         .branch
                         .as_deref()

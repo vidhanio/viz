@@ -263,11 +263,11 @@ impl Desktop {
                     "Server disconnected".into(),
                 );
             }
-            self.model.cache_mut().workspace.clear_thread_edits();
+            self.model.cache.workspace.clear_thread_edits();
             self.model.composer.model_menu.loading_levels = None;
             self.abort_draft_writes();
             self.model.connection.reset_session(SessionId(0));
-            self.model.cache_mut().cancel_pending_history();
+            self.model.cache.cancel_pending_history();
             self.model.selection.watch.close();
         }
         self.model.connection.status = status;
@@ -284,7 +284,7 @@ impl Desktop {
             return;
         }
         self.model.connection.reset_session(payload.session);
-        self.model.cache_mut().cancel_pending_history();
+        self.model.cache.cancel_pending_history();
         self.model.selection.watch.close();
         self.model.connection.live.local_host = payload.local_host;
         self.model.connection.status = Status::Connected {
@@ -292,7 +292,7 @@ impl Desktop {
         };
         self.model.set_workspace_environment(payload.environment);
         self.model.connection.environments = payload.environments;
-        let ticket = self.model.ticket();
+        let ticket = self.model.tickets.next();
         crate::model_picker::refresh_harnesses(&mut self.model, ticket, payload.harnesses);
         if self.model.selection.new_thread().is_none() {
             if let Some((request, thread)) = payload.watched {
@@ -347,7 +347,7 @@ impl Desktop {
             left.name.cmp(&right.name).then(left.path.cmp(&right.path))
         });
         self.model
-            .cache_mut()
+            .cache
             .workspace
             .apply_snapshot(rev, workspace);
         self.follow_draft_directory();
@@ -381,7 +381,7 @@ impl Desktop {
                 WorkspaceChange::ThreadUpsert { thread } => {
                     self.maybe_notify_thread_finished(&thread);
                     self.model
-                        .cache_mut()
+                        .cache
                         .workspace
                         .apply_change(WorkspaceChange::ThreadUpsert { thread });
                 }
@@ -392,15 +392,15 @@ impl Desktop {
                         fallback = ancestor_fallback(&self.model, thread);
                     }
                     self.model
-                        .cache_mut()
+                        .cache
                         .workspace
                         .apply_change(WorkspaceChange::ThreadRemoved { thread });
-                    self.model.cache_mut().forget_thread_view(thread);
+                    self.model.cache.forget_thread_view(thread);
                 }
-                other => self.model.cache_mut().workspace.apply_change(other),
+                other => self.model.cache.workspace.apply_change(other),
             }
         }
-        self.model.cache_mut().workspace.advance_rev(rev);
+        self.model.cache.workspace.advance_rev(rev);
         self.follow_draft_directory();
         if selected_removed
             && self.model.connected()
@@ -435,7 +435,7 @@ impl Desktop {
         let active = self.model.selection.selected() == Some(thread);
         let gone: Vec<_> = self
             .model
-            .cache()
+            .cache
             .open_thread(thread)
             .and_then(|open| open.state.as_ref())
             .map(|prior| {
@@ -448,7 +448,7 @@ impl Desktop {
             self.rescue_unsent_answers(&gone, tx.as_deref_mut());
         }
         self.model.requests.forget(&gone);
-        let open = self.model.cache_mut().open_thread_mut(thread);
+        let open = self.model.cache.open_thread_mut(thread);
         let deck_changed = active
             && open
                 .state
@@ -470,7 +470,7 @@ impl Desktop {
     pub(crate) fn load_request_bodies(&mut self, thread: ThreadId) {
         let Some(id) = self
             .model
-            .cache()
+            .cache
             .open_thread(thread)
             .and_then(|open| open.state.as_ref())
             .and_then(|state| {
@@ -497,7 +497,7 @@ impl Desktop {
                         Ok(body) => {
                             if let Some(request) = desktop
                                 .model
-                                .cache_mut()
+                                .cache
                                 .open_thread_existing_mut(thread)
                                 .and_then(|open| open.state.as_mut())
                                 .and_then(|state| {
@@ -557,7 +557,7 @@ impl Desktop {
     }
 
     fn apply_thread_live(&mut self, thread: ThreadId, delta: LiveDelta) {
-        let open = self.model.cache_mut().open_thread_mut(thread);
+        let open = self.model.cache.open_thread_mut(thread);
         open.transcript.apply_live_delta(delta);
         if self.model.selection.selected() == Some(thread) && self.model.timeline.far_from_bottom {
             self.model.timeline.unseen_activity = true;
@@ -573,13 +573,13 @@ impl Desktop {
         tx: Option<&mut Tx>,
     ) {
         if reset {
-            let cache = self.model.cache_mut();
+            let cache = &mut self.model.cache;
             if let Some(open) = cache.open_thread_existing_mut(thread) {
                 open.pending_history = None;
             }
             cache.retain_open_thread(thread);
         }
-        let open = self.model.cache_mut().open_thread_mut(thread);
+        let open = self.model.cache.open_thread_mut(thread);
         if reset {
             let mut transcript = Transcript::from_entries(entries.iter(), before);
             transcript.committed_full_rev = open.transcript.committed_full_rev.wrapping_add(1);
@@ -640,7 +640,7 @@ impl Desktop {
 
     fn resend_pending_drafts(&mut self) {
         self.abort_draft_writes();
-        let pending: Vec<_> = self.model.cache_mut().local.sync.reconnect().collect();
+        let pending: Vec<_> = self.model.cache.local.sync.reconnect().collect();
         for action in pending {
             if let viz_client::draft::DraftAction::Write(write) = action {
                 self.spawn_write_draft(write, std::time::Duration::ZERO);
@@ -883,7 +883,7 @@ mod tests {
 
         desktop
             .model
-            .cache_mut()
+            .cache
             .open_thread_mut(THREAD)
             .state
             .as_mut()

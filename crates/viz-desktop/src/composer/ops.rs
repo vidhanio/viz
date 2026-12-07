@@ -453,7 +453,7 @@ impl Desktop {
         } else if let Some(thread) = self.model.selection.selected() {
             if submitted.attachments.is_empty() {
                 self.model
-                    .cache_mut()
+                    .cache
                     .push_prompt_history(thread, prompt.clone());
             }
             let input = SendInput {
@@ -537,7 +537,7 @@ impl Desktop {
                         self.sync_open_draft();
                         self.model.selection.switch = PaneSwitch::Cut;
                         tx.animated();
-                        let open = self.model.cache_mut().open_thread_mut(thread);
+                        let open = self.model.cache.open_thread_mut(thread);
                         open.transcript = Transcript::default();
                         open.state = None;
                         open.loading = true;
@@ -564,7 +564,7 @@ impl Desktop {
         let Some(root) = self.model.composer.completion.root.clone() else {
             return;
         };
-        let request = self.model.ticket();
+        let request = self.model.tickets.next();
         self.model.composer.completion.request = Some(request);
         let sent = self.spawn_rpc(
             move |live| async move {
@@ -655,7 +655,7 @@ impl Desktop {
                 } else {
                     (
                         false,
-                        self.model.cache_mut().local.drafts.entry(id).or_default(),
+                        self.model.cache.local.drafts.entry(id).or_default(),
                     )
                 }
             }
@@ -665,7 +665,7 @@ impl Desktop {
             AttachmentTarget::Thread(id) => (
                 false,
                 self.model
-                    .cache_mut()
+                    .cache
                     .local
                     .drafts
                     .entry(crate::state::drafts::thread_draft(id))
@@ -746,7 +746,7 @@ fn thread_prompt_history(model: &Model, thread: ThreadId) -> Vec<Prompt> {
         })
         .collect();
     let committed = history.len();
-    if let Some(local) = model.cache().local.prompt_history.get(&thread) {
+    if let Some(local) = model.cache.local.prompt_history.get(&thread) {
         for prompt in local {
             if !history[..committed].contains(prompt) && history.last() != Some(prompt) {
                 history.push(prompt.clone());

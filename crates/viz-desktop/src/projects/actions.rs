@@ -259,7 +259,7 @@ impl Desktop {
     fn apply_picked_folder(&mut self, destination: Destination, path: String, tx: &mut Tx) {
         match destination {
             Destination::Add => {
-                if let Some(project) = self.model.cache().project(&path).cloned() {
+                if let Some(project) = self.model.cache.project(&path).cloned() {
                     if project.settings.archived {
                         self.send_project_request(
                             ProjectRequest::Save {
@@ -324,7 +324,7 @@ impl Desktop {
     }
 
     fn send_project_request(&mut self, command: ProjectRequest, tx: &mut Tx) {
-        let ticket = self.model.ticket();
+        let ticket = self.model.tickets.next();
         let pages = &mut self.model.palette.pages;
         if let Some(page) = pages.stack.last_mut() {
             let write = !matches!(
@@ -438,7 +438,7 @@ impl Desktop {
         }
         let thread = self
             .model
-            .cache()
+            .cache
             .threads()
             .find(|thread| {
                 thread.project.as_deref() == Some(project.path.as_str())

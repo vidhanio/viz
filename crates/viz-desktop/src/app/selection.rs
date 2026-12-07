@@ -194,7 +194,7 @@ impl Desktop {
         self.model.selection.target = ActiveTarget::Thread(thread);
         let mut restored = self
             .model
-            .cache_mut()
+            .cache
             .local
             .drafts
             .remove(&thread_draft(thread))
@@ -205,9 +205,9 @@ impl Desktop {
         self.replace_draft_with_pills(&text, &pills);
         self.entered_draft();
         reset_active_view(&mut self.model);
-        if self.model.cache().open_thread(thread).is_none() {
-            self.model.cache_mut().open_thread_mut(thread).loading = true;
-        } else if let Some(open) = self.model.cache_mut().open_thread_existing_mut(thread) {
+        if self.model.cache.open_thread(thread).is_none() {
+            self.model.cache.open_thread_mut(thread).loading = true;
+        } else if let Some(open) = self.model.cache.open_thread_existing_mut(thread) {
             open.media_slots.clear();
         }
     }
@@ -219,7 +219,7 @@ impl Desktop {
 
     pub(crate) fn clear_selection(&mut self) {
         self.model.selection.watch.close();
-        self.model.cache_mut().cancel_pending_history();
+        self.model.cache.cancel_pending_history();
         let had_text = !self.widgets.draft.text.is_empty();
         self.leave_draft();
         reset_active_view(&mut self.model);
@@ -260,7 +260,7 @@ impl Desktop {
         self.load_harnesses();
         let mut draft = self
             .model
-            .cache_mut()
+            .cache
             .local
             .drafts
             .remove(&id)
@@ -286,7 +286,7 @@ impl Desktop {
             self.model.selection.target = ActiveTarget::Home;
             self.clear_selection();
         }
-        self.model.cache_mut().local.drafts.remove(&id);
+        self.model.cache.local.drafts.remove(&id);
         self.write_draft(id, None);
         self.finish_mutation(Some(tx), false);
     }
@@ -303,7 +303,7 @@ impl Desktop {
         self.flush_open_draft();
         let draft = self.take_open_draft();
         if let Some((id, _)) = self.model.open_draft_target() {
-            let parked = &mut self.model.cache_mut().local.drafts;
+            let parked = &mut self.model.cache.local.drafts;
             if draft.attachments.is_empty() && draft.retry_submission.is_none() {
                 parked.remove(&id);
             } else {
@@ -311,7 +311,7 @@ impl Desktop {
             }
         }
         self.model.selection.target = ActiveTarget::default();
-        self.model.cache_mut().local.sync.close();
+        self.model.cache.local.sync.close();
     }
 
     /// Starts syncing the draft just shown in the composer.
@@ -428,7 +428,7 @@ impl Desktop {
         self.leave_draft();
         self.abort_draft_writes();
         self.model.connection.reset_session(SessionId(0));
-        self.model.cache_mut().cancel_pending_history();
+        self.model.cache.cancel_pending_history();
         self.model.connection.status = Status::Connecting;
         self.model.set_workspace_environment(environment.clone());
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
@@ -450,7 +450,7 @@ impl Desktop {
 
     /// Retries connecting to the server immediately.
     pub fn reconnect(&mut self, tx: &mut Tx) {
-        self.model.cache_mut().cancel_pending_history();
+        self.model.cache.cancel_pending_history();
         self.model.connection.status = Status::Connecting;
         self.session().reconnect();
         self.finish_mutation(Some(tx), false);
@@ -505,9 +505,9 @@ impl Desktop {
     ) -> Option<crate::state::Ticket> {
         let mut summary = self.model.summary(thread).cloned()?;
         mutate(&mut summary);
-        let ticket = self.model.ticket();
+        let ticket = self.model.tickets.next();
         self.model
-            .cache_mut()
+            .cache
             .workspace
             .hold_thread_edit(ticket, summary);
         Some(ticket)
@@ -526,7 +526,7 @@ impl Desktop {
                     if let Some(op_id) = op_id {
                         desktop
                             .model
-                            .cache_mut()
+                            .cache
                             .workspace
                             .acknowledge_thread_edit(op_id, reply.rev);
                     }
@@ -536,7 +536,7 @@ impl Desktop {
                     if let Some(op_id) = op_id {
                         desktop
                             .model
-                            .cache_mut()
+                            .cache
                             .workspace
                             .finish_thread_edit(op_id);
                     }
@@ -551,7 +551,7 @@ impl Desktop {
         );
         if !sent {
             if let Some(op_id) = op_id {
-                self.model.cache_mut().workspace.finish_thread_edit(op_id);
+                self.model.cache.workspace.finish_thread_edit(op_id);
             }
             self.show_toast(
                 tx,
@@ -635,7 +635,7 @@ impl Desktop {
         self.model.composer.home_project.highlighted = 0;
         self.widgets.home_project_query.clear();
         let project = path
-            .and_then(|path| self.model.cache().project(path))
+            .and_then(|path| self.model.cache.project(path))
             .cloned();
         if let Some(thread) = self.model.editable_launch() {
             thread.set_project(project.as_ref());
@@ -691,7 +691,7 @@ impl Desktop {
         // an explicit or configured base to start from.
         let configured_base = project_path
             .as_deref()
-            .and_then(|path| self.model.cache().project(path))
+            .and_then(|path| self.model.cache.project(path))
             .and_then(|project| project.settings.base_branch.clone());
         let branches = project_path
             .as_deref()

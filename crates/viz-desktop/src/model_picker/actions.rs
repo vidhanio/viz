@@ -56,7 +56,7 @@ pub enum PickerKey {
 /// Replaces the harness catalog with the server's list, answering `ticket`.
 pub fn refresh_harnesses(model: &mut Model, ticket: crate::state::Ticket, harnesses: Vec<Harness>) {
     model.connection.live.harnesses_listed = ticket;
-    model.cache_mut().harnesses = harnesses;
+    model.cache.harnesses = harnesses;
 }
 
 /// Replaces one harness with the server's entry from a model probe issued as
@@ -66,7 +66,7 @@ fn replace_harness(model: &mut Model, ticket: crate::state::Ticket, harness: Har
         return;
     }
     if let Some(entry) = model
-        .cache_mut()
+        .cache
         .harnesses
         .iter_mut()
         .find(|entry| entry.id == harness.id)
@@ -79,7 +79,7 @@ impl Desktop {
     /// Relists harnesses from the server so the model picker catalog stays
     /// current.
     pub(crate) fn load_harnesses(&mut self) {
-        let ticket = self.model.ticket();
+        let ticket = self.model.tickets.next();
         self.model.connection.live.harness_request = Some(ticket);
         let sent = self.spawn_rpc(
             move |live| async move { live.client.request(&ListHarnesses {}).await },
@@ -417,7 +417,7 @@ impl Desktop {
                 .chain(effort)
                 .collect();
             if !changes.is_empty() {
-                let ticket = self.model.ticket();
+                let ticket = self.model.tickets.next();
                 if switching_model {
                     self.model.composer.model_menu.loading_levels =
                         Some((ticket, row.value.clone()));
@@ -439,7 +439,7 @@ impl Desktop {
             .selection
             .new_thread()
             .and_then(|draft| draft.launch.project.as_deref())
-            .and_then(|path| self.model.cache().project(path))
+            .and_then(|path| self.model.cache.project(path))
             .cloned();
         let Some(draft) = self.model.ensure_editable_launch() else {
             return false;
@@ -455,7 +455,7 @@ impl Desktop {
             draft.launch.set(&harness.options, &option, value);
         }
         if draft.launch.unseen_levels(harness).is_some() {
-            let ticket = self.model.ticket();
+            let ticket = self.model.tickets.next();
             self.model.composer.model_menu.loading_levels = Some((ticket, row.value.clone()));
             self.spawn_harness_options(ticket, row.harness.clone(), row.value.clone());
         } else {
@@ -476,7 +476,7 @@ impl Desktop {
 
     fn apply_model_option(&mut self, option: String, value: OptionValue, tx: &mut Tx) {
         if let Some(thread) = self.model.selection.selected() {
-            let ticket = self.model.ticket();
+            let ticket = self.model.tickets.next();
             let changes = vec![OptionChange { option, value }];
             self.spawn_configure_thread(ticket, ConfigureThread { thread, changes }, tx);
         } else {

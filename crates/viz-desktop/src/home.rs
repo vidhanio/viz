@@ -49,7 +49,7 @@ pub const fn is_active(model: &Model) -> bool {
 /// picker / context strip overlays into `layer`.
 pub fn view(desktop: &Desktop, window: [f32; 2], theme: &Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
-    if model.selection.new_thread().is_none() && !model.cache().has_projects() {
+    if model.selection.new_thread().is_none() && !model.cache.has_projects() {
         return zero_projects_hero(theme);
     }
 

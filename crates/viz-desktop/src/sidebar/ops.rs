@@ -31,7 +31,7 @@ impl Desktop {
     /// current thread's project.
     pub fn sidebar_new_thread(&mut self, tx: &mut Tx) {
         let seeded = match &self.model.sidebar.project_filter {
-            ProjectFilter::Project(path) => self.model.cache().project(path).cloned(),
+            ProjectFilter::Project(path) => self.model.cache.project(path).cloned(),
             ProjectFilter::NoProject => None,
             ProjectFilter::All => self.model.project().cloned(),
         };
@@ -49,7 +49,7 @@ impl Desktop {
     ) {
         self.model.sidebar.menu = None;
         let resolved = project
-            .and_then(|path| self.model.cache().project(path))
+            .and_then(|path| self.model.cache.project(path))
             .cloned();
         let mut draft = NewThread::new(resolved.as_ref());
         if let (Some(project), Some(branch)) = (&resolved, branch)
@@ -328,7 +328,7 @@ impl Desktop {
         self.widgets.sidebar_pane.set_open(true);
         let known: std::collections::HashSet<&str> = self
             .model
-            .cache()
+            .cache
             .projects()
             .map(|project| project.path.as_str())
             .collect();
@@ -346,7 +346,7 @@ impl Desktop {
             }
             Shelf::Settled => {
                 self.model.sidebar.collapsed_shelves.remove("settled");
-                let total = self.model.cache().threads().count();
+                let total = self.model.cache.threads().count();
                 self.model.sidebar.settled_limit = self.model.sidebar.settled_limit.max(total);
             }
             Shelf::Active | Shelf::Archived => {}

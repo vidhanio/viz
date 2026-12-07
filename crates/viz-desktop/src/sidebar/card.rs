@@ -37,7 +37,7 @@ pub(super) fn thread_card(
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| model.cache().project(path));
+        .and_then(|path| model.cache.project(path));
     let renaming = model
         .sidebar
         .inline_rename

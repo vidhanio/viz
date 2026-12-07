@@ -184,7 +184,7 @@ impl Desktop {
             base,
             branch: create.then_some(name),
         };
-        let ticket = self.model.ticket();
+        let ticket = self.model.tickets.next();
         let sent = self.spawn_rpc(
             move |live| async move { live.client.request(&MoveThread { thread, worktree }).await },
             move |desktop, tx, result| {
@@ -283,9 +283,9 @@ impl Desktop {
 
     /// Loads branches and worktrees for `project` directly over `viz-client`.
     pub(crate) fn load_project_checkouts(&mut self, project: String) {
-        let ticket = self.model.ticket();
+        let ticket = self.model.tickets.next();
         self.model
-            .cache_mut()
+            .cache
             .insert_checkout(project.clone(), AsyncSlot::Loading(ticket));
         let proj = project.clone();
         let proj_done = project.clone();
@@ -332,7 +332,7 @@ impl Desktop {
                 }
                 if desktop
                     .model
-                    .cache()
+                    .cache
                     .checkouts
                     .get(&proj_done)
                     .and_then(AsyncSlot::ticket)
@@ -344,13 +344,13 @@ impl Desktop {
                     Ok(checkouts) => {
                         desktop
                             .model
-                            .cache_mut()
+                            .cache
                             .insert_checkout(proj_done, AsyncSlot::Ready(checkouts));
                     }
                     Err(error) => {
                         desktop
                             .model
-                            .cache_mut()
+                            .cache
                             .insert_checkout(proj_done, AsyncSlot::Error(error.clone()));
                         desktop.show_toast(
                             tx,
@@ -364,7 +364,7 @@ impl Desktop {
         );
         if !sent {
             self.model
-                .cache_mut()
+                .cache
                 .insert_checkout(project, AsyncSlot::Error("Offline".into()));
         }
     }
@@ -398,7 +398,7 @@ impl Desktop {
             return;
         };
         let query = self.model.git.query.clone();
-        let serial = self.model.ticket();
+        let serial = self.model.tickets.next();
         self.model.git.branch_request = Some(serial);
         let append = offset.is_some();
         let sent = self.spawn_rpc(

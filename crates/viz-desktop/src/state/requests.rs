@@ -176,7 +176,7 @@ mod tests {
                 schema: json!({"type": "object"}),
             }),
         );
-        model.cache_mut().open_thread_mut(thread).state = Some(state(vec![deferred, inline]));
+        model.cache.open_thread_mut(thread).state = Some(state(vec![deferred, inline]));
 
         assert!(question(&model).is_none());
         assert_eq!(
@@ -185,7 +185,7 @@ mod tests {
         );
 
         model
-            .cache_mut()
+            .cache
             .open_thread_mut(thread)
             .state
             .as_mut()

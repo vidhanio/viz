@@ -133,7 +133,7 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
     let mut options = match &page.view {
         View::Folders(_) => folder_options(page),
         View::Projects => model
-            .cache()
+            .cache
             .projects()
             .map(|project| {
                 OptionRow::new(
@@ -174,7 +174,7 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
             .collect(),
         View::Sessions { harness, project } => session_options(page, harness, project.as_deref()),
         View::Settings(project) => model
-            .cache()
+            .cache
             .project(project)
             .map_or_else(Vec::new, settings::options),
         View::Icon(project) => settings::icons(project),
@@ -357,7 +357,7 @@ pub fn context(desktop: &Desktop, page: &ProjectPage, count: usize, theme: &Them
             body = folders_context(body, data, page, count, theme);
         }
         (View::Settings(project) | View::Icon(project), _) => {
-            if let Some(project) = desktop.model.cache().project(project) {
+            if let Some(project) = desktop.model.cache.project(project) {
                 body = body.child(settings::preview(project, theme));
             }
         }

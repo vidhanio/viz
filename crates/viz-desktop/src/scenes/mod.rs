@@ -65,12 +65,12 @@ mod tests {
                 let selected_thread = selected_id.and_then(|thread_id| {
                     desktop
                         .model
-                        .cache()
+                        .cache
                         .workspace
                         .summary(thread_id)
                         .map(|summary| summary.title.clone())
                 });
-                let open = selected_id.and_then(|id| desktop.model.cache().open_thread(id));
+                let open = selected_id.and_then(|id| desktop.model.cache.open_thread(id));
                 let timeline_items = open.map_or(0, |thread| thread.transcript.items.len());
                 let pending_requests = open
                     .and_then(|thread| thread.state.as_ref())
