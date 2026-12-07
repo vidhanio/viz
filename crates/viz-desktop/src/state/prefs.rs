@@ -1,7 +1,7 @@
 //! Versioned, tolerant client-local preferences schema persisted to
 //! `$XDG_STATE_HOME/viz/desktop.json`.
 //!
-//! Server-shared state (pins, order, settle, snooze, unread) lives in the
+//! Server-shared state (settled, archived, unread) lives in the
 //! viz server database. This schema holds only client-local UI
 //! preferences: pane widths and open states, collapsed shelves, and favorite
 //! models.

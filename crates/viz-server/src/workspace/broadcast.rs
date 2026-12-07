@@ -144,7 +144,7 @@ pub(crate) struct Publication {
     pub(super) updates: broadcast::Sender<Change>,
     environment: String,
     names: HashMap<String, String>,
-    catalogue: harnesses::Catalogue,
+    catalog: harnesses::Catalogs,
     waits: capacity::Waits,
 }
 
@@ -152,7 +152,7 @@ impl Publication {
     pub(super) fn new(
         environment: String,
         harnesses: &BTreeMap<String, HarnessConfig>,
-        catalogue: harnesses::Catalogue,
+        catalog: harnesses::Catalogs,
         waits: capacity::Waits,
     ) -> Self {
         Self {
@@ -165,7 +165,7 @@ impl Publication {
                 .iter()
                 .filter_map(|(id, harness)| Some((id.clone(), harness.name.clone()?)))
                 .collect(),
-            catalogue,
+            catalog,
             waits,
         }
     }
@@ -269,7 +269,7 @@ impl Publication {
     ) -> Result<ThreadState, Error> {
         let checkouts = Arc::clone(&db.checkouts);
         let mut state =
-            threads::state_row(db, thread, &self.catalogue, &self.waits, &checkouts).await?;
+            threads::state_row(db, thread, &self.catalog, &self.waits, &checkouts).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         threads::project(&mut state);

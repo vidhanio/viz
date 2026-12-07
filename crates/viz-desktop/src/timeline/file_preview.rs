@@ -7,7 +7,6 @@ use rune_kit::{IconButtonVariant, ScrollBar, ScrollBarStyle};
 
 use crate::{
     app::Desktop,
-    attachments::compact_bytes,
     motion,
     state::{SessionId, Ticket, relative_path, split_path},
     theme::{
@@ -404,7 +403,7 @@ fn header(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> El {
         FilePreviewBody::Loading | FilePreviewBody::Error(_) => None,
     } {
         bar = bar.child(
-            text(compact_bytes(size))
+            text(viz_transcript::present::format_bytes(size))
                 .font(theme.mono_micro)
                 .color(theme.faint),
         );
@@ -626,7 +625,7 @@ fn loading_body(theme: &Theme) -> El {
 }
 
 fn binary_body(path: &str, mime: &str, size: u64, theme: &Theme) -> El {
-    let size_text = compact_bytes(size);
+    let size_text = viz_transcript::present::format_bytes(size);
     col()
         .key("file-preview-binary")
         .w_full()

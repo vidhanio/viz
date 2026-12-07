@@ -850,9 +850,8 @@ async fn page_around(
 }
 
 fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
-    // A row can already carry `full` and a projection written by an older
-    // build. Re-project unconditionally so the stored preview still obeys the
-    // current wire budget.
+    // Re-project unconditionally so the stored preview obeys the current wire
+    // budget.
     preview(entry, stored_bytes)
 }
 
@@ -960,9 +959,8 @@ fn fits(value: &impl Serialize, budget: usize) -> bool {
 /// user-visible content was shortened. Returns the projected JSON byte length,
 /// which never exceeds [`limits::ENTRY_WIRE_BUDGET`].
 ///
-/// An entry read back from the database may already carry `full` and a
-/// projection written by an older build. The projection is still re-applied,
-/// so a stale stored preview cannot bypass the wire budget.
+/// Re-applies the wire projection to a stored entry so its serialized size
+/// always stays within the wire budget.
 pub(in crate::workspace) fn preview(entry: &mut Entry, stored_bytes: u64) -> usize {
     let previous_full = entry.full;
     // Reserve the wrapper and the `full` marker before shrinking the body, so

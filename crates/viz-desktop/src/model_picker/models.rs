@@ -1,6 +1,6 @@
 //! The picker's `316pt` model column: a `33pt` search header aligned with the
 //! options header's hairline, then a scrolling list of `32pt` model rows with
-//! sub-provider headings, "Show more" folds, favourite stars, `1..9` jump
+//! sub-provider headings, "Show more" folds, favorite stars, `1..9` jump
 //! hints, status banners and empty states.
 
 use rune::{Align, El, TextEdit, col, icon, row, text};

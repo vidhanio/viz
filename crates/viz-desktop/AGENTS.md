@@ -2,7 +2,7 @@
 
 Follow the root `AGENTS.md` first.
 
-- **Crates.** `viz-desktop` is one crate: the design system (`theme`, `motion`, `keymap`, shared `ui` widgets, `icons/`, `themes/`) and the app on top of it. The `state` module holds the screen state (`Model`, selection, composer, pickers, sidebar) as plain data with pure derivations; widget controllers and anything holding Rune types live in `State`/`ShellWidgets`. A rule the TUI would need too goes in `viz-client`, not `state`.
+- **Crates.** `viz-desktop` is one crate: the design system (`theme`, `motion`, `keymap`, shared `ui` widgets, `icons/`, `themes/`) and the app on top of it. The `state` module holds the screen state (`Model`, selection, composer, pickers, sidebar) as plain data with pure derivations; widget controllers and anything holding Rune types live in `Desktop`/`ShellWidgets`. A rule the TUI would need too goes in `viz-client`, not `state`.
 - **Architecture.** `Desktop` owns the client replica (`state`), Rune widget controllers (`widgets`), and direct action methods calling `viz_client::SessionHandle`, `Desktop::spawn_rpc`, `Desktop::spawn_rpc_toast`, and `Desktop::spawn_blocking`, followed by `Desktop::finish_mutation`.
 - **UI conventions** cover layout, flat surfaces, tokens, and motion. They live in the `//!` docs of `src/lib.rs` and `src/theme`, `src/motion`, and `src/ui`.
 - **Rune and `rune-kit` components.** Build UI from `rune_kit` primitives (`Button`, `IconButton`, `TextInput`, `Switch`, `Popover`, `Dialog`, `Menu`, `HoverCard`, `ProgressCircle`, `Toast`, `scrim`/`scrim_tx`) and shared `src/ui/` helpers (`ui::list_row`, `ui::combobox_shell`, `ui::disclosure`, `ui::file_icon`, `ui::language_icon`). Pass `&'static Theme` down from `view`.

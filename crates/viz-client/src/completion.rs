@@ -174,7 +174,7 @@ pub enum ThreadMentionKind {
     Thread {
         /// Thread identifier.
         id: ThreadId,
-        /// Triage shelf (`Working`, `Inbox`, `Snoozed`, `Settled`).
+        /// Triage shelf (`Working`, `Active`, `Settled`, `Archived`).
         shelf: Shelf,
         /// Live execution status.
         status: ThreadStatus,

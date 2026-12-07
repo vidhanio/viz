@@ -183,7 +183,7 @@ fn shelf_count(key: impl Into<String>, count: usize, theme: &Theme) -> El {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared collapsible shelf header builder for Snoozed and Settled"
+    reason = "collapsible shelf header builder for Settled"
 )]
 fn collapsible_shelf_header(
     header_key: &'static str,

@@ -1290,13 +1290,13 @@ pub(in crate::workspace) async fn thread_row(
 pub(in crate::workspace) async fn state_row(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    catalogue: &super::harnesses::Catalogue,
+    catalogs: &super::harnesses::Catalogs,
     waits: &super::capacity::Waits,
     checkouts: &git::Checkouts,
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
-    let projected = super::sessions::projected_options(&record.harness, &session, catalogue);
+    let projected = super::sessions::projected_options(&record.harness, &session, catalogs);
     let status = runs::read_status(db, thread, record.setup_failed()).await?;
     let requests = requests::pending_requests(db, thread).await?;
     let setup_failure = record.setup_failure()?;
@@ -1456,7 +1456,7 @@ pub(crate) enum Title {
 pub(crate) struct Metadata {
     pub(crate) title: Title,
     /// Where the thread is filed. Filing a thread does not move it: its
-    /// directory changes only through a move (see [`super::placement`]).
+    /// directory changes only through a move (see [`super::git`]).
     pub(crate) project: Option<String>,
 }
 
@@ -1708,7 +1708,7 @@ pub(crate) fn observed(current: String, user_title: bool, reported: Option<&str>
         .unwrap_or(current)
 }
 
-/// After a launch without a title, use the first usable queued input.
+/// After a launch without a title, use the first usable pending input.
 #[must_use]
 pub(crate) fn enqueue(current: String, prompt: &str) -> String {
     if current.is_empty() {
@@ -1794,8 +1794,7 @@ impl<'a> Labels<'a> {
 
 /// Upper bound for one projected request body.
 const REQUEST_BYTES: usize = limits::ENTRY_WIRE_BUDGET;
-/// Room for pending requests in a thread-state notification, matching the
-/// budget the unbounded implementation used.
+/// Room for pending requests in a thread-state notification.
 const STATE_REQUESTS_BYTES: usize = 768 * limits::KIB;
 /// Applies the thread-state projection in place.
 pub(in crate::workspace) fn project(state: &mut ThreadState) {

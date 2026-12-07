@@ -125,7 +125,7 @@ pub struct Transcript {
     /// Number of items at the start of [`Self::items`] produced by
     /// [`Self::leading_raw`].
     pub(crate) leading_item_count: usize,
-    /// Leading-turn state machine replacing separate boundary booleans.
+    /// Leading-turn boundary state machine.
     pub(crate) leading_prefix: LeadingPrefix,
     /// Latest `ToolUpdate` per target tool entry that is not loaded yet,
     /// as `(update entry, record, full bytes)`.

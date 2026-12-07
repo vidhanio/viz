@@ -416,7 +416,7 @@ impl Workspace {
                     tx,
                     thread,
                     Configuration { id, changes },
-                    &ws.catalogue,
+                    &ws.catalog,
                 )
                 .await?;
                 let active = runs::active_run_from(tx, thread).await?.is_some();

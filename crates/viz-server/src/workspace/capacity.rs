@@ -320,8 +320,8 @@ impl Workspace {
     }
 
     /// Takes a thread out of its line before its next run can start. Called
-    /// after a commit stopped or removed the last runnable input, so a stop or
-    /// queue removal cannot leave a thread waiting for work it no longer has.
+    /// after a commit stopped the last runnable input, so a stop cannot leave
+    /// a thread waiting for work it no longer has.
     pub(crate) fn withdraw(&self, thread: ThreadId) {
         drop(self.supervisor.send(SupervisorMsg::Withdraw(thread)));
     }

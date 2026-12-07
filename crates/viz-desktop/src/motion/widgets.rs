@@ -11,7 +11,7 @@ use crate::theme::{S6, Theme};
 ///
 /// Every sibling inside a `fold_container` must carry an explicit `.key(...)`
 /// so inserting or removing a conditional fold body does not shift positional
-/// identity and ghost neighbouring siblings.
+/// identity and ghost neighboring siblings.
 #[must_use]
 pub fn fold_container(target: El) -> El {
     target.growth(GrowthSpec::default())

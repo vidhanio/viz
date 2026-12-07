@@ -1311,8 +1311,8 @@ async fn establish(
     })
 }
 
-/// Requests one bounded thread baseline and hydrates its request and queue
-/// pages. Older history stays behind `page.before` for on-demand paging.
+/// Requests one bounded thread baseline and hydrates its pending request pages.
+/// Older history stays behind `page.before` for on-demand paging.
 async fn watch_thread_baseline(
     client: &Client,
     request: WatchRequest,

@@ -821,9 +821,8 @@ impl Transcript {
         self.entry_revision(id) == Some(rev) && self.apply_loaded_entry(id, data)
     }
 
-    /// Hydrates a trimmed stored entry in place after
-    /// `ContentRequest::GetEntry` resolves its complete payload over the
-    /// content plane.
+    /// Hydrates a trimmed stored entry in place after `ReadEntry` resolves its
+    /// complete payload over the content plane.
     ///
     /// Only an item that still names `id` as its partial entry is replaced.
     /// [`Self::entry_indices`] maps every entry merged into an item (each

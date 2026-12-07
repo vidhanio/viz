@@ -27,14 +27,14 @@ pub const SNAP_PAIR: SpringPair = SpringPair::new(SNAP, QUICK);
 /// Asymmetric enter/exit pair for the toolbar thread title so outgoing ink
 /// clears first.
 pub const TITLE_PAIR: SpringPair = SpringPair::new(SNAP, INSTANT);
-/// Asymmetric enter/exit pair for transcript switches, Tasks Dock, banners, and
+/// Asymmetric enter/exit pair for transcript switches, banners, and
 /// toasts.
 pub const SETTLE_PAIR: SpringPair = SpringPair::new(SETTLE, Spring::new(0.18, 0.0));
 
 /// Short upward emergence distance for tucked `@`/`$`/`/` completion menus
 /// (points).
 pub const TRAVEL_DRAWER: f32 = 6.0;
-/// Compact vertical travel for toasts, Tasks Dock, composer banners, dialogs,
+/// Compact vertical travel for toasts, composer banners, dialogs,
 /// and rows (points).
 pub const TRAVEL_SMALL: f32 = 12.0;
 /// Toolbar title travel distance inside its `TOOLBAR_HEIGHT` clip (points).

@@ -70,27 +70,6 @@ pub fn button(desktop: &Desktop, theme: &Theme) -> El {
         .key("attach")
 }
 
-/// Formats byte sizes compactly (`512 B`, `14 KB`, `1.4 MB`, `2.1 GB`) without
-/// overflowing on large counts.
-#[must_use]
-pub fn compact_bytes(bytes: u64) -> String {
-    const KIB: u128 = 1024;
-    const MIB: u128 = KIB * KIB;
-    const GIB: u128 = MIB * KIB;
-    let n = u128::from(bytes);
-    if n < KIB {
-        format!("{n} B")
-    } else if n < MIB {
-        format!("{} KB", (n + KIB / 2) / KIB)
-    } else if n < GIB {
-        let tenths = (n * 10 + MIB / 2) / MIB;
-        format!("{}.{} MB", tenths / 10, tenths % 10)
-    } else {
-        let tenths = (n * 10 + GIB / 2) / GIB;
-        format!("{}.{} GB", tenths / 10, tenths % 10)
-    }
-}
-
 /// Image handles follow the active draft. Rune deduplicates and releases
 /// decoded content as the handles are acquired and dropped.
 #[derive(Default)]

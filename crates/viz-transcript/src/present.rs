@@ -518,7 +518,7 @@ impl AgentStanding {
     ) -> Self {
         use viz_protocol::RunStatus;
         // The durable status, whatever the link: a task finished on a peer
-        // that is now down is still done, and a running one stays cancellable.
+        // that is now down is still done, and a running one stays cancelable.
         match task.status {
             RunStatus::Queued => Self::Queued,
             RunStatus::Running if child.is_some_and(Self::has_question) => Self::Question,
@@ -567,6 +567,32 @@ impl AgentStanding {
 
     const fn has_question(thread: &viz_protocol::ThreadSummary) -> bool {
         thread.awaiting_question
+    }
+}
+
+/// Status-line heading for subagents waiting on a question (`"Subagent
+/// waiting"` or `"2 subagents waiting"`).
+#[must_use]
+pub fn subagent_waiting_heading(count: usize) -> String {
+    if count == 1 {
+        "Subagent waiting".to_owned()
+    } else {
+        format!("{count} subagents waiting")
+    }
+}
+
+/// Status-line heading for active subagents (`"Subagent queued"`,
+/// `"Subagent running"`, or `"2 subagents running"`).
+#[must_use]
+pub fn subagent_active_heading(count: usize, single: AgentStanding) -> String {
+    if count == 1 {
+        if single == AgentStanding::Queued {
+            "Subagent queued".to_owned()
+        } else {
+            "Subagent running".to_owned()
+        }
+    } else {
+        format!("{count} subagents running")
     }
 }
 
@@ -865,12 +891,14 @@ pub fn format_worked_label(duration_ms: Option<i64>, steps: usize, state: Worked
     }
 }
 
-/// Formats a byte count such as `"2.4 MB"` or `"42 KB"`.
+/// Formats a byte count such as `"2.4 MB"`, `"42 KB"`, or `"1.2 GB"`.
 #[must_use]
 pub fn format_bytes(size: u64) -> String {
     #[expect(clippy::cast_precision_loss, reason = "display only")]
     let value = size as f64;
-    if size >= 1_000_000 {
+    if size >= 1_000_000_000 {
+        format!("{:.1} GB", value / 1_000_000_000.0)
+    } else if size >= 1_000_000 {
         format!("{:.1} MB", value / 1_000_000.0)
     } else if size >= 1_000 {
         format!("{:.0} KB", value / 1_000.0)
@@ -893,6 +921,17 @@ pub fn format_tokens(count: u64) -> String {
     }
 }
 
+/// Canonical short heading for a compaction status, shared by desktop and TUI.
+#[must_use]
+pub const fn compaction_heading(status: CompactionStatus) -> &'static str {
+    match status {
+        CompactionStatus::InProgress => "Compacting context…",
+        CompactionStatus::Completed => "Compacted context",
+        CompactionStatus::Failed => "Compaction failed",
+        CompactionStatus::Cancelled => "Compaction cancelled",
+    }
+}
+
 /// Formats a compaction status banner consistently across clients.
 #[must_use]
 pub fn format_compaction_label(
@@ -901,21 +940,21 @@ pub fn format_compaction_label(
     tokens_after: Option<u64>,
     error: Option<&str>,
 ) -> String {
+    let heading = compaction_heading(status);
     match status {
-        CompactionStatus::InProgress => "Compacting context…".to_owned(),
+        CompactionStatus::InProgress | CompactionStatus::Cancelled => heading.to_owned(),
         CompactionStatus::Completed => match (tokens_before, tokens_after) {
             (Some(before), Some(after)) => format!(
-                "Compacted context ({} → {})",
+                "{heading} ({} → {})",
                 format_tokens(before),
                 format_tokens(after)
             ),
-            _ => "Compacted context".to_owned(),
+            _ => heading.to_owned(),
         },
         CompactionStatus::Failed => match error {
-            Some(err) if !err.is_empty() => format!("Compaction failed: {err}"),
-            _ => "Compaction failed".to_owned(),
+            Some(err) if !err.is_empty() => format!("{heading}: {err}"),
+            _ => heading.to_owned(),
         },
-        CompactionStatus::Cancelled => "Compaction cancelled".to_owned(),
     }
 }
 

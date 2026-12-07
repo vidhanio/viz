@@ -1,5 +1,5 @@
 //! The model picker's list: rows for the open rail tab, cross-harness search
-//! results grouped by harness, or starred favourites, with sub-provider
+//! results grouped by harness, or starred favorites, with sub-provider
 //! headings and "Show more" folds for long groups.
 
 use std::borrow::Cow;
@@ -20,7 +20,7 @@ const FOLD_SHOWN: usize = 6;
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "selected, favourite, and disabled are independent row states"
+    reason = "selected, favorite, and disabled are independent row states"
 )]
 pub struct ModelRow<'a> {
     /// Which model.

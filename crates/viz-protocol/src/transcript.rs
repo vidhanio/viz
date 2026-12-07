@@ -32,7 +32,7 @@ pub enum Body {
     Media(Box<Media>),
     Tool(Box<ToolCall>),
     Plan(Plan),
-    /// The harness summarised the conversation to free its context.
+    /// The harness summarized the conversation to free its context.
     Compaction(Compaction),
 }
 

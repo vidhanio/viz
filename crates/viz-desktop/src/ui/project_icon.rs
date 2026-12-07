@@ -1,4 +1,4 @@
-//! Deterministic project colour hashing and squircle monograms.
+//! Deterministic project color hashing and squircle monograms.
 
 use rune::{Color, El, TextStyle, icon, row, text};
 use viz_protocol::Project;
@@ -14,7 +14,7 @@ fn project_color_index(name: &str) -> usize {
     }) % 9
 }
 
-/// A project's accent colour, derived from its name.
+/// A project's accent color, derived from its name.
 fn project_color(name: &str, theme: &Theme) -> Color {
     theme.project_palette[project_color_index(name)]
 }
@@ -39,7 +39,7 @@ fn project_initials(name: &str) -> String {
     }
 }
 
-/// Renders a flat `size × size` squircle monogram (`25%` radius, `14%` colour
+/// Renders a flat `size × size` squircle monogram (`25%` radius, `14%` color
 /// tint and contrast-verified lowercase sans-serif initials).
 fn project_monogram(name: &str, size: f32, theme: &Theme) -> El {
     let color = project_color(name, theme);

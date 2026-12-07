@@ -106,8 +106,7 @@ pub struct Entry {
     /// Revision of this row, incremented when a tool record is replaced.
     pub rev: u64,
     /// Full stored JSON byte size when this entry was trimmed for wire
-    /// projection; retrieve the complete stored row via
-    /// `ContentRequest::GetEntry`.
+    /// projection; retrieve the complete stored row via `ReadEntry`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full: Option<u64>,
     #[serde(flatten)]
@@ -270,8 +269,8 @@ pub struct RunEnd {
     pub stop_reason: Option<StopReason>,
     /// The human-readable failure detail, when the run failed.
     pub error: Option<String>,
-    /// The classified failure, when the run failed. Older end entries and
-    /// synthetic failures may have `error` without it.
+    /// The classified failure, when the run failed (synthetic failures may
+    /// carry `error` without it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<RunFailure>,
     pub answer: Option<String>,

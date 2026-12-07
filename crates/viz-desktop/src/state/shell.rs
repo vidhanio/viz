@@ -563,8 +563,7 @@ pub struct SidebarState {
     pub filter_query: String,
     /// Highlighted row index inside the project filter combobox.
     pub filter_active: usize,
-    /// Shelf keys collapsed in the triage list (`working`, `snoozed`,
-    /// `settled`).
+    /// Shelf keys collapsed in the triage list (e.g. `settled`).
     pub collapsed_shelves: BTreeSet<String>,
     /// Maximum number of settled threads currently shown in the Settled shelf.
     pub settled_limit: usize,

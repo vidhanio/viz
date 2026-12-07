@@ -13,7 +13,7 @@ use viz_protocol::{
 };
 
 use super::{
-    harnesses::Catalogue,
+    harnesses::Catalogs,
     requests,
     sessions::persist_snapshot,
     threads::{self, StoredThread},
@@ -227,7 +227,7 @@ pub(super) async fn enqueue_user_input(
     let queued: Prompt = super::from_json(&row.prompt)?;
     let merged = queued.joined(prompt).ok_or_else(|| {
         Error::invalid(
-            "this input would change the queued prompt's references; send it after the queued prompt starts",
+            "this input would change the pending prompt's references; send it after the pending prompt starts",
         )
     })?;
     super::blobs::validate_prompt(db, &merged).await?;
@@ -712,7 +712,7 @@ pub(super) struct SettlementBatch<'a> {
     pub(super) publications: &'a [Publication],
     pub(super) snapshot: Option<SessionSnapshot>,
     /// What pending configuration in the snapshot projects against.
-    pub(super) catalogue: &'a Catalogue,
+    pub(super) catalog: &'a Catalogs,
     /// The settlement implied by the harness response and the shell signals.
     pub(super) natural: Settlement,
     /// The end entry staged from `natural`.
@@ -733,7 +733,7 @@ pub(super) async fn settle_turn(
     batch: SettlementBatch<'_>,
 ) -> Result<bool, Error> {
     let relist = match batch.snapshot {
-        Some(snapshot) => persist_snapshot(db, thread, snapshot, None, batch.catalogue).await?,
+        Some(snapshot) => persist_snapshot(db, thread, snapshot, None, batch.catalog).await?,
         None => false,
     };
     for publication in batch.publications {

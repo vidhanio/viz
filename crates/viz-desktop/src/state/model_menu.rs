@@ -58,13 +58,13 @@ pub struct ModelRef {
 }
 
 impl ModelRef {
-    /// Key stored in `favoriteModels`: `harness:value`.
+    /// Key stored in `favorite_models`: `harness:value`.
     #[must_use]
     pub fn favorite_key(&self) -> String {
         format!("{}:{}", self.harness, self.value)
     }
 
-    /// Parses a `favoriteModels` entry.
+    /// Parses a `favorite_models` entry.
     #[must_use]
     pub fn from_favorite(key: &str) -> Option<Self> {
         let (harness, value) = key.split_once(':')?;

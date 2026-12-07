@@ -23,7 +23,7 @@ use crate::{
 const CODE_HEADER_HEIGHT: f32 = 30.0;
 
 /// Renders an assistant Markdown prose block directly on the canvas (no
-/// bubble), with T3's borderless horizontal-rule tables and framed code-block
+/// bubble), with borderless horizontal-rule tables and framed code-block
 /// headers.
 pub fn prose(
     desktop: &Desktop,
@@ -208,7 +208,7 @@ fn build_meta_parts(desktop: &Desktop, turn: &ProjectedTurn, cost: Option<String
     parts
 }
 
-/// T3-calibrated Markdown styling: borderless horizontal-rule tables, crisp
+/// Markdown styling: borderless horizontal-rule tables, crisp
 /// inline code chips, and clean code bodies ready for `code_frame`.
 fn assistant_markdown_style(theme: &Theme) -> MarkdownStyle {
     let table_font = TextStyle {

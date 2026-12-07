@@ -132,7 +132,7 @@ pub struct Outline {
 
 impl Outline {
     /// Parses `text`; `masked_ranges` are pills or mentions. Invalid ranges
-    /// are ignored, as the previous implementation did.
+    /// are ignored.
     #[must_use]
     pub fn parse(text: &str, masked_ranges: &[Range<usize>]) -> Self {
         let mut out = Self::default();

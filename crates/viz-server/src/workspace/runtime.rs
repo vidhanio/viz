@@ -29,12 +29,12 @@ use crate::{
 
 impl Workspace {
     /// Saves output the harness sent on its own as a turn of its own, before
-    /// queued input is claimed. It runs through the same loop as a prompt
-    /// ([`Session::follow`]); queued input steers it, ending it once no tools
-    /// are open. Content racing the next prompt is folded into that prompt's
-    /// transcript, with patches still applied to the original tool entries.
-    /// The harness acts on its own, so the turn occupies its checkout only
-    /// when the worktree is not being removed.
+    /// pending input is claimed. It runs through the same loop as a prompt
+    /// ([`Session::follow`]); pending steering input steers it, ending it once
+    /// no tools are open. Content racing the next prompt is folded into that
+    /// prompt's transcript, with patches still applied to the original tool
+    /// entries. The harness acts on its own, so the turn occupies its checkout
+    /// only when the worktree is not being removed.
     pub(super) async fn continue_idle(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -174,7 +174,7 @@ impl Workspace {
                             session: &session,
                             publications: &publications,
                             snapshot,
-                            catalogue: &ws.catalogue,
+                            catalog: &ws.catalog,
                             natural: settlement,
                             natural_end: &natural_end,
                             watched,
@@ -199,7 +199,7 @@ impl Workspace {
     }
 
     /// Fallback when [`Self::finish`] fails: a run left `running` would make
-    /// every later `claim` on the thread violate the `runs_active` index.
+    /// every later `claim` on the thread violate `runs_one_running_per_thread`.
     /// Settles it as orphaned, with its end entry, lifecycle, and follow-ups,
     /// like any other run; only if that fails too is it marked failed with a
     /// bare update.
@@ -337,7 +337,7 @@ impl Workspace {
                 let persisted = !prepared.is_empty() || snapshot.is_some();
                 let relist = match snapshot {
                     Some(snapshot) => {
-                        persist_snapshot(tx, thread, snapshot, None, &ws.catalogue).await?
+                        persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?
                     }
                     None => false,
                 };
@@ -578,7 +578,7 @@ mod tests {
             publications: Vec<transcript::Publication>,
             natural: Settlement,
         ) -> Result<(), Error> {
-            let catalogue = self.ws.catalogue.clone();
+            let catalog = self.ws.catalog.clone();
             self.ws
                 .db
                 .write(async move |tx| {
@@ -591,7 +591,7 @@ mod tests {
                             session: "session",
                             publications: &publications,
                             snapshot: None,
-                            catalogue: &catalogue,
+                            catalog: &catalog,
                             natural,
                             natural_end: &natural_end,
                             watched: false,

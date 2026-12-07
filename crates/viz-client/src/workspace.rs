@@ -3,7 +3,7 @@
 //!
 //! The replica folds full snapshots and incremental changes. Only thread
 //! summaries carry optimistic overrides: an edit stays visible until both its
-//! own acknowledgement and the workspace revision that includes it arrive.
+//! own acknowledgment and the workspace revision that includes it arrive.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -37,7 +37,7 @@ pub struct WorkspaceReplica {
 struct PendingEdit {
     ticket: Ticket,
     value: ThreadSummary,
-    /// Workspace revision that the edit's own acknowledgement reported, when
+    /// Workspace revision that the edit's own acknowledgment reported, when
     /// it has arrived.
     acknowledged: Option<u64>,
 }

@@ -438,7 +438,3 @@ fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
         })
         .collect()
 }
-
-pub fn tokens(count: u64) -> String {
-    present::format_tokens(count)
-}

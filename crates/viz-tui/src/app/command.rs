@@ -326,8 +326,8 @@ fn describe_state(app: &App) -> Vec<(&'static str, String)> {
                 "context",
                 format!(
                     "{} of {}",
-                    render::tokens(usage.used),
-                    render::tokens(usage.size)
+                    viz_transcript::present::format_tokens(usage.used),
+                    viz_transcript::present::format_tokens(usage.size)
                 ),
             ));
         }

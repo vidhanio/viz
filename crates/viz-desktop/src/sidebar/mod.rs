@@ -1,5 +1,5 @@
 //! Unified thread-triage sidebar: titlebar chrome, search & utility bar,
-//! project filter combobox, triage shelves (Drafts, Working, Active, Snoozed,
+//! project filter combobox, triage shelves (Drafts, Working, Active,
 //! Settled), hover preview cards, context menus, and environments footer.
 
 mod actions;

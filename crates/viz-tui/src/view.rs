@@ -13,7 +13,6 @@ use super::{
     editor::Trigger,
     markdown,
     picker::truncate,
-    render,
     terminal::{RenderedRow, encode_rows},
     theme, wrap,
 };
@@ -110,14 +109,10 @@ fn status(app: &App, width: u16) -> Vec<Line<'static>> {
         ])
     } else if app.working() && app.request().is_none() {
         let label = app.transcript.running_tool().unwrap_or("Working");
-        let elapsed = app
-            .run_started
-            .map_or(0, |at| Instant::now().duration_since(at).as_secs());
-        let elapsed = if elapsed >= 60 {
-            format!("{}m {}s", elapsed / 60, elapsed % 60)
-        } else {
-            format!("{elapsed}s")
-        };
+        let elapsed_ms = app.run_started.map_or(0, |at| {
+            i64::try_from(Instant::now().duration_since(at).as_millis()).unwrap_or(i64::MAX)
+        });
+        let elapsed = present::format_duration(elapsed_ms);
         let hint = format!(" · {elapsed} · esc to interrupt");
         let room = usize::from(width).saturating_sub(hint.width() + 2);
         Line::from(vec![
@@ -169,15 +164,10 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if !waiting.is_empty() {
         let hint = " · /agents";
-        let (prefix, detail) = if waiting.len() == 1 {
-            ("◆ ", format!("{} · has a question", waiting[0].title))
-        } else {
-            let titles: Vec<&str> = waiting.iter().map(|agent| agent.title.as_str()).collect();
-            (
-                "◆ ",
-                format!("{} subagents waiting: {}", waiting.len(), titles.join(", ")),
-            )
-        };
+        let heading = present::subagent_waiting_heading(waiting.len());
+        let titles: Vec<&str> = waiting.iter().map(|agent| agent.title.as_str()).collect();
+        let detail = format!("{heading}: {}", titles.join(", "));
+        let prefix = "◆ ";
         let room = usize::from(width).saturating_sub(prefix.width() + hint.width());
         lines.push(Line::from(vec![
             Span::styled(prefix, theme::warning()),
@@ -194,17 +184,9 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
         } else {
             " · /agents"
         };
-        let label = if running.len() == 1 {
-            let verb = if running[0].standing == Standing::Queued {
-                "Subagent queued"
-            } else {
-                "Subagent"
-            };
-            format!("{verb}: {}", running[0].title)
-        } else {
-            let titles: Vec<&str> = running.iter().map(|agent| agent.title.as_str()).collect();
-            format!("{} subagents: {}", running.len(), titles.join(", "))
-        };
+        let heading = present::subagent_active_heading(running.len(), running[0].standing);
+        let titles: Vec<&str> = running.iter().map(|agent| agent.title.as_str()).collect();
+        let label = format!("{heading}: {}", titles.join(", "));
         let room = usize::from(width).saturating_sub(prefix.width() + hint.width());
         lines.push(Line::from(vec![
             Span::styled(prefix, theme::accent()),
@@ -626,7 +608,7 @@ fn footer_right(app: &App) -> Vec<Span<'static>> {
             _ => theme::error(),
         };
         right.push(Span::styled(
-            format!("{percent}% of {}", render::tokens(usage.size)),
+            format!("{percent}% of {}", present::format_tokens(usage.size)),
             style,
         ));
     }

@@ -420,7 +420,7 @@ fn full_output_status(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> Optio
     Some(
         rune_kit::Button::new(format!(
             "View full output ({})",
-            crate::attachments::compact_bytes(full)
+            viz_transcript::present::format_bytes(full)
         ))
         .variant(rune_kit::ButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())

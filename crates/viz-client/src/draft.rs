@@ -158,7 +158,7 @@ pub struct DraftData {
     pub text: String,
     /// Atomic inline chips and their stable reference identities.
     pub pills: Vec<DraftPill>,
-    /// Prepared attachments queued for the next send.
+    /// Prepared attachments pending for the next send.
     pub attachments: Vec<DraftAttachment>,
 }
 

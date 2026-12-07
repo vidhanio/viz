@@ -1,9 +1,9 @@
 //! Design tokens and base16 theme derivation for `viz-desktop`.
 //!
-//! Every colour role derives deterministically from the configured base16
+//! Every color role derives deterministically from the configured base16
 //! scheme (`base00`–`base0F`) with Oklab contrast floors and strictly flat
 //! surfaces framed by crisp `1px` hairlines — never drop shadows, blur, or
-//! glow. Views consume spacing, radii, typography, and colours through this
+//! glow. Views consume spacing, radii, typography, and colors through this
 //! module and [`crate::ui`].
 
 mod palette;
@@ -95,7 +95,7 @@ pub struct Theme {
     pub border_control: Color,
     /// Emphasized `1px` border for hovered outline controls and active inputs.
     pub border_strong: Color,
-    /// Muted border colour for dashed empty slots.
+    /// Muted border color for dashed empty slots.
     pub border_dashed: Color,
     /// Primary body and UI copy (`>= 5.5:1` contrast).
     pub text: Color,
@@ -138,7 +138,7 @@ pub struct Theme {
     pub on_danger: Color,
     /// Positive statuses, open PRs, and `+N` diff stats (`base0B`).
     pub success: Color,
-    /// Pending approvals, favourites star, and warnings (`base0A`).
+    /// Favorite model star and warnings (`base0A`).
     pub warning: Color,
     /// Added diff line background wash.
     pub added: Color,
@@ -148,7 +148,7 @@ pub struct Theme {
     pub removed: Color,
     /// Removed diff inline word-change wash.
     pub removed_word: Color,
-    /// Nine scheme-harmonized, contrast-verified colours for project monograms.
+    /// Nine scheme-harmonized, contrast-verified colors for project monograms.
     pub project_palette: [Color; 9],
     /// Syntax highlighting palette for fenced code blocks and diffs.
     pub syntax: SyntaxTheme,

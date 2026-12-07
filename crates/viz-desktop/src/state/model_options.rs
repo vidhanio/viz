@@ -61,7 +61,7 @@ impl<'a> ExtraOption<'a> {
 /// The options column for the previewed model.
 #[derive(Debug, Clone)]
 pub struct EffortColumn<'a> {
-    /// Name of the model being configured (`decisions.md` #9).
+    /// Name of the model being configured.
     pub model_label: Option<&'a str>,
     /// The model the levels belong to.
     pub model: Option<ModelRef>,

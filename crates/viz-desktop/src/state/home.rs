@@ -32,9 +32,8 @@ impl HomeProjectOption<'_> {
 
 /// Derives searchable options for the Home hero Project Picker.
 ///
-/// Pinned projects come first, then remaining projects ordered by most recent
-/// thread activity and name, plus `"No project"` when switching away from a
-/// project or matching the query.
+/// Registered projects ordered by most recent thread activity and name, plus
+/// `"No project"` when switching away from a project or matching the query.
 #[must_use]
 pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
     let ranker = FuzzyRanker::new(&model.composer.home_project.query, true);

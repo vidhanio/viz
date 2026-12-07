@@ -1671,7 +1671,7 @@ const BATCH: Duration = Duration::from_millis(75);
 /// A cancelled prompt must settle before the session can be reused.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// How often the cancellation is re-delivered while that grace runs. ACP
-/// cancel is a notification with no acknowledgement, so one write can be lost
+/// cancel is a notification with no acknowledgment, so one write can be lost
 /// or ignored before the harness ends.
 const CANCEL_RETRY: Duration = Duration::from_millis(250);
 /// An idle turn with no open tools ends after this long without updates.
@@ -1924,10 +1924,10 @@ mod tests {
         );
     }
 
-    /// Queued input ends an idle turn only once its tools close, where a
-    /// prompt turn would cancel the harness instead.
+    /// Pending steering input ends an idle turn only once its tools close,
+    /// where a prompt turn would cancel the harness instead.
     #[test]
-    fn queued_input_yields_after_tools_close() {
+    fn pending_input_yields_after_tools_close() {
         let now = Instant::now();
         let mut idle = Turn::idle(now, false);
         assert_eq!(idle.advance(Signal::Steer, now), Action::Publish);
@@ -1944,7 +1944,7 @@ mod tests {
     }
 
     /// A cancellation is re-delivered until the grace expires, because ACP's
-    /// cancel is a notification with no acknowledgement.
+    /// cancel is a notification with no acknowledgment.
     #[test]
     fn cancellation_is_redelivered_before_the_grace_expires() {
         let now = Instant::now();

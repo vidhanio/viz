@@ -1,6 +1,5 @@
-//! Compact bottom-of-chat status lines mirroring T3 Code's `ThreadNow` and
-//! `ThreadStatusLine` family: subagent attention, running delegated tasks,
-//! connection status, and settled / archived lifecycle controls.
+//! Compact bottom-of-chat status lines: subagent attention, running delegated
+//! tasks, connection status, and settled / archived lifecycle controls.
 
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::ButtonVariant;
@@ -100,11 +99,7 @@ fn attention_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Optio
         .filter(|thread| matches!(thread.attention(), Some(Attention::Question)))
         .collect();
     let first = *waiting.first()?;
-    let title = if waiting.len() == 1 {
-        "Subagent waiting".to_owned()
-    } else {
-        format!("{} subagents waiting", waiting.len())
-    };
+    let title = viz_transcript::present::subagent_waiting_heading(waiting.len());
     let description = waiting
         .iter()
         .map(|child| child.title.as_str())
@@ -194,15 +189,12 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
         })
         .collect();
     let (first, status) = *active.first()?;
-    let title = if active.len() == 1 {
-        if status == RunStatus::Running {
-            "Subagent running".to_owned()
-        } else {
-            "Subagent queued".to_owned()
-        }
+    let standing = if status == RunStatus::Queued {
+        viz_transcript::present::AgentStanding::Queued
     } else {
-        format!("{} subagents running", active.len())
+        viz_transcript::present::AgentStanding::Working
     };
+    let title = viz_transcript::present::subagent_active_heading(active.len(), standing);
     let description = active
         .iter()
         .map(|(child, _)| child.title)
@@ -302,7 +294,7 @@ fn lifecycle_line(desktop: &Desktop, summary: &ThreadSummary, theme: &Theme) -> 
                 None,
                 vec![triage_action(
                     "unsettle-thread",
-                    "Un-settle",
+                    "Reopen",
                     thread,
                     TriageAction::Reopen,
                     disabled,

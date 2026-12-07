@@ -86,13 +86,11 @@ pub fn compaction_divider(desktop: &Desktop, notice: &CompactionRow, theme: &The
 
 fn compaction_content(notice: &CompactionRow, theme: &Theme) -> (El, &'static str) {
     let failed = notice.status == CompactionStatus::Failed;
-    let (glyph, label, color) = match notice.status {
-        CompactionStatus::InProgress => (&ui::MINIMIZE2, "Compacting context…", theme.muted),
-        CompactionStatus::Completed => (&ui::MINIMIZE2, "Context compacted", theme.muted),
-        CompactionStatus::Failed => (&ui::CIRCLE_ALERT, "Context compaction failed", theme.danger),
-        CompactionStatus::Cancelled => {
-            (&ui::CIRCLE_STOP, "Context compaction stopped", theme.muted)
-        }
+    let label = viz_transcript::present::compaction_heading(notice.status);
+    let (glyph, color) = match notice.status {
+        CompactionStatus::InProgress | CompactionStatus::Completed => (&ui::MINIMIZE2, theme.muted),
+        CompactionStatus::Failed => (&ui::CIRCLE_ALERT, theme.danger),
+        CompactionStatus::Cancelled => (&ui::CIRCLE_STOP, theme.muted),
     };
     let mut inner = row()
         .gap(S6)
@@ -106,7 +104,7 @@ fn compaction_content(notice: &CompactionRow, theme: &Theme) -> (El, &'static st
     {
         inner = inner
             .child(
-                text(format_compact_tokens(before))
+                text(viz_transcript::present::format_tokens(before))
                     .font(theme.small)
                     .color(theme.muted),
             )
@@ -116,9 +114,12 @@ fn compaction_content(notice: &CompactionRow, theme: &Theme) -> (El, &'static st
                     .a11y_hidden(),
             )
             .child(
-                text(format!("{} tokens", format_compact_tokens(after)))
-                    .font(theme.small)
-                    .color(theme.muted),
+                text(format!(
+                    "{} tokens",
+                    viz_transcript::present::format_tokens(after)
+                ))
+                .font(theme.small)
+                .color(theme.muted),
             );
     }
     if failed
@@ -178,28 +179,6 @@ fn compaction_pill(
             .child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
     pill
-}
-
-fn format_compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        let tenths = (tokens + 50_000) / 100_000;
-        if tenths.is_multiple_of(10) {
-            format!("{}m", tenths / 10)
-        } else {
-            format!("{}.{}m", tenths / 10, tenths % 10)
-        }
-    } else if tokens >= 10_000 {
-        format!("{}k", (tokens + 500) / 1_000)
-    } else if tokens >= 1_000 {
-        let tenths = (tokens + 50) / 100;
-        if tenths.is_multiple_of(10) {
-            format!("{}k", tenths / 10)
-        } else {
-            format!("{}.{}k", tenths / 10, tenths % 10)
-        }
-    } else {
-        tokens.to_string()
-    }
 }
 
 /// Hairline-flanked divider for a non-default ACP stop reason (`max_tokens`,

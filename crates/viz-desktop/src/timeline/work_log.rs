@@ -401,7 +401,7 @@ fn tool_lead(
     }
 
     // A live tool's target, range, and stats arrive as it runs; keys keep
-    // each piece from taking over a neighbour's identity as they appear.
+    // each piece from taking over a neighbor's identity as they appear.
     if let Some(target_text) = &pres.target {
         let mut target_el = text(target_text.clone())
             .key("target")

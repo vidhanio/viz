@@ -103,7 +103,7 @@ pub(crate) struct Workspace {
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
     supervisor: tokio::sync::mpsc::UnboundedSender<SupervisorMsg>,
-    catalogue: harnesses::Catalogue,
+    catalog: harnesses::Catalogs,
     /// Which quota group each waiting thread waits in.
     waits: capacity::Waits,
     /// Paths transiently held across filesystem work.
@@ -207,14 +207,14 @@ impl Workspace {
             .await
             .unwrap_or_else(|_| config.cwd.clone());
         let path = state.database().to_owned();
-        let (catalogue, catalogue_owner) = harnesses::Catalogue::new(config.harnesses.keys());
+        let (catalog, catalog_owner) = harnesses::Catalogs::new(config.harnesses.keys());
         let (reservations, reservation_owner) = reservations::Reservations::new();
         tokio::spawn(reservation_owner);
         let (mut capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
         let broadcast = Arc::new(broadcast::Publication::new(
             config.environment.clone(),
             &config.harnesses,
-            catalogue.clone(),
+            catalog.clone(),
             waits.clone(),
         ));
         let writer_journal = Arc::clone(&broadcast);
@@ -263,7 +263,7 @@ impl Workspace {
             default_harness: config.default_harness.clone(),
             harnesses: config.harnesses.clone(),
             supervisor,
-            catalogue,
+            catalog,
             waits,
             reservations,
             checks,
@@ -296,9 +296,9 @@ impl Workspace {
             workspace.wake(record.id);
         }
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, capacity);
-        let catalogue = Arc::clone(&workspace).catalogue(catalogue_owner, check_inbox);
+        let catalog = Arc::clone(&workspace).catalog(catalog_owner, check_inbox);
         let supervisor = async move {
-            tokio::join!(supervisor, catalogue);
+            tokio::join!(supervisor, catalog);
         };
         Ok((workspace, supervisor))
     }
@@ -371,13 +371,13 @@ impl Workspace {
 
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
         let views = Arc::clone(&self.db);
-        let catalogue = self.catalogue.clone();
+        let catalog = self.catalog.clone();
         let waits = self.waits.clone();
         self.db
             .write(async move |tx| {
                 let checkouts = Arc::clone(&tx.checkouts);
                 let mut state =
-                    threads::state_row(tx, thread, &catalogue, &waits, &checkouts).await?;
+                    threads::state_row(tx, thread, &catalog, &waits, &checkouts).await?;
                 state.live = views.live().snapshot(thread);
                 threads::project(&mut state);
                 Ok(state)

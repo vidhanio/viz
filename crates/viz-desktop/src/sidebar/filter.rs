@@ -1,7 +1,7 @@
 //! Project Filter Combobox anchored below the sidebar filter button.
 //!
-//! Lists `"All projects"`, pinned projects first (sorted alphabetically),
-//! remaining registered projects, and `"No project"`, with search filtering,
+//! Lists `"All projects"`, registered projects sorted alphabetically,
+//! and `"No project"`, with search filtering,
 //! thread counts, project monograms/icons, and keyboard navigation.
 
 use std::rc::Rc;

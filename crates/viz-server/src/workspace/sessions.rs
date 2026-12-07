@@ -20,7 +20,7 @@ use viz_protocol::{
 
 use super::{
     Workspace,
-    harnesses::Catalogue,
+    harnesses::Catalogs,
     runs,
     threads::{
         self, Binding, Checkout, Configuration, Handoff, NewThread, SavedSession, StoredThread,
@@ -283,7 +283,7 @@ impl Workspace {
             return Err(Error::unavailable("ACP configuration cancelled"));
         }
         if let Some((harness, snapshot)) = &snapshot {
-            self.catalogue.learn(harness, snapshot).await?;
+            self.catalog.learn(harness, snapshot).await?;
         }
         let (desired, result) = match outcome {
             Ok(desired) => (Some(desired), Ok(())),
@@ -297,14 +297,14 @@ impl Workspace {
                 saved
                     .configurations
                     .retain(|batch| batch.id != configuration.id);
-                let catalogue = &ws.catalogue;
+                let catalog = &ws.catalog;
                 let relist = if let Some((_, snapshot)) = snapshot {
                     if let Some(desired) = &desired {
                         saved.adopt(desired);
                     }
-                    save_snapshot(tx, &record, saved, snapshot, catalogue).await?
+                    save_snapshot(tx, &record, saved, snapshot, catalog).await?
                 } else {
-                    save_configuration_queue(tx, &record, &saved, catalogue).await?
+                    save_configuration_queue(tx, &record, &saved, catalog).await?
                 };
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
@@ -321,13 +321,13 @@ impl Workspace {
         desired: &Desired,
     ) -> Result<(), Error> {
         let snapshot = session.snapshot().await;
-        self.catalogue.learn(harness, &snapshot).await?;
+        self.catalog.learn(harness, &snapshot).await?;
         let desired = desired.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 let relist =
-                    persist_snapshot(tx, thread, snapshot, Some(&desired), &ws.catalogue).await?;
+                    persist_snapshot(tx, thread, snapshot, Some(&desired), &ws.catalog).await?;
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
             })
@@ -366,7 +366,7 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                let relist = persist_snapshot(tx, thread, snapshot, None, &ws.catalogue).await?;
+                let relist = persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?;
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
             })
@@ -439,11 +439,11 @@ pub(super) async fn stage_configuration(
     db: &mut SqliteConnection,
     thread: ThreadId,
     batch: Configuration,
-    catalogue: &Catalogue,
+    catalogs: &Catalogs,
 ) -> Result<bool, Error> {
     let record = StoredThread::require(db, thread).await?;
     let mut session = record.saved_session();
-    let catalog = catalogue.catalog(&record.harness);
+    let catalog = catalogs.catalog(&record.harness);
     let mut options = session.options.clone();
     for pending in &session.configurations {
         for change in &pending.changes {
@@ -487,12 +487,12 @@ fn project_option(
 pub(super) fn projected_options(
     harness: &str,
     session: &SavedSession,
-    catalogue: &Catalogue,
+    catalogs: &Catalogs,
 ) -> Option<Vec<ConfigOption>> {
     if session.configurations.is_empty() {
         return None;
     }
-    let catalog = catalogue.catalog(harness);
+    let catalog = catalogs.catalog(harness);
     let mut options = session.options.clone();
     for batch in &session.configurations {
         for change in &batch.changes {
@@ -506,9 +506,9 @@ async fn save_configuration_queue(
     db: &mut SqliteConnection,
     record: &StoredThread,
     session: &SavedSession,
-    catalogue: &Catalogue,
+    catalogs: &Catalogs,
 ) -> Result<bool, Error> {
-    let projected = projected_options(&record.harness, session, catalogue);
+    let projected = projected_options(&record.harness, session, catalogs);
     let labels = Labels::from_options(projected.as_deref().unwrap_or(&session.options));
     write_configuration_queue(db, record, session, labels).await
 }
@@ -556,7 +556,7 @@ pub(super) async fn persist_snapshot(
     thread: ThreadId,
     snapshot: SessionSnapshot,
     desired: Option<&Desired>,
-    catalogue: &Catalogue,
+    catalogs: &Catalogs,
 ) -> Result<bool, Error> {
     let Some(record) = StoredThread::find(db, thread).await? else {
         return Ok(false);
@@ -565,7 +565,7 @@ pub(super) async fn persist_snapshot(
     if let Some(desired) = desired {
         session.adopt(desired);
     }
-    save_snapshot(db, &record, session, snapshot, catalogue).await
+    save_snapshot(db, &record, session, snapshot, catalogs).await
 }
 
 async fn save_snapshot(
@@ -573,7 +573,7 @@ async fn save_snapshot(
     record: &StoredThread,
     mut session: SavedSession,
     snapshot: SessionSnapshot,
-    catalogue: &Catalogue,
+    catalogs: &Catalogs,
 ) -> Result<bool, Error> {
     let title = observed(
         record.title.clone(),
@@ -590,7 +590,7 @@ async fn save_snapshot(
     if snapshot.title.is_some() {
         session.title = snapshot.title;
     }
-    let projected = projected_options(&record.harness, &session, catalogue);
+    let projected = projected_options(&record.harness, &session, catalogs);
     let Labels { model, thinking } =
         Labels::from_options(projected.as_deref().unwrap_or(&session.options));
     let relist = title != record.title

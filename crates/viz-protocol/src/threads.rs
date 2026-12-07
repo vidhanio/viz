@@ -365,8 +365,8 @@ pub struct ThreadState {
     /// The ACP runner's last context usage report, if any.
     pub usage: Option<ContextUsage>,
     /// Questions awaiting an answer, oldest first. Bodies are bounded; a
-    /// request with `partial` set reads its body through `request.body` when
-    /// the form is opened.
+    /// [`crate::RequestBodyView::Deferred`] request reads its body through
+    /// `request.body` when the form is opened.
     pub requests: Vec<crate::RunRequest>,
     /// Cursor for the last request in this page; `None` when complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]

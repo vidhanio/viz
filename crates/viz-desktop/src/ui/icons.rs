@@ -35,7 +35,6 @@ lucide! {
     CORNER_UP_RIGHT = CornerUpRight;
     /// Fast mode.
     ZAP = Zap;
-    /// Flame project icon.
     /// Delegated work or workflow graph.
     AGENT = Workflow;
     /// Thinking / reasoning indicator.
@@ -52,7 +51,6 @@ lucide! {
     FOLDER = Folder;
     /// Open directory.
     FOLDER_OPEN = FolderOpen;
-    /// Code project icon option.
     /// Git repository project icon option.
     FOLDER_GIT2 = FolderGit2;
     /// Directory tree view.
@@ -139,10 +137,9 @@ lucide! {
     ROTATE_CCW = RotateCcw;
     /// Compact / minimize view.
     MINIMIZE2 = Minimize2;
-    /// Project icon shield option.
     /// Skill / model highlight sparkles.
     SPARKLES = Sparkles;
-    /// Favourite model star.
+    /// Favorite model star.
     STAR = Star;
     /// Subagent / assistant bot.
     BOT = Bot;
@@ -160,7 +157,6 @@ lucide! {
     CIRCLE_DASHED = CircleDashed;
     /// Link / reference.
     LINK = Link;
-    /// Stacked layers / worktrees.
     /// Appearance / display monitor.
     MONITOR = Monitor;
     /// Model / compute processor.
@@ -175,7 +171,7 @@ lucide! {
     HARNESS = SquareTerminal;
 }
 
-/// Filled favourite star: Lucide's `Star` outline filled with `currentColor`.
+/// Filled favorite star: Lucide's `Star` outline filled with `currentColor`.
 pub static STAR_FILLED: Icon = Icon {
     name: "viz-star-filled",
     view: 24.0,
@@ -183,7 +179,7 @@ pub static STAR_FILLED: Icon = Icon {
 };
 
 /// Declares a harness's monochrome brand mark from `icons/`, drawn in its
-/// element's colour (`currentColor`) at `view` units square.
+/// element's color (`currentColor`) at `view` units square.
 macro_rules! mark {
     ($($(#[$doc:meta])* $name:ident = $file:literal, $view:literal;)*) => {$(
         $(#[$doc])*

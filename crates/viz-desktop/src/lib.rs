@@ -4,7 +4,7 @@
 //! renders a scene headless.
 //!
 //! Architecture: `Desktop` holds client replica + transient UI state
-//! (`model/`) and Rune widget controllers, talking directly to
+//! (`state/`) and Rune widget controllers, talking directly to
 //! [`viz_client::SessionHandle`] and [`viz_client::Client`].
 //!
 //! UI rules:

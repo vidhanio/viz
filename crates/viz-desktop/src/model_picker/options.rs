@@ -1,8 +1,8 @@
 //! The picker's `192pt` options column and its side submenu.
 //!
 //! The `33pt` header reads "Reasoning" (or "Options") and names the model the
-//! column configures: always the previewed model, never a stale one
-//! (`decisions.md` #9). Below sit `32pt` effort radio rows, then a hairline and
+//! column configures: always the previewed model, never a stale one.
+//! Below sit `32pt` effort radio rows, then a hairline and
 //! the harness's extra ACP options: switches toggle in place, selects open a
 //! non-modal side submenu that `ArrowLeft`/`Escape` close on their own.
 

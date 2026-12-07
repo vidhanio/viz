@@ -132,8 +132,7 @@ pub fn scrim() -> Transition {
     fade(SNAP_PAIR)
 }
 
-/// Tucked surface rising from behind the composer (approval,
-/// question, queue).
+/// Tucked surface rising from behind the composer (open question).
 #[must_use]
 pub fn tucked_deck() -> Transition {
     Transition::offset(0.0, TRAVEL_SMALL)

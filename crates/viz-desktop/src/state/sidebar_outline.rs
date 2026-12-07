@@ -277,8 +277,7 @@ fn draft_preview(
 }
 
 /// Derives searchable options for the Project Filter Combobox: `"All
-/// projects"`, pinned projects alphabetically, other projects alphabetically,
-/// and `"No project"`.
+/// projects"`, registered projects alphabetically, and `"No project"`.
 #[must_use]
 pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
     let cache = &model.cache;
