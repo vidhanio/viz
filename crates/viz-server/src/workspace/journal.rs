@@ -5,16 +5,16 @@ use std::{
     sync::Arc,
 };
 
-use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
+use sqlx::SqliteConnection;
 use tokio::sync::{Notify, broadcast};
 use viz_protocol::{
     DraftSummary, JournalCursor, JournalEpoch, ThreadChange, ThreadId, ThreadState, ThreadSummary,
     WorkspaceChange, limits,
 };
 
-use super::{Change, delegations, drafts, store};
+use super::{Change, StoredId, delegations, drafts, store};
 use crate::{config::HarnessConfig, error::Error};
 
 const MAX_ROWS: u64 = 8192;
@@ -66,53 +66,67 @@ impl Journal {
         }
     }
 
-    pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-        db.execute("DELETE FROM change_links", [])?;
+    pub(super) async fn initialize(db: &mut SqliteConnection) -> Result<(), Error> {
+        sqlx::query("DELETE FROM change_links").execute(db).await?;
         Ok(())
     }
 
     pub(super) fn publish(&self, records: Vec<Arc<Record>>) {
         if let Some(last) = records.last().map(|last| last.seq) {
             for record in records {
-                let _ = self.updates.send(Change::Committed(record));
+                self.announce(Change::Committed(record));
             }
-            let _ = self.updates.send(Change::Watermark(last));
+            self.announce(Change::Watermark(last));
         }
     }
 
-    pub(crate) fn cursor(&self, db: &Connection) -> rusqlite::Result<JournalCursor> {
+    /// Broadcasts a change; having no subscribers is an ordinary state.
+    fn announce(&self, change: Change) {
+        if self.updates.send(change).is_err() {
+            tracing::trace!("no change subscriber");
+        }
+    }
+
+    pub(crate) async fn cursor(&self, db: &mut SqliteConnection) -> Result<JournalCursor, Error> {
         Ok(JournalCursor {
             epoch: self.epoch,
-            seq: head(db)?,
+            seq: head(db).await?,
         })
     }
 
     /// Returns a bounded page ending at a cursor for the same WAL snapshot.
     /// Unrelated rows advance the cursor without contributing to the page.
-    pub(crate) fn replay(
+    pub(crate) async fn replay(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         since: JournalCursor,
         thread: Option<ThreadId>,
     ) -> Result<Option<(JournalCursor, Vec<Payload>, bool)>, Error> {
-        let mut cursor = self.cursor(db)?;
-        let earliest: Option<i64> =
-            db.query_row("SELECT min(seq) FROM changes", [], |row| row.get(0))?;
+        let mut cursor = self.cursor(db).await?;
+        let earliest: Option<i64> = sqlx::query_scalar("SELECT min(seq) FROM changes")
+            .fetch_one(&mut *db)
+            .await?;
         if since.epoch != cursor.epoch
             || since.seq > cursor.seq
             || since.seq < earliest.map_or(cursor.seq, |seq| (seq - 1).cast_unsigned())
         {
             return Ok(None);
         }
-        let mut stmt = db.prepare_cached(
-            "SELECT seq, payload, bytes FROM changes WHERE seq > ?1 AND thread IS ?2 ORDER BY seq",
-        )?;
-        let mut rows = stmt.query(params![since.seq.cast_signed(), thread])?;
+        let __sqlx_arg56_0 = since.seq.cast_signed();
+        let __sqlx_arg56_1 = thread.map(StoredId::stored);
+        let rows = sqlx::query!(
+            "SELECT seq, payload, bytes FROM changes
+             WHERE seq > ?1 AND thread IS ?2 ORDER BY seq",
+            __sqlx_arg56_0,
+            __sqlx_arg56_1,
+        )
+        .fetch_all(&mut *db)
+        .await?;
         let mut used = 0;
         let mut last = since.seq;
         let mut changes = Vec::new();
-        while let Some(row) = rows.next()? {
-            let bytes = usize::try_from(row.get::<_, i64>(2)?).map_err(Error::corrupt)?;
+        for row in rows {
+            let bytes = usize::try_from(row.bytes).map_err(Error::corrupt)?;
             // A single record that cannot fit in one page must not be admitted
             // ahead of the budget: the transport would reject the frame. The
             // caller resets to a fresh baseline instead, which is bounded by
@@ -124,29 +138,39 @@ impl Journal {
                 cursor.seq = last;
                 return Ok(Some((cursor, changes, true)));
             }
-            last = row.get::<_, i64>(0)?.cast_unsigned();
+            last = row.seq.unwrap_or(0).cast_unsigned();
             used += bytes + 1;
-            let json = row.get_ref(1)?.as_str().map_err(Error::corrupt)?;
             changes.push(if thread.is_some() {
-                Payload::Thread(store::from_json(json)?)
+                Payload::Thread(store::from_json(&row.payload)?)
             } else {
-                Payload::Directory(store::from_json(json)?)
+                Payload::Directory(store::from_json(&row.payload)?)
             });
         }
         Ok(Some((cursor, changes, false)))
     }
 
-    pub(super) fn record(&self, db: &Connection) -> Result<Vec<Arc<Record>>, Error> {
-        let mut keys = db.prepare_cached("SELECT kind, key FROM change_keys ORDER BY kind, key")?;
-        let mut rows = keys.query([])?;
+    pub(super) async fn record(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<Vec<Arc<Record>>, Error> {
+        let keys = sqlx::query!(
+            "SELECT kind, CAST(key AS BLOB) AS key FROM change_keys ORDER BY kind, key"
+        )
+        .fetch_all(&mut *db)
+        .await?;
         let mut records = Vec::new();
-        let mut total: i64 = db.query_row(
+        let mut total: i64 = sqlx::query_scalar(
             "SELECT coalesce((SELECT total_bytes FROM changes ORDER BY seq DESC LIMIT 1), 0)",
-            [],
-            |row| row.get(0),
-        )?;
-        while let Some(row) = rows.next()? {
-            for (thread, payload) in self.project_key(db, row)?.into_iter().flatten() {
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        for key in keys {
+            for (thread, payload) in self
+                .project_key(db, &key.kind, &key.key)
+                .await?
+                .into_iter()
+                .flatten()
+            {
                 let (change, binding) = match payload {
                     Payload::Directory(change) => {
                         (to_raw_value(&change)?, BindingChange::Unchanged)
@@ -164,11 +188,16 @@ impl Journal {
                 };
                 let bytes = i64::try_from(change.get().len()).map_err(Error::corrupt)?;
                 total += bytes;
-                let seq = db.query_row(
+                let __sqlx_arg57_0 = thread.map(StoredId::stored);
+                let __sqlx_arg57_1 = change.get();
+                let __sqlx_arg57_2 = bytes;
+                let __sqlx_arg57_3 = total;
+                let seq = sqlx::query_scalar!(
                     "INSERT INTO changes (thread, payload, bytes, total_bytes) VALUES (?1, ?2, ?3, ?4)
-                     RETURNING seq",
-                    params![thread, change.get(), bytes, total], |row| row.get::<_, i64>(0).map(i64::cast_unsigned),
-                )?;
+                     RETURNING seq", __sqlx_arg57_0, __sqlx_arg57_1, __sqlx_arg57_2, __sqlx_arg57_3,)
+                .fetch_one(&mut *db)
+                .await?
+                .cast_unsigned();
                 records.push(Arc::new(Record {
                     seq,
                     thread,
@@ -177,42 +206,46 @@ impl Journal {
                 }));
             }
         }
-        drop(rows);
         if let Some(last) = records.last() {
-            Self::prune(db, last.seq, total)?;
+            Self::prune(db, last.seq, total).await?;
         }
-        db.execute("DELETE FROM change_keys", [])?;
+        sqlx::query("DELETE FROM change_keys")
+            .execute(&mut *db)
+            .await?;
         Ok(records)
     }
 
     /// Prunes aged rows by count and bytes. Byte pruning removes through the
     /// first row whose cumulative size reaches the cutoff, so the rows left
     /// behind always sum to less than [`MAX_BYTES`].
-    fn prune(db: &Connection, last: u64, total: i64) -> rusqlite::Result<()> {
+    async fn prune(db: &mut SqliteConnection, last: u64, total: i64) -> Result<(), Error> {
         let cutoff = if total > MAX_BYTES {
             total - MAX_BYTES
         } else {
             i64::MAX
         };
-        db.execute(
+        sqlx::query(
             "DELETE FROM changes WHERE seq <= max(?1, coalesce(
                 (SELECT min(seq) FROM changes WHERE total_bytes >= ?2), 0))",
-            params![last.saturating_sub(MAX_ROWS).cast_signed(), cutoff],
-        )?;
+        )
+        .bind(last.saturating_sub(MAX_ROWS).cast_signed())
+        .bind(cutoff)
+        .execute(db)
+        .await?;
         Ok(())
     }
 
-    fn project_key(
+    async fn project_key(
         &self,
-        db: &Connection,
-        row: &rusqlite::Row<'_>,
+        db: &mut SqliteConnection,
+        kind: &str,
+        key: &[u8],
     ) -> Result<[Option<Scoped>; 2], Error> {
-        let kind = row.get_ref(0)?.as_str().map_err(Error::corrupt)?;
         let mut thread_change = None;
         let directory = match kind {
             "project" => {
-                let path: String = row.get(1)?;
-                Some(store::StoredProject::find(db, &path)?.map_or(
+                let path = String::from_utf8(key.to_vec()).map_err(Error::corrupt)?;
+                Some(store::StoredProject::find(db, &path).await?.map_or(
                     WorkspaceChange::ProjectRemoved { project: path },
                     |project| WorkspaceChange::ProjectUpsert {
                         project: Box::new(super::project_wire::preview(project.into_project())),
@@ -220,16 +253,16 @@ impl Journal {
                 ))
             }
             "thread" => {
-                let thread = row.get(1)?;
+                let thread = ThreadId::from_stored(key)?;
                 thread_change = Some((
                     Some(thread),
-                    Payload::Thread(match Self::state(db, thread) {
+                    Payload::Thread(match Self::state(db, thread).await {
                         Ok(state) => ThreadChange::State(Box::new(state)),
                         Err(Error::NoThread(_)) => ThreadChange::Reset,
                         Err(error) => return Err(error),
                     }),
                 ));
-                Some(store::thread_row(db, thread)?.map_or(
+                Some(store::thread_row(db, thread).await?.map_or(
                     WorkspaceChange::ThreadRemoved { thread },
                     |record| WorkspaceChange::ThreadUpsert {
                         thread: Box::new(self.summary(record)),
@@ -237,17 +270,20 @@ impl Journal {
                 ))
             }
             "entry" => {
-                thread_change = store::changed_entry(db, row.get(1)?)?.map(|(thread, entry)| {
-                    (
-                        Some(thread),
-                        Payload::Thread(ThreadChange::Upsert(vec![entry])),
-                    )
-                });
+                let entry = viz_protocol::EntryId::from_stored(key)?;
+                thread_change = store::changed_entry(db, entry)
+                    .await?
+                    .map(|(thread, entry)| {
+                        (
+                            Some(thread),
+                            Payload::Thread(ThreadChange::Upsert(vec![entry])),
+                        )
+                    });
                 None
             }
             "draft" => {
-                let draft = row.get(1)?;
-                Some(drafts::summary(db, draft)?.map_or(
+                let draft = viz_protocol::DraftId::from_stored(key)?;
+                Some(drafts::summary(db, draft).await?.map_or(
                     WorkspaceChange::DraftRemoved { draft },
                     |draft| WorkspaceChange::DraftSummaryUpsert {
                         draft: Box::new(draft),
@@ -255,10 +291,10 @@ impl Journal {
                 ))
             }
             "child" => {
-                let thread = row.get(1)?;
-                Some(match delegations::read_child(db, thread)? {
+                let thread = ThreadId::from_stored(key)?;
+                Some(match delegations::read_child(db, thread).await? {
                     Some(task) => WorkspaceChange::ChildUpsert {
-                        child: Box::new(self.child(db, &task)?),
+                        child: Box::new(self.child(db, &task).await?),
                     },
                     None => WorkspaceChange::ChildRemoved { thread },
                 })
@@ -278,25 +314,29 @@ impl Journal {
         record.summary
     }
 
-    pub(super) fn state(db: &Connection, thread: ThreadId) -> Result<ThreadState, Error> {
-        let mut state = store::state_row(db, thread)?;
+    pub(super) async fn state(
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<ThreadState, Error> {
+        let mut state = store::state_row(db, thread).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         super::state_wire::project(&mut state);
         Ok(state)
     }
 
-    fn child(
+    async fn child(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         task: &super::DelegatedRun,
     ) -> Result<viz_protocol::ChildThread, Error> {
         let reachable = task.environment == self.environment
-            || db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM change_links WHERE environment = ?1)",
-                [&task.environment],
-                |row| row.get(0),
-            )?;
+            || sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM change_links WHERE environment = ?1) != 0",
+            )
+            .bind(&task.environment)
+            .fetch_one(&mut *db)
+            .await?;
         let mut child = task.wire(reachable);
         for text in [&mut child.result, &mut child.error].into_iter().flatten() {
             text.truncate(text.floor_char_boundary(16 * limits::KIB));
@@ -304,49 +344,52 @@ impl Journal {
         Ok(child)
     }
 
-    pub(super) fn directory(&self, db: &Connection) -> Result<Vec<WorkspaceChange>, Error> {
+    pub(super) async fn directory(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<Vec<WorkspaceChange>, Error> {
         let projects =
-            store::project_rows(db)?
+            store::project_rows(db)
+                .await?
                 .into_iter()
                 .map(|row| WorkspaceChange::ProjectUpsert {
                     project: Box::new(super::project_wire::preview(row)),
                 });
-        let threads = store::thread_rows(db, None, None)?.into_iter().map(|row| {
-            WorkspaceChange::ThreadUpsert {
-                thread: Box::new(self.summary(row)),
-            }
-        });
-        let children = delegations::all_children(db)?
+        let threads = store::thread_rows(db, None, None)
+            .await?
             .into_iter()
-            .map(|task| {
-                self.child(db, &task)
-                    .map(|child| WorkspaceChange::ChildUpsert {
-                        child: Box::new(child),
-                    })
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let drafts = drafts::summaries(db)?
+            .map(|row| WorkspaceChange::ThreadUpsert {
+                thread: Box::new(self.summary(row)),
+            });
+        let tasks = delegations::all_children(db).await?;
+        let mut children = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            let child = self.child(db, task).await?;
+            children.push(WorkspaceChange::ChildUpsert {
+                child: Box::new(child),
+            });
+        }
+        let mut changes = Vec::new();
+        changes.extend(projects);
+        changes.extend(threads);
+        changes.extend(children);
+        let drafts = drafts::summaries(db)
+            .await?
             .into_iter()
             .map(|draft: DraftSummary| WorkspaceChange::DraftSummaryUpsert {
                 draft: Box::new(draft),
             });
-        Ok(projects
-            .chain(threads)
-            .chain(children)
-            .chain(drafts)
-            .collect())
+        changes.extend(drafts);
+        Ok(changes)
     }
 }
 
-fn head(db: &Connection) -> rusqlite::Result<u64> {
-    Ok(db
-        .query_row(
-            "SELECT seq FROM sqlite_sequence WHERE name = 'changes'",
-            [],
-            |row| row.get::<_, i64>(0).map(i64::cast_unsigned),
-        )
-        .optional()?
-        .unwrap_or(0))
+async fn head(db: &mut SqliteConnection) -> Result<u64, Error> {
+    let seq: Option<i64> =
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'changes'")
+            .fetch_optional(db)
+            .await?;
+    Ok(seq.unwrap_or(0).cast_unsigned())
 }
 
 fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
@@ -364,41 +407,46 @@ fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
 
 #[cfg(test)]
 mod tests {
+    use sqlx::{Connection as _, SqliteConnection};
+
     use super::*;
 
-    #[test]
-    fn byte_pruning_drops_the_row_that_crosses_the_cutoff() {
-        let db = Connection::open_in_memory().expect("in-memory database");
-        db.execute_batch(
+    #[tokio::test]
+    async fn byte_pruning_drops_the_row_that_crosses_the_cutoff() {
+        let mut db = SqliteConnection::connect(":memory:")
+            .await
+            .expect("in-memory database");
+        sqlx::query(
             "CREATE TABLE changes (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread BLOB,
                 payload TEXT NOT NULL,
                 bytes INTEGER NOT NULL,
                 total_bytes INTEGER NOT NULL
-            );",
+            )",
         )
+        .execute(&mut db)
+        .await
         .expect("changes table");
         let mib = 1024 * 1024;
         let mut total = 0;
         for bytes in [30 * mib, 40 * mib, 50 * mib] {
             total += bytes;
-            db.execute(
-                "INSERT INTO changes (payload, bytes, total_bytes) VALUES ('{}', ?1, ?2)",
-                params![bytes, total],
-            )
-            .expect("fixture record");
+            sqlx::query("INSERT INTO changes (payload, bytes, total_bytes) VALUES ('{}', ?1, ?2)")
+                .bind(bytes)
+                .bind(total)
+                .execute(&mut db)
+                .await
+                .expect("fixture record");
         }
 
-        Journal::prune(&db, 3, total).expect("prune");
+        Journal::prune(&mut db, 3, total).await.expect("prune");
 
-        let retained: Vec<(i64, i64)> = db
-            .prepare("SELECT seq, bytes FROM changes ORDER BY seq")
-            .expect("query")
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .expect("rows")
-            .collect::<rusqlite::Result<_>>()
-            .expect("retained rows");
+        let retained: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT seq, bytes FROM changes ORDER BY seq")
+                .fetch_all(&mut db)
+                .await
+                .expect("retained rows");
         assert_eq!(retained, vec![(3, 50 * mib)]);
         assert!(
             retained.iter().map(|(_, bytes)| bytes).sum::<i64>() <= MAX_BYTES,

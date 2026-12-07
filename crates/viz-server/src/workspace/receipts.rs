@@ -2,12 +2,12 @@
 
 use std::marker::PhantomData;
 
-use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
+use sqlx::SqliteConnection;
 use viz_protocol::{IdempotencyKey, Launched, Sent, StopScope, Stopped, ThreadId};
 
-use super::{db::Tx, store};
+use super::{StoredId, db::Tx, store};
 use crate::{error::Error, rpc::CallCtx};
 
 pub(super) struct Operation<R> {
@@ -26,8 +26,8 @@ pub(super) fn namespace(ctx: &CallCtx) -> String {
         .map_or_else(|| "local".to_owned(), |peer| format!("peer:{peer}"))
 }
 
-fn digest(input: &impl Serialize) -> [u8; 32] {
-    Sha256::digest(serde_json::to_vec(input).expect("receipt parameters serialize to JSON")).into()
+fn digest(input: &impl Serialize) -> Result<[u8; 32], Error> {
+    Ok(Sha256::digest(serde_json::to_vec(input)?).into())
 }
 
 /// What a stop's key is bound to.
@@ -54,50 +54,54 @@ impl<R: Serialize + DeserializeOwned> Operation<R> {
         ctx: &CallCtx,
         key: IdempotencyKey,
         input: &impl Serialize,
-    ) -> Submission<R> {
-        Submission {
+    ) -> Result<Submission<R>, Error> {
+        Ok(Submission {
             operation: self,
             namespace: namespace(ctx),
             key,
-            digest: digest(input),
-        }
+            digest: digest(input)?,
+        })
     }
 
-    fn find(
+    async fn find(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         namespace: &str,
         key: &IdempotencyKey,
     ) -> Result<Option<Stored<R>>, Error> {
-        let row = db
-            .prepare_cached(
-                "SELECT thread, digest, response FROM receipts
-                 WHERE namespace = ?1 AND operation = ?2 AND key = ?3",
-            )?
-            .query_row(params![namespace, self.name, key.as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
-            })
-            .optional()?;
-        row.map(|(thread, digest, response)| {
+        let __sqlx_arg62_0 = namespace;
+        let __sqlx_arg62_1 = self.name;
+        let __sqlx_arg62_2 = key.as_str();
+        let row = sqlx::query!(
+            "SELECT thread, digest, response FROM receipts
+             WHERE namespace = ?1 AND operation = ?2 AND key = ?3",
+            __sqlx_arg62_0,
+            __sqlx_arg62_1,
+            __sqlx_arg62_2,
+        )
+        .fetch_optional(db)
+        .await?;
+        row.map(|row| {
             Ok(Stored {
-                thread,
-                digest,
-                response: store::from_json(&response)?,
+                thread: ThreadId::from_stored(&row.thread)?,
+                digest: row.digest,
+                response: store::from_json(&row.response)?,
             })
         })
         .transpose()
     }
 
     /// Delivery cancellation knows the child and key but has no prompt.
-    pub(super) fn delivered(
+    pub(super) async fn delivered(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         namespace: &str,
         key: &IdempotencyKey,
         child: ThreadId,
     ) -> Result<Option<R>, Error> {
         Ok(self
-            .find(db, namespace, key)?
+            .find(db, namespace, key)
+            .await?
             .filter(|row| row.thread == child)
             .map(|row| row.response))
     }
@@ -115,8 +119,8 @@ impl<R: Serialize + DeserializeOwned> Submission<R> {
         self.key.as_str()
     }
 
-    pub(super) fn replay(&self, db: &Connection) -> Result<Option<R>, Error> {
-        let Some(row) = self.operation.find(db, &self.namespace, &self.key)? else {
+    pub(super) async fn replay(&self, db: &mut SqliteConnection) -> Result<Option<R>, Error> {
+        let Some(row) = self.operation.find(db, &self.namespace, &self.key).await? else {
             return Ok(None);
         };
         if row.digest != self.digest {
@@ -130,39 +134,59 @@ impl<R: Serialize + DeserializeOwned> Submission<R> {
 
     /// A fence prevents a new delivery, while an accepted request keeps its
     /// original response. Check inside the same transaction as acceptance.
-    pub(super) fn replay_delivery(
+    pub(super) async fn replay_delivery(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         child: Option<ThreadId>,
     ) -> Result<Option<R>, Error> {
-        let replay = self.replay(db)?;
+        let replay = self.replay(db).await?;
         if replay.is_none()
             && let Some(child) = child
-            && db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM cancelled_deliveries
-                 WHERE namespace = ?1 AND child = ?2 AND request_id = ?3)",
-                params![self.namespace, child, self.key()],
-                |row| row.get::<_, bool>(0),
-            )?
+            && {
+                let namespace = self.namespace.clone();
+                let child = child.stored();
+                let key = self.key();
+                sqlx::query_scalar!(
+                    "SELECT EXISTS (SELECT 1 FROM cancelled_deliveries
+                     WHERE namespace = ?1 AND child = ?2 AND request_id = ?3) != 0",
+                    namespace,
+                    child,
+                    key,
+                )
+                .fetch_one(db)
+                .await?
+                    != 0
+            }
         {
             return Err(Error::invalid("delegated delivery was cancelled"));
         }
         Ok(replay)
     }
 
-    pub(super) fn record(&self, tx: &Tx<'_>, thread: ThreadId, response: &R) -> Result<(), Error> {
-        tx.execute(
+    pub(super) async fn record(
+        &self,
+        tx: &mut Tx<'_>,
+        thread: ThreadId,
+        response: &R,
+    ) -> Result<(), Error> {
+        let __sqlx_arg64_0 = self.namespace.clone();
+        let __sqlx_arg64_1 = self.operation.name;
+        let __sqlx_arg64_2 = self.key();
+        let __sqlx_arg64_3 = self.digest.as_slice();
+        let __sqlx_arg64_4 = thread.stored();
+        let __sqlx_arg64_5 = store::json(response)?;
+        sqlx::query!(
             "INSERT INTO receipts (namespace, operation, key, digest, thread, response)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                self.namespace,
-                self.operation.name,
-                self.key(),
-                self.digest.as_slice(),
-                thread,
-                store::json(response)?,
-            ],
-        )?;
+            __sqlx_arg64_0,
+            __sqlx_arg64_1,
+            __sqlx_arg64_2,
+            __sqlx_arg64_3,
+            __sqlx_arg64_4,
+            __sqlx_arg64_5,
+        )
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 }

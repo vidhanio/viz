@@ -10,8 +10,8 @@ use std::{
     sync::Arc,
 };
 
-use rusqlite::{Connection, params};
 use sha2::{Digest as _, Sha256};
+use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use super::{
@@ -39,11 +39,16 @@ pub(super) struct StagedBlob {
 }
 
 impl StagedBlob {
-    pub(super) fn adopt(&self, db: &Connection, mime: &str) -> Result<(), Error> {
-        if db.execute("DELETE FROM blob_stages WHERE id = ?1", [&self.stage])? == 0 {
+    pub(super) async fn adopt(&self, db: &mut SqliteConnection, mime: &str) -> Result<(), Error> {
+        let removed = sqlx::query("DELETE FROM blob_stages WHERE id = ?1")
+            .bind(&self.stage)
+            .execute(&mut *db)
+            .await?
+            .rows_affected();
+        if removed == 0 {
             return Err(Error::unavailable("blob stage expired"));
         }
-        attachments::record_blob(db, &self.id, self.size, mime, store::now())
+        attachments::record_blob(db, &self.id, self.size, mime, store::now()).await
     }
 }
 
@@ -120,13 +125,22 @@ impl BlobStore {
     async fn reserve(&self, blob: String, principal: Option<String>) -> Result<String, Error> {
         let stage = Uuid::new_v4().to_string();
         self.db
-            .write(move |transaction| {
-                require_available_digest(transaction, &blob)?;
-                transaction.execute(
+            .write(async move |transaction| {
+                require_available_digest(transaction, &blob).await?;
+                let __sqlx_arg5_0 = stage.clone();
+                let __sqlx_arg5_1 = blob;
+                let __sqlx_arg5_2 = store::now();
+                let __sqlx_arg5_3 = principal;
+                sqlx::query!(
                     "INSERT INTO blob_stages \
                      (id, blob, created_at, principal) VALUES (?1, ?2, ?3, ?4)",
-                    params![stage, blob, store::now(), principal],
-                )?;
+                    __sqlx_arg5_0,
+                    __sqlx_arg5_1,
+                    __sqlx_arg5_2,
+                    __sqlx_arg5_3,
+                )
+                .execute(&mut **transaction)
+                .await?;
                 Ok(stage)
             })
             .await
@@ -207,20 +221,32 @@ impl BlobStore {
     async fn mark_ready(&self, blob: StagedBlob, mime: &str) -> Result<StagedBlob, Error> {
         let mime = mime.to_owned();
         self.db
-            .write(move |transaction| {
-                transaction.execute(
+            .write(async move |transaction| {
+                let __sqlx_arg6_0 = blob.id.clone();
+                let __sqlx_arg6_1 = blob.stage.clone();
+                sqlx::query!(
                     "DELETE FROM blob_stages WHERE blob = ?1 AND ready = 1
                      AND principal = (SELECT principal FROM blob_stages WHERE id = ?2)",
-                    params![blob.id, blob.stage],
-                )?;
-                if transaction.execute(
+                    __sqlx_arg6_0,
+                    __sqlx_arg6_1,
+                )
+                .execute(&mut **transaction)
+                .await?;
+                let __sqlx_arg7_0 = blob.stage.clone();
+                let __sqlx_arg7_1 = store::now();
+                let updated = sqlx::query!(
                     "UPDATE blob_stages SET ready = 1, created_at = ?2 WHERE id = ?1",
-                    params![blob.stage, store::now()],
-                )? == 0
-                {
+                    __sqlx_arg7_0,
+                    __sqlx_arg7_1,
+                )
+                .execute(&mut **transaction)
+                .await?
+                .rows_affected();
+                if updated == 0 {
                     return Err(Error::unavailable("blob stage expired"));
                 }
-                attachments::record_blob(transaction, &blob.id, blob.size, &mime, store::now())?;
+                attachments::record_blob(transaction, &blob.id, blob.size, &mime, store::now())
+                    .await?;
                 Ok(blob)
             })
             .await
@@ -233,11 +259,11 @@ impl BlobStore {
         let failed_stage = stage.to_owned();
         let result = self
             .db
-            .write(move |transaction| {
-                transaction.execute(
-                    "DELETE FROM blob_stages WHERE id = ?1",
-                    params![failed_stage],
-                )?;
+            .write(async move |transaction| {
+                sqlx::query("DELETE FROM blob_stages WHERE id = ?1")
+                    .bind(failed_stage)
+                    .execute(&mut **transaction)
+                    .await?;
                 Ok(())
             })
             .await;
@@ -253,7 +279,10 @@ impl BlobStore {
     async fn publish(&self, id: &str, mut temp: TempUpload) -> Result<TempUpload, Error> {
         let path = blob_path(&self.root, id)?;
         tokio::task::spawn_blocking(move || {
-            let parent = path.parent().expect("blob shard").to_path_buf();
+            let Some(parent) = path.parent() else {
+                return Err(io::Error::other("a blob path has no shard"));
+            };
+            let parent = parent.to_path_buf();
             ensure_private_dir(&parent)?;
             // Concurrent publishers of the same digest replace it atomically
             // with identical bytes. Expiry can leave an orphan, but a writer
@@ -301,13 +330,15 @@ pub(crate) fn blob_path(root: &Path, blob_id: &str) -> Result<PathBuf, Error> {
     Ok(root.join("sha256").join(&blob_id[..2]).join(blob_id))
 }
 
-fn require_available_digest(db: &Connection, id: &str) -> Result<(), Error> {
-    let collecting = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM blob_collections WHERE id = ?1)",
-        [id],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if collecting {
+async fn require_available_digest(db: &mut SqliteConnection, id: &str) -> Result<(), Error> {
+    let __sqlx_arg8_0 = id;
+    let collecting = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM blob_collections WHERE id = ?1) != 0",
+        __sqlx_arg8_0,
+    )
+    .fetch_one(db)
+    .await?;
+    if collecting != 0 {
         return Err(Error::unavailable("blob collection in progress"));
     }
     Ok(())

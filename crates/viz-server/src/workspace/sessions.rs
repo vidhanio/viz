@@ -3,7 +3,8 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use crate::workspace::StoredId;
+use sqlx::SqliteConnection;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -128,10 +129,10 @@ impl Workspace {
             has_history,
         ) = self
             .db
-            .read(move |db| {
-                let binding = StoredThread::require(db, thread)?.into_binding();
-                super::git::admit_checkout(db, &binding.checkout)?;
-                let has_history = !runs::replay_prompts(db, thread, true)?.is_empty();
+            .read(async move |db| {
+                let binding = StoredThread::require(db, thread).await?.into_binding();
+                super::git::admit_checkout(db, &binding.checkout).await?;
+                let has_history = !runs::replay_prompts(db, thread, true).await?.is_empty();
                 Ok((binding, has_history))
             })
             .await?;
@@ -220,11 +221,11 @@ impl Workspace {
         handoff: Option<Handoff>,
     ) -> Result<(), Error> {
         self.db
-            .write(move |tx| {
-                let mut session = StoredThread::require(tx, thread)?.saved_session();
+            .write(async move |tx| {
+                let mut session = StoredThread::require(tx, thread).await?.saved_session();
                 session.session_id = running_id;
                 session.handoff = handoff;
-                store::save_session(tx, thread, &session)
+                store::save_session(tx, thread, &session).await
             })
             .await
     }
@@ -238,7 +239,9 @@ impl Workspace {
         if let Some(project) = project {
             let prefs = self
                 .db
-                .read(move |db| Ok(store::StoredProject::require(db, &project)?.settings))
+                .read(async move |db| {
+                    Ok(store::StoredProject::require(db, &project).await?.settings)
+                })
                 .await?;
             setup.additional_directories = prefs
                 .additional_directories
@@ -281,17 +284,17 @@ impl Workspace {
         };
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                let record = StoredThread::require(tx, thread)?;
+            .write(async move |tx| {
+                let record = StoredThread::require(tx, thread).await?;
                 let mut saved = record.saved_session();
                 saved
                     .configurations
                     .retain(|batch| batch.id != configuration.id);
                 let relist = if let Some((harness, snapshot)) = snapshot {
-                    update_catalog(tx, &harness, &snapshot)?;
-                    save_snapshot(tx, &record, saved, snapshot, desired.as_ref())?
+                    update_catalog(tx, &harness, &snapshot).await?;
+                    save_snapshot(tx, &record, saved, snapshot, desired.as_ref()).await?
                 } else {
-                    save_configuration_queue(tx, &record, &saved)?
+                    save_configuration_queue(tx, &record, &saved).await?
                 };
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
@@ -312,9 +315,9 @@ impl Workspace {
         let desired = desired.clone();
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                update_catalog(tx, &harness, &snapshot)?;
-                let relist = persist_snapshot(tx, thread, snapshot, Some(&desired))?;
+            .write(async move |tx| {
+                update_catalog(tx, &harness, &snapshot).await?;
+                let relist = persist_snapshot(tx, thread, snapshot, Some(&desired)).await?;
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
             })
@@ -330,11 +333,11 @@ impl Workspace {
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                store::record_setup_failure(tx, thread, &failure)?;
-                let (current, _) = store::lifecycle(tx, thread)?;
+            .write(async move |tx| {
+                store::record_setup_failure(tx, thread, &failure).await?;
+                let (current, _) = store::lifecycle(tx, thread).await?;
                 let next = on_run_end(&current, tx.is_watched(thread));
-                store::save_lifecycle(tx, thread, &next)?;
+                store::save_lifecycle(tx, thread, &next).await?;
                 tx.after(move || ws.relist(thread));
                 Ok(())
             })
@@ -352,8 +355,8 @@ impl Workspace {
         let snapshot = session.snapshot().await;
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                let relist = persist_snapshot(tx, thread, snapshot, None)?;
+            .write(async move |tx| {
+                let relist = persist_snapshot(tx, thread, snapshot, None).await?;
                 tx.after(move || ws.session_changed(thread, relist));
                 Ok(())
             })
@@ -422,53 +425,75 @@ pub(super) struct Bound<'slot> {
 
 /// The options and commands each harness last reported, which new threads
 /// start from. A cache: a row this version cannot read counts as absent.
-pub(super) fn load_catalog(db: &Connection, name: &str) -> Result<Option<Catalog>, Error> {
-    Ok(db
-        .prepare_cached("SELECT data FROM harness_catalogs WHERE name = ?1")?
-        .query_row([name], |row| row.get::<_, String>(0))
-        .optional()?
-        .and_then(|data| {
-            serde_json::from_str::<Option<Catalog>>(&data)
-                .ok()
-                .flatten()
-        }))
+pub(super) async fn load_catalog(
+    db: &mut SqliteConnection,
+    name: &str,
+) -> Result<Option<Catalog>, Error> {
+    let data: Option<String> =
+        sqlx::query_scalar("SELECT data FROM harness_catalogs WHERE name = ?1")
+            .bind(name)
+            .fetch_optional(db)
+            .await?;
+    Ok(data.and_then(|data| {
+        serde_json::from_str::<Option<Catalog>>(&data)
+            .ok()
+            .flatten()
+    }))
 }
 
-pub(super) fn save_catalog(db: &Connection, name: &str, data: &Catalog) -> Result<(), Error> {
-    db.execute(
+pub(super) async fn save_catalog(
+    db: &mut SqliteConnection,
+    name: &str,
+    data: &Catalog,
+) -> Result<(), Error> {
+    let __sqlx_arg46_0 = name;
+    let __sqlx_arg46_1 = store::json(data)?;
+    sqlx::query!(
         "INSERT INTO harness_catalogs (name, data) VALUES (?1, ?2)
          ON CONFLICT (name) DO UPDATE SET data = excluded.data",
-        params![name, store::json(data)?],
-    )?;
+        __sqlx_arg46_0,
+        __sqlx_arg46_1,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
-fn update_catalog(db: &Connection, name: &str, snapshot: &SessionSnapshot) -> Result<(), Error> {
-    let stored = load_catalog(db, name)?;
+async fn update_catalog(
+    db: &mut SqliteConnection,
+    name: &str,
+    snapshot: &SessionSnapshot,
+) -> Result<(), Error> {
+    let stored = load_catalog(db, name).await?;
     if let Some(updated) = Catalog::merge(stored.as_ref(), &snapshot.options, &snapshot.opened)
         && stored.as_ref() != Some(&updated)
     {
-        save_catalog(db, name, &updated)?;
+        save_catalog(db, name, &updated).await?;
     }
     if !snapshot.commands.is_empty() {
-        db.execute(
+        let __sqlx_arg47_0 = name;
+        let __sqlx_arg47_1 = store::json(&snapshot.commands)?;
+        sqlx::query!(
             "UPDATE harness_catalogs SET commands = ?2 WHERE name = ?1",
-            params![name, store::json(&snapshot.commands)?],
-        )?;
+            __sqlx_arg47_0,
+            __sqlx_arg47_1,
+        )
+        .execute(db)
+        .await?;
     }
     Ok(())
 }
 
 /// Validates all changes against the options available at their position in
 /// the batch, then records the intent before the owner can apply it.
-pub(super) fn stage_configuration(
-    db: &Connection,
+pub(super) async fn stage_configuration(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     batch: Configuration,
 ) -> Result<bool, Error> {
-    let record = StoredThread::require(db, thread)?;
+    let record = StoredThread::require(db, thread).await?;
     let mut session = record.saved_session();
-    let catalog = load_catalog(db, &record.harness)?;
+    let catalog = load_catalog(db, &record.harness).await?;
     let mut options = session.options.clone();
     for pending in &session.configurations {
         for change in &pending.changes {
@@ -484,7 +509,7 @@ pub(super) fn stage_configuration(
         }
     }
     session.configurations.push(batch);
-    write_configuration_queue(db, &record, &session, Labels::from_options(&options))
+    write_configuration_queue(db, &record, &session, Labels::from_options(&options)).await
 }
 
 fn project_option(
@@ -509,15 +534,15 @@ fn project_option(
 
 /// The controls shown to the client while the owner is applying accepted
 /// choices. The saved harness snapshot remains the starting point.
-pub(super) fn projected_options(
-    db: &Connection,
+pub(super) async fn projected_options(
+    db: &mut SqliteConnection,
     harness: &str,
     session: &SavedSession,
 ) -> Result<Option<Vec<ConfigOption>>, Error> {
     if session.configurations.is_empty() {
         return Ok(None);
     }
-    let catalog = load_catalog(db, harness)?;
+    let catalog = load_catalog(db, harness).await?;
     let mut options = session.options.clone();
     for batch in &session.configurations {
         for change in &batch.changes {
@@ -527,35 +552,44 @@ pub(super) fn projected_options(
     Ok(Some(options))
 }
 
-fn save_configuration_queue(
-    db: &Connection,
+async fn save_configuration_queue(
+    db: &mut SqliteConnection,
     record: &StoredThread,
     session: &SavedSession,
 ) -> Result<bool, Error> {
-    let projected = projected_options(db, &record.harness, session)?;
+    let projected = projected_options(db, &record.harness, session).await?;
     let labels = Labels::from_options(projected.as_deref().unwrap_or(&session.options));
-    write_configuration_queue(db, record, session, labels)
+    write_configuration_queue(db, record, session, labels).await
 }
 
-fn write_configuration_queue(
-    db: &Connection,
+async fn write_configuration_queue(
+    db: &mut SqliteConnection,
     record: &StoredThread,
     session: &SavedSession,
     Labels { model, thinking }: Labels<'_>,
 ) -> Result<bool, Error> {
-    db.execute(
+    let __sqlx_arg48_0 = record.id.stored();
+    let __sqlx_arg48_1 = store::json(session)?;
+    let __sqlx_arg48_2 = model;
+    let __sqlx_arg48_3 = thinking;
+    sqlx::query!(
         "UPDATE threads SET session = ?2, model = ?3, thinking = ?4 WHERE id = ?1",
-        params![record.id, store::json(session)?, model, thinking],
-    )?;
+        __sqlx_arg48_0,
+        __sqlx_arg48_1,
+        __sqlx_arg48_2,
+        __sqlx_arg48_3,
+    )
+    .execute(db)
+    .await?;
     Ok(model != record.model.as_deref() || thinking != record.thinking.as_deref())
 }
 
-pub(super) fn configuration(
-    db: &Connection,
+pub(super) async fn configuration(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     id: Uuid,
 ) -> Result<Option<Configuration>, Error> {
-    Ok(StoredThread::find(db, thread)?.and_then(|record| {
+    Ok(StoredThread::find(db, thread).await?.and_then(|record| {
         record
             .saved_session()
             .configurations
@@ -566,21 +600,21 @@ pub(super) fn configuration(
 
 /// Saves what the harness last reported about the session, returning whether
 /// the thread's summary changed.
-pub(super) fn persist_snapshot(
-    db: &Connection,
+pub(super) async fn persist_snapshot(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     snapshot: SessionSnapshot,
     desired: Option<&Desired>,
 ) -> Result<bool, Error> {
-    let Some(record) = StoredThread::find(db, thread)? else {
+    let Some(record) = StoredThread::find(db, thread).await? else {
         return Ok(false);
     };
     let session = record.saved_session();
-    save_snapshot(db, &record, session, snapshot, desired)
+    save_snapshot(db, &record, session, snapshot, desired).await
 }
 
-fn save_snapshot(
-    db: &Connection,
+async fn save_snapshot(
+    db: &mut SqliteConnection,
     record: &StoredThread,
     mut session: SavedSession,
     snapshot: SessionSnapshot,
@@ -605,19 +639,30 @@ fn save_snapshot(
         session.desired = desired.clone();
         session.selection = None;
     }
-    let projected = projected_options(db, &record.harness, &session)?;
+    let projected = projected_options(db, &record.harness, &session).await?;
     let Labels { model, thinking } =
         Labels::from_options(projected.as_deref().unwrap_or(&session.options));
     let relist = title != record.title
         || model != record.model.as_deref()
         || thinking != record.thinking.as_deref()
         || record.setup_failed();
-    db.execute(
+    let __sqlx_arg49_0 = record.id.stored();
+    let __sqlx_arg49_1 = store::json(&session)?;
+    let __sqlx_arg49_2 = title;
+    let __sqlx_arg49_3 = model;
+    let __sqlx_arg49_4 = thinking;
+    sqlx::query!(
         "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5,
             setup_failure = NULL
          WHERE id = ?1",
-        params![record.id, store::json(&session)?, title, model, thinking],
-    )?;
+        __sqlx_arg49_0,
+        __sqlx_arg49_1,
+        __sqlx_arg49_2,
+        __sqlx_arg49_3,
+        __sqlx_arg49_4,
+    )
+    .execute(db)
+    .await?;
     Ok(relist)
 }
 

@@ -9,7 +9,6 @@
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use rusqlite::{OptionalExtension as _, params};
 use tokio::sync::mpsc;
 use viz_protocol::HarnessIcon;
 
@@ -48,25 +47,34 @@ impl Workspace {
         let names = store::json(&names)?;
         let stored = self
             .db
-            .read(move |db| {
-                let mut query = db.prepare_cached(
-                    "SELECT names.value, catalogs.data, catalogs.commands, catalogs.checked_at, catalogs.failed_at
+            .read(async move |db| {
+                let __sqlx_arg19_0 = names;
+                let rows = sqlx::query!(
+                    "SELECT CAST(names.value AS TEXT) AS \"name!: String\",
+                            catalogs.data AS \"data: Option<String>\",
+                            catalogs.commands AS commands,
+                            catalogs.checked_at AS checked_at, catalogs.failed_at AS failed_at
                      FROM json_each(?1) AS names
                      LEFT JOIN harness_catalogs AS catalogs ON catalogs.name = names.value",
-                )?;
-                Ok(query
-                    .query_map([names], |row| {
-                        let catalog = row
-                            .get::<_, Option<String>>(1)?
-                            .and_then(|data| serde_json::from_str::<Option<viz_acp::Catalog>>(&data).ok().flatten());
+                    __sqlx_arg19_0,
+                )
+                .fetch_all(&mut *db)
+                .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| {
+                        let catalog = row.data.and_then(|data| {
+                            serde_json::from_str::<Option<viz_acp::Catalog>>(&data)
+                                .ok()
+                                .flatten()
+                        });
                         let commands = row
-                            .get::<_, Option<String>>(2)?
+                            .commands
                             .and_then(|data| serde_json::from_str(&data).ok())
                             .unwrap_or_default();
-                        let checked_at = row.get::<_, Option<i64>>(3)?;
-                        Ok((row.get::<_, String>(0)?, catalog, checked_at, row.get::<_, Option<i64>>(4)?, commands))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
+                        (row.name, catalog, row.checked_at, row.failed_at, commands)
+                    })
+                    .collect::<Vec<_>>())
             })
             .await?;
         let mut harnesses = Vec::with_capacity(stored.len());
@@ -75,7 +83,9 @@ impl Workspace {
                 continue;
             };
             if refresh_due(now, checked_at, failed_at) {
-                let _ = self.checks.send(name.clone());
+                if self.checks.send(name.clone()).is_err() {
+                    tracing::debug!("the harness checker stopped");
+                }
             }
             let options = catalog.map_or_else(Vec::new, |catalog| catalog.options(config, None));
             harnesses.push(Harness {
@@ -117,17 +127,19 @@ impl Workspace {
         let name_owned = name.to_owned();
         let (due, stored) = self
             .db
-            .read(move |db| {
-                let times = db
-                    .query_row(
-                        "SELECT checked_at, failed_at FROM harness_catalogs WHERE name = ?1",
-                        [&name_owned],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                let due = times
-                    .is_none_or(|(checked, failed)| refresh_due(store::now(), checked, failed));
-                Ok((due, load_catalog(db, &name_owned)?))
+            .read(async move |db| {
+                let __sqlx_arg20_0 = name_owned.clone();
+                let times = sqlx::query!(
+                    "SELECT checked_at, failed_at FROM harness_catalogs WHERE name = ?1",
+                    __sqlx_arg20_0,
+                )
+                .fetch_optional(&mut *db)
+                .await?;
+                let due = times.as_ref().is_none_or(|times| {
+                    refresh_due(store::now(), times.checked_at, times.failed_at)
+                });
+                let stored = load_catalog(db, &name_owned).await?;
+                Ok((due, stored))
             })
             .await?;
         if !due {
@@ -142,22 +154,27 @@ impl Workspace {
         .await;
         let name = name.to_owned();
         let ws = Arc::clone(self);
-        self.db.write(move |tx| {
+        self.db.write(async move |tx| {
             match &result {
                 Ok(catalog) => {
-                    save_catalog(tx, &name, catalog)?;
-                    tx.execute(
-                        "UPDATE harness_catalogs SET checked_at = ?2, failed_at = NULL WHERE name = ?1",
-                        params![name, store::now()],
-                    )?;
+                    save_catalog(tx, &name, catalog).await?;
+                    let __sqlx_arg21_0 = name;
+                    let __sqlx_arg21_1 = store::now();
+                    sqlx::query!(
+                        "UPDATE harness_catalogs SET checked_at = ?2, failed_at = NULL WHERE name = ?1", __sqlx_arg21_0, __sqlx_arg21_1,)
+                    .execute(&mut **tx)
+                    .await?;
                     tx.after(move || ws.harnesses_changed());
                 }
                 Err(_) => {
-                    tx.execute(
+                    let __sqlx_arg22_0 = name;
+                    let __sqlx_arg22_1 = "null";
+                    let __sqlx_arg22_2 = store::now();
+                    sqlx::query!(
                         "INSERT INTO harness_catalogs (name, data, failed_at) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(name) DO UPDATE SET failed_at = excluded.failed_at",
-                        params![name, "null", store::now()],
-                    )?;
+                         ON CONFLICT(name) DO UPDATE SET failed_at = excluded.failed_at", __sqlx_arg22_0, __sqlx_arg22_1, __sqlx_arg22_2,)
+                    .execute(&mut **tx)
+                    .await?;
                 }
             }
             Ok(result)
@@ -179,7 +196,7 @@ impl Workspace {
         let name_owned = name.to_owned();
         let stored = self
             .db
-            .read(move |db| load_catalog(db, &name_owned))
+            .read(async move |db| load_catalog(db, &name_owned).await)
             .await?;
         let (_, updated) = acp::catalog(
             &self.harness_processes,
@@ -193,8 +210,8 @@ impl Workspace {
             let name_owned = name.to_owned();
             let ws = Arc::clone(self);
             self.db
-                .write(move |tx| {
-                    save_catalog(tx, &name_owned, &updated)?;
+                .write(async move |tx| {
+                    save_catalog(tx, &name_owned, &updated).await?;
                     tx.after(move || ws.harnesses_changed());
                     Ok(())
                 })

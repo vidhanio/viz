@@ -220,8 +220,8 @@ impl Workspace {
         let ws = Arc::clone(self);
         let (opened, lease) = oneshot::channel();
         self.db
-            .write(move |tx| {
-                let changed = store::mark_read(tx, thread)?;
+            .write(async move |tx| {
+                let changed = store::mark_read(tx, thread).await?;
                 tx.after_views(move |views| {
                     if changed {
                         ws.relist(thread);

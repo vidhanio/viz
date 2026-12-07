@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use sqlx::SqliteConnection;
 use viz_protocol::{Body, EntryAnchor, ToolCall, TranscriptEntry, limits, starts_turn};
 
 use super::{
@@ -18,7 +18,7 @@ use crate::{
     error::Error,
     wire::{Entry, EntryId, EntryPage, NewEntry, SearchHit, ThreadId},
     workspace::{
-        Workspace,
+        StoredId, Workspace,
         blobs::{BlobFile, BlobStore, StagedBlob},
     },
 };
@@ -71,11 +71,14 @@ impl PreparedEntry {
     }
 
     /// Records the payload blob, returning its id and size for the row.
-    fn record_blob(&self, db: &Connection) -> Result<(Option<&str>, Option<i64>), Error> {
+    async fn record_blob(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<(Option<&str>, Option<i64>), Error> {
         let Some(blob) = &self.blob else {
             return Ok((None, None));
         };
-        blob.adopt(db, "application/json")?;
+        blob.adopt(db, "application/json").await?;
         Ok((
             Some(&blob.id),
             Some(i64::try_from(blob.size).map_err(Error::corrupt)?),
@@ -83,29 +86,29 @@ impl PreparedEntry {
     }
 }
 
-pub(in crate::workspace) fn append_entry(
-    db: &Connection,
+pub(in crate::workspace) async fn append_entry(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     data: &NewEntry,
     prepared: &PreparedEntry,
 ) -> Result<EntryId, Error> {
     let id = EntryId::new();
-    let seq = insert(db, thread, id, data, prepared, None)?;
+    let seq = insert(db, thread, id, data, prepared, None).await?;
     if let Some(text) = indexed_text(data) {
-        index(db, seq, text)?;
+        index(db, seq, text).await?;
     }
     Ok(id)
 }
 
-fn insert(
-    db: &Connection,
+async fn insert(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     id: EntryId,
     data: &NewEntry,
     prepared: &PreparedEntry,
     session: Option<&str>,
 ) -> Result<i64, Error> {
-    let (blob, size) = prepared.record_blob(db)?;
+    let (blob, size) = prepared.record_blob(db).await?;
     let tool = match data {
         NewEntry::Transcript(TranscriptEntry {
             body: Body::Tool(call),
@@ -113,22 +116,30 @@ fn insert(
         }) => Some(call.id.as_str()),
         _ => None,
     };
-    db.prepare_cached(
+    let __sqlx_arg111_0 = id.stored();
+    let __sqlx_arg111_1 = thread.stored();
+    let __sqlx_arg111_2 = prepared.data.as_str();
+    let __sqlx_arg111_3 = kind(data);
+    let __sqlx_arg111_4 = session.filter(|_| tool.is_some());
+    let __sqlx_arg111_5 = tool;
+    let __sqlx_arg111_6 = blob;
+    let __sqlx_arg111_7 = size;
+    Ok(sqlx::query_scalar!(
         "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
             payload_bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?
-    .execute(params![
-        id,
-        thread,
-        prepared.data,
-        kind(data),
-        session.filter(|_| tool.is_some()),
-        tool,
-        blob,
-        size,
-    ])?;
-    Ok(db.last_insert_rowid())
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         RETURNING seq AS \"seq!: i64\"",
+        __sqlx_arg111_0,
+        __sqlx_arg111_1,
+        __sqlx_arg111_2,
+        __sqlx_arg111_3,
+        __sqlx_arg111_4,
+        __sqlx_arg111_5,
+        __sqlx_arg111_6,
+        __sqlx_arg111_7,
+    )
+    .fetch_one(db)
+    .await?)
 }
 
 /// One stored entry: its inline JSON, where its full payload lives, and its
@@ -141,15 +152,6 @@ pub(super) struct EntryPayload {
 }
 
 impl EntryPayload {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            data: row.get(0)?,
-            blob: row.get(1)?,
-            size: row.get::<_, Option<i64>>(2)?.map(i64::cast_unsigned),
-            rev: row.get::<_, i64>(3)?.cast_unsigned(),
-        })
-    }
-
     pub(super) fn open(&self, blobs: &BlobStore) -> Result<Option<BlobFile>, Error> {
         self.blob
             .as_deref()
@@ -174,17 +176,31 @@ impl EntryPayload {
     }
 }
 
-pub(super) fn entry_payload(
-    db: &Connection,
+pub(super) async fn entry_payload(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<EntryPayload, Error> {
-    db.prepare_cached(
-        "SELECT data, payload_blob, payload_bytes, rev FROM entries WHERE id = ?1 AND thread = ?2",
-    )?
-    .query_row(params![entry, thread], EntryPayload::from_row)
-    .optional()?
-    .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))
+    let __sqlx_arg112_0 = entry.stored();
+    let __sqlx_arg112_1 = thread.stored();
+    let row = sqlx::query!(
+        "SELECT data, payload_blob, payload_bytes, rev FROM entries
+         WHERE id = ?1 AND thread = ?2",
+        __sqlx_arg112_0,
+        __sqlx_arg112_1,
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
+    Ok(EntryPayload {
+        data: row.data,
+        blob: row.payload_blob,
+        size: row
+            .payload_bytes
+            .map(|size| u64::try_from(size).map_err(Error::corrupt))
+            .transpose()?,
+        rev: row.rev.cast_unsigned(),
+    })
 }
 
 /// One transcript output, staged and ready to commit with
@@ -259,10 +275,12 @@ impl Publisher {
                     prepared,
                 }) = &mut self.staged[index].entry
                 else {
-                    unreachable!("a pending tool target is a staged transcript entry");
+                    return Err(Error::corrupt(
+                        "a pending tool target is not a staged entry",
+                    ));
                 };
                 let Body::Tool(record) = &mut original.body else {
-                    unreachable!("a pending tool target is a tool entry");
+                    return Err(Error::corrupt("a pending tool target is not a tool"));
                 };
                 let updated = report.apply((**record).clone());
                 if updated != **record {
@@ -274,7 +292,7 @@ impl Publisher {
             }
             Some(Target::Stored(prior, original)) => {
                 let Body::Tool(record) = &mut original.body else {
-                    unreachable!("a stored tool target is a tool entry");
+                    return Err(Error::corrupt("a stored tool target is not a tool"));
                 };
                 let updated = report.apply((**record).clone());
                 if updated == **record {
@@ -331,27 +349,32 @@ async fn stored_tool(
     let blobs = workspace.blobs.clone();
     let previous = workspace
         .db
-        .read(move |db| {
-            let prior = db
-                .prepare_cached(
-                    "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
+        .read(async move |db| {
+            let __sqlx_arg113_0 = thread.stored();
+            let __sqlx_arg113_1 = session;
+            let __sqlx_arg113_2 = call;
+            let prior = sqlx::query!(
+                "SELECT id, data, payload_blob, payload_bytes, rev FROM entries
                  WHERE thread = ?1 AND tool_session = ?2 AND tool_call = ?3
                  ORDER BY id DESC LIMIT 1",
-                )?
-                .query_row(params![thread, session, call], |row| {
-                    Ok((
-                        row.get::<_, EntryId>(0)?,
-                        EntryPayload {
-                            data: row.get(1)?,
-                            blob: row.get(2)?,
-                            size: row.get::<_, Option<i64>>(3)?.map(i64::cast_unsigned),
-                            rev: row.get::<_, i64>(4)?.cast_unsigned(),
-                        },
-                    ))
-                })
-                .optional()?;
+                __sqlx_arg113_0,
+                __sqlx_arg113_1,
+                __sqlx_arg113_2,
+            )
+            .fetch_optional(&mut *db)
+            .await?;
             prior
-                .map(|(entry, payload)| {
+                .map(|row| {
+                    let payload = EntryPayload {
+                        data: row.data,
+                        blob: row.payload_blob,
+                        size: row
+                            .payload_bytes
+                            .map(|size| u64::try_from(size).map_err(Error::corrupt))
+                            .transpose()?,
+                        rev: row.rev.cast_unsigned(),
+                    };
+                    let entry = EntryId::from_stored(&row.id)?;
                     let file = payload.open(&blobs)?;
                     Ok((entry, payload, file))
                 })
@@ -370,26 +393,36 @@ async fn stored_tool(
 }
 
 impl Publication {
-    pub(in crate::workspace) fn publish(
+    pub(in crate::workspace) async fn publish(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         thread: ThreadId,
         session: &str,
     ) -> Result<(), Error> {
         if let Some((id, prepared, title)) = &self.revision {
-            let (blob, bytes) = prepared.record_blob(db)?;
-            let seq: i64 = db
-                .prepare_cached(
-                    "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
-                        rev = rev + 1
-                     WHERE id = ?1 RETURNING seq",
-                )?
-                .query_row(params![id, prepared.data, blob, bytes], |row| row.get(0))
-                .optional()?
-                .ok_or_else(|| Error::corrupt("missing tool entry"))?;
+            let (blob, bytes) = prepared.record_blob(db).await?;
+            let __sqlx_arg114_0 = id.stored();
+            let __sqlx_arg114_1 = prepared.data.as_str();
+            let __sqlx_arg114_2 = blob;
+            let __sqlx_arg114_3 = bytes;
+            let seq = sqlx::query_scalar!(
+                "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
+                    rev = rev + 1
+                 WHERE id = ?1 RETURNING seq AS \"seq!: i64\"",
+                __sqlx_arg114_0,
+                __sqlx_arg114_1,
+                __sqlx_arg114_2,
+                __sqlx_arg114_3,
+            )
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or_else(|| Error::corrupt("missing tool entry"))?;
             if let Some(title) = title {
-                db.execute("DELETE FROM search_entries WHERE rowid = ?1", [seq])?;
-                index(db, seq, title)?;
+                sqlx::query("DELETE FROM search_entries WHERE rowid = ?1")
+                    .bind(seq)
+                    .execute(&mut *db)
+                    .await?;
+                index(db, seq, title).await?;
             }
         }
         if let Some(entry) = &self.entry {
@@ -400,9 +433,10 @@ impl Publication {
                 &entry.data,
                 &entry.prepared,
                 Some(session),
-            )?;
+            )
+            .await?;
             if let Some(text) = indexed_text(&entry.data) {
-                index(db, seq, text)?;
+                index(db, seq, text).await?;
             }
         }
         Ok(())
@@ -425,10 +459,17 @@ fn indexed_text(data: &NewEntry) -> Option<&str> {
 
 /// Indexes an entry's text under the entry's rowid, which search joins back
 /// to `entries`.
-fn index(db: &Connection, rowid: i64, text: &str) -> Result<(), Error> {
+async fn index(db: &mut SqliteConnection, rowid: i64, text: &str) -> Result<(), Error> {
     if !text.trim().is_empty() {
-        db.prepare_cached("INSERT INTO search_entries (rowid, text) VALUES (?1, ?2)")?
-            .execute(params![rowid, text.replace(['\0', '\u{1}', '\u{2}'], " ")])?;
+        let __sqlx_arg115_0 = rowid;
+        let __sqlx_arg115_1 = text.replace(['\0', '\u{1}', '\u{2}'], " ");
+        sqlx::query!(
+            "INSERT INTO search_entries (rowid, text) VALUES (?1, ?2)",
+            __sqlx_arg115_0,
+            __sqlx_arg115_1,
+        )
+        .execute(db)
+        .await?;
     }
     Ok(())
 }
@@ -441,10 +482,41 @@ enum Direction {
     Forward,
 }
 
+/// An entry row with the stored size of its inline JSON.
+#[derive(Debug, sqlx::FromRow)]
+struct SizedRow {
+    id: Vec<u8>,
+    data: String,
+    payload_bytes: Option<i64>,
+    rev: i64,
+}
+
+impl SizedRow {
+    fn into_entry(self) -> Result<(Entry, u64), Error> {
+        let id = EntryId::from_stored(&self.id)?;
+        let stored = u64::try_from(self.data.len()).map_err(Error::corrupt)?;
+        Ok((
+            Entry {
+                id,
+                rev: self.rev.cast_unsigned(),
+                full: self
+                    .payload_bytes
+                    .map(|size| u64::try_from(size).map_err(Error::corrupt))
+                    .transpose()?,
+                data: from_json(&self.data)?,
+            },
+            stored,
+        ))
+    }
+}
+
 /// Reads up to `limit` visible entries next to `anchor` (exclusive when
 /// reading back, inclusive when `inclusive`), with each entry's stored size.
-fn visible(
-    db: &Connection,
+///
+/// The comparison and order are a closed pair chosen by the direction; the
+/// projection is the same constant query.
+async fn visible(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     anchor: Option<EntryId>,
     direction: Direction,
@@ -458,48 +530,44 @@ fn visible(
         (Direction::Forward, true) => (">=", "ASC"),
     };
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    db.prepare_cached(&format!(
+    let sql = format!(
         "SELECT id, data, payload_bytes, rev FROM entries
          WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id {comparison} ?2)
          ORDER BY id {order} LIMIT ?3"
-    ))?
-    .query_map(params![thread, anchor, limit], sized_entry)?
-    .map(|row| row?)
-    .collect()
+    );
+    let rows = sqlx::query_as::<_, SizedRow>(&sql)
+        .bind(thread.stored())
+        .bind(anchor.map(StoredId::stored))
+        .bind(limit)
+        .fetch_all(db)
+        .await?;
+    rows.into_iter().map(SizedRow::into_entry).collect()
 }
 
-pub(in crate::workspace) fn changed_entry(
-    db: &Connection,
+pub(in crate::workspace) async fn changed_entry(
+    db: &mut SqliteConnection,
     id: EntryId,
 ) -> Result<Option<(ThreadId, Entry)>, Error> {
-    db.prepare_cached("SELECT id, data, payload_bytes, rev, thread FROM entries WHERE id = ?1")?
-        .query_row([id], |row| Ok((row.get(4)?, sized_entry(row)?)))
-        .optional()?
-        .map(|(thread, entry)| {
-            let (mut entry, stored) = entry?;
-            projected_size(&mut entry, stored);
-            Ok((thread, entry))
-        })
-        .transpose()
-}
-
-fn sized_entry(row: &Row<'_>) -> rusqlite::Result<Result<(Entry, u64), Error>> {
-    let id: EntryId = row.get(0)?;
-    let data: String = row.get(1)?;
-    let full: Option<i64> = row.get(2)?;
-    let rev = row.get::<_, i64>(3)?.cast_unsigned();
-    let stored = data.len() as u64;
-    Ok(from_json(&data).map(|data| {
-        (
-            Entry {
-                id,
-                rev,
-                full: full.map(i64::cast_unsigned),
-                data,
-            },
-            stored,
-        )
-    }))
+    let __sqlx_arg116_0 = id.stored();
+    let row = sqlx::query!(
+        "SELECT id, data, payload_bytes, rev, thread FROM entries WHERE id = ?1",
+        __sqlx_arg116_0,
+    )
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let thread = ThreadId::from_stored(&row.thread)?;
+    let (mut entry, stored) = SizedRow {
+        id: row.id,
+        data: row.data,
+        payload_bytes: row.payload_bytes,
+        rev: row.rev,
+    }
+    .into_entry()?;
+    projected_size(&mut entry, stored);
+    Ok(Some((thread, entry)))
 }
 
 /// Appends entries in order while they fit in `budget` bytes, counting the
@@ -541,42 +609,44 @@ fn align_to_turn(back: &mut Vec<Entry>) {
     }
 }
 
-fn has_visible(
-    db: &Connection,
+async fn has_visible(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     from: EntryId,
     direction: Direction,
 ) -> Result<bool, Error> {
-    Ok(!visible(db, thread, Some(from), direction, false, 1)?.is_empty())
+    Ok(!visible(db, thread, Some(from), direction, false, 1)
+        .await?
+        .is_empty())
 }
 
 /// Reads an anchored, turn-aligned page of projected entries bounded safely
 /// below [`limits::MAX_MESSAGE_BYTES`].
-pub(in crate::workspace) fn entries(
-    db: &Connection,
+pub(in crate::workspace) async fn entries(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     anchor: EntryAnchor,
     limit: usize,
     byte_budget: usize,
 ) -> Result<EntryPage, Error> {
     let budget = byte_budget.min(limits::PAGE_WIRE_BYTES);
-    require_thread(db, thread)?;
+    require_thread(db, thread).await?;
     match anchor {
-        EntryAnchor::Latest => page_back(db, thread, None, limit, budget),
-        EntryAnchor::Before { entry } => page_back(db, thread, Some(entry), limit, budget),
-        EntryAnchor::After { entry } => page_forward(db, thread, entry, limit, budget),
-        EntryAnchor::Around { entry } => page_around(db, thread, entry, limit, budget),
+        EntryAnchor::Latest => page_back(db, thread, None, limit, budget).await,
+        EntryAnchor::Before { entry } => page_back(db, thread, Some(entry), limit, budget).await,
+        EntryAnchor::After { entry } => page_forward(db, thread, entry, limit, budget).await,
+        EntryAnchor::Around { entry } => page_around(db, thread, entry, limit, budget).await,
     }
 }
 
-fn page_back(
-    db: &Connection,
+async fn page_back(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     before: Option<EntryId>,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let fetched = visible(db, thread, before, Direction::Back, false, limit + 1)?;
+    let fetched = visible(db, thread, before, Direction::Back, false, limit + 1).await?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
     let has_older = fill(fetched, limit, budget, 0, &mut entries);
     if has_older {
@@ -587,7 +657,7 @@ fn page_back(
         .then(|| entries.first().map(|entry| entry.id))
         .flatten();
     let newer = match (before, entries.last()) {
-        (Some(_), Some(last)) if has_visible(db, thread, last.id, Direction::Forward)? => {
+        (Some(_), Some(last)) if has_visible(db, thread, last.id, Direction::Forward).await? => {
             Some(last.id)
         }
         _ => None,
@@ -599,8 +669,8 @@ fn page_back(
     })
 }
 
-fn page_forward(
-    db: &Connection,
+async fn page_forward(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     after: EntryId,
     limit: usize,
@@ -613,11 +683,12 @@ fn page_forward(
         Direction::Forward,
         false,
         limit + 1,
-    )?;
+    )
+    .await?;
     let mut entries = Vec::with_capacity(fetched.len().min(limit));
     let has_newer = fill(fetched, limit, budget, 0, &mut entries);
     let older = match entries.first() {
-        Some(first) if has_visible(db, thread, first.id, Direction::Back)? => Some(first.id),
+        Some(first) if has_visible(db, thread, first.id, Direction::Back).await? => Some(first.id),
         _ => None,
     };
     let newer = has_newer
@@ -630,22 +701,29 @@ fn page_forward(
     })
 }
 
-fn page_around(
-    db: &Connection,
+async fn page_around(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     target: EntryId,
     limit: usize,
     budget: usize,
 ) -> Result<EntryPage, Error> {
-    let turn_start: Option<EntryId> = db
-        .prepare_cached(
-            "SELECT id FROM entries
-             WHERE thread = ?1 AND id <= ?2
-               AND kind IN ('prompt', 'continued', 'resumed', 'task_result')
-             ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row(params![thread, target], |row| row.get(0))
-        .optional()?;
+    let __sqlx_arg117_0 = thread.stored();
+    let __sqlx_arg117_1 = target.stored();
+    let turn_start: Option<Vec<u8>> = sqlx::query_scalar!(
+        "SELECT id FROM entries
+         WHERE thread = ?1 AND id <= ?2
+           AND kind IN ('prompt', 'continued', 'resumed', 'task_result')
+         ORDER BY id DESC LIMIT 1",
+        __sqlx_arg117_0,
+        __sqlx_arg117_1,
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    let turn_start = turn_start
+        .as_deref()
+        .map(EntryId::from_stored)
+        .transpose()?;
     let half_limit = limit / 2;
     let half_budget = (budget / 2).max(limits::ENTRY_WIRE_BUDGET);
     let fetched = visible(
@@ -655,7 +733,8 @@ fn page_around(
         Direction::Back,
         false,
         half_limit + 1,
-    )?;
+    )
+    .await?;
     let mut back = Vec::with_capacity(fetched.len().min(half_limit));
     // The target's own turn is kept whole, up to the full budget.
     let in_turn = |entry: &Entry| turn_start.is_some_and(|start| entry.id >= start);
@@ -685,16 +764,17 @@ fn page_around(
         Direction::Forward,
         true,
         forward_limit + 1,
-    )?;
+    )
+    .await?;
     let has_newer = fill(fetched, forward_limit, budget, back_bytes, &mut back);
     let older = match back.first() {
-        Some(first) if has_older || has_visible(db, thread, first.id, Direction::Back)? => {
+        Some(first) if has_older || has_visible(db, thread, first.id, Direction::Back).await? => {
             Some(first.id)
         }
         _ => None,
     };
     let newer = match back.last() {
-        Some(last) if has_newer || has_visible(db, thread, last.id, Direction::Forward)? => {
+        Some(last) if has_newer || has_visible(db, thread, last.id, Direction::Forward).await? => {
             Some(last.id)
         }
         _ => None,
@@ -706,8 +786,6 @@ fn page_around(
     })
 }
 
-/// Reads incremental entries after `after`, stopping early when either `limit`
-/// or `PAGE_WIRE_BYTES` is reached. Returns `(entries, has_more)`.
 fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
     // A row can already carry `full` and a projection written by an older
     // build. Re-project unconditionally so the stored preview still obeys the
@@ -715,8 +793,8 @@ fn projected_size(entry: &mut Entry, stored_bytes: u64) -> usize {
     preview(entry, stored_bytes)
 }
 
-pub(in crate::workspace) fn search(
-    db: &Connection,
+pub(in crate::workspace) async fn search(
+    db: &mut SqliteConnection,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>, Error> {
@@ -731,22 +809,30 @@ pub(in crate::workspace) fn search(
     }
     let limit =
         i64::try_from(limit).map_err(|_| Error::invalid("search limit exceeds SQLite range"))?;
-    db.prepare_cached(
-        "SELECT e.thread, e.id, snippet(search_entries, 0, char(1), char(2), '…', 32)
+    let __sqlx_arg118_0 = terms;
+    let __sqlx_arg118_1 = limit;
+    let rows = sqlx::query!(
+        "SELECT e.thread, e.id,
+                COALESCE(snippet(search_entries, 0, char(1), char(2), '…', 32), '')
+                    AS \"snippet!: String\"
          FROM search_entries AS s JOIN entries AS e ON e.rowid = s.rowid
          WHERE search_entries MATCH ?1 ORDER BY bm25(search_entries), e.id DESC LIMIT ?2",
-    )?
-    .query_map(params![terms, limit], |row| {
-        let (snippet, highlights) = extract_snippet_highlights(&row.get::<_, String>(2)?);
-        Ok(SearchHit {
-            thread: row.get(0)?,
-            entry: row.get(1)?,
-            snippet,
-            highlights,
+        __sqlx_arg118_0,
+        __sqlx_arg118_1,
+    )
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let (snippet, highlights) = extract_snippet_highlights(&row.snippet);
+            Ok(SearchHit {
+                thread: ThreadId::from_stored(&row.thread)?,
+                entry: EntryId::from_stored(&row.id)?,
+                snippet,
+                highlights,
+            })
         })
-    })?
-    .collect::<rusqlite::Result<_>>()
-    .map_err(Error::from)
+        .collect()
 }
 
 /// Strips SQLite FTS5 `char(1)`/`char(2)` highlight markers into structured

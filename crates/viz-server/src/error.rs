@@ -61,7 +61,7 @@ pub(crate) enum Error {
         source: crate::environments::PeerRpcError,
     },
     #[error("workspace database")]
-    Database(#[from] rusqlite::Error),
+    Database(#[from] sqlx::Error),
     #[error("workspace SQLite writer stopped")]
     WriterStopped,
     /// A stored value this version cannot interpret.

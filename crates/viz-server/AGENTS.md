@@ -2,7 +2,7 @@
 
 Follow the root `AGENTS.md` first.
 
-- **Migrations.** Every SQLite schema change is the next numbered file under `migrations/`, listed in `workspace/db.rs` and applied with `rusqlite_migration` (tracked in `PRAGMA user_version`). Name tables and files for what they hold, never with version suffixes; a table rebuild uses a temporary `new_<table>` name. Existing databases must upgrade cleanly. Check this against a copy of a real state database in a sandbox (see Local runs), never the original.
+- **Migrations.** Every SQLite schema change is the next numbered file under `migrations/` and is applied with `sqlx::migrate!`. Name tables and files for what they hold, never with version suffixes. During active single-user development, squash the schema into one file rather than accreting migrations; existing databases may be recreated. Check a schema change against a copy of a state database in a sandbox (see Local runs), never the original.
 - **Local runs.** Never point a development build at the real daemon or `~/.local/state/viz`; the dev shell sets no viz config. `scripts/sandbox` creates an isolated `/tmp/viz-dev.*` directory with its own socket, state, working directory, and the echo fixture as the default harness, and prints its config path:
 
   ```sh

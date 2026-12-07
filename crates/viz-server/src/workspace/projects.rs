@@ -28,8 +28,8 @@ impl Workspace {
         });
         let project = self
             .db
-            .write(move |tx| {
-                let project = if let Some(mut project) = StoredProject::find(tx, &path)? {
+            .write(async move |tx| {
+                let project = if let Some(mut project) = StoredProject::find(tx, &path).await? {
                     project.settings = projects::edit(
                         project.settings,
                         ProjectSettingsPatch {
@@ -37,10 +37,10 @@ impl Workspace {
                             ..ProjectSettingsPatch::default()
                         },
                     )?;
-                    project.save(tx)?;
+                    project.save(tx).await?;
                     project
                 } else {
-                    StoredProject::insert(tx, &path, &name)?
+                    StoredProject::insert(tx, &path, &name).await?
                 };
                 Ok(project.path)
             })
@@ -73,13 +73,13 @@ impl Workspace {
         }
         let path = path.to_owned();
         self.db
-            .write(move |tx| {
-                let mut project = StoredProject::require(tx, &path)?;
+            .write(async move |tx| {
+                let mut project = StoredProject::require(tx, &path).await?;
                 project.settings = projects::edit(project.settings, changes)?;
                 if let Some(name) = name {
                     project.name = name;
                 }
-                project.save(tx)?;
+                project.save(tx).await?;
                 Ok(())
             })
             .await
@@ -88,9 +88,12 @@ impl Workspace {
     pub(super) async fn remove_project(&self, project: &str) -> Result<(), Error> {
         let project = project.to_owned();
         self.db
-            .write(move |tx| {
-                StoredProject::require(tx, &project)?;
-                tx.execute("DELETE FROM projects WHERE path = ?1", [&project])?;
+            .write(async move |tx| {
+                StoredProject::require(tx, &project).await?;
+                sqlx::query("DELETE FROM projects WHERE path = ?1")
+                    .bind(&project)
+                    .execute(&mut **tx)
+                    .await?;
                 Ok(())
             })
             .await

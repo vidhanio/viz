@@ -21,11 +21,11 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, params};
+use sqlx::SqliteConnection;
 use viz_protocol::{BlobDigest, ThreadId};
 
 use super::{Workspace, blobs::blob_path, db::Database, store};
-use crate::error::Error;
+use crate::{error::Error, workspace::StoredId};
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 const STAGE_TTL_MS: i64 = 10 * 60 * 1000;
@@ -41,61 +41,77 @@ const FILE_PREVIEW_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Plans deletion of unreferenced digests, including files that never acquired
 /// a blob row. Removing a source cascades to its previews and can release
 /// further blobs in the same transaction.
-fn plan_collection(db: &Connection, on_disk: &[String]) -> Result<Vec<String>, Error> {
+async fn plan_collection(
+    db: &mut SqliteConnection,
+    on_disk: &[String],
+) -> Result<Vec<String>, Error> {
     let cutoff = stage_cutoff();
-    db.execute("DELETE FROM blob_stages WHERE created_at < ?1", [cutoff])?;
-    db.execute("DELETE FROM scratch_stages WHERE created_at < ?1", [cutoff])?;
-    db.execute(
-        "DELETE FROM previews WHERE source_file IS NOT NULL AND created_at < ?1",
-        [store::now() - FILE_PREVIEW_TTL_MS],
-    )?;
-    let mut unreferenced = db.prepare_cached(
-        "DELETE FROM blobs
-         WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-           AND NOT EXISTS (SELECT 1 FROM previews WHERE previews.blob = blobs.id)
-           AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
-           AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = blobs.id)
-         RETURNING id",
-    )?;
-    let mut intent = db.prepare_cached("INSERT INTO blob_collections (id) VALUES (?1)")?;
+    sqlx::query("DELETE FROM blob_stages WHERE created_at < ?1")
+        .bind(cutoff)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM scratch_stages WHERE created_at < ?1")
+        .bind(cutoff)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM previews WHERE source_file IS NOT NULL AND created_at < ?1")
+        .bind(store::now() - FILE_PREVIEW_TTL_MS)
+        .execute(&mut *db)
+        .await?;
     loop {
-        let ids = unreferenced
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM blobs
+             WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM previews WHERE previews.blob = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = blobs.id)
+             RETURNING id",
+        )
+        .fetch_all(&mut *db)
+        .await?;
         if ids.is_empty() {
             break;
         }
         for id in ids {
-            intent.execute([id])?;
+            let __sqlx_arg25_0 = id;
+            sqlx::query!(
+                "INSERT INTO blob_collections (id) VALUES (?1)",
+                __sqlx_arg25_0,
+            )
+            .execute(&mut *db)
+            .await?;
         }
     }
-    db.execute(
+    let __sqlx_arg26_0 = store::json(on_disk)?;
+    sqlx::query!(
         "INSERT OR IGNORE INTO blob_collections (id)
          SELECT value FROM json_each(?1) AS disk
          WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id = disk.value)
            AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = disk.value)",
-        [store::json(on_disk)?],
-    )?;
-    Ok(db
-        .prepare_cached("SELECT id FROM blob_collections")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+        __sqlx_arg26_0,
+    )
+    .execute(&mut *db)
+    .await?;
+    Ok(sqlx::query_scalar("SELECT id FROM blob_collections")
+        .fetch_all(db)
+        .await?)
 }
 
-fn live_workspace_paths(db: &Connection) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
+async fn live_workspace_paths(
+    db: &mut SqliteConnection,
+) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
     let mut live_threads = HashSet::new();
-    let mut live_paths: HashSet<PathBuf> = db
-        .prepare_cached("SELECT path FROM projects UNION SELECT path FROM scratch_stages")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|path| path.map(PathBuf::from))
-        .collect::<rusqlite::Result<_>>()?;
-    let mut threads = db.prepare_cached("SELECT id, cwd FROM threads")?;
-    for row in threads.query_map([], |row| {
-        Ok((row.get::<_, ThreadId>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (id, cwd) = row?;
-        live_threads.insert(id.to_string());
-        live_paths.insert(PathBuf::from(cwd));
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM projects UNION SELECT path FROM scratch_stages")
+            .fetch_all(&mut *db)
+            .await?;
+    let mut live_paths: HashSet<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let threads = sqlx::query!("SELECT id, cwd FROM threads")
+        .fetch_all(&mut *db)
+        .await?;
+    for row in threads {
+        live_threads.insert(ThreadId::from_stored(&row.id)?.to_string());
+        live_paths.insert(PathBuf::from(row.cwd));
     }
     Ok((live_threads, live_paths))
 }
@@ -191,16 +207,19 @@ async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
         .map_err(Error::worker("orphan scan"))?
         .map_err(Error::storage("listing files for collection"))?;
 
-    let intents = db.write(move |tx| plan_collection(tx, &digests)).await?;
+    let intents = db
+        .write(async move |tx| plan_collection(tx, &digests).await)
+        .await?;
     finish_collection(blobs, db, intents).await?;
 
     let (stages, live_threads, live_paths) = db
-        .read(|db| {
-            let stages = db
-                .prepare_cached("SELECT id FROM blob_stages")?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-            let (threads, paths) = live_workspace_paths(db)?;
+        .read(async |db| {
+            let stages: HashSet<String> = sqlx::query_scalar("SELECT id FROM blob_stages")
+                .fetch_all(&mut *db)
+                .await?
+                .into_iter()
+                .collect();
+            let (threads, paths) = live_workspace_paths(db).await?;
             Ok((stages, threads, paths))
         })
         .await?;
@@ -250,11 +269,15 @@ async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> 
     .await
     .map_err(Error::worker("blob collection"))??;
     if !completed.is_empty() {
-        db.write(move |tx| {
-            tx.execute(
-                "DELETE FROM blob_collections WHERE id IN (SELECT value FROM json_each(?1))",
-                params![store::json(&completed)?],
-            )?;
+        db.write(async move |tx| {
+            let __sqlx_arg27_0 = store::json(&completed)?;
+            sqlx::query!(
+                "DELETE FROM blob_collections
+                 WHERE id IN (SELECT value FROM json_each(?1))",
+                __sqlx_arg27_0,
+            )
+            .execute(&mut **tx)
+            .await?;
             Ok(())
         })
         .await?;

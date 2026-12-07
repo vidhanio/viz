@@ -3,7 +3,6 @@
 
 use std::{path::Path, sync::Arc};
 
-use rusqlite::params;
 use tokio::sync::oneshot;
 use viz_protocol::{
     CancelDelivery, CancelledDelivery, LaunchThread, Launched, Patch, Prompt, SendInput, Sent,
@@ -22,7 +21,10 @@ use crate::{
     acp::{Housekeeping, Selection},
     error::Error,
     rpc::CallCtx,
-    workspace::decisions::{placement, threads, titles},
+    workspace::{
+        StoredId,
+        decisions::{placement, threads, titles},
+    },
 };
 
 fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selection> {
@@ -51,15 +53,17 @@ impl Workspace {
             ));
         }
         let key = args.request_id.take();
-        let submission = key.map(|key| receipts::LAUNCH.bind(&ctx, key, &args));
+        let submission = key
+            .map(|key| receipts::LAUNCH.bind(&ctx, key, &args))
+            .transpose()?;
         // Replay before resolving mutable placement defaults or preparing a
         // checkout. The accepting transaction checks again for racing launches.
         let submission = if let Some(submission) = submission {
             let child = args.child;
             let (submission, replay) = self
                 .db
-                .read(move |db| {
-                    let replay = submission.replay_delivery(db, child)?;
+                .read(async move |db| {
+                    let replay = submission.replay_delivery(db, child).await?;
                     Ok((submission, replay))
                 })
                 .await?;
@@ -74,7 +78,9 @@ impl Workspace {
             Some(parent) if ctx.delegator().is_none() => {
                 let binding = self
                     .db
-                    .read(move |db| Ok(StoredThread::require(db, parent)?.into_binding()))
+                    .read(async move |db| {
+                        Ok(StoredThread::require(db, parent).await?.into_binding())
+                    })
                     .await?;
                 let within = self.within(&binding).await;
                 Some((binding, within))
@@ -151,7 +157,7 @@ impl Workspace {
         };
         let preferences = self
             .db
-            .read(move |db| Ok(store::StoredProject::require(db, &project)?.settings))
+            .read(async move |db| Ok(store::StoredProject::require(db, &project).await?.settings))
             .await?;
         Ok(crate::workspace::decisions::projects::launch_defaults(
             args,
@@ -195,9 +201,9 @@ impl Workspace {
 
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
+            .write(async move |tx| {
                 if let Some(submission) = &submission
-                    && let Some(found) = submission.replay_delivery(tx, args.child)?
+                    && let Some(found) = submission.replay_delivery(tx, args.child).await?
                 {
                     return Ok((found, false));
                 }
@@ -206,12 +212,12 @@ impl Workspace {
                 let checkout = match (placement_checkout, scratch) {
                     (Some(checkout), _) => checkout,
                     (None, Some(scratch)) => placement::Checkout {
-                        cwd: scratch.adopt(tx)?,
+                        cwd: scratch.adopt(tx).await?,
                         worktree: None,
                     },
                     (None, None) => {
                         let cwd = if let Some(project) = args.placement.project.as_deref() {
-                            store::StoredProject::require(tx, project)?;
+                            store::StoredProject::require(tx, project).await?;
                             project.to_owned()
                         } else {
                             store::path_text(ws.default_cwd())?.to_owned()
@@ -227,7 +233,7 @@ impl Workspace {
                 if let Some(parent) = args.parent
                     && parent_environment.is_none()
                 {
-                    store::require_thread(tx, parent)?;
+                    store::require_thread(tx, parent).await?;
                 }
                 let session = SavedSession {
                     desired: args.options,
@@ -247,22 +253,23 @@ impl Workspace {
                         title: args.title.as_deref(),
                         session,
                     },
-                )?;
+                )
+                .await?;
                 let run = if let Some(prompt) = &args.prompt {
                     if let Some(parent) = args.parent
                         && parent_environment.is_none()
                     {
                         let ids: Vec<String> = prompt.attachments().map(|item| item.id).collect();
-                        attachments::share_attachments(tx, parent, thread, &ids)?;
+                        attachments::share_attachments(tx, parent, thread, &ids).await?;
                     }
-                    attachments::claim_prompt(tx, &ctx.principal.key(), thread, prompt)?;
-                    Some(runs::enqueue(tx, thread, NewRun::new(prompt))?)
+                    attachments::claim_prompt(tx, &ctx.principal.key(), thread, prompt).await?;
+                    Some(runs::enqueue(tx, thread, NewRun::new(prompt)).await?)
                 } else {
                     None
                 };
                 let launched = Launched { thread, run };
                 if let Some(submission) = &submission {
-                    submission.record(tx, thread, &launched)?;
+                    submission.record(tx, thread, &launched).await?;
                 }
                 tx.after(move || {
                     ws.relist(thread);
@@ -286,21 +293,23 @@ impl Workspace {
     ) -> Result<Sent, Error> {
         let thread = args.thread;
         let key = args.request_id.take();
-        let submission = key.map(|key| receipts::SEND.bind(ctx, key, &args));
+        let submission = key
+            .map(|key| receipts::SEND.bind(ctx, key, &args))
+            .transpose()?;
         let principal = ctx.principal.clone();
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
+            .write(async move |tx| {
                 if let Some(submission) = &submission
-                    && let Some(sent) = submission.replay_delivery(tx, Some(thread))?
+                    && let Some(sent) = submission.replay_delivery(tx, Some(thread)).await?
                 {
                     return Ok(sent);
                 }
-                let steer = runs::active_run_from(tx, thread)?;
+                let steer = runs::active_run_from(tx, thread).await?;
                 if let Some(prompt) = &args.prompt {
-                    attachments::claim_prompt(tx, &principal.key(), thread, prompt)?;
+                    attachments::claim_prompt(tx, &principal.key(), thread, prompt).await?;
                 }
-                let held = runs::take_held(tx, thread)?;
+                let held = runs::take_held(tx, thread).await?;
                 let (prompt, origin) = merge_held(&held, args.prompt);
                 let prompt = &prompt;
                 let run = runs::enqueue(
@@ -311,17 +320,23 @@ impl Workspace {
                         steers: steer,
                         ..NewRun::new(prompt)
                     },
-                )?;
+                )
+                .await?;
                 let sent = Sent { run };
                 if let Some(submission) = &submission {
-                    submission.record(tx, thread, &sent)?;
+                    submission.record(tx, thread, &sent).await?;
                 }
                 if let Some(active) = steer {
-                    tx.execute(
+                    let __sqlx_arg50_0 = run.stored();
+                    let __sqlx_arg50_1 = active.stored();
+                    sqlx::query!(
                         "UPDATE runs SET steers = ?2 WHERE id = ?1",
-                        params![run, active],
-                    )?;
-                    store::withdraw_pending(tx, Some(active), Withdrawal::Steered)?;
+                        __sqlx_arg50_0,
+                        __sqlx_arg50_1,
+                    )
+                    .execute(&mut **tx)
+                    .await?;
+                    store::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
                 }
                 tx.after(move || {
                     ws.relist(thread);
@@ -344,20 +359,23 @@ impl Workspace {
         let stop_key = input.request_id.clone();
         let launched = self
             .db
-            .write(move |tx| {
+            .write(async move |tx| {
                 let key = &input.request_id;
-                let committed =
-                    match receipts::LAUNCH.delivered(tx, &namespace, key, input.thread)? {
-                        Some(launched) => Some(launched),
-                        None => receipts::SEND
-                            .delivered(tx, &namespace, key, input.thread)?
-                            .map(|sent| Launched {
-                                thread: input.thread,
-                                run: Some(sent.run),
-                            }),
-                    };
+                let committed = match receipts::LAUNCH
+                    .delivered(tx, &namespace, key, input.thread)
+                    .await?
+                {
+                    Some(launched) => Some(launched),
+                    None => receipts::SEND
+                        .delivered(tx, &namespace, key, input.thread)
+                        .await?
+                        .map(|sent| Launched {
+                            thread: input.thread,
+                            run: Some(sent.run),
+                        }),
+                };
                 let committed = if let Some(found) = committed
-                    && let Some(child) = StoredThread::find(tx, found.thread)?
+                    && let Some(child) = StoredThread::find(tx, found.thread).await?
                 {
                     let binding = child.into_binding();
                     if binding.parent != Some(input.parent)
@@ -369,11 +387,18 @@ impl Workspace {
                 } else {
                     None
                 };
-                tx.execute(
+                let __sqlx_arg51_0 = namespace;
+                let __sqlx_arg51_1 = input.thread.stored();
+                let __sqlx_arg51_2 = key.as_str();
+                sqlx::query!(
                     "INSERT OR IGNORE INTO cancelled_deliveries (namespace, child, request_id)
-                 VALUES (?1, ?2, ?3)",
-                    params![namespace, input.thread, key.as_str()],
-                )?;
+                     VALUES (?1, ?2, ?3)",
+                    __sqlx_arg51_0,
+                    __sqlx_arg51_1,
+                    __sqlx_arg51_2,
+                )
+                .execute(&mut **tx)
+                .await?;
                 Ok(committed)
             })
             .await?;
@@ -413,29 +438,30 @@ impl Workspace {
             request_id,
         } = args;
         let submission = request_id
-            .map(|key| receipts::STOP.bind(ctx, key, &receipts::stop_input(thread, scope)));
+            .map(|key| receipts::STOP.bind(ctx, key, &receipts::stop_input(thread, scope)))
+            .transpose()?;
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
+            .write(async move |tx| {
                 if let Some(submission) = &submission
-                    && let Some(stopped) = submission.replay(tx)?
+                    && let Some(stopped) = submission.replay(tx).await?
                 {
                     return Ok(stopped);
                 }
-                store::require_thread(tx, thread)?;
+                store::require_thread(tx, thread).await?;
                 if let StopScope::Run { run } = scope
-                    && runs::read_run(tx, thread, Some(run))?.is_none()
+                    && runs::read_run(tx, thread, Some(run)).await?.is_none()
                 {
                     return Err(Error::NoRun { thread, run });
                 }
-                let waiting = super::admission::waiting_group(tx, thread)?;
-                let cancellation = runs::cancel(tx, thread, scope)?;
+                let waiting = super::admission::waiting_group(tx, thread).await?;
+                let cancellation = runs::cancel(tx, thread, scope).await?;
                 if let Some(group) = waiting {
-                    ws.wake_quota(tx, &group)?;
+                    ws.wake_quota(tx, &group).await?;
                 }
                 let active = cancellation.active;
                 if let Some(active) = active {
-                    store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled)?;
+                    store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
                 }
                 // A turn stop addresses the attempt that was running, not a
                 // later queued run. Only when nothing was running does the
@@ -445,8 +471,8 @@ impl Workspace {
                     StopScope::Turn | StopScope::All => active,
                 };
                 let addressed = match addressed {
-                    Some(run) => runs::read_run(tx, thread, Some(run))?,
-                    None => runs::read_run(tx, thread, None)?,
+                    Some(run) => runs::read_run(tx, thread, Some(run)).await?,
+                    None => runs::read_run(tx, thread, None).await?,
                 };
                 let stopped = match addressed {
                     Some(run) => Stopped {
@@ -459,10 +485,10 @@ impl Workspace {
                     },
                 };
                 if let Some(submission) = &submission {
-                    submission.record(tx, thread, &stopped)?;
+                    submission.record(tx, thread, &stopped).await?;
                 }
                 let delegations =
-                    scope == StopScope::All && delegations::stop_delegations_of(tx, thread)?;
+                    scope == StopScope::All && delegations::stop_delegations_of(tx, thread).await?;
                 tx.after(move || {
                     ws.wake(thread);
                     if delegations {
@@ -481,8 +507,8 @@ impl Workspace {
     pub(crate) async fn retry_setup(self: &Arc<Self>, thread: ThreadId) -> Result<(), Error> {
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                store::require_thread(tx, thread)?;
+            .write(async move |tx| {
+                store::require_thread(tx, thread).await?;
                 tx.after(move || ws.prepare(thread));
                 Ok(())
             })
@@ -493,8 +519,8 @@ impl Workspace {
     pub(crate) async fn release_queue(self: &Arc<Self>, thread: ThreadId) -> Result<(), Error> {
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                runs::release(tx, thread)?;
+            .write(async move |tx| {
+                runs::release(tx, thread).await?;
                 tx.after(move || {
                     ws.relist(thread);
                     ws.wake(thread);
@@ -517,16 +543,17 @@ impl Workspace {
         let ws = Arc::clone(self);
         let (current, updated) = self
             .db
-            .write(move |tx| {
-                let record = StoredThread::require(tx, thread)?;
+            .write(async move |tx| {
+                let record = StoredThread::require(tx, thread).await?;
                 let in_worktree = record.worktree.is_some();
                 let current = record.metadata();
                 if let Patch::Set(project) = &changes.project {
-                    store::StoredProject::require(tx, project)?;
+                    store::StoredProject::require(tx, project).await?;
                 }
                 let harness = record.saved_session().title;
                 let prompt = match changes.title {
-                    Patch::Clear => runs::replay_prompts(tx, thread, false)?
+                    Patch::Clear => runs::replay_prompts(tx, thread, false)
+                        .await?
                         .pop()
                         .map(|turn| turn.prompt),
                     _ => None,
@@ -540,7 +567,7 @@ impl Workspace {
                         prompt: prompt.as_deref(),
                     },
                 )?;
-                store::save_metadata(tx, thread, &updated)?;
+                store::save_metadata(tx, thread, &updated).await?;
                 let title = match &updated.title {
                     threads::Title::User(title) if updated.title != current.title => {
                         Some(title.clone())
@@ -582,8 +609,9 @@ impl Workspace {
         let (binding, removal) = if remove_worktree {
             let path = self
                 .db
-                .read(move |db| {
-                    StoredThread::require(db, thread)?
+                .read(async move |db| {
+                    StoredThread::require(db, thread)
+                        .await?
                         .into_binding()
                         .checkout
                         .worktree
@@ -597,14 +625,14 @@ impl Workspace {
             let ws = Arc::clone(self);
             let (reply, closed) = oneshot::channel();
             self.db
-                .write(move |tx| {
-                    let binding = StoredThread::require(tx, thread)?.into_binding();
+                .write(async move |tx| {
+                    let binding = StoredThread::require(tx, thread).await?.into_binding();
                     if binding.checkout.worktree.as_deref() != Some(owned.as_str()) {
                         return Err(threads::Rejection::Moved.into());
                     }
-                    runs::require_idle(tx, thread)?;
-                    Self::require_unused(tx, &owned, Some(thread))?;
-                    git::reserve_removal(tx, &owned, false)?;
+                    runs::require_idle(tx, thread).await?;
+                    Self::require_unused(tx, &owned, Some(thread)).await?;
+                    git::reserve_removal(tx, &owned, false).await?;
                     tx.after(move || ws.post(thread, ThreadMsg::Close(reply)));
                     Ok(())
                 })
@@ -651,25 +679,28 @@ impl Workspace {
         let ws = Arc::clone(self);
         let binding = self
             .db
-            .write(move |tx| {
-                let binding = StoredThread::require(tx, thread)?.into_binding();
+            .write(async move |tx| {
+                let binding = StoredThread::require(tx, thread).await?.into_binding();
                 if let Some((path, token)) = release {
                     // A send can queue work while the removal is being
                     // prepared.
-                    runs::require_idle(tx, thread)?;
-                    git::arm_removal(tx, &path, &token)?;
-                } else if git::thread_checkout_removing(tx, thread)? {
+                    runs::require_idle(tx, thread).await?;
+                    git::arm_removal(tx, &path, &token).await?;
+                } else if git::thread_checkout_removing(tx, thread).await? {
                     return Err(viz_git::Error::Busy.into());
                 }
-                delegations::release_delegations_of(tx, thread)?;
-                let waiting = super::admission::waiting_group(tx, thread)?;
-                let waiters = match runs::active_run_from(tx, thread)? {
-                    Some(run) => super::admission::released(tx, run)?,
+                delegations::release_delegations_of(tx, thread).await?;
+                let waiting = super::admission::waiting_group(tx, thread).await?;
+                let waiters = match runs::active_run_from(tx, thread).await? {
+                    Some(run) => super::admission::released(tx, run).await?,
                     None => Vec::new(),
                 };
-                tx.execute("DELETE FROM threads WHERE id = ?1", [thread])?;
+                let __sqlx_arg52_0 = thread.stored();
+                sqlx::query!("DELETE FROM threads WHERE id = ?1", __sqlx_arg52_0,)
+                    .execute(&mut **tx)
+                    .await?;
                 if let Some(group) = waiting {
-                    ws.wake_quota(tx, &group)?;
+                    ws.wake_quota(tx, &group).await?;
                 }
                 tx.after_views(move |views| {
                     for waiter in waiters {

@@ -49,14 +49,14 @@ impl Workspace {
         // no queue position and may temporarily exceed a group's active count.
         let begun = self
             .db
-            .write(move |tx| {
-                if !super::store::thread_exists(tx, thread)?
-                    || super::git::thread_checkout_removing(tx, thread)?
+            .write(async move |tx| {
+                if !super::store::thread_exists(tx, thread).await?
+                    || super::git::thread_checkout_removing(tx, thread).await?
                 {
                     return Ok(None);
                 }
-                let (run, entry) = runs::begin_unprompted(tx, thread)?;
-                Ok(Some((run, entry, runs::has_queue(tx, thread)?)))
+                let (run, entry) = runs::begin_unprompted(tx, thread).await?;
+                Ok(Some((run, entry, runs::has_queue(tx, thread).await?)))
             })
             .await?;
         let Some((run, entry, queued)) = begun else {
@@ -155,15 +155,16 @@ impl Workspace {
         let unresolved = turn.unresolved.clone();
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
+            .write(async move |tx| {
                 // Settled already, by recovery: only the turn's bookkeeping is
                 // left. A stop does not settle, so a running run here is still
                 // the attempt this turn owns.
-                let current = runs::status(tx, thread, run)? == Some(RunStatus::Running);
+                let current = runs::status(tx, thread, run).await? == Some(RunStatus::Running);
                 let relist = if current {
                     for id in unresolved {
-                        super::store::withdraw_gone(tx, thread, id, false)?;
+                        super::store::withdraw_gone(tx, thread, id, false).await?;
                     }
+                    let watched = tx.is_watched(thread);
                     runs::settle_turn(
                         tx,
                         thread,
@@ -175,14 +176,15 @@ impl Workspace {
                             snapshot,
                             natural: settlement,
                             natural_end: &natural_end,
-                            watched: tx.is_watched(thread),
+                            watched,
                         },
-                    )?
+                    )
+                    .await?
                 } else {
                     false
                 };
                 let waiters = if current {
-                    admission::released(tx, run)?
+                    admission::released(tx, run).await?
                 } else {
                     Vec::new()
                 };
@@ -225,18 +227,14 @@ impl Workspace {
         let fallback = announce.clone();
         let settled = self
             .db
-            .write(move |tx| {
-                if runs::status(tx, thread, run)? != Some(RunStatus::Running) {
+            .write(async move |tx| {
+                if runs::status(tx, thread, run).await? != Some(RunStatus::Running) {
                     return Ok(());
                 }
-                runs::settle_simple(
-                    tx,
-                    thread,
-                    run,
-                    Settlement::orphaned(),
-                    tx.is_watched(thread),
-                )?;
-                announce(tx, admission::released(tx, run)?);
+                let watched = tx.is_watched(thread);
+                runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched).await?;
+                let waiters = admission::released(tx, run).await?;
+                announce(tx, waiters);
                 Ok(())
             })
             .await;
@@ -244,9 +242,10 @@ impl Workspace {
             tracing::warn!(%thread, %run, %settling, "settling an abandoned run");
             if let Err(error) = self
                 .db
-                .write(move |tx| {
-                    runs::mark_unsettled(tx, run, &message)?;
-                    fallback(tx, admission::released(tx, run)?);
+                .write(async move |tx| {
+                    runs::mark_unsettled(tx, run, &message).await?;
+                    let waiters = admission::released(tx, run).await?;
+                    fallback(tx, waiters);
                     Ok(())
                 })
                 .await
@@ -270,14 +269,14 @@ impl Workspace {
         let prompt = claim.prompt;
         let (cwd, handoff, saved) = self
             .db
-            .read(move |db| {
-                let binding = StoredThread::require(db, thread)?.into_binding();
-                let handoff = binding
-                    .session
-                    .handoff
-                    .as_ref()
-                    .map(|from| handoff_note(db, thread, &binding.checkout.cwd, from))
-                    .transpose()?;
+            .read(async move |db| {
+                let binding = StoredThread::require(db, thread).await?.into_binding();
+                let handoff = match binding.session.handoff.as_ref() {
+                    Some(from) => {
+                        Some(handoff_note(db, thread, &binding.checkout.cwd, from).await?)
+                    }
+                    None => None,
+                };
                 Ok((binding.checkout.cwd, handoff, binding.session))
             })
             .await?;
@@ -334,18 +333,18 @@ impl Workspace {
         let session = session.to_owned();
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                if runs::status(tx, thread, run)? != Some(RunStatus::Running) {
+            .write(async move |tx| {
+                if runs::status(tx, thread, run).await? != Some(RunStatus::Running) {
                     return Ok(());
                 }
                 let persisted = !prepared.is_empty() || snapshot.is_some();
-                attachments::link_media_blobs(tx, thread, &extracted)?;
+                attachments::link_media_blobs(tx, thread, &extracted).await?;
                 let relist = match snapshot {
-                    Some(snapshot) => persist_snapshot(tx, thread, snapshot, None)?,
+                    Some(snapshot) => persist_snapshot(tx, thread, snapshot, None).await?,
                     None => false,
                 };
                 for entry in &prepared {
-                    entry.publish(tx, thread, &session)?;
+                    entry.publish(tx, thread, &session).await?;
                 }
                 tx.after_views(move |views| {
                     let delta = views.live(thread, live);
@@ -400,13 +399,13 @@ fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, Error> {
 }
 
 /// Load the durable turns for the first prompt after a move.
-fn handoff_note(
-    db: &rusqlite::Connection,
+async fn handoff_note(
+    db: &mut sqlx::SqliteConnection,
     thread: ThreadId,
     cwd: &str,
     handoff: &Handoff,
 ) -> Result<String, Error> {
-    let turns = runs::replay_prompts(db, thread, true)?;
+    let turns = runs::replay_prompts(db, thread, true).await?;
     let reason = match handoff {
         Handoff::Moved { from } => Reason::Moved { from, to: cwd },
         Handoff::Reopened => Reason::Reopened,
@@ -423,7 +422,7 @@ fn handoff_note(
 mod tests {
     use std::collections::BTreeMap;
 
-    use rusqlite::params;
+    use crate::workspace::ids::StoredId;
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
     use viz_protocol::{
@@ -476,18 +475,31 @@ mod tests {
             let prompt = store::json(&ProtocolPrompt::new("prompt")).expect("prompt");
             self.ws
                 .db
-                .write(move |tx| {
-                    tx.execute(
+                .write(async move |tx| {
+                    let thread_id = StoredId::stored(thread);
+                    let now = store::now();
+                    sqlx::query!(
                         "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, session)
                          VALUES (?1, '', 0, 'echo', ?2, ?3, ?4)",
-                        params![thread, cwd, store::now(), session],
-                    )?;
+                        thread_id,
+                        cwd,
+                        now,
+                        session,
+                    )
+                    .execute(&mut **tx)
+                    .await?;
                     let run = RunId::new();
-                    tx.execute(
+                    let run_id = StoredId::stored(run);
+                    let thread_id = StoredId::stored(thread);
+                    sqlx::query!(
                         "INSERT INTO runs (id, thread, kind, status, prompt)
                          VALUES (?1, ?2, 'prompt', 'running', ?3)",
-                        params![run, thread, prompt],
-                    )?;
+                        run_id,
+                        thread_id,
+                        prompt,
+                    )
+                    .execute(&mut **tx)
+                    .await?;
                     Ok((thread, run))
                 })
                 .await
@@ -499,12 +511,18 @@ mod tests {
             let run = RunId::new();
             self.ws
                 .db
-                .write(move |tx| {
-                    tx.execute(
+                .write(async move |tx| {
+                    let run_id = StoredId::stored(run);
+                    let thread_id = StoredId::stored(thread);
+                    sqlx::query!(
                         "INSERT INTO runs (id, thread, kind, status, prompt)
                          VALUES (?1, ?2, 'prompt', 'queued', ?3)",
-                        params![run, thread, prompt],
-                    )?;
+                        run_id,
+                        thread_id,
+                        prompt,
+                    )
+                    .execute(&mut **tx)
+                    .await?;
                     Ok(())
                 })
                 .await
@@ -566,7 +584,7 @@ mod tests {
         ) -> Result<(), Error> {
             self.ws
                 .db
-                .write(move |tx| {
+                .write(async move |tx| {
                     let natural_end = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
                     runs::settle_turn(
                         tx,
@@ -582,6 +600,7 @@ mod tests {
                             watched: false,
                         },
                     )
+                    .await
                     .map(drop)
                 })
                 .await
@@ -599,20 +618,21 @@ mod tests {
             let (status, requested_at, late_outcome, end_entry) = self
                 .ws
                 .db
-                .read(move |db| {
-                    Ok(db.query_row(
+                .read(async move |db| {
+                    let stored_run = run.stored();
+                    let row = sqlx::query!(
                         "SELECT status, stop_requested_at, late_outcome, end_entry
                          FROM runs WHERE id = ?1",
-                        [run],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                                row.get(3)?,
-                            ))
-                        },
-                    )?)
+                        stored_run,
+                    )
+                    .fetch_one(&mut *db)
+                    .await?;
+                    Ok((
+                        row.status,
+                        row.stop_requested_at,
+                        row.late_outcome,
+                        row.end_entry,
+                    ))
                 })
                 .await
                 .expect("run row");
@@ -627,11 +647,17 @@ mod tests {
         async fn entries(&self, thread: ThreadId) -> Vec<EntryData> {
             self.ws
                 .db
-                .read(move |db| {
-                    db.prepare("SELECT data FROM entries WHERE thread = ?1 ORDER BY seq")?
-                        .query_map([thread], |row| row.get::<_, String>(0))?
-                        .map(|data| store::from_json::<EntryData>(&data?))
-                        .collect::<Result<Vec<_>, _>>()
+                .read(async move |db| {
+                    let stored_thread = thread.stored();
+                    let rows = sqlx::query_scalar!(
+                        "SELECT data FROM entries WHERE thread = ?1 ORDER BY seq",
+                        stored_thread,
+                    )
+                    .fetch_all(&mut *db)
+                    .await?;
+                    rows.into_iter()
+                        .map(|data| store::from_json::<EntryData>(&data))
+                        .collect()
                 })
                 .await
                 .expect("entries")
@@ -923,13 +949,13 @@ mod tests {
         fixture
             .ws
             .db
-            .write(move |tx| runs::cancel(tx, thread, StopScope::Run { run }))
+            .write(async move |tx| runs::cancel(tx, thread, StopScope::Run { run }).await)
             .await
             .expect("stop");
         fixture
             .ws
             .db
-            .write(|tx| runs::recover(tx))
+            .write(async |tx| runs::recover(tx).await)
             .await
             .expect("recover");
 
@@ -951,7 +977,7 @@ mod tests {
         fixture
             .ws
             .db
-            .write(move |tx| runs::cancel(tx, thread, StopScope::Run { run }))
+            .write(async move |tx| runs::cancel(tx, thread, StopScope::Run { run }).await)
             .await
             .expect("stop intent");
         let admitted = fixture
@@ -970,12 +996,14 @@ mod tests {
         let pending: i64 = fixture
             .ws
             .db
-            .read(move |db| {
-                Ok(db.query_row(
+            .read(async move |db| {
+                let stored_run = run.stored();
+                Ok(sqlx::query_scalar!(
                     "SELECT COUNT(*) FROM run_requests WHERE run = ?1",
-                    [run],
-                    |row| row.get(0),
-                )?)
+                    stored_run,
+                )
+                .fetch_one(&mut *db)
+                .await?)
             })
             .await
             .expect("pending requests");
@@ -991,18 +1019,20 @@ mod tests {
         fixture
             .ws
             .db
-            .write(move |tx| runs::cancel(tx, thread, StopScope::Run { run }))
+            .write(async move |tx| runs::cancel(tx, thread, StopScope::Run { run }).await)
             .await
             .expect("stop intent");
         fixture
             .ws
             .db
-            .write(|db| {
-                db.execute_batch(
+            .write(async |db| {
+                sqlx::raw_sql(
                     "CREATE TRIGGER fail_end_entry BEFORE INSERT ON entries BEGIN
                          SELECT RAISE(ABORT, 'injected end entry failure');
                      END;",
-                )?;
+                )
+                .execute(&mut **db)
+                .await?;
                 Ok(())
             })
             .await
@@ -1031,13 +1061,15 @@ mod tests {
         fixture
             .ws
             .db
-            .write(|db| {
-                db.execute_batch(
+            .write(async |db| {
+                sqlx::raw_sql(
                     "CREATE TRIGGER fail_settlement BEFORE UPDATE ON runs
                      WHEN NEW.status <> 'running' BEGIN
                          SELECT RAISE(ABORT, 'injected settlement failure');
                      END;",
-                )?;
+                )
+                .execute(&mut **db)
+                .await?;
                 Ok(())
             })
             .await

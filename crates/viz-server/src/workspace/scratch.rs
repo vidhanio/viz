@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, params};
+use sqlx::SqliteConnection;
 use tokio_util::sync::CancellationToken;
 
 use super::{OpenError, Workspace, canonical, store};
@@ -12,8 +12,13 @@ use crate::{error::Error, workspace::decisions::placement};
 pub(super) struct PreparedScratch(String);
 
 impl PreparedScratch {
-    pub(super) fn adopt(self, db: &Connection) -> Result<String, Error> {
-        if db.execute("DELETE FROM scratch_stages WHERE path = ?1", [&self.0])? == 0 {
+    pub(super) async fn adopt(self, db: &mut SqliteConnection) -> Result<String, Error> {
+        let removed = sqlx::query("DELETE FROM scratch_stages WHERE path = ?1")
+            .bind(&self.0)
+            .execute(db)
+            .await?
+            .rows_affected();
+        if removed == 0 {
             return Err(Error::unavailable("scratch stage expired"));
         }
         Ok(self.0)
@@ -58,11 +63,17 @@ impl Workspace {
         let cwd = store::path_text(&path)?.to_owned();
         let cwd = self
             .db
-            .write(move |tx| {
-                tx.execute(
+            .write(async move |tx| {
+                let now = store::now();
+                let __sqlx_arg28_0 = cwd.clone();
+                let __sqlx_arg28_1 = now;
+                sqlx::query!(
                     "INSERT INTO scratch_stages (path, created_at) VALUES (?1, ?2)",
-                    params![cwd, store::now()],
-                )?;
+                    __sqlx_arg28_0,
+                    __sqlx_arg28_1,
+                )
+                .execute(&mut **tx)
+                .await?;
                 Ok(cwd)
             })
             .await?;

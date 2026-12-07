@@ -8,7 +8,7 @@ use std::{
 };
 
 use notify::{Event, EventKind, RecursiveMode, Watcher as _, event::RemoveKind};
-use rusqlite::{Connection, params};
+use sqlx::SqliteConnection;
 use tokio::sync::Notify;
 use viz_git::Repository;
 use viz_protocol::{
@@ -17,48 +17,56 @@ use viz_protocol::{
 };
 
 use super::{Workspace, store, worktree};
-use crate::{error::Error, workspace::decisions::placement::Checkout};
+use crate::{
+    error::Error,
+    workspace::{StoredId, decisions::placement::Checkout},
+};
 
 /// Seeds new checkout rows before their project and thread changes are
 /// projected.
-pub(super) fn sync_checkout_paths(db: &Connection) -> Result<(), Error> {
-    db.execute(
-        "DELETE FROM checkouts WHERE path NOT IN (SELECT path FROM checkout_paths)",
-        [],
-    )?;
-    let paths = db
-        .prepare_cached(
-            "SELECT path FROM checkout_paths WHERE path NOT IN (SELECT path FROM checkouts)",
-        )?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    observe(db, &paths)
+pub(super) async fn sync_checkout_paths(db: &mut SqliteConnection) -> Result<(), Error> {
+    sqlx::query("DELETE FROM checkouts WHERE path NOT IN (SELECT path FROM checkout_paths)")
+        .execute(&mut *db)
+        .await?;
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM checkout_paths WHERE path NOT IN (SELECT path FROM checkouts)",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    observe(db, &paths).await
 }
 
-fn observe(db: &Connection, paths: &[String]) -> Result<(), Error> {
-    let mut save = db.prepare_cached(
-        "INSERT INTO checkouts (path, is_git, branch) VALUES (?1, ?2, ?3)
-         ON CONFLICT(path) DO UPDATE SET is_git = excluded.is_git, branch = excluded.branch
-         WHERE checkouts.is_git IS NOT excluded.is_git OR checkouts.branch IS NOT excluded.branch",
-    )?;
+async fn observe(db: &mut SqliteConnection, paths: &[String]) -> Result<(), Error> {
     for path in paths {
         let head = viz_git::fast_head_branch(Path::new(path));
-        save.execute(params![path, head.is_some(), head.flatten()])?;
+        let __sqlx_arg12_0 = path;
+        let __sqlx_arg12_1 = head.is_some();
+        let __sqlx_arg12_2 = head.flatten();
+        sqlx::query!(
+            "INSERT INTO checkouts (path, is_git, branch) VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET is_git = excluded.is_git, branch = excluded.branch
+             WHERE checkouts.is_git IS NOT excluded.is_git
+                OR checkouts.branch IS NOT excluded.branch",
+            __sqlx_arg12_0,
+            __sqlx_arg12_1,
+            __sqlx_arg12_2,
+        )
+        .execute(&mut *db)
+        .await?;
     }
     Ok(())
 }
 
-pub(super) fn refresh_checkouts(db: &Connection) -> Result<(), Error> {
-    sync_checkout_paths(db)?;
-    let paths = checkout_paths(db)?;
-    observe(db, &paths)
+pub(super) async fn refresh_checkouts(db: &mut SqliteConnection) -> Result<(), Error> {
+    sync_checkout_paths(db).await?;
+    let paths = checkout_paths(db).await?;
+    observe(db, &paths).await
 }
 
-fn checkout_paths(db: &Connection) -> Result<Vec<String>, Error> {
-    Ok(db
-        .prepare_cached("SELECT path FROM checkout_paths")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+async fn checkout_paths(db: &mut SqliteConnection) -> Result<Vec<String>, Error> {
+    Ok(sqlx::query_scalar("SELECT path FROM checkout_paths")
+        .fetch_all(db)
+        .await?)
 }
 
 fn head_event(event: &Event) -> bool {
@@ -98,7 +106,7 @@ impl Workspace {
         let mut registered = HashSet::<PathBuf>::new();
         loop {
             let result = async {
-                let paths = self.db.read(checkout_paths).await?;
+                let paths = self.db.read(async |db| checkout_paths(db).await).await?;
                 let desired = tokio::task::spawn_blocking(move || {
                     paths.iter().flat_map(|path| {
                         let checkout = Path::new(path);
@@ -122,7 +130,9 @@ impl Workspace {
                         Err(error) => tracing::warn!(path = %dir.display(), %error, "watching checkout branches"),
                     }
                 }
-                self.db.write(|tx| refresh_checkouts(tx)).await
+                self.db
+                    .write(async |tx| refresh_checkouts(tx).await)
+                    .await
             }.await;
             if let Err(error) = result {
                 tracing::warn!(error = %viz_rpc::Report(&error), "recording checkout branches");
@@ -157,7 +167,7 @@ impl Workspace {
     ) -> Result<(String, Repository), Error> {
         let cwd = self
             .db
-            .read(move |db| store::thread_cwd(db, thread))
+            .read(async move |db| store::thread_cwd(db, thread).await)
             .await?;
         let repo = Repository::discover(Path::new(&cwd), &self.closing).await?;
         Ok((cwd, repo))
@@ -181,15 +191,23 @@ impl Workspace {
         let path = path.to_owned();
         let supervisor = self.supervisor.clone();
         self.db
-            .write(move |tx| {
-                tx.execute("DELETE FROM worktree_removals WHERE path = ?1", [&path])?;
-                let threads = tx
-                    .prepare_cached(
-                        "SELECT id FROM threads
-                 WHERE worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')",
-                    )?
-                    .query_map([path], |row| row.get::<_, ThreadId>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            .write(async move |tx| {
+                sqlx::query("DELETE FROM worktree_removals WHERE path = ?1")
+                    .bind(&path)
+                    .execute(&mut **tx)
+                    .await?;
+                let __sqlx_arg13_0 = path;
+                let rows = sqlx::query!(
+                    "SELECT id FROM threads
+                     WHERE worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')",
+                    __sqlx_arg13_0,
+                )
+                .fetch_all(&mut **tx)
+                .await?;
+                let mut threads = Vec::with_capacity(rows.len());
+                for row in rows {
+                    threads.push(ThreadId::from_stored(&row.id)?);
+                }
                 tx.after(move || {
                     for thread in threads {
                         super::worker::wake(&supervisor, thread);
@@ -214,19 +232,16 @@ impl Workspace {
     /// Startup resolves every intent before queued turns can be claimed. An
     /// unarmed intent never authorized removal of a marked checkout.
     pub(super) async fn recover_worktree_removals(&self) -> Result<(), Error> {
-        let intents = self
+        let intents: Vec<(String, Option<String>, bool)> = self
             .db
-            .read(|db| {
-                Ok(db
-                    .prepare("SELECT path, token, force FROM worktree_removals")?
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, bool>(2)?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            .read(async |db| {
+                let rows = sqlx::query!("SELECT path, token, force FROM worktree_removals",)
+                    .fetch_all(&mut *db)
+                    .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| (row.path, row.token, row.force != 0))
+                    .collect())
             })
             .await?;
         for (path, token, force) in intents {
@@ -237,7 +252,7 @@ impl Workspace {
                     .db
                     .read({
                         let path = path.clone();
-                        move |db| Self::require_unused(db, &path, None)
+                        async move |db| Self::require_unused(db, &path, None).await
                     })
                     .await
                 {
@@ -262,8 +277,13 @@ impl Workspace {
 }
 
 /// The writer orders reservations against run claims and checkout binding.
-pub(super) fn reserve_removal(db: &Connection, path: &str, force: bool) -> Result<(), Error> {
-    let busy = db.query_row(
+pub(super) async fn reserve_removal(
+    db: &mut SqliteConnection,
+    path: &str,
+    force: bool,
+) -> Result<(), Error> {
+    let __sqlx_arg14_0 = path;
+    let busy = sqlx::query_scalar!(
         "SELECT EXISTS (
             SELECT 1 FROM worktree_removals AS r
             WHERE r.path = ?1 OR (r.path >= ?1 || '/' AND r.path < ?1 || '0')
@@ -272,49 +292,79 @@ pub(super) fn reserve_removal(db: &Connection, path: &str, force: bool) -> Resul
             SELECT 1 FROM runs JOIN threads ON threads.id = runs.thread
             WHERE runs.status = 'running'
               AND (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
-         )",
-        [path],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if busy {
+         ) != 0",
+        __sqlx_arg14_0,
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if busy != 0 {
         return Err(viz_git::Error::Busy.into());
     }
-    db.execute(
+    let __sqlx_arg15_0 = path;
+    let __sqlx_arg15_1 = force;
+    sqlx::query!(
         "INSERT INTO worktree_removals (path, force) VALUES (?1, ?2)",
-        params![path, force],
-    )?;
+        __sqlx_arg15_0,
+        __sqlx_arg15_1,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
-pub(super) fn arm_removal(db: &Connection, path: &str, token: &str) -> Result<(), Error> {
-    db.execute(
+pub(super) async fn arm_removal(
+    db: &mut SqliteConnection,
+    path: &str,
+    token: &str,
+) -> Result<(), Error> {
+    let __sqlx_arg16_0 = path;
+    let __sqlx_arg16_1 = token;
+    sqlx::query!(
         "UPDATE worktree_removals SET token = ?2 WHERE path = ?1",
-        params![path, token],
-    )?;
+        __sqlx_arg16_0,
+        __sqlx_arg16_1,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
-pub(super) fn thread_checkout_removing(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
-    Ok(db.prepare_cached(
+pub(super) async fn thread_checkout_removing(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<bool, Error> {
+    let __sqlx_arg17_0 = thread.stored();
+    Ok(sqlx::query_scalar!(
         "SELECT EXISTS (
             SELECT 1 FROM threads AS t JOIN worktree_removals AS r
             WHERE t.id = ?1 AND (
-                t.worktree = r.path OR t.cwd = r.path OR (t.cwd >= r.path || '/' AND t.cwd < r.path || '0')
+                t.worktree = r.path OR t.cwd = r.path
+                OR (t.cwd >= r.path || '/' AND t.cwd < r.path || '0')
             )
-        )",
-    )?.query_row([thread], |row| row.get(0))?)
+        ) != 0",
+        __sqlx_arg17_0,
+    )
+    .fetch_one(&mut *db)
+    .await?
+        != 0)
 }
 
-pub(super) fn admit_checkout(db: &Connection, checkout: &Checkout) -> Result<(), Error> {
-    let removing = db
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM worktree_removals AS r
-         WHERE ?2 = r.path OR ?1 = r.path OR (?1 >= r.path || '/' AND ?1 < r.path || '0'))",
-        )?
-        .query_row(params![checkout.cwd, checkout.worktree], |row| {
-            row.get::<_, bool>(0)
-        })?;
-    if removing {
+pub(super) async fn admit_checkout(
+    db: &mut SqliteConnection,
+    checkout: &Checkout,
+) -> Result<(), Error> {
+    let __sqlx_arg18_0 = checkout.cwd.clone();
+    let __sqlx_arg18_1 = checkout.worktree.clone();
+    let removing = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM worktree_removals AS r
+         WHERE ?2 = r.path OR ?1 = r.path
+           OR (?1 >= r.path || '/' AND ?1 < r.path || '0')) != 0",
+        __sqlx_arg18_0,
+        __sqlx_arg18_1,
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if removing != 0 {
         return Err(viz_git::Error::Busy.into());
     }
     Ok(())

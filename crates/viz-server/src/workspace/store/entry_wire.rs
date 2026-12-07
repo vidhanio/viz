@@ -606,8 +606,8 @@ pub(in crate::workspace) async fn read_entry(
     let blobs = workspace.blobs.clone();
     let (stored, file) = workspace
         .db
-        .read(move |db| {
-            let stored = entry_payload(db, thread, entry)?;
+        .read(async move |db| {
+            let stored = entry_payload(db, thread, entry).await?;
             let file = stored.open(&blobs)?;
             Ok((stored, file))
         })

@@ -161,11 +161,11 @@ impl ThreadInbox {
         let run = turn.run;
         let (stop, steer) = ws
             .db
-            .read(move |db| {
-                let running = runs::status(db, thread, run)? == Some(RunStatus::Running);
+            .read(async move |db| {
+                let running = runs::status(db, thread, run).await? == Some(RunStatus::Running);
                 Ok((
-                    !running || runs::stop_requested(db, run)?,
-                    running && runs::steer_requested(db, run)?,
+                    !running || runs::stop_requested(db, run).await?,
+                    running && runs::steer_requested(db, run).await?,
                 ))
             })
             .await?;
@@ -295,10 +295,11 @@ impl Workspace {
         let id = Uuid::new_v4();
         let (reply, result) = oneshot::channel();
         self.db
-            .write(move |tx| {
+            .write(async move |tx| {
                 let relist =
-                    sessions::stage_configuration(tx, thread, Configuration { id, changes })?;
-                let active = runs::active_run_from(tx, thread)?.is_some();
+                    sessions::stage_configuration(tx, thread, Configuration { id, changes })
+                        .await?;
+                let active = runs::active_run_from(tx, thread).await?.is_some();
                 tx.after(move || {
                     ws.session_changed(thread, relist);
                     let reply = if active {
@@ -456,7 +457,7 @@ impl Workspace {
     ) -> Result<(), Error> {
         let Some(batch) = self
             .db
-            .read(move |db| sessions::configuration(db, thread, id))
+            .read(async move |db| sessions::configuration(db, thread, id).await)
             .await?
         else {
             return Err(Error::unavailable("thread configuration was removed"));
@@ -492,14 +493,17 @@ impl Workspace {
         if mailbox.lifetime.is_cancelled() {
             return Ok(false);
         }
-        let (claim, head) = self.db.read(move |db| runs::next(db, thread)).await?;
+        let (claim, head) = self
+            .db
+            .read(async move |db| runs::next(db, thread).await)
+            .await?;
         if let Claim::Orphan(run) = claim {
             let ws = Arc::clone(self);
             self.db
-                .write(move |tx| {
-                    if runs::status(tx, thread, run)? == Some(RunStatus::Running) {
-                        runs::settle_simple(tx, thread, run, Settlement::orphaned(), false)?;
-                        let waiters = admission::released(tx, run)?;
+                .write(async move |tx| {
+                    if runs::status(tx, thread, run).await? == Some(RunStatus::Running) {
+                        runs::settle_simple(tx, thread, run, Settlement::orphaned(), false).await?;
+                        let waiters = admission::released(tx, run).await?;
                         tx.after(move || {
                             ws.settled(thread);
                             for waiter in waiters {
@@ -536,9 +540,9 @@ impl Workspace {
         if prepare
             && self
                 .db
-                .read(move |db| {
-                    Ok(store::thread_exists(db, thread)?
-                        && !git::thread_checkout_removing(db, thread)?)
+                .read(async move |db| {
+                    Ok(store::thread_exists(db, thread).await?
+                        && !git::thread_checkout_removing(db, thread).await?)
                 })
                 .await?
         {
@@ -569,22 +573,22 @@ impl Workspace {
         let lifetime = lifetime.clone();
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
+            .write(async move |tx| {
                 if lifetime.is_cancelled() {
                     return Ok(None);
                 }
-                let previous_group = admission::waiting_group(tx, thread)?;
-                let started = head.start(tx, thread, staged.as_ref(), &ws)?;
+                let previous_group = admission::waiting_group(tx, thread).await?;
+                let started = head.start(tx, thread, staged.as_ref(), &ws).await?;
                 if let Some(group) = previous_group
-                    && admission::waiting_group(tx, thread)?.as_ref() != Some(&group)
+                    && admission::waiting_group(tx, thread).await?.as_ref() != Some(&group)
                 {
-                    ws.wake_quota(tx, &group)?;
+                    ws.wake_quota(tx, &group).await?;
                 }
                 let Some((claim, grant)) = started else {
                     return Ok(None);
                 };
                 if let Some(group) = grant.group() {
-                    ws.wake_quota(tx, group)?;
+                    ws.wake_quota(tx, group).await?;
                 }
                 tx.after(move || {
                     ws.changed(Some(thread));

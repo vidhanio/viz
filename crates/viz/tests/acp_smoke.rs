@@ -1314,12 +1314,23 @@ async fn startup_finishes_blob_collection_before_accepting_the_digest_again() ->
         // Simulate a daemon stopped after committing collection and before
         // unlink.
         {
-            let mut db = rusqlite::Connection::open(&daemon.database)?;
-            let tx = db.transaction()?;
-            tx.execute("DELETE FROM blob_stages WHERE blob = ?1", [id])?;
-            tx.execute("DELETE FROM blobs WHERE id = ?1", [id])?;
-            tx.execute("INSERT INTO blob_collections (id) VALUES (?1)", [id])?;
-            tx.commit()?;
+            use sqlx::Connection as _;
+            let url = format!("sqlite://{}", daemon.database.display());
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            let mut tx = db.begin().await?;
+            sqlx::query("DELETE FROM blob_stages WHERE blob = ?1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM blobs WHERE id = ?1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO blob_collections (id) VALUES (?1)")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
         }
         server = daemon.spawn()?;
         let driver = connect(&mut server, &endpoint).await?;
@@ -2255,18 +2266,24 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
                 if summary.id == thread && summary.attention == Some(Attention::Question)
         )));
 
-        let db = rusqlite::Connection::open(&daemon.database)?;
-        // Saving the answer succeeds, but the writer's commit fails after the
-        // deferred constraint is checked. The effect must not have run yet.
-        db.execute_batch(
-            "CREATE TABLE answer_test_parent (id INTEGER PRIMARY KEY);
-             CREATE TABLE answer_test_child (
-                 parent INTEGER REFERENCES answer_test_parent(id) DEFERRABLE INITIALLY DEFERRED
-             );
-             CREATE TRIGGER fail_answer_commit AFTER UPDATE OF pending ON run_requests
-             WHEN OLD.pending = 1 AND NEW.pending = 0
-             BEGIN INSERT INTO answer_test_child VALUES (1); END;",
-        )?;
+        {
+            use sqlx::Connection as _;
+            let url = format!("sqlite://{}", daemon.database.display());
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            // Saving the answer succeeds, but the writer's commit fails after
+            // the deferred constraint is checked. The effect must not have run.
+            sqlx::raw_sql(
+                "CREATE TABLE answer_test_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE answer_test_child (
+                     parent INTEGER REFERENCES answer_test_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER fail_answer_commit AFTER UPDATE OF pending ON run_requests
+                 WHEN OLD.pending = 1 AND NEW.pending = 0
+                 BEGIN INSERT INTO answer_test_child VALUES (1); END;",
+            )
+            .execute(&mut db)
+            .await?;
+        }
         let answer = |colour: &str| AnswerRequest {
             thread,
             request,
@@ -2287,7 +2304,14 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
             ),
             "expected the deferred constraint to reject the commit, got {rejected:?}"
         );
-        db.execute_batch("DROP TRIGGER fail_answer_commit")?;
+        {
+            use sqlx::Connection as _;
+            let url = format!("sqlite://{}", daemon.database.display());
+            let mut db = sqlx::SqliteConnection::connect(&url).await?;
+            sqlx::raw_sql("DROP TRIGGER fail_answer_commit")
+                .execute(&mut db)
+                .await?;
+        }
         client.request(&answer("blue")).await?;
         let WatchPage::Replay { changes, .. } = client
             .request(&WatchWorkspace {

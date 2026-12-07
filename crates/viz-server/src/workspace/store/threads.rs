@@ -1,7 +1,7 @@
 //! Thread records, their persisted session, and projected summaries.
 
-use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use sqlx::SqliteConnection;
 use uuid::Uuid;
 use viz_protocol::{Lifecycle, OptionChange, OptionRole, OptionValue, Standing, ThreadUpdated};
 
@@ -13,10 +13,13 @@ use crate::{
         AttachmentCapabilities, CapacityWait, Command, ConfigOption, SetupFailure, ThreadId,
         ThreadState, ThreadSummary, ThreadWorktree, Usage,
     },
-    workspace::decisions::{
-        lifecycle as triage,
-        placement::Checkout,
-        threads::{Metadata, Title},
+    workspace::{
+        StoredId,
+        decisions::{
+            lifecycle as triage,
+            placement::Checkout,
+            threads::{Metadata, Title},
+        },
     },
 };
 
@@ -126,8 +129,8 @@ pub(in crate::workspace) fn updated(prior: &Metadata, next: &Metadata) -> Thread
     }
 }
 
-pub(in crate::workspace) fn save_metadata(
-    db: &Connection,
+pub(in crate::workspace) async fn save_metadata(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     metadata: &Metadata,
 ) -> Result<(), Error> {
@@ -135,10 +138,19 @@ pub(in crate::workspace) fn save_metadata(
         Title::Derived(title) => (title, false),
         Title::User(title) => (title, true),
     };
-    db.execute(
+    let __sqlx_arg91_0 = thread.stored();
+    let __sqlx_arg91_1 = title;
+    let __sqlx_arg91_2 = user;
+    let __sqlx_arg91_3 = metadata.project.as_deref();
+    sqlx::query!(
         "UPDATE threads SET title = ?2, user_title = ?3, project = ?4 WHERE id = ?1",
-        params![thread, title, user, metadata.project],
-    )?;
+        __sqlx_arg91_0,
+        __sqlx_arg91_1,
+        __sqlx_arg91_2,
+        __sqlx_arg91_3,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -168,49 +180,91 @@ pub(in crate::workspace) struct StoredThread {
     branch: Option<String>,
 }
 
-const COLUMNS: &str = "id, title, user_title, harness, cwd, project, worktree, parent, \
-     parent_environment, archived, unread, updated_at, session, model, thinking, settled_at, \
-     last_input_at, setup_failure, capacity_group, (SELECT branch FROM checkouts WHERE path = threads.worktree)";
+/// The raw row shape before ids and lifecycles are decoded.
+#[derive(Debug, sqlx::FromRow)]
+struct ThreadRow {
+    id: Vec<u8>,
+    title: String,
+    user_title: i64,
+    harness: String,
+    cwd: String,
+    project: Option<String>,
+    worktree: Option<String>,
+    parent: Option<Vec<u8>>,
+    parent_environment: Option<String>,
+    archived: i64,
+    unread: i64,
+    updated_at: i64,
+    session: String,
+    model: Option<String>,
+    thinking: Option<String>,
+    settled_at: Option<i64>,
+    last_input_at: Option<i64>,
+    setup_failure: Option<String>,
+    capacity_group: Option<String>,
+    branch: Option<String>,
+}
 
-impl StoredThread {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            user_title: row.get(2)?,
-            harness: row.get(3)?,
-            cwd: row.get(4)?,
-            project: row.get(5)?,
-            worktree: row.get(6)?,
-            parent: row.get(7)?,
-            parent_environment: row.get(8)?,
+impl ThreadRow {
+    fn into_stored(self) -> Result<StoredThread, Error> {
+        Ok(StoredThread {
+            id: ThreadId::from_stored(&self.id)?,
+            title: self.title,
+            user_title: self.user_title != 0,
+            harness: self.harness,
+            cwd: self.cwd,
+            project: self.project,
+            worktree: self.worktree,
+            parent: self
+                .parent
+                .as_deref()
+                .map(ThreadId::from_stored)
+                .transpose()?,
+            parent_environment: self.parent_environment,
             lifecycle: Lifecycle {
-                standing: row
-                    .get::<_, Option<i64>>(15)?
+                standing: self
+                    .settled_at
                     .map_or(Standing::Open, |at| Standing::Settled { at }),
-                archived: row.get(9)?,
-                unread: row.get(10)?,
+                archived: self.archived != 0,
+                unread: self.unread != 0,
             },
-            updated_at: row.get(11)?,
-            session: row.get(12)?,
-            model: row.get(13)?,
-            thinking: row.get(14)?,
-            last_input_at: row.get(16)?,
-            setup_failure: row.get(17)?,
-            capacity_group: row.get(18)?,
-            branch: row.get(19)?,
+            updated_at: self.updated_at,
+            session: self.session,
+            model: self.model,
+            thinking: self.thinking,
+            setup_failure: self.setup_failure,
+            last_input_at: self.last_input_at,
+            capacity_group: self.capacity_group,
+            branch: self.branch,
         })
     }
+}
 
-    pub(in crate::workspace) fn find(db: &Connection, id: ThreadId) -> Result<Option<Self>, Error> {
-        Ok(db
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM threads WHERE id = ?1"))?
-            .query_row([id], Self::from_row)
-            .optional()?)
+impl StoredThread {
+    pub(in crate::workspace) async fn find(
+        db: &mut SqliteConnection,
+        id: ThreadId,
+    ) -> Result<Option<Self>, Error> {
+        let __sqlx_arg92_0 = id.stored();
+        let row = sqlx::query_as!(
+            ThreadRow,
+            "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
+                    parent_environment, archived, unread, updated_at, session, model, thinking,
+                    settled_at, last_input_at, setup_failure, capacity_group,
+                    (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
+             FROM threads WHERE id = ?1",
+            __sqlx_arg92_0,
+        )
+        .fetch_optional(db)
+        .await?;
+        row.map(ThreadRow::into_stored).transpose()
     }
 
-    pub(in crate::workspace) fn require(db: &Connection, id: ThreadId) -> Result<Self, Error> {
-        Self::find(db, id)?.ok_or(Error::NoThread(id))
+    pub(in crate::workspace) async fn require(
+        db: &mut SqliteConnection,
+        id: ThreadId,
+    ) -> Result<Self, Error> {
+        Self::find(db, id).await?.ok_or(Error::NoThread(id))
     }
 
     /// Whether setup failed and has not succeeded since.
@@ -315,18 +369,19 @@ fn decode_session(thread: ThreadId, text: &str) -> SavedSession {
     })
 }
 
-pub(in crate::workspace) fn pending_configurations(
-    db: &Connection,
+pub(in crate::workspace) async fn pending_configurations(
+    db: &mut SqliteConnection,
 ) -> Result<Vec<(ThreadId, Uuid)>, Error> {
-    let mut query = db.prepare(
-        "SELECT id, session FROM threads WHERE json_array_length(session, '$.configurations') > 0",
-    )?;
-    let mut rows = query.query([])?;
+    let rows = sqlx::query!(
+        "SELECT id, session FROM threads
+         WHERE json_array_length(session, '$.configurations') > 0",
+    )
+    .fetch_all(db)
+    .await?;
     let mut pending = Vec::new();
-    while let Some(row) = rows.next()? {
-        let thread = row.get(0)?;
-        let session: String = row.get(1)?;
-        let saved = decode_session(thread, &session);
+    for row in rows {
+        let thread = ThreadId::from_stored(&row.id)?;
+        let saved = decode_session(thread, &row.session);
         pending.extend(
             saved
                 .configurations
@@ -337,49 +392,70 @@ pub(in crate::workspace) fn pending_configurations(
     Ok(pending)
 }
 
-pub(in crate::workspace) fn thread_exists(db: &Connection, id: ThreadId) -> Result<bool, Error> {
-    Ok(db
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1)")?
-        .query_row([id], |row| row.get(0))?)
+pub(in crate::workspace) async fn thread_exists(
+    db: &mut SqliteConnection,
+    id: ThreadId,
+) -> Result<bool, Error> {
+    let __sqlx_arg93_0 = id.stored();
+    Ok(sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1) != 0",
+        __sqlx_arg93_0,
+    )
+    .fetch_one(db)
+    .await?
+        != 0)
 }
 
-pub(in crate::workspace) fn require_thread(db: &Connection, id: ThreadId) -> Result<(), Error> {
-    if thread_exists(db, id)? {
+pub(in crate::workspace) async fn require_thread(
+    db: &mut SqliteConnection,
+    id: ThreadId,
+) -> Result<(), Error> {
+    if thread_exists(db, id).await? {
         Ok(())
     } else {
         Err(Error::NoThread(id))
     }
 }
 
-pub(in crate::workspace) fn save_session(
-    db: &Connection,
+pub(in crate::workspace) async fn save_session(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     session: &SavedSession,
 ) -> Result<(), Error> {
-    db.execute(
+    let __sqlx_arg94_0 = thread.stored();
+    let __sqlx_arg94_1 = json(session)?;
+    sqlx::query!(
         "UPDATE threads SET session = ?2 WHERE id = ?1",
-        params![thread, json(session)?],
-    )?;
+        __sqlx_arg94_0,
+        __sqlx_arg94_1,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
 /// Records activity on a thread now, moving its lifecycle as `change` says.
-pub(in crate::workspace) fn touch(
-    db: &Connection,
+pub(in crate::workspace) async fn touch(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     change: impl FnOnce(&Lifecycle) -> Lifecycle,
 ) -> Result<(), Error> {
-    let current = StoredThread::require(db, thread)?.lifecycle();
-    save_lifecycle(db, thread, &change(&current))?;
-    db.execute(
+    let current = StoredThread::require(db, thread).await?.lifecycle();
+    save_lifecycle(db, thread, &change(&current)).await?;
+    let __sqlx_arg95_0 = thread.stored();
+    let __sqlx_arg95_1 = now();
+    sqlx::query!(
         "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
-        params![thread, now()],
-    )?;
+        __sqlx_arg95_0,
+        __sqlx_arg95_1,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
-pub(in crate::workspace) fn save_lifecycle(
-    db: &Connection,
+pub(in crate::workspace) async fn save_lifecycle(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     lifecycle: &Lifecycle,
 ) -> Result<(), Error> {
@@ -387,52 +463,83 @@ pub(in crate::workspace) fn save_lifecycle(
         Standing::Open => None,
         Standing::Settled { at } => Some(at),
     };
-    db.execute(
+    let __sqlx_arg96_0 = thread.stored();
+    let __sqlx_arg96_1 = settled_at;
+    let __sqlx_arg96_2 = lifecycle.archived;
+    let __sqlx_arg96_3 = lifecycle.unread;
+    sqlx::query!(
         "UPDATE threads SET settled_at = ?2, archived = ?3, unread = ?4 WHERE id = ?1",
-        params![thread, settled_at, lifecycle.archived, lifecycle.unread],
-    )?;
+        __sqlx_arg96_0,
+        __sqlx_arg96_1,
+        __sqlx_arg96_2,
+        __sqlx_arg96_3,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
-pub(in crate::workspace) fn set_title(
-    db: &Connection,
+pub(in crate::workspace) async fn set_title(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     title: &str,
 ) -> Result<(), Error> {
-    db.execute(
+    let __sqlx_arg97_0 = thread.stored();
+    let __sqlx_arg97_1 = title;
+    sqlx::query!(
         "UPDATE threads SET title = ?2 WHERE id = ?1",
-        params![thread, title],
-    )?;
+        __sqlx_arg97_0,
+        __sqlx_arg97_1,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
 /// Records why setup failed. The detail's presence is the thread's failure
 /// state.
-pub(in crate::workspace) fn record_setup_failure(
-    db: &Connection,
+pub(in crate::workspace) async fn record_setup_failure(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     failure: &SetupFailure,
 ) -> Result<(), Error> {
-    db.execute(
+    let __sqlx_arg98_0 = thread.stored();
+    let __sqlx_arg98_1 = json(failure)?;
+    sqlx::query!(
         "UPDATE threads SET setup_failure = ?2 WHERE id = ?1",
-        params![thread, json(failure)?],
-    )?;
+        __sqlx_arg98_0,
+        __sqlx_arg98_1,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
 /// Marks a thread read, returning whether it was unread.
-pub(in crate::workspace) fn mark_read(db: &Connection, thread: ThreadId) -> Result<bool, Error> {
-    require_thread(db, thread)?;
-    Ok(db.execute(
+pub(in crate::workspace) async fn mark_read(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<bool, Error> {
+    require_thread(db, thread).await?;
+    let __sqlx_arg99_0 = thread.stored();
+    Ok(sqlx::query!(
         "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
-        [thread],
-    )? > 0)
+        __sqlx_arg99_0,
+    )
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
 }
 
-pub(in crate::workspace) fn thread_cwd(db: &Connection, thread: ThreadId) -> Result<String, Error> {
-    db.prepare_cached("SELECT cwd FROM threads WHERE id = ?1")?
-        .query_row([thread], |row| row.get(0))
-        .optional()?
+pub(in crate::workspace) async fn thread_cwd(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<String, Error> {
+    let __sqlx_arg100_0 = thread.stored();
+    sqlx::query_scalar!("SELECT cwd FROM threads WHERE id = ?1", __sqlx_arg100_0,)
+        .fetch_optional(db)
+        .await?
         .ok_or(Error::NoThread(thread))
 }
 
@@ -447,30 +554,41 @@ pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) session: SavedSession,
 }
 
-pub(in crate::workspace) fn create_thread_record(
-    db: &Connection,
+pub(in crate::workspace) async fn create_thread_record(
+    db: &mut SqliteConnection,
     new: &NewThread<'_>,
 ) -> Result<ThreadId, Error> {
-    git::admit_checkout(db, new.checkout)?;
+    git::admit_checkout(db, new.checkout).await?;
     let id = new.id.unwrap_or_else(ThreadId::new);
-    db.execute(
+    let __sqlx_arg101_0 = id.stored();
+    let __sqlx_arg101_1 = new.title.unwrap_or_default();
+    let __sqlx_arg101_2 = new.title.is_some();
+    let __sqlx_arg101_3 = new.harness;
+    let __sqlx_arg101_4 = new.checkout.cwd.as_str();
+    let __sqlx_arg101_5 = new.project;
+    let __sqlx_arg101_6 = new.checkout.worktree.as_deref();
+    let __sqlx_arg101_7 = new.parent.map(StoredId::stored);
+    let __sqlx_arg101_8 = new.parent_environment;
+    let __sqlx_arg101_9 = json(&new.session)?;
+    let __sqlx_arg101_10 = now();
+    sqlx::query!(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
             parent_environment, session, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            id,
-            new.title.unwrap_or_default(),
-            new.title.is_some(),
-            new.harness,
-            new.checkout.cwd,
-            new.project,
-            new.checkout.worktree,
-            new.parent,
-            new.parent_environment,
-            json(&new.session)?,
-            now(),
-        ],
-    )?;
+        __sqlx_arg101_0,
+        __sqlx_arg101_1,
+        __sqlx_arg101_2,
+        __sqlx_arg101_3,
+        __sqlx_arg101_4,
+        __sqlx_arg101_5,
+        __sqlx_arg101_6,
+        __sqlx_arg101_7,
+        __sqlx_arg101_8,
+        __sqlx_arg101_9,
+        __sqlx_arg101_10,
+    )
+    .execute(db)
+    .await?;
     Ok(id)
 }
 
@@ -480,50 +598,63 @@ pub(in crate::workspace) struct ThreadRecord {
     pub(in crate::workspace) activity: triage::Activity,
 }
 
-pub(in crate::workspace) fn thread_rows(
-    db: &Connection,
+pub(in crate::workspace) async fn thread_rows(
+    db: &mut SqliteConnection,
     archived: Option<bool>,
     project: Option<&str>,
 ) -> Result<Vec<ThreadRecord>, Error> {
-    let mut activities = lifecycle::activities(db, None, archived, project)?;
-    db.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM threads
-         WHERE (?1 IS NULL OR archived = ?1) AND (?2 IS NULL OR project = ?2)"
-    ))?
-    .query_map(params![archived, project], StoredThread::from_row)?
-    .map(|record| {
-        let record = record?;
+    let mut activities = lifecycle::activities(db, None, archived, project).await?;
+    let __sqlx_arg102_0 = archived;
+    let __sqlx_arg102_1 = project;
+    let rows = sqlx::query_as!(
+        ThreadRow,
+        "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
+                parent_environment, archived, unread, updated_at, session, model, thinking,
+                settled_at, last_input_at, setup_failure, capacity_group,
+                (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
+         FROM threads
+         WHERE (?1 IS NULL OR archived = ?1) AND (?2 IS NULL OR project = ?2)",
+        __sqlx_arg102_0,
+        __sqlx_arg102_1,
+    )
+    .fetch_all(db)
+    .await?;
+    let mut records = Vec::with_capacity(rows.len());
+    for row in rows {
+        let record = row.into_stored()?;
         let activity = activities
             .remove(&record.id)
             .ok_or_else(|| Error::corrupt("missing thread activity"))?;
-        Ok(record.into_summary(activity))
-    })
-    .collect()
+        records.push(record.into_summary(activity));
+    }
+    Ok(records)
 }
 
 /// Reads one thread's summary in constant queries for incremental deltas.
-pub(in crate::workspace) fn thread_row(
-    db: &Connection,
+pub(in crate::workspace) async fn thread_row(
+    db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Option<ThreadRecord>, Error> {
-    let Some(record) = StoredThread::find(db, thread)? else {
+    let Some(record) = StoredThread::find(db, thread).await? else {
         return Ok(None);
     };
-    Ok(Some(record.into_summary(lifecycle::activity(db, thread)?)))
+    let activity = lifecycle::activity(db, thread).await?;
+    Ok(Some(record.into_summary(activity)))
 }
 
 /// Reads persisted thread state within the caller's snapshot.
-pub(in crate::workspace) fn state_row(
-    db: &Connection,
+pub(in crate::workspace) async fn state_row(
+    db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<ThreadState, Error> {
-    let record = StoredThread::require(db, thread)?;
+    let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
-    let projected = super::super::sessions::projected_options(db, &record.harness, &session)?;
-    let status = super::super::runs::read_status(db, thread, record.setup_failed())?;
-    let requests = super::requests::pending_requests(db, thread)?;
-    let queue = super::super::runs::read_queue(db, thread)?;
-    let held = !queue.is_empty() && super::super::runs::is_held(db, thread)?;
+    let projected =
+        super::super::sessions::projected_options(db, &record.harness, &session).await?;
+    let status = super::super::runs::read_status(db, thread, record.setup_failed()).await?;
+    let requests = super::requests::pending_requests(db, thread).await?;
+    let queue = super::super::runs::read_queue(db, thread).await?;
+    let held = !queue.is_empty() && super::super::runs::is_held(db, thread).await?;
     let setup_failure = record.setup_failure()?;
     Ok(ThreadState {
         harness: record.harness,

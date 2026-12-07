@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use rusqlite::{OptionalExtension as _, params};
 use viz_protocol::limits;
 
 use super::{Workspace, blobs::BlobFile, files, store, thumbs};
@@ -98,18 +97,24 @@ impl Workspace {
         let source_file = source_file.map(str::to_owned);
         let blobs = self.blobs.clone();
         self.db
-            .read(move |db| {
-                let found: Option<(String, String)> = db
-                    .query_row(
-                        "SELECT blob, mime FROM previews
-                 WHERE source_blob IS ?1 AND source_file IS ?2
-                   AND revision = ?3 AND max_px = ?4",
-                        params![source_blob, source_file, revision, i64::from(max_px)],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
+            .read(async move |db| {
+                let __sqlx_arg23_0 = source_blob;
+                let __sqlx_arg23_1 = source_file;
+                let __sqlx_arg23_2 = revision;
+                let __sqlx_arg23_3 = i64::from(max_px);
+                let found = sqlx::query!(
+                    "SELECT blob, mime FROM previews
+                     WHERE source_blob IS ?1 AND source_file IS ?2
+                       AND revision = ?3 AND max_px = ?4",
+                    __sqlx_arg23_0,
+                    __sqlx_arg23_1,
+                    __sqlx_arg23_2,
+                    __sqlx_arg23_3,
+                )
+                .fetch_optional(&mut *db)
+                .await?;
                 found
-                    .map(|(id, mime)| Ok((blobs.open_file(&id)?, mime)))
+                    .map(|row| Ok((blobs.open_file(&row.blob)?, row.mime)))
                     .transpose()
             })
             .await
@@ -117,11 +122,12 @@ impl Workspace {
 
     async fn source_header(source: &Source<'_>, file: Option<&BlobFile>) -> Result<Vec<u8>, Error> {
         match source {
-            Source::Blob { .. } => Ok(file
-                .expect("opened blob source")
-                .range(0, thumbs::HEADER_PROBE_BYTES)
-                .await?
-                .0),
+            Source::Blob { .. } => {
+                let Some(file) = file else {
+                    return Err(Error::corrupt("blob preview source has no file"));
+                };
+                Ok(file.range(0, thumbs::HEADER_PROBE_BYTES).await?.0)
+            }
             Source::File { path, revision, .. } => {
                 let path = path.to_path_buf();
                 let revision = *revision;
@@ -141,8 +147,10 @@ impl Workspace {
     async fn source_raw(source: &Source<'_>, file: Option<&BlobFile>) -> Result<Vec<u8>, Error> {
         match source {
             Source::Blob { size, .. } => {
-                file.expect("opened blob source")
-                    .read((*size).min(limits::ATTACHMENT_TOTAL_BYTES as u64))
+                let Some(file) = file else {
+                    return Err(Error::corrupt("blob preview source has no file"));
+                };
+                file.read((*size).min(limits::ATTACHMENT_TOTAL_BYTES as u64))
                     .await
             }
             Source::File { path, revision, .. } => {
@@ -176,23 +184,30 @@ impl Workspace {
         let insert_file = source_file.map(str::to_owned);
         let mime = self
             .db
-            .write(move |tx| {
-                staged.adopt(tx, &kind)?;
-                tx.execute(
+            .write(async move |tx| {
+                staged.adopt(tx, &kind).await?;
+                let __sqlx_arg24_0 = insert_blob;
+                let __sqlx_arg24_1 = insert_file;
+                let __sqlx_arg24_2 = revision;
+                let __sqlx_arg24_3 = i64::from(max_px);
+                let __sqlx_arg24_4 = staged.id;
+                let __sqlx_arg24_5 = kind.clone();
+                let __sqlx_arg24_6 = now;
+                sqlx::query!(
                     "INSERT OR IGNORE INTO previews
                      (source_blob, source_file, revision, max_px, blob, mime, created_at)
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
                      WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM blobs WHERE id = ?1)",
-                    params![
-                        insert_blob,
-                        insert_file,
-                        revision,
-                        i64::from(max_px),
-                        staged.id,
-                        kind,
-                        now
-                    ],
-                )?;
+                    __sqlx_arg24_0,
+                    __sqlx_arg24_1,
+                    __sqlx_arg24_2,
+                    __sqlx_arg24_3,
+                    __sqlx_arg24_4,
+                    __sqlx_arg24_5,
+                    __sqlx_arg24_6,
+                )
+                .execute(&mut **tx)
+                .await?;
                 Ok(kind)
             })
             .await?;
@@ -286,8 +301,8 @@ mod tests {
         let blob = ws.blobs.put(png).await.expect("source blob");
         let (id, size) = (blob.id.clone(), blob.size);
         ws.db
-            .write(move |tx| {
-                blob.adopt(tx, "image/png")?;
+            .write(async move |tx| {
+                blob.adopt(tx, "image/png").await?;
                 Ok(())
             })
             .await

@@ -12,14 +12,16 @@ impl Workspace {
         let TriageThread { thread, action } = request;
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                let (prior, activity) = store::lifecycle(tx, thread)?;
+            .write(async move |tx| {
+                let (prior, activity) = store::lifecycle(tx, thread).await?;
                 let lifecycle = lifecycle::triage(&prior, action, activity.working, store::now())?;
-                store::save_lifecycle(tx, thread, &lifecycle)?;
+                store::save_lifecycle(tx, thread, &lifecycle).await?;
                 let housekeeping = if lifecycle.archived == prior.archived {
                     None
                 } else {
-                    let binding = store::StoredThread::require(tx, thread)?.into_binding();
+                    let binding = store::StoredThread::require(tx, thread)
+                        .await?
+                        .into_binding();
                     let command = if lifecycle.archived {
                         Housekeeping::Archive
                     } else {

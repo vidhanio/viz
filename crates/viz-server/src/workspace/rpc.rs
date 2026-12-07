@@ -39,16 +39,16 @@ handlers! {
         }
         SearchThreads, |workspace, SearchThreads { query, limit }| {
             let limit = page_limit(limit, 50)?;
-            let hits = workspace.db.read(move |db| store::search(db, &query, limit)).await?;
+            let hits = workspace.db.read(async move |db| store::search(db, &query, limit).await).await?;
             Ok(SearchHits { hits })
         }
         SearchFiles, |workspace, SearchFiles { root, query, limit }| {
             let cwd = match root {
                 FileRoot::Thread { thread } => {
-                    workspace.db.read(move |db| store::thread_cwd(db, thread)).await?
+                    workspace.db.read(async move |db| store::thread_cwd(db, thread).await).await?
                 }
                 FileRoot::Project { project } => {
-                    workspace.db.read(move |db| Ok(store::StoredProject::require(db, &project)?.path)).await?
+                    workspace.db.read(async move |db| Ok(store::StoredProject::require(db, &project).await?.path)).await?
                 }
             };
             let files = viz_git::find_files(
@@ -95,7 +95,7 @@ handlers! {
         ListBranches, |workspace, ListBranches { project, query, offset, limit }| {
             let project = workspace
                 .db
-                .read(move |db| Ok(store::StoredProject::require(db, &project)?.path))
+                .read(async move |db| Ok(store::StoredProject::require(db, &project).await?.path))
                 .await?;
             let query = query.unwrap_or_default().to_lowercase();
             let offset = offset.unwrap_or_default();
@@ -135,12 +135,12 @@ handlers! {
             let ws = Arc::clone(workspace);
             workspace
                 .db
-                .write(move |tx| {
-                    store::require_thread(tx, thread)?;
-                    let waiting = super::admission::waiting_group(tx, thread)?;
-                    let removed = runs::remove(tx, thread, run)?;
+                .write(async move |tx| {
+                    store::require_thread(tx, thread).await?;
+                    let waiting = super::admission::waiting_group(tx, thread).await?;
+                    let removed = runs::remove(tx, thread, run).await?;
                     if let Some(group) = waiting {
-                        ws.wake_quota(tx, &group)?;
+                        ws.wake_quota(tx, &group).await?;
                     }
                     tx.after(move || {
                         ws.relist(thread);

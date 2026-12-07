@@ -7,6 +7,8 @@
 
 use std::{path::Path, sync::Arc};
 
+use crate::workspace::StoredId;
+use sqlx::SqliteConnection;
 use tokio::sync::oneshot;
 use viz_protocol::{MoveThread, Moved, ThreadId, Worktree, WorktreeList, WorktreeTarget};
 
@@ -61,7 +63,7 @@ impl Workspace {
         let owned = project.to_owned();
         let settings = self
             .db
-            .read(move |db| Ok(store::StoredProject::require(db, &owned)?.settings))
+            .read(async move |db| Ok(store::StoredProject::require(db, &owned).await?.settings))
             .await?;
         match settings.checkout(target) {
             WorktreeTarget::Local => Ok(Placement {
@@ -90,17 +92,20 @@ impl Workspace {
         let project = project.to_owned();
         let (project, filed) = self
             .db
-            .read(move |db| {
-                let project = store::StoredProject::require(db, &project)?.path;
-                let filed = db
-                    .prepare(
-                        "SELECT id, cwd FROM threads
-                         WHERE project = ?1 OR worktree IS NOT NULL ORDER BY id",
-                    )?
-                    .query_map([&project], |row| {
-                        Ok((row.get::<_, ThreadId>(0)?, row.get::<_, String>(1)?))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            .read(async move |db| {
+                let project = store::StoredProject::require(db, &project).await?.path;
+                let __sqlx_arg9_0 = project.clone();
+                let rows = sqlx::query!(
+                    "SELECT id, cwd FROM threads
+                     WHERE project = ?1 OR worktree IS NOT NULL ORDER BY id",
+                    __sqlx_arg9_0,
+                )
+                .fetch_all(&mut *db)
+                .await?;
+                let mut filed = Vec::with_capacity(rows.len());
+                for row in rows {
+                    filed.push((ThreadId::from_stored(&row.id)?, row.cwd));
+                }
                 Ok((project, filed))
             })
             .await?;
@@ -143,26 +148,29 @@ impl Workspace {
 
     /// Checks that no thread other than `except` runs in `path`.
     /// Uses a binary range for descendants whose paths begin with `path/`.
-    pub(super) fn require_unused(
-        db: &rusqlite::Connection,
+    pub(super) async fn require_unused(
+        db: &mut SqliteConnection,
         path: &str,
         except: Option<ThreadId>,
     ) -> Result<(), Error> {
-        use rusqlite::OptionalExtension as _;
-
         // `/` sorts just before `0`, so the range holds every path below
         // `path`.
-        let user = db
-            .prepare_cached(
-                "SELECT id FROM threads
-                 WHERE (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
-                   AND (?2 IS NULL OR id <> ?2)
-                 LIMIT 1",
-            )?
-            .query_row(rusqlite::params![path, except], |row| {
-                row.get::<_, ThreadId>(0)
-            })
-            .optional()?;
+        let __sqlx_arg10_0 = path;
+        let __sqlx_arg10_1 = except.map(StoredId::stored);
+        let user: Option<Vec<u8>> = sqlx::query_scalar!(
+            "SELECT id FROM threads
+             WHERE (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
+               AND (?2 IS NULL OR id <> ?2)
+             LIMIT 1",
+            __sqlx_arg10_0,
+            __sqlx_arg10_1,
+        )
+        .fetch_optional(db)
+        .await?;
+        let user = match user {
+            Some(user) => Some(ThreadId::from_stored(&user)?),
+            None => None,
+        };
         Ok(placement::removable(path, user)?)
     }
 
@@ -181,9 +189,9 @@ impl Workspace {
                 let unused = path.clone();
                 workspace
                     .db
-                    .write(move |tx| {
-                        Self::require_unused(tx, &unused, None)?;
-                        git::reserve_removal(tx, &unused, force)
+                    .write(async move |tx| {
+                        Self::require_unused(tx, &unused, None).await?;
+                        git::reserve_removal(tx, &unused, force).await
                     })
                     .await?;
                 let prepared = async {
@@ -192,7 +200,9 @@ impl Workspace {
                     let armed_token = token.clone();
                     workspace
                         .db
-                        .write(move |tx| git::arm_removal(tx, &armed_path, &armed_token))
+                        .write(async move |tx| {
+                            git::arm_removal(tx, &armed_path, &armed_token).await
+                        })
                         .await?;
                     Ok::<_, Error>(token)
                 }
@@ -217,9 +227,9 @@ impl Workspace {
         let thread = args.thread;
         let (binding, title) = self
             .db
-            .read(move |db| {
-                let record = StoredThread::require(db, thread)?;
-                runs::require_idle(db, thread)?;
+            .read(async move |db| {
+                let record = StoredThread::require(db, thread).await?;
+                runs::require_idle(db, thread).await?;
                 let title = record.title.clone();
                 Ok((record.into_binding(), title))
             })
@@ -264,8 +274,8 @@ impl Workspace {
         let ws = Arc::clone(self);
         let (reply, result) = oneshot::channel();
         self.db
-            .write(move |tx| {
-                store::require_thread(tx, thread)?;
+            .write(async move |tx| {
+                store::require_thread(tx, thread).await?;
                 tx.after(move || {
                     ws.post(
                         thread,
@@ -300,33 +310,37 @@ impl Workspace {
         let next_checkout = placement.checkout.clone();
         let ws = Arc::clone(self);
         self.db
-            .write(move |tx| {
-                let current = StoredThread::require(tx, thread)?.into_binding();
+            .write(async move |tx| {
+                let current = StoredThread::require(tx, thread).await?.into_binding();
                 if current.checkout != expected_checkout {
                     return Err(threads::Rejection::Moved.into());
                 }
-                runs::require_idle(tx, thread)?;
-                if git::thread_checkout_removing(tx, thread)? {
+                runs::require_idle(tx, thread).await?;
+                if git::thread_checkout_removing(tx, thread).await? {
                     return Err(viz_git::Error::Busy.into());
                 }
-                git::admit_checkout(tx, &next_checkout)?;
-                let prompted = runs::has_history(tx, thread)?;
+                git::admit_checkout(tx, &next_checkout).await?;
+                let prompted = runs::has_history(tx, thread).await?;
                 let mut session = current.session;
                 session.handoff = threads::handoff(prompted, session.handoff, || Handoff::Moved {
                     from: current.checkout.cwd,
                 });
                 session.session_id = None;
-                tx.execute(
+                let __sqlx_arg11_0 = thread.stored();
+                let __sqlx_arg11_1 = next_checkout.cwd;
+                let __sqlx_arg11_2 = next_checkout.worktree;
+                let __sqlx_arg11_3 = store::json(&session)?;
+                sqlx::query!(
                     "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure = NULL,
                         session = ?4
                      WHERE id = ?1",
-                    rusqlite::params![
-                        thread,
-                        next_checkout.cwd,
-                        next_checkout.worktree,
-                        store::json(&session)?
-                    ],
-                )?;
+                    __sqlx_arg11_0,
+                    __sqlx_arg11_1,
+                    __sqlx_arg11_2,
+                    __sqlx_arg11_3,
+                )
+                .execute(&mut **tx)
+                .await?;
                 tx.after(move || ws.relist(thread));
                 Ok(())
             })
@@ -335,8 +349,8 @@ impl Workspace {
 
     async fn moved(&self, thread: ThreadId) -> Result<Moved, Error> {
         self.db
-            .read(move |db| {
-                let thread = StoredThread::require(db, thread)?;
+            .read(async move |db| {
+                let thread = StoredThread::require(db, thread).await?;
                 Ok(Moved {
                     worktree: thread.worktree(),
                     cwd: thread.cwd,

@@ -9,8 +9,7 @@ publish.workspace = true
 
 [dependencies]
 viz-rpc.workspace = true
-rusqlite = { workspace = true, features = ["functions"] }
-rusqlite_migration.workspace = true
+sqlx.workspace = true
 jiff.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -44,7 +43,7 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "serde"] }
 viz-acp.workspace = true
 viz-git.workspace = true
-viz-protocol = { workspace = true, features = ["sqlite"] }
+viz-protocol.workspace = true
 viz-config.workspace = true
 
 [target.'cfg(unix)'.dependencies]

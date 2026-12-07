@@ -49,7 +49,7 @@ impl Replies {
     ) -> Result<(), Error> {
         self.0.remove(&id);
         ws.db
-            .write(move |tx| store::withdraw_gone(tx, thread, id, true))
+            .write(async move |tx| store::withdraw_gone(tx, thread, id, true).await)
             .await
     }
 
@@ -60,10 +60,12 @@ impl Replies {
         let ids = self.0.keys().copied().collect::<Vec<_>>();
         let states = ws
             .db
-            .read(move |db| {
-                ids.into_iter()
-                    .map(|id| Ok((id, store::request_state(db, thread, id)?)))
-                    .collect::<Result<Vec<_>, Error>>()
+            .read(async move |db| {
+                let mut states = Vec::with_capacity(ids.len());
+                for id in ids {
+                    states.push((id, store::request_state(db, thread, id).await?));
+                }
+                Ok(states)
             })
             .await?;
         for (id, state) in states {
@@ -73,7 +75,9 @@ impl Replies {
                     let reply = self.0.remove(&id).expect("reply owned by this turn");
                     if reply.send(answer).is_err() {
                         ws.db
-                            .write(move |tx| store::withdraw_gone(tx, thread, id, false))
+                            .write(async move |tx| {
+                                store::withdraw_gone(tx, thread, id, false).await
+                            })
                             .await?;
                     }
                 }
@@ -100,18 +104,19 @@ impl Workspace {
         body: RequestBody,
     ) -> Result<Option<HarnessRequestId>, Error> {
         self.db
-            .write(move |tx| {
-                if runs::status(tx, thread, run)? != Some(RunStatus::Running)
-                    || runs::stop_requested(tx, run)?
-                    || runs::steer_requested(tx, run)?
+            .write(async move |tx| {
+                if runs::status(tx, thread, run).await? != Some(RunStatus::Running)
+                    || runs::stop_requested(tx, run).await?
+                    || runs::steer_requested(tx, run).await?
                 {
                     return Ok(None);
                 }
                 let watched = tx.is_watched(thread);
-                let request = store::insert_request(tx, thread, run, body)?;
+                let request = store::insert_request(tx, thread, run, body).await?;
                 store::touch(tx, thread, |current| {
                     lifecycle::on_request(current, watched)
-                })?;
+                })
+                .await?;
                 Ok(Some(request.id))
             })
             .await
@@ -127,7 +132,7 @@ impl Workspace {
     ) -> Result<RequestPage, Error> {
         let requests = self
             .db
-            .read(move |db| store::pending_requests_after(db, thread, after, limit))
+            .read(async move |db| store::pending_requests_after(db, thread, after, limit).await)
             .await?;
         let (requests, next) = state_wire::request_page(requests, limit, limits::PAGE_WIRE_BYTES);
         Ok(RequestPage { requests, next })
@@ -141,7 +146,7 @@ impl Workspace {
         limit: usize,
     ) -> Result<Option<(Vec<u8>, u64)>, Error> {
         self.db
-            .read(move |db| store::read_request_body(db, thread, id, limit))
+            .read(async move |db| store::read_request_body(db, thread, id, limit).await)
             .await
     }
 
@@ -179,11 +184,11 @@ impl Workspace {
         let ws = Arc::clone(self);
         let request = self
             .db
-            .write(move |tx| {
-                let mut request = store::read_request(tx, thread, id)?.ok_or_else(|| {
+            .write(async move |tx| {
+                let mut request = store::read_request(tx, thread, id).await?.ok_or_else(|| {
                     Error::not_found(format!("no request {id} in thread {thread}"))
                 })?;
-                let binding = StoredThread::require(tx, thread)?.into_binding();
+                let binding = StoredThread::require(tx, thread).await?.into_binding();
                 let asker = Asker {
                     parent: binding
                         .parent
@@ -199,7 +204,7 @@ impl Workspace {
                     Command::Answer { by, answer },
                     store::now(),
                 )?;
-                store::save_request_state(tx, &request)?;
+                store::save_request_state(tx, &request).await?;
                 tx.after(move || ws.wake(thread));
                 Ok(request)
             })

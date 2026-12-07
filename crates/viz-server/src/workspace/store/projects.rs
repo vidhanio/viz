@@ -5,7 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use crate::workspace::StoredId;
+use sqlx::SqliteConnection;
 use viz_protocol::{ProjectId, ProjectSettings};
 
 use super::{from_json, json};
@@ -48,46 +49,64 @@ pub(in crate::workspace) struct StoredProject {
     branch: Option<String>,
 }
 
-const COLUMNS: &str = "id, path, name, created_at, settings,
-    coalesce((SELECT is_git FROM checkouts WHERE path = projects.path), 0),
-    (SELECT branch FROM checkouts WHERE path = projects.path)";
+/// The raw row shape before ids and JSON are decoded.
+#[derive(Debug, sqlx::FromRow)]
+struct ProjectRow {
+    id: Vec<u8>,
+    path: String,
+    name: String,
+    created_at: i64,
+    settings: String,
+    git: i64,
+    branch: Option<String>,
+}
+
+impl ProjectRow {
+    fn into_project(self) -> Result<StoredProject, Error> {
+        Ok(StoredProject {
+            id: ProjectId::from_stored(&self.id)?,
+            path: self.path,
+            name: self.name,
+            created_at: self.created_at,
+            settings: from_json(&self.settings)?,
+            git: self.git != 0,
+            branch: self.branch,
+        })
+    }
+}
 
 impl StoredProject {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<(Self, String)> {
-        Ok((
-            Self {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                name: row.get(2)?,
-                created_at: row.get(3)?,
-                settings: ProjectSettings::default(),
-                git: row.get(5)?,
-                branch: row.get(6)?,
-            },
-            row.get(4)?,
-        ))
+    pub(in crate::workspace) async fn find(
+        db: &mut SqliteConnection,
+        path: &str,
+    ) -> Result<Option<Self>, Error> {
+        let __sqlx_arg87_0 = path;
+        let row = sqlx::query_as!(
+            ProjectRow,
+            "SELECT id, path, name, created_at, settings,
+                    coalesce((SELECT is_git FROM checkouts WHERE path = projects.path), 0)
+                        AS \"git!: i64\",
+                    (SELECT branch FROM checkouts WHERE path = projects.path) AS branch
+             FROM projects WHERE path = ?1",
+            __sqlx_arg87_0,
+        )
+        .fetch_optional(db)
+        .await?;
+        row.map(ProjectRow::into_project).transpose()
     }
 
-    fn decode((mut project, settings): (Self, String)) -> Result<Self, Error> {
-        project.settings = from_json(&settings)?;
-        Ok(project)
-    }
-
-    pub(in crate::workspace) fn find(db: &Connection, path: &str) -> Result<Option<Self>, Error> {
-        db.prepare_cached(&format!("SELECT {COLUMNS} FROM projects WHERE path = ?1"))?
-            .query_row([path], Self::from_row)
-            .optional()?
-            .map(Self::decode)
-            .transpose()
-    }
-
-    pub(in crate::workspace) fn require(db: &Connection, path: &str) -> Result<Self, Error> {
-        Self::find(db, path)?.ok_or_else(|| Error::NoProject(path.to_owned()))
+    pub(in crate::workspace) async fn require(
+        db: &mut SqliteConnection,
+        path: &str,
+    ) -> Result<Self, Error> {
+        Self::find(db, path)
+            .await?
+            .ok_or_else(|| Error::NoProject(path.to_owned()))
     }
 
     /// Records a new project, or returns the one at `path`.
-    pub(in crate::workspace) fn insert(
-        db: &Connection,
+    pub(in crate::workspace) async fn insert(
+        db: &mut SqliteConnection,
         path: &str,
         name: &str,
     ) -> Result<Self, Error> {
@@ -100,32 +119,48 @@ impl StoredProject {
             git: false,
             branch: None,
         };
-        db.execute(
-            "INSERT INTO projects (id, path, name, created_at, settings) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                project.id,
-                project.path,
-                project.name,
-                project.created_at,
-                json(&project.settings)?
-            ],
-        )?;
+        let __sqlx_arg88_0 = project.id.stored();
+        let __sqlx_arg88_1 = project.path.clone();
+        let __sqlx_arg88_2 = project.name.clone();
+        let __sqlx_arg88_3 = project.created_at;
+        let __sqlx_arg88_4 = json(&project.settings)?;
+        sqlx::query!(
+            "INSERT INTO projects (id, path, name, created_at, settings)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            __sqlx_arg88_0,
+            __sqlx_arg88_1,
+            __sqlx_arg88_2,
+            __sqlx_arg88_3,
+            __sqlx_arg88_4,
+        )
+        .execute(db)
+        .await?;
         Ok(project)
     }
 
-    pub(in crate::workspace) fn save(&self, db: &Connection) -> Result<(), Error> {
-        db.execute(
+    pub(in crate::workspace) async fn save(&self, db: &mut SqliteConnection) -> Result<(), Error> {
+        let __sqlx_arg89_0 = self.path.as_str();
+        let __sqlx_arg89_1 = self.name.as_str();
+        let __sqlx_arg89_2 = json(&self.settings)?;
+        sqlx::query!(
             "UPDATE projects SET name = ?2, settings = ?3 WHERE path = ?1",
-            params![self.path, self.name, json(&self.settings)?],
-        )?;
+            __sqlx_arg89_0,
+            __sqlx_arg89_1,
+            __sqlx_arg89_2,
+        )
+        .execute(db)
+        .await?;
         Ok(())
     }
 
-    pub(in crate::workspace) fn paths(db: &Connection) -> Result<Vec<String>, Error> {
-        Ok(db
-            .prepare_cached("SELECT path FROM projects")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+    pub(in crate::workspace) async fn paths(
+        db: &mut SqliteConnection,
+    ) -> Result<Vec<String>, Error> {
+        Ok(
+            sqlx::query_scalar!("SELECT path FROM projects ORDER BY path")
+                .fetch_all(db)
+                .await?,
+        )
     }
 
     pub(in crate::workspace) fn into_project(self) -> Project {
@@ -142,11 +177,19 @@ impl StoredProject {
     }
 }
 
-pub(in crate::workspace) fn project_rows(db: &Connection) -> Result<Vec<Project>, Error> {
-    db.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM projects ORDER BY name, path"
-    ))?
-    .query_map([], StoredProject::from_row)?
-    .map(|row| Ok(StoredProject::decode(row?)?.into_project()))
-    .collect()
+pub(in crate::workspace) async fn project_rows(
+    db: &mut SqliteConnection,
+) -> Result<Vec<Project>, Error> {
+    let rows = sqlx::query_as!(
+        ProjectRow,
+        "SELECT id, path, name, created_at, settings,
+                coalesce((SELECT is_git FROM checkouts WHERE path = projects.path), 0) AS git,
+                (SELECT branch FROM checkouts WHERE path = projects.path) AS branch
+         FROM projects ORDER BY name, path",
+    )
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(|row| Ok(row.into_project()?.into_project()))
+        .collect()
 }

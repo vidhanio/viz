@@ -14,6 +14,7 @@ mod files;
 mod folders;
 mod git;
 mod harnesses;
+mod ids;
 mod import;
 pub(crate) mod journal;
 mod notifications;
@@ -52,6 +53,7 @@ use self::{db::Database, worker::SupervisorMsg};
 pub(crate) use self::{
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
+    ids::StoredId,
     notifications::{Change, LiveUpdate, WatchLease},
 };
 use crate::{
@@ -184,16 +186,11 @@ impl Workspace {
             &config.harnesses,
         ));
         let writer_journal = Arc::clone(&journal);
-        let (db, identity) = tokio::task::spawn_blocking(move || {
-            let db = Database::open(&path, writer_journal)?;
-            let identity =
-                state_dir::DbIdentity::of(&path).map_err(|source| OpenError::Resolve {
-                    path: path.clone(),
-                    source,
-                })?;
-            Ok::<_, OpenError>((db, identity))
-        })
-        .await??;
+        let db = Database::open(&path, writer_journal).await?;
+        let identity = state_dir::DbIdentity::of(&path).map_err(|source| OpenError::Resolve {
+            path: path.clone(),
+            source,
+        })?;
         let db = Arc::new(db);
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&db))?;
         let closing = CancellationToken::new();
@@ -204,9 +201,9 @@ impl Workspace {
         // Settlement, and removal of waits without queued work, run before any
         // worker can admit queued work, so attempts and dead waits left by a
         // previous process cannot consume capacity.
-        db.write(|tx| {
-            git::refresh_checkouts(tx)?;
-            runs::recover(tx)
+        db.write(async |tx| {
+            git::refresh_checkouts(tx).await?;
+            runs::recover(tx).await
         })
         .await
         .map_err(OpenError::Recover)?;
@@ -250,10 +247,10 @@ impl Workspace {
         self.jobs.spawn(supervisor);
         let (configurations, queued) = self
             .db
-            .read(|db| {
+            .read(async |db| {
                 Ok((
-                    store::pending_configurations(db)?,
-                    runs::queued_threads(db)?,
+                    store::pending_configurations(db).await?,
+                    runs::queued_threads(db).await?,
                 ))
             })
             .await?;
@@ -272,7 +269,12 @@ impl Workspace {
         let journal = Arc::clone(&self.journal);
         let (rev, mut projects) = self
             .db
-            .read(move |db| Ok((journal.cursor(db)?.seq, store::project_rows(db)?)))
+            .read(async move |db| {
+                Ok((
+                    journal.cursor(db).await?.seq,
+                    store::project_rows(db).await?,
+                ))
+            })
             .await?;
         projects.sort_by_key(|project| project.settings.order.unwrap_or(i64::MAX));
         Ok(viz_protocol::ProjectList { rev, projects })
@@ -290,14 +292,18 @@ impl Workspace {
     > {
         let journal = Arc::clone(&self.journal);
         self.db
-            .read(move |db| Ok((journal.cursor(db)?, journal.directory(db)?)))
+            .read(async move |db| Ok((journal.cursor(db).await?, journal.directory(db).await?)))
             .await
     }
 
     pub(crate) async fn read_project(&self, path: &str) -> Result<crate::wire::Project, Error> {
         let path = path.to_owned();
         self.db
-            .read(move |db| Ok(store::StoredProject::require(db, &path)?.into_project()))
+            .read(async move |db| {
+                Ok(store::StoredProject::require(db, &path)
+                    .await?
+                    .into_project())
+            })
             .await
     }
 
@@ -310,10 +316,10 @@ impl Workspace {
         let journal = Arc::clone(&self.journal);
         let (rev, records) = self
             .db
-            .read(move |db| {
+            .read(async move |db| {
                 Ok((
-                    journal.cursor(db)?.seq,
-                    store::thread_rows(db, archived, project.as_deref())?,
+                    journal.cursor(db).await?.seq,
+                    store::thread_rows(db, archived, project.as_deref()).await?,
                 ))
             })
             .await?;
@@ -348,8 +354,8 @@ impl Workspace {
         let views = Arc::clone(&self.db);
         let mut state = self
             .db
-            .read(move |db| {
-                let mut state = store::state_row(db, thread)?;
+            .read(async move |db| {
+                let mut state = store::state_row(db, thread).await?;
                 state.live = views.live().snapshot(thread).3;
                 Ok(state)
             })
@@ -369,7 +375,7 @@ impl Workspace {
             _ => viz_protocol::limits::PAGE_WIRE_BYTES,
         };
         self.db
-            .read(move |db| store::entries(db, thread, anchor, limit, budget))
+            .read(async move |db| store::entries(db, thread, anchor, limit, budget).await)
             .await
     }
 
@@ -389,16 +395,17 @@ impl Workspace {
     ) -> Result<(viz_protocol::JournalCursor, viz_protocol::ThreadSnapshot), Error> {
         let journal = Arc::clone(&self.journal);
         self.db
-            .read(move |db| {
-                let cursor = journal.cursor(db)?;
-                let state = journal::Journal::state(db, thread)?;
+            .read(async move |db| {
+                let cursor = journal.cursor(db).await?;
+                let state = journal::Journal::state(db, thread).await?;
                 let page = store::entries(
                     db,
                     thread,
                     viz_protocol::EntryAnchor::Latest,
                     500,
                     viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
-                )?;
+                )
+                .await?;
                 Ok((
                     cursor,
                     viz_protocol::ThreadSnapshot {
@@ -418,7 +425,7 @@ impl Workspace {
     ) -> Result<Option<(viz_protocol::JournalCursor, Vec<journal::Payload>, bool)>, Error> {
         let journal = Arc::clone(&self.journal);
         self.db
-            .read(move |db| journal.replay(db, since, thread))
+            .read(async move |db| journal.replay(db, since, thread).await)
             .await
     }
 
@@ -442,13 +449,13 @@ impl Workspace {
         loop {
             let (run, done) = self
                 .db
-                .read(move |db| {
-                    let run = runs::read_run(db, thread, requested)?;
+                .read(async move |db| {
+                    let run = runs::read_run(db, thread, requested).await?;
                     let done = match requested {
                         Some(_) => run
                             .as_ref()
                             .is_none_or(|run| !decisions::runs::is_open(run.state.status())),
-                        None => !runs::is_working(db, thread)?,
+                        None => !runs::is_working(db, thread).await?,
                     };
                     Ok((run, done))
                 })
@@ -488,7 +495,7 @@ impl Workspace {
     ) -> Result<viz_protocol::BlobInfo, Error> {
         let id = id.to_owned();
         self.db
-            .read(move |db| attachments::stat(db, thread, &id))
+            .read(async move |db| attachments::stat(db, thread, &id).await)
             .await
     }
 
@@ -550,8 +557,8 @@ impl Workspace {
         let blobs = self.blobs.clone();
         let (file, mime) = self
             .db
-            .read(move |db| {
-                let info = attachments::stat(db, thread, &attachment)?;
+            .read(async move |db| {
+                let info = attachments::stat(db, thread, &attachment).await?;
                 Ok((
                     blobs.open_file(info.reference.blob.as_str())?,
                     info.reference.mime,
@@ -574,12 +581,14 @@ impl Workspace {
         let base = match root {
             Some(viz_protocol::FileRoot::Thread { thread }) => Some(
                 self.db
-                    .read(move |db| store::thread_cwd(db, thread))
+                    .read(async move |db| store::thread_cwd(db, thread).await)
                     .await?,
             ),
             Some(viz_protocol::FileRoot::Project { project }) => Some(
                 self.db
-                    .read(move |db| Ok(store::StoredProject::require(db, &project)?.path))
+                    .read(async move |db| {
+                        Ok(store::StoredProject::require(db, &project).await?.path)
+                    })
                     .await?,
             ),
             None => None,
@@ -669,13 +678,13 @@ impl Workspace {
 
     /// The checkout of `project`, or the default directory (pure SQLite check;
     /// zero Git or filesystem I/O).
-    fn checkout_for(
+    async fn checkout_for(
         &self,
-        db: &rusqlite::Connection,
+        db: &mut sqlx::SqliteConnection,
         project: Option<&str>,
     ) -> Result<Checkout, Error> {
         let cwd = match project {
-            Some(project) => store::StoredProject::require(db, project)?.path,
+            Some(project) => store::StoredProject::require(db, project).await?.path,
             None => store::path_text(&self.cwd)?.to_owned(),
         };
         Ok(Checkout {

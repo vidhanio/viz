@@ -7,7 +7,8 @@
 
 use std::{ops::Range, path::Path, sync::Arc};
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use crate::workspace::StoredId;
+use sqlx::SqliteConnection;
 use viz_protocol::{
     HarnessSession, HarnessSessions, ImportSession, Launched, ListHarnessSessions, Prompt, ThreadId,
 };
@@ -31,7 +32,7 @@ impl Workspace {
         let ws = Arc::clone(self);
         let checkout = self
             .db
-            .read(move |db| ws.checkout_for(db, project.as_deref()))
+            .read(async move |db| ws.checkout_for(db, project.as_deref()).await)
             .await?;
         let Some((saved, next)) = acp::saved_sessions(
             &self.harness_processes,
@@ -49,19 +50,18 @@ impl Workspace {
         };
         let sessions = self
             .db
-            .read(move |db| {
-                saved
-                    .into_iter()
-                    .map(|session| {
-                        Ok(HarnessSession {
-                            thread: bound(db, &harness, &session.id)?,
-                            cwd: session.cwd.display().to_string(),
-                            id: session.id,
-                            title: session.title,
-                            updated_at: session.updated_at,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, Error>>()
+            .read(async move |db| {
+                let mut sessions = Vec::with_capacity(saved.len());
+                for session in saved {
+                    sessions.push(HarnessSession {
+                        thread: bound(db, &harness, &session.id).await?,
+                        cwd: session.cwd.display().to_string(),
+                        id: session.id,
+                        title: session.title,
+                        updated_at: session.updated_at,
+                    });
+                }
+                Ok(sessions)
             })
             .await?;
         Ok(HarnessSessions {
@@ -80,11 +80,11 @@ impl Workspace {
         let ws = Arc::clone(self);
         let precheck = self
             .db
-            .read(move |db| {
-                if let Some(thread) = bound(db, &harness_name, &session_id)? {
+            .read(async move |db| {
+                if let Some(thread) = bound(db, &harness_name, &session_id).await? {
                     return Ok(Err(Launched { thread, run: None }));
                 }
-                Ok(Ok(ws.checkout_for(db, project.as_deref())?))
+                Ok(Ok(ws.checkout_for(db, project.as_deref()).await?))
             })
             .await?;
         let checkout = match precheck {
@@ -130,8 +130,8 @@ impl Workspace {
         let ws = Arc::clone(self);
         let thread = self
             .db
-            .write(move |tx| {
-                if let Some(thread) = bound(tx, &harness_name, &input.session)? {
+            .write(async move |tx| {
+                if let Some(thread) = bound(tx, &harness_name, &input.session).await? {
                     return Ok(thread);
                 }
                 let thread = store::create_thread_record(
@@ -149,12 +149,13 @@ impl Workspace {
                             ..SavedSession::default()
                         },
                     },
-                )?;
+                )
+                .await?;
                 if let Some(title) = derived_title.as_deref() {
-                    store::set_title(tx, thread, title)?;
+                    store::set_title(tx, thread, title).await?;
                 }
-                super::attachments::link_media_blobs(tx, thread, &extracted)?;
-                persist_turns(tx, thread, &input.session, &turns)?;
+                super::attachments::link_media_blobs(tx, thread, &extracted).await?;
+                persist_turns(tx, thread, &input.session, &turns).await?;
                 tx.after(move || {
                     drop((turns, extracted));
                     ws.relist(thread);
@@ -212,16 +213,16 @@ async fn prepare_turns(
     })
 }
 
-fn persist_turns(
-    db: &Connection,
+async fn persist_turns(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     session: &str,
     imported: &ImportedTurns,
 ) -> Result<(), Error> {
     for turn in &imported.turns {
-        let prompt = store::append_entry(db, thread, &turn.start.0, &turn.start.1)?;
+        let prompt = store::append_entry(db, thread, &turn.start.0, &turn.start.1).await?;
         for entry in &imported.entries[turn.entries.clone()] {
-            entry.publish(db, thread, session)?;
+            entry.publish(db, thread, session).await?;
         }
         let (settlement, prepared) = &turn.end;
         runs::record_finished(
@@ -231,18 +232,28 @@ fn persist_turns(
             prompt,
             settlement.clone(),
             prepared,
-        )?;
+        )
+        .await?;
     }
     Ok(())
 }
 
 /// The thread already bound to a harness's saved session.
-fn bound(db: &Connection, harness: &str, session: &str) -> Result<Option<ThreadId>, Error> {
-    Ok(db
-        .prepare_cached(
-            "SELECT id FROM threads
-             WHERE json_extract(session, '$.session_id') = ?2 AND harness = ?1 LIMIT 1",
-        )?
-        .query_row(params![harness, session], |row| row.get(0))
-        .optional()?)
+async fn bound(
+    db: &mut SqliteConnection,
+    harness: &str,
+    session: &str,
+) -> Result<Option<ThreadId>, Error> {
+    let id: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT id FROM threads
+         WHERE json_extract(session, '$.session_id') = ?2 AND harness = ?1 LIMIT 1",
+    )
+    .bind(harness)
+    .bind(session)
+    .fetch_optional(db)
+    .await?;
+    match id {
+        Some(id) => Ok(Some(ThreadId::from_stored(&id)?)),
+        None => Ok(None),
+    }
 }

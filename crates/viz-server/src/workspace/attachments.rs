@@ -4,9 +4,10 @@
 
 use std::collections::HashSet;
 
+use crate::workspace::StoredId;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::Value;
+use sqlx::SqliteConnection;
 use viz_protocol::{
     BlobInfo, BlobRef, Body, ContentKind, LiveTurn, Media, MediaBlob, RunId, ThreadId,
 };
@@ -19,18 +20,27 @@ use crate::{
 };
 
 /// Records a blob file that a row is about to reference.
-pub(super) fn record_blob(
-    db: &Connection,
+pub(super) async fn record_blob(
+    db: &mut SqliteConnection,
     id: &str,
     size: u64,
     mime: &str,
     created_at: i64,
 ) -> Result<(), Error> {
     let size = i64::try_from(size).map_err(|_| too_large())?;
-    db.execute(
+    let __sqlx_arg0_0 = id;
+    let __sqlx_arg0_1 = size;
+    let __sqlx_arg0_2 = mime;
+    let __sqlx_arg0_3 = created_at;
+    sqlx::query!(
         "INSERT OR IGNORE INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![id, size, mime, created_at],
-    )?;
+        __sqlx_arg0_0,
+        __sqlx_arg0_1,
+        __sqlx_arg0_2,
+        __sqlx_arg0_3,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
@@ -44,8 +54,8 @@ pub(super) struct ExtractedMedia {
 
 /// Links each referenced blob and charges it against the prompt attachment
 /// budget.
-pub(super) fn claim_prompt(
-    db: &Connection,
+pub(super) async fn claim_prompt(
+    db: &mut SqliteConnection,
     principal_key: &str,
     thread: ThreadId,
     prompt: &viz_protocol::Prompt,
@@ -58,7 +68,7 @@ pub(super) fn claim_prompt(
             && seen.insert(anchor.index)
         {
             validate_name(name)?;
-            if lookup(db, thread, id)?.is_some() {
+            if lookup(db, thread, id).await?.is_some() {
                 stored.push(id.clone());
             } else {
                 staged.push(BlobRef {
@@ -72,15 +82,15 @@ pub(super) fn claim_prompt(
     if seen.len() != prompt.attachments().count() {
         return Err(Error::invalid("each attachment needs an inline reference"));
     }
-    claim_staged(db, principal_key, thread, &staged, &stored)?;
+    claim_staged(db, principal_key, thread, &staged, &stored).await?;
     Ok(())
 }
 
 /// Authorizes and links content-plane staged blobs and thread-owned stored
 /// attachment ids into `thread_attachments` under one unified `TOTAL_LIMIT`
 /// prompt byte budget.
-fn claim_staged(
-    db: &Connection,
+async fn claim_staged(
+    db: &mut SqliteConnection,
     principal_key: &str,
     thread: ThreadId,
     staged: &[BlobRef],
@@ -90,28 +100,33 @@ fn claim_staged(
     let mut attachments = Vec::with_capacity(staged.len() + stored_ids.len());
     for item in staged {
         validate_name(&item.name)?;
-        let authorized = db.execute(
+        let __sqlx_arg1_0 = item.blob.as_str();
+        let __sqlx_arg1_1 = principal_key;
+        let __sqlx_arg1_2 = super::reconcile::stage_cutoff();
+        let authorized = sqlx::query!(
             "DELETE FROM blob_stages WHERE blob = ?1 AND principal = ?2 AND ready = 1
                AND created_at >= ?3",
-            params![
-                item.blob.as_str(),
-                principal_key,
-                super::reconcile::stage_cutoff()
-            ],
-        )? != 0
-            || lookup(db, thread, item.blob.as_str())?.is_some();
+            __sqlx_arg1_0,
+            __sqlx_arg1_1,
+            __sqlx_arg1_2,
+        )
+        .execute(&mut *db)
+        .await?
+        .rows_affected()
+            != 0
+            || lookup(db, thread, item.blob.as_str()).await?.is_some();
         if !authorized {
             return Err(Error::invalid(format!(
                 "attachment blob {} is not staged by this client or owned by thread {thread}",
                 item.blob
             )));
         }
-        let size = blob_size(db, item.blob.as_str())?.ok_or_else(|| {
+        let size = blob_size(db, item.blob.as_str()).await?.ok_or_else(|| {
             Error::invalid(format!("attachment blob {} is not stored", item.blob))
         })?;
         let size = usize::try_from(size).map_err(|_| too_large())?;
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
-        link_attachment(db, thread, item.blob.as_str(), &item.name, &item.mime)?;
+        link_attachment(db, thread, item.blob.as_str(), &item.name, &item.mime).await?;
         attachments.push(PromptAttachment {
             id: item.blob.to_string(),
             name: item.name.clone(),
@@ -119,7 +134,7 @@ fn claim_staged(
         });
     }
     for id in stored_ids {
-        let info = owned(db, thread, id)?;
+        let info = owned(db, thread, id).await?;
         let size = usize::try_from(info.size).map_err(|_| too_large())?;
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
         attachments.push(PromptAttachment {
@@ -256,89 +271,117 @@ fn strip_inline_media_data(media: &mut Media) {
 
 /// Commits `blobs` and `thread_attachments` membership rows for agent-emitted
 /// media extracted by [`extract_media_blobs`].
-pub(super) fn link_media_blobs(
-    db: &Connection,
+pub(super) async fn link_media_blobs(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     items: &[ExtractedMedia],
 ) -> Result<(), Error> {
     for ExtractedMedia { blob, mime } in items {
-        blob.adopt(db, mime)?;
-        db.execute(
+        blob.adopt(db, mime).await?;
+        let __sqlx_arg2_0 = thread.stored();
+        let __sqlx_arg2_1 = blob.id.clone();
+        let __sqlx_arg2_2 = format!("media-{}", &blob.id[..8]);
+        let __sqlx_arg2_3 = mime;
+        sqlx::query!(
             "INSERT OR IGNORE INTO thread_attachments (thread, id, blob, name, mime)
              VALUES (?1, ?2, ?2, ?3, ?4)",
-            params![thread, blob.id, format!("media-{}", &blob.id[..8]), mime],
-        )?;
+            __sqlx_arg2_0,
+            __sqlx_arg2_1,
+            __sqlx_arg2_2,
+            __sqlx_arg2_3,
+        )
+        .execute(&mut *db)
+        .await?;
     }
     Ok(())
 }
 
 /// Gives `child` the attachments `ids` of `parent`, within one prompt's
 /// budget, for a task delegated on this environment.
-pub(super) fn share_attachments(
-    db: &Connection,
+pub(super) async fn share_attachments(
+    db: &mut SqliteConnection,
     parent: ThreadId,
     child: ThreadId,
     ids: &[String],
 ) -> Result<Vec<PromptAttachment>, Error> {
     let mut remaining = TOTAL_LIMIT;
-    ids.iter()
-        .map(|id| {
-            let info = owned(db, parent, id)?;
-            let size = usize::try_from(info.size).map_err(|_| too_large())?;
-            remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
-            link_attachment(
-                db,
-                child,
-                info.reference.blob.as_str(),
-                &info.reference.name,
-                &info.reference.mime,
-            )?;
-            Ok(PromptAttachment {
-                id: id.clone(),
-                name: info.reference.name,
-                mime: info.reference.mime,
-            })
-        })
-        .collect()
+    let mut attachments = Vec::with_capacity(ids.len());
+    for id in ids {
+        let info = owned(db, parent, id).await?;
+        let size = usize::try_from(info.size).map_err(|_| too_large())?;
+        remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
+        link_attachment(
+            db,
+            child,
+            info.reference.blob.as_str(),
+            &info.reference.name,
+            &info.reference.mime,
+        )
+        .await?;
+        attachments.push(PromptAttachment {
+            id: id.clone(),
+            name: info.reference.name,
+            mime: info.reference.mime,
+        });
+    }
+    Ok(attachments)
 }
 
 /// The attachments `ids` of `thread`, for staging on another environment.
-pub(super) fn attachment_infos(
-    db: &Connection,
+pub(super) async fn attachment_infos(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     ids: &[String],
 ) -> Result<Vec<BlobInfo>, Error> {
-    ids.iter().map(|id| owned(db, thread, id)).collect()
+    let mut infos = Vec::with_capacity(ids.len());
+    for id in ids {
+        infos.push(owned(db, thread, id).await?);
+    }
+    Ok(infos)
 }
 
-fn link_attachment(
-    db: &Connection,
+async fn link_attachment(
+    db: &mut SqliteConnection,
     thread: ThreadId,
     blob: &str,
     name: &str,
     mime: &str,
 ) -> Result<(), Error> {
-    db.execute(
+    let __sqlx_arg3_0 = thread.stored();
+    let __sqlx_arg3_1 = blob;
+    let __sqlx_arg3_2 = name;
+    let __sqlx_arg3_3 = mime;
+    sqlx::query!(
         "INSERT INTO thread_attachments (thread, id, blob, name, mime) VALUES (?1, ?2, ?2, ?3, ?4)
          ON CONFLICT (thread, id) DO UPDATE SET name = excluded.name, mime = excluded.mime",
-        params![thread, blob, name, mime],
-    )?;
+        __sqlx_arg3_0,
+        __sqlx_arg3_1,
+        __sqlx_arg3_2,
+        __sqlx_arg3_3,
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
-fn blob_size(db: &Connection, blob: &str) -> Result<Option<u64>, Error> {
-    db.prepare_cached("SELECT size FROM blobs WHERE id = ?1")?
-        .query_row([blob], |row| row.get::<_, i64>(0))
-        .optional()?
-        .map(|size| u64::try_from(size).map_err(Error::corrupt))
+async fn blob_size(db: &mut SqliteConnection, blob: &str) -> Result<Option<u64>, Error> {
+    let size: Option<i64> = sqlx::query_scalar("SELECT size FROM blobs WHERE id = ?1")
+        .bind(blob)
+        .fetch_optional(db)
+        .await?;
+    size.map(|size| u64::try_from(size).map_err(Error::corrupt))
         .transpose()
 }
 
 /// Returns thread-scoped attachment metadata without leaking whether a blob
 /// exists on any other thread.
-pub(super) fn stat(db: &Connection, thread: ThreadId, id: &str) -> Result<BlobInfo, Error> {
-    store::require_thread(db, thread)?;
-    lookup(db, thread, id)?.ok_or_else(|| {
+pub(super) async fn stat(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    id: &str,
+) -> Result<BlobInfo, Error> {
+    store::require_thread(db, thread).await?;
+    lookup(db, thread, id).await?.ok_or_else(|| {
         Error::not_found(format!(
             "attachment {id} does not belong to thread {thread}"
         ))
@@ -359,17 +402,14 @@ pub(super) async fn materialize(
     let blobs = workspace.blobs.clone();
     let resolved = workspace
         .db
-        .read(move |db| {
-            refs.into_iter()
-                .map(|item| {
-                    let info = owned(db, thread, &item.id)?;
-                    Ok((
-                        item,
-                        blobs.open_file(info.reference.blob.as_str())?,
-                        info.size,
-                    ))
-                })
-                .collect::<Result<Vec<_>, Error>>()
+        .read(async move |db| {
+            let mut resolved = Vec::with_capacity(refs.len());
+            for item in refs {
+                let info = owned(db, thread, &item.id).await?;
+                let file = blobs.open_file(info.reference.blob.as_str())?;
+                resolved.push((item, file, info.size));
+            }
+            Ok(resolved)
         })
         .await?;
     let parent = workspace.attachment_dir(thread).join(run.to_string());
@@ -394,39 +434,39 @@ pub(super) async fn materialize(
     Ok(saved)
 }
 
-fn owned(db: &Connection, thread: ThreadId, id: &str) -> Result<BlobInfo, Error> {
-    lookup(db, thread, id)?.ok_or_else(|| {
+async fn owned(db: &mut SqliteConnection, thread: ThreadId, id: &str) -> Result<BlobInfo, Error> {
+    lookup(db, thread, id).await?.ok_or_else(|| {
         Error::invalid(format!(
             "attachment {id} does not belong to thread {thread}"
         ))
     })
 }
 
-fn lookup(db: &Connection, thread: ThreadId, id: &str) -> Result<Option<BlobInfo>, Error> {
-    let Some((blob, name, mime, size)) = db
-        .prepare_cached(
-            "SELECT a.blob, a.name, a.mime, b.size FROM thread_attachments AS a
-             JOIN blobs AS b ON b.id = a.blob WHERE a.thread = ?1 AND a.id = ?2",
-        )?
-        .query_row(params![thread, id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .optional()?
-    else {
+async fn lookup(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    id: &str,
+) -> Result<Option<BlobInfo>, Error> {
+    let __sqlx_arg4_0 = thread.stored();
+    let __sqlx_arg4_1 = id;
+    let row = sqlx::query!(
+        "SELECT a.blob, a.name, a.mime, b.size FROM thread_attachments AS a
+         JOIN blobs AS b ON b.id = a.blob WHERE a.thread = ?1 AND a.id = ?2",
+        __sqlx_arg4_0,
+        __sqlx_arg4_1,
+    )
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
         return Ok(None);
     };
     Ok(Some(BlobInfo {
         reference: BlobRef {
-            blob: digest(blob)?,
-            name,
-            mime,
+            blob: digest(row.blob)?,
+            name: row.name,
+            mime: row.mime,
         },
-        size: u64::try_from(size).map_err(Error::corrupt)?,
+        size: u64::try_from(row.size).map_err(Error::corrupt)?,
     }))
 }
 
