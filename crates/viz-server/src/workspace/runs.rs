@@ -5,6 +5,7 @@
 //! runs (resumes). Quota admission happens before a claim, in memory; see
 //! `capacity`.
 
+use futures_util::TryStreamExt as _;
 use sqlx::SqliteConnection;
 use viz_protocol::{
     Prompt, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus,
@@ -388,50 +389,71 @@ pub(super) struct ReplayPrompt {
     pub(super) answer: String,
 }
 
-/// The user's prompts and their answers, newest first: every finished one, or
-/// just the latest. Resumes and task results are the server's and left out.
-pub(super) async fn replay_prompts(
+/// The user's dispatched prompts and their answers, newest first, until
+/// together they exceed `budget` bytes. Rows stream from SQLite, so a long
+/// history is never loaded whole. A prompt never sent to the harness (still
+/// queued, or cancelled before it started) is not part of the session being
+/// handed off; resumes and task results are the server's and left out.
+pub(super) async fn handoff_turns(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    finished: bool,
+    budget: usize,
 ) -> Result<Vec<ReplayPrompt>, Error> {
-    let rows = if finished {
-        let thread_key_8 = thread.stored();
-        sqlx::query_as!(
-            ReplayRow,
-            "SELECT prompt, answer FROM runs
-             WHERE thread = ?1 AND kind = 'prompt'
-               AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-             ORDER BY id DESC",
-            thread_key_8,
-        )
-        .fetch_all(&mut *db)
-        .await?
-    } else {
-        let thread_key_9 = thread.stored();
-        sqlx::query_as!(
-            ReplayRow,
-            "SELECT prompt, answer FROM runs WHERE thread = ?1 AND kind = 'prompt'
-             ORDER BY id DESC LIMIT 1",
-            thread_key_9,
-        )
-        .fetch_all(&mut *db)
-        .await?
-    };
-    rows.into_iter()
-        .map(|row| {
-            Ok(ReplayPrompt {
-                prompt: super::from_json::<Prompt>(&row.prompt)?.display_text(),
-                answer: row.answer.unwrap_or_default(),
-            })
-        })
-        .collect()
+    let thread_key = thread.stored();
+    let mut rows = sqlx::query_as!(
+        ReplayRow,
+        "SELECT prompt, answer FROM runs
+         WHERE thread = ?1 AND kind = 'prompt' AND prompt_entry IS NOT NULL
+           AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+         ORDER BY id DESC",
+        thread_key,
+    )
+    .fetch(&mut *db);
+    let mut turns = Vec::new();
+    let mut size = 0;
+    while size <= budget
+        && let Some(row) = rows.try_next().await?
+    {
+        let turn = row.into_turn()?;
+        size += turn.prompt.len() + turn.answer.len();
+        turns.push(turn);
+    }
+    Ok(turns)
+}
+
+/// The text of the thread's latest prompt, sent or not.
+pub(super) async fn latest_prompt(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<Option<String>, Error> {
+    let thread_key = thread.stored();
+    let row = sqlx::query_as!(
+        ReplayRow,
+        "SELECT prompt, answer FROM runs WHERE thread = ?1 AND kind = 'prompt'
+         ORDER BY id DESC LIMIT 1",
+        thread_key,
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(row
+        .map(ReplayRow::into_turn)
+        .transpose()?
+        .map(|turn| turn.prompt))
 }
 
 #[derive(sqlx::FromRow)]
 struct ReplayRow {
     prompt: String,
     answer: Option<String>,
+}
+
+impl ReplayRow {
+    fn into_turn(self) -> Result<ReplayPrompt, Error> {
+        Ok(ReplayPrompt {
+            prompt: super::from_json::<Prompt>(&self.prompt)?.display_text(),
+            answer: self.answer.unwrap_or_default(),
+        })
+    }
 }
 
 pub(super) struct Claimed {
@@ -1052,14 +1074,16 @@ pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) ->
     Ok(())
 }
 
+/// Whether the harness session holds any of the thread's turns: a run was
+/// sent to it. Runs still queued, or cancelled before they started, were not.
 pub(super) async fn has_history(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<bool, Error> {
-    let thread_key_15 = thread.stored();
+    let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
-        "SELECT EXISTS (SELECT 1 FROM runs WHERE thread = ?1) != 0",
-        thread_key_15,
+        "SELECT EXISTS (SELECT 1 FROM runs WHERE thread = ?1 AND prompt_entry IS NOT NULL) != 0",
+        thread_key,
     )
     .fetch_one(db)
     .await?

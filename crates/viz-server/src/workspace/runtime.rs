@@ -405,7 +405,7 @@ async fn handoff_note(
     cwd: &str,
     handoff: &Handoff,
 ) -> Result<String, Error> {
-    let turns = runs::replay_prompts(db, thread, true).await?;
+    let turns = runs::handoff_turns(db, thread, threads::HANDOFF_BYTES).await?;
     let reason = match handoff {
         Handoff::Moved { from } => Reason::Moved { from, to: cwd },
         Handoff::Reopened => Reason::Reopened,
@@ -765,6 +765,61 @@ mod tests {
                 .expect("draft body");
             assert_eq!(draft.prompt.text, "queued prompt");
         }
+    }
+
+    /// Only prompts that reached the harness are part of its session: a
+    /// prompt stopped while still queued neither calls for a handoff nor
+    /// appears in one.
+    #[tokio::test]
+    async fn a_handoff_carries_only_dispatched_prompts() {
+        let fixture = Fixture::open().await;
+        let (thread, active) = fixture.running_run().await;
+        let queued = fixture.queued_run(thread).await;
+        fixture
+            .ws
+            .stop(StopThread {
+                thread,
+                scope: StopScope::All,
+            })
+            .await
+            .expect("stop");
+        assert_eq!(fixture.row(queued).await.0, Some(RunStatus::Cancelled));
+        let history = async |fixture: &Fixture| {
+            fixture
+                .ws
+                .db
+                .read(async move |db| {
+                    Ok((
+                        runs::has_history(db, thread).await?,
+                        runs::handoff_turns(db, thread, threads::HANDOFF_BYTES).await?,
+                    ))
+                })
+                .await
+                .expect("history")
+        };
+        let (dispatched, turns) = history(&fixture).await;
+        assert!(!dispatched && turns.is_empty(), "nothing was sent yet");
+
+        let active_key = StoredId::stored(active);
+        fixture
+            .ws
+            .db
+            .write(async move |tx| {
+                sqlx::query!(
+                    "UPDATE runs SET prompt_entry = randomblob(16) WHERE id = ?1",
+                    active_key,
+                )
+                .execute(&mut **tx)
+                .await?;
+                Ok(())
+            })
+            .await
+            .expect("dispatch the active run");
+        fixture.finish(thread, active).await.expect("finish");
+        let (dispatched, turns) = history(&fixture).await;
+        assert!(dispatched);
+        let prompts: Vec<_> = turns.iter().map(|turn| turn.prompt.as_str()).collect();
+        assert_eq!(prompts, ["prompt"]);
     }
 
     /// A prompt that fails after the turn began settles failed with its real

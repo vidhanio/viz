@@ -366,10 +366,7 @@ impl Workspace {
                 }
                 let harness = record.saved_session().title;
                 let prompt = match changes.title {
-                    Patch::Clear => runs::replay_prompts(tx, thread, false)
-                        .await?
-                        .pop()
-                        .map(|turn| turn.prompt),
+                    Patch::Clear => runs::latest_prompt(tx, thread).await?,
                     Patch::Keep | Patch::Set(_) => None,
                 };
                 let updated = update(
@@ -1801,7 +1798,7 @@ pub(crate) fn enqueue(current: String, prompt: &str) -> String {
 
 /// The size of a handoff. The newest turn is kept even when it alone is
 /// larger, in part.
-const HANDOFF_BYTES: usize = 24 * 1024;
+pub(crate) const HANDOFF_BYTES: usize = 24 * 1024;
 
 /// Why a conversation continues in a new session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

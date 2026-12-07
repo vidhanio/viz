@@ -156,7 +156,7 @@ impl Workspace {
             .db
             .read(async move |db| {
                 let binding = StoredThread::require(db, thread).await?.into_binding();
-                let has_history = !runs::replay_prompts(db, thread, true).await?.is_empty();
+                let has_history = runs::has_history(db, thread).await?;
                 Ok((binding, has_history))
             })
             .await?;
