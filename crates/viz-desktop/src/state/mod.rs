@@ -499,12 +499,8 @@ impl Model {
     /// [`viz_client::placement::launch_harness`] resolves it.
     #[must_use]
     pub fn resolve_launch_harness(&self, draft: Option<&NewThread>) -> Option<&Harness> {
-        let project = draft
-            .and_then(|thread| thread.launch.project.as_deref())
-            .and_then(|path| self.cache.project(path));
         viz_client::placement::launch_harness(
             draft.and_then(|thread| thread.launch.harness.as_deref()),
-            project,
             self.harnesses(),
         )
     }

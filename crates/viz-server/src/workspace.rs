@@ -293,7 +293,7 @@ impl Workspace {
 
     pub(crate) async fn list_projects(&self) -> Result<viz_protocol::ProjectList, Error> {
         let journal = Arc::clone(&self.journal);
-        let (rev, mut projects) = self
+        let (rev, projects) = self
             .db
             .read(async move |db| {
                 Ok((
@@ -302,7 +302,6 @@ impl Workspace {
                 ))
             })
             .await?;
-        projects.sort_by_key(|project| project.settings.order.unwrap_or(i64::MAX));
         Ok(viz_protocol::ProjectList { rev, projects })
     }
 

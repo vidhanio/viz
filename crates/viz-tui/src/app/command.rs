@@ -46,7 +46,6 @@ pub(super) fn run(app: &mut App, command: CommandId, args: &str) {
         | CommandId::Read
         | CommandId::AddProject
         | CommandId::Projects
-        | CommandId::ProjectSettings
         | CommandId::Sidebar
         | CommandId::Inspector => {}
     }

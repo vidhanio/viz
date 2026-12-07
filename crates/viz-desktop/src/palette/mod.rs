@@ -24,7 +24,7 @@ const LIST_HEIGHT: f32 = S32 * 8.0;
 const fn command_glyph(command: CommandId) -> &'static Icon {
     match command {
         CommandId::Projects => &ui::FOLDER,
-        CommandId::ProjectSettings | CommandId::HarnessSettings => &ui::SETTINGS,
+        CommandId::HarnessSettings => &ui::SETTINGS,
         CommandId::Import | CommandId::Archive => &ui::ARCHIVE,
         CommandId::AddProject => &ui::FOLDER_PLUS,
         CommandId::Env => &ui::GLOBE,
@@ -319,7 +319,6 @@ const fn shortcut(command: CommandId) -> Option<Bind> {
         CommandId::NewScratch => Some(Bind::NewThreadWithoutProject),
         CommandId::Model => Some(Bind::ModelPicker),
         CommandId::Projects
-        | CommandId::ProjectSettings
         | CommandId::AddProject
         | CommandId::Import
         | CommandId::Env

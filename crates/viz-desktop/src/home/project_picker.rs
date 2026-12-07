@@ -118,7 +118,7 @@ fn add_project_row(theme: &Theme) -> El {
         .leading_icon(&ui::FOLDER_PLUS)
         .on_press_tx(|desktop: &mut Desktop, tx| {
             desktop.close_home_project_picker(Some(tx));
-            desktop.project_pick_folder(crate::state::projects::Destination::Add, tx);
+            desktop.project_pick_folder(tx);
         })
         .build(theme)
 }

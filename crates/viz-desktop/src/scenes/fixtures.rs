@@ -7,10 +7,10 @@ use viz_client::{
         EntryPage, Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, GitChanges,
         GitChangesFile, GitFileKind, GitLineStats, GitStatus, Harness, HarnessIcon, Hello,
         Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION,
-        Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId,
-        ProjectSettings, Prompt, RunEnd, Segment, Shelf, Snapshot, StopReason, StreamId, ThreadId,
-        ThreadSnapshot, ThreadState, ThreadStatus, ThreadSummary, ThreadWorktree, ToolCall,
-        ToolCallStatus, ToolContent, ToolDiff, ToolPayload, TranscriptEntry, WorkspaceSnapshot,
+        Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId, Prompt, RunEnd,
+        Segment, Shelf, Snapshot, StopReason, StreamId, ThreadId, ThreadSnapshot, ThreadState,
+        ThreadStatus, ThreadSummary, ThreadWorktree, ToolCall, ToolCallStatus, ToolContent,
+        ToolDiff, ToolPayload, TranscriptEntry, WorkspaceSnapshot,
     },
 };
 
@@ -155,13 +155,10 @@ pub(super) fn seed_workspace(desktop: &mut Desktop) {
     ]
     .map(|(name, path, git)| Project {
         id: ProjectId::from_u128(if git { 1 } else { 2 }),
-        settings: ProjectSettings::default(),
         name: name.into(),
         path: path.into(),
-        created_at: 0,
         git,
         branch: git.then(|| "main".into()),
-        partial: false,
     })
     .into_iter()
     .collect();

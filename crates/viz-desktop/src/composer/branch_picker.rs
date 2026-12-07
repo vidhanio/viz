@@ -44,9 +44,7 @@ pub(super) fn selector(
     let sending = model.launch_sending();
     let open = model.composer.open_picker == Some(Picker::DraftBranch) && !sending;
     let checkouts = model.checkouts(&project.path);
-    let checkout = project
-        .settings
-        .checkout(draft.and_then(|draft| draft.launch.worktree.as_ref()));
+    let checkout = draft.map_or(WorktreeTarget::Local, |draft| draft.launch.checkout());
     let is_new_worktree = matches!(checkout, WorktreeTarget::New { .. });
     let remote_base = draft.is_some_and(|draft| draft.launch.remote_base);
     let current_ref = match &checkout {

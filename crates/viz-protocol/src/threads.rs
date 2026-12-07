@@ -72,18 +72,25 @@ pub struct Placement {
     /// Registered project directory, if specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Checkout selection. Omit to inherit the project's default checkout
-    /// (see `ProjectSettings::checkout`); `Local` always runs in the
-    /// project's own checkout.
+    /// Checkout selection. Omit to run in the project's own checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeTarget>,
-    /// Configured runner. Omit to use the workspace or project default.
+    /// Configured runner. Omit to use the workspace default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+}
+
+impl Placement {
+    /// The checkout a launch uses: the explicit target, else the project's
+    /// own directory.
+    #[must_use]
+    pub fn checkout(&self) -> WorktreeTarget {
+        self.worktree.clone().unwrap_or(WorktreeTarget::Local)
+    }
 }
 
 /// `thread.launch` params.

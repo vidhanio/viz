@@ -19,23 +19,21 @@ use crate::options::{ModelLevels, OptionRole, select_option};
 ///
 /// The model and thinking level travel as `placement.model` and
 /// `placement.thinking`, never in `options`: the server applies them by role,
-/// whatever the harness calls its options, and fills in project defaults only
-/// for what is omitted. Putting a chosen model in `options` instead would let a
-/// project's default model win over it.
+/// whatever the harness calls its options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchSettings {
     /// The project directory new threads run in.
     pub project: Option<String>,
     /// Whether `project` must be registered before the first launch.
     pub register: bool,
-    /// Explicitly chosen harness id; `None` uses the project or server default.
+    /// Explicitly chosen harness id; `None` uses the server default.
     pub harness: Option<String>,
     /// Exact model value.
     pub model: Option<String>,
     /// Exact thinking level value.
     pub thinking: Option<String>,
     pub title: Option<String>,
-    /// The checkout to run in; `None` uses the workspace default.
+    /// The checkout to run in; `None` uses the project's own directory.
     pub worktree: Option<WorktreeTarget>,
     /// Whether a new worktree bases on the remote-tracking ref.
     pub remote_base: bool,
@@ -88,6 +86,12 @@ impl LaunchSettings {
         }
     }
 
+    /// The checkout this launches in.
+    #[must_use]
+    pub fn checkout(&self) -> WorktreeTarget {
+        self.placement().checkout()
+    }
+
     /// The `thread.launch` request for `prompt`.
     #[must_use]
     pub fn launch(&self, prompt: Option<Prompt>) -> LaunchThread {
@@ -102,15 +106,11 @@ impl LaunchSettings {
 
     /// The harness this launches with; see [`launch_harness`].
     #[must_use]
-    pub fn launch_harness<'a>(
-        &self,
-        project: Option<&Project>,
-        harnesses: &'a [Harness],
-    ) -> Option<&'a Harness> {
-        launch_harness(self.harness.as_deref(), project, harnesses)
+    pub fn launch_harness<'a>(&self, harnesses: &'a [Harness]) -> Option<&'a Harness> {
+        launch_harness(self.harness.as_deref(), harnesses)
     }
 
-    /// Chooses the project; the checkout reverts to the project's default.
+    /// Chooses the project; the checkout reverts to its own directory.
     pub fn set_project(&mut self, project: Option<String>, register: bool) {
         self.project = project;
         self.register = register;
@@ -121,14 +121,9 @@ impl LaunchSettings {
     /// Chooses `harness`, pinning it even when it is the default: a chosen
     /// model belongs to it. Models and options reset when the harness this
     /// launches with changes.
-    pub fn set_harness(
-        &mut self,
-        harness: String,
-        project: Option<&Project>,
-        harnesses: &[Harness],
-    ) {
+    pub fn set_harness(&mut self, harness: String, harnesses: &[Harness]) {
         let current = self
-            .launch_harness(project, harnesses)
+            .launch_harness(harnesses)
             .map(|harness| harness.id.as_str());
         if current != Some(harness.as_str()) {
             self.model = None;
@@ -230,21 +225,15 @@ impl LaunchSettings {
 
 /// The harness a new thread launches with, as the server chooses it.
 ///
-/// The explicit choice wins, then the project's default, then the server's
-/// default (the only harness when just one is configured). `None` when none
-/// applies: the server refuses that launch, so the user must choose.
+/// The explicit choice wins, then the server's default (the only harness when
+/// just one is configured). `None` when none applies: the server refuses that
+/// launch, so the user must choose.
 #[must_use]
-pub fn launch_harness<'a>(
-    chosen: Option<&str>,
-    project: Option<&Project>,
-    harnesses: &'a [Harness],
-) -> Option<&'a Harness> {
-    chosen
-        .or_else(|| project?.settings.default_harness.as_deref())
-        .map_or_else(
-            || harnesses.iter().find(|harness| harness.default),
-            |id| harnesses.iter().find(|harness| harness.id == id),
-        )
+pub fn launch_harness<'a>(chosen: Option<&str>, harnesses: &'a [Harness]) -> Option<&'a Harness> {
+    chosen.map_or_else(
+        || harnesses.iter().find(|harness| harness.default),
+        |id| harnesses.iter().find(|harness| harness.id == id),
+    )
 }
 
 /// Chooses the project for new threads and whether it must be registered.
@@ -383,8 +372,8 @@ mod tests {
         ]
     }
 
-    /// A chosen model and level must travel by role: in `options` the server
-    /// would apply a project's default model over them.
+    /// A chosen model and level must travel by role, which the server applies
+    /// whatever the harness calls those options.
     #[test]
     fn model_and_thinking_launch_by_role() {
         let catalog = catalog();

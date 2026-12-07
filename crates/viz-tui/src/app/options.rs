@@ -339,13 +339,7 @@ fn choose_harness_model(
     app.draft.inherited.placement.harness = None;
     app.draft.inherited.placement.model = None;
     app.draft.inherited.placement.thinking = None;
-    let project = app
-        .settings
-        .project
-        .as_deref()
-        .and_then(|path| app.workspace.as_ref()?.project(path));
-    app.settings
-        .set_harness(harness_id, project, &app.harnesses);
+    app.settings.set_harness(harness_id, &app.harnesses);
     let catalog = catalog(app);
     match (model, select_option(&catalog, OptionRole::Model)) {
         (Some(model), Some(option)) => {
@@ -432,17 +426,7 @@ pub fn registered_project(app: &App) -> Option<String> {
 }
 
 pub fn launch_checkout(app: &App) -> Option<WorktreeTarget> {
-    let chosen = app.settings.worktree.as_ref();
-    if app.settings.register {
-        return chosen.cloned();
-    }
-    let project = app.settings.project.as_deref();
-    project
-        .and_then(|path| app.workspace.as_ref()?.project(path))
-        .map_or_else(
-            || chosen.cloned(),
-            |project| Some(project.settings.checkout(chosen)),
-        )
+    app.settings.worktree.clone()
 }
 
 pub fn open_worktrees(app: &mut App) {

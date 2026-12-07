@@ -275,7 +275,7 @@ impl Journal {
                 Some(projects::StoredProject::find(db, &path).await?.map_or(
                     WorkspaceChange::ProjectRemoved { project: path },
                     |project| WorkspaceChange::ProjectUpsert {
-                        project: Box::new(projects::preview(project.into_project())),
+                        project: Box::new(project.into_project()),
                     },
                 ))
             }
@@ -381,7 +381,7 @@ impl Journal {
     ) -> Result<Vec<WorkspaceChange>, Error> {
         let projects = projects::project_rows(db).await?.into_iter().map(|row| {
             WorkspaceChange::ProjectUpsert {
-                project: Box::new(projects::preview(row)),
+                project: Box::new(row),
             }
         });
         let threads = threads::thread_rows(db, None, None)

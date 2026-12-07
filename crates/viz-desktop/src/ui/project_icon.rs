@@ -1,29 +1,26 @@
-//! Deterministic project colour hashing, squircle monograms, and custom project
-//! icon tiles.
+//! Deterministic project colour hashing and squircle monograms.
 
-use rune::{Color, El, Icon, TextStyle, icon, row, text};
-use viz_protocol::{Project, ProjectIcon};
+use rune::{Color, El, TextStyle, icon, row, text};
+use viz_protocol::Project;
 
 use super::icons::MESSAGE_SQUARE_DASHED;
 use crate::theme::{Theme, squircle_radius};
 
 /// Stable hash mapping a project name onto one of the nine `project_palette`
 /// slots (`(h * 31 + cp) % 9`).
-pub fn project_color_index(name: &str) -> usize {
+fn project_color_index(name: &str) -> usize {
     name.chars().fold(0usize, |acc, ch| {
         acc.wrapping_mul(31).wrapping_add(ch as usize)
     }) % 9
 }
 
-/// Resolves a project's accent colour from its optional manual override or
-/// deterministic name hash.
-pub fn project_color(name: &str, custom_index: Option<usize>, theme: &Theme) -> Color {
-    let idx = custom_index.map_or_else(|| project_color_index(name), |i| i % 9);
-    theme.project_palette[idx]
+/// A project's accent colour, derived from its name.
+fn project_color(name: &str, theme: &Theme) -> Color {
+    theme.project_palette[project_color_index(name)]
 }
 
 /// Extracts one or two lowercase monogram initials from a project name.
-pub fn project_initials(name: &str) -> String {
+fn project_initials(name: &str) -> String {
     let words: Vec<&str> = name
         .split(|character: char| {
             character.is_whitespace() || matches!(character, '-' | '_' | '/' | '.')
@@ -44,8 +41,8 @@ pub fn project_initials(name: &str) -> String {
 
 /// Renders a flat `size × size` squircle monogram (`25%` radius, `14%` colour
 /// tint and contrast-verified lowercase sans-serif initials).
-pub fn project_monogram(name: &str, size: f32, custom_index: Option<usize>, theme: &Theme) -> El {
-    let color = project_color(name, custom_index, theme);
+fn project_monogram(name: &str, size: f32, theme: &Theme) -> El {
+    let color = project_color(name, theme);
     let initials = project_initials(name);
     let font_size = (size * 0.56).clamp(9.5, 18.0);
     let font = TextStyle {
@@ -63,33 +60,9 @@ pub fn project_monogram(name: &str, size: f32, custom_index: Option<usize>, them
         .child(text(initials).font(font).color(color))
 }
 
-/// Renders a project's custom Lucide icon tile when `glyph` is set, or falls
-/// back to [`project_monogram`].
-#[must_use]
-pub fn project_icon(
-    name: &str,
-    glyph: Option<&'static Icon>,
-    size: f32,
-    custom_index: Option<usize>,
-    theme: &Theme,
-) -> El {
-    let Some(glyph) = glyph else {
-        return project_monogram(name, size, custom_index, theme);
-    };
-    let color = project_color(name, custom_index, theme);
-    let glyph_size = (size * 0.62).clamp(10.0, 20.0);
-    row()
-        .size(size, size)
-        .center()
-        .radius(squircle_radius(size))
-        .fill(color.alpha(0.14))
-        .a11y_hidden()
-        .child(icon(glyph, glyph_size).color(color))
-}
-
 /// Neutral squircle mark used for threads and drafts without an assigned
 /// project.
-pub fn no_project_mark(size: f32, theme: &Theme) -> El {
+fn no_project_mark(size: f32, theme: &Theme) -> El {
     let glyph_size = (size * 0.62).clamp(10.0, 18.0);
     row()
         .size(size, size)
@@ -100,74 +73,12 @@ pub fn no_project_mark(size: f32, theme: &Theme) -> El {
         .child(icon(&MESSAGE_SQUARE_DASHED, glyph_size).color(theme.muted))
 }
 
-/// Renders a project's `size × size` squircle icon tile, or
-/// [`no_project_mark`] when `project` is `None`.
+/// Renders a project's `size × size` squircle monogram, or [`no_project_mark`]
+/// when `project` is `None`.
 #[must_use]
 pub fn project_mark(project: Option<&Project>, size: f32, theme: &Theme) -> El {
-    let Some(project) = project else {
-        return no_project_mark(size, theme);
-    };
-    match &project.settings.icon {
-        ProjectIcon::Automatic => project_monogram(&project.name, size, None, theme),
-        ProjectIcon::Lucide { name, color } => {
-            let glyph = lucide_by_name(name);
-            let color_idx = palette_index(color);
-            project_icon(&project.name, glyph, size, color_idx, theme)
-        }
-        ProjectIcon::Emoji { emoji } => {
-            let font_size = (size * 0.65).clamp(9.0, 16.0);
-            let style = TextStyle {
-                size: font_size,
-                line_height: font_size,
-                ..theme.small
-            };
-            row()
-                .size(size, size)
-                .center()
-                .radius(squircle_radius(size))
-                .fill(theme.chip_fill)
-                .a11y_hidden()
-                .child(text(emoji).font(style).color(theme.text))
-        }
-    }
-}
-
-fn lucide_by_name(name: &str) -> Option<&'static Icon> {
-    match name.to_ascii_lowercase().as_str() {
-        "folder" => Some(&super::icons::FOLDER),
-        "folder-code" | "foldercode" => Some(&super::icons::FOLDER_CODE),
-        "folder-git-2" | "foldergit2" | "git" => Some(&super::icons::FOLDER_GIT2),
-        "folder-tree" | "foldertree" => Some(&super::icons::FOLDER_TREE),
-        "terminal" => Some(&super::icons::TERMINAL),
-        "globe" => Some(&super::icons::GLOBE),
-        "cpu" => Some(&super::icons::CPU),
-        "layers" => Some(&super::icons::LAYERS),
-        "sparkles" => Some(&super::icons::SPARKLES),
-        "wrench" => Some(&super::icons::WRENCH),
-        "bot" => Some(&super::icons::BOT),
-        "shield" => Some(&super::icons::SHIELD),
-        "star" => Some(&super::icons::STAR),
-        "flame" => Some(&super::icons::FLAME),
-        "zap" => Some(&super::icons::ZAP),
-        "git-branch" | "gitbranch" => Some(&super::icons::GIT_BRANCH),
-        _ => None,
-    }
-}
-
-fn palette_index(color: &str) -> Option<usize> {
-    if let Ok(index) = color.parse::<usize>() {
-        return Some(index % 9);
-    }
-    match color.to_ascii_lowercase().as_str() {
-        "blue" | "accent" => Some(0),
-        "green" | "success" => Some(1),
-        "purple" | "violet" | "delegated" => Some(2),
-        "orange" | "amber" | "steer" => Some(3),
-        "cyan" | "teal" | "info" => Some(4),
-        "red" | "rose" | "danger" => Some(5),
-        "yellow" | "warning" => Some(6),
-        "brown" | "copper" => Some(7),
-        "gray" | "grey" | "neutral" | "muted" => Some(8),
-        _ => None,
-    }
+    project.map_or_else(
+        || no_project_mark(size, theme),
+        |project| project_monogram(&project.name, size, theme),
+    )
 }

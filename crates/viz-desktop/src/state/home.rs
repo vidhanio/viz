@@ -48,7 +48,6 @@ pub fn home_project_options(model: &Model) -> Vec<HomeProjectOption<'_>> {
     }
     let mut projects: Vec<(u32, &Project)> = cache
         .projects()
-        .filter(|project| !project.settings.archived)
         .filter_map(|project| {
             let score = ranker.best([project.name.as_str(), project.path.as_str()])?;
             Some((score, project))

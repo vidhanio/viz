@@ -518,20 +518,17 @@ impl WorkspaceReplica {
 
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{Lifecycle, ProjectId, ProjectSettings, Shelf, ThreadStatus};
+    use viz_protocol::{Lifecycle, ProjectId, Shelf, ThreadStatus};
 
     use super::*;
 
     fn project(path: &str, name: &str) -> Project {
         Project {
             id: ProjectId::new(),
-            settings: ProjectSettings::default(),
             path: path.into(),
             name: name.into(),
-            created_at: 0,
             git: true,
             branch: None,
-            partial: false,
         }
     }
 

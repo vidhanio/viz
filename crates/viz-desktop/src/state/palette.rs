@@ -22,7 +22,6 @@ pub fn command_context(model: &Model) -> CommandContext<'_> {
         drafting: model.selection.new_thread().is_some(),
         thread: selected.and_then(|id| model.summary(id)),
         busy: model.busy(),
-        project: model.project().is_some(),
         has_projects: model.cache.has_projects(),
         has_harnesses: !model.harnesses().is_empty(),
         can_pick_model: super::picker_scope(model).is_some(),

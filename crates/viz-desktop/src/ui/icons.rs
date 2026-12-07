@@ -36,7 +36,6 @@ lucide! {
     /// Fast mode.
     ZAP = Zap;
     /// Flame project icon.
-    FLAME = Flame;
     /// Delegated work or workflow graph.
     AGENT = Workflow;
     /// Thinking / reasoning indicator.
@@ -54,7 +53,6 @@ lucide! {
     /// Open directory.
     FOLDER_OPEN = FolderOpen;
     /// Code project icon option.
-    FOLDER_CODE = FolderCode;
     /// Git repository project icon option.
     FOLDER_GIT2 = FolderGit2;
     /// Directory tree view.
@@ -142,7 +140,6 @@ lucide! {
     /// Compact / minimize view.
     MINIMIZE2 = Minimize2;
     /// Project icon shield option.
-    SHIELD = Shield;
     /// Skill / model highlight sparkles.
     SPARKLES = Sparkles;
     /// Favourite model star.
@@ -164,7 +161,6 @@ lucide! {
     /// Link / reference.
     LINK = Link;
     /// Stacked layers / worktrees.
-    LAYERS = Layers;
     /// Appearance / display monitor.
     MONITOR = Monitor;
     /// Model / compute processor.

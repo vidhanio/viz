@@ -1,56 +1,11 @@
 //! View stack and server results for project workflows.
 
-use viz_client::protocol::{
-    FolderEntries, HarnessSessions, Project, ProjectSettingsPatch, ThreadId,
-};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Destination {
-    Add,
-    Additional(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Field {
-    Name,
-    Harness,
-    Model,
-    Options,
-    Base,
-    Prefix,
-    Emoji,
-}
-
-impl Field {
-    #[must_use]
-    pub const fn label(&self) -> &'static str {
-        match self {
-            Self::Name => "Display name",
-            Self::Harness => "Default harness ID",
-            Self::Model => "Default model ID",
-            Self::Options => "Default options (JSON)",
-            Self::Base => "Default base branch",
-            Self::Prefix => "Branch prefix",
-            Self::Emoji => "Emoji",
-        }
-    }
-}
+use viz_client::protocol::{FolderEntries, HarnessSessions, Project, ThreadId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectView {
-    Folders(Destination),
+    Folders,
     Projects,
-    Settings(String),
-    Edit {
-        project: String,
-        field: Field,
-    },
-    Icon(String),
-    Color {
-        project: String,
-        glyph: String,
-    },
-    Remove(String),
     Harnesses,
     Sessions {
         harness: String,
@@ -63,14 +18,8 @@ impl ProjectView {
     #[must_use]
     pub const fn title(&self) -> &'static str {
         match self {
-            Self::Folders(Destination::Additional(_)) => "Choose additional directory",
-            Self::Folders(Destination::Add) => "Choose project folder",
+            Self::Folders => "Choose project folder",
             Self::Projects => "Projects",
-            Self::Settings(_) => "Project settings",
-            Self::Edit { field, .. } => field.label(),
-            Self::Icon(_) => "Choose project icon",
-            Self::Color { .. } => "Choose icon color",
-            Self::Remove(_) => "Remove project",
             Self::Harnesses => "Import harness session",
             Self::Sessions { .. } => "Saved sessions",
             Self::Environments => "Switch environment",
@@ -80,16 +29,10 @@ impl ProjectView {
     #[must_use]
     pub const fn placeholder(&self) -> &'static str {
         match self {
-            Self::Folders(_) => "Server directory path",
-            Self::Edit { field, .. } => field.label(),
-            Self::Projects
-            | Self::Settings(_)
-            | Self::Icon(_)
-            | Self::Color { .. }
-            | Self::Remove(_)
-            | Self::Harnesses
-            | Self::Sessions { .. }
-            | Self::Environments => "Filter…",
+            Self::Folders => "Server directory path",
+            Self::Projects | Self::Harnesses | Self::Sessions { .. } | Self::Environments => {
+                "Filter…"
+            }
         }
     }
 }
@@ -99,8 +42,6 @@ pub enum ProjectReply {
     Folders(FolderEntries),
     Sessions(HarnessSessions),
     Added(Project),
-    Updated(Project),
-    Removed,
     Imported(ThreadId),
 }
 
@@ -166,12 +107,10 @@ pub struct ProjectPages {
 #[derive(Debug, Clone)]
 pub enum ProjectAction {
     Push(ProjectView, String),
-    PickFolder(Destination),
     Browse(String),
     SubmitFolder,
     Hidden,
-    Submit,
-    Save(String, Box<ProjectSettingsPatch>),
+    Activate(String),
     Import(viz_client::protocol::ImportSession),
     Open(ThreadId),
     MoreSessions,

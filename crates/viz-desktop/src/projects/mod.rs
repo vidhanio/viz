@@ -1,7 +1,6 @@
 //! Project workflows presented inside the command palette.
 
 mod actions;
-mod settings;
 pub use actions::page;
 use rune::{El, Icon, col, row, text};
 use rune_kit::ButtonVariant;
@@ -12,9 +11,7 @@ use crate::{
     state::{
         Model,
         filter::FuzzyRanker,
-        projects::{
-            Destination, ProjectAction as Action, ProjectPage, ProjectReply, ProjectView as View,
-        },
+        projects::{ProjectAction as Action, ProjectPage, ProjectReply, ProjectView as View},
     },
     theme::{S4, S8, S16, Size, Theme},
     ui,
@@ -23,11 +20,9 @@ use crate::{
 pub struct OptionRow {
     title: String,
     subtitle: Option<String>,
-    section: Option<&'static str>,
     glyph: &'static Icon,
     action: Option<Action>,
     badges: Vec<&'static str>,
-    color: Option<usize>,
     notice: bool,
 }
 
@@ -36,27 +31,11 @@ impl OptionRow {
         Self {
             title: title.into(),
             subtitle: None,
-            section: None,
             glyph,
             action: Some(action),
             badges: Vec::new(),
-            color: None,
             notice: false,
         }
-    }
-
-    const fn section(mut self, label: &'static str) -> Self {
-        self.section = Some(label);
-        self
-    }
-
-    pub const fn section_label(&self) -> Option<&'static str> {
-        self.section
-    }
-
-    const fn color(mut self, color: usize) -> Self {
-        self.color = Some(color);
-        self
     }
 
     fn detail(mut self, value: impl Into<String>) -> Self {
@@ -86,15 +65,6 @@ impl OptionRow {
             .focus_ring_for("palette-query")
             .highlighted(active)
             .disabled(self.action.is_none() && !self.notice);
-        if let Some(color) = self.color {
-            item = item.leading(ui::project_icon(
-                "",
-                Some(self.glyph),
-                24.0,
-                Some(color),
-                theme,
-            ));
-        }
         if let Some(subtitle) = self.subtitle {
             item = item.subtitle(subtitle);
         }
@@ -131,7 +101,7 @@ const fn push(view: View) -> Action {
 
 pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
     let mut options = match &page.view {
-        View::Folders(_) => folder_options(page),
+        View::Folders => folder_options(page),
         View::Projects => model
             .cache
             .projects()
@@ -139,7 +109,7 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
                 OptionRow::new(
                     &project.name,
                     &ui::FOLDER,
-                    push(View::Settings(project.path.clone())),
+                    Action::Activate(project.path.clone()),
                 )
                 .detail(&project.path)
             })
@@ -173,28 +143,16 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
             })
             .collect(),
         View::Sessions { harness, project } => session_options(page, harness, project.as_deref()),
-        View::Settings(project) => model
-            .cache
-            .project(project)
-            .map_or_else(Vec::new, settings::options),
-        View::Icon(project) => settings::icons(project),
-        View::Color { project, glyph } => settings::colors(project, glyph),
-        View::Edit { .. } | View::Remove(_) => Vec::new(),
     };
-    if !matches!(page.view, View::Folders(_)) {
+    if !matches!(page.view, View::Folders) {
         options = rank(options, &page.query);
     }
     options
 }
 
-/// Filters `options` by `query`, best match first within each section.
-///
-/// Sections keep the order they first appear in. Ranking across sections
-/// interleaved them, so a filtered Settings page drew the same section
-/// header several times, once per run of rows.
+/// Filters `options` by `query`, best match first.
 fn rank(options: Vec<OptionRow>, query: &str) -> Vec<OptionRow> {
     let ranker = FuzzyRanker::new(query, false);
-    let mut sections: Vec<Option<&'static str>> = Vec::new();
     let mut scored: Vec<_> = options
         .into_iter()
         .filter_map(|item| {
@@ -203,18 +161,11 @@ fn rank(options: Vec<OptionRow>, query: &str) -> Vec<OptionRow> {
                     .into_iter()
                     .flatten(),
             )?;
-            let section = sections
-                .iter()
-                .position(|known| *known == item.section)
-                .unwrap_or_else(|| {
-                    sections.push(item.section);
-                    sections.len() - 1
-                });
-            Some((section, score, item))
+            Some((score, item))
         })
         .collect();
-    scored.sort_by_key(|(section, score, _)| (*section, std::cmp::Reverse(*score)));
-    scored.into_iter().map(|(_, _, item)| item).collect()
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, item)| item).collect()
 }
 
 fn folder_options(page: &ProjectPage) -> Vec<OptionRow> {
@@ -297,24 +248,15 @@ fn session_options(page: &ProjectPage, harness: &str, project: Option<&str>) -> 
 
 pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action, ButtonVariant)> {
     Some(match &page.view {
-        View::Folders(destination) if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.issue.is_none()) =>
-        {
-            let (label, variant) = match destination {
-                Destination::Add if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.project) => {
-                    ("Open project", ButtonVariant::Outline)
-                }
-                Destination::Add => ("Add project", ButtonVariant::Submit),
-                Destination::Additional(_) => ("Use folder", ButtonVariant::Submit),
-            };
-            (label, Action::SubmitFolder, variant)
+        View::Folders if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.issue.is_none()) => {
+            if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.project) {
+                ("Open project", Action::SubmitFolder, ButtonVariant::Outline)
+            } else {
+                ("Add project", Action::SubmitFolder, ButtonVariant::Submit)
+            }
         }
-        View::Edit { .. } => ("Save", Action::Submit, ButtonVariant::Submit),
-        View::Remove(_) => ("Remove project", Action::Submit, ButtonVariant::Danger),
-        View::Folders(_)
+        View::Folders
         | View::Projects
-        | View::Settings(_)
-        | View::Icon(_)
-        | View::Color { .. }
         | View::Harnesses
         | View::Sessions { .. }
         | View::Environments => return None,
@@ -346,7 +288,7 @@ fn status(message: &str, theme: &Theme) -> El {
         .role("status")
 }
 
-pub fn context(desktop: &Desktop, page: &ProjectPage, count: usize, theme: &Theme) -> El {
+pub fn context(page: &ProjectPage, count: usize, theme: &Theme) -> El {
     let mut body = col().gap(S8).px(S16);
     if let Some(error) = &page.error {
         body = body.child(
@@ -364,19 +306,8 @@ pub fn context(desktop: &Desktop, page: &ProjectPage, count: usize, theme: &Them
         body = body.child(status("Working…", theme).key("pending"));
     }
     match (&page.view, &page.data) {
-        (View::Folders(_), Some(ProjectReply::Folders(data))) => {
+        (View::Folders, Some(ProjectReply::Folders(data))) => {
             body = folders_context(body, data, page, count, theme);
-        }
-        (View::Settings(project) | View::Icon(project), _) => {
-            if let Some(project) = desktop.model.cache.project(project) {
-                body = body.child(settings::preview(project, theme));
-            }
-        }
-        (View::Remove(project), _) => {
-            body = body.child(status(
-                &format!("Remove {project} from viz? The folder remains on disk."),
-                theme,
-            ));
         }
         (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if !result.supported => {
             body = body.child(status("This harness cannot list saved sessions.", theme));
@@ -385,21 +316,6 @@ pub fn context(desktop: &Desktop, page: &ProjectPage, count: usize, theme: &Them
             if result.sessions.is_empty() =>
         {
             body = body.child(status("No saved sessions", theme));
-        }
-        (
-            View::Edit {
-                field: crate::state::projects::Field::Options,
-                ..
-            },
-            _,
-        ) => {
-            body = body.child(status(
-                concat!(
-                    "Use a JSON object with option IDs and string or boolean values. ",
-                    "Clear the field to use harness defaults."
-                ),
-                theme,
-            ));
         }
         _ => {}
     }

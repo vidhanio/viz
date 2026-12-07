@@ -264,7 +264,7 @@ impl Catalog {
                 .and_then(|profile| profile.thinking.as_ref())
                 .map(thinking_config),
         );
-        let preferred = config.defaults(None, &options);
+        let preferred = config.defaults(&options);
         for option in &mut options {
             if option.category.as_deref() != Some(MODEL)
                 && let Some(value) = preferred.get(&option.id)
@@ -314,10 +314,10 @@ impl HarnessConfig {
     /// The configured `model` and `effort`, by the option each applies to, when
     /// that option offers it.
     #[must_use]
-    pub fn defaults(&self, model: Option<&str>, options: &[ConfigOption]) -> Desired {
+    pub fn defaults(&self, options: &[ConfigOption]) -> Desired {
         let mut result = Desired::new();
         for (value, role, key) in [
-            (model.or(self.model.as_deref()), OptionRole::Model, "model"),
+            (self.model.as_deref(), OptionRole::Model, "model"),
             (self.effort.as_deref(), OptionRole::Thinking, "effort"),
         ] {
             let Some(value) = value else { continue };

@@ -23,21 +23,19 @@ use tokio::{
 };
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
-    Submission, SubmissionOutcome,
-    placement::LaunchSettings,
     protocol::{
         AnswerRequest, Body, CancelDelivery, CapacityWait, ChildThread, ConfigureThread,
-        ContentVariant, CreateProject, DefaultCheckout, DelegateThread, DeleteThread,
-        DirectoryEdit, Entry, EntryAnchor, EntryData, FormValue, Harness, HarnessOptions,
-        IdempotencyKey, ImportSession, JournalCursor, LaunchThread, Launched, ListChildren,
-        ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListQueue, ListRequests,
-        ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch,
-        Placement, ProjectSettingsPatch, Prompt, PromptRef, ReadChild, ReadThreadState,
-        ReleaseQueue, RemoveQueuedInput, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
-        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
-        SetupFailureReason, StopReason, StopScope, StopThread, StreamId, ThreadChange, ThreadId,
-        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateProject, UpdateThread,
-        WaitThread, Watch, WatchPage, WorktreeTarget, limits, rpc::ErrorCode,
+        ContentVariant, CreateProject, DelegateThread, DeleteThread, Entry, EntryAnchor, EntryData,
+        FormValue, Harness, HarnessOptions, IdempotencyKey, ImportSession, JournalCursor,
+        LaunchThread, Launched, ListChildren, ListEntries, ListEnvironments, ListHarnessSessions,
+        ListHarnesses, ListQueue, ListRequests, ListThreads, LiveTurn, OptionChange, OptionRole,
+        OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild,
+        ReadThreadState, ReleaseQueue, RemoveQueuedInput, RenameProject, RequestAnswer,
+        RequestBody, RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason,
+        RunId, RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope,
+        StopThread, StreamId, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall,
+        TranscriptEntry, UpdateThread, WaitThread, Watch, WatchPage, WorktreeTarget, limits,
+        rpc::ErrorCode,
     },
 };
 
@@ -2938,215 +2936,6 @@ async fn check_model_configuration(client: &TestClient, root: &Path) -> Result<(
     Ok(())
 }
 
-async fn patch_directories(
-    writer: &TestClient,
-    path: &str,
-    edit: DirectoryEdit,
-) -> Result<Vec<String>> {
-    let updated = writer
-        .request(&UpdateProject {
-            project: path.to_owned(),
-            name: None,
-            changes: Some(ProjectSettingsPatch {
-                additional_directories: Some(edit),
-                ..ProjectSettingsPatch::default()
-            }),
-        })
-        .await?
-        .project;
-    Ok(updated.settings.additional_directories)
-}
-
-/// A project whose name overflows its directory projection must still accept
-/// a one-directory removal without silently dropping the other directories.
-#[tokio::test]
-async fn a_projected_project_keeps_directories_through_a_patch() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let dir = daemon.root.path().join("large-project");
-    fs::create_dir(&dir)?;
-    let mut server = daemon.spawn()?;
-
-    let result = time::timeout(Duration::from_secs(30), async {
-        let name = "p".repeat(70_000);
-        let writer = connect(&mut server, &daemon.endpoint()).await?;
-        let created = writer
-            .request(&CreateProject {
-                path: dir.to_str().context("UTF-8 path")?.to_owned(),
-                name: Some(name.clone()),
-            })
-            .await?;
-        ensure!(
-            created.project.name == name,
-            "the create result lost the project name"
-        );
-        let path = created.project.path;
-        let directories: Vec<String> = (0..10)
-            .map(|index| {
-                let directory = daemon.root.path().join(format!("additional-{index}"));
-                fs::create_dir(&directory)?;
-                Ok(directory.to_str().context("UTF-8 directory")?.to_owned())
-            })
-            .collect::<Result<_>>()?;
-        patch_directories(&writer, &path, DirectoryEdit::Replace(directories.clone())).await?;
-
-        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
-        let snapshot = viewer.watch_workspace().await?;
-        let project = snapshot
-            .state
-            .projects
-            .iter()
-            .find(|project| project.path == path)
-            .context("the large project was missing from the baseline")?;
-        ensure!(project.partial, "the baseline did not mark a projection");
-        ensure!(
-            project.name.len() < name.len(),
-            "the baseline carried the full project name"
-        );
-        ensure!(
-            project.settings.additional_directories.len() == 8,
-            "the baseline did not project the directory list: {:?}",
-            project.settings.additional_directories
-        );
-
-        let removed = directories[0].clone();
-        let kept =
-            patch_directories(&writer, &path, DirectoryEdit::Remove(removed.clone())).await?;
-        ensure!(
-            kept.len() == 9 && !kept.contains(&removed),
-            "removing one directory from a projection dropped others: {kept:?}"
-        );
-        ensure!(
-            directories[1..]
-                .iter()
-                .all(|directory| kept.contains(directory)),
-            "a directory unrelated to the removal was lost: {kept:?}"
-        );
-
-        let vanished = directories[1].clone();
-        fs::remove_dir(&vanished)?;
-        let kept =
-            patch_directories(&writer, &path, DirectoryEdit::Remove(vanished.clone())).await?;
-        ensure!(
-            kept.len() == 8 && !kept.contains(&vanished),
-            "a removed directory could not be forgotten after it disappeared"
-        );
-
-        let readded =
-            patch_directories(&writer, &path, DirectoryEdit::Add(removed.clone())).await?;
-        ensure!(
-            readded.len() == 9 && readded.contains(&removed),
-            "adding one directory replaced the stored list"
-        );
-        Ok(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("large project test timed out")?
-}
-
-/// A model chosen for a launch, by role or by option id, wins over the
-/// project's default model, which still applies when none is chosen.
-#[tokio::test]
-async fn a_chosen_model_overrides_the_project_default() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let dir = daemon.root.path().join("project");
-    fs::create_dir(&dir)?;
-    let mut server = daemon.spawn()?;
-
-    let result = time::timeout(Duration::from_secs(30), async {
-        let endpoint = daemon.endpoint();
-        let client = connect(&mut server, &endpoint).await?;
-        let project = client
-            .request(&CreateProject {
-                path: dir.to_str().context("UTF-8 path")?.to_owned(),
-                name: None,
-            })
-            .await?
-            .project
-            .path;
-        client
-            .request(&UpdateProject {
-                project: project.clone(),
-                name: None,
-                changes: Some(ProjectSettingsPatch {
-                    default_model: Patch::Set("deep".to_owned()),
-                    ..ProjectSettingsPatch::default()
-                }),
-            })
-            .await?;
-        let echo = client
-            .request(&HarnessOptions {
-                harness: "echo".to_owned(),
-                model: "echo".to_owned(),
-            })
-            .await?
-            .harness;
-        let mut settings = LaunchSettings {
-            project: Some(project.clone()),
-            harness: Some(echo.id.clone()),
-            ..LaunchSettings::default()
-        };
-        settings.set(
-            &echo.options,
-            "model",
-            OptionValue::Select("echo".to_owned()),
-        );
-        ensure!(
-            settings.model.as_deref() == Some("echo"),
-            "a model chosen from the catalog did not launch by role: {settings:?}"
-        );
-        let unchosen = LaunchSettings {
-            project: Some(project.clone()),
-            harness: Some(echo.id.clone()),
-            ..LaunchSettings::default()
-        };
-        let by_id = LaunchSettings {
-            project: Some(project),
-            harness: Some(echo.id.clone()),
-            options: [("model".to_owned(), OptionValue::Select("echo".to_owned()))].into(),
-            ..LaunchSettings::default()
-        };
-        for (settings, expected) in [(settings, "echo"), (by_id, "echo"), (unchosen, "deep")] {
-            let submission = Submission::Launch {
-                launch: Box::new(settings.launch(Some(Prompt::new("hi")))),
-                register: false,
-            };
-            let SubmissionOutcome::Created(launched) = submission
-                .submit(&client.requests(), IdempotencyKey::generate(), &[])
-                .await
-            else {
-                bail!("the launch did not create a thread");
-            };
-            client
-                .request(&WaitThread {
-                    thread: launched.thread,
-                    run: launched.run,
-                    timeout_ms: Some(10_000),
-                })
-                .await?;
-            let state = client
-                .request(&ReadThreadState {
-                    thread: launched.thread,
-                })
-                .await?
-                .state;
-            let model = state
-                .options
-                .iter()
-                .find(|option| option.role() == OptionRole::Model)
-                .map(|option| &option.value);
-            ensure!(
-                model == Some(&OptionValue::Select(expected.to_owned())),
-                "{settings:?} launched with {model:?}, not {expected}"
-            );
-        }
-        Ok(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("chosen model test timed out")?
-}
-
 fn git(repo: &Path, args: &[&str]) -> Result<()> {
     let result = std::process::Command::new("git")
         .args(args)
@@ -3212,10 +3001,9 @@ async fn switching_a_branch_notifies_directory_watchers() -> Result<()> {
     result.context("git switch did not reach the directory watch")?
 }
 
-/// A launch that leaves the checkout to inherit follows the project's default,
-/// and an explicit `Local` overrides a new-worktree default.
+/// A launch without an explicit checkout runs in the project's own directory.
 #[tokio::test]
-async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result<()> {
+async fn a_launch_without_a_checkout_runs_in_the_project() -> Result<()> {
     let daemon = Daemon::new()?;
     let repo = daemon.root.path().join("repo");
     init_repo(&repo)?;
@@ -3232,16 +3020,6 @@ async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result
             .await?
             .project
             .path;
-        client
-            .request(&UpdateProject {
-                project: project.clone(),
-                name: None,
-                changes: Some(ProjectSettingsPatch {
-                    default_checkout: Some(DefaultCheckout::NewWorktree),
-                    ..ProjectSettingsPatch::default()
-                }),
-            })
-            .await?;
         let launch = |worktree| LaunchThread {
             placement: Placement {
                 project: Some(project.clone()),
@@ -3250,35 +3028,21 @@ async fn an_explicit_local_checkout_overrides_a_new_worktree_default() -> Result
             },
             ..LaunchThread::default()
         };
-        let local = client
-            .request(&launch(Some(WorktreeTarget::Local)))
-            .await?
-            .thread;
-        let state = client
-            .request(&ReadThreadState { thread: local })
-            .await?
-            .state;
-        ensure!(
-            state.cwd == project && state.worktree.is_none(),
-            "an explicit Local launch ran in {} ({:?})",
-            state.cwd,
-            state.worktree
-        );
-        let inherited = client.request(&launch(None)).await?.thread;
-        let state = client
-            .request(&ReadThreadState { thread: inherited })
-            .await?
-            .state;
-        ensure!(
-            state.cwd != project && state.worktree.is_some(),
-            "an inheriting launch did not get a new worktree: {}",
-            state.cwd
-        );
+        for worktree in [None, Some(WorktreeTarget::Local)] {
+            let thread = client.request(&launch(worktree.clone())).await?.thread;
+            let state = client.request(&ReadThreadState { thread }).await?.state;
+            ensure!(
+                state.cwd == project && state.worktree.is_none(),
+                "a launch with {worktree:?} ran in {} ({:?})",
+                state.cwd,
+                state.worktree
+            );
+        }
         Ok(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("checkout default test timed out")?
+    result.context("checkout launch test timed out")?
 }
 
 /// A setup failure stays durable across a daemon restart, and an explicit
@@ -4982,7 +4746,7 @@ async fn workspace_pages_share_a_revision_and_replay_concurrent_changes() -> Res
         };
         ensure!(more, "fixture should span directory pages");
         let changed = projects.last().context("missing last project")?.clone();
-        driver.request(&UpdateProject { project: changed.clone(), name: Some("renamed".into()), changes: None }).await?;
+        driver.request(&RenameProject { project: changed.clone(), name: "renamed".into() }).await?;
         while more {
             let WatchPage::Baseline { cursor: next_cursor, state: next, more: continues } =
                 driver.request(&WatchWorkspace { next: true, ..watch }).await?

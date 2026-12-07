@@ -41,7 +41,6 @@ pub enum CommandId {
     Delete,
     AddProject,
     Projects,
-    ProjectSettings,
     Sidebar,
     Inspector,
     Hotkeys,
@@ -136,15 +135,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         args: None,
         description: "Browse and manage projects",
-        surfaces: PALETTE_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::ProjectSettings,
-        title: "Project settings",
-        slash: None,
-        aliases: &[],
-        args: None,
-        description: "Change this project's settings",
         surfaces: PALETTE_ONLY,
     },
     CommandSpec {
@@ -454,7 +444,6 @@ impl CommandId {
             _ if !cx.connected => false,
             Self::New => !cx.drafting,
             Self::Model | Self::Thinking | Self::HarnessSettings => cx.can_pick_model,
-            Self::ProjectSettings => cx.project,
             Self::Projects => cx.has_projects,
             Self::Import => cx.has_harnesses,
             Self::Env => cx.environments > 1,
@@ -499,8 +488,6 @@ pub struct CommandContext<'a> {
     /// The selected thread, when it is a real thread.
     pub thread: Option<&'a ThreadSummary>,
     pub busy: bool,
-    /// A project is in scope.
-    pub project: bool,
     pub has_projects: bool,
     pub has_harnesses: bool,
     pub can_pick_model: bool,

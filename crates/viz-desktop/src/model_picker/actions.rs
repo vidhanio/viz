@@ -442,19 +442,10 @@ impl Desktop {
             effort => effort,
         };
         let harnesses = self.model.harnesses().to_vec();
-        let project = self
-            .model
-            .selection
-            .new_thread()
-            .and_then(|draft| draft.launch.project.as_deref())
-            .and_then(|path| self.model.cache.project(path))
-            .cloned();
         let Some(draft) = self.model.ensure_editable_launch() else {
             return false;
         };
-        draft
-            .launch
-            .set_harness(row.harness.clone(), project.as_ref(), &harnesses);
+        draft.launch.set_harness(row.harness.clone(), &harnesses);
         let Some(harness) = harnesses.iter().find(|harness| harness.id == row.harness) else {
             return true;
         };

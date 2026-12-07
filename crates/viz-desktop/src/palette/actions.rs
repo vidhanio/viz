@@ -12,9 +12,7 @@ use crate::{
     app::Desktop,
     projects,
     state::{
-        Model, NewThread, PaletteChoice, PaletteSearch,
-        overlay::Overlay,
-        projects::{Destination, ProjectView},
+        NewThread, PaletteChoice, PaletteSearch, overlay::Overlay, projects::ProjectView,
         step_index,
     },
     ui::NavKey,
@@ -58,7 +56,7 @@ impl Desktop {
                 .iter()
                 .any(|prefix| text.starts_with(prefix))
         {
-            self.project_push(ProjectView::Folders(Destination::Add), text, tx);
+            self.project_push(ProjectView::Folders, text, tx);
             return;
         }
         self.model.palette.query = text;
@@ -178,14 +176,9 @@ impl Desktop {
         }
         match choice {
             PaletteChoice::Project(index) => {
-                let path = self
-                    .model
-                    .cache
-                    .projects()
-                    .nth(index)
-                    .map(|project| project.path.clone());
-                if let Some(project) = path {
-                    self.project_push(ProjectView::Settings(project), String::new(), tx);
+                let project = self.model.cache.projects().nth(index).cloned();
+                if let Some(project) = project {
+                    self.open_project(&project, tx);
                 }
             }
             PaletteChoice::Command(command) => {
@@ -215,10 +208,10 @@ impl Desktop {
     )]
     pub(crate) fn run_command(&mut self, command: CommandId, surface: Surface, tx: &mut Tx) {
         if command == CommandId::AddProject {
-            self.project_pick_folder(Destination::Add, tx);
+            self.project_pick_folder(tx);
             return;
         }
-        if let Some(view) = command_view(&self.model, command) {
+        if let Some(view) = command_view(command) {
             if !self.model.palette.open {
                 self.palette_open(tx);
             }
@@ -246,7 +239,6 @@ impl Desktop {
             // surface.
             CommandId::AddProject
             | CommandId::Projects
-            | CommandId::ProjectSettings
             | CommandId::Import
             | CommandId::Env
             | CommandId::Resume
@@ -348,12 +340,9 @@ enum ThreadCommand {
     Delete,
 }
 
-fn command_view(model: &Model, command: CommandId) -> Option<ProjectView> {
+const fn command_view(command: CommandId) -> Option<ProjectView> {
     match command {
         CommandId::Projects => Some(ProjectView::Projects),
-        CommandId::ProjectSettings => model
-            .project()
-            .map(|project| ProjectView::Settings(project.path.clone())),
         CommandId::Import => Some(ProjectView::Harnesses),
         CommandId::Env => Some(ProjectView::Environments),
         CommandId::AddProject

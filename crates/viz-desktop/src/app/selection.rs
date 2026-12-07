@@ -681,11 +681,7 @@ impl Desktop {
             .new_thread()
             .and_then(|draft| draft.launch.project.clone());
         // The project's own branch is only a snapshot, so a remote base needs
-        // an explicit or configured base to start from.
-        let configured_base = project_path
-            .as_deref()
-            .and_then(|path| self.model.cache.project(path))
-            .and_then(|project| project.settings.base_branch.clone());
+        // an explicit base to start from.
         let branches = project_path
             .as_deref()
             .and_then(|path| self.model.checkouts(path))
@@ -696,7 +692,7 @@ impl Desktop {
         };
         let want_remote = !draft.launch.remote_base;
         if let Some(WorktreeTarget::New { base, .. }) = &mut draft.launch.worktree
-            && let Some(current) = base.clone().or(configured_base)
+            && let Some(current) = base.clone()
         {
             if want_remote {
                 let Some(remote) =

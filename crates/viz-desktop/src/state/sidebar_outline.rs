@@ -252,11 +252,7 @@ fn draft_preview(
         },
         str::to_owned,
     );
-    let checkout = project.map(|project| {
-        project
-            .settings
-            .checkout(new_thread.launch.worktree.as_ref())
-    });
+    let checkout = project.map(|_| new_thread.launch.checkout());
     let branch = match &checkout {
         Some(WorktreeTarget::New { branch, base }) => branch
             .clone()
@@ -328,7 +324,6 @@ pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
     }
     let mut projects: Vec<(u32, &Project)> = cache
         .projects()
-        .filter(|project| !project.settings.archived)
         .filter_map(|project| {
             Some((
                 ranker.best([project.name.as_str(), project.path.as_str()])?,

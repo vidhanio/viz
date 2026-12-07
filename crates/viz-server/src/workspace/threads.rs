@@ -76,7 +76,6 @@ impl Workspace {
             ctx,
             args,
             submission,
-            default_model: None,
         };
         let parent = match request.args.parent {
             Some(parent) if request.ctx.delegator().is_none() => {
@@ -103,9 +102,8 @@ impl Workspace {
                 .await
                 .map(|(launched, _)| launched);
         }
-        request.default_model = self.project_defaults(&mut request.args).await?;
         // Without a project there is no checkout to choose; with one, `place`
-        // resolves an inherited (`None`) target from its settings.
+        // resolves an inherited (`None`) target.
         if request.args.placement.project.is_none() && request.args.placement.worktree.is_none() {
             return self
                 .launch_in(request, None, None)
@@ -153,7 +151,7 @@ impl Workspace {
         source: String,
     ) -> Result<Launched, Error> {
         let args = &request.args;
-        let target = args.placement.worktree.clone();
+        let target = args.placement.checkout();
         let title = args
             .title
             .clone()
@@ -162,7 +160,7 @@ impl Workspace {
         self.jobs
             .spawn(async move {
                 let placement = workspace
-                    .place(&project, Path::new(&source), target.as_ref(), &title)
+                    .place(&project, Path::new(&source), &target, &title)
                     .await?;
                 let result = match workspace.reserve_placement(&placement).await {
                     Ok(reservation) => {
@@ -184,23 +182,6 @@ impl Workspace {
             })
             .await
             .map_err(viz_git::Error::from)?
-    }
-
-    /// Applies the named project's defaults to `args`; see
-    /// [`launch_defaults`](projects::launch_defaults).
-    async fn project_defaults(&self, args: &mut LaunchThread) -> Result<Option<String>, Error> {
-        let Some(project) = args.placement.project.clone() else {
-            return Ok(None);
-        };
-        let preferences = self
-            .db
-            .read(async move |db| {
-                Ok(projects::StoredProject::require(db, &project)
-                    .await?
-                    .settings)
-            })
-            .await?;
-        Ok(projects::launch_defaults(args, preferences))
     }
 
     /// Records a launched thread, or returns the thread an earlier request
@@ -712,8 +693,6 @@ struct LaunchRequest {
     ctx: CallCtx,
     args: LaunchThread,
     submission: Option<receipts::Submission<Launched>>,
-    /// The project's default model; see `launch_defaults`.
-    default_model: Option<String>,
 }
 
 impl LaunchRequest {
@@ -763,7 +742,6 @@ impl LaunchRequest {
                 args.placement.model.clone(),
                 args.placement.thinking.clone(),
             ),
-            default_model: self.default_model.clone(),
             ..SavedSession::default()
         };
         create_thread_record(
@@ -860,10 +838,6 @@ pub(in crate::workspace) struct SavedSession {
     /// The harness's latest title for the session.
     pub(in crate::workspace) title: Option<String>,
     pub(in crate::workspace) selection: Option<Selection>,
-    /// The project's default model when the thread launched. A new session
-    /// applies it in place of the harness's configured model, below every
-    /// explicit choice; see `launch_defaults`.
-    pub(in crate::workspace) default_model: Option<String>,
     /// The earlier turns the next prompt must carry, and why.
     pub(in crate::workspace) handoff: Option<Handoff>,
 }
@@ -897,7 +871,6 @@ impl SavedSession {
                     OptionValue::Boolean(_) => None,
                 })
             })
-            .or(self.default_model.as_deref())
     }
 }
 
@@ -2479,17 +2452,13 @@ pub(crate) fn branch_stem(title: &str) -> String {
 pub(crate) fn available_branch<'a>(
     title: &str,
     requested: Option<&str>,
-    prefix: Option<&str>,
     names: impl IntoIterator<Item = &'a str>,
 ) -> String {
     if let Some(requested) = requested {
         return requested.to_owned();
     }
     let names = names.into_iter().collect::<std::collections::HashSet<_>>();
-    let stem = prefix.map_or_else(
-        || branch_stem(title),
-        |prefix| format!("{prefix}{}", slug(title, "thread")),
-    );
+    let stem = branch_stem(title);
     let last = u32::try_from(names.len())
         .unwrap_or(u32::MAX)
         .saturating_add(1);

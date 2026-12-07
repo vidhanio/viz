@@ -362,7 +362,7 @@ fn zero_projects_hero(theme: &Theme) -> El {
         .control_size(Size::Default.kit())
         .icon(&ui::PLUS)
         .on_press_tx(|desktop: &mut Desktop, tx| {
-            desktop.project_pick_folder(crate::state::projects::Destination::Add, tx);
+            desktop.project_pick_folder(tx);
         })
         .build(&theme.kit)
         .key("hero-add-project");

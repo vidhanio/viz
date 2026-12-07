@@ -146,7 +146,7 @@ fn utility_bar(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
         .control_size(Size::Compact.kit())
         .disabled(!model.connected())
         .on_press_tx(|desktop: &mut Desktop, tx| {
-            desktop.project_pick_folder(crate::state::projects::Destination::Add, tx);
+            desktop.project_pick_folder(tx);
         })
         .build(&theme.kit)
         .key("add-project");

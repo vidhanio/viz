@@ -5,17 +5,14 @@ use std::time::Duration;
 
 use rune::Tx;
 use viz_client::protocol::{
-    BrowseFolders, CreateProject, ImportSession, ListHarnessSessions, Patch, Project, ProjectIcon,
-    ProjectSettingsPatch, RemoveProject, UpdateProject,
+    BrowseFolders, CreateProject, ImportSession, ListHarnessSessions, Project,
 };
 
 use crate::{
     app::Desktop,
     state::{
         Model,
-        projects::{
-            Destination, Field, PagePhase, ProjectAction, ProjectPage, ProjectReply, ProjectView,
-        },
+        projects::{PagePhase, ProjectAction, ProjectPage, ProjectReply, ProjectView},
     },
 };
 
@@ -26,12 +23,6 @@ enum ProjectRequest {
     Sessions(ListHarnessSessions),
     Import(ImportSession),
     Add(String),
-    Save {
-        project: String,
-        name: Option<String>,
-        patch: Box<ProjectSettingsPatch>,
-    },
-    Remove(String),
 }
 
 impl Desktop {
@@ -48,31 +39,27 @@ impl Desktop {
 
     /// Opens either the native OS folder picker (on local host) or the remote
     /// folder browser palette page.
-    pub fn project_pick_folder(&mut self, destination: Destination, tx: &mut Tx) {
+    pub fn project_pick_folder(&mut self, tx: &mut Tx) {
         if !self.model.connected() {
             return;
         }
         if self.model.connection.live.local_host {
-            if matches!(destination, Destination::Add) && self.model.palette.open {
+            if self.model.palette.open {
                 self.palette_close(Some(tx));
             }
             let scope = self.model.connection.epoch;
-            let title = match destination {
-                Destination::Add => "Choose project folder",
-                Destination::Additional(_) => "Choose additional directory",
-            };
             let spawned = self.spawn_blocking(
-                move || rfd::FileDialog::new().set_title(title).pick_folder(),
+                move || {
+                    rfd::FileDialog::new()
+                        .set_title("Choose project folder")
+                        .pick_folder()
+                },
                 move |desktop, tx, path| {
                     if scope == desktop.model.connection.epoch
                         && desktop.model.connected()
                         && let Some(path) = path
                     {
-                        desktop.apply_picked_folder(
-                            destination,
-                            path.to_string_lossy().into_owned(),
-                            tx,
-                        );
+                        desktop.apply_picked_folder(path.to_string_lossy().into_owned(), tx);
                     }
                 },
             );
@@ -84,7 +71,7 @@ impl Desktop {
                 self.palette_open(tx);
                 self.model.palette.pages.stack.clear();
             }
-            self.project_push(ProjectView::Folders(destination), String::new(), tx);
+            self.project_push(ProjectView::Folders, String::new(), tx);
         }
     }
 
@@ -104,7 +91,7 @@ impl Desktop {
         };
         current.query = text;
         current.active = None;
-        if matches!(current.view, ProjectView::Folders(_)) {
+        if matches!(current.view, ProjectView::Folders) {
             current.data = None;
             current.error = None;
             current.phase = PagePhase::Debouncing(clock + LOOKUP_DELAY.as_secs_f64());
@@ -137,7 +124,6 @@ impl Desktop {
         }
         match action {
             ProjectAction::Push(view, query) => self.project_push(view, query, tx),
-            ProjectAction::PickFolder(destination) => self.project_pick_folder(destination, tx),
             ProjectAction::Browse(path) => {
                 if let Some(current) = page_mut(&mut self.model) {
                     current.query = path;
@@ -159,7 +145,7 @@ impl Desktop {
                 let Some(current) = page(&self.model) else {
                     return;
                 };
-                let (ProjectView::Folders(destination), Some(ProjectReply::Folders(folders))) =
+                let (ProjectView::Folders, Some(ProjectReply::Folders(folders))) =
                     (&current.view, &current.data)
                 else {
                     return;
@@ -167,21 +153,13 @@ impl Desktop {
                 if current.pending() || folders.issue.is_some() {
                     return;
                 }
-                let destination = destination.clone();
                 let path = folders.path.clone();
-                self.apply_picked_folder(destination, path, tx);
+                self.apply_picked_folder(path, tx);
             }
-            ProjectAction::Submit => self.submit_project_page(tx),
-            ProjectAction::Save(project, patch) => {
-                self.send_project_request(
-                    ProjectRequest::Save {
-                        project,
-                        name: None,
-                        patch,
-                    },
-                    tx,
-                );
-                self.finish_mutation(Some(tx), true);
+            ProjectAction::Activate(path) => {
+                if let Some(project) = self.model.cache.project(&path).cloned() {
+                    self.open_project(&project, tx);
+                }
             }
             ProjectAction::Import(args) => {
                 self.send_project_request(ProjectRequest::Import(args), tx);
@@ -237,15 +215,14 @@ impl Desktop {
             return;
         };
         let command = match &current.view {
-            ProjectView::Folders(destination) => ProjectRequest::Browse(BrowseFolders {
+            ProjectView::Folders => ProjectRequest::Browse(BrowseFolders {
                 path: (!current.query.is_empty()).then(|| current.query.clone()),
-                project: match destination {
-                    Destination::Additional(project) => Some(project.clone()),
-                    Destination::Add if current.query.starts_with('.') => {
-                        self.model.project_path().map(str::to_owned)
-                    }
-                    Destination::Add => None,
-                },
+                project: current
+                    .query
+                    .starts_with('.')
+                    .then(|| self.model.project_path())
+                    .flatten()
+                    .map(str::to_owned),
                 show_hidden: current.show_hidden,
             }),
             ProjectView::Sessions { harness, project } => {
@@ -255,90 +232,18 @@ impl Desktop {
                     cursor: None,
                 })
             }
-            ProjectView::Projects
-            | ProjectView::Settings(_)
-            | ProjectView::Edit { .. }
-            | ProjectView::Icon(_)
-            | ProjectView::Color { .. }
-            | ProjectView::Remove(_)
-            | ProjectView::Harnesses
-            | ProjectView::Environments => return,
+            ProjectView::Projects | ProjectView::Harnesses | ProjectView::Environments => return,
         };
         self.send_project_request(command, tx);
     }
 
-    fn apply_picked_folder(&mut self, destination: Destination, path: String, tx: &mut Tx) {
-        match destination {
-            Destination::Add => {
-                if let Some(project) = self.model.cache.project(&path).cloned() {
-                    if project.settings.archived {
-                        self.send_project_request(
-                            ProjectRequest::Save {
-                                project: path,
-                                name: None,
-                                patch: Box::new(ProjectSettingsPatch {
-                                    archived: Some(false),
-                                    ..Default::default()
-                                }),
-                            },
-                            tx,
-                        );
-                    } else {
-                        self.open_project(&project, tx);
-                    }
-                } else {
-                    self.send_project_request(ProjectRequest::Add(path), tx);
-                }
-            }
-            Destination::Additional(project) => {
-                self.send_project_request(
-                    ProjectRequest::Save {
-                        project,
-                        name: None,
-                        patch: Box::new(ProjectSettingsPatch {
-                            additional_directories: Some(viz_client::protocol::DirectoryEdit::Add(
-                                path,
-                            )),
-                            ..Default::default()
-                        }),
-                    },
-                    tx,
-                );
-            }
+    fn apply_picked_folder(&mut self, path: String, tx: &mut Tx) {
+        if let Some(project) = self.model.cache.project(&path).cloned() {
+            self.open_project(&project, tx);
+        } else {
+            self.send_project_request(ProjectRequest::Add(path), tx);
         }
         self.finish_mutation(Some(tx), false);
-    }
-
-    fn submit_project_page(&mut self, tx: &mut Tx) {
-        let Some(current) = page(&self.model) else {
-            return;
-        };
-        let value = current.query.trim();
-        let command = match &current.view {
-            ProjectView::Edit { project, field } => {
-                match edit_setting(project.clone(), field, value) {
-                    Ok(command) => command,
-                    Err(error) => {
-                        if let Some(page) = page_mut(&mut self.model) {
-                            page.error = Some(error);
-                        }
-                        self.finish_mutation(Some(tx), true);
-                        return;
-                    }
-                }
-            }
-            ProjectView::Remove(project) => ProjectRequest::Remove(project.clone()),
-            ProjectView::Folders(_)
-            | ProjectView::Projects
-            | ProjectView::Settings(_)
-            | ProjectView::Icon(_)
-            | ProjectView::Color { .. }
-            | ProjectView::Harnesses
-            | ProjectView::Sessions { .. }
-            | ProjectView::Environments => return,
-        };
-        self.send_project_request(command, tx);
-        self.finish_mutation(Some(tx), true);
     }
 
     fn send_project_request(&mut self, command: ProjectRequest, tx: &mut Tx) {
@@ -373,10 +278,6 @@ impl Desktop {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive reply dispatch updates the page and its loading state together"
-    )]
     fn on_project_reply(
         &mut self,
         request: crate::state::Ticket,
@@ -417,25 +318,6 @@ impl Desktop {
                 tx.animated();
                 self.open_project(&project, tx);
             }
-            ProjectReply::Updated(project) => match page(&self.model).map(|page| &page.view) {
-                None | Some(ProjectView::Folders(Destination::Add)) => {
-                    tx.animated();
-                    self.open_project(&project, tx);
-                }
-                Some(
-                    ProjectView::Edit { .. }
-                    | ProjectView::Folders(Destination::Additional(_))
-                    | ProjectView::Color { .. },
-                ) => {
-                    tx.animated();
-                    self.project_back(tx);
-                }
-                _ => {}
-            },
-            ProjectReply::Removed => {
-                tx.animated();
-                self.palette_close(Some(tx));
-            }
             ProjectReply::Imported(thread) => {
                 tx.animated();
                 self.palette_close(Some(tx));
@@ -450,7 +332,7 @@ impl Desktop {
         }
     }
 
-    fn open_project(&mut self, project: &Project, tx: &mut Tx) {
+    pub(crate) fn open_project(&mut self, project: &Project, tx: &mut Tx) {
         self.palette_close(Some(tx));
         if let Some(draft) = self.model.editable_launch() {
             draft.set_project(Some(project));
@@ -497,46 +379,6 @@ fn merge_sessions(model: &mut Model, mut reply: viz_client::protocol::HarnessSes
     }
 }
 
-fn edit_setting(project: String, field: &Field, value: &str) -> Result<ProjectRequest, String> {
-    let mut patch = ProjectSettingsPatch::default();
-    let mut name = None;
-    let setting = || {
-        if value.is_empty() {
-            Patch::Clear
-        } else {
-            Patch::Set(value.into())
-        }
-    };
-    match field {
-        Field::Name if value.is_empty() => return Err("Enter a project name.".into()),
-        Field::Name => name = Some(value.into()),
-        Field::Harness => patch.default_harness = setting(),
-        Field::Model => patch.default_model = setting(),
-        Field::Options => {
-            patch.default_options = Some(if value.is_empty() {
-                std::collections::BTreeMap::new()
-            } else {
-                serde_json::from_str(value).map_err(|error| {
-                    format!("Enter a JSON object whose values are strings or booleans: {error}")
-                })?
-            });
-        }
-        Field::Base => patch.base_branch = setting(),
-        Field::Prefix => patch.branch_prefix = setting(),
-        Field::Emoji if value.is_empty() => return Err("Enter an emoji.".into()),
-        Field::Emoji => {
-            patch.icon = Some(ProjectIcon::Emoji {
-                emoji: value.into(),
-            });
-        }
-    }
-    Ok(ProjectRequest::Save {
-        project,
-        name,
-        patch: Box::new(patch),
-    })
-}
-
 async fn execute_project_request(
     client: &viz_client::Client,
     command: ProjectRequest,
@@ -551,24 +393,6 @@ async fn execute_project_request(
                 .await?
                 .project,
         ),
-        ProjectRequest::Save {
-            project,
-            name,
-            patch,
-        } => {
-            let updated = client
-                .request(&UpdateProject {
-                    project,
-                    name,
-                    changes: Some(*patch),
-                })
-                .await?;
-            ProjectReply::Updated(updated.project)
-        }
-        ProjectRequest::Remove(project) => {
-            client.request(&RemoveProject { project }).await?;
-            ProjectReply::Removed
-        }
     };
     Ok(reply)
 }

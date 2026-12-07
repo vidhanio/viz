@@ -312,12 +312,11 @@ impl Session {
         &self,
         desired: &Desired,
         selection: Option<&Selection>,
-        default_model: Option<&str>,
     ) -> Result<Desired> {
         let mut base = if self.restored() {
             Desired::new()
         } else {
-            self.config.defaults(default_model, &self.options().await)
+            self.config.defaults(&self.options().await)
         };
         base.extend(
             desired
@@ -338,7 +337,7 @@ impl Session {
             self.set_option(id, value).await?;
         }
         if !self.restored() {
-            let mut with_defaults = self.config.defaults(default_model, &self.options().await);
+            let mut with_defaults = self.config.defaults(&self.options().await);
             with_defaults.extend(preferred);
             preferred = with_defaults;
         }

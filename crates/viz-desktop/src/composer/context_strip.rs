@@ -212,11 +212,9 @@ fn worktree_mode_selector(
     let sending = model.launch_sending();
     let open = model.composer.open_picker == Some(Picker::DraftCheckout) && !sending;
     let checkouts = model.checkouts(&project.path);
-    // An untouched draft shows what the server will launch: the project's
-    // default checkout.
-    let current = project
-        .settings
-        .checkout(draft.and_then(|draft| draft.launch.worktree.as_ref()));
+    // An untouched draft shows what the server will launch: the project's own
+    // checkout.
+    let current = draft.map_or(WorktreeTarget::Local, |draft| draft.launch.checkout());
     let (label, glyph) = match &current {
         WorktreeTarget::Local => ("Current checkout".to_owned(), &ui::FOLDER),
         WorktreeTarget::New { .. } => ("New worktree".to_owned(), &ui::GIT_BRANCH),
@@ -249,8 +247,7 @@ fn worktree_mode_selector(
 }
 
 /// The checkout menu's items: current checkout, new worktree, then each
-/// existing non-main worktree. Choosing one records it explicitly, so a
-/// project default no longer applies.
+/// existing non-main worktree. Choosing one records it on the draft.
 fn mode_items(checkouts: Option<&Checkouts>, current: &WorktreeTarget) -> Vec<MenuItem> {
     let mut items = vec![
         mode_item(

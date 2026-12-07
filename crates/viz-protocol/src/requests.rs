@@ -290,20 +290,16 @@ pub struct CreateProject {
     pub name: Option<String>,
 }
 
-/// Update a project's display name.
+/// Rename a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateProject {
-    /// Preferences to merge into the project settings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changes: Option<crate::ProjectSettingsPatch>,
-    /// Project id.
+pub struct RenameProject {
+    /// Project path.
     pub project: String,
     /// New display name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub name: String,
 }
 
-/// The project returned after creation or an update.
+/// The project returned after creation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProjectResult {
     /// The resulting project.

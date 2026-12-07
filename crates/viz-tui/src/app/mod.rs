@@ -399,12 +399,7 @@ impl App {
                 .iter()
                 .find(|harness| harness.id == state.harness);
         }
-        let project = self
-            .settings
-            .project
-            .as_deref()
-            .and_then(|path| self.workspace.as_ref()?.project(path));
-        placement::launch_harness(self.settings.harness.as_deref(), project, &self.harnesses)
+        placement::launch_harness(self.settings.harness.as_deref(), &self.harnesses)
     }
 
     pub fn open(&mut self, thread: Option<ThreadId>, pick: bool) {

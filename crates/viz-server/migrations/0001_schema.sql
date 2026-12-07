@@ -5,8 +5,7 @@ CREATE TABLE projects (
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     path TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    settings TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(settings))
+    created_at INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE threads (

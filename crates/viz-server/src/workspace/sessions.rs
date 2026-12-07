@@ -21,7 +21,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     harnesses::Catalogue,
-    projects, runs,
+    runs,
     threads::{
         self, Binding, Checkout, Configuration, Handoff, NewThread, SavedSession, StoredThread,
     },
@@ -149,7 +149,6 @@ impl Workspace {
                 harness,
                 checkout,
                 session,
-                project,
                 ..
             },
             has_history,
@@ -177,7 +176,7 @@ impl Workspace {
         }
         slot.close().await;
         let (_, config) = self.harness(Some(&harness))?;
-        let mut setup = self.session_setup(&checkout.cwd, project).await?;
+        let mut setup = viz_acp::SessionSetup::new(&checkout.cwd);
         setup.system_prompt = Some(self.agent.system_prompt(thread));
         let env = self.agent.env(thread);
         let operation = session
@@ -213,11 +212,7 @@ impl Workspace {
                     .await?;
             }
             let desired = running
-                .restore(
-                    &session.desired,
-                    session.selection.as_ref(),
-                    session.default_model.as_deref(),
-                )
+                .restore(&session.desired, session.selection.as_ref())
                 .await?;
             let updates = running.watch();
             self.persist_configured_session(thread, &harness, &running, &desired)
@@ -259,30 +254,6 @@ impl Workspace {
                 threads::save_session(tx, thread, &session).await
             })
             .await
-    }
-
-    async fn session_setup(
-        &self,
-        cwd: &str,
-        project: Option<String>,
-    ) -> Result<viz_acp::SessionSetup, Error> {
-        let mut setup = viz_acp::SessionSetup::new(cwd);
-        if let Some(project) = project {
-            let prefs = self
-                .db
-                .read(async move |db| {
-                    Ok(projects::StoredProject::require(db, &project)
-                        .await?
-                        .settings)
-                })
-                .await?;
-            setup.additional_directories = prefs
-                .additional_directories
-                .into_iter()
-                .map(Into::into)
-                .collect();
-        }
-        Ok(setup)
     }
 
     pub(super) async fn configure_session(

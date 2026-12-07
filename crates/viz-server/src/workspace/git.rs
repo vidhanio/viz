@@ -355,7 +355,6 @@ pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Err
 
 #[expect(
     clippy::too_many_lines,
-    clippy::too_many_arguments,
     reason = "worktree creation validates placement, branch, and checkout in one sequence"
 )]
 pub(super) async fn create(
@@ -363,7 +362,6 @@ pub(super) async fn create(
     source: &Path,
     base: Option<&str>,
     branch: Option<&str>,
-    branch_prefix: Option<&str>,
     title: &str,
 ) -> Result<Placement, Error> {
     let cancel = CancellationToken::new();
@@ -391,7 +389,6 @@ pub(super) async fn create(
     let branch = threads::available_branch(
         title,
         branch,
-        branch_prefix,
         names
             .entries
             .iter()
@@ -585,22 +582,16 @@ impl Workspace {
         )
     }
 
-    /// Resolves `target` in `project`'s repository, inheriting the project's
-    /// default checkout when it is `None`. `source` is the checkout a new
-    /// worktree branches from by default, and `title` names its branch.
+    /// Resolves `target` in `project`'s repository. `source` is the checkout
+    /// a new worktree branches from by default, and `title` names its branch.
     pub(super) async fn place(
         &self,
         project: &str,
         source: &Path,
-        target: Option<&WorktreeTarget>,
+        target: &WorktreeTarget,
         title: &str,
     ) -> Result<Placement, Error> {
-        let owned = project.to_owned();
-        let settings = self
-            .db
-            .read(async move |db| Ok(projects::StoredProject::require(db, &owned).await?.settings))
-            .await?;
-        match settings.checkout(target) {
+        match target {
             WorktreeTarget::Local => Ok(Placement {
                 checkout: Checkout {
                     cwd: project.to_owned(),
@@ -608,14 +599,13 @@ impl Workspace {
                 },
                 created: None,
             }),
-            WorktreeTarget::Existing { path } => existing(source, &path).await,
+            WorktreeTarget::Existing { path } => existing(source, path).await,
             WorktreeTarget::New { base, branch } => {
                 create(
                     &self.worktrees,
                     source,
                     base.as_deref(),
                     branch.as_deref(),
-                    settings.branch_prefix.as_deref(),
                     title,
                 )
                 .await
@@ -771,7 +761,7 @@ impl Workspace {
         self.jobs
             .spawn(async move {
                 let placement = workspace
-                    .place(&project, Path::new(&source), Some(&args.worktree), &title)
+                    .place(&project, Path::new(&source), &args.worktree, &title)
                     .await?;
                 if placement.checkout == binding.checkout {
                     return workspace.moved(thread).await;

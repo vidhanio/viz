@@ -19,7 +19,6 @@ mod ids;
 mod interactions;
 mod lifecycle;
 pub mod limits;
-mod project_settings;
 mod prompt;
 mod requests;
 pub mod rpc;
@@ -68,9 +67,6 @@ pub use interactions::{
 pub use lifecycle::{
     Attention, Lifecycle, Shelf, Standing, ThreadUpdated, TriageAction, TriageThread, Triaged,
 };
-pub use project_settings::{
-    DefaultCheckout, DirectoryEdit, ProjectIcon, ProjectSettings, ProjectSettingsPatch,
-};
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
     AttachmentContent, Base64Bytes, BlobInfo, BranchList, ConfigureThread, ContentVariant,
@@ -79,9 +75,9 @@ pub use requests::{
     HarnessOptionsResult, LineWindow, ListBranches, ListHarnesses, ListProjects, ListQueue,
     ListRequests, ListWorktrees, MoveThread, Moved, OptionChange, Patch, ProjectList,
     ProjectResult, QueuePage, QueuedInput, ReadAttachment, ReadEntry, ReadFile, ReadFileBytes,
-    ReadRequestBody, ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RequestPage,
-    RetrySetup, SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread, Stopped,
-    UpdateProject, UpdateThread, Worktree, WorktreeList,
+    ReadRequestBody, ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RenameProject,
+    RequestPage, RetrySetup, SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread,
+    Stopped, UpdateThread, Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -243,7 +239,7 @@ macro_rules! with_methods {
             workspace $crate::SaveDraft => "draft.save", DraftSaved, OP, revisioned;
             workspace $crate::DeleteDraft => "draft.delete", Empty, OP, revisioned;
             workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
-            workspace $crate::UpdateProject => "project.update", ProjectResult, OP_PEER, revisioned;
+            workspace $crate::RenameProject => "project.rename", Empty, OP_PEER, revisioned;
             workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;
             checkout $crate::WatchGit => "git.watch", GitSnapshot, OP;
             checkout $crate::UnwatchGit => "git.unwatch", Empty, OP;

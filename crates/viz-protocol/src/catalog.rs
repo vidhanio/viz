@@ -19,25 +19,16 @@ pub struct ContextUsage {
 pub struct Project {
     /// Stable managed id.
     pub id: crate::ProjectId,
-    /// Project preferences shared by all clients.
-    pub settings: crate::ProjectSettings,
     /// Display name.
     pub name: String,
     /// Absolute directory path.
     pub path: String,
-    /// Creation time in Unix milliseconds.
-    pub created_at: i64,
     /// Whether the directory is inside a Git checkout, so its threads can
     /// run in worktrees.
     pub git: bool,
     /// The checkout's current branch; `None` outside Git or on a detached
     /// HEAD.
     pub branch: Option<String>,
-    /// This record is a directory projection. Its display name and settings
-    /// may be shortened. Configure directories through the per-path add and
-    /// remove patches so a projection never replaces the full list.
-    #[serde(default, skip_serializing_if = "crate::is_false")]
-    pub partial: bool,
 }
 
 /// A linked Git worktree a thread runs in.

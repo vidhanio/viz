@@ -17,10 +17,10 @@ use viz_protocol::{
     ListHarnessSessions, ListHarnesses, ListProjects, ListQueue, ListRequests, ListThreads,
     ListWorktrees, Method, MoveThread, ProjectResult, ReadAttachment, ReadChild, ReadChildQuestion,
     ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadRequestBody, ReadThreadState,
-    ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RetrySetup, SaveDraft,
-    SearchFiles, SearchHits, SearchThreads, SendInput, StageBlob, StopThread, ThreadStateResult,
-    TriageThread, Unwatch, UnwatchGit, UpdateProject, UpdateThread, WaitThread, Watch, WatchGit,
-    WatchWorkspace, limits,
+    ReleaseQueue, RemoveProject, RemoveQueuedInput, RemoveWorktree, RenameProject, RetrySetup,
+    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StageBlob, StopThread,
+    ThreadStateResult, TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch,
+    WatchGit, WatchWorkspace, limits,
 };
 
 use crate::{
@@ -425,20 +425,14 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 })
             })
         })),
-        UpdateProject::NAME => Some(Route::Service(|server, ctx, raw| {
+        RenameProject::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
-                let input = ctx.params::<UpdateProject>(raw)?;
+                let input = ctx.params::<RenameProject>(raw)?;
                 server
                     .workspace
-                    .update_project(
-                        &input.project,
-                        input.name,
-                        input.changes.unwrap_or_default(),
-                    )
+                    .rename_project(&input.project, input.name)
                     .await?;
-                encode_response::<UpdateProject>(ProjectResult {
-                    project: server.workspace.read_project(&input.project).await?,
-                })
+                encode_response::<RenameProject>(Empty {})
             })
         })),
         BrowseFolders::NAME => Some(Route::Service(|server, ctx, raw| {
