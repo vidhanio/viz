@@ -18,6 +18,7 @@ use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
 
 use super::{
     Workspace,
+    capacity::{Capacity, Decision},
     git::Placement,
     requests::Replies,
     runs,
@@ -55,7 +56,96 @@ type Sender = mpsc::UnboundedSender<ThreadMsg>;
 pub(super) enum SupervisorMsg {
     Forward(ThreadId, ThreadMsg),
     Exited(ThreadId, Inbox, Option<oneshot::Sender<()>>),
+    /// Asks for a quota slot for the thread's next run.
+    Admit {
+        thread: ThreadId,
+        group: Option<String>,
+        reply: oneshot::Sender<Decision>,
+    },
+    /// Restores a waiting thread's place in its group's line after a restart.
+    Enqueue { thread: ThreadId, group: String },
+    /// The thread's turn ended, or it has nothing to run: frees its slot and
+    /// its place in line.
+    Release(ThreadId),
     Shutdown,
+}
+
+/// The supervisor task's state: each live thread task's mailbox, and the
+/// quota lines its threads wait in.
+struct Supervisor {
+    tasks: HashMap<ThreadId, Sender>,
+    capacity: Capacity,
+}
+
+impl Supervisor {
+    /// Delivers `message` to the thread's task, starting one if none runs.
+    /// Nothing starts once the workspace is closing.
+    fn forward(&mut self, ws: &Arc<Workspace>, thread: ThreadId, message: ThreadMsg) {
+        if ws.closing.is_cancelled() {
+            return;
+        }
+        let message = match self.tasks.get(&thread) {
+            Some(sender) => match sender.send(message) {
+                Ok(()) => return,
+                Err(error) => error.0,
+            },
+            None => message,
+        };
+        if let ThreadMsg::Close(reply) = message {
+            if reply.send(()).is_err() {
+                tracing::debug!("thread close caller stopped waiting");
+            }
+            return;
+        }
+        let (send, inbox) = mpsc::unbounded_channel();
+        send.send(message).expect("new thread mailbox");
+        self.tasks.insert(thread, send);
+        ws.spawn_thread(thread, inbox);
+    }
+
+    /// The supervisor alone can send to a task's mailbox, so the returned
+    /// mailbox holds every message sent between the idle decision and exit.
+    fn exited(
+        &mut self,
+        ws: &Arc<Workspace>,
+        thread: ThreadId,
+        inbox: Inbox,
+        closed: Option<oneshot::Sender<()>>,
+    ) {
+        if inbox.is_empty() || ws.closing.is_cancelled() {
+            self.tasks.remove(&thread);
+        } else {
+            ws.spawn_thread(thread, inbox);
+        }
+        if let Some(reply) = closed
+            && reply.send(()).is_err()
+        {
+            tracing::debug!("thread exit caller stopped waiting");
+        }
+    }
+
+    /// Decides admission. A slot granted to a caller that stopped waiting is
+    /// freed again at once.
+    fn admit(
+        &mut self,
+        ws: &Arc<Workspace>,
+        thread: ThreadId,
+        group: Option<String>,
+        reply: oneshot::Sender<Decision>,
+    ) {
+        let decision = self.capacity.admit(thread, group);
+        if reply.send(decision).is_err() && decision == Decision::Admitted {
+            self.capacity.release(thread);
+        }
+        self.wake_startable(ws);
+    }
+
+    /// Wakes every thread that is first in a line whose group has room.
+    fn wake_startable(&mut self, ws: &Arc<Workspace>) {
+        for thread in self.capacity.startable() {
+            self.forward(ws, thread, ThreadMsg::Wake);
+        }
+    }
 }
 
 pub(super) struct ThreadInbox {
@@ -209,53 +299,34 @@ impl Workspace {
         );
     }
 
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "the supervisor dispatches loop-owned close messages after mailbox forwarding"
-    )]
     pub(super) async fn supervise(
         workspace: Weak<Self>,
         mut inbox: mpsc::UnboundedReceiver<SupervisorMsg>,
+        capacity: Capacity,
     ) {
-        let mut tasks = HashMap::<ThreadId, Sender>::new();
+        let mut supervisor = Supervisor {
+            tasks: HashMap::new(),
+            capacity,
+        };
         while let Some(message) = inbox.recv().await {
             let Some(ws) = workspace.upgrade() else { break };
             match message {
                 SupervisorMsg::Shutdown => break,
-                SupervisorMsg::Forward(thread, message) if !ws.closing.is_cancelled() => {
-                    let message = match tasks.get(&thread) {
-                        Some(sender) => match sender.send(message) {
-                            Ok(()) => continue,
-                            Err(error) => error.0,
-                        },
-                        None => message,
-                    };
-                    if let ThreadMsg::Close(reply) = message {
-                        if reply.send(()).is_err() {
-                            tracing::debug!("thread close caller stopped waiting");
-                        }
-                    } else {
-                        let (send, inbox) = mpsc::unbounded_channel();
-                        send.send(message).expect("new thread mailbox");
-                        tasks.insert(thread, send);
-                        ws.spawn_thread(thread, inbox);
-                    }
-                }
-                SupervisorMsg::Forward(..) => {}
+                SupervisorMsg::Forward(thread, message) => supervisor.forward(&ws, thread, message),
                 SupervisorMsg::Exited(thread, inbox, closed) => {
-                    // The supervisor alone can send here. The returned mailbox
-                    // preserves messages sent between the idle decision and
-                    // exit.
-                    if inbox.is_empty() || ws.closing.is_cancelled() {
-                        tasks.remove(&thread);
-                    } else {
-                        ws.spawn_thread(thread, inbox);
-                    }
-                    if let Some(reply) = closed
-                        && reply.send(()).is_err()
-                    {
-                        tracing::debug!("thread exit caller stopped waiting");
-                    }
+                    supervisor.exited(&ws, thread, inbox, closed);
+                }
+                SupervisorMsg::Admit {
+                    thread,
+                    group,
+                    reply,
+                } => supervisor.admit(&ws, thread, group, reply),
+                SupervisorMsg::Enqueue { thread, group } => {
+                    supervisor.capacity.enqueue(thread, group);
+                }
+                SupervisorMsg::Release(thread) => {
+                    supervisor.capacity.release(thread);
+                    supervisor.wake_startable(&ws);
                 }
             }
         }
@@ -498,11 +569,6 @@ impl Workspace {
         result
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        clippy::excessive_nesting,
-        reason = "one settlement step commits outcomes and wakes waiters"
-    )]
     async fn step(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -532,13 +598,7 @@ impl Workspace {
                 .write(async move |tx| {
                     if runs::status(tx, thread, run).await? == Some(RunStatus::Running) {
                         runs::settle_simple(tx, thread, run, Settlement::orphaned(), false).await?;
-                        let waiters = runs::released(tx, run).await?;
-                        tx.after(move || {
-                            ws.settled(thread);
-                            for waiter in waiters {
-                                ws.wake(waiter);
-                            }
-                        });
+                        tx.after(move || ws.settled(thread));
                     }
                     Ok(())
                 })
@@ -546,26 +606,9 @@ impl Workspace {
             return Ok(true);
         }
         if let Some(head) = head {
-            let claim = self.claim_head(thread, head, &mailbox.lifetime).await?;
-            if let Some(claim) = claim {
-                let mut turn = Turn::new(claim.id, &mailbox.lifetime);
-                let (result, unresolved) = mailbox
-                    .drive(
-                        self,
-                        thread,
-                        Some(&turn),
-                        Box::pin(self.prompt(thread, slot, claim, &turn)),
-                    )
-                    .await;
-                turn.unresolved = unresolved;
-                if let Err(error) = self.finish(thread, &turn, result).await {
-                    self.abandon(thread, turn.run, &error).await;
-                    return Err(error);
-                }
-                return Ok(true);
-            }
-            return Ok(false);
+            return self.run_head(thread, mailbox, slot, head).await;
         }
+        self.release_quota(thread);
         if prepare
             && self
                 .db
@@ -588,6 +631,39 @@ impl Workspace {
         Ok(false)
     }
 
+    /// Starts the queued head once the thread holds a quota slot, and drives
+    /// its turn until it settles. Returns whether a turn ran. The slot is
+    /// freed when this returns, however the turn ended.
+    async fn run_head(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        mailbox: &mut ThreadInbox,
+        slot: &mut SessionSlot,
+        head: runs::Head,
+    ) -> Result<bool, Error> {
+        let Some(_quota) = self.admit(thread).await? else {
+            return Ok(false);
+        };
+        let Some(claim) = self.claim_head(thread, head, &mailbox.lifetime).await? else {
+            return Ok(false);
+        };
+        let mut turn = Turn::new(claim.id, &mailbox.lifetime);
+        let (result, unresolved) = mailbox
+            .drive(
+                self,
+                thread,
+                Some(&turn),
+                Box::pin(self.prompt(thread, slot, claim, &turn)),
+            )
+            .await;
+        turn.unresolved = unresolved;
+        if let Err(error) = self.finish(thread, &turn, result).await {
+            self.abandon(thread, turn.run, &error).await;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     async fn claim_head(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -605,19 +681,9 @@ impl Workspace {
                 if lifetime.is_cancelled() {
                     return Ok(None);
                 }
-                let previous_group = runs::waiting_group(tx, thread).await?;
-                let started = head.start(tx, thread, staged.as_ref(), &ws).await?;
-                if let Some(group) = previous_group
-                    && runs::waiting_group(tx, thread).await?.as_ref() != Some(&group)
-                {
-                    ws.wake_quota(tx, &group).await?;
-                }
-                let Some((claim, grant)) = started else {
+                let Some(claim) = head.start(tx, thread, staged.as_ref()).await? else {
                     return Ok(None);
                 };
-                if let Some(group) = grant.group() {
-                    ws.wake_quota(tx, group).await?;
-                }
                 tx.after(move || {
                     ws.changed(Some(thread));
                 });

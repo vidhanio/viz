@@ -18,7 +18,9 @@ use viz_protocol::{
     ThreadSummary, WorkspaceChange, limits,
 };
 
-use super::{StoredId, Workspace, delegations, drafts, harnesses, projects, threads, transcript};
+use super::{
+    StoredId, Workspace, capacity, delegations, drafts, harnesses, projects, threads, transcript,
+};
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
 const MAX_ROWS: u64 = 8192;
@@ -55,6 +57,7 @@ pub(crate) struct Journal {
     environment: String,
     names: HashMap<String, String>,
     catalogue: harnesses::Catalogue,
+    waits: capacity::Waits,
 }
 
 impl Journal {
@@ -62,6 +65,7 @@ impl Journal {
         environment: String,
         harnesses: &BTreeMap<String, HarnessConfig>,
         catalogue: harnesses::Catalogue,
+        waits: capacity::Waits,
     ) -> Self {
         Self {
             epoch: JournalEpoch::new(),
@@ -73,6 +77,7 @@ impl Journal {
                 .filter_map(|(id, harness)| Some((id.clone(), harness.name.clone()?)))
                 .collect(),
             catalogue,
+            waits,
         }
     }
 
@@ -342,7 +347,7 @@ impl Journal {
         db: &mut SqliteConnection,
         thread: ThreadId,
     ) -> Result<ThreadState, Error> {
-        let mut state = threads::state_row(db, thread, &self.catalogue).await?;
+        let mut state = threads::state_row(db, thread, &self.catalogue, &self.waits).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         threads::project(&mut state);

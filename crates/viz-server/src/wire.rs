@@ -5,7 +5,7 @@ use serde_json::value::RawValue;
 pub(crate) use viz_acp::StoredAttachment;
 use viz_protocol::rpc::{ErrorCode, Response as JsonResponse, RpcError};
 pub(crate) use viz_protocol::{
-    AttachmentCapabilities, CapacityWait, ContextUsage as Usage, Entry, EntryData as NewEntry,
+    AttachmentCapabilities, ContextUsage as Usage, Entry, EntryData as NewEntry,
     EntryId, EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn, Notification, Project,
     PromptAttachment, Run, RunId, RunKind, RunStatus, SearchHit, SetupFailure,
     SlashCommand as Command, ThreadId, ThreadState, ThreadSummary, WaitResult,

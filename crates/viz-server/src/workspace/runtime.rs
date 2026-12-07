@@ -185,11 +185,6 @@ impl Workspace {
                 } else {
                     false
                 };
-                let waiters = if current {
-                    runs::released(tx, run).await?
-                } else {
-                    Vec::new()
-                };
                 tx.after_views(move |views| {
                     views.live(thread, None);
                     if current && relist {
@@ -197,9 +192,6 @@ impl Workspace {
                     }
                     if current {
                         ws.settled(thread);
-                    }
-                    for waiter in waiters {
-                        ws.wake(waiter);
                     }
                 });
                 Ok(())
@@ -217,13 +209,10 @@ impl Workspace {
         // Each write publishes its own settlement once it commits, so a
         // cancelled caller cannot leave a settled run unannounced.
         let ws = Arc::clone(self);
-        let announce = move |tx: &mut Tx<'_>, waiters: Vec<ThreadId>| {
+        let announce = move |tx: &mut Tx<'_>| {
             tx.after_views(move |views| {
                 views.live(thread, None);
                 ws.settled(thread);
-                for waiter in waiters {
-                    ws.wake(waiter);
-                }
             });
         };
         let fallback = announce.clone();
@@ -235,8 +224,7 @@ impl Workspace {
                 }
                 let watched = tx.is_watched(thread);
                 runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched).await?;
-                let waiters = runs::released(tx, run).await?;
-                announce(tx, waiters);
+                announce(tx);
                 Ok(())
             })
             .await;
@@ -246,8 +234,7 @@ impl Workspace {
                 .db
                 .write(async move |tx| {
                     runs::mark_unsettled(tx, run, &message).await?;
-                    let waiters = runs::released(tx, run).await?;
-                    fallback(tx, waiters);
+                    fallback(tx);
                     Ok(())
                 })
                 .await

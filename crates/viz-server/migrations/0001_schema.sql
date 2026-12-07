@@ -28,16 +28,12 @@ CREATE TABLE threads (
     settled_at INTEGER,
     last_input_at INTEGER,
     queue_held INTEGER NOT NULL DEFAULT 0 CHECK (queue_held IN (0, 1)),
-    setup_failure TEXT,
-    capacity_group TEXT,
-    capacity_position INTEGER
+    setup_failure TEXT
 ) STRICT;
 
 CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
 CREATE INDEX threads_session ON threads(json_extract(session, '$.session_id'));
-CREATE INDEX threads_capacity_group ON threads(capacity_group, capacity_position)
-    WHERE capacity_group IS NOT NULL;
 
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -55,7 +51,6 @@ CREATE TABLE runs (
     retry_at INTEGER,
     stop_requested_at INTEGER,
     late_outcome TEXT,
-    quota_group TEXT,
     steers BLOB CHECK (length(steers) = 16),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
@@ -72,7 +67,6 @@ CREATE UNIQUE INDEX runs_one_running_per_thread ON runs(thread) WHERE status = '
 CREATE INDEX runs_thread ON runs(thread, id DESC);
 CREATE INDEX runs_queue ON runs(thread, id) WHERE status = 'queued';
 CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
-CREATE INDEX runs_running_quota_group ON runs(quota_group) WHERE status = 'running';
 CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
 
 -- Work a thread has under way: running, or queued and not a user input held

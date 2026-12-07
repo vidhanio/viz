@@ -545,11 +545,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 let removed = db
                     .write(async move |tx| {
                         threads::require_thread(tx, input.thread).await?;
-                        let waiting = runs::waiting_group(tx, input.thread).await?;
                         let removed = runs::remove(tx, input.thread, input.run).await?;
-                        if let Some(group) = waiting {
-                            workspace.wake_quota(tx, &group).await?;
-                        }
                         tx.after(move || {
                             workspace.relist(input.thread);
                             workspace.wake(input.thread);

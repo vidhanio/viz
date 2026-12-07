@@ -38,7 +38,7 @@ use crate::{
     acp::{Desired, Housekeeping, Selection},
     error::Error,
     rpc::CallCtx,
-    wire::{AttachmentCapabilities, CapacityWait, Command, SetupFailure, Usage},
+    wire::{AttachmentCapabilities, Command, SetupFailure, Usage},
     workspace::StoredId,
 };
 
@@ -468,11 +468,7 @@ impl Workspace {
                 {
                     return Err(Error::NoRun { thread, run });
                 }
-                let waiting = runs::waiting_group(tx, thread).await?;
                 let cancellation = runs::cancel(tx, thread, scope).await?;
-                if let Some(group) = waiting {
-                    ws.wake_quota(tx, &group).await?;
-                }
                 let active = cancellation.active;
                 if let Some(active) = active {
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
@@ -695,22 +691,11 @@ impl Workspace {
                     Self::require_unused(tx, &path, Some(thread)).await?;
                 }
                 delegations::release_delegations_of(tx, thread).await?;
-                let waiting = runs::waiting_group(tx, thread).await?;
-                let waiters = match runs::active_run_from(tx, thread).await? {
-                    Some(run) => runs::released(tx, run).await?,
-                    None => Vec::new(),
-                };
                 let thread_key_2 = thread.stored();
                 sqlx::query!("DELETE FROM threads WHERE id = ?1", thread_key_2,)
                     .execute(&mut **tx)
                     .await?;
-                if let Some(group) = waiting {
-                    ws.wake_quota(tx, &group).await?;
-                }
                 tx.after_views(move |views| {
-                    for waiter in waiters {
-                        ws.wake(waiter);
-                    }
                     ws.post(thread, ThreadMsg::Close(reply));
                     views.remove(thread);
                     ws.settled(thread);
@@ -890,9 +875,6 @@ pub(in crate::workspace) struct StoredThread {
     /// Why setup failed, as JSON. Its presence is the failure flag.
     setup_failure: Option<String>,
     pub(in crate::workspace) last_input_at: Option<i64>,
-    /// The quota group this thread is waiting on, if it has asked for a slot
-    /// and not yet started.
-    capacity_group: Option<String>,
     branch: Option<String>,
 }
 
@@ -917,7 +899,6 @@ struct ThreadRow {
     settled_at: Option<i64>,
     last_input_at: Option<i64>,
     setup_failure: Option<String>,
-    capacity_group: Option<String>,
     branch: Option<String>,
 }
 
@@ -950,7 +931,6 @@ impl ThreadRow {
             thinking: self.thinking,
             setup_failure: self.setup_failure,
             last_input_at: self.last_input_at,
-            capacity_group: self.capacity_group,
             branch: self.branch,
         })
     }
@@ -966,7 +946,7 @@ impl StoredThread {
             ThreadRow,
             "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
                     parent_environment, archived, unread, updated_at, session, model, thinking,
-                    settled_at, last_input_at, setup_failure, capacity_group,
+                    settled_at, last_input_at, setup_failure,
                     (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
              FROM threads WHERE id = ?1",
             id_key,
@@ -1010,6 +990,11 @@ impl StoredThread {
 
     pub(in crate::workspace) fn saved_session(&self) -> SavedSession {
         self.session.clone()
+    }
+
+    /// The raw model id the thread last chose; see [`SavedSession::model`].
+    pub(in crate::workspace) fn chosen_model(&self) -> Option<&str> {
+        self.session.model()
     }
 
     pub(in crate::workspace) fn worktree(&self) -> Option<ThreadWorktree> {
@@ -1301,7 +1286,7 @@ pub(in crate::workspace) async fn thread_rows(
         ThreadRow,
         "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
                 parent_environment, archived, unread, updated_at, session, model, thinking,
-                settled_at, last_input_at, setup_failure, capacity_group,
+                settled_at, last_input_at, setup_failure,
                 (SELECT branch FROM checkouts WHERE path = threads.worktree) AS branch
          FROM threads
          WHERE (?1 IS NULL OR archived = ?1) AND (?2 IS NULL OR project = ?2)",
@@ -1338,6 +1323,7 @@ pub(in crate::workspace) async fn state_row(
     db: &mut SqliteConnection,
     thread: ThreadId,
     catalogue: &super::harnesses::Catalogue,
+    waits: &super::capacity::Waits,
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
@@ -1369,7 +1355,7 @@ pub(in crate::workspace) async fn state_row(
         queue_next: None,
         held,
         setup_failure,
-        capacity: record.capacity_group.map(|group| CapacityWait { group }),
+        capacity: waits.of(thread, status),
     })
 }
 

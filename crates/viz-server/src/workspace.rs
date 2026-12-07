@@ -10,6 +10,7 @@
 )]
 
 mod blobs;
+mod capacity;
 pub(crate) mod db;
 mod delegations;
 mod drafts;
@@ -93,9 +94,10 @@ pub(crate) struct Workspace {
     worktrees: PathBuf,
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
-    quota_groups: BTreeMap<String, i64>,
     supervisor: tokio::sync::mpsc::UnboundedSender<SupervisorMsg>,
     catalogue: harnesses::Catalogue,
+    /// Which quota group each waiting thread waits in.
+    waits: capacity::Waits,
     checks: tokio::sync::mpsc::UnboundedSender<String>,
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
@@ -196,10 +198,12 @@ impl Workspace {
             .unwrap_or_else(|_| config.cwd.clone());
         let path = state.database().to_owned();
         let catalogue = harnesses::Catalogue::new();
+        let (capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
         let journal = Arc::new(journal::Journal::new(
             config.environment.clone(),
             &config.harnesses,
             catalogue.clone(),
+            waits.clone(),
         ));
         let writer_journal = Arc::clone(&journal);
         let db = Database::open(&path, writer_journal).await?;
@@ -214,9 +218,8 @@ impl Workspace {
         if !state.is_fresh() {
             reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
         }
-        // Settlement, and removal of waits without queued work, run before any
-        // supervisor can admit queued work, so attempts and dead waits left by
-        // a previous process cannot consume capacity.
+        // Settlement runs before any thread can be admitted, so attempts left
+        // running by a previous process cannot hold quota slots.
         db.write(async |tx| {
             git::refresh_checkouts(tx).await?;
             runs::recover(tx).await
@@ -238,9 +241,9 @@ impl Workspace {
             worktrees,
             default_harness: config.default_harness.clone(),
             harnesses: config.harnesses.clone(),
-            quota_groups: config.quota_groups.clone(),
             supervisor,
             catalogue,
+            waits,
             checks,
             delegations: Arc::new(Notify::new()),
             agent: sessions::AgentContext::new(&config.environment, &config.socket),
@@ -248,7 +251,7 @@ impl Workspace {
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
-        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox);
+        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, capacity);
         let catalogue = Arc::clone(&workspace).catalogue(check_inbox);
         let supervisor = async move {
             tokio::join!(supervisor, catalogue);
@@ -273,6 +276,7 @@ impl Workspace {
         for (thread, id) in configurations {
             self.post(thread, supervisor::ThreadMsg::Configure { id, reply: None });
         }
+        self.restore_lines(&queued).await?;
         for thread in queued {
             self.wake(thread);
         }
@@ -364,10 +368,11 @@ impl Workspace {
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
         let views = Arc::clone(&self.db);
         let catalogue = self.catalogue.clone();
+        let waits = self.waits.clone();
         let mut state = self
             .db
             .read(async move |db| {
-                let mut state = threads::state_row(db, thread, &catalogue).await?;
+                let mut state = threads::state_row(db, thread, &catalogue, &waits).await?;
                 state.live = views.live().snapshot(thread).3;
                 Ok(state)
             })

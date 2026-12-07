@@ -1,12 +1,8 @@
-//! Durable runs: queueing, quota admission, the single running slot, and how
-//! runs end.
+//! Durable runs: queueing, the single running slot, and how runs end.
 //!
 //! A run's kind says who queued it. User inputs run before the server's own
-//! runs (resumes), each group in the order queued. A quota
-//! group admits at most its configured number of concurrent attempts; SQLite
-//! is the authority, and a refused claim records its wait on the thread row.
-
-use std::collections::HashSet;
+//! runs (resumes), each group in the order queued. Quota admission happens
+//! before a claim, in memory; see `capacity`.
 
 use sqlx::SqliteConnection;
 use viz_protocol::{
@@ -17,7 +13,6 @@ use viz_protocol::{
 use super::{
     Workspace,
     blobs::ExtractedMedia,
-    db::Tx,
     harnesses::Catalogue,
     requests,
     sessions::persist_snapshot,
@@ -555,15 +550,11 @@ impl Head {
         db: &mut SqliteConnection,
         thread: ThreadId,
         staged: Option<&PreparedEntry>,
-        workspace: &Workspace,
-    ) -> Result<Option<(Claimed, Grant)>, Error> {
+    ) -> Result<Option<Claimed>, Error> {
         let (claim, head) = next(db, thread).await?;
         if claim != Claim::Start(self.id) || head.is_none() {
             return Ok(None);
         }
-        let Some(grant) = workspace.admit_run(db, thread).await? else {
-            return Ok(None);
-        };
         let entry = match (&self.start, staged) {
             (Some(data), Some(staged)) => {
                 transcript::append_entry(db, thread, data, staged).await?
@@ -584,25 +575,18 @@ impl Head {
         };
         let id_key_2 = self.id.stored();
         let entry_key = entry.stored();
-        let quota_group_2 = grant.group();
         sqlx::query!(
-            "UPDATE runs SET status = 'running', prompt_entry = ?2, quota_group = ?3
-             WHERE id = ?1",
+            "UPDATE runs SET status = 'running', prompt_entry = ?2 WHERE id = ?1",
             id_key_2,
             entry_key,
-            quota_group_2,
         )
         .execute(&mut *db)
         .await?;
-        clear_wait(db, thread).await?;
-        Ok(Some((
-            Claimed {
-                id: self.id,
-                entry,
-                prompt: self.prompt,
-            },
-            grant,
-        )))
+        Ok(Some(Claimed {
+            id: self.id,
+            entry,
+            prompt: self.prompt,
+        }))
     }
 }
 
@@ -1021,11 +1005,14 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
 /// The hidden instruction a resumed run sends the agent.
 pub(super) const RESUME_PROMPT: &str = "Continue from where you left off.";
 
-pub(super) async fn queued_threads(db: &mut SqliteConnection) -> Result<HashSet<ThreadId>, Error> {
-    let threads: Vec<Vec<u8>> =
-        sqlx::query_scalar!("SELECT DISTINCT thread FROM runs WHERE status = 'queued'")
-            .fetch_all(db)
-            .await?;
+/// The threads with runnable queued work, in the order their oldest such run
+/// was queued.
+pub(super) async fn queued_threads(db: &mut SqliteConnection) -> Result<Vec<ThreadId>, Error> {
+    let threads: Vec<Vec<u8>> = sqlx::query_scalar!(
+        r#"SELECT thread AS "thread!" FROM pending_runs GROUP BY thread ORDER BY MIN(id)"#
+    )
+    .fetch_all(db)
+    .await?;
     threads
         .iter()
         .map(|thread| ThreadId::from_stored(thread))
@@ -1086,7 +1073,6 @@ pub(crate) async fn remove(
     .await?
     .ok_or(NotQueued)?;
     cancel_queued(db, &[run], "removed from queue").await?;
-    prune_wait(db, thread).await?;
     if read_queue(db, thread).await?.is_empty() {
         set_held(db, thread, false).await?;
     }
@@ -1121,23 +1107,7 @@ pub(super) async fn cancel(
         StopScope::All => set_held(db, thread, false).await?,
         StopScope::Run { .. } => {}
     }
-    prune_wait(db, thread).await?;
     Ok(cancellation)
-}
-
-/// The wait belongs to the thread while it has runnable queued work.
-async fn prune_wait(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
-    let thread_key_14 = thread.stored();
-    sqlx::query!(
-        "UPDATE threads AS t SET capacity_group = NULL, capacity_position = NULL
-         WHERE t.id = ?1 AND t.capacity_group IS NOT NULL AND NOT EXISTS (
-             SELECT 1 FROM pending_runs WHERE thread = t.id
-         )",
-        thread_key_14,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
 }
 
 pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
@@ -1159,149 +1129,6 @@ pub(super) async fn has_history(
     .fetch_one(db)
     .await?
         != 0)
-}
-
-/// The group a queued run may occupy.
-pub(super) enum Grant {
-    Ungrouped,
-    Grouped(String),
-}
-
-impl Grant {
-    pub(super) fn group(&self) -> Option<&str> {
-        match self {
-            Self::Ungrouped => None,
-            Self::Grouped(group) => Some(group),
-        }
-    }
-}
-
-impl Workspace {
-    /// Resolve and record admission in the transaction that starts the run.
-    /// Only the claimant's session is decoded.
-    pub(super) async fn admit_run(
-        &self,
-        db: &mut SqliteConnection,
-        thread: ThreadId,
-    ) -> Result<Option<Grant>, Error> {
-        if self.quota_groups.is_empty() {
-            return Ok(Some(Grant::Ungrouped));
-        }
-        let record = StoredThread::require(db, thread).await?;
-        let Some(harness) = self.harnesses.get(&record.harness) else {
-            return Ok(Some(Grant::Ungrouped));
-        };
-        let session = record.saved_session();
-        let group = session
-            .model()
-            .or(harness.model.as_deref())
-            .and_then(|model| harness.quota_models.get(model))
-            .or(harness.quota_group.as_ref());
-        let Some(group) = group else {
-            return Ok(Some(Grant::Ungrouped));
-        };
-        if self.quota_has_room(db, group).await?
-            && next_waiter(db, group)
-                .await?
-                .is_none_or(|first| first == thread)
-        {
-            return Ok(Some(Grant::Grouped(group.clone())));
-        }
-        let thread_key_17 = thread.stored();
-        let group_value = group;
-        sqlx::query!(
-            "UPDATE threads
-             SET capacity_position = (
-                 SELECT COALESCE(MAX(capacity_position), 0) + 1
-                 FROM threads WHERE capacity_group = ?2
-             ), capacity_group = ?2
-             WHERE id = ?1 AND capacity_group IS NOT ?2",
-            thread_key_17,
-            group_value,
-        )
-        .execute(&mut *db)
-        .await?;
-        Ok(None)
-    }
-
-    /// Passes available capacity to the oldest remaining waiter after commit.
-    pub(crate) async fn wake_quota(&self, tx: &mut Tx<'_>, group: &str) -> Result<(), Error> {
-        if self.quota_groups.contains_key(group)
-            && self.quota_has_room(tx, group).await?
-            && let Some(next) = next_waiter(tx, group).await?
-        {
-            let supervisor = self.supervisor.clone();
-            tx.after(move || super::supervisor::wake(&supervisor, next));
-        }
-        Ok(())
-    }
-
-    async fn quota_has_room(&self, db: &mut SqliteConnection, group: &str) -> Result<bool, Error> {
-        let active: i64 = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM runs WHERE quota_group = ?1 AND status = 'running'",
-            group,
-        )
-        .fetch_one(db)
-        .await?;
-        Ok(active < self.quota_groups[group])
-    }
-}
-
-async fn next_waiter(db: &mut SqliteConnection, group: &str) -> Result<Option<ThreadId>, Error> {
-    let id: Option<Vec<u8>> = sqlx::query_scalar!(
-        "SELECT id FROM threads WHERE capacity_group = ?1
-         ORDER BY capacity_position LIMIT 1",
-        group,
-    )
-    .fetch_optional(db)
-    .await?;
-    match id {
-        Some(id) => Ok(Some(ThreadId::from_stored(&id)?)),
-        None => Ok(None),
-    }
-}
-
-pub(crate) async fn waiting_group(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Option<String>, Error> {
-    let thread_key = thread.stored();
-    Ok(sqlx::query_scalar!(
-        "SELECT capacity_group FROM threads WHERE id = ?1",
-        thread_key,
-    )
-    .fetch_optional(db)
-    .await?
-    .flatten())
-}
-
-/// The current waiters to wake after a slot release commits.
-pub(super) async fn released(
-    db: &mut SqliteConnection,
-    run: RunId,
-) -> Result<Vec<ThreadId>, Error> {
-    let run_key = run.stored();
-    let ids: Vec<Vec<u8>> = sqlx::query_scalar!(
-        "SELECT t.id FROM runs AS r JOIN threads AS t ON t.capacity_group = r.quota_group
-         WHERE r.id = ?1",
-        run_key,
-    )
-    .fetch_all(db)
-    .await?;
-    ids.iter().map(|id| ThreadId::from_stored(id)).collect()
-}
-
-/// Ends a thread's wait after it started or lost its pending queue.
-pub(super) async fn clear_wait(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
-    let thread_key_18 = thread.stored();
-    sqlx::query!(
-        "UPDATE threads SET capacity_group = NULL, capacity_position = NULL
-         WHERE id = ?1 AND capacity_group IS NOT NULL",
-        thread_key_18,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
 }
 
 /// What an idle worker does with its thread's runs.
