@@ -9,6 +9,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use notify::{Event, EventKind, RecursiveMode, Watcher as _, event::RemoveKind};
@@ -43,12 +44,20 @@ pub(super) async fn sync_checkout_paths(db: &mut SqliteConnection) -> Result<(),
     )
     .fetch_all(&mut *db)
     .await?;
-    observe(db, &paths).await
+    observe(db, &paths).await.map(drop)
 }
 
-async fn observe(db: &mut SqliteConnection, paths: &[String]) -> Result<(), Error> {
+async fn observe(db: &mut SqliteConnection, paths: &[String]) -> Result<bool, Error> {
+    let mut complete = true;
     for path in paths {
-        let head = viz_git::fast_head_branch(Path::new(path));
+        let head = match viz_git::fast_head_branch(Path::new(path)) {
+            Ok(head) => head,
+            Err(error) => {
+                tracing::debug!(%path, %error, "reading checkout HEAD");
+                complete = false;
+                continue;
+            }
+        };
         let path_value = path;
         let has_head = head.is_some();
         let head_entry = head.flatten();
@@ -64,10 +73,10 @@ async fn observe(db: &mut SqliteConnection, paths: &[String]) -> Result<(), Erro
         .execute(&mut *db)
         .await?;
     }
-    Ok(())
+    Ok(complete)
 }
 
-pub(super) async fn refresh_checkouts(db: &mut SqliteConnection) -> Result<(), Error> {
+pub(super) async fn refresh_checkouts(db: &mut SqliteConnection) -> Result<bool, Error> {
     sync_checkout_paths(db).await?;
     let paths = checkout_paths(db).await?;
     observe(db, &paths).await
@@ -96,60 +105,18 @@ fn head_event(event: &Event) -> bool {
 impl Workspace {
     /// Watches HEAD's parent because Git replaces HEAD with a rename.
     /// Project bindings and linked worktrees share watches on the same path.
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "the branch watcher diffs desired and registered paths after each database read"
-    )]
     pub(super) async fn watch_branches(self: Arc<Self>) {
         let dirty = Arc::new(Notify::new());
-        let event = Arc::clone(&dirty);
-        let watcher =
-            notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-                Ok(change) if head_event(&change) => event.notify_one(),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "checkout branch watch");
-                    event.notify_one();
-                }
-            });
-        let mut watcher = match watcher {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                tracing::warn!(%error, "starting checkout branch watch");
-                return;
-            }
+        let Some(mut watcher) = self.open_branch_watcher(&dirty).await else {
+            return;
         };
         let mut registered = HashSet::<PathBuf>::new();
+        let mut delay = Duration::from_secs(1);
         loop {
-            let result = async {
-                let paths = self.db.read(async |db| checkout_paths(db).await).await?;
-                let desired = tokio::task::spawn_blocking(move || {
-                    paths.iter().flat_map(|path| {
-                        let checkout = Path::new(path);
-                        let metadata = viz_git::head_path(checkout)
-                            .and_then(|head| head.parent().map(Path::to_owned));
-                        [Some(checkout.to_owned()), metadata].into_iter().flatten()
-                    }).collect::<HashSet<_>>()
-                }).await.map_err(Error::worker("finding checkout HEAD paths"))?;
-                for dir in registered.difference(&desired) {
-                    if let Err(error) = watcher.unwatch(dir)
-                        && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
-                    {
-                        tracing::warn!(path = %dir.display(), %error, "removing checkout branch watch");
-                    }
-                }
-                registered.retain(|dir| desired.contains(dir));
-                let added = desired.difference(&registered).cloned().collect::<Vec<_>>();
-                for dir in added {
-                    match watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                        Ok(()) => { registered.insert(dir); }
-                        Err(error) => tracing::warn!(path = %dir.display(), %error, "watching checkout branches"),
-                    }
-                }
-                self.db
-                    .write(async |tx| refresh_checkouts(tx).await)
-                    .await
-            }.await;
+            let result = self
+                .sync_branch_watches(&mut watcher, &mut registered)
+                .await;
+            let retry = !matches!(result, Ok(true));
             if let Err(error) = result {
                 tracing::warn!(error = %viz_rpc::Report(&error), "recording checkout branches");
             }
@@ -157,9 +124,87 @@ impl Workspace {
                 () = self.closing.cancelled() => return,
                 () = self.journal.checkout_paths.notified() => {},
                 () = dirty.notified() => {},
+                () = tokio::time::sleep(delay), if retry => {},
             }
+            delay = if retry {
+                (delay * 2).min(Duration::from_secs(30))
+            } else {
+                Duration::from_secs(1)
+            };
         }
     }
+
+    async fn open_branch_watcher(&self, dirty: &Arc<Notify>) -> Option<notify::RecommendedWatcher> {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let event = Arc::clone(dirty);
+            match notify::recommended_watcher(move |result: notify::Result<Event>| match result {
+                Ok(change) if head_event(&change) => event.notify_one(),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "checkout branch watch");
+                    event.notify_one();
+                }
+            }) {
+                Ok(watcher) => return Some(watcher),
+                Err(error) => tracing::warn!(%error, "starting checkout branch watch"),
+            }
+            tokio::select! {
+                () = self.closing.cancelled() => return None,
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    async fn sync_branch_watches(
+        &self,
+        watcher: &mut notify::RecommendedWatcher,
+        registered: &mut HashSet<PathBuf>,
+    ) -> Result<bool, Error> {
+        let paths = self.db.read(async |db| checkout_paths(db).await).await?;
+        let desired = tokio::task::spawn_blocking(move || desired_watch_dirs(paths))
+            .await
+            .map_err(Error::worker("finding checkout HEAD paths"))?;
+        for dir in registered.difference(&desired) {
+            if let Err(error) = watcher.unwatch(dir)
+                && !matches!(error.kind, notify::ErrorKind::WatchNotFound)
+            {
+                tracing::warn!(path = %dir.display(), %error, "removing checkout branch watch");
+            }
+        }
+        registered.retain(|dir| desired.contains(dir));
+        let added = desired.difference(registered).cloned().collect::<Vec<_>>();
+        for dir in added {
+            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    registered.insert(dir);
+                }
+                Err(error) => {
+                    tracing::warn!(path = %dir.display(), %error, "watching checkout branches");
+                }
+            }
+        }
+        let complete = self
+            .db
+            .write(async |tx| refresh_checkouts(tx).await)
+            .await?;
+        Ok(complete && *registered == desired)
+    }
+}
+
+fn desired_watch_dirs(paths: Vec<String>) -> HashSet<PathBuf> {
+    let mut desired = HashSet::new();
+    for path in paths {
+        let checkout = PathBuf::from(path);
+        if let Ok(Some(head)) = viz_git::head_path(&checkout)
+            && let Some(dir) = head.parent()
+        {
+            desired.insert(dir.to_owned());
+        }
+        desired.insert(checkout);
+    }
+    desired
 }
 
 impl Workspace {

@@ -53,7 +53,7 @@ pub async fn find_files(
         return Ok(Vec::new());
     }
     let root = tokio::fs::canonicalize(root).await?;
-    let tracked = if fast_head_branch(&root).is_some() {
+    let tracked = if fast_head_branch(&root)?.is_some() {
         Some(git_files(&root, cancel).await?)
     } else {
         None

@@ -459,13 +459,22 @@ async fn capture(
     id: &TerminalId,
 ) {
     let mut buf = [0; 8192];
-    while let Ok(count @ 1..) = stream.read(&mut buf).await {
-        if send
-            .send((id.clone(), Event::Output(buf[..count].to_vec())))
-            .await
-            .is_err()
-        {
-            break;
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(count) => {
+                if send
+                    .send((id.clone(), Event::Output(buf[..count].to_vec())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, terminal = %id.0, "reading terminal output");
+                break;
+            }
         }
     }
 }
@@ -499,7 +508,7 @@ async fn run_terminal(
                 );
                 tokio::select! {
                     status = child.wait() => {
-                        group.disarm();
+                        group.kill();
                         status
                     }
                     () = cancel.cancelled() => {

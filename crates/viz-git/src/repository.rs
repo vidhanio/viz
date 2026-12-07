@@ -161,44 +161,46 @@ async fn canonical(path: &[u8]) -> Result<PathBuf, Error> {
 /// - `None` — `path` is not inside a Git checkout.
 /// - `Some(Some(branch))` — `HEAD` points to `refs/heads/<branch>`.
 /// - `Some(None)` — `HEAD` is detached or points outside `refs/heads/`.
-#[must_use]
-pub fn fast_head_branch(path: &Path) -> Option<Option<String>> {
-    let Ok(raw) = std::fs::read_to_string(head_path(path)?) else {
-        return None;
+///
+/// # Errors
+/// Returns the filesystem error when checkout metadata cannot be read.
+pub fn fast_head_branch(path: &Path) -> std::io::Result<Option<Option<String>>> {
+    let Some(path) = head_path(path)? else {
+        return Ok(None);
     };
+    let raw = std::fs::read_to_string(path)?;
     let head = raw.trim_end_matches(['\r', '\n']);
-    Some(head.strip_prefix("ref: refs/heads/").map(str::to_owned))
+    Ok(Some(
+        head.strip_prefix("ref: refs/heads/").map(str::to_owned),
+    ))
 }
 
-/// Path to a checkout's `HEAD`, including linked Git worktrees.
-#[must_use]
-pub fn head_path(path: &Path) -> Option<PathBuf> {
-    locate_git_dir(path).map(|dir| dir.join("HEAD"))
-}
-
-fn locate_git_dir(start: &Path) -> Option<PathBuf> {
-    let start = std::path::absolute(start).ok()?;
-    let mut current = if start.is_file() {
-        start.parent()?.to_path_buf()
-    } else {
-        start
-    };
-    loop {
-        if let Ok(meta) = std::fs::symlink_metadata(current.join(".git")) {
-            if meta.is_dir() {
-                return Some(current.join(".git"));
-            }
-            if meta.is_file() {
-                let text = std::fs::read_to_string(current.join(".git")).ok()?;
-                let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-                let target = Path::new(target);
-                return Some(if target.is_absolute() {
-                    target.to_path_buf()
-                } else {
-                    current.join(target)
-                });
-            }
+/// Path to a checkout's HEAD, including linked Git worktrees.
+///
+/// # Errors
+/// Returns the filesystem error for inaccessible paths or invalid gitdir
+/// pointers.
+pub fn head_path(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::{Error, ErrorKind};
+    let start = std::path::absolute(path)?;
+    let metadata = std::fs::metadata(&start)?;
+    for dir in start.ancestors().skip(usize::from(metadata.is_file())) {
+        let git = dir.join(".git");
+        let metadata = match std::fs::metadata(&git) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.is_dir() {
+            return Ok(Some(git.join("HEAD")));
         }
-        current = current.parent()?.to_path_buf();
+        let pointer = std::fs::read_to_string(git)?;
+        let target = pointer
+            .trim_end()
+            .strip_prefix("gitdir: ")
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid gitdir pointer"))?;
+        return Ok(Some(dir.join(target).join("HEAD")));
     }
+    Ok(None)
 }
