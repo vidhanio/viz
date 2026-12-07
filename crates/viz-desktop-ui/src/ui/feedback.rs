@@ -8,7 +8,7 @@ use crate::theme::{EMPTY_WIDTH, HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8
 /// Simple centered empty state: optional mark, title, detail, and optional
 /// action.
 #[must_use]
-pub fn empty(mark: Option<El>, title: &str, detail: &str, action: Option<El>, t: &Theme) -> El {
+pub fn empty(mark: Option<El>, title: &str, detail: &str, action: Option<El>, theme: &Theme) -> El {
     let mut body = col()
         .key("empty")
         .w_full()
@@ -18,12 +18,12 @@ pub fn empty(mark: Option<El>, title: &str, detail: &str, action: Option<El>, t:
     if let Some(mark) = mark {
         body = body.child(mark.mb(S4));
     }
-    body = body.child(text(title).font(t.title).color(t.text));
+    body = body.child(text(title).font(theme.title).color(theme.text));
     if !detail.is_empty() {
         body = body.child(
             text(detail)
-                .font(t.ui)
-                .color(t.muted)
+                .font(theme.ui)
+                .color(theme.muted)
                 .wrap()
                 .align(Align::Center),
         );
@@ -34,23 +34,23 @@ pub fn empty(mark: Option<El>, title: &str, detail: &str, action: Option<El>, t:
 /// Compact inline empty or loading status line for comboboxes, completion
 /// menus, and picker lists.
 #[must_use]
-pub fn list_status(message: &str, loading: bool, t: &Theme) -> El {
+pub fn list_status(message: &str, loading: bool, theme: &Theme) -> El {
     let mut line = row().gap(S8).center().role("status").label(message);
     if loading {
-        line = line.child(radar(ICON_SMALL, t.muted, t).key("loading"));
+        line = line.child(radar(ICON_SMALL, theme.muted, theme).key("loading"));
     }
     line.child(
         text(message)
             .key("message")
-            .font(t.small)
-            .color(t.faint)
+            .font(theme.small)
+            .color(theme.faint)
             .a11y_hidden(),
     )
 }
 
 /// Flat placeholder skeleton rows.
 #[must_use]
-pub fn skeleton_rows(key: &str, count: usize, row_height: f32, t: &Theme) -> El {
+pub fn skeleton_rows(key: &str, count: usize, row_height: f32, theme: &Theme) -> El {
     const WIDTHS: [f32; 4] = [0.92, 0.76, 0.84, 0.62];
     let mut stack = col().key(key).w_full().gap(S6).a11y_hidden();
     for i in 0..count {
@@ -60,8 +60,8 @@ pub fn skeleton_rows(key: &str, count: usize, row_height: f32, t: &Theme) -> El 
             .w_frac(frac)
             .h(row_height)
             .radius(RADIUS_CONTROL)
-            .fill(t.surface_recessed)
-            .border(HAIRLINE, t.hairline);
+            .fill(theme.surface_recessed)
+            .border(HAIRLINE, theme.hairline);
         stack = stack.child(bar);
     }
     stack

@@ -17,15 +17,17 @@ pub fn project_color_index(name: &str) -> usize {
 
 /// Resolves a project's accent colour from its optional manual override or
 /// deterministic name hash.
-pub fn project_color(name: &str, custom_index: Option<usize>, t: &Theme) -> Color {
+pub fn project_color(name: &str, custom_index: Option<usize>, theme: &Theme) -> Color {
     let idx = custom_index.map_or_else(|| project_color_index(name), |i| i % 9);
-    t.project_palette[idx]
+    theme.project_palette[idx]
 }
 
 /// Extracts one or two lowercase monogram initials from a project name.
 pub fn project_initials(name: &str) -> String {
     let words: Vec<&str> = name
-        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '/' | '.'))
+        .split(|character: char| {
+            character.is_whitespace() || matches!(character, '-' | '_' | '/' | '.')
+        })
         .filter(|part| !part.is_empty())
         .collect();
     match words.as_slice() {
@@ -42,15 +44,15 @@ pub fn project_initials(name: &str) -> String {
 
 /// Renders a flat `size × size` squircle monogram (`25%` radius, `14%` colour
 /// tint and contrast-verified lowercase sans-serif initials).
-pub fn project_monogram(name: &str, size: f32, custom_index: Option<usize>, t: &Theme) -> El {
-    let color = project_color(name, custom_index, t);
+pub fn project_monogram(name: &str, size: f32, custom_index: Option<usize>, theme: &Theme) -> El {
+    let color = project_color(name, custom_index, theme);
     let initials = project_initials(name);
     let font_size = (size * 0.56).clamp(9.5, 18.0);
     let font = TextStyle {
         size: font_size,
         weight: 600.0,
         line_height: font_size,
-        ..t.small
+        ..theme.small
     };
     row()
         .size(size, size)
@@ -69,12 +71,12 @@ pub fn project_icon(
     glyph: Option<&'static Icon>,
     size: f32,
     custom_index: Option<usize>,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let Some(glyph) = glyph else {
-        return project_monogram(name, size, custom_index, t);
+        return project_monogram(name, size, custom_index, theme);
     };
-    let color = project_color(name, custom_index, t);
+    let color = project_color(name, custom_index, theme);
     let glyph_size = (size * 0.62).clamp(10.0, 20.0);
     row()
         .size(size, size)
@@ -87,45 +89,45 @@ pub fn project_icon(
 
 /// Neutral squircle mark used for threads and drafts without an assigned
 /// project.
-pub fn no_project_mark(size: f32, t: &Theme) -> El {
+pub fn no_project_mark(size: f32, theme: &Theme) -> El {
     let glyph_size = (size * 0.62).clamp(10.0, 18.0);
     row()
         .size(size, size)
         .center()
         .radius(squircle_radius(size))
-        .fill(t.chip_fill)
+        .fill(theme.chip_fill)
         .a11y_hidden()
-        .child(icon(&MESSAGE_SQUARE_DASHED, glyph_size).color(t.muted))
+        .child(icon(&MESSAGE_SQUARE_DASHED, glyph_size).color(theme.muted))
 }
 
 /// Renders a project's `size × size` squircle icon tile, or
 /// [`no_project_mark`] when `project` is `None`.
 #[must_use]
-pub fn project_mark(project: Option<&Project>, size: f32, t: &Theme) -> El {
+pub fn project_mark(project: Option<&Project>, size: f32, theme: &Theme) -> El {
     let Some(project) = project else {
-        return no_project_mark(size, t);
+        return no_project_mark(size, theme);
     };
     match &project.settings.icon {
-        ProjectIcon::Automatic => project_monogram(&project.name, size, None, t),
+        ProjectIcon::Automatic => project_monogram(&project.name, size, None, theme),
         ProjectIcon::Lucide { name, color } => {
             let glyph = lucide_by_name(name);
             let color_idx = palette_index(color);
-            project_icon(&project.name, glyph, size, color_idx, t)
+            project_icon(&project.name, glyph, size, color_idx, theme)
         }
         ProjectIcon::Emoji { emoji } => {
             let font_size = (size * 0.65).clamp(9.0, 16.0);
             let style = TextStyle {
                 size: font_size,
                 line_height: font_size,
-                ..t.small
+                ..theme.small
             };
             row()
                 .size(size, size)
                 .center()
                 .radius(squircle_radius(size))
-                .fill(t.chip_fill)
+                .fill(theme.chip_fill)
                 .a11y_hidden()
-                .child(text(emoji).font(style).color(t.text))
+                .child(text(emoji).font(style).color(theme.text))
         }
     }
 }

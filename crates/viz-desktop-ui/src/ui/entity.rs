@@ -36,13 +36,13 @@ pub struct EntityInk {
 impl EntityInk {
     /// The neutral ink for files, attachments, and untyped targets.
     #[must_use]
-    pub fn neutral(t: &Theme) -> Self {
-        let dark = t.k.dark;
+    pub fn neutral(theme: &Theme) -> Self {
+        let dark = theme.k.dark;
         Self {
-            fg: t.text_strong,
-            rest: t.text.alpha(if dark { 0.08 } else { 0.06 }),
-            hover: t.text.alpha(if dark { 0.14 } else { 0.11 }),
-            hover_fg: t.accent_text,
+            fg: theme.text_strong,
+            rest: theme.text.alpha(if dark { 0.08 } else { 0.06 }),
+            hover: theme.text.alpha(if dark { 0.14 } else { 0.11 }),
+            hover_fg: theme.accent_text,
         }
     }
 }
@@ -59,10 +59,10 @@ pub struct EntityPalette {
 }
 
 impl EntityPalette {
-    /// Resolves pill inks from `t`.
+    /// Resolves pill inks from `theme`.
     #[must_use]
-    pub fn from_theme(t: &Theme) -> Self {
-        let dark = t.k.dark;
+    pub fn from_theme(theme: &Theme) -> Self {
+        let dark = theme.k.dark;
         let tinted = |fg: Color, base: Color| EntityInk {
             fg,
             rest: base.alpha(if dark { 0.15 } else { 0.11 }),
@@ -70,11 +70,11 @@ impl EntityPalette {
             hover_fg: fg,
         };
         Self {
-            thread: tinted(t.accent_text, t.accent),
-            delegated: tinted(t.delegated, t.delegated),
-            project: tinted(t.info, t.info),
-            skill: tinted(t.steer, t.steer),
-            neutral: EntityInk::neutral(t),
+            thread: tinted(theme.accent_text, theme.accent),
+            delegated: tinted(theme.delegated, theme.delegated),
+            project: tinted(theme.info, theme.info),
+            skill: tinted(theme.steer, theme.steer),
+            neutral: EntityInk::neutral(theme),
         }
     }
 

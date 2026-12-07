@@ -217,7 +217,7 @@ mark! {
 #[must_use]
 pub fn harness_icon(id: &str) -> &'static Icon {
     let word = id
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|character: char| !character.is_ascii_alphanumeric())
         .next()
         .unwrap_or_default();
     let is = |names: &[&str]| names.iter().any(|known| word.eq_ignore_ascii_case(known));
@@ -238,11 +238,11 @@ pub fn harness_icon(id: &str) -> &'static Icon {
 
 /// A flat monochrome harness mark at [`ICON`] size with an optional tooltip.
 #[must_use]
-pub fn harness_mark(harness: Option<(&str, &str)>, active: bool, t: &Theme) -> El {
+pub fn harness_mark(harness: Option<(&str, &str)>, active: bool, theme: &Theme) -> El {
     let glyph = icon(harness.map_or(&HARNESS, |(id, _)| harness_icon(id)), ICON).color(if active {
-        t.text
+        theme.text
     } else {
-        t.muted
+        theme.muted
     });
     match harness {
         Some((_, name)) => glyph.help(name),
