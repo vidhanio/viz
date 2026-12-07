@@ -63,7 +63,10 @@ pub(super) enum SupervisorMsg {
         reply: oneshot::Sender<Decision>,
     },
     /// Restores a waiting thread's place in its group's line after a restart.
-    Enqueue { thread: ThreadId, group: String },
+    Enqueue {
+        thread: ThreadId,
+        group: String,
+    },
     /// The thread's turn ended, or it has nothing to run: frees its slot and
     /// its place in line.
     Release(ThreadId),
@@ -454,7 +457,8 @@ impl Workspace {
                 }
                 Some(ThreadMsg::Close(reply)) => mailbox.close(reply),
                 Some(message) => {
-                    self.close_dead_session(thread, &mut mailbox, &mut slot).await;
+                    self.close_dead_session(thread, &mut mailbox, &mut slot)
+                        .await;
                     if !mailbox.lifetime.is_cancelled() {
                         prepare |= self
                             .handle_thread_message(thread, &mut mailbox, &mut slot, message)

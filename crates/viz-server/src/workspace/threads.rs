@@ -57,10 +57,6 @@ impl Workspace {
     ///
     /// A peer delegating ([`CallCtx::delegator`]) names a parent thread on
     /// its own side; every other caller's parent must be a thread here.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "launch resolves worktree, scratch, and request before committing the thread"
-    )]
     pub(crate) async fn launch(
         self: &Arc<Self>,
         ctx: CallCtx,
@@ -71,30 +67,18 @@ impl Workspace {
                 "a preallocated child requires a parent and request id",
             ));
         }
-        let key = args.request_id.take();
-        let submission = key
-            .map(|key| receipts::LAUNCH.bind(&ctx, key, &args))
-            .transpose()?;
-        // Replay before resolving mutable placement defaults or preparing a
-        // checkout. The accepting transaction checks again for racing launches.
-        let submission = if let Some(submission) = submission {
-            let child = args.child;
-            let (submission, replay) = self
-                .db
-                .read(async move |db| {
-                    let replay = submission.replay_delivery(db, child).await?;
-                    Ok((submission, replay))
-                })
-                .await?;
-            if let Some(replay) = replay {
-                return Ok(replay);
-            }
-            Some(submission)
-        } else {
-            None
+        let submission = match self.accept_launch(&ctx, &mut args).await? {
+            Accepted::Replayed(launched) => return Ok(launched),
+            Accepted::New(submission) => submission,
         };
-        let parent = match args.parent {
-            Some(parent) if ctx.delegator().is_none() => {
+        let mut request = LaunchRequest {
+            ctx,
+            args,
+            submission,
+            default_model: None,
+        };
+        let parent = match request.args.parent {
+            Some(parent) if request.ctx.delegator().is_none() => {
                 let binding = self
                     .db
                     .read(async move |db| {
@@ -111,42 +95,63 @@ impl Workspace {
             checkout: &binding.checkout,
             within: *within,
         });
-        if args.placement.worktree.is_none()
-            && let Some(placed) = placed
-        {
-            let named = args.placement.project.clone();
-            match child(named.as_deref(), Some(placed)) {
-                PlacementChoice::Parent(checkout) => {
-                    args.placement.project = placed.project.map(str::to_owned);
-                    let shared = Placement {
-                        checkout: checkout.clone(),
-                        created: None,
-                    };
-                    return self
-                        .launch_in(ctx, args, submission, None, Some(&shared))
-                        .await
-                        .map(|(launched, _)| launched);
-                }
-                PlacementChoice::Project(project) => {
-                    args.placement.project = Some(project.to_owned());
-                }
-                PlacementChoice::Default => {}
-            }
-        }
-        let default_model = self.project_defaults(&mut args).await?;
-        // Without a project there is no checkout to choose; with one, `place`
-        // resolves an inherited (`None`) target from its settings.
-        if args.placement.project.is_none() && args.placement.worktree.is_none() {
+        if let Some(shared) = request.inherit_placement(placed) {
             return self
-                .launch_in(ctx, args, submission, default_model, None)
+                .launch_in(request, Some(&shared))
                 .await
                 .map(|(launched, _)| launched);
         }
-        let target = args.placement.worktree.clone();
-        let named = args.placement.project.clone();
+        request.default_model = self.project_defaults(&mut request.args).await?;
+        // Without a project there is no checkout to choose; with one, `place`
+        // resolves an inherited (`None`) target from its settings.
+        if request.args.placement.project.is_none() && request.args.placement.worktree.is_none() {
+            return self
+                .launch_in(request, None)
+                .await
+                .map(|(launched, _)| launched);
+        }
+        let named = request.args.placement.project.clone();
         let (project, source) = child_worktree(named.as_deref(), placed)?;
-        let (project, source) = (project.to_owned(), source.to_owned());
-        args.placement.project = Some(project.clone());
+        let project = project.to_owned();
+        let source = source.to_owned();
+        request.args.placement.project = Some(project.clone());
+        self.launch_in_worktree(request, project, source).await
+    }
+
+    /// Binds the launch's idempotency key and replays an earlier delivery of
+    /// it. Runs before resolving mutable placement defaults or preparing a
+    /// checkout; the accepting transaction checks again for racing launches.
+    async fn accept_launch(
+        &self,
+        ctx: &CallCtx,
+        args: &mut LaunchThread,
+    ) -> Result<Accepted, Error> {
+        let Some(key) = args.request_id.take() else {
+            return Ok(Accepted::New(None));
+        };
+        let submission = receipts::LAUNCH.bind(ctx, key, args)?;
+        let child = args.child;
+        let (submission, replay) = self
+            .db
+            .read(async move |db| {
+                let replay = submission.replay_delivery(db, child).await?;
+                Ok((submission, replay))
+            })
+            .await?;
+        Ok(replay.map_or_else(|| Accepted::New(Some(submission)), Accepted::Replayed))
+    }
+
+    /// Creates a worktree of `project`, branching from `source`, and launches
+    /// the thread in it. Runs as a tracked job, so a worktree whose launch
+    /// does not commit is always discarded.
+    async fn launch_in_worktree(
+        self: &Arc<Self>,
+        request: LaunchRequest,
+        project: String,
+        source: String,
+    ) -> Result<Launched, Error> {
+        let args = &request.args;
+        let target = args.placement.worktree.clone();
         let title = args
             .title
             .clone()
@@ -157,9 +162,7 @@ impl Workspace {
                 let placement = workspace
                     .place(&project, Path::new(&source), target.as_ref(), &title)
                     .await?;
-                let result = workspace
-                    .launch_in(ctx, args, submission, default_model, Some(&placement))
-                    .await;
+                let result = workspace.launch_in(request, Some(&placement)).await;
                 if !matches!(result, Ok((_, true))) {
                     git::discard(&workspace.worktrees, Path::new(&project), &placement).await;
                 }
@@ -188,20 +191,13 @@ impl Workspace {
 
     /// Records a launched thread, or returns the thread an earlier request
     /// with the same ID launched (with `false`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the launch inputs are the request independent choices"
-    )]
     async fn launch_in(
         self: &Arc<Self>,
-        ctx: CallCtx,
-        args: LaunchThread,
-        submission: Option<receipts::Submission<Launched>>,
-        default_model: Option<String>,
+        request: LaunchRequest,
         placement: Option<&Placement>,
     ) -> Result<(Launched, bool), Error> {
-        let thread = args.child.unwrap_or_else(ThreadId::new);
-        let checkout = match (placement, &args.placement.project) {
+        let thread = request.args.child.unwrap_or_else(ThreadId::new);
+        let checkout = match (placement, &request.args.placement.project) {
             (Some(placement), _) => placement.checkout.clone(),
             (None, Some(project)) => Checkout {
                 cwd: project.clone(),
@@ -212,78 +208,18 @@ impl Workspace {
                 worktree: None,
             },
         };
-        self.launch_tx(ctx, args, submission, default_model, thread, checkout)
-            .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "the launch transaction writes thread, run, and request together"
-    )]
-    async fn launch_tx(
-        self: &Arc<Self>,
-        ctx: CallCtx,
-        args: LaunchThread,
-        submission: Option<receipts::Submission<Launched>>,
-        default_model: Option<String>,
-        thread: ThreadId,
-        checkout: Checkout,
-    ) -> Result<(Launched, bool), Error> {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                if let Some(submission) = &submission
-                    && let Some(found) = submission.replay_delivery(tx, args.child).await?
+                if let Some(submission) = &request.submission
+                    && let Some(found) = submission.replay_delivery(tx, request.args.child).await?
                 {
                     return Ok((found, false));
                 }
-                validate_title(args.title.as_deref())?;
-                let (harness, _) = ws.harness(args.placement.harness.as_deref())?;
-                if let Some(project) = args.placement.project.as_deref() {
-                    projects::StoredProject::require(tx, project).await?;
-                }
-                // A peer delegating names its thread; a parent here must exist.
-                let parent_environment = ctx.delegator().map(str::to_owned);
-                if let Some(parent) = args.parent
-                    && parent_environment.is_none()
-                {
-                    require_thread(tx, parent).await?;
-                }
-                let session = SavedSession {
-                    desired: args.options,
-                    selection: selection(args.placement.model, args.placement.thinking),
-                    default_model,
-                    ..SavedSession::default()
-                };
-                create_thread_record(
-                    tx,
-                    &NewThread {
-                        id: thread,
-                        harness,
-                        checkout: &checkout,
-                        project: args.placement.project.as_deref(),
-                        parent: args.parent,
-                        parent_environment: parent_environment.as_deref(),
-                        title: args.title.as_deref(),
-                        session,
-                    },
-                )
-                .await?;
-                let run = if let Some(prompt) = &args.prompt {
-                    if let Some(parent) = args.parent
-                        && parent_environment.is_none()
-                    {
-                        let ids: Vec<String> = prompt.attachments().map(|item| item.id).collect();
-                        blobs::share_attachments(tx, parent, thread, &ids).await?;
-                    }
-                    blobs::claim_prompt(tx, &ctx.principal.key(), thread, prompt).await?;
-                    Some(runs::enqueue(tx, thread, NewRun::new(prompt)).await?)
-                } else {
-                    None
-                };
+                request.create_thread(tx, &ws, thread, &checkout).await?;
+                let run = request.queue_prompt(tx, thread).await?;
                 let launched = Launched { thread, run };
-                if let Some(submission) = &submission {
+                if let Some(submission) = &request.submission {
                     submission.record(tx, thread, &launched).await?;
                 }
                 tx.after(move || {
@@ -715,6 +651,114 @@ async fn thread_closed(closed: oneshot::Receiver<()>) -> Result<(), Error> {
         tracing::debug!(%error, "the thread supervisor stopped before releasing its checkout");
         supervisor_closed()
     })
+}
+
+/// Whether a launch is new or an earlier delivery's replay.
+enum Accepted {
+    Replayed(Launched),
+    /// A launch to record, with its receipt when the caller sent a key.
+    New(Option<receipts::Submission<Launched>>),
+}
+
+/// A launch on its way to the transaction that records it.
+struct LaunchRequest {
+    ctx: CallCtx,
+    args: LaunchThread,
+    submission: Option<receipts::Submission<Launched>>,
+    /// The project's default model; see `launch_defaults`.
+    default_model: Option<String>,
+}
+
+impl LaunchRequest {
+    /// Resolves where a child of a thread here runs when it asks for no
+    /// worktree of its own: the parent's checkout, which is returned to share,
+    /// or a project recorded in the request.
+    fn inherit_placement(&mut self, placed: Option<Placed<'_>>) -> Option<Placement> {
+        let placed = placed.filter(|_| self.args.placement.worktree.is_none())?;
+        let named = self.args.placement.project.clone();
+        match child(named.as_deref(), Some(placed)) {
+            PlacementChoice::Parent(checkout) => {
+                self.args.placement.project = placed.project.map(str::to_owned);
+                Some(Placement {
+                    checkout: checkout.clone(),
+                    created: None,
+                })
+            }
+            PlacementChoice::Project(project) => {
+                self.args.placement.project = Some(project.to_owned());
+                None
+            }
+            PlacementChoice::Default => None,
+        }
+    }
+
+    /// Validates the request and inserts its thread row.
+    async fn create_thread(
+        &self,
+        db: &mut SqliteConnection,
+        ws: &Workspace,
+        thread: ThreadId,
+        checkout: &Checkout,
+    ) -> Result<(), Error> {
+        let args = &self.args;
+        validate_title(args.title.as_deref())?;
+        let (harness, _) = ws.harness(args.placement.harness.as_deref())?;
+        if let Some(project) = args.placement.project.as_deref() {
+            projects::StoredProject::require(db, project).await?;
+        }
+        // A peer delegating names its thread; a parent here must exist.
+        if let Some(parent) = self.local_parent() {
+            require_thread(db, parent).await?;
+        }
+        let session = SavedSession {
+            desired: args.options.clone(),
+            selection: selection(
+                args.placement.model.clone(),
+                args.placement.thinking.clone(),
+            ),
+            default_model: self.default_model.clone(),
+            ..SavedSession::default()
+        };
+        create_thread_record(
+            db,
+            &NewThread {
+                id: thread,
+                harness,
+                checkout,
+                project: args.placement.project.as_deref(),
+                parent: args.parent,
+                parent_environment: self.ctx.delegator(),
+                title: args.title.as_deref(),
+                session,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Queues the launch prompt as the thread's first run. A prompt from a
+    /// parent here shares that parent's attachments with the new thread.
+    async fn queue_prompt(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<Option<RunId>, Error> {
+        let Some(prompt) = &self.args.prompt else {
+            return Ok(None);
+        };
+        if let Some(parent) = self.local_parent() {
+            let ids: Vec<String> = prompt.attachments().map(|item| item.id).collect();
+            blobs::share_attachments(db, parent, thread, &ids).await?;
+        }
+        blobs::claim_prompt(db, &self.ctx.principal.key(), thread, prompt).await?;
+        Ok(Some(runs::enqueue(db, thread, NewRun::new(prompt)).await?))
+    }
+
+    /// The parent thread when it lives in this environment, rather than on a
+    /// delegating peer.
+    fn local_parent(&self) -> Option<ThreadId> {
+        self.args.parent.filter(|_| self.ctx.delegator().is_none())
+    }
 }
 
 /// The input a send runs: inputs an interrupt held, oldest first, then the
