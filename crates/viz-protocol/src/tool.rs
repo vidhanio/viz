@@ -203,7 +203,7 @@ impl ToolDiff {
     /// Constructs an untrimmed edit and computes the counts before projection.
     #[must_use]
     pub fn new(path: String, old_text: Option<String>, new_text: String) -> Self {
-        let (added, removed) = line_stats(old_text.as_deref(), &new_text);
+        let (added, removed) = Self::line_stats(old_text.as_deref(), &new_text);
         Self {
             path,
             old_text,
@@ -213,36 +213,36 @@ impl ToolDiff {
             removed,
         }
     }
-}
 
-/// Counts changed lines using Myers diff.
-fn line_stats(old_text: Option<&str>, new_text: &str) -> (u32, u32) {
-    let Some(old_text) = old_text else {
-        return (
-            u32::try_from(new_text.lines().count()).unwrap_or(u32::MAX),
-            0,
-        );
-    };
-    let diff = TextDiff::from_lines(old_text, new_text);
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    for op in diff.ops() {
-        match *op {
-            DiffOp::Insert { new_len, .. } => added = added.saturating_add(new_len),
-            DiffOp::Delete { old_len, .. } => removed = removed.saturating_add(old_len),
-            DiffOp::Replace {
-                old_len, new_len, ..
-            } => {
-                added = added.saturating_add(new_len);
-                removed = removed.saturating_add(old_len);
+    /// Counts changed lines using Myers diff.
+    fn line_stats(old_text: Option<&str>, new_text: &str) -> (u32, u32) {
+        let Some(old_text) = old_text else {
+            return (
+                u32::try_from(new_text.lines().count()).unwrap_or(u32::MAX),
+                0,
+            );
+        };
+        let diff = TextDiff::from_lines(old_text, new_text);
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for op in diff.ops() {
+            match *op {
+                DiffOp::Insert { new_len, .. } => added = added.saturating_add(new_len),
+                DiffOp::Delete { old_len, .. } => removed = removed.saturating_add(old_len),
+                DiffOp::Replace {
+                    old_len, new_len, ..
+                } => {
+                    added = added.saturating_add(new_len);
+                    removed = removed.saturating_add(old_len);
+                }
+                DiffOp::Equal { .. } => {}
             }
-            DiffOp::Equal { .. } => {}
         }
+        (
+            u32::try_from(added).unwrap_or(u32::MAX),
+            u32::try_from(removed).unwrap_or(u32::MAX),
+        )
     }
-    (
-        u32::try_from(added).unwrap_or(u32::MAX),
-        u32::try_from(removed).unwrap_or(u32::MAX),
-    )
 }
 
 /// A command's output so far.

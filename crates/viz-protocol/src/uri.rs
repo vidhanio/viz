@@ -103,9 +103,9 @@ impl VizUri {
             "project" => Self::Project {
                 project: plain_id?.parse().ok()?,
             },
-            "file" => parse_file_uri(&url, text, rest)?,
-            "attachment" => parse_attachment_uri(&url, rest)?,
-            "model" => parse_model_uri(&url, rest)?,
+            "file" => Self::parse_file_uri(&url, text, rest)?,
+            "attachment" => Self::parse_attachment_uri(&url, rest)?,
+            "model" => Self::parse_model_uri(&url, rest)?,
             "skill" => {
                 let name = decode(plain_id?)?;
                 if name.is_empty() || name.chars().any(char::is_control) {
@@ -116,112 +116,138 @@ impl VizUri {
             _ => return None,
         })
     }
-}
 
-fn parse_attachment_uri(url: &Url, rest: &str) -> Option<VizUri> {
-    if url.query().is_some() || url.fragment().is_some() {
-        return None;
+    fn parse_attachment_uri(url: &Url, rest: &str) -> Option<Self> {
+        if url.query().is_some() || url.fragment().is_some() {
+            return None;
+        }
+        let (thread, id) = rest.split_once('/')?;
+        if id.contains('/') {
+            return None;
+        }
+        let id = decode(id)?;
+        if id.is_empty() || id.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self::Attachment {
+            thread: thread.parse().ok()?,
+            id,
+        })
     }
-    let (thread, id) = rest.split_once('/')?;
-    if id.contains('/') {
-        return None;
-    }
-    let id = decode(id)?;
-    if id.is_empty() || id.chars().any(char::is_control) {
-        return None;
-    }
-    Some(VizUri::Attachment {
-        thread: thread.parse().ok()?,
-        id,
-    })
-}
 
-fn parse_file_uri(url: &Url, raw: &str, rest: &str) -> Option<VizUri> {
-    if url.query().is_some() || rest.is_empty() {
-        return None;
-    }
-    let raw_after_scheme = raw.strip_prefix(SCHEME)?;
-    let raw_path = raw_after_scheme
-        .split_once('/')?
-        .1
-        .split(['?', '#'])
-        .next()?;
-    if raw_path.is_empty()
-        || raw_path
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\'))
-    {
-        return None;
-    }
-    let mut decoded_segments = Vec::new();
-    for segment in rest.split('/') {
-        let decoded = decode(segment)?;
-        if decoded.is_empty()
-            || decoded == "."
-            || decoded == ".."
-            || decoded
-                .chars()
-                .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    fn parse_file_uri(url: &Url, raw: &str, rest: &str) -> Option<Self> {
+        if url.query().is_some() || rest.is_empty() {
+            return None;
+        }
+        let raw_after_scheme = raw.strip_prefix(SCHEME)?;
+        let raw_path = raw_after_scheme
+            .split_once('/')?
+            .1
+            .split(['?', '#'])
+            .next()?;
+        if raw_path.is_empty()
+            || raw_path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\'))
         {
             return None;
         }
-        decoded_segments.push(decoded);
-    }
-    let path = decoded_segments.join("/");
-    if path.is_empty() {
-        return None;
-    }
-    let lines = match url.fragment() {
-        Some(frag) => Some(parse_line_fragment(frag)?),
-        None => None,
-    };
-    Some(VizUri::File { path, lines })
-}
-
-fn parse_model_uri(url: &Url, rest: &str) -> Option<VizUri> {
-    if url.fragment().is_some() {
-        return None;
-    }
-    let (harness, model) = rest.split_once('/')?;
-    if harness.is_empty() || model.contains('/') {
-        return None;
-    }
-    let thinking = match url.query() {
-        Some(raw_query) => {
-            if !has_valid_escapes(raw_query) {
-                return None;
-            }
-            let mut pairs = url.query_pairs();
-            let (key, value) = pairs.next()?;
-            if key != "thinking"
-                || pairs.next().is_some()
-                || value.is_empty()
-                || value.chars().any(char::is_control)
+        let mut decoded_segments = Vec::new();
+        for segment in rest.split('/') {
+            let decoded = decode(segment)?;
+            if decoded.is_empty()
+                || decoded == "."
+                || decoded == ".."
+                || decoded
+                    .chars()
+                    .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
             {
                 return None;
             }
-            Some(value.into_owned())
+            decoded_segments.push(decoded);
         }
-        None => None,
-    };
-    let model = decode(model)?;
-    if model.is_empty() || model.chars().any(char::is_control) {
-        return None;
-    }
-    let harness = if harness == ANY_HARNESS {
-        None
-    } else {
-        let decoded = decode(harness)?;
-        if decoded.is_empty() || decoded.chars().any(char::is_control) {
+        let path = decoded_segments.join("/");
+        if path.is_empty() {
             return None;
         }
-        Some(decoded)
-    };
-    Some(VizUri::Model {
-        harness,
-        model,
-        thinking,
-    })
+        let lines = match url.fragment() {
+            Some(frag) => Some(Self::parse_line_fragment(frag)?),
+            None => None,
+        };
+        Some(Self::File { path, lines })
+    }
+
+    fn parse_model_uri(url: &Url, rest: &str) -> Option<Self> {
+        if url.fragment().is_some() {
+            return None;
+        }
+        let (harness, model) = rest.split_once('/')?;
+        if harness.is_empty() || model.contains('/') {
+            return None;
+        }
+        let thinking = match url.query() {
+            Some(raw_query) => {
+                if !has_valid_escapes(raw_query) {
+                    return None;
+                }
+                let mut pairs = url.query_pairs();
+                let (key, value) = pairs.next()?;
+                if key != "thinking"
+                    || pairs.next().is_some()
+                    || value.is_empty()
+                    || value.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                Some(value.into_owned())
+            }
+            None => None,
+        };
+        let model = decode(model)?;
+        if model.is_empty() || model.chars().any(char::is_control) {
+            return None;
+        }
+        let harness = if harness == ANY_HARNESS {
+            None
+        } else {
+            let decoded = decode(harness)?;
+            if decoded.is_empty() || decoded.chars().any(char::is_control) {
+                return None;
+            }
+            Some(decoded)
+        };
+        Some(Self::Model {
+            harness,
+            model,
+            thinking,
+        })
+    }
+
+    /// Parses a `#L10`, `#L10-L25`, `#L10-25`, `#10`, or `#10-25` line
+    /// fragment.
+    fn parse_line_fragment(frag: &str) -> Option<(NonZeroU32, NonZeroU32)> {
+        if frag.is_empty() {
+            return None;
+        }
+        let parse_num = |token: &str| {
+            let digits = token
+                .strip_prefix('L')
+                .or_else(|| token.strip_prefix('l'))
+                .unwrap_or(token);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse::<NonZeroU32>().ok()
+        };
+        if let Some((start, end)) = frag.split_once('-') {
+            let start = parse_num(start)?;
+            let end = parse_num(end)?;
+            Some((start.min(end), start.max(end)))
+        } else {
+            let line = parse_num(frag)?;
+            Some((line, line))
+        }
+    }
 }
 
 impl fmt::Display for VizUri {
@@ -376,31 +402,6 @@ impl fmt::Display for EntityRef {
             Self::Request(id) => id.fmt(f),
             Self::Project(id) => id.fmt(f),
         }
-    }
-}
-
-/// Parses a `#L10`, `#L10-L25`, `#L10-25`, `#10`, or `#10-25` line fragment.
-fn parse_line_fragment(frag: &str) -> Option<(NonZeroU32, NonZeroU32)> {
-    if frag.is_empty() {
-        return None;
-    }
-    let parse_num = |token: &str| {
-        let digits = token
-            .strip_prefix('L')
-            .or_else(|| token.strip_prefix('l'))
-            .unwrap_or(token);
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse::<NonZeroU32>().ok()
-    };
-    if let Some((start, end)) = frag.split_once('-') {
-        let start = parse_num(start)?;
-        let end = parse_num(end)?;
-        Some((start.min(end), start.max(end)))
-    } else {
-        let line = parse_num(frag)?;
-        Some((line, line))
     }
 }
 

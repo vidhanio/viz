@@ -87,7 +87,7 @@ impl TranscriptFold {
             ) {
                 self.tools.insert(entry.id, index);
             }
-            if index == 0 || starts_turn(&entry.data) {
+            if index == 0 || entry.data.starts_turn() {
                 self.turns.push(index);
             }
             self.entries.push(FoldedEntry {
@@ -98,14 +98,22 @@ impl TranscriptFold {
     }
 }
 
+impl EntryData {
+    /// Whether this entry data begins a durable turn.
+    #[must_use]
+    pub const fn starts_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { .. } | Self::Continued | Self::Resumed | Self::TaskResult { .. }
+        )
+    }
+}
+
 /// A prompt, continuation, or delegated result begins a durable turn.
+///
+/// Prefer [`EntryData::starts_turn`]; this free function remains for callers
+/// outside the protocol crate.
 #[must_use]
 pub const fn starts_turn(data: &EntryData) -> bool {
-    matches!(
-        data,
-        EntryData::Prompt { .. }
-            | EntryData::Continued
-            | EntryData::Resumed
-            | EntryData::TaskResult { .. }
-    )
+    data.starts_turn()
 }

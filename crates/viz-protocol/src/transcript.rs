@@ -222,7 +222,7 @@ impl LiveDelta {
             match previous.get(entry.key.as_str()).copied() {
                 Some(prev) if prev == entry => {}
                 Some(prev) => {
-                    if let Some(patch) = text_append_between(prev, entry) {
+                    if let Some(patch) = prev.live_text_append_to(entry) {
                         append.push(patch);
                     } else {
                         upsert.push(entry.clone());
@@ -277,22 +277,26 @@ impl LiveDelta {
     }
 }
 
-fn text_append_between(prior: &TranscriptEntry, next: &TranscriptEntry) -> Option<LiveTextAppend> {
-    if prior.order != next.order {
-        return None;
+impl TranscriptEntry {
+    /// The suffix `next` appends to this entry when both are successive
+    /// snapshots of the same live text or thought message.
+    fn live_text_append_to(&self, next: &Self) -> Option<LiveTextAppend> {
+        if self.order != next.order {
+            return None;
+        }
+        let ((Body::Text(prev), Body::Text(curr)) | (Body::Thought(prev), Body::Thought(curr))) =
+            (&self.body, &next.body)
+        else {
+            return None;
+        };
+        if prev.message != curr.message || prev.started_at != curr.started_at {
+            return None;
+        }
+        let suffix = curr.text.strip_prefix(&prev.text)?;
+        Some(LiveTextAppend {
+            key: next.key.clone(),
+            text: suffix.to_owned(),
+            ended_at: curr.ended_at,
+        })
     }
-    let ((Body::Text(prev), Body::Text(curr)) | (Body::Thought(prev), Body::Thought(curr))) =
-        (&prior.body, &next.body)
-    else {
-        return None;
-    };
-    if prev.message != curr.message || prev.started_at != curr.started_at {
-        return None;
-    }
-    let suffix = curr.text.strip_prefix(&prev.text)?;
-    Some(LiveTextAppend {
-        key: next.key.clone(),
-        text: suffix.to_owned(),
-        ended_at: curr.ended_at,
-    })
 }

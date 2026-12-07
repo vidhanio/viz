@@ -46,84 +46,143 @@ pub struct QuestionField<'a> {
 }
 
 /// Interprets the stored ACP schema identically for editing and validation.
+///
+/// Prefer [`QuestionField::from_schema`]; this free function remains for
+/// callers outside the protocol crate.
 #[must_use]
 pub fn question_fields(schema: &Value) -> Vec<QuestionField<'_>> {
-    schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(name, field)| {
-            let mut kind = schema_kind(field);
-            let options = match kind {
-                FieldKind::Boolean => vec![
-                    FieldOption {
-                        value: "true",
-                        label: "Yes",
-                        description: None,
-                    },
-                    FieldOption {
-                        value: "false",
-                        label: "No",
-                        description: None,
-                    },
-                ],
-                FieldKind::Text | FieldKind::Choices => choices(field),
-                FieldKind::Integer | FieldKind::Number | FieldKind::Unsupported => Vec::new(),
-            };
-            if kind == FieldKind::Choices && options.is_empty() {
-                kind = FieldKind::Unsupported;
-            }
-            QuestionField {
-                name,
-                title: field.get("title").and_then(Value::as_str).unwrap_or(name),
-                description: field.get("description").and_then(Value::as_str),
-                required: schema
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(name))),
-                kind,
-                options,
-            }
-        })
-        .collect()
+    QuestionField::from_schema(schema)
 }
 
-fn schema_kind(field: &Value) -> FieldKind {
-    let type_name = match field.get("type") {
-        None => return FieldKind::Text,
-        Some(Value::String(kind)) => kind.as_str(),
-        Some(Value::Array(kinds)) => {
-            let mut selected = None;
-            for entry in kinds {
-                let Some(kind) = entry.as_str() else {
-                    return FieldKind::Unsupported;
+impl FieldKind {
+    /// Reads a field's normalized kind from its JSON schema type.
+    fn from_schema(field: &Value) -> Self {
+        let type_name = match field.get("type") {
+            None => return Self::Text,
+            Some(Value::String(kind)) => kind.as_str(),
+            Some(Value::Array(kinds)) => {
+                let mut selected = None;
+                for entry in kinds {
+                    let Some(kind) = entry.as_str() else {
+                        return Self::Unsupported;
+                    };
+                    if kind == "null" {
+                        continue;
+                    }
+                    if selected.replace(kind).is_some() {
+                        return Self::Unsupported;
+                    }
+                }
+                let Some(kind) = selected else {
+                    return Self::Unsupported;
                 };
-                if kind == "null" {
-                    continue;
-                }
-                if selected.replace(kind).is_some() {
-                    return FieldKind::Unsupported;
-                }
+                kind
             }
-            let Some(kind) = selected else {
-                return FieldKind::Unsupported;
-            };
-            kind
+            Some(_) => return Self::Unsupported,
+        };
+        match type_name {
+            "integer" => Self::Integer,
+            "number" => Self::Number,
+            "boolean" => Self::Boolean,
+            "array" => Self::Choices,
+            "string" => Self::Text,
+            _ => Self::Unsupported,
         }
-        Some(_) => return FieldKind::Unsupported,
-    };
-    match type_name {
-        "integer" => FieldKind::Integer,
-        "number" => FieldKind::Number,
-        "boolean" => FieldKind::Boolean,
-        "array" => FieldKind::Choices,
-        "string" => FieldKind::Text,
-        _ => FieldKind::Unsupported,
     }
 }
 
-impl QuestionField<'_> {
+impl<'a> FieldOption<'a> {
+    /// Reads the choices a field offers from its JSON schema.
+    fn from_schema(field: &'a Value) -> Vec<Self> {
+        let source = field.get("items").unwrap_or(field);
+        if let Some(variants) = source
+            .get("oneOf")
+            .or_else(|| source.get("anyOf"))
+            .and_then(Value::as_array)
+        {
+            return variants
+                .iter()
+                .filter_map(|variant| {
+                    let value = variant.get("const")?.as_str()?;
+                    Some(Self {
+                        value,
+                        label: variant
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or(value),
+                        description: variant.get("description").and_then(Value::as_str),
+                    })
+                })
+                .collect();
+        }
+        source
+            .get("enum")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                let value = value.as_str()?;
+                let label = source
+                    .get("enumNames")
+                    .and_then(|names| names.get(index))
+                    .and_then(Value::as_str)
+                    .unwrap_or(value);
+                Some(Self {
+                    value,
+                    label,
+                    description: None,
+                })
+            })
+            .collect()
+    }
+}
+
+impl<'a> QuestionField<'a> {
+    /// Interprets the stored ACP schema identically for editing and validation.
+    #[must_use]
+    pub fn from_schema(schema: &'a Value) -> Vec<Self> {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(name, field)| {
+                let mut kind = FieldKind::from_schema(field);
+                let options = match kind {
+                    FieldKind::Boolean => vec![
+                        FieldOption {
+                            value: "true",
+                            label: "Yes",
+                            description: None,
+                        },
+                        FieldOption {
+                            value: "false",
+                            label: "No",
+                            description: None,
+                        },
+                    ],
+                    FieldKind::Text | FieldKind::Choices => FieldOption::from_schema(field),
+                    FieldKind::Integer | FieldKind::Number | FieldKind::Unsupported => Vec::new(),
+                };
+                if kind == FieldKind::Choices && options.is_empty() {
+                    kind = FieldKind::Unsupported;
+                }
+                Self {
+                    name,
+                    title: field.get("title").and_then(Value::as_str).unwrap_or(name),
+                    description: field.get("description").and_then(Value::as_str),
+                    required: schema
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(name))),
+                    kind,
+                    options,
+                }
+            })
+            .collect()
+    }
+
     /// Parses free text according to the field's primitive type.
     ///
     /// # Errors
@@ -176,48 +235,4 @@ impl QuestionField<'_> {
             _ => false,
         }
     }
-}
-
-fn choices(field: &Value) -> Vec<FieldOption<'_>> {
-    let source = field.get("items").unwrap_or(field);
-    if let Some(variants) = source
-        .get("oneOf")
-        .or_else(|| source.get("anyOf"))
-        .and_then(Value::as_array)
-    {
-        return variants
-            .iter()
-            .filter_map(|variant| {
-                let value = variant.get("const")?.as_str()?;
-                Some(FieldOption {
-                    value,
-                    label: variant
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or(value),
-                    description: variant.get("description").and_then(Value::as_str),
-                })
-            })
-            .collect();
-    }
-    source
-        .get("enum")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(index, value)| {
-            let value = value.as_str()?;
-            let label = source
-                .get("enumNames")
-                .and_then(|names| names.get(index))
-                .and_then(Value::as_str)
-                .unwrap_or(value);
-            Some(FieldOption {
-                value,
-                label,
-                description: None,
-            })
-        })
-        .collect()
 }
