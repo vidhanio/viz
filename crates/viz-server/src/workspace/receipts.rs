@@ -163,6 +163,10 @@ impl<R: Serialize + DeserializeOwned> Submission<R> {
         Ok(replay)
     }
 
+    #[expect(
+        clippy::future_not_send,
+        reason = "receipts are written only inside the single-writer transaction future"
+    )]
     pub(super) async fn record(
         &self,
         tx: &mut Tx<'_>,

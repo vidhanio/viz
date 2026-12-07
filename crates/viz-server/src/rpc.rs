@@ -99,7 +99,7 @@ impl CallCtx {
             {
                 Some(source)
             }
-            _ => None,
+            Principal::Peer(_) | Principal::Local => None,
         }
     }
 
@@ -139,6 +139,10 @@ pub(crate) enum Route {
 
 /// The one method-name dispatch table. Each arm parses its own typed params,
 /// enforces the method's declared scope, and encodes the typed response.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive dispatch match is the design; splitting it would reintroduce routing layers"
+)]
 pub(crate) fn route(method: &str) -> Option<Route> {
     match method {
         ListEnvironments::NAME => Some(Route::Service(|server, ctx, raw| {
@@ -285,10 +289,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                         .entries(
                             input.thread,
                             input.anchor,
-                            page_limit(
-                                input.limit,
-                                usize::from(viz_protocol::limits::MAX_PAGE_LIMIT),
-                            )?,
+                            page_limit(input.limit, usize::from(limits::MAX_PAGE_LIMIT))?,
                         )
                         .await?,
                 )
@@ -686,7 +687,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         Unwatch::NAME => Some(Route::Subscription(|state, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<Unwatch>(raw)?;
-                encode(state.unwatch(ctx, input)?)
+                encode(state.unwatch(ctx, input))
             })
         })),
         WatchWorkspace::NAME => Some(Route::Subscription(|state, ctx, raw| {
@@ -704,7 +705,7 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         UnwatchGit::NAME => Some(Route::Checkout(|state, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<UnwatchGit>(raw)?;
-                encode(state.unwatch_git(ctx, input)?)
+                encode(state.unwatch_git(ctx, input))
             })
         })),
         _ => None,
@@ -729,10 +730,10 @@ pub(crate) fn whole(what: &str, total: u64, limit: usize) -> Result<(), Error> {
 fn page_limit(limit: Option<u16>, default: usize) -> Result<usize, Error> {
     match limit {
         None => Ok(default),
-        Some(limit @ 1..=viz_protocol::limits::MAX_PAGE_LIMIT) => Ok(limit.into()),
+        Some(limit @ 1..=limits::MAX_PAGE_LIMIT) => Ok(limit.into()),
         Some(_) => Err(Error::invalid(format!(
             "limit must be between 1 and {}",
-            viz_protocol::limits::MAX_PAGE_LIMIT
+            limits::MAX_PAGE_LIMIT
         ))),
     }
 }

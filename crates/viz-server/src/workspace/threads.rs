@@ -57,6 +57,10 @@ impl Workspace {
     ///
     /// A peer delegating ([`CallCtx::delegator`]) names a parent thread on
     /// its own side; every other caller's parent must be a thread here.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "launch resolves worktree, scratch, and request before committing the thread"
+    )]
     pub(crate) async fn launch(
         self: &Arc<Self>,
         ctx: CallCtx,
@@ -166,7 +170,7 @@ impl Workspace {
     }
 
     /// Applies the named project's defaults to `args`; see
-    /// [`launch_defaults`](crate::workspace::projects::launch_defaults).
+    /// [`launch_defaults`](projects::launch_defaults).
     async fn project_defaults(&self, args: &mut LaunchThread) -> Result<Option<String>, Error> {
         let Some(project) = args.placement.project.clone() else {
             return Ok(None);
@@ -179,14 +183,15 @@ impl Workspace {
                     .settings)
             })
             .await?;
-        Ok(crate::workspace::projects::launch_defaults(
-            args,
-            preferences,
-        ))
+        Ok(projects::launch_defaults(args, preferences))
     }
 
     /// Records a launched thread, or returns the thread an earlier request
     /// with the same ID launched (with `false`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the launch inputs are the request independent choices"
+    )]
     async fn launch_in(
         self: &Arc<Self>,
         ctx: CallCtx,
@@ -208,6 +213,11 @@ impl Workspace {
             .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the launch transaction writes thread, run, and request together"
+    )]
     async fn launch_tx(
         self: &Arc<Self>,
         ctx: CallCtx,
@@ -217,7 +227,7 @@ impl Workspace {
         placement: Option<&Placement>,
         scratch: Option<PreparedScratch>,
     ) -> Result<(Launched, bool), Error> {
-        let placement_checkout = placement.map(|p| p.checkout.clone());
+        let placement_checkout = placement.map(|placement| placement.checkout.clone());
 
         let ws = Arc::clone(self);
         self.db
@@ -369,6 +379,10 @@ impl Workspace {
 
     /// Fences a delivery before reporting it absent, or stops the child if
     /// the delivery reached its owner. A lost cancellation reply is retryable.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "cancellation reconciles delivered, pending, and queued inputs"
+    )]
     pub(crate) async fn cancel_delivery(
         self: &Arc<Self>,
         ctx: CallCtx,
@@ -447,6 +461,10 @@ impl Workspace {
     /// running attempt. Returns once that intent is committed; the harness may
     /// still be ending its turn, which a thread watch or `thread.wait`
     /// observes.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stop scopes run, queue, and delegation decisions in one verdict"
+    )]
     pub(crate) async fn stop(
         self: &Arc<Self>,
         ctx: &CallCtx,
@@ -474,7 +492,7 @@ impl Workspace {
                 {
                     return Err(Error::NoRun { thread, run });
                 }
-                let waiting = super::runs::waiting_group(tx, thread).await?;
+                let waiting = runs::waiting_group(tx, thread).await?;
                 let cancellation = runs::cancel(tx, thread, scope).await?;
                 if let Some(group) = waiting {
                     ws.wake_quota(tx, &group).await?;
@@ -576,7 +594,7 @@ impl Workspace {
                         .await?
                         .pop()
                         .map(|turn| turn.prompt),
-                    _ => None,
+                    Patch::Keep | Patch::Set(_) => None,
                 };
                 let updated = update(
                     current.clone(),
@@ -590,7 +608,7 @@ impl Workspace {
                 save_metadata(tx, thread, &updated).await?;
                 let title = match &updated.title {
                     Title::User(title) if updated.title != current.title => Some(title.clone()),
-                    _ => None,
+                    Title::User(_) | Title::Derived(_) => None,
                 };
                 tx.after(move || {
                     ws.relist(thread);
@@ -619,6 +637,10 @@ impl Workspace {
             .map_err(viz_git::Error::from)?
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deletion releases checkouts, delegations, runs, and rows together"
+    )]
     async fn delete_now(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -656,7 +678,10 @@ impl Workspace {
                 })
                 .await?;
             let prepared = async {
-                closed.await.map_err(|_| supervisor_closed())?;
+                closed.await.map_err(|error| {
+                    tracing::debug!(%error, "the thread supervisor stopped before releasing its checkout");
+                    supervisor_closed()
+                })?;
                 let token = git::prepare_release(&path, false).await?;
                 let binding = self
                     .delete_record(thread, Some((path.clone(), token.clone())))
@@ -708,9 +733,9 @@ impl Workspace {
                     return Err(viz_git::Error::Busy.into());
                 }
                 delegations::release_delegations_of(tx, thread).await?;
-                let waiting = super::runs::waiting_group(tx, thread).await?;
+                let waiting = runs::waiting_group(tx, thread).await?;
                 let waiters = match runs::active_run_from(tx, thread).await? {
-                    Some(run) => super::runs::released(tx, run).await?,
+                    Some(run) => runs::released(tx, run).await?,
                     None => Vec::new(),
                 };
                 let __sqlx_arg52_0 = thread.stored();
@@ -733,7 +758,10 @@ impl Workspace {
             })
             .await?;
         if wait_for_close {
-            closed.await.map_err(|_| supervisor_closed())?;
+            closed.await.map_err(|error| {
+                tracing::debug!(%error, "the thread supervisor stopped before releasing its checkout");
+                supervisor_closed()
+            })?;
         }
         Ok(binding)
     }
@@ -1377,10 +1405,10 @@ pub(in crate::workspace) async fn state_row(
     let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
     let projected = super::sessions::projected_options(db, &record.harness, &session).await?;
-    let status = super::runs::read_status(db, thread, record.setup_failed()).await?;
-    let requests = crate::workspace::requests::pending_requests(db, thread).await?;
-    let queue = super::runs::read_queue(db, thread).await?;
-    let held = !queue.is_empty() && super::runs::is_held(db, thread).await?;
+    let status = runs::read_status(db, thread, record.setup_failed()).await?;
+    let requests = requests::pending_requests(db, thread).await?;
+    let queue = runs::read_queue(db, thread).await?;
+    let held = !queue.is_empty() && runs::is_held(db, thread).await?;
     let setup_failure = record.setup_failure()?;
     Ok(ThreadState {
         harness: record.harness,
@@ -1503,6 +1531,10 @@ pub(in crate::workspace) async fn lifecycle(
 /// A queued or running input takes precedence over setup and prior run
 /// failures.
 #[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "open-run and setup-failed are independent facts that decide one status"
+)]
 pub(crate) const fn status(
     open_run: bool,
     setup_failed: bool,
@@ -1634,6 +1666,10 @@ pub(crate) fn handoff<T>(
 
 /// What a thread is doing, as far as triage cares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "triage reads working, failed, and awaiting-question as independent facts"
+)]
 pub(crate) struct Activity {
     /// A run is queued or running.
     pub(crate) working: bool,
@@ -2078,7 +2114,7 @@ mod tests {
             cwd: "/tmp".into(),
             options: Vec::new(),
             commands: Vec::new(),
-            attachments: viz_protocol::AttachmentCapabilities::default(),
+            attachments: AttachmentCapabilities::default(),
             live: None,
             usage: None,
             requests,
@@ -2258,12 +2294,14 @@ pub(super) async fn root(state: &Path, cancel: &CancellationToken) -> Result<Pat
 impl Workspace {
     /// Provisions a private directory for a new projectless thread.
     pub(super) async fn prepare_scratch(&self, title: &str) -> Result<PreparedScratch, Error> {
-        let date = jiff::Timestamp::from_millisecond(now())
-            .map_err(|_| Error::invalid("invalid scratch creation time"))?
+        let Ok(created_at) = jiff::Timestamp::from_millisecond(now()) else {
+            return Err(Error::invalid("invalid scratch creation time"));
+        };
+        let date = created_at
             .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .date()
             .to_string();
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let suffix = Uuid::new_v4().simple().to_string();
         let path = self.scratch.join(scratch_name(&date, title, &suffix[..8]));
         let cwd = projects::path_text(&path)?.to_owned();
         let cwd = self
@@ -2314,7 +2352,7 @@ pub(crate) enum PlacementRejection {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Site<'a> {
     pub(crate) path: &'a str,
-    pub(crate) repository: Option<&'a std::path::Path>,
+    pub(crate) repository: Option<&'a Path>,
 }
 
 /// Whether `site` is a place in `project`: in its repository, or below its
@@ -2323,7 +2361,7 @@ pub(crate) struct Site<'a> {
 pub(crate) fn within(site: Site<'_>, project: Site<'_>) -> bool {
     match (site.repository, project.repository) {
         (Some(site), Some(project)) => site == project,
-        (None | Some(_), None) => std::path::Path::new(site.path).starts_with(project.path),
+        (None | Some(_), None) => Path::new(site.path).starts_with(project.path),
         (None, Some(_)) => false,
     }
 }
@@ -2470,7 +2508,7 @@ pub(crate) fn numbered(stem: &str, suffix: u32) -> String {
 fn slug(text: &str, fallback: &str) -> String {
     let mut slug = String::new();
     for word in text
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
     {
         if slug.len() + word.len() + usize::from(!slug.is_empty()) > SLUG_MAX {

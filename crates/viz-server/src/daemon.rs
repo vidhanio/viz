@@ -134,6 +134,64 @@ pub(crate) fn activated_listener() -> Result<Option<StdUnixListener>> {
     Ok(listener)
 }
 
+fn prepare_parent(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| DaemonError::NoParent(path.to_owned()))?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|source| DaemonError::CreateDirectory {
+            path: parent.to_owned(),
+            source,
+        })?;
+    let metadata = fs::symlink_metadata(parent).map_err(|source| DaemonError::Inspect {
+        path: parent.to_owned(),
+        source,
+    })?;
+    if !metadata.file_type().is_dir() {
+        return Err(DaemonError::SymlinkDirectory(parent.to_owned()));
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+        return Err(DaemonError::UnsafeDirectory(parent.to_owned()));
+    }
+    Ok(())
+}
+
+fn clear_stale_socket(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() {
+                return Err(DaemonError::NotASocket(path.to_owned()));
+            }
+            match StdUnixStream::connect(path) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                    ) =>
+                {
+                    fs::remove_file(path).map_err(|source| DaemonError::RemoveStale {
+                        path: path.to_owned(),
+                        source,
+                    })
+                }
+                Ok(_) => Err(DaemonError::InUse(path.to_owned())),
+                Err(source) => Err(DaemonError::Probe {
+                    path: path.to_owned(),
+                    source,
+                }),
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(DaemonError::Inspect {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
 /// Adopts an activated Unix listener or binds a fresh `0600` socket in a
 /// directory writable only by the server user. Missing directories are created
 /// with `0700`. A connect probe determines whether an existing socket is stale.
@@ -149,61 +207,8 @@ pub(crate) fn unix_listener(
         });
     }
     viz_config::validate_socket_path(path)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| DaemonError::NoParent(path.to_owned()))?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)
-        .map_err(|source| DaemonError::CreateDirectory {
-            path: parent.to_owned(),
-            source,
-        })?;
-    let parent_meta = fs::symlink_metadata(parent).map_err(|source| DaemonError::Inspect {
-        path: parent.to_owned(),
-        source,
-    })?;
-    if !parent_meta.file_type().is_dir() {
-        return Err(DaemonError::SymlinkDirectory(parent.to_owned()));
-    }
-    if parent_meta.uid() != rustix::process::geteuid().as_raw() || parent_meta.mode() & 0o022 != 0 {
-        return Err(DaemonError::UnsafeDirectory(parent.to_owned()));
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(DaemonError::NotASocket(path.to_owned()));
-            }
-            match StdUnixStream::connect(path) {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                    ) =>
-                {
-                    fs::remove_file(path).map_err(|source| DaemonError::RemoveStale {
-                        path: path.to_owned(),
-                        source,
-                    })?;
-                }
-                Ok(_) => return Err(DaemonError::InUse(path.to_owned())),
-                Err(source) => {
-                    return Err(DaemonError::Probe {
-                        path: path.to_owned(),
-                        source,
-                    });
-                }
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(DaemonError::Inspect {
-                path: path.to_owned(),
-                source,
-            });
-        }
-    }
+    prepare_parent(path)?;
+    clear_stale_socket(path)?;
     let listener = UnixListener::bind(path).map_err(|source| DaemonError::Bind {
         path: path.to_owned(),
         source,

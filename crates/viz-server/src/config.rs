@@ -107,53 +107,62 @@ struct PeerFile {
     command: Option<String>,
 }
 
+fn check_quota_groups(server: &Server) -> Result<()> {
+    for (id, group) in &server.quota_groups {
+        check(valid_name(id), || ConfigError::QuotaGroupId(id.clone()))?;
+        check(group.active > 0, || {
+            ConfigError::QuotaGroupEmpty(id.clone())
+        })?;
+    }
+    Ok(())
+}
+
+fn check_harnesses(server: &Server) -> Result<()> {
+    for (id, harness) in &server.harnesses {
+        check(valid_name(id), || ConfigError::HarnessId(id.clone()))?;
+        check(
+            harness
+                .name
+                .as_ref()
+                .is_none_or(|name| !name.trim().is_empty()),
+            || ConfigError::HarnessName(id.clone()),
+        )?;
+        check(!harness.command.is_empty(), || {
+            ConfigError::HarnessCommand(id.clone())
+        })?;
+        if let Some(group) = &harness.quota_group {
+            check(server.quota_groups.contains_key(group), || {
+                ConfigError::UnknownQuotaGroup {
+                    harness: id.clone(),
+                    group: group.clone(),
+                }
+            })?;
+        }
+        for (model, group) in &harness.quota_models {
+            check(!model.trim().is_empty(), || {
+                ConfigError::EmptyQuotaModel(id.clone())
+            })?;
+            check(server.quota_groups.contains_key(group), || {
+                ConfigError::UnknownQuotaGroup {
+                    harness: id.clone(),
+                    group: group.clone(),
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub(crate) fn load(explicit: Option<&Path>) -> Result<Self> {
         let paths = Paths::from_env()?;
         let server: Server = Component::Server.load(explicit)?;
+        check_quota_groups(&server)?;
+        check_harnesses(&server)?;
         let environment = server.environment.unwrap_or_else(|| String::from("local"));
         check(valid_name(&environment), || {
             ConfigError::EnvironmentId(environment.clone())
         })?;
-        let socket = resolve_socket(server.socket)?;
-        for (id, group) in &server.quota_groups {
-            check(valid_name(id), || ConfigError::QuotaGroupId(id.clone()))?;
-            check(group.active > 0, || {
-                ConfigError::QuotaGroupEmpty(id.clone())
-            })?;
-        }
-        for (id, harness) in &server.harnesses {
-            check(valid_name(id), || ConfigError::HarnessId(id.clone()))?;
-            check(
-                harness
-                    .name
-                    .as_ref()
-                    .is_none_or(|name| !name.trim().is_empty()),
-                || ConfigError::HarnessName(id.clone()),
-            )?;
-            check(!harness.command.is_empty(), || {
-                ConfigError::HarnessCommand(id.clone())
-            })?;
-            if let Some(group) = &harness.quota_group {
-                check(server.quota_groups.contains_key(group), || {
-                    ConfigError::UnknownQuotaGroup {
-                        harness: id.clone(),
-                        group: group.clone(),
-                    }
-                })?;
-            }
-            for (model, group) in &harness.quota_models {
-                check(!model.trim().is_empty(), || {
-                    ConfigError::EmptyQuotaModel(id.clone())
-                })?;
-                check(server.quota_groups.contains_key(group), || {
-                    ConfigError::UnknownQuotaGroup {
-                        harness: id.clone(),
-                        group: group.clone(),
-                    }
-                })?;
-            }
-        }
         let default_harness = match server.default_harness {
             Some(name) => {
                 check(server.harnesses.contains_key(&name), || {
@@ -164,6 +173,7 @@ impl Config {
             None if server.harnesses.len() == 1 => server.harnesses.keys().next().cloned(),
             None => None,
         };
+        let socket = resolve_socket(server.socket)?;
         let environments = load_peers(server.peers, &environment)?;
         let cwd = working_directory(server.cwd)?;
         Ok(Self {

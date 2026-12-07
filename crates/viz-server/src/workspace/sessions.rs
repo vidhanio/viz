@@ -74,15 +74,21 @@ impl SessionSlot {
     }
 }
 
+/// What the attempt learned about an earlier session and the thread's history.
+#[derive(Clone, Copy)]
+struct HandoffInputs {
+    fell_back: bool,
+    has_history: bool,
+}
+
 fn resolved_handoff(
     operation: OpenSession<'_>,
     current: Option<&Handoff>,
-    fell_back: bool,
-    has_history: bool,
+    inputs: HandoffInputs,
 ) -> Option<Handoff> {
     match operation {
-        OpenSession::Restore { .. } if fell_back => Some(Handoff::Reopened),
-        OpenSession::New if has_history && current.is_none() => Some(Handoff::Reopened),
+        OpenSession::Restore { .. } if inputs.fell_back => Some(Handoff::Reopened),
+        OpenSession::New if inputs.has_history && current.is_none() => Some(Handoff::Reopened),
         OpenSession::Restore { .. } | OpenSession::New => current.cloned(),
     }
 }
@@ -126,6 +132,10 @@ impl Workspace {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "opening a session handles restore, spawn, fallback, and adoption"
+    )]
     async fn open_session<'slot>(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -188,8 +198,14 @@ impl Workspace {
         let setup = async {
             let fell_back = running.fell_back();
             tracing::info!(%thread, session = running.id(), ?operation, fell_back, "opened ACP session");
-            let handoff =
-                resolved_handoff(operation, session.handoff.as_ref(), fell_back, has_history);
+            let handoff = resolved_handoff(
+                operation,
+                session.handoff.as_ref(),
+                HandoffInputs {
+                    fell_back,
+                    has_history,
+                },
+            );
             let running_id = running.is_restorable().then(|| running.id().to_owned());
             if session.session_id != running_id || handoff != session.handoff {
                 self.persist_session_binding(thread, running_id, handoff)
@@ -701,6 +717,10 @@ impl SavedRef {
 
 /// Classifies a session setup error. A spawn failure with a permanent OS cause
 /// is a configuration error: retrying it cannot help until the user fixes it.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "setup failures outside the named ACP and option cases are Unknown"
+)]
 fn setup_failure(error: &Error) -> SetupFailure {
     use std::io::ErrorKind;
 
@@ -820,6 +840,10 @@ impl Workspace {
             .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an imported session records its harness, options, and transcript together"
+    )]
     async fn record_import(
         self: &Arc<Self>,
         input: ImportSession,
@@ -831,7 +855,7 @@ impl Workspace {
         let derived_title = if input.title.is_none() {
             turns
                 .first()
-                .map(|turn| super::threads::from_prompt(&turn.prompt))
+                .map(|turn| threads::from_prompt(&turn.prompt))
                 .filter(|title| !title.is_empty())
         } else {
             None

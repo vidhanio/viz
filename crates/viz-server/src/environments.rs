@@ -57,7 +57,11 @@ impl LinkState {
     pub(crate) fn client(&self) -> Option<Client> {
         match self {
             Self::Connected(client) if !client.is_closed() => Some(client.clone()),
-            _ => None,
+            Self::Connected(_)
+            | Self::Disconnected
+            | Self::Connecting
+            | Self::Reconnecting
+            | Self::Stalled { .. } => None,
         }
     }
 }
@@ -331,7 +335,10 @@ impl Peer {
             if !wake_if_needed {
                 return match current {
                     LinkState::Stalled { error, .. } => Err(PeerRpcError::Stalled(error)),
-                    _ => Err(PeerRpcError::Unavailable),
+                    LinkState::Connected(_)
+                    | LinkState::Disconnected
+                    | LinkState::Connecting
+                    | LinkState::Reconnecting => Err(PeerRpcError::Unavailable),
                 };
             }
             let connecting = matches!(current, LinkState::Connecting);
@@ -377,6 +384,10 @@ struct PeerLink {
 }
 
 impl PeerLink {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the peer connection loop keeps reconnect, forward, and shutdown ordering in one place"
+    )]
     async fn run(self, stop: CancellationToken) {
         let mut attempts: u32 = 0;
         let mut immediate = true;

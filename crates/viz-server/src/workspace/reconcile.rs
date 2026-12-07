@@ -164,6 +164,11 @@ impl Workspace {
 
 /// Reused digest paths need an intent to exclude a new publisher while the
 /// unlink runs. Unique paths are listed before taking their reference snapshot.
+#[expect(
+    clippy::too_many_lines,
+    clippy::excessive_nesting,
+    reason = "blob reconciliation scans shards and computes orphans in one pass"
+)]
 async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
     let attachments = dir.join("attachments");
     let scratch = dir.join("scratch");

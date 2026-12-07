@@ -152,6 +152,10 @@ async fn canonical(path: &Path) -> Result<PathBuf, OpenError> {
 }
 
 impl Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "opening the workspace initializes owners in dependency order"
+    )]
     pub(crate) async fn open(
         config: &Config,
     ) -> Result<(Arc<Self>, impl Future<Output = ()> + Send + use<>), OpenError> {
@@ -368,7 +372,9 @@ impl Workspace {
     ) -> Result<EntryPage, Error> {
         let budget = match anchor {
             viz_protocol::EntryAnchor::Latest => viz_protocol::limits::FIRST_PAGE_WIRE_BYTES,
-            _ => viz_protocol::limits::PAGE_WIRE_BYTES,
+            viz_protocol::EntryAnchor::Before { .. }
+            | viz_protocol::EntryAnchor::After { .. }
+            | viz_protocol::EntryAnchor::Around { .. } => viz_protocol::limits::PAGE_WIRE_BYTES,
         };
         self.db
             .read(async move |db| transcript::entries(db, thread, anchor, limit, budget).await)
@@ -725,7 +731,7 @@ fn read_file_blocking(
             let mime = files::sniff_mime(read_path, &header);
             if !files::is_raster_image_mime(mime)
                 || files::probe_dimensions(&header)
-                    .is_some_and(|(w, h)| w <= clamped && h <= clamped)
+                    .is_some_and(|(width, height)| width <= clamped && height <= clamped)
             {
                 let (bytes, total) = file
                     .read_range(0, limit)

@@ -28,7 +28,7 @@ struct RequestRow {
     state: String,
 }
 
-fn decode(row: RequestRow) -> Result<RunRequest, Error> {
+fn decode(row: &RequestRow) -> Result<RunRequest, Error> {
     Ok(RunRequest {
         id: HarnessRequestId::from_stored(&row.id)?,
         thread: ThreadId::from_stored(&row.thread)?,
@@ -62,7 +62,7 @@ pub(in crate::workspace) async fn read_request(
     )
     .fetch_optional(db)
     .await?;
-    row.map(decode).transpose()
+    row.as_ref().map(decode).transpose()
 }
 
 pub(in crate::workspace) async fn request_state(
@@ -122,7 +122,7 @@ pub(in crate::workspace) async fn pending_requests(
     )
     .fetch_all(db)
     .await?;
-    rows.into_iter().map(decode).collect()
+    rows.iter().map(decode).collect()
 }
 
 /// Reads at most `limit` pending requests after `after`, plus one lookahead
@@ -150,7 +150,7 @@ pub(in crate::workspace) async fn pending_requests_after(
     )
     .fetch_all(db)
     .await?;
-    rows.into_iter().map(decode).collect()
+    rows.iter().map(decode).collect()
 }
 
 pub(in crate::workspace) async fn save_request_state(
@@ -223,10 +223,7 @@ pub(in crate::workspace) async fn withdraw_pending(
     )
     .fetch_all(&mut *db)
     .await?;
-    let pending = rows
-        .into_iter()
-        .map(decode)
-        .collect::<Result<Vec<_>, Error>>()?;
+    let pending = rows.iter().map(decode).collect::<Result<Vec<_>, Error>>()?;
     let at = now();
     let mut threads = Vec::new();
     for mut request in pending {

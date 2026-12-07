@@ -165,7 +165,8 @@ impl Delegations {
         };
         let request_id = input.request_id.map(|key| key.as_str().to_owned());
         let (reply, result) = oneshot::channel();
-        self.dispatch
+        if self
+            .dispatch
             .send(DispatchRequest {
                 parent,
                 environment,
@@ -174,10 +175,13 @@ impl Delegations {
                 delegation,
                 reply,
             })
-            .map_err(|_| Error::unavailable("delegation supervisor stopped"))?;
-        result
-            .await
-            .map_err(|_| Error::unavailable("delegation supervisor stopped"))?
+            .is_err()
+        {
+            return Err(Error::unavailable("delegation supervisor stopped"));
+        }
+        result.await.map_err(|error| {
+            Error::unavailable(format!("delegation supervisor stopped: {error}"))
+        })?
     }
 
     async fn begin(self: &Arc<Self>, delivery: DelegatedRun) -> Result<ChildThread, Error> {
@@ -231,13 +235,13 @@ impl Delegations {
                             let service = Arc::clone(&self);
                             drivers.spawn(async move {
                                 let started = service.begin(task).await;
-                                let _ = reply.send(started);
+                                drop(reply.send(started));
                                 service.drive(id).await;
                                 id
                             });
                         }
-                        Ok((task, false)) => { let _ = reply.send(Ok(self.wire(&task))); }
-                        Err(error) => { let _ = reply.send(Err(error)); }
+                        Ok((task, false)) => drop(reply.send(Ok(self.wire(&task)))),
+                        Err(error) => drop(reply.send(Err(error))),
                     }
                 }
                 Some(done) = drivers.join_next() => {
@@ -258,13 +262,14 @@ impl Delegations {
         match self.workspace.unfinished_delegations().await {
             Ok(delegations) => {
                 for task in delegations {
-                    if active.insert(task.id) {
-                        let service = Arc::clone(self);
-                        drivers.spawn(async move {
-                            service.drive(task.id).await;
-                            task.id
-                        });
+                    if !active.insert(task.id) {
+                        continue;
                     }
+                    let service = Arc::clone(self);
+                    drivers.spawn(async move {
+                        service.drive(task.id).await;
+                        task.id
+                    });
                 }
             }
             Err(error) => tracing::warn!(
@@ -299,6 +304,10 @@ impl Delegations {
     }
 
     /// Takes the task's next step, returning whether it is done.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the delegation state machine advances one durable phase in a single readable sequence"
+    )]
     async fn step(&self, id: RunId) -> Result<bool, Error> {
         // Subscribed before the read, so a cancel after it still interrupts
         // the wait below.
@@ -393,6 +402,10 @@ impl Delegations {
     }
 
     /// Launches the task's child, or gives the task to its earlier child.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "launch resolves harness, environment, and thread in the order the protocol requires"
+    )]
     async fn launch(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
         let input = task
             .input

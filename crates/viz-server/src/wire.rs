@@ -29,20 +29,22 @@ pub(crate) fn peer_error(code: ErrorCode, message: &str) -> Error {
 }
 
 pub(crate) const fn error_code(error: &Error) -> ErrorCode {
-    match error {
-        Error::Peer { code, .. } => *code,
-        Error::Request(request) => match request {
+    if let Error::Peer { code, .. } = error {
+        return *code;
+    }
+    if let Error::Request(request) = error {
+        return match request {
             RequestError::Malformed(_) => ErrorCode::PARSE_ERROR,
             RequestError::NotARequest(_) | RequestError::NoId => ErrorCode::INVALID_REQUEST,
             RequestError::UnknownMethod(_) => ErrorCode::METHOD_NOT_FOUND,
             RequestError::Forbidden(_) => ErrorCode::UNAUTHORIZED,
-        },
-        error => match error.kind() {
-            Kind::Invalid => ErrorCode::INVALID_PARAMS,
-            Kind::NotFound => ErrorCode::NOT_FOUND,
-            Kind::Unavailable => ErrorCode::UNAVAILABLE,
-            Kind::Internal => ErrorCode::INTERNAL,
-        },
+        };
+    }
+    match error.kind() {
+        Kind::Invalid => ErrorCode::INVALID_PARAMS,
+        Kind::NotFound => ErrorCode::NOT_FOUND,
+        Kind::Unavailable => ErrorCode::UNAVAILABLE,
+        Kind::Internal => ErrorCode::INTERNAL,
     }
 }
 
@@ -70,10 +72,7 @@ pub(crate) fn encode(value: impl Serialize) -> Result<Box<RawValue>, Error> {
 }
 
 pub(crate) fn raw_params<'a>(request: &'a Request<'_>) -> &'a str {
-    request
-        .params
-        .as_deref()
-        .map_or("{}", serde_json::value::RawValue::get)
+    request.params.as_deref().map_or("{}", RawValue::get)
 }
 
 /// Maps a server error to the JSON-RPC error carried on the wire.

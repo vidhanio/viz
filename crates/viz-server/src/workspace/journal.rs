@@ -153,6 +153,11 @@ impl Journal {
         Ok(Some((cursor, changes, false)))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::excessive_nesting,
+        reason = "the journal projection writes change, binding, and payload atomically"
+    )]
     pub(super) async fn record(
         &self,
         db: &mut SqliteConnection,
@@ -185,7 +190,9 @@ impl Journal {
                                 BindingChange::Directory(state.cwd.clone())
                             }
                             ThreadChange::Reset => BindingChange::Removed,
-                            _ => BindingChange::Unchanged,
+                            ThreadChange::Upsert(_)
+                            | ThreadChange::Live(_)
+                            | ThreadChange::Cursor => BindingChange::Unchanged,
                         };
                         (to_raw_value(&change)?, binding)
                     }
@@ -239,6 +246,10 @@ impl Journal {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "projection decides binding and key changes from one payload"
+    )]
     async fn project_key(
         &self,
         db: &mut SqliteConnection,
@@ -252,7 +263,7 @@ impl Journal {
                 Some(projects::StoredProject::find(db, &path).await?.map_or(
                     WorkspaceChange::ProjectRemoved { project: path },
                     |project| WorkspaceChange::ProjectUpsert {
-                        project: Box::new(super::projects::preview(project.into_project())),
+                        project: Box::new(projects::preview(project.into_project())),
                     },
                 ))
             }
@@ -355,7 +366,7 @@ impl Journal {
     ) -> Result<Vec<WorkspaceChange>, Error> {
         let projects = projects::project_rows(db).await?.into_iter().map(|row| {
             WorkspaceChange::ProjectUpsert {
-                project: Box::new(super::projects::preview(row)),
+                project: Box::new(projects::preview(row)),
             }
         });
         let threads = threads::thread_rows(db, None, None)
@@ -633,17 +644,17 @@ impl Workspace {
     }
 
     pub(super) fn live_delta(&self, thread: ThreadId, update: Arc<LiveUpdate>) {
-        let _ = self.journal.updates.send(Change::Live { thread, update });
+        drop(self.journal.updates.send(Change::Live { thread, update }));
     }
 
     pub(super) fn changed(&self, thread: Option<ThreadId>) {
         if let Some(thread) = thread {
-            let _ = self.journal.updates.send(Change::Thread(thread));
+            drop(self.journal.updates.send(Change::Thread(thread)));
         }
     }
 
     pub(super) fn harnesses_changed(&self) {
-        let _ = self.journal.updates.send(Change::Harnesses);
+        drop(self.journal.updates.send(Change::Harnesses));
     }
 
     pub(crate) fn relist(&self, thread: ThreadId) {
@@ -651,7 +662,7 @@ impl Workspace {
     }
 
     pub(super) fn settled(&self, thread: ThreadId) {
-        let _ = self.journal.updates.send(Change::Settled(thread));
+        drop(self.journal.updates.send(Change::Settled(thread)));
     }
 
     /// Counts an app watching `thread`, which also reads it.
@@ -669,14 +680,17 @@ impl Workspace {
                         ws.relist(thread);
                     }
                     views.open_watch(thread);
-                    let _ = opened.send(WatchLease {
+                    drop(opened.send(WatchLease {
                         workspace: ws,
                         thread,
-                    });
+                    }));
                 });
                 Ok(())
             })
             .await?;
-        lease.await.map_err(|_| Error::WriterStopped)
+        lease.await.map_err(|error| {
+            tracing::debug!(%error, "the database writer stopped before acknowledging a watch");
+            Error::WriterStopped
+        })
     }
 }

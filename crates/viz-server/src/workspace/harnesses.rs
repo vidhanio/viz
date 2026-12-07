@@ -35,7 +35,9 @@ impl Workspace {
         let mut harnesses = self
             .stored_harnesses(self.harnesses.keys().map(String::as_str).collect())
             .await?;
-        harnesses.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        harnesses.sort_unstable_by(|left, right| {
+            left.name.cmp(&right.name).then(left.id.cmp(&right.id))
+        });
         Ok(harnesses)
     }
 
@@ -81,10 +83,8 @@ impl Workspace {
             let Some(config) = self.harnesses.get(&name) else {
                 continue;
             };
-            if refresh_due(now, checked_at, failed_at) {
-                if self.checks.send(name.clone()).is_err() {
-                    tracing::debug!("the harness checker stopped");
-                }
+            if refresh_due(now, checked_at, failed_at) && self.checks.send(name.clone()).is_err() {
+                tracing::debug!("the harness checker stopped");
             }
             let options = catalog.map_or_else(Vec::new, |catalog| catalog.options(config, None));
             harnesses.push(Harness {
@@ -154,27 +154,24 @@ impl Workspace {
         let name = name.to_owned();
         let ws = Arc::clone(self);
         self.db.write(async move |tx| {
-            match &result {
-                Ok(catalog) => {
-                    save_catalog(tx, &name, catalog).await?;
-                    let __sqlx_arg21_0 = name;
-                    let __sqlx_arg21_1 = super::now();
-                    sqlx::query!(
-                        "UPDATE harness_catalogs SET checked_at = ?2, failed_at = NULL WHERE name = ?1", __sqlx_arg21_0, __sqlx_arg21_1,)
-                    .execute(&mut **tx)
-                    .await?;
-                    tx.after(move || ws.harnesses_changed());
-                }
-                Err(_) => {
-                    let __sqlx_arg22_0 = name;
-                    let __sqlx_arg22_1 = "null";
-                    let __sqlx_arg22_2 = super::now();
-                    sqlx::query!(
-                        "INSERT INTO harness_catalogs (name, data, failed_at) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(name) DO UPDATE SET failed_at = excluded.failed_at", __sqlx_arg22_0, __sqlx_arg22_1, __sqlx_arg22_2,)
-                    .execute(&mut **tx)
-                    .await?;
-                }
+            if let Ok(catalog) = &result {
+                save_catalog(tx, &name, catalog).await?;
+                let __sqlx_arg21_0 = name;
+                let __sqlx_arg21_1 = super::now();
+                sqlx::query!(
+                    "UPDATE harness_catalogs SET checked_at = ?2, failed_at = NULL WHERE name = ?1", __sqlx_arg21_0, __sqlx_arg21_1,)
+                .execute(&mut **tx)
+                .await?;
+                tx.after(move || ws.harnesses_changed());
+            } else {
+                let __sqlx_arg22_0 = name;
+                let __sqlx_arg22_1 = "null";
+                let __sqlx_arg22_2 = super::now();
+                sqlx::query!(
+                    "INSERT INTO harness_catalogs (name, data, failed_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(name) DO UPDATE SET failed_at = excluded.failed_at", __sqlx_arg22_0, __sqlx_arg22_1, __sqlx_arg22_2,)
+                .execute(&mut **tx)
+                .await?;
             }
             Ok(result)
         }).await?.map(drop).map_err(Error::from)

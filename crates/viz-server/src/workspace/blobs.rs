@@ -435,7 +435,9 @@ pub(super) async fn record_blob(
     mime: &str,
     created_at: i64,
 ) -> Result<(), Error> {
-    let size = i64::try_from(size).map_err(|_| too_large())?;
+    let Ok(size) = i64::try_from(size) else {
+        return Err(too_large());
+    };
     let __sqlx_arg0_0 = id;
     let __sqlx_arg0_1 = size;
     let __sqlx_arg0_2 = mime;
@@ -532,7 +534,9 @@ async fn claim_staged(
         let size = blob_size(db, item.blob.as_str()).await?.ok_or_else(|| {
             Error::invalid(format!("attachment blob {} is not stored", item.blob))
         })?;
-        let size = usize::try_from(size).map_err(|_| too_large())?;
+        let Ok(size) = usize::try_from(size) else {
+            return Err(too_large());
+        };
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
         link_attachment(db, thread, item.blob.as_str(), &item.name, &item.mime).await?;
         attachments.push(PromptAttachment {
@@ -543,7 +547,9 @@ async fn claim_staged(
     }
     for id in stored_ids {
         let info = owned(db, thread, id).await?;
-        let size = usize::try_from(info.size).map_err(|_| too_large())?;
+        let Ok(size) = usize::try_from(info.size) else {
+            return Err(too_large());
+        };
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
         attachments.push(PromptAttachment {
             id: id.clone(),
@@ -583,6 +589,10 @@ pub(super) async fn extract_media_blobs(
     Ok(extracted)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "media extraction walks nested ACP content while preserving order"
+)]
 async fn extract_media(
     workspace: &Workspace,
     media: &mut Media,
@@ -598,7 +608,7 @@ async fn extract_media(
             let Some(data) = obj
                 .get("data")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|text| !text.is_empty())
             else {
                 return Ok(None);
             };
@@ -621,7 +631,7 @@ async fn extract_media(
             let Some(data) = resource
                 .get("blob")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|text| !text.is_empty())
             else {
                 return Ok(None);
             };
@@ -716,7 +726,9 @@ pub(super) async fn share_attachments(
     let mut attachments = Vec::with_capacity(ids.len());
     for id in ids {
         let info = owned(db, parent, id).await?;
-        let size = usize::try_from(info.size).map_err(|_| too_large())?;
+        let Ok(size) = usize::try_from(info.size) else {
+            return Err(too_large());
+        };
         remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
         link_attachment(
             db,

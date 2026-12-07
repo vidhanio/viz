@@ -67,6 +67,10 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructing the server wires its independent owners once"
+    )]
     pub(crate) fn new(
         config: &Config,
         host: Option<String>,

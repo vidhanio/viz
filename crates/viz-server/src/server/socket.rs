@@ -98,7 +98,8 @@ impl Wire {
 
     /// Reserves reply capacity before a call is accepted.
     fn reserve_reply(&self) -> Result<mpsc::OwnedPermit<String>> {
-        self.replies.clone().try_reserve_owned().map_err(|_error| {
+        self.replies.clone().try_reserve_owned().map_err(|error| {
+            tracing::debug!(%error, "the connection's reply queue closed");
             self.closed.cancel();
             SessionError::Closed
         })
@@ -251,6 +252,10 @@ impl SessionState {
         clippy::significant_drop_tightening,
         reason = "the bulk permit is moved into the spawned PendingCall"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "connection admission, bulk permits, and revision publication are one ordering"
+    )]
     async fn dispatch(
         &mut self,
         line: &str,
@@ -288,7 +293,7 @@ impl SessionState {
             }
             Some(Route::Service(call)) => {
                 let bulk = if is_bulk(request.method_name()) {
-                    if let Ok(permit) = server.bulk.clone().try_acquire_owned() {
+                    if let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() {
                         Some(permit)
                     } else {
                         send_response(
@@ -841,13 +846,9 @@ impl Subscriptions {
         })
     }
 
-    pub(crate) fn unwatch(
-        &mut self,
-        _: &CallCtx,
-        Unwatch { thread }: Unwatch,
-    ) -> Result<Empty, Error> {
+    pub(crate) fn unwatch(&mut self, _: &CallCtx, Unwatch { thread }: Unwatch) -> Empty {
         self.watches.remove(&thread);
-        Ok(Empty {})
+        Empty {}
     }
 
     pub(crate) async fn watch_workspace(
@@ -968,15 +969,11 @@ impl CheckoutWatches {
 }
 
 impl CheckoutWatches {
-    pub(crate) fn unwatch_git(
-        &mut self,
-        _: &CallCtx,
-        UnwatchGit { thread }: UnwatchGit,
-    ) -> Result<Empty, Error> {
+    pub(crate) fn unwatch_git(&mut self, _: &CallCtx, UnwatchGit { thread }: UnwatchGit) -> Empty {
         if let Some(handle) = self.watches.remove(&thread) {
             handle.abort();
         }
-        Ok(Empty {})
+        Empty {}
     }
 }
 

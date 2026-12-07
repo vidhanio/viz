@@ -5,6 +5,10 @@
     clippy::redundant_pub_crate,
     reason = "modules use pub(crate) explicitly for APIs shared across the crate"
 )]
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "each collapsed feature module adds the Workspace methods that serve its rows"
+)]
 
 mod acp;
 mod config;
@@ -60,7 +64,7 @@ pub(crate) enum Failure {
     Serve(#[source] std::io::Error),
     #[error("connecting to server socket {path}")]
     Connect {
-        path: std::path::PathBuf,
+        path: PathBuf,
         #[source]
         source: std::io::Error,
     },
@@ -146,8 +150,10 @@ async fn run(
     stop.cancel();
     signals.abort();
     delegations.shutdown();
-    if let Some(supervisor) = supervisor {
-        let _ = supervisor.await;
+    if let Some(supervisor) = supervisor
+        && let Err(error) = supervisor.await
+    {
+        tracing::debug!(%error, "delegation supervisor did not stop cleanly");
     }
     if let Some(peer_links) = peer_links {
         peer_links.wait().await;

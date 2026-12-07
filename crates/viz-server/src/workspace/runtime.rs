@@ -15,7 +15,6 @@ use super::{
     supervisor::{ThreadInbox, Turn},
     threads,
     threads::{Handoff, StoredThread},
-    transcript,
     transcript::{PreparedEntry, Publisher},
 };
 use crate::{
@@ -50,7 +49,7 @@ impl Workspace {
         let begun = self
             .db
             .write(async move |tx| {
-                if !super::threads::thread_exists(tx, thread).await?
+                if !threads::thread_exists(tx, thread).await?
                     || super::git::thread_checkout_removing(tx, thread).await?
                 {
                     return Ok(None);
@@ -100,6 +99,10 @@ impl Workspace {
     /// the transaction, the final entries and end entry are staged; nothing
     /// they contain is durable until it commits. A prompt failure is settled
     /// here too; only staging or transaction errors are left to `abandon`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "turn finish orders usage, entry, settlement, and wakeups"
+    )]
     pub(super) async fn finish(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -190,10 +193,10 @@ impl Workspace {
                 };
                 tx.after_views(move |views| {
                     views.live(thread, None);
+                    if current && relist {
+                        ws.relist(thread);
+                    }
                     if current {
-                        if relist {
-                            ws.relist(thread);
-                        }
                         ws.settled(thread);
                     }
                     for waiter in waiters {
@@ -315,6 +318,10 @@ impl Workspace {
     /// Commits a turn's new transcript entries and session state, and shows
     /// its live tail to watchers. Output from a run the worker has moved past
     /// is dropped.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the turn publication carries its independent protocol fields"
+    )]
     async fn publish(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -366,13 +373,14 @@ impl Workspace {
 /// and certainty. A local failure may still have let the harness run the
 /// prompt; it has no provider classification of its own.
 fn run_error(error: &Error) -> RunError {
-    let failure = match error {
-        Error::Harness(error) => viz_acp::run_failure(error),
-        _ => viz_protocol::RunFailure {
+    let failure = if let Error::Harness(harness) = error {
+        viz_acp::run_failure(harness)
+    } else {
+        viz_protocol::RunFailure {
             reason: viz_protocol::RunFailureReason::HarnessLost,
             certainty: viz_protocol::RunFailureCertainty::PossiblyExecuted,
             retry_at: None,
-        },
+        }
     };
     RunError {
         message: viz_rpc::report(error),
@@ -391,7 +399,9 @@ fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, Error> {
         stop: match stop_reason {
             StopReason::Cancelled => Stop::Cancelled,
             StopReason::Refusal => Stop::Refused,
-            _ => Stop::Finished,
+            StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests | _ => {
+                Stop::Finished
+            }
         },
         reason: Some(stop_reason_name(stop_reason)),
         usage,
@@ -438,7 +448,7 @@ mod tests {
         workspace::{
             ids::StoredId,
             runs::{Stop, TurnEnd},
-            threads,
+            threads, transcript,
         },
     };
 

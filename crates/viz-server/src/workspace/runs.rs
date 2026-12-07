@@ -197,11 +197,7 @@ pub(super) async fn read_status(
         .await?;
         status.as_deref().map(decode_status).transpose()?
     };
-    Ok(crate::workspace::threads::status(
-        working,
-        setup_failed,
-        last,
-    ))
+    Ok(threads::status(working, setup_failed, last))
 }
 
 /// Whether a run is queued or running.
@@ -643,6 +639,10 @@ pub(super) async fn begin_unprompted(
 /// Records a run that already finished elsewhere, such as a turn imported
 /// from a harness's saved history, through the same settlement as a live run.
 /// It counts as seen: nobody was waiting for it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the finished run prompt, entry, settlement, and staging are one insert"
+)]
 pub(super) async fn record_finished(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -852,6 +852,10 @@ async fn committed_stop(
 /// entries still commit as evidence. If this transaction commits first, the
 /// response decides the outcome, and a later stop finds no running row and
 /// changes nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "settlement chooses between stop intent and natural outcome"
+)]
 async fn settle_run(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -881,6 +885,10 @@ pub(super) async fn settle_simple(
     settle_run(db, thread, run, natural, &prepared, watched, None).await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the end transaction writes the run row, entry, and hooks together"
+)]
 async fn settle(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -924,7 +932,7 @@ async fn settle(
     )
     .execute(&mut *db)
     .await?;
-    requests::withdraw_pending(db, Some(run), crate::workspace::requests::on_settle(ended)).await?;
+    requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
     threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
 }
 
@@ -935,10 +943,9 @@ pub(super) async fn mark_unsettled(
     run: RunId,
     message: &str,
 ) -> Result<(), Error> {
-    let settlement = match committed_stop(db, run, None).await? {
-        Some(settlement) => settlement,
-        None => Settlement::unrecorded(message.to_owned()),
-    };
+    let settlement = committed_stop(db, run, None)
+        .await?
+        .unwrap_or_else(|| Settlement::unrecorded(message.to_owned()));
     release_without_entry(db, run, settlement).await
 }
 
@@ -975,8 +982,7 @@ async fn release_without_entry(
     .await?
     .rows_affected();
     if changed != 0 {
-        requests::withdraw_pending(db, Some(run), crate::workspace::requests::on_settle(ended))
-            .await?;
+        requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
     }
     Ok(())
 }

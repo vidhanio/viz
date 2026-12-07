@@ -91,6 +91,10 @@ fn head_event(event: &Event) -> bool {
 impl Workspace {
     /// Watches HEAD's parent because Git replaces HEAD with a rename.
     /// Project bindings and linked worktrees share watches on the same path.
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "the branch watcher diffs desired and registered paths after each database read"
+    )]
     pub(super) async fn watch_branches(self: Arc<Self>) {
         let dirty = Arc::new(Notify::new());
         let event = Arc::clone(&dirty);
@@ -238,8 +242,18 @@ impl Workspace {
 
     /// Startup resolves every intent before queued turns can be claimed. An
     /// unarmed intent never authorized removal of a marked checkout.
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "recovery distinguishes legacy tokens, in-use paths, and removal failures"
+    )]
     pub(super) async fn recover_worktree_removals(&self) -> Result<(), Error> {
-        let intents: Vec<(String, Option<String>, bool)> = self
+        struct Removal {
+            path: String,
+            token: Option<String>,
+            force: bool,
+        }
+
+        let intents: Vec<Removal> = self
             .db
             .read(async |db| {
                 let rows = sqlx::query!("SELECT path, token, force FROM worktree_removals",)
@@ -247,11 +261,15 @@ impl Workspace {
                     .await?;
                 Ok(rows
                     .into_iter()
-                    .map(|row| (row.path, row.token, row.force != 0))
+                    .map(|row| Removal {
+                        path: row.path,
+                        token: row.token,
+                        force: row.force != 0,
+                    })
                     .collect())
             })
             .await?;
-        for (path, token, force) in intents {
+        for Removal { path, token, force } in intents {
             if let Some(token) = token {
                 // Legacy release rows could coexist with a thread bound to
                 // that path after a failed removal. Clear those intents.
@@ -528,6 +546,11 @@ pub(super) async fn existing(source: &Path, path: &str) -> Result<Placement, Err
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "worktree creation validates placement, branch, and checkout in one sequence"
+)]
 pub(super) async fn create(
     root: &Path,
     source: &Path,
@@ -755,7 +778,7 @@ fn prefix<'a>(repo: &Repository, path: &'a Path) -> Result<&'a Path, Error> {
         .as_deref()
         .ok_or(viz_git::Error::Bare)?;
     path.strip_prefix(root)
-        .map_err(|_| Error::invalid("directory is outside the checkout"))
+        .map_err(|error| Error::invalid(format!("directory is outside the checkout: {error}")))
 }
 
 impl Workspace {
@@ -848,8 +871,7 @@ impl Workspace {
             let root = match resolved.entry(cwd) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let repo =
-                        viz_git::Repository::discover(Path::new(entry.key()), &self.closing).await;
+                    let repo = Repository::discover(Path::new(entry.key()), &self.closing).await;
                     let checkout = repo.ok().and_then(|repo| {
                         repo.identity()
                             .checkout
@@ -1019,7 +1041,10 @@ impl Workspace {
                 Ok(())
             })
             .await?;
-        result.await.map_err(|_| supervisor_closed())?
+        result.await.map_err(|error| {
+            tracing::debug!(%error, "the thread supervisor stopped before rebinding");
+            supervisor_closed()
+        })?
     }
 
     /// Only the session owner may change the binding while the thread is idle.

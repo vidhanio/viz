@@ -237,6 +237,11 @@ impl RegularFile {
 
     /// Reads a 1-based line window, bounding both skipped and returned bytes
     /// and stopping the scan at the end of the requested window or at EOF.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::excessive_nesting,
+        reason = "line scanning tracks byte budget, UTF-8, and line count together"
+    )]
     pub(crate) fn read_line_window(
         self,
         window: LineWindowSpec,
@@ -396,7 +401,7 @@ fn read_line_bounded(
         }
         let budget = max_bytes - total;
         let slice = &available[..available.len().min(budget)];
-        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+        if let Some(pos) = slice.iter().position(|&byte| byte == b'\n') {
             let take = pos + 1;
             out.extend_from_slice(&slice[..take]);
             reader.consume(take);
@@ -618,6 +623,10 @@ mod tests {
 }
 
 impl Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the folder listing walks roots, entries, issues, and completion in one response"
+    )]
     pub(crate) async fn browse_folders(&self, args: BrowseFolders) -> Result<FolderEntries, Error> {
         let projects: HashSet<_> = self
             .db
@@ -651,7 +660,7 @@ impl Workspace {
         let canonical = tokio::fs::canonicalize(&directory)
             .await
             .unwrap_or(directory);
-        let path = super::projects::path_text(&canonical)?.to_owned();
+        let path = projects::path_text(&canonical)?.to_owned();
         let mut response = FolderEntries {
             project: projects.contains(&path),
             path,
@@ -696,7 +705,7 @@ impl Workspace {
                 _ => continue,
             };
             let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
-            let text = super::projects::path_text(&path)?.to_owned();
+            let text = projects::path_text(&path)?.to_owned();
             response.entries.push(FolderEntry {
                 project: projects.contains(&text),
                 git: error.is_none() && self.is_git(&path).await,
@@ -707,7 +716,7 @@ impl Workspace {
         }
         response
             .entries
-            .sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            .sort_unstable_by(|left, right| left.name.cmp(&right.name));
         if filter.is_some() {
             response.completion = common_completion(&canonical, prefix, &response.entries);
         }
@@ -734,6 +743,10 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "io::ErrorKind is non-exhaustive and every other kind is reported as unavailable"
+)]
 fn issue(error: &io::Error) -> FolderIssue {
     match error.kind() {
         io::ErrorKind::PermissionDenied => FolderIssue::PermissionDenied,
@@ -752,7 +765,7 @@ fn common_completion(directory: &Path, typed: &str, entries: &[FolderEntry]) -> 
     let count = first
         .chars()
         .zip(last.chars())
-        .take_while(|(a, b)| a == b)
+        .take_while(|(left, right)| left == right)
         .count();
     let prefix: String = first.chars().take(count).collect();
     (prefix.len() > typed.len())
@@ -799,16 +812,8 @@ impl Workspace {
             return Ok(None);
         }
         let clamped = clamp_px(max_px);
-        let (source_blob, source_file, revision) = source_key(&source)?;
-        if let Some((preview, preview_mime)) = self
-            .stored_preview(
-                source_blob.as_deref(),
-                source_file.as_deref(),
-                revision,
-                clamped,
-            )
-            .await?
-        {
+        let key = source_key(&source)?;
+        if let Some((preview, preview_mime)) = self.stored_preview(&key, clamped).await? {
             let (bytes, total) = preview.range(0, limit).await?;
             return Ok(Some((bytes, total, preview_mime)));
         }
@@ -825,28 +830,19 @@ impl Workspace {
         let Some(rendered) = render(mime, raw, clamped).await? else {
             return Ok(None);
         };
-        let (preview, preview_mime) = self
-            .persist(
-                source_blob.as_deref(),
-                source_file.as_deref(),
-                revision,
-                clamped,
-                rendered,
-            )
-            .await?;
+        let (preview, preview_mime) = self.persist(&key, clamped, rendered).await?;
         let (bytes, total) = preview.range(0, limit).await?;
         Ok(Some((bytes, total, preview_mime)))
     }
 
     async fn stored_preview(
         &self,
-        source_blob: Option<&str>,
-        source_file: Option<&str>,
-        revision: i64,
+        key: &PreviewKey,
         max_px: u32,
     ) -> Result<Option<(BlobFile, String)>, Error> {
-        let source_blob = source_blob.map(str::to_owned);
-        let source_file = source_file.map(str::to_owned);
+        let source_blob = key.blob.clone();
+        let source_file = key.file.clone();
+        let revision = key.revision;
         let blobs = self.blobs.clone();
         self.db
             .read(async move |db| {
@@ -921,9 +917,7 @@ impl Workspace {
 
     async fn persist(
         &self,
-        source_blob: Option<&str>,
-        source_file: Option<&str>,
-        revision: i64,
+        key: &PreviewKey,
         max_px: u32,
         rendered: RenderedPreview,
     ) -> Result<(BlobFile, String), Error> {
@@ -932,8 +926,9 @@ impl Workspace {
         let now = super::now();
         let kind = preview_mime;
         let file = self.blobs.open_blob(&staged.id).await?;
-        let insert_blob = source_blob.map(str::to_owned);
-        let insert_file = source_file.map(str::to_owned);
+        let insert_blob = key.blob.clone();
+        let insert_file = key.file.clone();
+        let revision = key.revision;
         let mime = self
             .db
             .write(async move |tx| {
@@ -976,18 +971,28 @@ impl Source<'_> {
 }
 
 /// The SQLite key identifying a preview source.
-fn source_key(source: &Source<'_>) -> Result<(Option<String>, Option<String>, i64), Error> {
+struct PreviewKey {
+    blob: Option<String>,
+    file: Option<String>,
+    revision: i64,
+}
+
+fn source_key(source: &Source<'_>) -> Result<PreviewKey, Error> {
     match source {
-        Source::Blob { id, .. } => Ok((Some((*id).to_owned()), None, 0)),
-        Source::File { path, revision, .. } => Ok((
-            None,
-            Some(
+        Source::Blob { id, .. } => Ok(PreviewKey {
+            blob: Some((*id).to_owned()),
+            file: None,
+            revision: 0,
+        }),
+        Source::File { path, revision, .. } => Ok(PreviewKey {
+            blob: None,
+            file: Some(
                 path.to_str()
                     .ok_or_else(|| Error::invalid("preview path is not UTF-8"))?
                     .to_owned(),
             ),
-            revision.cast_signed(),
-        )),
+            revision: revision.cast_signed(),
+        }),
     }
 }
 
@@ -1012,77 +1017,12 @@ pub(super) fn verify_revision(actual: u64, expected: u64) -> Result<(), FileErro
     if actual == expected {
         return Ok(());
     }
-    Err(std::io::Error::other("file changed before its preview was rendered").into())
-}
-
-#[cfg(test)]
-mod preview_tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-    use crate::{config::Config, workspace::blobs::blob_path};
-
-    #[tokio::test]
-    async fn stored_preview_survives_source_removal() {
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let config = Config {
-            environment: "test".to_owned(),
-            cwd: dir.path().join("cwd"),
-            state_dir: dir.path().join("state"),
-            socket: dir.path().join("viz.sock"),
-            default_harness: None,
-            harnesses: BTreeMap::new(),
-            environments: BTreeMap::new(),
-            quota_groups: BTreeMap::new(),
-        };
-        std::fs::create_dir_all(&config.cwd).expect("working directory");
-        let (ws, _inbox) = Workspace::open(&config).await.expect("workspace");
-        let original = image::RgbImage::from_fn(1600, 1200, |x, y| {
-            let noise = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
-            image::Rgb(noise.to_le_bytes()[..3].try_into().expect("three bytes"))
-        });
-        let mut png = Vec::new();
-        original
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .expect("encode png");
-        let blob = ws.blobs.put(png).await.expect("source blob");
-        let (id, size) = (blob.id.clone(), blob.size);
-        ws.db
-            .write(async move |tx| {
-                blob.adopt(tx, "image/png").await?;
-                Ok(())
-            })
-            .await
-            .expect("source row");
-        let source = || Source::Blob {
-            id: &id,
-            size,
-            mime: "image/png",
-        };
-        let first = ws
-            .preview(source(), 512, 256 * 1024)
-            .await
-            .expect("first preview")
-            .expect("oversized image renders");
-        assert!(first.1 < size, "preview should be smaller than its source");
-
-        std::fs::rename(
-            blob_path(ws.blobs.root(), &id).expect("source path"),
-            dir.path().join("moved-source"),
-        )
-        .expect("move source away");
-        let second = ws
-            .preview(source(), 512, 256 * 1024)
-            .await
-            .expect("cached preview")
-            .expect("preview stays available");
-        assert_eq!(first, second);
-    }
+    Err(io::Error::other("file changed before its preview was rendered").into())
 }
 
 /// Header bytes read when probing image dimensions before deciding whether to
 /// decode.
-pub(crate) const HEADER_PROBE_BYTES: usize = 64 * viz_protocol::limits::KIB;
+pub(crate) const HEADER_PROBE_BYTES: usize = 64 * limits::KIB;
 
 const MAX_DECODE_DIM: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
@@ -1101,10 +1041,10 @@ pub(crate) struct RenderedPreview {
 /// Clamps a requested thumbnail dimension to the server-supported range.
 #[must_use]
 pub(crate) const fn clamp_px(max_px: u32) -> u32 {
-    if max_px < viz_protocol::limits::MIN_PREVIEW_PX {
-        viz_protocol::limits::MIN_PREVIEW_PX
-    } else if max_px > viz_protocol::limits::MAX_PREVIEW_PX {
-        viz_protocol::limits::MAX_PREVIEW_PX
+    if max_px < limits::MIN_PREVIEW_PX {
+        limits::MIN_PREVIEW_PX
+    } else if max_px > limits::MAX_PREVIEW_PX {
+        limits::MAX_PREVIEW_PX
     } else {
         max_px
     }
@@ -1204,18 +1144,20 @@ fn decode_limits() -> Limits {
 }
 
 impl Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "preview dispatch handles text, image, and binary in one bounded response"
+    )]
     pub(crate) async fn read_file_preview(&self, args: ReadFile) -> Result<FileContent, Error> {
         let resolved = self.resolve_file_path(args.root, &args.path).await?;
         let spec = args.window.map_or(
             LineWindowSpec {
                 start: 1,
-                count: viz_protocol::limits::DEFAULT_FILE_WINDOW_LINES,
+                count: limits::DEFAULT_FILE_WINDOW_LINES,
             },
             |window| LineWindowSpec {
                 start: window.start.max(1),
-                count: window
-                    .count
-                    .clamp(1, viz_protocol::limits::MAX_FILE_WINDOW_LINES),
+                count: window.count.clamp(1, limits::MAX_FILE_WINDOW_LINES),
             },
         );
         tokio::task::spawn_blocking(move || {
@@ -1230,7 +1172,7 @@ impl Workspace {
                     .read_range(0, 4096)
                     .map_err(Error::file("inspect the image"))?;
                 let mime = sniff_mime(&resolved, &header);
-                let body = if total > viz_protocol::limits::PREVIEW_IMAGE_BYTES as u64 {
+                let body = if total > limits::PREVIEW_IMAGE_BYTES as u64 {
                     FileBody::Binary { too_large: true }
                 } else {
                     FileBody::Image
@@ -1242,7 +1184,7 @@ impl Workspace {
                     body,
                 });
             }
-            match file.read_line_window(spec, viz_protocol::limits::PREVIEW_TEXT_BYTES) {
+            match file.read_line_window(spec, limits::PREVIEW_TEXT_BYTES) {
                 Ok(window) => {
                     let mime = if guessed == "application/octet-stream" {
                         "text/plain"
@@ -1274,5 +1216,70 @@ impl Workspace {
         })
         .await
         .map_err(Error::worker("file preview"))?
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::{config::Config, workspace::blobs::blob_path};
+
+    #[tokio::test]
+    async fn stored_preview_survives_source_removal() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let config = Config {
+            environment: "test".to_owned(),
+            cwd: dir.path().join("cwd"),
+            state_dir: dir.path().join("state"),
+            socket: dir.path().join("viz.sock"),
+            default_harness: None,
+            harnesses: BTreeMap::new(),
+            environments: BTreeMap::new(),
+            quota_groups: BTreeMap::new(),
+        };
+        fs::create_dir_all(&config.cwd).expect("working directory");
+        let (ws, _inbox) = Workspace::open(&config).await.expect("workspace");
+        let original = image::RgbImage::from_fn(1600, 1200, |x, y| {
+            let noise = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503);
+            image::Rgb(noise.to_le_bytes()[..3].try_into().expect("three bytes"))
+        });
+        let mut png = Vec::new();
+        original
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+        let blob = ws.blobs.put(png).await.expect("source blob");
+        let (id, size) = (blob.id.clone(), blob.size);
+        ws.db
+            .write(async move |tx| {
+                blob.adopt(tx, "image/png").await?;
+                Ok(())
+            })
+            .await
+            .expect("source row");
+        let source = || Source::Blob {
+            id: &id,
+            size,
+            mime: "image/png",
+        };
+        let first = ws
+            .preview(source(), 512, 256 * 1024)
+            .await
+            .expect("first preview")
+            .expect("oversized image renders");
+        assert!(first.1 < size, "preview should be smaller than its source");
+
+        fs::rename(
+            blob_path(ws.blobs.root(), &id).expect("source path"),
+            dir.path().join("moved-source"),
+        )
+        .expect("move source away");
+        let second = ws
+            .preview(source(), 512, 256 * 1024)
+            .await
+            .expect("cached preview")
+            .expect("preview stays available");
+        assert_eq!(first, second);
     }
 }

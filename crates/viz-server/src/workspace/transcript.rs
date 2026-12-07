@@ -103,6 +103,10 @@ pub(in crate::workspace) async fn append_entry(
     Ok(id)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the entry row carries its prepared payload, kind, and session key"
+)]
 async fn insert(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -117,7 +121,13 @@ async fn insert(
             body: Body::Tool(call),
             ..
         }) => Some(call.id.as_str()),
-        _ => None,
+        NewEntry::Transcript(_)
+        | NewEntry::Prompt { .. }
+        | NewEntry::ToolUpdate { .. }
+        | NewEntry::Run(_)
+        | NewEntry::Continued
+        | NewEntry::Resumed
+        | NewEntry::TaskResult { .. } => None,
     };
     let __sqlx_arg111_0 = id.stored();
     let __sqlx_arg111_1 = thread.stored();
@@ -210,12 +220,19 @@ pub(super) async fn entry_payload(
 /// [`Publication::publish`].
 pub(in crate::workspace) struct Publication {
     entry: Option<PublicationEntry>,
-    revision: Option<(EntryId, PreparedEntry, Option<String>)>,
+    revision: Option<Revision>,
 }
 
 struct PublicationEntry {
     data: NewEntry,
     prepared: PreparedEntry,
+}
+
+/// A stored tool entry replaced at its original position.
+struct Revision {
+    id: EntryId,
+    prepared: PreparedEntry,
+    title: Option<String>,
 }
 
 /// The tool entry a report revises.
@@ -253,6 +270,10 @@ impl Publisher {
     }
 
     /// Stages one output.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pushing an entry indexes tools and stages its payload"
+    )]
     pub(in crate::workspace) async fn push(
         &mut self,
         workspace: &Workspace,
@@ -308,7 +329,11 @@ impl Publisher {
                     PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone())).await?;
                 self.staged.push(Publication {
                     entry: None,
-                    revision: Some((prior, revised, title)),
+                    revision: Some(Revision {
+                        id: prior,
+                        prepared: revised,
+                        title,
+                    }),
                 });
             }
             None => {
@@ -391,7 +416,13 @@ async fn stored_tool(
         NewEntry::Transcript(entry) if matches!(entry.body, Body::Tool(_)) => {
             Some(Target::Stored(previous, entry))
         }
-        _ => None,
+        NewEntry::Transcript(_)
+        | NewEntry::Prompt { .. }
+        | NewEntry::ToolUpdate { .. }
+        | NewEntry::Run(_)
+        | NewEntry::Continued
+        | NewEntry::Resumed
+        | NewEntry::TaskResult { .. } => None,
     })
 }
 
@@ -402,7 +433,12 @@ impl Publication {
         thread: ThreadId,
         session: &str,
     ) -> Result<(), Error> {
-        if let Some((id, prepared, title)) = &self.revision {
+        if let Some(Revision {
+            id,
+            prepared,
+            title,
+        }) = &self.revision
+        {
             let (blob, bytes) = prepared.record_blob(db).await?;
             let __sqlx_arg114_0 = id.stored();
             let __sqlx_arg114_1 = prepared.data.as_str();
@@ -456,7 +492,10 @@ fn indexed_text(data: &NewEntry) -> Option<&str> {
             Body::Compaction(compaction) => &compaction.summary,
             Body::Plan(_) | Body::Media(_) => return None,
         },
-        _ => return None,
+        NewEntry::ToolUpdate { .. }
+        | NewEntry::Run(_)
+        | NewEntry::Continued
+        | NewEntry::Resumed => return None,
     })
 }
 
@@ -518,6 +557,10 @@ impl SizedRow {
 ///
 /// The comparison and order are a closed pair chosen by the direction; the
 /// projection is the same constant query.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "visibility applies turn boundaries, limit, and budget"
+)]
 async fn visible(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -704,6 +747,10 @@ async fn page_forward(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the window expands forward and backward within the wire budget"
+)]
 async fn page_around(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -810,8 +857,9 @@ pub(crate) async fn search(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let limit =
-        i64::try_from(limit).map_err(|_| Error::invalid("search limit exceeds SQLite range"))?;
+    let Ok(limit) = i64::try_from(limit) else {
+        return Err(Error::invalid("search limit exceeds SQLite range"));
+    };
     let __sqlx_arg118_0 = terms;
     let __sqlx_arg118_1 = limit;
     let rows = sqlx::query!(
@@ -884,7 +932,9 @@ impl io::Write for CountingWriter {
 /// allocating an intermediate `String` or `Vec<u8>`.
 pub(in crate::workspace) fn serialized_len(value: &impl Serialize) -> usize {
     let mut counter = CountingWriter(0);
-    let _ = serde_json::to_writer(&mut counter, value);
+    if let Err(error) = serde_json::to_writer(&mut counter, value) {
+        tracing::debug!(%error, "counting serialized JSON");
+    }
     counter.0
 }
 
@@ -1096,7 +1146,7 @@ pub(in crate::workspace) fn truncate_owned(text: &str, cap: usize) -> String {
 /// Projects an in-progress live turn for streaming watchers in place.
 pub(in crate::workspace) fn live_preview(mut live: LiveTurn) -> LiveTurn {
     for entry in &mut live.entries {
-        let _ = project_transcript(entry, ENTRY_BUDGET);
+        project_transcript(entry, ENTRY_BUDGET);
     }
     // Entries are in start order, and the newest ones are what a live watcher
     // is waiting for, so keep the longest suffix that fits. A dropped prefix
@@ -1203,6 +1253,10 @@ fn media_preview(media: &mut Media, budget: usize) -> bool {
     changed
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "tool preview trims fields in a fixed order to preserve shape"
+)]
 fn tool_preview(tool: &mut ToolCall, budget: usize) -> bool {
     let mut changed = false;
     changed |= truncate_head(&mut tool.id, 256);
@@ -1366,7 +1420,7 @@ fn cap_json_strings(value: &mut Value, limit: usize) -> bool {
             }
             changed
         }
-        _ => false,
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -1697,13 +1751,18 @@ mod tests {
         entry.data = match entry.data {
             EntryData::Transcript(mut segment) => {
                 let Body::Tool(mut tool) = segment.body else {
-                    unreachable!();
+                    panic!("the oversized fixture is a tool entry");
                 };
                 tool.title = "T".repeat(2 * 1024 * 1024);
                 segment.body = Body::Tool(tool);
                 EntryData::Transcript(segment)
             }
-            _ => unreachable!(),
+            EntryData::Prompt { .. }
+            | EntryData::ToolUpdate { .. }
+            | EntryData::Run(_)
+            | EntryData::Continued
+            | EntryData::Resumed
+            | EntryData::TaskResult { .. } => panic!("the oversized fixture is a transcript entry"),
         };
         let size = preview(&mut entry, 4 * 1024 * 1024);
         assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");

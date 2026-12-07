@@ -14,8 +14,10 @@
 //! opens.
 
 use std::{
+    future::Future,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     thread,
     time::Duration,
@@ -40,7 +42,7 @@ type Job = Box<
     dyn for<'a> FnOnce(&'a mut SqliteConnection, &'a Journal, &'a mut Views) -> JobFuture<'a>
         + Send,
 >;
-type JobFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
 enum WriterMessage {
     Job(Job),
@@ -194,16 +196,19 @@ impl Database {
         let job: Job = Box::new(move |connection, journal, views| {
             Box::pin(async move {
                 let outcome = transact(connection, journal, views, write).await;
-                match reply.send(outcome) {
-                    Ok(()) => {}
-                    Err(_) => tracing::debug!("write caller stopped waiting"),
+                if reply.send(outcome).is_err() {
+                    tracing::debug!("write caller stopped waiting");
                 }
             })
         });
-        self.writer
-            .send(WriterMessage::Job(job))
-            .map_err(|_| Error::WriterStopped)?;
-        result.await.map_err(|_| Error::WriterStopped)?
+        if self.writer.send(WriterMessage::Job(job)).is_err() {
+            tracing::debug!("the database writer stopped before accepting a write");
+            return Err(Error::WriterStopped);
+        }
+        result.await.map_err(|error| {
+            tracing::debug!(%error, "the database writer stopped before answering a write");
+            Error::WriterStopped
+        })?
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -219,9 +224,8 @@ impl Database {
         let job: Job = Box::new(move |_connection, _journal, views| {
             Box::pin(async move { views.close_watch(thread) })
         });
-        match self.writer.send(WriterMessage::Job(job)) {
-            Ok(()) => {}
-            Err(_) => tracing::debug!(%thread, "the writer stopped before closing its watch"),
+        if self.writer.send(WriterMessage::Job(job)).is_err() {
+            tracing::debug!(%thread, "the writer stopped before closing its watch");
         }
     }
 
@@ -229,16 +233,19 @@ impl Database {
     /// connection, then closes the reader pool.
     pub(crate) async fn shutdown(&self) {
         let (reply, done) = oneshot::channel();
-        if self.writer.send(WriterMessage::Close(reply)).is_ok() {
-            match done.await {
-                Ok(()) => {}
-                Err(_) => tracing::debug!("writer exited before acknowledging shutdown"),
-            }
+        if self.writer.send(WriterMessage::Close(reply)).is_ok()
+            && let Err(error) = done.await
+        {
+            tracing::debug!(%error, "writer exited before acknowledging shutdown");
         }
         self.readers.close().await;
     }
 }
 
+#[expect(
+    clippy::future_not_send,
+    reason = "the writer's transaction jobs are non-Send and run on its dedicated current-thread runtime"
+)]
 async fn run_writer(
     mut connection: SqliteConnection,
     mut inbox: mpsc::UnboundedReceiver<WriterMessage>,
@@ -251,9 +258,8 @@ async fn run_writer(
             WriterMessage::Job(job) => job(&mut connection, &journal, &mut views).await,
             WriterMessage::Close(reply) => {
                 drop(connection);
-                match reply.send(()) {
-                    Ok(()) => {}
-                    Err(()) => tracing::debug!("shutdown caller stopped waiting"),
+                if reply.send(()).is_err() {
+                    tracing::debug!("shutdown caller stopped waiting");
                 }
                 return;
             }

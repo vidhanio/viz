@@ -233,7 +233,7 @@ pub(crate) fn edit(
         && (prefix.is_empty()
             || !prefix
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/_-".contains(c)))
+                .all(|character| character.is_ascii_alphanumeric() || "/_-".contains(character)))
     {
         return Err(Rejection::BranchPrefix);
     }
@@ -375,40 +375,6 @@ fn truncate(value: &mut String, max: usize) {
     value.truncate(end);
 }
 
-#[cfg(test)]
-mod tests {
-    use viz_protocol::{ProjectId, ProjectSettings};
-
-    use super::*;
-
-    fn project(name: String) -> Project {
-        Project {
-            id: ProjectId::new(),
-            settings: ProjectSettings::default(),
-            name,
-            path: "/work/project".into(),
-            created_at: 1,
-            git: true,
-            branch: Some("main".into()),
-            partial: false,
-        }
-    }
-
-    #[test]
-    fn a_large_project_is_projected_for_the_directory() {
-        let full = project("p".repeat(2 * 1024 * 1024));
-        let projected = preview(full.clone());
-        assert!(projected.partial);
-        assert!(projected.name.len() <= NAME_BYTES);
-        assert!(serialized_len(&projected) <= PROJECT_WIRE_BYTES);
-        assert_eq!(projected.id, full.id);
-        assert_eq!(projected.path, full.path);
-
-        let small = project("Workbench".into());
-        assert_eq!(preview(small.clone()), small);
-    }
-}
-
 impl Workspace {
     pub(crate) async fn create_project(
         &self,
@@ -510,4 +476,38 @@ async fn resolve_directory(project: &str, additional: &str) -> Result<String, Er
     };
     let resolved = directory(&absolute).await?;
     Ok(path_text(&resolved)?.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_protocol::{ProjectId, ProjectSettings};
+
+    use super::*;
+
+    fn project(name: String) -> Project {
+        Project {
+            id: ProjectId::new(),
+            settings: ProjectSettings::default(),
+            name,
+            path: "/work/project".into(),
+            created_at: 1,
+            git: true,
+            branch: Some("main".into()),
+            partial: false,
+        }
+    }
+
+    #[test]
+    fn a_large_project_is_projected_for_the_directory() {
+        let full = project("p".repeat(2 * 1024 * 1024));
+        let projected = preview(full.clone());
+        assert!(projected.partial);
+        assert!(projected.name.len() <= NAME_BYTES);
+        assert!(serialized_len(&projected) <= PROJECT_WIRE_BYTES);
+        assert_eq!(projected.id, full.id);
+        assert_eq!(projected.path, full.path);
+
+        let small = project("Workbench".into());
+        assert_eq!(preview(small.clone()), small);
+    }
 }

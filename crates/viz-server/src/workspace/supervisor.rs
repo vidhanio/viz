@@ -123,7 +123,7 @@ impl ThreadInbox {
                                 && let ThreadMsg::Configure { reply, .. } = &mut message
                                 && let Some(reply) = reply.take()
                             {
-                                let _ = reply.send(Ok(()));
+                                drop(reply.send(Ok(())));
                             }
                             self.deferred.push_back(message);
                         }
@@ -186,7 +186,7 @@ impl ThreadInbox {
 }
 
 pub(super) fn wake(supervisor: &mpsc::UnboundedSender<SupervisorMsg>, thread: ThreadId) {
-    let _ = supervisor.send(SupervisorMsg::Forward(thread, ThreadMsg::Wake));
+    drop(supervisor.send(SupervisorMsg::Forward(thread, ThreadMsg::Wake)));
 }
 
 pub(super) fn supervisor_closed() -> Error {
@@ -203,11 +203,16 @@ impl Workspace {
     }
 
     pub(super) fn post(&self, thread: ThreadId, message: ThreadMsg) {
-        let _ = self
-            .supervisor
-            .send(SupervisorMsg::Forward(thread, message));
+        drop(
+            self.supervisor
+                .send(SupervisorMsg::Forward(thread, message)),
+        );
     }
 
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "the supervisor dispatches loop-owned close messages after mailbox forwarding"
+    )]
     pub(super) async fn supervise(
         workspace: Weak<Self>,
         mut inbox: mpsc::UnboundedReceiver<SupervisorMsg>,
@@ -226,7 +231,9 @@ impl Workspace {
                         None => message,
                     };
                     if let ThreadMsg::Close(reply) = message {
-                        let _ = reply.send(());
+                        if reply.send(()).is_err() {
+                            tracing::debug!("thread close caller stopped waiting");
+                        }
                     } else {
                         let (send, inbox) = mpsc::unbounded_channel();
                         send.send(message).expect("new thread mailbox");
@@ -244,8 +251,10 @@ impl Workspace {
                     } else {
                         ws.spawn_thread(thread, inbox);
                     }
-                    if let Some(reply) = closed {
-                        let _ = reply.send(());
+                    if let Some(reply) = closed
+                        && reply.send(()).is_err()
+                    {
+                        tracing::debug!("thread exit caller stopped waiting");
                     }
                 }
             }
@@ -268,15 +277,16 @@ impl Workspace {
                 lifetime: ws.closing.child_token(),
             };
             let mailbox = ws.thread_task(thread, slot, mailbox).await;
-            let _ =
+            drop(
                 ws.supervisor
-                    .send(SupervisorMsg::Exited(thread, mailbox.inbox, mailbox.closed));
+                    .send(SupervisorMsg::Exited(thread, mailbox.inbox, mailbox.closed)),
+            );
         });
     }
 
     pub(crate) async fn shutdown(&self) {
         self.closing.cancel();
-        let _ = self.supervisor.send(SupervisorMsg::Shutdown);
+        drop(self.supervisor.send(SupervisorMsg::Shutdown));
         self.jobs.close();
         self.harness_processes.shutdown().await;
         self.jobs.wait().await;
@@ -305,7 +315,7 @@ impl Workspace {
                 tx.after(move || {
                     ws.session_changed(thread, relist);
                     let reply = if active {
-                        let _ = reply.send(Ok(()));
+                        drop(reply.send(Ok(())));
                         None
                     } else {
                         Some(reply)
@@ -315,9 +325,17 @@ impl Workspace {
                 Ok(())
             })
             .await?;
-        result.await.map_err(|_| supervisor_closed())?
+        result.await.map_err(|error| {
+            tracing::debug!(%error, "the thread supervisor stopped before acknowledging configuration");
+            supervisor_closed()
+        })?
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::excessive_nesting,
+        reason = "the thread loop owns session, mailbox, and shutdown ordering"
+    )]
     async fn thread_task(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -409,7 +427,7 @@ impl Workspace {
             ThreadMsg::Configure { id, reply } => {
                 let result = self.apply_configuration(thread, mailbox, slot, id).await;
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    drop(reply.send(result));
                 } else if let Err(error) = result {
                     tracing::warn!(%thread, error = %viz_rpc::Report(&error), "applying a deferred configuration");
                 }
@@ -425,7 +443,7 @@ impl Workspace {
                     if changed {
                         slot.close().await;
                     }
-                    let _ = reply.send(result);
+                    drop(reply.send(result));
                     return changed;
                 }
             }
@@ -444,7 +462,7 @@ impl Workspace {
                 self.housekeep_now(&binding, command).await;
             }
             ThreadMsg::Wake | ThreadMsg::Prepare | ThreadMsg::Close(_) => {
-                unreachable!("handled by thread loop")
+                tracing::warn!(%thread, "the session handler received a loop-owned message");
             }
         }
         false
@@ -476,6 +494,11 @@ impl Workspace {
         result
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        clippy::excessive_nesting,
+        reason = "one settlement step commits outcomes and wakes waiters"
+    )]
     async fn step(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -549,14 +572,16 @@ impl Workspace {
                 .await?
         {
             let lifetime = mailbox.lifetime.clone();
-            let _ = mailbox
-                .drive(
-                    self,
-                    thread,
-                    None,
-                    Box::pin(self.session(thread, slot, &lifetime)),
-                )
-                .await;
+            drop(
+                mailbox
+                    .drive(
+                        self,
+                        thread,
+                        None,
+                        Box::pin(self.session(thread, slot, &lifetime)),
+                    )
+                    .await,
+            );
             return Ok(true);
         }
         Ok(false)
