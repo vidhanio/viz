@@ -27,6 +27,11 @@
 //! Rich reports remain on the library boundary until a caller maps them into
 //! its own storage or UI.
 
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "domain-type methods live beside the module that implements each operation"
+)]
+
 mod client;
 mod connection;
 mod error;

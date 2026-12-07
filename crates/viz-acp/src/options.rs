@@ -194,6 +194,15 @@ impl Catalog {
         (next != *previous).then_some(next)
     }
 
+    /// Merges `options` into `catalog`, returning whether it changed.
+    fn merge_options(catalog: &mut Option<Self>, options: &[ConfigOption]) -> bool {
+        let Some(next) = Self::merge(catalog.as_ref(), options, &Desired::new()) else {
+            return false;
+        };
+        *catalog = Some(next);
+        true
+    }
+
     /// Whether the catalog's model option offers `model`.
     #[must_use]
     pub fn offers(&self, model: &str) -> bool {
@@ -606,7 +615,7 @@ pub async fn catalog(
     let mut catalog = stored.cloned();
     let mut changed = false;
     if catalog.is_none() {
-        changed |= probe(harnesses, config, cwd, None, &mut catalog).await?;
+        changed |= harnesses.probe(config, cwd, None, &mut catalog).await?;
     }
     let Some(current) = &catalog else {
         return Ok((Vec::new(), None));
@@ -615,7 +624,10 @@ pub async fn catalog(
     let offered = requested.filter(|requested| current.offers(requested));
     match offered {
         Some(requested) if !current.has_profile(requested) => {
-            match probe(harnesses, config, cwd, Some(requested), &mut catalog).await {
+            match harnesses
+                .probe(config, cwd, Some(requested), &mut catalog)
+                .await
+            {
                 Ok(probed) => changed |= probed,
                 Err(error) if changed => {
                     tracing::warn!(
@@ -647,93 +659,89 @@ pub async fn refresh(
     stored: Option<&Catalog>,
 ) -> Result<Catalog> {
     let mut catalog = stored.cloned();
-    probe(harnesses, config, cwd, None, &mut catalog).await?;
+    harnesses.probe(config, cwd, None, &mut catalog).await?;
     catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))
 }
 
-/// Learns `catalog` from a disposable process. Without a `model`, an agent
-/// with `session/options` reports the defaults without creating a session.
-/// Otherwise, since ACP cannot fetch settings for an inactive model, this asks
-/// a prompt-free session after selecting `model`, then deletes it. Returns
-/// whether `catalog` changed.
-async fn probe(
-    harnesses: &Harnesses,
-    config: &HarnessConfig,
-    cwd: &Path,
-    model: Option<&str>,
-    catalog: &mut Option<Catalog>,
-) -> Result<bool> {
-    let (send, reported) = tokio::sync::watch::channel(None);
-    let sink = UpdateSink::Options(send);
-    Disposable {
-        harnesses,
-        config,
-        cwd,
-        timeout: PROBE_TIMEOUT,
-        updates: sink,
+impl Harnesses {
+    /// Learns `catalog` from a disposable process. Without a `model`, an agent
+    /// with `session/options` reports the defaults without creating a session.
+    /// Otherwise, since ACP cannot fetch settings for an inactive model, this
+    /// asks a prompt-free session after selecting `model`, then deletes it.
+    /// Returns whether `catalog` changed.
+    async fn probe(
+        &self,
+        config: &HarnessConfig,
+        cwd: &Path,
+        model: Option<&str>,
+        catalog: &mut Option<Catalog>,
+    ) -> Result<bool> {
+        let (send, reported) = tokio::sync::watch::channel(None);
+        let sink = UpdateSink::Options(send);
+        Disposable {
+            harnesses: self,
+            config,
+            cwd,
+            timeout: PROBE_TIMEOUT,
+            updates: sink,
+        }
+        .run(async |agent| {
+            if model.is_none()
+                && let Some(options) = agent.session_options(cwd).await?
+            {
+                return Ok(Catalog::merge_options(
+                    catalog,
+                    &with_legacy_modes(
+                        normalize(options.config_options.unwrap_or_default()),
+                        options.modes.as_ref(),
+                    ),
+                ));
+            }
+            let response = agent.new_session(&SessionSetup::new(cwd)).await?;
+            let session = response.session_id.0.to_string();
+            let options = response.config_options.map_or_else(
+                || reported.borrow().clone().map_or_else(Vec::new, normalize),
+                normalize,
+            );
+            let options = with_legacy_modes(options, response.modes.as_ref());
+            let result = agent.select_model(&session, options, model, catalog).await;
+            if agent.capabilities().delete
+                && let Err(error) = agent.delete_session(&session).await
+                && !error.is_method_missing()
+            {
+                tracing::warn!("ACP {} catalog cleanup: {error:#}", agent.label());
+            }
+            result
+        })
+        .await
     }
-    .run(async |agent| {
-        if model.is_none()
-            && let Some(options) = agent.session_options(cwd).await?
-        {
-            return Ok(merge(
-                catalog,
-                &with_legacy_modes(
-                    normalize(options.config_options.unwrap_or_default()),
-                    options.modes.as_ref(),
-                ),
-            ));
-        }
-        let response = agent.new_session(&SessionSetup::new(cwd)).await?;
-        let session = response.session_id.0.to_string();
-        let options = response.config_options.map_or_else(
-            || reported.borrow().clone().map_or_else(Vec::new, normalize),
-            normalize,
-        );
-        let options = with_legacy_modes(options, response.modes.as_ref());
-        let result = select_model(agent, &session, options, model, catalog).await;
-        if agent.capabilities().delete
-            && let Err(error) = agent.delete_session(&session).await
-            && !error.is_method_missing()
-        {
-            tracing::warn!("ACP {} catalog cleanup: {error:#}", agent.label());
-        }
-        result
-    })
-    .await
 }
 
-/// Merges the probe session's `options` into `catalog`, then those after
-/// selecting `model`, if given.
-async fn select_model(
-    agent: &Client,
-    session: &str,
-    options: Vec<ConfigOption>,
-    model: Option<&str>,
-    catalog: &mut Option<Catalog>,
-) -> Result<bool> {
-    let mut changed = merge(catalog, &options);
-    let Some(model) = model else {
-        return Ok(changed);
-    };
-    let wanted = OptionValue::Select(model.to_owned());
-    let setting = model_option(&options);
-    if setting.is_some_and(|setting| setting.value == wanted) {
-        return Ok(changed);
+impl Client {
+    /// Merges the probe session's `options` into `catalog`, then those after
+    /// selecting `model`, if given.
+    async fn select_model(
+        &self,
+        session: &str,
+        options: Vec<ConfigOption>,
+        model: Option<&str>,
+        catalog: &mut Option<Catalog>,
+    ) -> Result<bool> {
+        let mut changed = Catalog::merge_options(catalog, &options);
+        let Some(model) = model else {
+            return Ok(changed);
+        };
+        let wanted = OptionValue::Select(model.to_owned());
+        let setting = model_option(&options);
+        if setting.is_some_and(|setting| setting.value == wanted) {
+            return Ok(changed);
+        }
+        let id = setting
+            .filter(|setting| setting.accepts(&wanted))
+            .map(|setting| setting.id.clone())
+            .ok_or_else(|| Error::Unavailable("model".to_owned()))?;
+        let selected = self.set_option(session, &id, &wanted).await?;
+        changed |= Catalog::merge_options(catalog, &normalize(selected.config_options));
+        Ok(changed)
     }
-    let id = setting
-        .filter(|setting| setting.accepts(&wanted))
-        .map(|setting| setting.id.clone())
-        .ok_or_else(|| Error::Unavailable("model".to_owned()))?;
-    let selected = agent.set_option(session, &id, &wanted).await?;
-    changed |= merge(catalog, &normalize(selected.config_options));
-    Ok(changed)
-}
-
-fn merge(catalog: &mut Option<Catalog>, options: &[ConfigOption]) -> bool {
-    let Some(next) = Catalog::merge(catalog.as_ref(), options, &Desired::new()) else {
-        return false;
-    };
-    *catalog = Some(next);
-    true
 }
