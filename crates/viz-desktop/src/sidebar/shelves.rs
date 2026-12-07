@@ -80,6 +80,10 @@ pub(super) fn primary_shelves(
 }
 
 /// Bottom-anchored Settled drawer always visible above the sidebar footer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the settled drawer composes its summary, rows, and expand control"
+)]
 pub(super) fn settled_drawer(
     desktop: &Desktop,
     outline: &SidebarOutline,

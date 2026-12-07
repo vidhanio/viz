@@ -244,10 +244,8 @@ impl Desktop {
     /// Records an outstanding history read and retains every revision the
     /// thread watch delivers until that page is installed.
     fn begin_history_request(&mut self, thread: ThreadId, request: HistoryRequest) {
-        self.model
-            .cache
-            .open_thread_mut(thread)
-            .pending_history = Some(PendingHistory::new(request));
+        self.model.cache.open_thread_mut(thread).pending_history =
+            Some(PendingHistory::new(request));
     }
 
     /// Drops the outstanding request.
@@ -695,6 +693,10 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one URI dispatch keeps entity navigation targets and focus changes ordered"
+    )]
     fn open_viz_uri(&mut self, uri: VizUri, tx: &mut Tx) {
         match uri {
             VizUri::Thread {
@@ -1040,7 +1042,7 @@ impl Desktop {
                     total_lines: total_lines.map(|total| total as usize),
                     size: file.size,
                 };
-                self.show_preview_text(request, window, tx);
+                self.show_preview_text(request, &window, tx);
             }
             FileBody::Image => {
                 if let Some(bytes) = image {
@@ -1062,7 +1064,7 @@ impl Desktop {
     /// Installs one window of a text file preview, scrolling to the requested
     /// line on first load. A window past the end of a file that shrank is
     /// re-read near its new end.
-    fn show_preview_text(&mut self, request: Ticket, window: PreviewText, tx: &mut Tx) {
+    fn show_preview_text(&mut self, request: Ticket, window: &PreviewText, tx: &mut Tx) {
         let Some(preview) = self.widgets.file_preview.as_mut() else {
             return;
         };
@@ -1127,7 +1129,7 @@ impl Desktop {
                 .map_err(|error| viz_client::report(&error))
             },
             move |desktop, _tx, result| {
-                desktop.apply_attachment_loaded(on_done_fetch, read, result)
+                desktop.apply_attachment_loaded(on_done_fetch, read, result);
             },
         );
         if !sent {
@@ -1303,10 +1305,12 @@ fn entry_preview_text(entry: &EntryData) -> Option<String> {
                 });
             }
             viz_client::protocol::Body::Compaction(notice) => return Some(notice.summary.clone()),
-            _ => return None,
+            viz_client::protocol::Body::Text(_)
+            | viz_client::protocol::Body::Thought(_)
+            | viz_client::protocol::Body::Media(_) => return None,
         },
         EntryData::ToolUpdate { record, .. } => record,
-        _ => return None,
+        EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => return None,
     };
     tool.full_output_text().or_else(|| {
         let mut output = String::new();

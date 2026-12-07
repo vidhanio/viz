@@ -689,6 +689,10 @@ impl<'a> RowBuilder<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one segment fold keeps coalescing and live-row replacement rules together"
+    )]
     fn push_segment(
         &mut self,
         turn: &ProjectedTurn,
@@ -1031,6 +1035,10 @@ fn visible_images(desktop: &mut Desktop, range: Range<usize>) -> Vec<String> {
 
 /// The scrolling timeline with a floating jump-to-latest pill and
 /// empty, loading, or offline content when applicable.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the timeline composes its rows, virtualization, and overlays as one tree"
+)]
 pub fn timeline(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
     let thread = model.transcript();
@@ -1118,13 +1126,7 @@ fn detached_bottom(desktop: &mut Desktop, at_bottom: bool) -> bool {
     let Some(thread) = desktop.model.selection.selected() else {
         return false;
     };
-    let Some(window) = desktop
-        .model
-        .cache
-        .open_thread_mut(thread)
-        .history
-        .as_mut()
-    else {
+    let Some(window) = desktop.model.cache.open_thread_mut(thread).history.as_mut() else {
         return false;
     };
     let prior = window.at_bottom.replace(at_bottom);

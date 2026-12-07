@@ -236,6 +236,10 @@ impl Desktop {
         self.finish_mutation(Some(tx), false);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive picker-key dispatch keeps columns and submenus in sync"
+    )]
     pub fn model_picker_key(&mut self, key: PickerKey, tx: &mut Tx) {
         let Some(nav) = picker_nav(&self.model) else {
             return;
@@ -381,6 +385,10 @@ impl Desktop {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one model choice applies effort and closes the picker as a single transition"
+    )]
     fn choose_model(&mut self, row: &ModelRef, effort: Option<OptionChange>, tx: &mut Tx) -> bool {
         let Some(scope) = picker_scope(&self.model) else {
             return false;
@@ -621,7 +629,11 @@ impl Desktop {
             PickerKey::Enter | PickerKey::Space | PickerKey::Right { .. } => {
                 self.model_options_activate(nav, key, tx);
             }
-            _ => {}
+            PickerKey::Up
+            | PickerKey::Down
+            | PickerKey::Tab { .. }
+            | PickerKey::Escape
+            | PickerKey::Digit(_) => {}
         }
     }
 
@@ -672,7 +684,10 @@ impl Desktop {
                     self.apply_model_option(option, value, tx);
                 }
             }
-            _ => {}
+            PickerKey::Right { .. }
+            | PickerKey::Tab { .. }
+            | PickerKey::Digit(_)
+            | PickerKey::Char(_) => {}
         }
     }
 }

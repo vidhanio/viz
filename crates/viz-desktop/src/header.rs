@@ -22,6 +22,10 @@ pub const CHAT_HEADER_HEIGHT: f32 = 44.0;
 
 /// The toolbar. Its title is keyed per thread inside its own clip, so it
 /// moves with the transcript when the thread changes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the window toolbar composes its title, pane controls, and overlays in one bar"
+)]
 pub fn toolbar(desktop: &Desktop, theme: &'static Theme, overlays: &mut Vec<El>) -> Toolbar {
     let model = &desktop.model;
     let switch = motion_switch(model.selection.switch);

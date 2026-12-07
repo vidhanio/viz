@@ -11,6 +11,10 @@ use crate::{
 };
 
 /// Compact `24pt` work-log row for a `viz agent` call.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one subagent row composes its link, status, and nested interaction detail"
+)]
 pub fn subagent_interaction_row(
     desktop: &Desktop,
     tool: &ToolRow,

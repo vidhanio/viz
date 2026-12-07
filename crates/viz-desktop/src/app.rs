@@ -214,21 +214,21 @@ impl Default for ShellWidgets {
 /// [`viz_client::SessionHandle`].
 pub struct Desktop {
     /// Client and UI state.
-    pub model: Model,
+    pub(crate) model: Model,
     /// Rune widget controllers synced with [`Self::model`].
-    pub widgets: ShellWidgets,
-    session: SessionHandle,
-    ui: Option<AppHandle<Self>>,
+    pub(crate) widgets: ShellWidgets,
+    pub(crate) session: SessionHandle,
+    pub(crate) ui: Option<AppHandle<Self>>,
     /// Pending debounced `SaveDraft` / `DeleteDraft` tasks, aborted when a
     /// newer edit supersedes them for the same draft.
-    draft_write_tasks: HashMap<viz_client::protocol::DraftId, tokio::task::AbortHandle>,
-    prefs_saver: Option<PrefsSaver>,
+    pub(crate) draft_write_tasks: HashMap<viz_client::protocol::DraftId, tokio::task::AbortHandle>,
+    pub(crate) prefs_saver: Option<PrefsSaver>,
     /// The preferences last handed to [`Self::prefs_saver`] (or restored).
     /// `PaneState` has no change callback, so the frame poll compares the
     /// panes against this snapshot to flush drags and peeks once they settle.
-    persisted: Prefs,
-    last_selected: Option<ThreadId>,
-    last_window_title: Option<&'static str>,
+    pub(crate) persisted: Prefs,
+    pub(crate) last_selected: Option<ThreadId>,
+    pub(crate) last_window_title: Option<&'static str>,
 }
 
 impl Desktop {
@@ -623,6 +623,10 @@ impl Desktop {
 
     /// Decodes fetched preview bytes for a stored thread attachment image when
     /// it belongs to the currently open `(environment, thread)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "decoding one attachment payload keeps its MIME, bytes, and size checks together"
+    )]
     pub(crate) fn decode_thread_attachment_image(
         &mut self,
         environment: &str,
@@ -720,12 +724,7 @@ impl Desktop {
                     move |desktop, tx, result| match result {
                         Ok(body) => {
                             let current = desktop.open_draft_prompt();
-                            let action = desktop
-                                .model
-                                .cache
-                                .local
-                                .sync
-                                .loaded(id, body, &current);
+                            let action = desktop.model.cache.local.sync.loaded(id, body, &current);
                             desktop.draft_action(action);
                         }
                         Err(viz_client::Error::Closed(_)) => {}
@@ -787,12 +786,12 @@ impl Desktop {
             return;
         };
         let current = self.open_draft_prompt();
-        let action =
-            self.model
-                .cache
-                .local
-                .sync
-                .save(&current, target, viz_client::time::now_ms());
+        let action = self
+            .model
+            .cache
+            .local
+            .sync
+            .save(&current, target, viz_client::time::now_ms());
         if let Some(viz_client::draft::DraftAction::Write(write)) = action {
             self.spawn_write_draft(write, delay);
         }
@@ -859,21 +858,30 @@ impl Desktop {
                         desktop.draft_action(action);
                     }
                     Err(viz_client::Error::Closed(_)) => {}
-                    Err(error) => {
-                        if desktop.model.cache.local.sync.failed(id, ticket) {
-                            desktop.show_toast(
-                                tx,
-                                "Couldn’t save draft change",
-                                Some(viz_client::report(&error)),
-                                crate::ui::Tone::Danger,
-                            );
-                        }
-                    }
+                    Err(error) => desktop.draft_write_failed(id, ticket, &error, tx),
                 }
                 desktop.finish_mutation(Some(tx), false);
             });
         });
         self.draft_write_tasks.insert(id, task.abort_handle());
+    }
+
+    /// Reports a rejected draft write once per ticket.
+    fn draft_write_failed(
+        &mut self,
+        id: viz_client::protocol::DraftId,
+        ticket: crate::state::Ticket,
+        error: &viz_client::Error,
+        tx: &mut Tx,
+    ) {
+        if self.model.cache.local.sync.failed(id, ticket) {
+            self.show_toast(
+                tx,
+                "Couldn’t save draft change",
+                Some(viz_client::report(error)),
+                crate::ui::Tone::Danger,
+            );
+        }
     }
 
     /// Re-derives the sorted sidebar triage shelves from the current model and

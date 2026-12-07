@@ -12,6 +12,10 @@ use crate::{
 /// Handles `Up`/`Down`, `Left`/`Right` (for `^` thinking chips),
 /// `Ctrl+P`/`Ctrl+N`, `Enter`/`Tab`, and `Escape` while a completion panel is
 /// open.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "rune::Key covers the whole keyboard; this handler intercepts only navigation keys"
+)]
 pub(super) fn on_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if desktop.widgets.draft.preedit().is_some()
         || desktop.model.composer.completion.dismissed

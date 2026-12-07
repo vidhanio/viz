@@ -107,13 +107,7 @@ pub(super) fn timeline(desktop: &mut Desktop) {
         .set_fold(Some(THREAD), format!("acp-{turn}-edit-1"), true);
     finish_scene(desktop);
     desktop.model.git.status = Some(git_status());
-    if let Some(state) = desktop
-        .model
-        .cache
-        .open_thread_mut(THREAD)
-        .state
-        .as_mut()
-    {
+    if let Some(state) = desktop.model.cache.open_thread_mut(THREAD).state.as_mut() {
         state.usage = Some(ContextUsage {
             used: 34_817,
             size: 200_000,
@@ -226,13 +220,7 @@ pub(super) fn model_picker(desktop: &mut Desktop) {
         ),
         harness("codex", "Codex", false, HarnessIcon::Codex, codex),
     ];
-    if let Some(state) = desktop
-        .model
-        .cache
-        .open_thread_mut(THREAD)
-        .state
-        .as_mut()
-    {
+    if let Some(state) = desktop.model.cache.open_thread_mut(THREAD).state.as_mut() {
         state.options = claude;
     }
     desktop.model.composer.open_picker = Some(Picker::Model);

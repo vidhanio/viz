@@ -69,6 +69,10 @@ pub fn prose(
 
 /// Renders the subtle metadata & action footer beneath a completed assistant
 /// turn: always visible on the trailing turn, hover-revealed on earlier turns.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the turn footer composes its usage, timing, and actions as one row"
+)]
 pub fn turn_footer(
     desktop: &Desktop,
     turn: &ProjectedTurn,
@@ -223,6 +227,10 @@ fn assistant_markdown_style(theme: &Theme) -> MarkdownStyle {
     super::markdown::with_table_style(style, table_font, (12.0, 8.0), (10.0, 12.0), true, theme)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the code frame composes its label, scroll area, and copy control"
+)]
 fn code_frame_card(
     card: El,
     frame: &rune_kit::CodeFrame<'_>,

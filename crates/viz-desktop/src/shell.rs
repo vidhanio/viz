@@ -37,6 +37,10 @@ pub struct ShellSlots {
 
 /// Composes `slots` into the root window element with pane motion, titlebar
 /// insets, drag guards, resize accent hairlines, and floating toasts.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the application shell composes its panes, overlays, and window chrome in one tree"
+)]
 pub fn build(
     desktop: &Desktop,
     slots: ShellSlots,

@@ -124,6 +124,10 @@ impl Desktop {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive project-action dispatch keeps page transitions ordered"
+    )]
     pub fn project_action(&mut self, action: ProjectAction, tx: &mut Tx) {
         let Some(current) = page(&self.model) else {
             return;
@@ -251,7 +255,14 @@ impl Desktop {
                     cursor: None,
                 })
             }
-            _ => return,
+            ProjectView::Projects
+            | ProjectView::Settings(_)
+            | ProjectView::Edit { .. }
+            | ProjectView::Icon(_)
+            | ProjectView::Color { .. }
+            | ProjectView::Remove(_)
+            | ProjectView::Harnesses
+            | ProjectView::Environments => return,
         };
         self.send_project_request(command, tx);
     }
@@ -317,7 +328,14 @@ impl Desktop {
                 }
             }
             ProjectView::Remove(project) => ProjectRequest::Remove(project.clone()),
-            _ => return,
+            ProjectView::Folders(_)
+            | ProjectView::Projects
+            | ProjectView::Settings(_)
+            | ProjectView::Icon(_)
+            | ProjectView::Color { .. }
+            | ProjectView::Harnesses
+            | ProjectView::Sessions { .. }
+            | ProjectView::Environments => return,
         };
         self.send_project_request(command, tx);
         self.finish_mutation(Some(tx), true);
@@ -355,6 +373,10 @@ impl Desktop {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive reply dispatch updates the page and its loading state together"
+    )]
     fn on_project_reply(
         &mut self,
         request: crate::state::Ticket,
@@ -494,8 +516,9 @@ fn edit_setting(project: String, field: &Field, value: &str) -> Result<ProjectRe
             patch.default_options = Some(if value.is_empty() {
                 std::collections::BTreeMap::new()
             } else {
-                serde_json::from_str(value)
-                    .map_err(|_| "Enter a JSON object whose values are strings or booleans.")?
+                serde_json::from_str(value).map_err(|error| {
+                    format!("Enter a JSON object whose values are strings or booleans: {error}")
+                })?
             });
         }
         Field::Base => patch.base_branch = setting(),

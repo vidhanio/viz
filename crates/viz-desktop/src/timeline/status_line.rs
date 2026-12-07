@@ -208,6 +208,10 @@ fn has_delegated_work(model: &crate::state::Model, selected: ThreadId) -> bool {
         .any(|child| child.parent == selected && !child.status.is_settled())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the working status line composes its activity, elapsed time, and stop control"
+)]
 fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El> {
     let model = &desktop.model;
     if !has_delegated_work(model, selected) {
@@ -326,7 +330,7 @@ fn lifecycle_line(desktop: &Desktop, summary: &ThreadSummary, theme: &Theme) -> 
                 Standing::Settled { at, .. } if at > 0 && now > 0 => {
                     format!("Settled {}", relative_ago(at, now))
                 }
-                _ => "Settled".to_owned(),
+                Standing::Open | Standing::Settled { .. } => "Settled".to_owned(),
             };
             Some(status_line(
                 "status-lifecycle-settled",
@@ -365,6 +369,10 @@ fn lifecycle_line(desktop: &Desktop, summary: &ThreadSummary, theme: &Theme) -> 
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the triage action threads its thread, action, and icons through one button"
+)]
 fn triage_action(
     key: &'static str,
     label: &'static str,
@@ -388,6 +396,10 @@ fn icon_box(glyph: El) -> El {
     el().size(S16, S16).center().a11y_hidden().child(glyph)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the status line composes its icon, label, detail, and action as one row"
+)]
 fn status_line(
     key: &'static str,
     role: Option<&'static str>,

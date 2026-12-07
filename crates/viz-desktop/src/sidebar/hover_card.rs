@@ -19,6 +19,10 @@ const HOVER_CARD_WIDTH: f32 = 248.0;
 /// Wraps `trigger` in a center-aligned, animated [`rune_kit::HoverCard`]
 /// positioned on `placement` (`Placement::Right` for the left sidebar,
 /// `Placement::Left` for the right subagent panel).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the hover card wraps one anchor with its metadata, placement, and delay"
+)]
 pub fn wrap_hover_card(
     key: impl Into<String>,
     trigger: El,
@@ -75,6 +79,10 @@ pub fn thread_preview(desktop: &Desktop, thread: &ThreadSummary, _now: i64, them
         .child(hover_metadata(desktop, thread, project, theme))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "hover metadata composes its title, status, and timing rows"
+)]
 fn hover_metadata(
     desktop: &Desktop,
     thread: &ThreadSummary,

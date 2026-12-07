@@ -24,6 +24,10 @@ const COMBOBOX_WIDTH: f32 = 248.0;
 const COMPACT_ROW: f32 = 28.0;
 
 /// Mounts the searchable project filter combobox into `layer` while open.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the sidebar filter composes its search, scope picker, and popover"
+)]
 pub(super) fn combobox(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     let model = &desktop.model;
     if !model.sidebar.filter_open {

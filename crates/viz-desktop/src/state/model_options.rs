@@ -114,6 +114,10 @@ fn catalog_default_thinking<'a>(
 
 /// Derives the options column for the list's previewed model.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the effort column derives its levels, extras, and highlights in one pass"
+)]
 pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> EffortColumn<'a> {
     let scope = &list.scope;
     let preview = list.preview(state);
@@ -262,7 +266,7 @@ pub fn context_badge<'a>(scope: &PickerScope<'a>) -> Option<&'a str> {
             .iter()
             .find(|choice| choice.value == *value)
             .map(|choice| choice.name.as_str()),
-        _ => None,
+        OptionValue::Select(_) | OptionValue::Boolean(_) => None,
     }
 }
 

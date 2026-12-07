@@ -71,6 +71,10 @@ impl PaletteRow<'_> {
 }
 
 /// Derives all visible palette rows for the current filter and connection.
+#[expect(
+    clippy::too_many_lines,
+    reason = "palette rows derive every section in one pass so global ordering stays consistent"
+)]
 pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
     let raw = model.palette.filter.as_str();
     let actions_only = raw.starts_with('>');
@@ -124,7 +128,7 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
         threads.sort_by_key(|(score, row)| {
             let updated_at = match row {
                 PaletteRow::Thread(thread) => thread.updated_at,
-                _ => 0,
+                PaletteRow::Command(_) | PaletteRow::Message(_) | PaletteRow::Project(..) => 0,
             };
             (*score, Reverse(updated_at))
         });

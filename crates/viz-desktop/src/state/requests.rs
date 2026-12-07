@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use viz_client::protocol::{
-    FormValue, HarnessRequestId, RequestBody, RequestBodyView, RequestState, RunRequest,
+    FormValue, HarnessRequestId, RequestBody, RequestBodyView, RequestState, RunRequest, ThreadId,
 };
 
 use super::Model;
@@ -73,6 +73,22 @@ impl Requests {
             .collect::<Vec<_>>()
             .join("\n\n");
         (!text.is_empty()).then_some(text)
+    }
+}
+
+impl Model {
+    /// `id`'s pending request in the open state of `thread`.
+    pub fn pending_request_mut(
+        &mut self,
+        thread: ThreadId,
+        id: HarnessRequestId,
+    ) -> Option<&mut RunRequest> {
+        let open = self.cache.open_thread_existing_mut(thread)?;
+        let state = open.state.as_mut()?;
+        state
+            .requests
+            .iter_mut()
+            .find(|request| request.id == id && request.state == RequestState::Pending)
     }
 }
 

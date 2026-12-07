@@ -54,6 +54,11 @@ pub(super) fn stack(desktop: &Desktop, theme: &Theme) -> Option<El> {
     )
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines,
+    reason = "the queued-message card composes its preview, controls, and motion state"
+)]
 fn card(
     input: &QueuedInputSummary,
     held: bool,

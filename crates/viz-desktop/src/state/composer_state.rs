@@ -250,7 +250,10 @@ impl PaletteState {
     pub fn hits(&self) -> &[SearchHit] {
         match &self.search {
             PaletteSearch::Complete(Ok(hits)) => hits,
-            _ => &[],
+            PaletteSearch::Idle
+            | PaletteSearch::Debouncing(_)
+            | PaletteSearch::Pending(_)
+            | PaletteSearch::Complete(Err(_)) => &[],
         }
     }
 }

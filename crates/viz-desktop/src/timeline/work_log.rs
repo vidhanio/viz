@@ -175,7 +175,7 @@ impl<'a> WorkEntry<'a> {
     /// for tool calls.
     pub fn preview_row(self, theme: &Theme) -> El {
         let Self::Thought { key, body, .. } = self else {
-            return rune::el();
+            return el();
         };
         lane(
             col()
@@ -266,6 +266,10 @@ struct ThoughtHeader<'a> {
 }
 
 impl ThoughtHeader<'_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the work-log builder composes its steps, grouping, and status marks as one list"
+    )]
     fn build(self, theme: &Theme) -> El {
         let expandable = self.expansion != Expansion::Fixed;
         let header_key = format!("{}-row", self.key);
@@ -349,6 +353,10 @@ fn action_icon(action: ToolAction) -> &'static Icon {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one tool lead row composes its icon, name, and status summary"
+)]
 fn tool_lead(
     tool: &ToolRow,
     pres: &viz_transcript::present::ToolPresentation,

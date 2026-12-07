@@ -17,6 +17,10 @@ const THREAD_CHECKOUT: &str = "thread-checkout";
 
 /// The open thread's branch in the toolbar, for a Git project; its menu
 /// moves the thread between the project checkout and worktrees.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the Git toolbar composes its branch, diff, and status controls as one row"
+)]
 pub fn thread(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> Option<El> {
     let model = &desktop.model;
     let id = model.selection.selected()?;
@@ -153,6 +157,11 @@ fn toggle(picker: Picker, project: &str) -> impl Fn(&mut Desktop, &mut Tx) + 'st
 }
 
 /// A ghost checkout picker trigger in the thread toolbar.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "one popover trigger composes its icon, label, and selection styling"
+)]
 fn trigger(
     key: &str,
     label: &str,

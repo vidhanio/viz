@@ -216,7 +216,7 @@ fn on_key(desktop: &mut Desktop, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
             apply_choice(desktop, &choice.action, tx);
             return true;
         }
-        _ => return false,
+        NavKey::Left | NavKey::Right | NavKey::Tab | NavKey::Escape => return false,
     };
     let Some(key) = git.branch_choice_key(pos) else {
         return false;

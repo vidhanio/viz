@@ -41,7 +41,7 @@ pub fn sync(app: &mut Desktop) {
         match value {
             FormValue::Text(text) => Some(text.clone()),
             FormValue::Number(number) => Some(number.to_string()),
-            _ => None,
+            FormValue::Boolean(_) | FormValue::Choices(_) => None,
         }
     });
     app.widgets.request_edit = TextEdit::new(value.as_deref().unwrap_or_default());
@@ -56,7 +56,7 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
                 let name = question_fields(schema).get(form.step)?.name;
                 match form.fields.get(name)? {
                     FormValue::Choices(values) => Some(values.clone()),
-                    _ => None,
+                    FormValue::Boolean(_) | FormValue::Number(_) | FormValue::Text(_) => None,
                 }
             })
             .unwrap_or_default();
@@ -133,6 +133,10 @@ fn action(
         .build(&theme.kit)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one question editor composes its fields, step controls, and validation"
+)]
 fn editor(
     app: &Desktop,
     id: HarnessRequestId,
@@ -243,6 +247,10 @@ fn editor(
         })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the request drawer composes its card, actions, and backdrop as one surface"
+)]
 pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
     let request = pending(&app.model).next()?;
     if let RequestBodyView::Deferred { message_preview } = &request.body {
@@ -254,10 +262,9 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
             theme,
         ));
     }
-    let RequestBody::Question { message, schema } = request
-        .body
-        .inline()
-        .expect("a pending request is inline here");
+    let Some(RequestBody::Question { message, schema }) = request.body.inline() else {
+        return None;
+    };
     let id = request.id;
     let form = app.model.requests.forms.get(&id);
     let step = form.map_or(0, |form| form.step);
@@ -399,6 +406,10 @@ fn deferred(
         .transition(crate::motion::tucked_deck())
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "last and disabled are independent step states, not one mode"
+)]
 fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, theme: &Theme) -> El {
     row()
         .key("question-actions")

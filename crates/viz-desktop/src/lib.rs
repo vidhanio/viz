@@ -19,6 +19,11 @@
 //!   critically damped (zero bounce) and preserves velocity on mid-flight
 //!   interruption; Reduce Motion removes spatial travel and stops live loops.
 
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "`Desktop` controllers and `Model` views are implemented feature by feature across the module tree"
+)]
+
 mod app;
 mod attachments;
 mod composer;
@@ -117,6 +122,10 @@ fn view(desktop: &Desktop, cx: &mut Cx<Desktop>) -> El {
     shell::build(desktop, slots, cx.titlebar_inset(), reduced, theme)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one keyboard dispatch keeps global shortcuts and focused-widget routing ordered"
+)]
 fn on_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if Bind::Palette.matches(ev, tx) {
         desktop.palette_toggle(tx);
@@ -308,6 +317,10 @@ fn poll_palette(desktop: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
 ///
 /// `config` overrides the config file location. `args` are Rune's tooling
 /// flags, such as `--snap out.png --scene <name>` for a headless render.
+#[expect(
+    clippy::too_many_lines,
+    reason = "application startup wires the session, model, and Rune runtime in one sequence"
+)]
 pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
     let tooling = rune::tooling::Args::parse_from(rune_args.clone());
     let headless = tooling.headless();

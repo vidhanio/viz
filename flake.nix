@@ -96,6 +96,7 @@
             "viz-acp"
             "viz-client"
             "viz-config"
+            "viz-desktop"
             "viz-draft-markdown"
             "viz-git"
             "viz-protocol"

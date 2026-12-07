@@ -140,6 +140,10 @@ fn compaction_content(notice: &CompactionRow, theme: &Theme) -> (El, &'static st
     (inner, label)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the compaction pill's running and error flags are independent display states"
+)]
 fn compaction_pill(
     notice: &CompactionRow,
     fold_key: String,
@@ -216,6 +220,10 @@ pub fn status_divider(
 
 /// Compact surface card for non-text ACP media blocks (`Image`, `Audio`,
 /// `ResourceLink`, `Resource`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one media card composes its preview, caption, and lightbox trigger"
+)]
 pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
     let (label, glyph) = match media.block.kind {
         ContentKind::Image => ("Image", &ui::FILE),
@@ -304,6 +312,11 @@ pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
 /// Inline turn error row: the failure's kind and message, a dismiss, and on
 /// the latest turn a quiet `Continue` that asks the agent to pick up where it
 /// stopped.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the error banner composes its classification, copy, and retry action"
+)]
 pub fn error_banner(
     desktop: &Desktop,
     key: &str,

@@ -18,6 +18,10 @@ use crate::{
 const NO_RING: &str = "model-picker-no-ring";
 
 /// The search header and model list.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the model column composes its rows, headers, and search state"
+)]
 pub(super) fn column(desktop: &Desktop, list: &PickerList<'_>, theme: &Theme) -> El {
     let state = &desktop.model.composer.model_menu;
     let preview = list.preview(state).map(|row| row.model.clone());
@@ -104,6 +108,12 @@ pub(super) fn column(desktop: &Desktop, list: &PickerList<'_>, theme: &Theme) ->
         ))
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one model row composes its name, effort levels, and selection marks"
+)]
 fn model_row(
     model: &ModelRow<'_>,
     highlighted: bool,

@@ -20,6 +20,11 @@ use crate::{
 const HOVER_CARD_DELAY: Duration = Duration::from_millis(450);
 
 /// Renders one flat triage row.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one thread card composes its header, title, status, and hover actions"
+)]
 pub(super) fn thread_card(
     desktop: &Desktop,
     outline: &SidebarOutline,
@@ -244,6 +249,12 @@ fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, theme: &Theme)
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one title row composes its icon, title, badges, and attention mark"
+)]
 fn title_row(
     desktop: &Desktop,
     thread: &ThreadSummary,

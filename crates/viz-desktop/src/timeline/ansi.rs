@@ -44,6 +44,33 @@ pub struct AnsiSpan {
     pub italic: bool,
 }
 
+impl AnsiSpan {
+    /// Splits this span at byte `cut`, pushing the head and tail parts.
+    fn split_at(self, cut: usize, head: &mut Vec<Self>, tail: &mut Vec<Self>) {
+        if self.range.end <= cut {
+            head.push(self);
+        } else if self.range.start >= cut {
+            tail.push(Self {
+                range: (self.range.start - cut)..(self.range.end - cut),
+                ..self
+            });
+        } else {
+            tail.push(Self {
+                range: 0..(self.range.end - cut),
+                color: self.color,
+                bold: self.bold,
+                italic: self.italic,
+            });
+            head.push(Self {
+                range: self.range.start..cut,
+                color: self.color,
+                bold: self.bold,
+                italic: self.italic,
+            });
+        }
+    }
+}
+
 /// One ANSI-stripped display chunk with theme-independent style spans.
 #[derive(Debug, Clone)]
 pub struct AnsiChunk {
@@ -192,23 +219,7 @@ impl AnsiPerformer {
                 let mut tail_spans = Vec::new();
                 let mut head_spans = Vec::with_capacity(self.spans.len());
                 for span in self.spans.drain(..) {
-                    if span.range.end <= cut {
-                        head_spans.push(span);
-                    } else if span.range.start >= cut {
-                        tail_spans.push(AnsiSpan {
-                            range: (span.range.start - cut)..(span.range.end - cut),
-                            ..span
-                        });
-                    } else {
-                        head_spans.push(AnsiSpan {
-                            range: span.range.start..cut,
-                            ..span
-                        });
-                        tail_spans.push(AnsiSpan {
-                            range: 0..(span.range.end - cut),
-                            ..span
-                        });
-                    }
+                    span.split_at(cut, &mut head_spans, &mut tail_spans);
                 }
                 let head_text = std::mem::replace(&mut self.plain, tail_text);
                 self.chunks.push(AnsiChunk {

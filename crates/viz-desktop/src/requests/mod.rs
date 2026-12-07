@@ -61,6 +61,10 @@ fn digit(event: &KeyEvent, tx: &Tx, digits: Digits) -> Option<usize> {
 ///
 /// An auto-repeated press is swallowed without choosing: holding `1` on a
 /// card answered that request, then the next card that slid into its place.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the generic digit handler threads the matched option and its callback through one key path"
+)]
 fn on_digit<T>(
     app: &mut Desktop,
     event: &KeyEvent,

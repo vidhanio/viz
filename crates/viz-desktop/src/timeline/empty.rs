@@ -35,6 +35,10 @@ pub fn loading(theme: &Theme) -> El {
 
 /// What to show when the timeline has no messages (disconnected, connecting, or
 /// an empty open thread).
+#[expect(
+    clippy::too_many_lines,
+    reason = "the empty timeline composes its illustration, copy, and shortcut hints"
+)]
 pub fn empty_state(desktop: &Desktop, theme: &Theme) -> El {
     let model = &desktop.model;
     match &model.connection.status {

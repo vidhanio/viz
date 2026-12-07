@@ -72,6 +72,10 @@ pub fn search_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El 
         )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one search hit row composes its source icon, excerpt, and jump action"
+)]
 fn search_hit_row(desktop: &Desktop, index: usize, hit: &SearchMatch, theme: &Theme) -> El {
     let (display, snippet, glyph, link) = match hit {
         SearchMatch::Web { url, snippet } => (url.clone(), snippet, &ui::EXTERNAL_LINK, true),

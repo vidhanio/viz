@@ -18,6 +18,10 @@ const FOLD_SHOWN: usize = 6;
 
 /// A model row in the list.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "selected, favourite, and disabled are independent row states"
+)]
 pub struct ModelRow<'a> {
     /// Which model.
     pub model: ModelRef,
@@ -120,6 +124,10 @@ impl<'a> PickerList<'a> {
 
 /// Derives the model list for the open picker.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the picker list derives its catalogs, rows, and empty state in one pass"
+)]
 pub fn picker_list<'a>(model: &'a Model) -> Option<PickerList<'a>> {
     let scope = picker_scope(model)?;
     let state = &model.composer.model_menu;
@@ -203,6 +211,12 @@ pub fn picker_list<'a>(model: &'a Model) -> Option<PickerList<'a>> {
     })
 }
 
+/// One sub-provider group of choices in a config option.
+struct ModelGroup<'a> {
+    label: Option<&'a str>,
+    choices: Vec<&'a OptionChoice>,
+}
+
 fn grouped<'a>(
     catalog: &Catalog<'a>,
     option: &'a ConfigOption,
@@ -210,18 +224,22 @@ fn grouped<'a>(
     row: &impl Fn(&Catalog<'a>, &'a OptionChoice) -> ModelRow<'a>,
     items: &mut Vec<ListItem<'a>>,
 ) {
-    let mut groups: Vec<(Option<&str>, Vec<&OptionChoice>)> = Vec::new();
+    let mut groups: Vec<ModelGroup<'_>> = Vec::new();
     for choice in &option.choices {
-        let group = choice_group(choice);
-        match groups.iter_mut().find(|(name, _)| *name == group) {
-            Some((_, choices)) => choices.push(choice),
-            None => groups.push((group, vec![choice])),
+        let label = choice_group(choice);
+        match groups.iter_mut().find(|group| group.label == label) {
+            Some(group) => group.choices.push(choice),
+            None => groups.push(ModelGroup {
+                label,
+                choices: vec![choice],
+            }),
         }
     }
     let headed = groups.len() > 1;
-    for (group, choices) in groups {
-        let key = format!("{}/{}", catalog.id, group.unwrap_or_default());
-        if headed && let Some(group) = group {
+    for group in groups {
+        let key = format!("{}/{}", catalog.id, group.label.unwrap_or_default());
+        let choices = group.choices;
+        if headed && let Some(group) = group.label {
             items.push(ListItem::Header {
                 key: format!("model-heading-{key}"),
                 label: provider_name(group),

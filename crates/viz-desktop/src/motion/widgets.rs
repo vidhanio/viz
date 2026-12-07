@@ -80,7 +80,7 @@ impl RollingCount {
     }
 
     /// Sets the anchored edge.
-    pub fn align(mut self, align: RollingAlign) -> Self {
+    pub const fn align(mut self, align: RollingAlign) -> Self {
         self.align = align;
         self
     }

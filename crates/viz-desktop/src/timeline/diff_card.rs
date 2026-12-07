@@ -112,6 +112,10 @@ fn diff_card(file: &FileDiff, header: El, offset: bool, theme: &Theme) -> El {
         )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the diff header composes its path, stats, and expansion state"
+)]
 fn diff_header(
     desktop: &Desktop,
     diff: &ToolDiff,
@@ -192,7 +196,18 @@ fn diff_header(
                             TimelineItem::Tool(tool) if tool.key == tool_key => {
                                 tool.record.diffs().nth(index)
                             }
-                            _ => None,
+                            TimelineItem::Tool(_)
+                            | TimelineItem::User(_)
+                            | TimelineItem::Text { .. }
+                            | TimelineItem::Thinking { .. }
+                            | TimelineItem::Plan(_)
+                            | TimelineItem::Compaction(_)
+                            | TimelineItem::Media(_)
+                            | TimelineItem::Continued { .. }
+                            | TimelineItem::TurnStatus { .. }
+                            | TimelineItem::TaskResult(_)
+                            | TimelineItem::Notice { .. }
+                            | TimelineItem::TurnEnd(_) => None,
                         })
                         .filter(|diff| diff.path == diff_path);
                     if let Some(diff) = diff {

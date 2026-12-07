@@ -162,6 +162,12 @@ fn steer_header(theme: &Theme) -> El {
         .child(text("Steer").font(theme.micro_medium).color(theme.muted))
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one user bubble composes its header, body, and attachment strip"
+)]
 fn bubble(
     desktop: &Desktop,
     user: &User,
@@ -252,6 +258,10 @@ fn bubble(
     card
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the user Markdown body threads its source, palette, and measurement through one builder"
+)]
 fn user_markdown_body(
     desktop: &Desktop,
     user: &User,

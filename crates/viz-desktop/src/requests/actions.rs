@@ -132,6 +132,10 @@ impl Desktop {
         self.step_question(id, Some(text), None, true, tx);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stepping a question updates the form cursor and editor as one transition"
+    )]
     fn step_question(
         &mut self,
         id: HarnessRequestId,

@@ -94,6 +94,10 @@ fn header(theme: &Theme) -> El {
 
 /// Collapsible inspector section with a disclosure header, optional trailing
 /// metadata/actions, and body children when open.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one collapsible section composes its header, body, and open state"
+)]
 fn collapsible_section(
     desktop: &Desktop,
     fold_key: &str,
@@ -156,6 +160,10 @@ fn collapsible_section(
     root
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the plan inspector renders its steps and progress as one panel"
+)]
 fn plan(desktop: &Desktop, theme: &Theme) -> Option<El> {
     let transcript = desktop.model.transcript()?;
     let steps = transcript
@@ -166,9 +174,19 @@ fn plan(desktop: &Desktop, theme: &Theme) -> Option<El> {
         .find_map(|item| match item {
             TimelineItem::Plan(plan) => match &plan.content {
                 PlanContent::Items { entries } if !entries.is_empty() => Some(entries.as_slice()),
-                _ => None,
+                PlanContent::Items { .. } | PlanContent::Markdown { .. } => None,
             },
-            _ => None,
+            TimelineItem::User(_)
+            | TimelineItem::Text { .. }
+            | TimelineItem::Thinking { .. }
+            | TimelineItem::Tool(_)
+            | TimelineItem::Compaction(_)
+            | TimelineItem::Media(_)
+            | TimelineItem::Continued { .. }
+            | TimelineItem::TurnStatus { .. }
+            | TimelineItem::TaskResult(_)
+            | TimelineItem::Notice { .. }
+            | TimelineItem::TurnEnd(_) => None,
         })?;
 
     let done = steps
@@ -242,6 +260,10 @@ fn plan(desktop: &Desktop, theme: &Theme) -> Option<El> {
     ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the usage inspector renders its token and context figures as one panel"
+)]
 fn usage(desktop: &Desktop, theme: &Theme) -> Option<El> {
     let usage = desktop.model.thread_state()?.usage.as_ref()?;
     if usage.size == 0 {

@@ -60,6 +60,10 @@ pub fn is_open(desktop: &Desktop) -> bool {
 /// The composer footer's model trigger: harness mark, model short name,
 /// effort suffix, fast bolt and context badge. Mounts the popover into `layer`
 /// while open.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the model picker trigger composes its model, effort, and popover state"
+)]
 pub fn trigger_button(
     desktop: &Desktop,
     window: [f32; 2],
@@ -139,6 +143,10 @@ pub fn trigger_button(
     Some(trigger)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the model picker popover composes its rail, columns, and footer"
+)]
 fn popover(desktop: &Desktop, window: [f32; 2], theme: &Theme, layer: &mut Vec<El>) {
     let Some(list) = picker_list(&desktop.model) else {
         return;

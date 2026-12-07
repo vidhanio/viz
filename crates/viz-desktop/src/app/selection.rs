@@ -506,10 +506,7 @@ impl Desktop {
         let mut summary = self.model.summary(thread).cloned()?;
         mutate(&mut summary);
         let ticket = self.model.tickets.next();
-        self.model
-            .cache
-            .workspace
-            .hold_thread_edit(ticket, summary);
+        self.model.cache.workspace.hold_thread_edit(ticket, summary);
         Some(ticket)
     }
 
@@ -534,11 +531,7 @@ impl Desktop {
                 Err(viz_client::Error::Closed(_)) => {}
                 Err(err) => {
                     if let Some(op_id) = op_id {
-                        desktop
-                            .model
-                            .cache
-                            .workspace
-                            .finish_thread_edit(op_id);
+                        desktop.model.cache.workspace.finish_thread_edit(op_id);
                     }
                     desktop.show_toast(
                         tx,

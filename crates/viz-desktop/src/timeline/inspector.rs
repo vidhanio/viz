@@ -128,6 +128,11 @@ fn compact_thought_preview(body: &str) -> String {
     lines.join("\n")
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "activity Markdown composes its heading, body, and transcript context"
+)]
 fn activity_markdown(
     desktop: &Desktop,
     body: &str,
@@ -360,6 +365,10 @@ fn section_head(label: &str, theme: &Theme) -> El {
 
 /// Keep source reads and structured JSON literal. Text results from other
 /// tools use the same Markdown renderer as reasoning.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "literal and streaming output are independent rendering states"
+)]
 fn tool_output(desktop: &Desktop, body: &str, literal: bool, streaming: bool, theme: &Theme) -> El {
     if literal {
         literal_output(body, theme)

@@ -21,6 +21,10 @@ const LIST: &str = "palette-results";
 /// The result list's height: eight one-line rows.
 const LIST_HEIGHT: f32 = S32 * 8.0;
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "unmapped commands share the generic command glyph"
+)]
 const fn command_glyph(command: CommandId) -> &'static Icon {
     match command {
         CommandId::Projects => &ui::FOLDER,
@@ -87,17 +91,19 @@ fn result_row(result: PaletteRow<'_>, active: bool, desktop: &Desktop, theme: &T
     };
     let mark = match result {
         PaletteRow::Project(_, project) => ui::project_mark(Some(project), ICON, theme),
-        _ => icon(glyph, ICON)
-            .color(if active {
-                theme.accent_text
-            } else {
-                theme.muted
-            })
-            .group_color(if active {
-                theme.accent_text
-            } else {
-                theme.text
-            }),
+        PaletteRow::Command(_) | PaletteRow::Thread(_) | PaletteRow::Message(_) => {
+            icon(glyph, ICON)
+                .color(if active {
+                    theme.accent_text
+                } else {
+                    theme.muted
+                })
+                .group_color(if active {
+                    theme.accent_text
+                } else {
+                    theme.text
+                })
+        }
     };
     let mut item = ui::list_row(choice.key(), title)
         .leading(mark)
@@ -170,6 +176,10 @@ fn footer(theme: &Theme) -> El {
 }
 
 /// Mounts the searchable field and its result list in the shell overlay layer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the palette overlay composes its query, results, and footer as one surface"
+)]
 pub fn mount(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     let model = &desktop.model;
     if !model.palette.open {
@@ -289,6 +299,10 @@ fn query_input(desktop: &Desktop, label: &str) -> TextInput {
 }
 
 /// The chord bound to a palette command, when there is one.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only commands with a global chord appear here; the rest have no shortcut"
+)]
 const fn shortcut(command: CommandId) -> Option<Bind> {
     match command {
         CommandId::New => Some(Bind::NewThread),

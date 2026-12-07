@@ -21,6 +21,10 @@ impl Desktop {
         self.handle_session_event(event, Some(tx));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive dispatch over SessionEvent keeps every replica mutation in event order"
+    )]
     pub(crate) fn handle_session_event(&mut self, event: SessionEvent, mut tx: Option<&mut Tx>) {
         match event {
             SessionEvent::Endpoint(endpoint) => {
@@ -80,10 +84,12 @@ impl Desktop {
                     return;
                 }
                 self.apply_select_failed(
-                    request,
-                    thread,
-                    previous,
-                    viz_client::report(&error),
+                    FailedWatch {
+                        request,
+                        thread,
+                        previous,
+                        error: viz_client::report(&error),
+                    },
                     tx.as_deref_mut(),
                 );
                 self.finish_mutation(tx, false);
@@ -149,6 +155,10 @@ impl Desktop {
         self.finish_mutation(tx, false);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive dispatch over Change keeps workspace and thread application in revision order"
+    )]
     fn on_session_change(&mut self, session: SessionId, change: Change, mut tx: Option<&mut Tx>) {
         if self.model.connection.live.id != session {
             return;
@@ -174,9 +184,11 @@ impl Desktop {
                 if self.accept_watch(request, thread, true, tx.as_deref_mut()) {
                     self.apply_thread_view(
                         thread,
-                        &state.page.entries,
-                        !state.resumed,
-                        state.page.before,
+                        ThreadPage {
+                            entries: &state.page.entries,
+                            before: state.page.before,
+                            reset: !state.resumed,
+                        },
                         tx.as_deref_mut(),
                     );
                     self.apply_thread_state(thread, state.state, true, tx.as_deref_mut());
@@ -207,7 +219,15 @@ impl Desktop {
                         {
                             self.model.timeline.unseen_activity = true;
                         }
-                        self.apply_thread_view(thread, &entries, false, None, tx.as_deref_mut());
+                        self.apply_thread_view(
+                            thread,
+                            ThreadPage {
+                                entries: &entries,
+                                before: None,
+                                reset: false,
+                            },
+                            tx.as_deref_mut(),
+                        );
                         true
                     }
                 };
@@ -346,10 +366,7 @@ impl Desktop {
         workspace.projects.sort_unstable_by(|left, right| {
             left.name.cmp(&right.name).then(left.path.cmp(&right.path))
         });
-        self.model
-            .cache
-            .workspace
-            .apply_snapshot(rev, workspace);
+        self.model.cache.workspace.apply_snapshot(rev, workspace);
         self.follow_draft_directory();
         if self.model.connected()
             && self.model.selection.new_thread().is_none()
@@ -397,7 +414,15 @@ impl Desktop {
                         .apply_change(WorkspaceChange::ThreadRemoved { thread });
                     self.model.cache.forget_thread_view(thread);
                 }
-                other => self.model.cache.workspace.apply_change(other),
+                change @ (WorkspaceChange::ProjectUpsert { .. }
+                | WorkspaceChange::ProjectRemoved { .. }
+                | WorkspaceChange::DraftSummaryUpsert { .. }
+                | WorkspaceChange::DraftRemoved { .. }
+                | WorkspaceChange::ChildUpsert { .. }
+                | WorkspaceChange::ChildRemoved { .. }
+                | WorkspaceChange::Resync) => {
+                    self.model.cache.workspace.apply_change(change);
+                }
             }
         }
         self.model.cache.workspace.advance_rev(rev);
@@ -495,19 +520,7 @@ impl Desktop {
                     desktop.model.requests.loading.remove(&id);
                     match result {
                         Ok(body) => {
-                            if let Some(request) = desktop
-                                .model
-                                .cache
-                                .open_thread_existing_mut(thread)
-                                .and_then(|open| open.state.as_mut())
-                                .and_then(|state| {
-                                    state.requests.iter_mut().find(|request| {
-                                        request.id == id
-                                            && request.state
-                                                == viz_client::protocol::RequestState::Pending
-                                    })
-                                })
-                            {
+                            if let Some(request) = desktop.model.pending_request_mut(thread, id) {
                                 request.body = RequestBodyView::Inline(body);
                             }
                         }
@@ -564,14 +577,12 @@ impl Desktop {
         }
     }
 
-    fn apply_thread_view(
-        &mut self,
-        thread: ThreadId,
-        entries: &[Entry],
-        reset: bool,
-        before: Option<EntryId>,
-        tx: Option<&mut Tx>,
-    ) {
+    fn apply_thread_view(&mut self, thread: ThreadId, page: ThreadPage<'_>, tx: Option<&mut Tx>) {
+        let ThreadPage {
+            entries,
+            before,
+            reset,
+        } = page;
         if reset {
             let cache = &mut self.model.cache;
             if let Some(open) = cache.open_thread_existing_mut(thread) {
@@ -605,14 +616,13 @@ impl Desktop {
         }
     }
 
-    fn apply_select_failed(
-        &mut self,
-        request: WatchId,
-        thread: ThreadId,
-        previous: Option<ThreadId>,
-        error: String,
-        mut tx: Option<&mut Tx>,
-    ) {
+    fn apply_select_failed(&mut self, failure: FailedWatch, mut tx: Option<&mut Tx>) {
+        let FailedWatch {
+            request,
+            thread,
+            previous,
+            error,
+        } = failure;
         if !self.model.selection.watch.fail(request) {
             return;
         }
@@ -657,17 +667,34 @@ impl Desktop {
         let ran = before == Working;
         let watched =
             self.model.disclosure.focused && self.model.selection.selected() == Some(thread.id);
+        if before == thread.status || watched || thread.parent.is_some() {
+            return;
+        }
         let body = match thread.status {
-            _ if before == thread.status || watched => return,
-            _ if thread.parent.is_some() => return,
             Idle if ran => "Finished",
             Failed if ran => "Failed",
-            _ => return,
+            Idle | Working | Failed => return,
         };
         if let Some(rt) = self.session().runtime() {
             crate::platform::spawn_notify(&rt, thread.id, thread_title(thread), body);
         }
     }
+}
+
+/// One transcript page applied to a thread's open view.
+#[derive(Clone, Copy)]
+struct ThreadPage<'a> {
+    entries: &'a [Entry],
+    before: Option<EntryId>,
+    reset: bool,
+}
+
+/// A failed watch request and the selection it should fall back to.
+struct FailedWatch {
+    request: WatchId,
+    thread: ThreadId,
+    previous: Option<ThreadId>,
+    error: String,
 }
 
 struct ConnectedPayload {

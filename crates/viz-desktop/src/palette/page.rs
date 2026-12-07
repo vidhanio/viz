@@ -11,6 +11,10 @@ use crate::{
     ui,
 };
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the project page composes its breadcrumb, list, and footer as one surface"
+)]
 pub(super) fn mount(
     desktop: &Desktop,
     page: &crate::state::projects::ProjectPage,
@@ -126,6 +130,14 @@ struct ProjectInput {
     input_disabled: bool,
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "rune::Key covers the whole keyboard; this input intercepts only navigation keys"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the project input composes its field, legend, and key handling"
+)]
 fn project_input(desktop: &Desktop, placeholder: &str, input: ProjectInput, theme: &Theme) -> El {
     let ProjectInput {
         choices,

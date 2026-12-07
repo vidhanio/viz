@@ -65,6 +65,10 @@ pub(super) fn footer(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
         .child(bar)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the single-environment footer composes its dot, machine, and menu"
+)]
 fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
     let open = model.sidebar.footer_menu == Some(FooterMenu::Environments);
@@ -98,7 +102,7 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .on_press(|desktop: &mut Desktop| {
-            desktop.sidebar_toggle_footer_menu(FooterMenu::Environments, None)
+            desktop.sidebar_toggle_footer_menu(FooterMenu::Environments, None);
         })
         .child(ui::dot(dot_color))
         .child(
@@ -145,6 +149,10 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
     menu.build(&theme.overlay, layer)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the environment switcher composes its current env, menu, and reconnect action"
+)]
 fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
     let open = model.sidebar.footer_menu == Some(FooterMenu::Environments);
@@ -218,7 +226,7 @@ fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -
         .center_y()
         .radius(RADIUS_CONTROL)
         .on_press(|desktop: &mut Desktop| {
-            desktop.sidebar_toggle_footer_menu(FooterMenu::Environments, None)
+            desktop.sidebar_toggle_footer_menu(FooterMenu::Environments, None);
         })
         .child(ui::dot(color))
         .child(
@@ -306,7 +314,7 @@ fn info_button(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
         .control_size(Size::Compact.kit())
         .expanded(open)
         .on_press_tx(|desktop: &mut Desktop, tx| {
-            desktop.sidebar_toggle_footer_menu(FooterMenu::Info, Some(tx))
+            desktop.sidebar_toggle_footer_menu(FooterMenu::Info, Some(tx));
         })
         .build(&theme.kit)
         .key(INFO_TRIGGER_KEY);

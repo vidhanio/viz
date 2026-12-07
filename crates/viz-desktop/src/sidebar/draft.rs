@@ -12,6 +12,10 @@ use crate::{
 
 /// Dashed-border card at the top of the triage shelves for an unlaunched
 /// thread's draft: filled while open in the composer, pressable otherwise.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one draft card composes its text, target, and actions"
+)]
 pub(super) fn draft_card(desktop: &Desktop, draft: &DraftPreview, theme: &Theme) -> El {
     let project = draft
         .project_path
@@ -121,6 +125,10 @@ pub(super) fn draft_card(desktop: &Desktop, draft: &DraftPreview, theme: &Theme)
 
 /// Loading skeleton or quiet empty state shown when no primary shelves contain
 /// threads.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the empty sidebar state composes its illustration, copy, and primary action"
+)]
 pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
     let model = &desktop.model;
     if matches!(model.connection.status, Status::Connecting) && model.cache.thread_count() == 0 {

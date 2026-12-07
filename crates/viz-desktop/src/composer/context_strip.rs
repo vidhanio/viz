@@ -67,6 +67,10 @@ fn should_show_env(desktop: &Desktop) -> bool {
     clippy::too_many_arguments,
     reason = "context strip pill trigger configures icon, optional label, state, and chevron"
 )]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "one context-strip pill composes its icon, value, and interaction state"
+)]
 pub(super) fn strip_pill(
     key: &'static str,
     a11y_label: &str,
@@ -191,6 +195,10 @@ fn env_selector(desktop: &Desktop, compact: bool, theme: &Theme, layer: &mut Vec
         .build(&theme.overlay, layer)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one worktree selector composes its mode picker and base-ref control"
+)]
 fn worktree_mode_selector(
     desktop: &Desktop,
     draft: Option<&NewThread>,

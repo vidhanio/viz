@@ -82,7 +82,14 @@ impl ProjectView {
         match self {
             Self::Folders(_) => "Server directory path",
             Self::Edit { field, .. } => field.label(),
-            _ => "Filter…",
+            Self::Projects
+            | Self::Settings(_)
+            | Self::Icon(_)
+            | Self::Color { .. }
+            | Self::Remove(_)
+            | Self::Harnesses
+            | Self::Sessions { .. }
+            | Self::Environments => "Filter…",
         }
     }
 }

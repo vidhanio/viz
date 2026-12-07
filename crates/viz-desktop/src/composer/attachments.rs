@@ -70,6 +70,10 @@ pub fn strip(desktop: &Desktop, theme: &Theme) -> Option<El> {
     Some(stack)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one attachment tile composes its preview, label, and remove control"
+)]
 fn media_tile(desktop: &Desktop, index: usize, attachment: &DraftAttachment, theme: &Theme) -> El {
     let decode_error = image_decode_error(desktop, index);
     let border = if decode_error.is_some() {

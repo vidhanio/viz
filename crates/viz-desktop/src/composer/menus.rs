@@ -20,6 +20,14 @@ use crate::{
     ui,
 };
 
+/// The dot, icon, subtitle, and badge that distinguish one mention row.
+struct MentionVisual {
+    dot_color: Color,
+    lead_glyph: &'static rune::Icon,
+    subtitle: Option<String>,
+    badge: Option<El>,
+}
+
 /// Element key of the composer card the completion panel anchors to.
 const ANCHOR: &str = "composer-card";
 /// Nominal width of the completion panel in points.
@@ -164,7 +172,7 @@ pub(super) fn popup(desktop: &Desktop, window_width: f32, theme: &Theme, layer: 
     let total = total_matches.unwrap_or(count);
 
     let header = header_bar(sigil, sigil_color, title, count, total, loading, theme);
-    let footer = footer_hints(thinking_hint, token.kind == CompletionKind::Model, theme);
+    let footer = footer_hints(token.kind, thinking_hint, theme);
     let mut shell = ui::combobox_shell(COMPLETION_LIST)
         .width(width)
         .header(header)
@@ -188,6 +196,10 @@ pub(super) fn popup(desktop: &Desktop, window_width: f32, theme: &Theme, layer: 
     ));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the completion header composes its sigil, count, and loading state"
+)]
 fn header_bar(
     sigil: &str,
     sigil_color: Color,
@@ -239,11 +251,11 @@ fn header_bar(
     bar
 }
 
-fn footer_hints(show_thinking: bool, is_model_mode: bool, theme: &Theme) -> El {
+fn footer_hints(kind: CompletionKind, show_thinking: bool, theme: &Theme) -> El {
     let mut hints: Vec<(&[&str], &str)> = vec![(&["↑", "↓"], "Navigate"), (&["↵"], "Insert")];
     if show_thinking {
         hints.push((&["←", "→"], "Thinking"));
-    } else if is_model_mode {
+    } else if kind == CompletionKind::Model {
         hints.push((&[], ":level thinking"));
     }
     ui::hint_bar(hints, Some((&["Esc"], "Close")), true, theme).key("completion-footer")
@@ -334,6 +346,10 @@ fn file_row(index: usize, file: &FileSearchMatch, active: bool, theme: &Theme) -
     item(index, file.path.clone(), body)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one model row composes its identity, effort, and selection marks"
+)]
 fn model_row(
     index: usize,
     entry: &ModelEntry,
@@ -508,6 +524,10 @@ fn thinking_chip(
     clippy::too_many_lines,
     reason = "renders unified thread mention rows for both local and peer threads"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one mention row composes its dot, subtitle, badges, and age"
+)]
 fn thread_mention_row(
     model: &crate::state::Model,
     index: usize,
@@ -516,12 +536,7 @@ fn thread_mention_row(
     now_ms: i64,
     theme: &Theme,
 ) -> PopupItem {
-    let (dot_color, lead_glyph, subtitle, badge_el): (
-        Color,
-        &'static rune::Icon,
-        Option<String>,
-        Option<El>,
-    ) = match &entry.kind {
+    let visual = match &entry.kind {
         ThreadMentionKind::Thread {
             shelf,
             status,
@@ -562,7 +577,12 @@ fn thread_mention_row(
                     )
                 },
             );
-            (color, ui::harness_icon(harness_id), project.clone(), badge)
+            MentionVisual {
+                dot_color: color,
+                lead_glyph: ui::harness_icon(harness_id),
+                subtitle: project.clone(),
+                badge,
+            }
         }
         ThreadMentionKind::ChildThread {
             status,
@@ -582,17 +602,17 @@ fn thread_mention_row(
             } else {
                 Some(format!("Subagent · {environment}"))
             };
-            (
-                color,
-                &ui::BOT,
-                sub,
-                Some(
+            MentionVisual {
+                dot_color: color,
+                lead_glyph: &ui::BOT,
+                subtitle: sub,
+                badge: Some(
                     Badge::new(word)
                         .variant(variant)
                         .build(&theme.kit)
                         .a11y_hidden(),
                 ),
-            )
+            }
         }
     };
 
@@ -600,7 +620,7 @@ fn thread_mention_row(
         .then(|| viz_transcript::present::relative_age(entry.updated_at(), now_ms))
         .flatten();
     let mut meta = row().gap(S6).center_y();
-    if let Some(sub) = subtitle {
+    if let Some(sub) = visual.subtitle {
         meta = meta.child(text(sub).font(theme.micro).color(theme.muted).truncate());
     }
     meta = meta.child(
@@ -616,11 +636,15 @@ fn thread_mention_row(
         .gap(S8)
         .center_y()
         .child(
-            row().gap(S4).center_y().child(ui::dot(dot_color)).child(
-                icon(lead_glyph, ICON_MD)
-                    .color(if active { theme.text } else { theme.muted })
-                    .a11y_hidden(),
-            ),
+            row()
+                .gap(S4)
+                .center_y()
+                .child(ui::dot(visual.dot_color))
+                .child(
+                    icon(visual.lead_glyph, ICON_MD)
+                        .color(if active { theme.text } else { theme.muted })
+                        .a11y_hidden(),
+                ),
         )
         .child(
             col()
@@ -636,7 +660,7 @@ fn thread_mention_row(
                 )
                 .child(meta),
         )
-        .children(badge_el)
+        .children(visual.badge)
         .children(age.map(|label| text(label).font(theme.micro).color(theme.faint)));
 
     item(index, entry.title.clone(), body)

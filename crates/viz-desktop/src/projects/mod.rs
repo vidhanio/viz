@@ -179,7 +179,7 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
             .map_or_else(Vec::new, settings::options),
         View::Icon(project) => settings::icons(project),
         View::Color { project, glyph } => settings::colors(project, glyph),
-        _ => Vec::new(),
+        View::Edit { .. } | View::Remove(_) => Vec::new(),
     };
     if !matches!(page.view, View::Folders(_)) {
         options = rank(options, &page.query);
@@ -237,6 +237,10 @@ fn folder_options(page: &ProjectPage) -> Vec<OptionRow> {
         .collect()
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "git and project are independent folder facts, not one combined mode"
+)]
 fn folder_badges(git: bool, project: bool) -> Vec<&'static str> {
     [(git, "Git"), (project, "Project")]
         .into_iter()
@@ -306,7 +310,14 @@ pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action, ButtonV
         }
         View::Edit { .. } => ("Save", Action::Submit, ButtonVariant::Submit),
         View::Remove(_) => ("Remove project", Action::Submit, ButtonVariant::Danger),
-        _ => return None,
+        View::Folders(_)
+        | View::Projects
+        | View::Settings(_)
+        | View::Icon(_)
+        | View::Color { .. }
+        | View::Harnesses
+        | View::Sessions { .. }
+        | View::Environments => return None,
     })
 }
 

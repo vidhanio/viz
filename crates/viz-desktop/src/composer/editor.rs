@@ -22,6 +22,10 @@ const DRAFT_SCROLL_KEY: &str = "composer-draft-scroll";
 
 /// Builds the flat composer card with inline chips, attachments strip,
 /// drag-over highlight, footer controls, and circular primary CTA.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the composer editor card composes its field, hints, and footer in one tree"
+)]
 pub fn card(
     desktop: &Desktop,
     is_home: bool,
@@ -148,7 +152,11 @@ fn draft_field(desktop: &Desktop, placeholder: &'static str, theme: &Theme) -> E
         input = input.decorations(md.spans.as_slice());
     }
     if !md.strikes.is_empty() {
-        input = input.strikes(md.strikes.iter().copied());
+        input = input.strikes(
+            md.strikes
+                .iter()
+                .map(|strike| (strike.start, strike.end, strike.color)),
+        );
     }
     input
         .pill_style(move |id| pill_theme.style(id))
@@ -192,6 +200,10 @@ fn length_warning(desktop: &Desktop, theme: &Theme) -> Option<El> {
     })
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "rune::Key covers the whole keyboard; this handler intercepts only history keys"
+)]
 fn on_draft_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     desktop.refresh_draft_marks();
     if crate::requests::on_draft_key(desktop, ev, tx) || completion::on_key(desktop, ev, tx) {

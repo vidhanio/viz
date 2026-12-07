@@ -58,6 +58,14 @@ pub fn escape_link_label(label: &str) -> Cow<'_, str> {
 /// Fenced/indented code blocks, multi-token inline code spans, and existing
 /// Markdown links are preserved verbatim.
 #[must_use]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "pulldown-cmark's Event grows with parser features; only text spans are scanned for entities"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one parse pass gathers entity replacements and tooltips with source ranges"
+)]
 pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> PreparedMarkdown<'a> {
     if !might_contain_viz_entity(source) {
         return PreparedMarkdown {
@@ -140,6 +148,10 @@ pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> PreparedMa
 /// Applies the shared flat horizontal-rule table styling onto a
 /// `rune_kit::MarkdownStyle` for both user bubbles and assistant prose.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the table style threads its palette, spacing, and border choices through one builder"
+)]
 pub fn with_table_style(
     style: rune_kit::MarkdownStyle,
     font: rune::TextStyle,
@@ -334,6 +346,10 @@ fn format_entity_link(
     format!("[{escaped}]({uri_str})")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolving a label from every model source keeps fallback order in one place"
+)]
 fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
     match uri {
         VizUri::Thread { thread, entry } => {
@@ -418,6 +434,10 @@ fn resolve_model_display<'a>(model: &'a Model, harness: Option<&str>, value: &'a
     value
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolving tooltip copy from every model source keeps fallback order in one place"
+)]
 fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
     match uri {
         VizUri::Thread { thread, entry } => {

@@ -22,6 +22,10 @@ const COMPACT_ROW: f32 = 28.0;
 
 /// Mounts the searchable Home hero Project Picker combobox popover anchored
 /// beneath [`PROJECT_TRIGGER_KEY`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one project popover composes its search, list, and empty state"
+)]
 pub(super) fn popover(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     let model = &desktop.model;
     let options = home_project_options(model);
@@ -119,6 +123,10 @@ fn add_project_row(theme: &Theme) -> El {
         .build(theme)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one project row composes its name, path, and session count"
+)]
 fn picker_item(
     index: usize,
     option: HomeProjectOption<'_>,

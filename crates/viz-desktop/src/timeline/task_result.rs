@@ -66,6 +66,12 @@ pub fn task_result(desktop: &Desktop, result: &TaskResultRow, theme: &Theme) -> 
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the task-result heading composes its status icon, title, and delegate link"
+)]
 fn task_result_heading(
     desktop: &Desktop,
     result: &TaskResultRow,

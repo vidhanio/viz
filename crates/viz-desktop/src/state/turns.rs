@@ -327,6 +327,10 @@ impl TurnBuilder {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "folding one streamed item keeps the turn buffer's ordering rules together"
+    )]
     fn push(&mut self, at: StreamItem, item: &TimelineItem) {
         match item {
             TimelineItem::Continued { .. } => self.turn.continued = true,

@@ -129,7 +129,9 @@ impl Desktop {
                 }
                 self.finish_mutation(Some(tx), true);
             }
-            _ => {}
+            PaletteSearch::Debouncing(_)
+            | PaletteSearch::Pending(_)
+            | PaletteSearch::Complete(_) => {}
         }
     }
 
@@ -207,6 +209,10 @@ impl Desktop {
 
     /// Runs a viz command from the palette or the composer's `/` completion:
     /// the desktop's one dispatcher for [`CommandId`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive command dispatch keeps palette and slash actions ordered"
+    )]
     pub(crate) fn run_command(&mut self, command: CommandId, surface: Surface, tx: &mut Tx) {
         if command == CommandId::AddProject {
             self.project_pick_folder(Destination::Add, tx);
@@ -281,6 +287,10 @@ impl Desktop {
     }
 
     /// Triage commands on the selected thread.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the four triage commands reach this helper; every other palette command is handled by its caller"
+    )]
     fn run_thread_command(&mut self, command: CommandId, tx: &mut Tx) {
         let thread = self
             .model
@@ -334,6 +344,10 @@ impl Desktop {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only commands that open a project page map to a view; the rest deliberately return none"
+)]
 fn command_view(model: &Model, command: CommandId) -> Option<ProjectView> {
     match command {
         CommandId::Projects => Some(ProjectView::Projects),

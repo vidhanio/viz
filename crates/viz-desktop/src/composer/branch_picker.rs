@@ -19,8 +19,18 @@ const BRANCH_POPOVER_WIDTH: f32 = 280.0;
 /// Height of a branch row, as compact list rows elsewhere.
 const COMPACT_ROW: f32 = 28.0;
 
+/// A branch's display name and optional upstream, resolved when chosen.
+struct BranchChoice {
+    name: String,
+    upstream: Option<String>,
+}
+
 /// Renders the Branch / Base-ref selector pill in the Home Context Strip and
 /// mounts its searchable combobox popover when open.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one branch selector composes its pill, search, and popover anchor"
+)]
 pub(super) fn selector(
     desktop: &Desktop,
     draft: Option<&NewThread>,
@@ -97,6 +107,11 @@ pub(super) fn selector(
     clippy::too_many_arguments,
     reason = "anchored draft branch combobox receives trigger key and resolved draft state"
 )]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines,
+    reason = "one branch popover composes its search, list, and worktree options"
+)]
 fn popover(
     desktop: &Desktop,
     project: &Project,
@@ -137,9 +152,12 @@ fn popover(
             branch_item(index, branch, project, current, index == active_idx, theme)
         })
         .collect();
-    let choices: Rc<[(String, Option<String>)]> = branches
+    let choices: Rc<[BranchChoice]> = branches
         .iter()
-        .map(|branch| (branch.name.clone(), branch.upstream.clone()))
+        .map(|branch| BranchChoice {
+            name: branch.name.clone(),
+            upstream: branch.upstream.clone(),
+        })
         .collect();
     let list = PopupList::new(DRAFT_BRANCH_LIST, "")
         .label("Branches")
@@ -149,11 +167,10 @@ fn popover(
             desktop.draft_branch_hover(index);
         })
         .on_choose(move |desktop: &mut Desktop, id, tx| {
-            let Some((name, upstream)) = id.parse::<usize>().ok().and_then(|i| choices.get(i))
-            else {
+            let Some(choice) = id.parse::<usize>().ok().and_then(|i| choices.get(i)) else {
                 return;
             };
-            desktop.choose_draft_branch(name.clone(), upstream.as_deref(), tx);
+            desktop.choose_draft_branch(choice.name.clone(), choice.upstream.as_deref(), tx);
         });
     let (empty_text, loading) = match desktop.model.cache.checkouts.get(&project.path) {
         None | Some(crate::state::AsyncSlot::Idle | crate::state::AsyncSlot::Loading(_)) => {
@@ -192,6 +209,10 @@ fn popover(
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one branch row composes its name, upstream, and state marks"
+)]
 fn branch_item(
     index: usize,
     branch: &GitBranch,

@@ -12,21 +12,29 @@ use viz_draft_markdown::{
 
 use crate::theme::Theme;
 
+/// A struck-through byte range and the ink it uses.
+#[derive(Debug, Clone, Copy)]
+pub struct Strike {
+    pub start: usize,
+    pub end: usize,
+    pub color: Option<Color>,
+}
+
 #[derive(Default)]
 pub struct Decorations {
     pub spans: Vec<Span>,
-    pub strikes: Vec<(usize, usize, Option<Color>)>,
+    pub strikes: Vec<Strike>,
 }
 
 /// Structure derived from the editor text and atomic reference marks.
 #[derive(Default)]
 pub struct DraftOutline {
-    pub pills: Vec<viz_client::draft::DraftPill>,
-    pub char_count: usize,
-    marks: Vec<(Range<usize>, String)>,
-    dark: bool,
-    decorations: Decorations,
-    outline: Outline,
+    pub(crate) pills: Vec<viz_client::draft::DraftPill>,
+    pub(crate) char_count: usize,
+    pub(crate) marks: Vec<(Range<usize>, String)>,
+    pub(crate) dark: bool,
+    pub(crate) decorations: Decorations,
+    pub(crate) outline: Outline,
 }
 
 impl DraftOutline {
@@ -102,6 +110,10 @@ impl DraftOutline {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive decoration rule per span kind keeps highlighting auditable"
+)]
 fn push_decoration(range: Range<usize>, kind: SpanKind, theme: &Theme, out: &mut Decorations) {
     let (start, end) = (range.start, range.end);
     match kind {
@@ -148,7 +160,11 @@ fn push_decoration(range: Range<usize>, kind: SpanKind, theme: &Theme, out: &mut
         }
         SpanKind::TaskDone | SpanKind::Strikethrough => {
             out.spans.push(Span::new(start, end).color(theme.muted));
-            out.strikes.push((start, end, Some(theme.muted)));
+            out.strikes.push(Strike {
+                start,
+                end,
+                color: Some(theme.muted),
+            });
         }
         SpanKind::Emphasis => out.spans.push(Span::new(start, end).italic()),
         SpanKind::Strong => out.spans.push(Span::new(start, end).weight(680.0)),

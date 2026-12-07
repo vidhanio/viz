@@ -170,15 +170,24 @@ pub fn modal(
     let Some(preview) = &desktop.widgets.file_preview else {
         return;
     };
-    if matches!(preview.body, FilePreviewBody::Image { .. }) {
-        mount_image_lightbox(desktop, preview, window, reduced, theme, layer);
-        return;
-    }
-
     let window_w = window[0].max(360.0);
     let window_h = window[1].max(320.0);
     let card_w = (window_w - 64.0).clamp(320.0, MODAL_MAX_W);
     let card_h = (window_h - 80.0).clamp(240.0, MODAL_MAX_H);
+    let body_max_h = (card_h - 48.0).max(160.0);
+    let body = match &preview.body {
+        FilePreviewBody::Image { .. } => {
+            mount_image_lightbox(desktop, preview, window, reduced, theme, layer);
+            return;
+        }
+        FilePreviewBody::Loading => loading_body(theme),
+        FilePreviewBody::Text { lines, .. } => code_body(preview, lines, body_max_h, theme),
+        FilePreviewBody::EntryText { chunks, .. } => {
+            entry_body(preview.request, chunks.len(), body_max_h, theme)
+        }
+        FilePreviewBody::Binary { mime, size } => binary_body(&preview.path, mime, *size, theme),
+        FilePreviewBody::Error(message) => error_body(message, theme),
+    };
 
     layer.push(
         rune_kit::scrim_tx("file-preview-scrim", |desktop: &mut Desktop, tx| {
@@ -187,18 +196,6 @@ pub fn modal(
         .fill(theme.scrim)
         .transition(motion::scrim()),
     );
-
-    let body_max_h = (card_h - 48.0).max(160.0);
-    let body = match &preview.body {
-        FilePreviewBody::Loading => loading_body(theme),
-        FilePreviewBody::Text { lines, .. } => code_body(preview, lines, body_max_h, theme),
-        FilePreviewBody::EntryText { chunks, .. } => {
-            entry_body(preview.request, chunks.len(), body_max_h, theme)
-        }
-        FilePreviewBody::Binary { mime, size } => binary_body(&preview.path, mime, *size, theme),
-        FilePreviewBody::Error(message) => error_body(message, theme),
-        FilePreviewBody::Image { .. } => unreachable!(),
-    };
 
     let sheet = ui::overlay_surface(
         col()
@@ -268,6 +265,10 @@ fn entry_body(request: Ticket, count: usize, max_h: f32, theme: &'static Theme) 
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the image lightbox threads its preview, viewport, and layer through one mount"
+)]
 fn mount_image_lightbox(
     desktop: &Desktop,
     preview: &FilePreview,
@@ -544,6 +545,10 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, theme: &'s
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one code line composes its gutter, selection, and syntax spans"
+)]
 fn code_line(
     desktop: &Desktop,
     request: Ticket,
@@ -561,7 +566,11 @@ fn code_line(
         .filter(|preview| preview.request == request)
         .and_then(|preview| match &preview.body {
             FilePreviewBody::Text { lines, .. } => lines.rows.get(index.checked_sub(lines.start)?),
-            _ => None,
+            FilePreviewBody::Loading
+            | FilePreviewBody::Image { .. }
+            | FilePreviewBody::EntryText { .. }
+            | FilePreviewBody::Binary { .. }
+            | FilePreviewBody::Error(_) => None,
         });
     row()
         .w_full()

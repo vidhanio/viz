@@ -33,6 +33,10 @@ enum TabState {
 }
 
 /// The rail column.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the picker rail composes its tabs and harness marks as one column"
+)]
 pub(super) fn rail(desktop: &Desktop, list: &PickerList<'_>, theme: &Theme) -> El {
     let keyboard = desktop.model.composer.model_menu.column == PickerColumn::Rail;
     let favorites = list.tab == RailTab::Favorites;

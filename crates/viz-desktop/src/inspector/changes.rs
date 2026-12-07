@@ -25,6 +25,10 @@ struct TreeFile {
 }
 
 /// Renders the classic Git changes tree section for threads in a Git project.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the changes inspector section composes its summary and file groups"
+)]
 pub(super) fn section(desktop: &Desktop, theme: &Theme) -> Option<El> {
     let project = desktop.model.project()?;
     if !project.git {
@@ -273,6 +277,10 @@ fn build_tree(group_key: &str, files: &[TreeFile]) -> TreeModel<FileNode<TreeFil
         )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one change group composes its header, files, and diff affordances"
+)]
 fn change_group(
     desktop: &Desktop,
     group: &ChangeGroupSpec,
@@ -375,6 +383,10 @@ fn collect_folder_keys(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one branch block renders its commit, files, and expansion state"
+)]
 fn render_branch(
     desktop: &Desktop,
     tree: &TreeModel<FileNode<TreeFile>>,
@@ -452,6 +464,10 @@ fn folder_row(
         )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one file row composes its icon, path, badges, and hover actions"
+)]
 fn file_row(
     node: &FileNode<TreeFile>,
     file: &TreeFile,
@@ -464,7 +480,13 @@ fn file_row(
     let name_color = match file.kind {
         GitFileKind::Deleted => theme.muted,
         GitFileKind::Conflicted => theme.danger,
-        _ => theme.text,
+        GitFileKind::Added
+        | GitFileKind::Modified
+        | GitFileKind::Renamed
+        | GitFileKind::Copied
+        | GitFileKind::TypeChanged
+        | GitFileKind::Untracked
+        | GitFileKind::Other => theme.text,
     };
     let tooltip = file.previous_path.as_ref().map_or_else(
         || file.display_path.clone(),

@@ -2,7 +2,7 @@
 
 use rune::Tx;
 use viz_client::protocol::{
-    GitStatus, ListBranches, ListWorktrees, MoveThread, ThreadId, WorktreeTarget,
+    GitBranch, GitStatus, ListBranches, ListWorktrees, MoveThread, ThreadId, WorktreeTarget,
 };
 
 use crate::{
@@ -129,6 +129,10 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one branch-choice handler keeps highlighting, confirmation, and RPC in order"
+    )]
     pub fn git_choose_branch(
         &mut self,
         name: String,
@@ -282,6 +286,10 @@ impl Desktop {
     }
 
     /// Loads branches and worktrees for `project` directly over `viz-client`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one checkout load fetches branch pages and worktrees as a single snapshot"
+    )]
     pub(crate) fn load_project_checkouts(&mut self, project: String) {
         let ticket = self.model.tickets.next();
         self.model
@@ -293,24 +301,7 @@ impl Desktop {
             move |live| async move {
                 let env = live.environment.clone();
                 let res = async {
-                    let mut branches = Vec::new();
-                    let mut offset = None;
-                    loop {
-                        let page = live
-                            .client
-                            .request(&ListBranches {
-                                project: proj.clone(),
-                                query: None,
-                                offset,
-                                limit: None,
-                            })
-                            .await?;
-                        branches.extend(page.branches);
-                        offset = page.next;
-                        if offset.is_none() {
-                            break;
-                        }
-                    }
+                    let branches = list_branches(&live.client, &proj).await?;
                     let worktrees = live
                         .client
                         .request(&ListWorktrees {
@@ -447,4 +438,29 @@ impl Desktop {
             self.model.git.error = Some("Offline".into());
         }
     }
+}
+
+/// Requests every branch page for `project`.
+async fn list_branches(
+    client: &viz_client::Client,
+    project: &str,
+) -> Result<Vec<GitBranch>, viz_client::Error> {
+    let mut branches = Vec::new();
+    let mut offset = None;
+    loop {
+        let page = client
+            .request(&ListBranches {
+                project: project.to_owned(),
+                query: None,
+                offset,
+                limit: None,
+            })
+            .await?;
+        branches.extend(page.branches);
+        let Some(next) = page.next else {
+            break;
+        };
+        offset = Some(next);
+    }
+    Ok(branches)
 }

@@ -27,6 +27,10 @@ fn option_key(id: &str) -> String {
 }
 
 /// The options column for `column`'s model.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the options column composes its levels, extras, and highlights"
+)]
 pub(super) fn column(desktop: &Desktop, column: &EffortColumn<'_>, theme: &Theme) -> El {
     let state = &desktop.model.composer.model_menu;
     let keyboard = state.column == PickerColumn::Options && state.submenu.is_none();
@@ -227,6 +231,10 @@ fn stack(label: &str, value: &str, theme: &Theme) -> El {
         )
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "highlight and editability are independent row states, not one mode"
+)]
 fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, theme: &Theme) -> El {
     let option = extra.option();
     let item = base_row(option_key(&option.id), &option.name, highlighted, theme)
@@ -326,7 +334,7 @@ pub(super) fn submenu(
             .max_w((window[0] - S16).max(0.0))
             .max_h((window[1] - S16).max(0.0))
             .child(rune_kit::popover::fit_scroll(items))
-            .anchored_fit(&option_key(&option.id), Side::Right, Align::Start, S4)
+            .anchored_fit(option_key(&option.id), Side::Right, Align::Start, S4)
             .instant_changes()
             .motion_intent(rune::MotionIntent::CUT)
             .paint_order(41),

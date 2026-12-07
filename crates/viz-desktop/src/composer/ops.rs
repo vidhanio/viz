@@ -317,7 +317,7 @@ impl Desktop {
                 self.composer_choose_completion(index, cursor, tx);
                 return;
             }
-            _ => {}
+            NavKey::Left | NavKey::Right | NavKey::Enter | NavKey::Tab => {}
         }
         self.finish_mutation(Some(tx), true);
     }
@@ -419,6 +419,10 @@ impl Desktop {
         self.model.composer.history_stash = None;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one submit path validates, queues, and clears the draft atomically"
+    )]
     fn submit_composer_input(&mut self, tx: &mut Tx) {
         if !self.model.can_send(&self.widgets.draft.text) {
             return;
@@ -452,9 +456,7 @@ impl Desktop {
             )
         } else if let Some(thread) = self.model.selection.selected() {
             if submitted.attachments.is_empty() {
-                self.model
-                    .cache
-                    .push_prompt_history(thread, prompt.clone());
+                self.model.cache.push_prompt_history(thread, prompt.clone());
             }
             let input = SendInput {
                 thread,
@@ -653,10 +655,7 @@ impl Desktop {
                 {
                     (true, &mut self.model.composer.draft)
                 } else {
-                    (
-                        false,
-                        self.model.cache.local.drafts.entry(id).or_default(),
-                    )
+                    (false, self.model.cache.local.drafts.entry(id).or_default())
                 }
             }
             AttachmentTarget::Thread(id) if self.model.selection.selected() == Some(id) => {
@@ -742,7 +741,18 @@ fn thread_prompt_history(model: &Model, thread: ThreadId) -> Vec<Prompt> {
             TimelineItem::User(user) if !user.prompt.text.trim().is_empty() => {
                 Some(user.prompt.clone())
             }
-            _ => None,
+            TimelineItem::User(_)
+            | TimelineItem::Text { .. }
+            | TimelineItem::Thinking { .. }
+            | TimelineItem::Tool(_)
+            | TimelineItem::Plan(_)
+            | TimelineItem::Compaction(_)
+            | TimelineItem::Media(_)
+            | TimelineItem::Continued { .. }
+            | TimelineItem::TurnStatus { .. }
+            | TimelineItem::TaskResult(_)
+            | TimelineItem::Notice { .. }
+            | TimelineItem::TurnEnd(_) => None,
         })
         .collect();
     let committed = history.len();
@@ -811,6 +821,10 @@ fn insert_draft_refs(draft: &mut TextEdit, refs: Vec<(viz_client::draft::PillRef
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pill insertion threads the editor, pill reference, and transaction through one operation"
+)]
 fn insert_draft_pill(
     draft: &mut TextEdit,
     start: usize,

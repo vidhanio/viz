@@ -219,6 +219,10 @@ fn checklist_body(steps: &[PlanEntry], theme: &Theme) -> El {
         }))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the plan Markdown body composes its framed header, prose, and copy control"
+)]
 fn markdown_body(desktop: &Desktop, key: &str, source: &str, theme: &Theme) -> El {
     let collapsible = should_collapse_plan(source);
     let fold_key = format!("{key}-expanded");

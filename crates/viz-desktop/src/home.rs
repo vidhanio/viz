@@ -164,6 +164,10 @@ fn state_a_hero(desktop: &Desktop, narrow: bool, theme: &Theme, layer: &mut Vec<
 
 /// State B: Project selected (`"What should we build in <project>?"` +
 /// `"or start without a project"`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the home hero composes its project, session, and start controls as one panel"
+)]
 fn state_b_hero(
     desktop: &Desktop,
     project: &Project,
@@ -276,6 +280,11 @@ fn state_b_inline_heading(project: &Project, open: bool, theme: &Theme) -> El {
         .child(text("?").font(theme.hero).color(theme.text_strong))
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines,
+    reason = "the stacked home heading composes its project name, path, and branch state"
+)]
 fn state_b_stacked_heading(
     project: &Project,
     lane_width: f32,

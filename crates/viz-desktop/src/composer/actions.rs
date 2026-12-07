@@ -78,6 +78,10 @@ pub(super) fn primary_actions(desktop: &Desktop, theme: &Theme) -> El {
     actions.child(send)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the composer action bar reads as one control row"
+)]
 fn busy_actions(actions: El, desktop: &Desktop, theme: &Theme) -> El {
     let model = &desktop.model;
     if !model.can_send(&desktop.widgets.draft.text) {

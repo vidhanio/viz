@@ -106,6 +106,10 @@ impl Desktop {
         self.push_toast(tx, key, content, TOAST_LIFE.as_secs_f64());
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an undo toast carries its message, action, and styling as one unit"
+    )]
     pub(crate) fn show_undo_toast(
         &mut self,
         tx: &mut Tx,
