@@ -458,24 +458,52 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn terminal_runs_cannot_restart() {
+    async fn a_terminal_run_keeps_its_status() {
         let pool = migrated().await;
         insert_run(&pool, 2, "completed", Some([9_u8; 16].to_vec()), None)
             .await
             .expect("insert a completed run");
 
-        for status in ["queued", "running"] {
+        for status in ["queued", "running", "cancelled", "interrupted"] {
             let error = sqlx::query("UPDATE runs SET status = ?, end_entry = NULL WHERE id = ?")
                 .bind(status)
                 .bind([2_u8; 16].to_vec())
                 .execute(&pool)
                 .await
-                .expect_err("a terminal run cannot move back to active");
+                .expect_err("a terminal run cannot change its status");
             assert!(
                 error.to_string().contains("terminal"),
                 "unexpected error for {status}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_names_a_run_of_its_own_thread() {
+        let pool = migrated().await;
+        insert_run(&pool, 7, "running", None, None)
+            .await
+            .expect("insert a run");
+        sqlx::query(
+            "INSERT INTO threads \
+             (id, title, user_title, harness, cwd, updated_at, session) \
+             VALUES (?, 'other', 0, 'echo', '/tmp', 0, '{}')",
+        )
+        .bind([8_u8; 16].to_vec())
+        .execute(&pool)
+        .await
+        .expect("insert another thread");
+        let error = sqlx::query(
+            "INSERT INTO run_requests (id, thread, run, created_at, body, state, pending) \
+             VALUES (?, ?, ?, 0, '{}', 'pending', 1)",
+        )
+        .bind([9_u8; 16].to_vec())
+        .bind([8_u8; 16].to_vec())
+        .bind([7_u8; 16].to_vec())
+        .execute(&pool)
+        .await
+        .expect_err("a request in another thread's run is rejected");
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
     }
 
     #[tokio::test]

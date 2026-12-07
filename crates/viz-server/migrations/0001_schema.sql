@@ -31,7 +31,9 @@ CREATE TABLE threads (
 
 CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
-CREATE INDEX threads_session ON threads(json_extract(session, '$.session_id'));
+-- One thread per harness session.
+CREATE UNIQUE INDEX threads_session ON threads(harness, json_extract(session, '$.session_id'))
+    WHERE json_extract(session, '$.session_id') IS NOT NULL;
 
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -57,7 +59,8 @@ CREATE TABLE runs (
         OR status IN ('cancelled', 'interrupted')
     ),
     CHECK ((failure_reason IS NULL) = (failure_certainty IS NULL)),
-    CHECK (retry_at IS NULL OR failure_reason IS NOT NULL)
+    CHECK (retry_at IS NULL OR failure_reason IS NOT NULL),
+    UNIQUE (id, thread)
 ) STRICT;
 
 -- A thread runs one attempt at a time and holds at most one pending user input.
@@ -68,24 +71,26 @@ CREATE INDEX runs_queue ON runs(thread, id) WHERE status = 'queued';
 CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
 CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
 
--- A run that ended never starts again; recovery and settlement only move a
--- run forward.
+-- A run that ended keeps how it ended; recovery and settlement only move a
+-- run forward, and the first settlement wins.
 CREATE TRIGGER runs_terminal_is_final
 BEFORE UPDATE OF status ON runs
 WHEN old.status IN ('completed', 'failed', 'cancelled', 'interrupted')
- AND new.status IN ('queued', 'running')
+ AND new.status <> old.status
 BEGIN
-    SELECT RAISE(ABORT, 'a terminal run cannot return to queued or running');
+    SELECT RAISE(ABORT, 'a terminal run keeps its status');
 END;
 
+-- A request belongs to a run of its own thread.
 CREATE TABLE run_requests (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    run BLOB NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    thread BLOB NOT NULL,
+    run BLOB NOT NULL,
     created_at INTEGER NOT NULL,
     body TEXT NOT NULL,
     state TEXT NOT NULL,
-    pending INTEGER NOT NULL CHECK (pending IN (0, 1))
+    pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
+    FOREIGN KEY (run, thread) REFERENCES runs(id, thread) ON DELETE CASCADE
 ) STRICT;
 
 CREATE INDEX run_requests_pending ON run_requests(thread, id) WHERE pending = 1;

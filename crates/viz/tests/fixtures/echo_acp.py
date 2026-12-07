@@ -6,6 +6,7 @@ import select
 import subprocess
 import sys
 import time
+import uuid
 
 
 def send(message):
@@ -95,7 +96,7 @@ def dispatch(method, params):
                 effort = params["value"]
         response = {"configOptions": config_options()}
         if method == "session/new":
-            response["sessionId"] = "echo-session"
+            response["sessionId"] = f"echo-{uuid.uuid4().hex}"
             system_prompt = "".join(
                 block["text"]
                 for block in (params.get("systemPrompt") or {}).get("content", [])
