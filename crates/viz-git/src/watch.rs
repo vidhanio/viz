@@ -550,4 +550,3 @@ async fn ignored_paths(root: &Path, paths: &HashSet<PathBuf>) -> Result<HashSet<
         _ => Err(failure(&git, &stderr)),
     }
 }
-
