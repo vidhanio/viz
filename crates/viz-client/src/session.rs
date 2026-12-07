@@ -365,6 +365,7 @@ impl SessionHandle {
 
     /// Watches `thread`, replacing the previous watch after the new baseline
     /// arrives. Returns the identity carried by that request's events.
+    #[must_use]
     pub fn watch_thread(&self, thread: ThreadId) -> WatchId {
         let request = self.request(thread);
         self.send(Control::WatchThread(request));
@@ -378,6 +379,7 @@ impl SessionHandle {
 
     /// Watches the checkout of `thread`. Returns the identity carried by that
     /// request's events.
+    #[must_use]
     pub fn watch_git(&self, thread: ThreadId) -> WatchId {
         let request = self.request(thread);
         self.send(Control::WatchGit(request));
@@ -466,6 +468,16 @@ enum Ended {
     SetupFailed(Error),
 }
 
+/// Outcome of one dial attempt.
+enum Dialed {
+    /// The handle was dropped.
+    Quit,
+    /// Try again, possibly after `at`.
+    Retry(Option<Instant>),
+    /// A live connection is ready to run.
+    Connected(Connection),
+}
+
 /// Cursors for one live connection.
 struct LiveState {
     session: SessionId,
@@ -479,6 +491,18 @@ struct LiveState {
 struct WatchedThread {
     request: WatchRequest,
     cursor: WatchCursor,
+}
+
+impl WatchedThread {
+    fn advance(&mut self, stream: StreamId, base: u64, seq: u64) -> std::result::Result<(), Ended> {
+        if self.cursor.advances(stream, base, seq) {
+            Ok(())
+        } else {
+            Err(Ended::Lost(Error::Closed(
+                "the thread watch lost its place".into(),
+            )))
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -561,42 +585,21 @@ impl Session {
         self.emit(SessionEvent::Endpoint(endpoint.to_string()));
 
         let mut retry_at = Some(Instant::now());
-        'session: loop {
+        loop {
             if !self.wait_for_retry(&mut retry_at).await {
                 self.signal();
                 return;
             }
-            let environment = self.environment.clone();
-            let mut connect = Box::pin(Client::connect(&endpoint, environment.as_deref()));
-            let connection = loop {
-                tokio::select! {
-                    result = &mut connect => break result,
-                    control = self.control.recv() => {
-                        let Some(control) = control else {
-                            self.signal();
-                            return;
-                        };
-                        let immediate = self.idle_control(control);
-                        if immediate {
-                            retry_at = Some(Instant::now());
-                            continue 'session;
-                        }
-                    }
-                }
-            };
-            let connection = match connection {
-                Ok(connection) => connection,
-                Err(error) => {
-                    let permanent = error.is_permanent();
-                    self.failed(error, false);
-                    self.signal();
-                    retry_at = (!permanent).then(|| self.schedule_retry());
+            let connection = match self.dial(&endpoint).await {
+                Dialed::Quit => return,
+                Dialed::Retry(at) => {
+                    retry_at = at;
                     continue;
                 }
+                Dialed::Connected(connection) => connection,
             };
             let connected_at = Instant::now();
-            let ended = self.drive(connection).await;
-            match ended {
+            match self.drive(connection).await {
                 Ended::Quit => return,
                 Ended::SwitchEnvironment {
                     environment,
@@ -625,6 +628,36 @@ impl Session {
                     self.signal();
                     retry_at = (!permanent).then(|| self.schedule_retry());
                 }
+            }
+        }
+    }
+
+    /// Dials once while staying responsive to controls that replace the
+    /// attempt.
+    async fn dial(&mut self, endpoint: &Endpoint) -> Dialed {
+        let environment = self.environment.clone();
+        let mut connect = Box::pin(Client::connect(endpoint, environment.as_deref()));
+        let connection = loop {
+            tokio::select! {
+                result = &mut connect => break result,
+                control = self.control.recv() => {
+                    let Some(control) = control else {
+                        self.signal();
+                        return Dialed::Quit;
+                    };
+                    if self.idle_control(control) {
+                        return Dialed::Retry(Some(Instant::now()));
+                    }
+                }
+            }
+        };
+        match connection {
+            Ok(connection) => Dialed::Connected(connection),
+            Err(error) => {
+                let permanent = error.is_permanent();
+                self.failed(error, false);
+                self.signal();
+                Dialed::Retry((!permanent).then(|| self.schedule_retry()))
             }
         }
     }
@@ -704,31 +737,9 @@ impl Session {
     /// Runs one connection from handshake to loss.
     async fn drive(&mut self, connection: Connection) -> Ended {
         let client = connection.client.clone();
-        let mut stream = self.stream;
-        let mut setup = Box::pin(establish(&client, self.selected, &mut stream));
-        let established = loop {
-            tokio::select! {
-                result = &mut setup => {
-                    break result;
-                }
-                control = self.control.recv() => {
-                    let Some(control) = control else {
-                        client.close();
-                        self.signal();
-                        return Ended::Quit;
-                    };
-                    let _immediate = self.idle_control(control);
-                    client.close();
-                    return Ended::Reconnect;
-                }
-            }
-        };
-        let established = match established {
+        let established = match self.setup(&client).await {
             Ok(established) => established,
-            Err(error) => {
-                client.close();
-                return Ended::SetupFailed(error);
-            }
+            Err(ended) => return ended,
         };
         self.selected = established.selected;
         self.stream = established.stream;
@@ -741,7 +752,7 @@ impl Session {
             state,
             ..
         } = established;
-        let mut state = LiveState {
+        let state = LiveState {
             session: self.identity,
             ..state
         };
@@ -766,8 +777,43 @@ impl Session {
             }),
         });
         self.signal();
+        self.run_connection(client, connection.notifications, state)
+            .await
+    }
 
-        let mut notifications = connection.notifications;
+    /// Establishes baselines, cancelling the attempt if a control replaces it.
+    async fn setup(&mut self, client: &Client) -> std::result::Result<Established, Ended> {
+        let mut stream = self.stream;
+        let mut setup = Box::pin(establish(client, self.selected, &mut stream));
+        let established = tokio::select! {
+            result = &mut setup => result,
+            control = self.control.recv() => {
+                let Some(control) = control else {
+                    client.close();
+                    self.signal();
+                    return Err(Ended::Quit);
+                };
+                let _immediate = self.idle_control(control);
+                client.close();
+                return Err(Ended::Reconnect);
+            }
+        };
+        match established {
+            Ok(established) => Ok(established),
+            Err(error) => {
+                client.close();
+                Err(Ended::SetupFailed(error))
+            }
+        }
+    }
+
+    /// Watches Git, then pumps changes until this connection ends.
+    async fn run_connection(
+        &mut self,
+        client: Client,
+        mut notifications: viz_rpc::Notifications,
+        mut state: LiveState,
+    ) -> Ended {
         let mut result = if let Some(request) = self.git {
             self.watch_git(&client, &mut state, request).await
         } else {
@@ -878,7 +924,8 @@ impl Session {
         }
         match delta.change {
             ThreadChange::Live(update) => {
-                // Live deltas reuse the baseline sequence instead of advancing it.
+                // Live deltas reuse the baseline sequence instead of advancing
+                // it.
                 if !watched
                     .cursor
                     .is_current(delta.stream, delta.base, delta.seq)
@@ -897,11 +944,7 @@ impl Session {
                 });
             }
             ThreadChange::Cursor => {
-                if !watched.cursor.advances(delta.stream, delta.base, delta.seq) {
-                    return Err(Ended::Lost(Error::Closed(
-                        "the thread watch lost its place".into(),
-                    )));
-                }
+                watched.advance(delta.stream, delta.base, delta.seq)?;
                 state.thread = Some(watched);
             }
             ThreadChange::Reset => {
@@ -909,41 +952,12 @@ impl Session {
                     "the thread watch was reset".into(),
                 )));
             }
-            ThreadChange::State(mut value) => {
-                if !watched.cursor.advances(delta.stream, delta.base, delta.seq) {
-                    return Err(Ended::Lost(Error::Closed(
-                        "the thread watch lost its place".into(),
-                    )));
-                }
-                match value
-                    .hydrate_thread_state(client, watched.request.thread)
-                    .await
-                {
-                    Ok(()) => {
-                        state.thread = Some(watched);
-                        self.emit(SessionEvent::Change {
-                            session: state.session,
-                            change: Change::Thread {
-                                request: watched.request.id,
-                                thread: watched.request.thread,
-                                change: ThreadChange::State(value),
-                            },
-                        });
-                    }
-                    // The thread was deleted between the change and its
-                    // hydration; the workspace watch reports the removal.
-                    Err(error) if is_missing(&error) => {
-                        state.thread = Some(watched);
-                    }
-                    Err(error) => return Err(Ended::Lost(error)),
-                }
+            ThreadChange::State(value) => {
+                watched.advance(delta.stream, delta.base, delta.seq)?;
+                self.thread_state(client, state, watched, value).await?;
             }
             ThreadChange::Upsert(change) => {
-                if !watched.cursor.advances(delta.stream, delta.base, delta.seq) {
-                    return Err(Ended::Lost(Error::Closed(
-                        "the thread watch lost its place".into(),
-                    )));
-                }
+                watched.advance(delta.stream, delta.base, delta.seq)?;
                 state.thread = Some(watched);
                 self.emit(SessionEvent::Change {
                     session: state.session,
@@ -956,6 +970,39 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    async fn thread_state(
+        &self,
+        client: &Client,
+        state: &mut LiveState,
+        watched: WatchedThread,
+        mut value: Box<ThreadState>,
+    ) -> std::result::Result<(), Ended> {
+        match value
+            .hydrate_thread_state(client, watched.request.thread)
+            .await
+        {
+            Ok(()) => {
+                state.thread = Some(watched);
+                self.emit(SessionEvent::Change {
+                    session: state.session,
+                    change: Change::Thread {
+                        request: watched.request.id,
+                        thread: watched.request.thread,
+                        change: ThreadChange::State(value),
+                    },
+                });
+                Ok(())
+            }
+            // The thread was deleted between the change and its hydration; the
+            // workspace watch reports the removal.
+            Err(error) if is_missing(&error) => {
+                state.thread = Some(watched);
+                Ok(())
+            }
+            Err(error) => Err(Ended::Lost(error)),
+        }
     }
 
     fn git_delta(
