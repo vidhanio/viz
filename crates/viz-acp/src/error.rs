@@ -1,3 +1,8 @@
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "`Error` impls split between `error` and `failure`; the adapter details live here"
+)]
+
 use std::{io, path::PathBuf};
 
 use agent_client_protocol::ErrorCode;

@@ -1,5 +1,10 @@
 //! Spawns, scrubs, and supervises harness processes.
 
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "`Harnesses` impls split between `process` and `options`; the process registry lives here"
+)]
+
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,

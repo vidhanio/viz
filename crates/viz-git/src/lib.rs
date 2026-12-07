@@ -4,11 +4,6 @@
 //! that own their rules (hooks, locks, branch validation). Cancelling a call
 //! drops and kills the Git process.
 
-#![expect(
-    clippy::multiple_inherent_impl,
-    reason = "domain-type methods live beside the module that implements each operation"
-)]
-
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},

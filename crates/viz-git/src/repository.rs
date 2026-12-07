@@ -1,5 +1,10 @@
 //! Checkout identity and discovery through `git rev-parse`.
 
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "`Repository` and `Identity` impls split across `branches`, `changes`, and `watch`"
+)]
+
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;

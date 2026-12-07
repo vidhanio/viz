@@ -232,46 +232,68 @@ impl Repository {
             truncated,
         })
     }
-}
 
-impl Patches {
-    fn collect_changes(
-        &mut self,
-        raw: Vec<RawFile>,
-        budget: &mut Budget,
-        limit: &mut FileLimit,
-    ) -> Vec<ChangedFile> {
-        let mut out = Vec::new();
-        for file in raw {
-            if !limit.take() {
-                break;
-            }
-            let file = self.attach(file, &mut limit.cut).file;
-            if !budget.push_changed(file, &mut out) {
-                limit.cut = true;
-                break;
-            }
-        }
-        out
+    async fn read_status(&self, cancel: &CancellationToken) -> Result<Status, Error> {
+        let mut git = command(self.open_path());
+        git.args([
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ]);
+        let output = run(git, cancel).await?;
+        Status::parse(&output)
     }
 
-    fn collect_diffs(
-        &mut self,
-        raw: Vec<RawFile>,
-        budget: &mut Budget,
-        limit: &mut FileLimit,
-    ) -> Vec<FileDiff> {
-        let mut out = Vec::new();
-        for raw in raw {
-            if !limit.take() {
-                break;
+    async fn tracked(
+        &self,
+        stage: Stage,
+        conflicts: &HashSet<PathBuf>,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<RawFile>, Patches), Error> {
+        let mut git = self.diff_command(stage);
+        git.args([
+            "--raw",
+            "--patch",
+            "-z",
+            "--submodule=short",
+            "-U3",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]);
+        let (output, truncated) = run_limited(git, limit, cancel).await?;
+        parse_tracked(&output, truncated, conflicts)
+    }
+
+    fn diff_command(&self, stage: Stage) -> Command {
+        let mut git = command(self.open_path());
+        git.args([
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.relative=false",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+        ]);
+        match stage {
+            Stage::Index => {
+                git.args(["-c", "diff.renames=true", "diff", "--cached"]);
             }
-            let entry = self.attach(raw, &mut limit.cut);
-            if !budget.push_diff(entry, &mut out, &mut limit.cut) {
-                break;
+            Stage::Worktree => {
+                // An unstaged rename is a deletion plus an untracked file, just
+                // as `git status` reports it.
+                git.args(["diff", "--no-renames"]);
             }
         }
-        out
+        git.args(["--no-ext-diff", "--no-textconv", "--no-relative"]);
+        git
     }
 }
 
@@ -341,6 +363,32 @@ impl Status {
         }
         Ok(())
     }
+
+    fn parse(output: &[u8]) -> Result<Self, Error> {
+        let mut status = Self::default();
+        for record in output.split(|byte| *byte == 0) {
+            if let Some(rest) = record.strip_prefix(b"u ") {
+                let fields = rest.splitn(10, |byte| *byte == b' ').collect::<Vec<_>>();
+                if fields.len() != 10 {
+                    return Err(Error::Invalid("git status output"));
+                }
+                status.conflicts.push(Conflict {
+                    old_mode: mode(fields[3])?,
+                    new_mode: mode(fields[5])?,
+                    path: bytes_path(fields[9]),
+                });
+            } else if let Some(path) = record.strip_prefix(b"? ") {
+                let (path, directory) = path
+                    .strip_suffix(b"/")
+                    .map_or((path, false), |path| (path, true));
+                status.untracked.push(UntrackedEntry {
+                    path: bytes_path(path),
+                    directory,
+                });
+            }
+        }
+        Ok(status)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -383,49 +431,6 @@ struct UntrackedEntry {
     directory: bool,
 }
 
-impl Repository {
-    async fn read_status(&self, cancel: &CancellationToken) -> Result<Status, Error> {
-        let mut git = command(self.open_path());
-        git.args([
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ]);
-        let output = run(git, cancel).await?;
-        Status::parse(&output)
-    }
-}
-
-impl Status {
-    fn parse(output: &[u8]) -> Result<Self, Error> {
-        let mut status = Self::default();
-        for record in output.split(|byte| *byte == 0) {
-            if let Some(rest) = record.strip_prefix(b"u ") {
-                let fields = rest.splitn(10, |byte| *byte == b' ').collect::<Vec<_>>();
-                if fields.len() != 10 {
-                    return Err(Error::Invalid("git status output"));
-                }
-                status.conflicts.push(Conflict {
-                    old_mode: mode(fields[3])?,
-                    new_mode: mode(fields[5])?,
-                    path: bytes_path(fields[9]),
-                });
-            } else if let Some(path) = record.strip_prefix(b"? ") {
-                let (path, directory) = path
-                    .strip_suffix(b"/")
-                    .map_or((path, false), |path| (path, true));
-                status.untracked.push(UntrackedEntry {
-                    path: bytes_path(path),
-                    directory,
-                });
-            }
-        }
-        Ok(status)
-    }
-}
-
 #[derive(Debug)]
 struct RawFile {
     old_path: Option<PathBuf>,
@@ -434,58 +439,6 @@ struct RawFile {
     new_mode: Option<u16>,
     kind: FileKind,
     sections: usize,
-}
-
-impl Repository {
-    async fn tracked(
-        &self,
-        stage: Stage,
-        conflicts: &HashSet<PathBuf>,
-        limit: usize,
-        cancel: &CancellationToken,
-    ) -> Result<(Vec<RawFile>, Patches), Error> {
-        let mut git = self.diff_command(stage);
-        git.args([
-            "--raw",
-            "--patch",
-            "-z",
-            "--submodule=short",
-            "-U3",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ]);
-        let (output, truncated) = run_limited(git, limit, cancel).await?;
-        parse_tracked(&output, truncated, conflicts)
-    }
-
-    fn diff_command(&self, stage: Stage) -> Command {
-        let mut git = command(self.open_path());
-        git.args([
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.relative=false",
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.suppressBlankEmpty=false",
-        ]);
-        match stage {
-            Stage::Index => {
-                git.args(["-c", "diff.renames=true", "diff", "--cached"]);
-            }
-            Stage::Worktree => {
-                // An unstaged rename is a deletion plus an untracked file, just
-                // as `git status` reports it.
-                git.args(["diff", "--no-renames"]);
-            }
-        }
-        git.args(["--no-ext-diff", "--no-textconv", "--no-relative"]);
-        git
-    }
 }
 
 fn parse_tracked(
@@ -564,6 +517,53 @@ impl RawFile {
         }
         Ok((files, incomplete))
     }
+
+    fn parse(meta: &RawMeta<'_>, paths: RawPaths) -> Result<Self, Error> {
+        let kind = match meta.letter {
+            b'A' => FileKind::Added,
+            b'D' => FileKind::Deleted,
+            b'M' => FileKind::Modified,
+            b'R' => FileKind::Renamed,
+            b'C' => FileKind::Copied,
+            b'T' => FileKind::TypeChanged,
+            _ => FileKind::Other,
+        };
+        Ok(Self {
+            old_path: paths.old,
+            new_path: paths.new,
+            old_mode: mode(meta.old_mode)?,
+            new_mode: mode(meta.new_mode)?,
+            kind,
+            sections: usize::from(meta.letter == b'T') + 1,
+        })
+    }
+
+    fn display_paths(&self) -> Option<(&Path, &Path)> {
+        match (self.old_path.as_deref(), self.new_path.as_deref()) {
+            (Some(old), Some(new)) => Some((old, new)),
+            (Some(old), None) => Some((old, old)),
+            (None, Some(new)) => Some((new, new)),
+            (None, None) => None,
+        }
+    }
+
+    fn patch_header_matches(&self, header: &[u8]) -> bool {
+        let Some((old, new)) = self.display_paths() else {
+            return false;
+        };
+        let old_plain = prefixed_path(b"a/", old);
+        let new_plain = prefixed_path(b"b/", new);
+        let old_quoted = quote_path(&old_plain);
+        let new_quoted = quote_path(&new_plain);
+        [
+            patch_header(&old_plain, &new_plain),
+            patch_header(&old_quoted, &new_plain),
+            patch_header(&old_plain, &new_quoted),
+            patch_header(&old_quoted, &new_quoted),
+        ]
+        .iter()
+        .any(|candidate| candidate == header)
+    }
 }
 
 struct RawFields<'a> {
@@ -588,28 +588,6 @@ impl<'a> Iterator for RawFields<'a> {
         let field = &self.remaining[..end];
         self.remaining = &self.remaining[end + 1..];
         Some(field)
-    }
-}
-
-impl RawFile {
-    fn parse(meta: &RawMeta<'_>, paths: RawPaths) -> Result<Self, Error> {
-        let kind = match meta.letter {
-            b'A' => FileKind::Added,
-            b'D' => FileKind::Deleted,
-            b'M' => FileKind::Modified,
-            b'R' => FileKind::Renamed,
-            b'C' => FileKind::Copied,
-            b'T' => FileKind::TypeChanged,
-            _ => FileKind::Other,
-        };
-        Ok(Self {
-            old_path: paths.old,
-            new_path: paths.new,
-            old_mode: mode(meta.old_mode)?,
-            new_mode: mode(meta.new_mode)?,
-            kind,
-            sections: usize::from(meta.letter == b'T') + 1,
-        })
     }
 }
 
@@ -700,6 +678,45 @@ struct Patches {
 }
 
 impl Patches {
+    fn collect_changes(
+        &mut self,
+        raw: Vec<RawFile>,
+        budget: &mut Budget,
+        limit: &mut FileLimit,
+    ) -> Vec<ChangedFile> {
+        let mut out = Vec::new();
+        for file in raw {
+            if !limit.take() {
+                break;
+            }
+            let file = self.attach(file, &mut limit.cut).file;
+            if !budget.push_changed(file, &mut out) {
+                limit.cut = true;
+                break;
+            }
+        }
+        out
+    }
+
+    fn collect_diffs(
+        &mut self,
+        raw: Vec<RawFile>,
+        budget: &mut Budget,
+        limit: &mut FileLimit,
+    ) -> Vec<FileDiff> {
+        let mut out = Vec::new();
+        for raw in raw {
+            if !limit.take() {
+                break;
+            }
+            let entry = self.attach(raw, &mut limit.cut);
+            if !budget.push_diff(entry, &mut out, &mut limit.cut) {
+                break;
+            }
+        }
+        out
+    }
+
     fn take(&mut self, raw: &RawFile) -> (Vec<InProgressPatch>, bool) {
         let mut taken = Vec::with_capacity(raw.sections);
         for _ in 0..raw.sections {
@@ -719,6 +736,59 @@ impl Patches {
             self.truncated = true;
         }
         (taken, complete)
+    }
+
+    fn parse(output: &[u8], truncated: bool) -> Self {
+        let mut parser = PatchParser::default();
+        for line in output.split_inclusive(|byte| *byte == b'\n') {
+            if truncated && !line.ends_with(b"\n") {
+                break;
+            }
+            parser.line(line);
+        }
+        parser.finish(truncated);
+        Self {
+            sections: parser.sections.into(),
+            truncated,
+        }
+    }
+
+    fn attach(&mut self, raw: RawFile, incomplete: &mut bool) -> FileDiff {
+        let (sections, complete) = self.take(&raw);
+        let section_incomplete = sections.iter().any(|section| section.incomplete);
+        if !complete || section_incomplete {
+            *incomplete = true;
+        }
+        let binary = sections.iter().any(|section| section.binary);
+        let hunks = sections
+            .into_iter()
+            .flat_map(|section| section.hunks)
+            .collect::<Vec<_>>();
+        let content = if is_commit(raw.old_mode) || is_commit(raw.new_mode) {
+            DiffContent::Submodule
+        } else if binary {
+            DiffContent::Binary
+        } else if hunks.is_empty() && (!complete || section_incomplete) {
+            DiffContent::Unavailable
+        } else {
+            DiffContent::Text(hunks)
+        };
+        let stats = match &content {
+            DiffContent::Text(hunks) => Some(LineStats::from_hunks(hunks)),
+            DiffContent::Binary | DiffContent::Submodule | DiffContent::Unavailable => None,
+        };
+        FileDiff {
+            file: ChangedFile {
+                old_path: raw.old_path,
+                new_path: raw.new_path,
+                kind: raw.kind,
+                incomplete: !complete || section_incomplete,
+                stats,
+            },
+            old_mode: raw.old_mode,
+            new_mode: raw.new_mode,
+            content,
+        }
     }
 }
 
@@ -838,54 +908,8 @@ impl PatchParser {
     }
 }
 
-impl Patches {
-    fn parse(output: &[u8], truncated: bool) -> Self {
-        let mut parser = PatchParser::default();
-        for line in output.split_inclusive(|byte| *byte == b'\n') {
-            if truncated && !line.ends_with(b"\n") {
-                break;
-            }
-            parser.line(line);
-        }
-        parser.finish(truncated);
-        Self {
-            sections: parser.sections.into(),
-            truncated,
-        }
-    }
-}
-
 fn line_without_newline(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
-}
-
-impl RawFile {
-    fn display_paths(&self) -> Option<(&Path, &Path)> {
-        match (self.old_path.as_deref(), self.new_path.as_deref()) {
-            (Some(old), Some(new)) => Some((old, new)),
-            (Some(old), None) => Some((old, old)),
-            (None, Some(new)) => Some((new, new)),
-            (None, None) => None,
-        }
-    }
-
-    fn patch_header_matches(&self, header: &[u8]) -> bool {
-        let Some((old, new)) = self.display_paths() else {
-            return false;
-        };
-        let old_plain = prefixed_path(b"a/", old);
-        let new_plain = prefixed_path(b"b/", new);
-        let old_quoted = quote_path(&old_plain);
-        let new_quoted = quote_path(&new_plain);
-        [
-            patch_header(&old_plain, &new_plain),
-            patch_header(&old_quoted, &new_plain),
-            patch_header(&old_plain, &new_quoted),
-            patch_header(&old_quoted, &new_quoted),
-        ]
-        .iter()
-        .any(|candidate| candidate == header)
-    }
 }
 
 fn prefixed_path(prefix: &[u8], path: &Path) -> Vec<u8> {
@@ -930,46 +954,6 @@ fn quote_path(path: &[u8]) -> Vec<u8> {
 
 const fn needs_quote(byte: u8) -> bool {
     byte < 0x20 || byte == 0x7f || byte == b'"' || byte == b'\\'
-}
-
-impl Patches {
-    fn attach(&mut self, raw: RawFile, incomplete: &mut bool) -> FileDiff {
-        let (sections, complete) = self.take(&raw);
-        let section_incomplete = sections.iter().any(|section| section.incomplete);
-        if !complete || section_incomplete {
-            *incomplete = true;
-        }
-        let binary = sections.iter().any(|section| section.binary);
-        let hunks = sections
-            .into_iter()
-            .flat_map(|section| section.hunks)
-            .collect::<Vec<_>>();
-        let content = if is_commit(raw.old_mode) || is_commit(raw.new_mode) {
-            DiffContent::Submodule
-        } else if binary {
-            DiffContent::Binary
-        } else if hunks.is_empty() && (!complete || section_incomplete) {
-            DiffContent::Unavailable
-        } else {
-            DiffContent::Text(hunks)
-        };
-        let stats = match &content {
-            DiffContent::Text(hunks) => Some(LineStats::from_hunks(hunks)),
-            DiffContent::Binary | DiffContent::Submodule | DiffContent::Unavailable => None,
-        };
-        FileDiff {
-            file: ChangedFile {
-                old_path: raw.old_path,
-                new_path: raw.new_path,
-                kind: raw.kind,
-                incomplete: !complete || section_incomplete,
-                stats,
-            },
-            old_mode: raw.old_mode,
-            new_mode: raw.new_mode,
-            content,
-        }
-    }
 }
 
 const fn is_commit(mode: Option<u16>) -> bool {
@@ -1154,20 +1138,18 @@ impl ChangedFile {
     fn cost(&self) -> usize {
         CHANGE_COST + paths_cost(self.old_path.as_deref(), self.new_path.as_deref())
     }
-}
 
-impl FileDiff {
-    fn cost(&self) -> usize {
-        FILE_COST + paths_cost(self.file.old_path.as_deref(), self.file.new_path.as_deref())
-    }
-}
-
-impl ChangedFile {
     fn path(&self) -> &Path {
         self.new_path
             .as_deref()
             .or(self.old_path.as_deref())
             .unwrap_or_else(|| Path::new(""))
+    }
+}
+
+impl FileDiff {
+    fn cost(&self) -> usize {
+        FILE_COST + paths_cost(self.file.old_path.as_deref(), self.file.new_path.as_deref())
     }
 }
 

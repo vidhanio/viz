@@ -95,15 +95,7 @@ impl Repository {
         tokio::spawn(state.drive(events, debounce, overflow));
         Ok(StatusWatch { changes: receiver })
     }
-}
 
-#[derive(Debug)]
-struct Target {
-    identity: Identity,
-    submodules: Vec<PathBuf>,
-}
-
-impl Repository {
     async fn submodules(&self, cancel: &CancellationToken) -> Result<Vec<PathBuf>, Error> {
         if self.identity().checkout.is_none() {
             return Ok(Vec::new());
@@ -113,6 +105,12 @@ impl Repository {
         let output = run(git, cancel).await?;
         Ok(parse_submodules(&output))
     }
+}
+
+#[derive(Debug)]
+struct Target {
+    identity: Identity,
+    submodules: Vec<PathBuf>,
 }
 
 fn parse_submodules(output: &[u8]) -> Vec<PathBuf> {
@@ -144,6 +142,38 @@ impl Target {
         let mut seen = HashSet::new();
         paths.retain(|spec| seen.insert(spec.path.clone()));
         Ok(paths)
+    }
+
+    fn classify(&self, path: &Path) -> Relevance {
+        let identity = &self.identity;
+        if let Ok(relative) = path.strip_prefix(&identity.git_dir) {
+            return metadata(relative);
+        }
+        if let Ok(relative) = path.strip_prefix(&identity.common_dir) {
+            return metadata(relative);
+        }
+        if let Some(checkout) = &identity.checkout
+            && let Ok(relative) = path.strip_prefix(checkout)
+        {
+            if let Ok(relative) = relative.strip_prefix(".git") {
+                return metadata(relative);
+            }
+            if let Some(relative) = nested_git(relative) {
+                return if relative.as_os_str().is_empty() {
+                    Relevance::Ignore
+                } else {
+                    metadata(relative)
+                };
+            }
+            if self
+                .submodules
+                .iter()
+                .any(|submodule| relative.starts_with(submodule))
+            {
+                return Relevance::Metadata;
+            }
+        }
+        Relevance::Worktree
     }
 }
 
@@ -232,40 +262,6 @@ enum Relevance {
     Worktree,
     Metadata,
     Ignore,
-}
-
-impl Target {
-    fn classify(&self, path: &Path) -> Relevance {
-        let identity = &self.identity;
-        if let Ok(relative) = path.strip_prefix(&identity.git_dir) {
-            return metadata(relative);
-        }
-        if let Ok(relative) = path.strip_prefix(&identity.common_dir) {
-            return metadata(relative);
-        }
-        if let Some(checkout) = &identity.checkout
-            && let Ok(relative) = path.strip_prefix(checkout)
-        {
-            if let Ok(relative) = relative.strip_prefix(".git") {
-                return metadata(relative);
-            }
-            if let Some(relative) = nested_git(relative) {
-                return if relative.as_os_str().is_empty() {
-                    Relevance::Ignore
-                } else {
-                    metadata(relative)
-                };
-            }
-            if self
-                .submodules
-                .iter()
-                .any(|submodule| relative.starts_with(submodule))
-            {
-                return Relevance::Metadata;
-            }
-        }
-        Relevance::Worktree
-    }
 }
 
 fn nested_git(path: &Path) -> Option<&Path> {

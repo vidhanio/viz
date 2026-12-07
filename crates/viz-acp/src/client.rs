@@ -1,5 +1,10 @@
 //! ACP client handle, initialization handshake, and session lifecycle.
 
+#![expect(
+    clippy::multiple_inherent_impl,
+    reason = "`Client` impls split between `client` and `options`; the connection handle lives here"
+)]
+
 use std::{
     fmt,
     future::Future,

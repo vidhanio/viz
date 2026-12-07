@@ -192,13 +192,7 @@ impl Repository {
         run(git, cancel).await?;
         Ok(())
     }
-}
 
-fn branch_ref(branch: &str) -> String {
-    format!("refs/heads/{branch}")
-}
-
-impl Repository {
     async fn resolve_base(&self, base: &str, cancel: &CancellationToken) -> Result<String, Error> {
         let mut git = command(self.open_path());
         git.args(["rev-parse", "--verify", "--end-of-options"])
@@ -210,9 +204,7 @@ impl Repository {
         }
         Ok(oid)
     }
-}
 
-impl Repository {
     // Claiming runs without cancellation so a completed update can be rolled
     // back by reference value instead of being left behind as unconfirmed work.
     async fn claim_branch(&self, branch: &str, base_oid: &str) -> Result<bool, Error> {
@@ -287,6 +279,35 @@ impl Repository {
             tracing::warn!(%error, "failed to delete claimed branch");
         }
     }
+
+    async fn for_each_ref(&self, cancel: &CancellationToken) -> Result<Refs, Error> {
+        let mut git = command(self.open_path());
+        git.args([
+            "-c",
+            "core.quotePath=false",
+            "for-each-ref",
+            "--format=%(refname)%00%(upstream:short)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ]);
+        let output = run(git, cancel).await?;
+        Refs::parse(&output)
+    }
+
+    async fn configured_default(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, Error> {
+        let mut git = command(self.open_path());
+        git.args(["config", "--get", "--default", "", "init.defaultBranch"]);
+        let output = run(git, cancel).await?;
+        let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
+        Ok((!name.is_empty()).then_some(name))
+    }
+}
+
+fn branch_ref(branch: &str) -> String {
+    format!("refs/heads/{branch}")
 }
 
 async fn reserve_path(path: &Path) -> Result<(), Error> {
@@ -384,22 +405,6 @@ async fn stop_hook(child: &mut Box<dyn ChildWrapper>) {
     }
 }
 
-impl Repository {
-    async fn for_each_ref(&self, cancel: &CancellationToken) -> Result<Refs, Error> {
-        let mut git = command(self.open_path());
-        git.args([
-            "-c",
-            "core.quotePath=false",
-            "for-each-ref",
-            "--format=%(refname)%00%(upstream:short)%00%(symref)",
-            "refs/heads",
-            "refs/remotes",
-        ]);
-        let output = run(git, cancel).await?;
-        Refs::parse(&output)
-    }
-}
-
 impl Refs {
     fn parse(output: &[u8]) -> Result<Self, Error> {
         let mut refs = Self::default();
@@ -451,19 +456,6 @@ impl Refs {
         {
             self.default = Some(String::from_utf8_lossy(branch).into_owned());
         }
-    }
-}
-
-impl Repository {
-    async fn configured_default(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<Option<String>, Error> {
-        let mut git = command(self.open_path());
-        git.args(["config", "--get", "--default", "", "init.defaultBranch"]);
-        let output = run(git, cancel).await?;
-        let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
-        Ok((!name.is_empty()).then_some(name))
     }
 }
 
