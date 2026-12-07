@@ -444,7 +444,7 @@ impl Delegations {
                     .read_blob(info.reference.blob.as_str(), info.size)
                     .await?;
                 self.peers
-                    .push_blob(&task.environment, info.reference.blob.as_str(), bytes)
+                    .push_blob(&task.environment, &info.reference, bytes)
                     .await?;
             }
             prompt.append_attachment(PromptAttachment {

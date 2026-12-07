@@ -17,9 +17,10 @@ pub(crate) struct Delegation {
     /// An earlier child of the same thread to give the task to.
     #[serde(default)]
     pub(crate) thread: Option<ThreadId>,
-    /// Attachments of the delegating thread the child receives.
+    /// Attachments of the delegating thread the child receives, named as
+    /// the parent's prompt names them.
     #[serde(default)]
-    pub(crate) attachments: Vec<String>,
+    pub(crate) attachments: Vec<viz_protocol::BlobRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,16 +598,17 @@ impl Workspace {
             .await
     }
 
-    /// Metadata for the blob digests `ids` attached to a delegated task.
+    /// The stored size of each attachment of a delegated task, keeping the
+    /// name and media type its reference gives.
     pub(crate) async fn attachment_infos(
         &self,
-        ids: Vec<String>,
+        references: Vec<viz_protocol::BlobRef>,
     ) -> Result<Vec<viz_protocol::BlobInfo>, Error> {
-        if ids.is_empty() {
+        if references.is_empty() {
             return Ok(Vec::new());
         }
         self.db
-            .read(async move |db| super::blobs::infos(db, &ids).await)
+            .read(async move |db| super::blobs::infos(db, references).await)
             .await
     }
 

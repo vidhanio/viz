@@ -88,7 +88,12 @@ async fn referenced_blobs(db: &mut SqliteConnection) -> Result<HashSet<String>, 
     .await?;
     for raw in delegation_inputs {
         let delegation: Delegation = super::from_json(&raw)?;
-        referenced.extend(delegation.attachments);
+        referenced.extend(
+            delegation
+                .attachments
+                .into_iter()
+                .map(|reference| reference.blob.to_string()),
+        );
     }
 
     Ok(referenced)

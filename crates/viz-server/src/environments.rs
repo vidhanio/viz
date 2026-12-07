@@ -234,7 +234,12 @@ impl Peers {
     }
 
     /// Uploads a raw blob over the peer's link before a task references it.
-    pub(crate) async fn push_blob(&self, id: &str, sha: &str, bytes: Vec<u8>) -> Result<(), Error> {
+    pub(crate) async fn push_blob(
+        &self,
+        id: &str,
+        reference: &viz_protocol::BlobRef,
+        bytes: Vec<u8>,
+    ) -> Result<(), Error> {
         let peer = self.require(id)?;
         let _permit = peer
             .permits
@@ -246,8 +251,8 @@ impl Peers {
             match timeout(
                 UPLOAD_TIMEOUT,
                 client.request(&PutBlob {
-                    name: sha.to_owned(),
-                    mime: "application/octet-stream".to_owned(),
+                    name: reference.name.clone(),
+                    mime: reference.mime.clone(),
                     data: Base64Bytes(bytes),
                 }),
             )
@@ -259,7 +264,7 @@ impl Peers {
         }
         .await;
         let uploaded = Self::finish(id, reply)?;
-        if uploaded.reference.blob.as_str() != sha {
+        if uploaded.reference.blob != reference.blob {
             return Err(Error::invalid(format!(
                 "environment {id} returned the wrong uploaded blob digest"
             )));

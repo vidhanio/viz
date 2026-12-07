@@ -1792,12 +1792,35 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
                 && child.parent_environment.as_deref() == Some("smoke")
         }));
 
-        let next = client
-            .request(&delegate(Some(id), "second delivery", "second-delivery")?)
-            .await?;
+        // An attachment reaches the peer under its own name and media type.
+        let notes = b"remote notes\n";
+        let stored =
+            viz_client::content::put_blob(&client.requests(), "notes.txt", "text/plain", notes)
+                .await?;
+        let mut second = delegate(Some(id), "second delivery", "second-delivery")?;
+        second.attachments = vec![viz_client::protocol::BlobRef {
+            blob: stored.reference.blob.clone(),
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+        }];
+        let next = client.request(&second).await?;
         ensure!(next.id == id);
         let waited = origin.cli(&["agent", "wait", &id.to_string()]).await?;
-        ensure!(waited.trim() == "echo: second delivery");
+        ensure!(
+            waited.trim().starts_with("echo: second delivery") && waited.contains("notes.txt"),
+            "the child's prompt lost the attachment's name: {waited:?}"
+        );
+        let pushed = viz_client::content::read_blob(
+            &peer_client.requests(),
+            &stored.reference.blob,
+            notes.len(),
+        )
+        .await?;
+        ensure!(
+            pushed.mime == "text/plain" && pushed.bytes == notes,
+            "the peer stored the attachment as {:?}",
+            pushed.mime
+        );
         let earlier = client
             .request(&ReadChild {
                 thread: id,

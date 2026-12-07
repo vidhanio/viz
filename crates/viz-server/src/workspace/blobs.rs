@@ -517,27 +517,22 @@ pub(super) async fn validate_prompt(
     Ok(())
 }
 
-/// Looks up stored metadata for each blob digest in `ids`.
+/// The stored size of each blob `references` names. A reference keeps its
+/// own name and media type: the blob stores bytes, which any number of
+/// references may name differently.
 pub(super) async fn infos(
     db: &mut SqliteConnection,
-    ids: &[String],
+    references: Vec<BlobRef>,
 ) -> Result<Vec<BlobInfo>, Error> {
-    let mut infos = Vec::with_capacity(ids.len());
-    for id in ids {
-        let digest = BlobDigest::try_from(id.clone())?;
-        let key = digest.as_str();
-        let row = sqlx::query!("SELECT size, mime FROM blobs WHERE id = ?1", key)
-            .fetch_optional(&mut *db)
+    let mut infos = Vec::with_capacity(references.len());
+    for reference in references {
+        validate_name(&reference.name)?;
+        let size = blob_size(db, reference.blob.as_str())
             .await?
-            .ok_or_else(|| Error::invalid(format!("attachment blob {digest} is not stored")))?;
-        infos.push(BlobInfo {
-            reference: BlobRef {
-                name: format!("attachment-{}", &key[..8]),
-                blob: digest,
-                mime: row.mime,
-            },
-            size: u64::try_from(row.size).map_err(Error::corrupt)?,
-        });
+            .ok_or_else(|| {
+                Error::invalid(format!("attachment blob {} is not stored", reference.blob))
+            })?;
+        infos.push(BlobInfo { reference, size });
     }
     Ok(infos)
 }

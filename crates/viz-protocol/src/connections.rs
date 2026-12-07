@@ -288,9 +288,11 @@ pub struct DelegateThread {
     /// An existing child of `parent` to give the task to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
-    /// Ids of the parent's attachments to hand the child.
+    /// Attachments of the parent's to hand the child, each as the parent's
+    /// prompt references it: the stored blob with its own name and media
+    /// type, which the child's prompt keeps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<String>,
+    pub attachments: Vec<crate::BlobRef>,
     /// Idempotency key: a retry with the same id returns the same task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
