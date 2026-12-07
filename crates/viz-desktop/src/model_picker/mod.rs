@@ -177,7 +177,7 @@ fn popover(s: &Desktop, window: [f32; 2], t: &Theme, layer: &mut Vec<El>) {
                 .on_pick(|s: &mut Desktop, index, tx| {
                     s.model_picker_set_fast(index == 1, tx);
                 })
-                .build(&t.k),
+                .build(&t.kit),
             );
         content = content.child(ui::rule(t)).child(footer);
     }

@@ -44,7 +44,7 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
             let query = s.widgets.git_query.text.clone();
             s.git_search(query, tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key(super::GIT_BRANCH_SEARCH);
     let mut shell = ui::combobox_shell("git-branch-scroll")
         .width(CARD_WIDTH)
@@ -68,7 +68,7 @@ fn picker(s: &Desktop, t: &'static Theme) -> ui::ComboboxShell {
         rune_kit::Switch::new(git.remote_base)
             .label("Start from remote")
             .on_toggle_tx(|s: &mut Desktop, tx| s.git_toggle_remote_base(tx))
-            .build(&t.k),
+            .build(&t.kit),
     );
     shell
 }
@@ -107,7 +107,7 @@ fn branch_list(count: usize, version: u64, busy: bool, t: &'static Theme) -> El 
                             .map_or_else(rune::el, |choice| branch_row(s, &choice, t))
                     },
                 )
-                .virtual_rows_version((version, t.k.dark, busy))
+                .virtual_rows_version((version, t.kit.dark, busy))
                 .on_visible_rows(|s: &mut Desktop, visible| {
                     let Some(page) = &s.model.git.branches else {
                         return false;

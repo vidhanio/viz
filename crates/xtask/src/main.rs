@@ -8,9 +8,9 @@ use std::{
 
 /// Crates that must always pass the full strict Clippy ratchet.
 ///
-/// Once the remaining workspace crates (`viz-desktop`, `viz`) finish
-/// simplification, promote these lints directly into `[workspace.lints]` and
-/// delete the per-crate ratchet list.
+/// Once the remaining workspace crate (`viz`) finishes simplification,
+/// promote these lints directly into `[workspace.lints]` and delete the
+/// per-crate ratchet list.
 const RATCHETED_CRATES: &[&str] = &[
     "viz-acp",
     "viz-client",

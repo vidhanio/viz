@@ -86,7 +86,6 @@ fn crate_dependency_dag_matches_architecture() {
         // Protocol-only dependents.
         ("viz-transcript", &["viz-protocol"]),
         ("viz-acp", &["viz-protocol", "viz-config"]),
-        ("viz-desktop-ui", &["viz-protocol"]),
     ];
 
     for (crate_name, allowed) in rules {

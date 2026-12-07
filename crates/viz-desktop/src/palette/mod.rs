@@ -3,15 +3,16 @@
 mod actions;
 mod page;
 
-use rune::{El, Icon, KeyEvent, ScrollSpec, Span, Tx, col, icon, rich, row, text};
+use rune::{El, Icon, KeyEvent, ScrollSpec, Span, Tx, col, el, icon, rich, row, text};
 use rune_kit::TextInput;
 use viz_client::commands::CommandId;
 
 use crate::{
     app::Desktop,
     keymap::Bind,
+    motion,
     state::{PaletteChoice, PaletteRow, PaletteSearch, palette_rows, thread_title},
-    theme::{ICON, PALETTE_WIDTH, S8, S16, S32, Size, Theme},
+    theme::{DIALOG_INSET, ICON, PALETTE_WIDTH, RADIUS_SURFACE, S8, S16, S32, Size, Theme},
     ui::{self, NavKey},
 };
 
@@ -214,10 +215,7 @@ pub fn mount(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         .on_key(move |s, ev, tx| on_key(s, ev, tx, &choices))
         .build(&t.overlay)
         .key(FIELD);
-    ui::sheet(
-        "palette",
-        "Command palette",
-        PALETTE_WIDTH,
+    sheet(
         |s: &mut Desktop| s.palette_close(None),
         [
             row().w_full().px(S8).child(field),
@@ -228,6 +226,44 @@ pub fn mount(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
         ],
         t,
         layer,
+    );
+}
+
+/// Mounts the frameless command-palette sheet over `layer`.
+fn sheet<S: 'static>(
+    close: impl Fn(&mut S) + 'static,
+    body: impl IntoIterator<Item = El>,
+    theme: &Theme,
+    layer: &mut Vec<El>,
+) {
+    let panel = ui::overlay_surface(
+        col()
+            .label("Command palette")
+            .children(body)
+            .key("palette-dialog")
+            .role("dialog")
+            .w_full()
+            .max_w(PALETTE_WIDTH),
+        RADIUS_SURFACE,
+        theme,
+    )
+    .clip_rounded(RADIUS_SURFACE)
+    .transition(motion::dialog())
+    .modal(true, close);
+    layer.push(
+        rune_kit::scrim("palette-scrim", |_: &mut S| {})
+            .fill(theme.scrim)
+            .transition(motion::scrim())
+            .a11y_hidden(),
+    );
+    layer.push(
+        el().key("palette-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(DIALOG_INSET)
+            .center()
+            .child(panel),
     );
 }
 

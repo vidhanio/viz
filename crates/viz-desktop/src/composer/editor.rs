@@ -131,7 +131,7 @@ fn draft_field(s: &Desktop, placeholder: &'static str, t: &Theme) -> El {
         .label("Message")
         .w_full()
         .color(t.text)
-        .caret(t.accent, t.k.selection())
+        .caret(t.accent, t.kit.selection())
         .placeholder(placeholder, t.faint);
     if !md.spans.is_empty() {
         input = input.decorations(md.spans.as_slice());

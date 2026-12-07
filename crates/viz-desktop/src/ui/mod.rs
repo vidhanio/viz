@@ -22,8 +22,8 @@ use rune::{Color, El, Key, KeyEvent, Tx, el, text};
 use rune_kit::Loader;
 
 pub use self::{
-    badge::{Tone, diff_stat, diff_stat_rolling, dot, toggle_chip, toggle_tint, with_tooltip},
-    dialog::{DialogForm, sheet},
+    badge::{Tone, diff_stat, diff_stat_rolling, dot, toggle_tint, with_tooltip},
+    dialog::DialogForm,
     entity::{EntityInk, EntityKind, EntityPalette},
     feedback::{empty, list_status, skeleton_rows},
     file_icons::{file_icon, language_icon},
@@ -42,10 +42,9 @@ pub use self::{
     project_icon::{project_icon, project_mark},
     row::{RowDensity, list_header, list_row},
     surface::{
-        Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode,
-        anchored_popover, combobox_shell, hint_bar, image_lightbox, menu_items,
-        nested_popover_frame, overlay_surface, picker_chevron, picker_trigger, popover_frame,
-        scroll_viewport, tucked_drawer,
+        Card, ComboboxShell, MENU_INSET, MENU_WIDTH, MODEL_TRIGGER_MAX, ScrollMode, combobox_shell,
+        hint_bar, image_lightbox, menu_items, nested_popover_frame, overlay_surface,
+        picker_chevron, picker_trigger, popover_frame, scroll_viewport, tucked_drawer,
     },
 };
 use crate::{
@@ -118,7 +117,7 @@ pub fn drag_guard(key: &str) -> El {
 /// reduced motion.
 #[must_use]
 pub fn radar(size: f32, color: Color, theme: &Theme) -> El {
-    Loader::new().size(size).color(color).build(&theme.k)
+    Loader::new().size(size).color(color).build(&theme.kit)
 }
 
 /// Accent circular spinner at [`ICON_SMALL`] size.
@@ -138,27 +137,6 @@ pub fn disclosure(row: El, open: bool, theme: &Theme) -> El {
         .hover_group()
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-}
-
-/// Button state for a two-state toggle that opens nothing (a chosen answer,
-/// an active edit): the pressed fill while `on`, unless `disabled`.
-///
-/// Pair it with `.checked(on)` on the built element so assistive technology
-/// reads `aria-pressed`. `expanded` is for menu and popover triggers; on a
-/// toggle it announced a collapsed popup that does not exist.
-#[must_use]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "public API consumed by viz-desktop with independent on and disabled flags; replacing them with an enum would change an out-of-scope call site"
-)]
-pub const fn toggle_state(on: bool, disabled: bool) -> rune_kit::State {
-    if disabled {
-        rune_kit::State::Disabled
-    } else if on {
-        rune_kit::State::Pressed
-    } else {
-        rune_kit::State::Rest
-    }
 }
 
 /// The right-pointing chevron of a [`disclosure`] that turns down when open.
@@ -227,5 +205,5 @@ pub fn code(body: &str, theme: &Theme) -> El {
         .wrap_anywhere()
         .w_full()
         .selectable(true)
-        .selection_color(theme.k.selection())
+        .selection_color(theme.kit.selection())
 }

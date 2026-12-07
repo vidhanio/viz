@@ -7,7 +7,7 @@ use crate::{
     app::Desktop,
     projects,
     state::projects::ProjectAction,
-    theme::{PALETTE_WIDTH, S8, S16, Size, Theme},
+    theme::{S8, S16, Size, Theme},
     ui,
 };
 
@@ -106,10 +106,7 @@ pub(super) fn mount(
     } else {
         Switch::Into
     };
-    ui::sheet(
-        "palette",
-        "Command palette",
-        PALETTE_WIDTH,
+    super::sheet(
         |s: &mut Desktop| s.palette_close(None),
         [col().child_exit(switch.view_exit(TRAVEL_TITLE)).child(
             view.key(format!("palette-view-{}", pages.revision))

@@ -37,7 +37,7 @@ impl EntityInk {
     /// The neutral ink for files, attachments, and untyped targets.
     #[must_use]
     pub fn neutral(theme: &Theme) -> Self {
-        let dark = theme.k.dark;
+        let dark = theme.kit.dark;
         Self {
             fg: theme.text_strong,
             rest: theme.text.alpha(if dark { 0.08 } else { 0.06 }),
@@ -62,7 +62,7 @@ impl EntityPalette {
     /// Resolves pill inks from `theme`.
     #[must_use]
     pub fn from_theme(theme: &Theme) -> Self {
-        let dark = theme.k.dark;
+        let dark = theme.kit.dark;
         let tinted = |fg: Color, base: Color| EntityInk {
             fg,
             rest: base.alpha(if dark { 0.15 } else { 0.11 }),

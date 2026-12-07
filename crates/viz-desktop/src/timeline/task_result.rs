@@ -45,7 +45,7 @@ pub fn task_result(s: &Desktop, result: &TaskResultRow, t: &Theme) -> El {
                         cwd,
                         t,
                     )
-                    .build(&t.k)
+                    .build(&t.kit)
                     .w_full(),
                 ),
             ),
@@ -139,7 +139,7 @@ fn task_result_heading(
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                     s.timeline_open_thread_link(child, Some(environment.clone()), tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("open"),
         );
     }

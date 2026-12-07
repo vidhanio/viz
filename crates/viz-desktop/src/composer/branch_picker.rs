@@ -128,7 +128,7 @@ fn popover(
             s.draft_branch_query_changed(query, tx);
         })
         .on_key(on_branch_key)
-        .build(&t.k)
+        .build(&t.kit)
         .key(DRAFT_BRANCH_SEARCH);
     let items: Vec<PopupItem> = branches
         .iter()
@@ -175,7 +175,7 @@ fn popover(
                 .on_toggle_tx(|s: &mut Desktop, tx| {
                     s.toggle_draft_remote_base(tx);
                 })
-                .build(&t.k),
+                .build(&t.kit),
         );
     }
     shell.mount(

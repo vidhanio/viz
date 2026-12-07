@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, fmt::Write as _, path::Path};
 
-use rune::{El, Image, TextStyle, Tx, col, icon, row, text};
+use rune::{El, Image, TextStyle, Transition, Tx, col, icon, row, text};
 use rune_kit::{Markdown, MarkdownStyle};
 use viz_client::protocol::{Prompt, PromptRef, ThreadId, VizUri};
 
@@ -172,7 +172,7 @@ fn bubble(
         .gap(S8)
         .corners(corners)
         .fill(t.mine);
-    if !t.k.dark {
+    if !t.kit.dark {
         card = card.border(HAIRLINE, t.hairline);
     }
 
@@ -226,7 +226,7 @@ fn bubble(
                             );
                         }
                     })
-                    .build(&t.k)
+                    .build(&t.kit)
                     .key("toggle-full"),
             ),
         );
@@ -298,7 +298,7 @@ fn user_markdown_body(
             });
     }
 
-    md.build(&t.k).key("text").min_w(0.0)
+    md.build(&t.kit).key("text").min_w(0.0)
 }
 
 fn user_markdown_style(t: &Theme) -> MarkdownStyle {
@@ -307,12 +307,12 @@ fn user_markdown_style(t: &Theme) -> MarkdownStyle {
         line_height: 20.0,
         ..t.body
     };
-    let code_bg = if t.k.dark {
+    let code_bg = if t.kit.dark {
         t.canvas.alpha(0.55)
     } else {
         t.text.alpha(0.06)
     };
-    let code_border = if t.k.dark {
+    let code_border = if t.kit.dark {
         t.hairline
     } else {
         t.border_control
@@ -481,14 +481,26 @@ pub fn copy_morph_button(
         .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
         .press_scale(motion::PRESS_SCALE)
         .on_press_tx(on_press)
-        .child(motion::icon_morph(
-            "morph",
-            state_key,
-            glyph,
-            Size::Small.icon_size(),
-            Size::Small.icon_size(),
-            color,
-        ))
+        .child({
+            let glyph_size = Size::Small.icon_size();
+            let morph = Transition::scale(motion::MORPH_SCALE)
+                .allow_small_scale()
+                .combined(Transition::opacity())
+                .springs(motion::QUICK_PAIR);
+            row()
+                .key("morph")
+                .size(glyph_size, glyph_size)
+                .center()
+                .dissolve()
+                .child_exit(morph)
+                .a11y_hidden()
+                .child(
+                    icon(glyph, glyph_size)
+                        .key(state_key)
+                        .color(color)
+                        .transition(morph),
+                )
+        })
 }
 
 fn should_collapse(text: &str) -> bool {

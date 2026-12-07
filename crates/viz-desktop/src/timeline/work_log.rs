@@ -502,7 +502,7 @@ pub fn tool_status_meta(tool: &ToolRow, now: i64, t: &Theme) -> Option<El> {
                     ProgressCircle::new(theme::fraction(elapsed, limit))
                         .size(ICON_SMALL)
                         .label("Command time limit")
-                        .build(&t.k)
+                        .build(&t.kit)
                         .help(label.clone())
                 },
             )

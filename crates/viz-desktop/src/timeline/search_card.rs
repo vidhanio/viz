@@ -29,7 +29,7 @@ pub fn search_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
         .child(
             rune_kit::Badge::new(&tool.summary)
                 .variant(rune_kit::BadgeVariant::Subtle)
-                .build(&t.k)
+                .build(&t.kit)
                 .key("query"),
         )
         .child(
@@ -68,7 +68,7 @@ pub fn search_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
                     stick_bottom: false,
                 })
                 .child(list)
-                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k)),
+                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit)),
         )
 }
 

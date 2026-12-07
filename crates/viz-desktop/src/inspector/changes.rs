@@ -207,7 +207,7 @@ fn section_trailing(
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_toggle_changed_folders(folder_keys.clone(), next_expand, tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("inspector-git-toggle-folders"),
         );
     }

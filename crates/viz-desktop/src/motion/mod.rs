@@ -6,14 +6,12 @@
 //! base16 fills and `1px` hairlines — never drop shadows, blur, or glow.
 //!
 //! Surfaces map onto these primitives directly:
-//! - Presence enter/exit: [`fade`], [`popover`], [`anchored_popover`],
-//!   [`dialog`], [`scrim`], [`tucked_deck`], [`tucked_menu`], [`chip_enter`],
-//!   [`Switch`].
+//! - Presence enter/exit: [`fade`], [`popover`], [`dialog`], [`scrim`],
+//!   [`tucked_deck`], [`tucked_menu`], [`chip_enter`], [`Switch`].
 //! - List position changes (FLIP): [`reflow`], [`reflow_container`].
 //! - Height disclosure with scroll anchoring: [`fold_container`], [`fold_row`],
 //!   [`toggle_anchored`], [`chevron`].
-//! - In-place icon crossfade / morph: [`icon_morph`].
-//! - Number roll for counters and diff stats: [`rolling_count`],
+//! - Number roll for counters and diff stats: [`RollingCount`],
 //!   [`rolling_diff_stat`].
 //! - Shared-element move: [`shared_pill`], [`shared_surface`].
 //! - Panel slide: [`pane_motion`], [`stable_content`].
@@ -28,11 +26,11 @@ pub use self::{
         tucked_menu,
     },
     tokens::{
-        HOVER_OUT, INSTANT, LOADING_DELAY, PRESS_SCALE, QUICK, QUICK_PAIR, SETTLE, SETTLE_PAIR,
-        SNAP, TITLE_ENTER_DELAY, TITLE_PAIR, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
+        HOVER_OUT, INSTANT, LOADING_DELAY, MORPH_SCALE, PRESS_SCALE, QUICK, QUICK_PAIR, SETTLE,
+        SETTLE_PAIR, SNAP, TITLE_ENTER_DELAY, TITLE_PAIR, TRAVEL_PANE, TRAVEL_SMALL, TRAVEL_TITLE,
     },
     widgets::{
-        chevron, fold_container, fold_row, icon_morph, rolling_count, rolling_diff_stat,
+        RollingAlign, RollingCount, chevron, fold_container, fold_row, rolling_diff_stat,
         shared_pill, shared_surface, toggle_anchored,
     },
 };

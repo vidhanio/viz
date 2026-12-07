@@ -115,7 +115,7 @@ fn prose(source: &str, t: &Theme) -> El {
     Markdown::new(source.to_owned())
         .style(t.markdown())
         .selectable(true)
-        .build(&t.k)
+        .build(&t.kit)
 }
 
 fn action(
@@ -130,7 +130,7 @@ fn action(
         .control_size(Size::Compact.kit())
         .disabled(disabled)
         .on_press_tx(handler)
-        .build(&t.k)
+        .build(&t.kit)
 }
 
 fn editor(
@@ -169,11 +169,11 @@ fn editor(
                 let value = app.widgets.request_edit.text.clone();
                 app.request_next(id, value, tx);
             })
-            .build(&t.k);
+            .build(&t.kit);
         return rune_kit::Field::new()
             .label(label)
             .control(input)
-            .build(&t.k);
+            .build(&t.kit);
     }
     let selected = app
         .model
@@ -207,11 +207,17 @@ fn editor(
                     choice_button(option.label, index, disabled, Digits::Alt)
                         .variant(ButtonVariant::Ghost)
                         .control_size(Size::Small.kit())
-                        .state(ui::toggle_state(active, disabled))
+                        .state(if disabled {
+                            rune_kit::State::Disabled
+                        } else if active {
+                            rune_kit::State::Pressed
+                        } else {
+                            rune_kit::State::Rest
+                        })
                         .on_press_tx(move |app: &mut Desktop, tx| {
                             select(app, id, kind, &value, tx);
                         })
-                        .build(&t.k)
+                        .build(&t.kit)
                         .checked(active),
                 )
                 .children(
@@ -291,7 +297,7 @@ pub fn drawer(app: &Desktop, t: &Theme) -> Option<El> {
             .variant(IconButtonVariant::Ghost)
             .control_size(Size::Compact.kit())
             .on_press_tx(move |app: &mut Desktop, tx| app.toggle_request_collapse(id, tx))
-            .build(&t.k),
+            .build(&t.kit),
         );
     let mut content = col().gap(S8).w_full().padding(S12).child(prose(message, t));
     if let Some(field) = fields.get(step) {

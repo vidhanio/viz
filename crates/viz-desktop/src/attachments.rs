@@ -65,7 +65,7 @@ pub fn button(s: &Desktop, t: &Theme) -> El {
         .control_size(Size::Compact.kit())
         .disabled(!can_attach)
         .on_press_tx(choose)
-        .build(&t.k)
+        .build(&t.kit)
         .key("attach")
 }
 

@@ -196,7 +196,7 @@ impl SubagentRow<'_> {
                     .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                         s.timeline_cancel_child(task_id, tx);
                     })
-                    .build(&t.k)
+                    .build(&t.kit)
                     .key(format!("{}-stop", self.key))
                     .group_opacity(0.50, 1.0),
             );

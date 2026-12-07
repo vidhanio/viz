@@ -169,7 +169,7 @@ fn toasts(s: &Desktop, t: &Theme) -> Option<El> {
             }
             region.toast(card.build(&t.overlay))
         });
-    let region = region.build(&t.k);
+    let region = region.build(&t.kit);
     let region = if entries[start..]
         .iter()
         .any(|entry| entry.options.undo.is_some())

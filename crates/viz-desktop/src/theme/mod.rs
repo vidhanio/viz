@@ -56,14 +56,10 @@ pub fn families() -> (&'static str, &'static str) {
 #[derive(Debug)]
 pub struct Theme {
     /// Primary `rune-kit` theme tokens.
-    #[expect(
-        clippy::min_ident_chars,
-        reason = "public field name is part of the theme API consumed by viz-desktop"
-    )]
-    pub k: Kit,
-    /// `k` with square main-pane corners for flush `SplitView` layouts.
+    pub kit: Kit,
+    /// `kit` with square main-pane corners for flush `SplitView` layouts.
     pub shell: Kit,
-    /// `k` for flat opaque overlays (borderless in dark mode, hairline in
+    /// `kit` for flat opaque overlays (borderless in dark mode, hairline in
     /// light).
     pub overlay: Kit,
     /// Main timeline and home backdrop (`base00`).
@@ -587,7 +583,7 @@ impl Theme {
             mono: typography.mono,
             mono_small: typography.mono_small,
             mono_micro: typography.mono_micro,
-            k: kit,
+            kit,
         }
     }
 
@@ -625,7 +621,7 @@ impl Theme {
             line_height: lh,
             ..self.body
         };
-        MarkdownStyle::from_kit(&self.k)
+        MarkdownStyle::from_kit(&self.kit)
             .body_font(self.body)
             .heading_font(1, heading(19.0, 28.0))
             .heading_font(2, heading(16.0, 24.0))

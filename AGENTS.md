@@ -17,8 +17,7 @@ This file is the single architectural source of truth (no separate `docs/` direc
 | `viz-draft-markdown` | Shared Markdown draft highlighting and editing (used identically by desktop and TUI) | Client/server/UI |
 | `viz-server` | Durable SQLite state (`sqlx`), business rules, live task owners, peer routing | `viz-client`, UI |
 | `viz-client` | Connection loop, reconnect/re-snapshot, replica fold, and every rule shared by >1 client | `viz-server`, UI |
-| `viz-desktop-ui` | Design system (`theme`, `motion`, `keymap`, Rune widgets, icons) | `viz-desktop`, `viz-client`, `viz-server` |
-| `viz-desktop` | Rune desktop app (transient UI state + view + widget controllers) | `viz-server` |
+| `viz-desktop` | Rune desktop app: design system (`theme`, `motion`, `keymap`, widgets, icons), transient UI state + view + widget controllers | `viz-server` |
 | `viz-tui` | Ratatui terminal frontend (transient UI state + view) | `viz-server` |
 | `viz` | Single binary: CLI, daemon entrypoint, desktop/TUI launch, `tests/arch.rs`, E2E/simulation tests | — |
 | `xtask` | Developer and agent verification entrypoint (`cargo xtask verify`) | Workspace library crates |

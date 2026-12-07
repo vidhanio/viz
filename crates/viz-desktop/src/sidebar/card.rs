@@ -207,7 +207,7 @@ fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, t: &Theme) -> 
                 .on_press_tx(move |s: &mut Desktop, tx| {
                     s.sidebar_triage(id, action.clone(), undo, tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key(format!("quick-{label}-{id}"))
         };
     match shelf {
@@ -241,7 +241,7 @@ fn title_row(
             .key(INLINE_RENAME_INPUT)
             .label("Rename thread")
             .color(t.text_strong)
-            .caret(t.text_strong, t.k.selection())
+            .caret(t.text_strong, t.kit.selection())
             .no_focus_ring()
             .w_full()
             .on_edit(|s: &mut Desktop| &mut s.widgets.inline_rename)

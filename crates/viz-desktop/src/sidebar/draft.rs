@@ -60,7 +60,7 @@ pub(super) fn draft_card(s: &Desktop, draft: &DraftPreview, t: &Theme) -> El {
                         .on_press_tx(move |s: &mut Desktop, tx| {
                             s.discard_draft(id, tx);
                         })
-                        .build(&t.k)
+                        .build(&t.kit)
                         .key("discard-draft"),
                 ),
         )
@@ -152,7 +152,7 @@ pub(super) fn empty_primary_state(s: &Desktop, t: &Theme) -> El {
                     .on_press_tx(|s: &mut Desktop, tx| {
                         s.sidebar_new_thread(tx);
                     })
-                    .build(&t.k)
+                    .build(&t.kit)
             }),
         ),
         ProjectFilter::NoProject => (
@@ -196,5 +196,5 @@ fn clear_filter_button(t: &Theme) -> El {
             tx.instant();
             s.sidebar_set_project_filter(ProjectFilter::All, tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
 }

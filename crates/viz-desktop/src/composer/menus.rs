@@ -187,7 +187,7 @@ fn header_bar(
     loading: bool,
     t: &Theme,
 ) -> El {
-    let badge_bg = sigil_color.alpha(if t.k.dark { 0.16 } else { 0.12 });
+    let badge_bg = sigil_color.alpha(if t.kit.dark { 0.16 } else { 0.12 });
     let mut bar = row()
         .key("completion-header")
         .w_full()
@@ -439,8 +439,23 @@ fn thinking_chip(
         || "thinking-chip-default".to_owned(),
         |idx| format!("thinking-chip-{idx}"),
     );
-    ui::toggle_chip(key, None, label, selected, t.delegated, t)
-        .label(format!("Thinking: {label}"))
+    let ink = if selected { t.delegated } else { t.muted };
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .h(S24)
+        .px(S6)
+        .gap(S4)
+        .center_y()
+        .radius(RADIUS_XS)
+        .preserve_focus_on_press(true)
+        .child(text(label).font(t.small_medium).color(ink).a11y_hidden());
+    chip = if selected {
+        chip.fill(ui::toggle_tint(t.delegated, t))
+    } else {
+        chip.hover(t.hover_wash).press(t.pressed_wash)
+    };
+    chip.label(format!("Thinking: {label}"))
         .on_press_tx(move |s: &mut Desktop, tx| {
             let cursor = s.draft_cursor();
             s.composer_choose_completion_thinking(row_index, thinking, &cursor, tx);
@@ -487,7 +502,7 @@ fn thread_mention_row(
                     (*status == ThreadStatus::Working).then(|| {
                         Badge::new("Working")
                             .variant(BadgeVariant::Accent)
-                            .build(&t.k)
+                            .build(&t.kit)
                             .a11y_hidden()
                     })
                 },
@@ -497,7 +512,12 @@ fn thread_mention_row(
                         Attention::Failure => ("Failed", BadgeVariant::Subtle),
                         Attention::Unread => ("Unread", BadgeVariant::Accent),
                     };
-                    Some(Badge::new(word).variant(variant).build(&t.k).a11y_hidden())
+                    Some(
+                        Badge::new(word)
+                            .variant(variant)
+                            .build(&t.kit)
+                            .a11y_hidden(),
+                    )
                 },
             );
             (color, ui::harness_icon(harness_id), project.clone(), badge)
@@ -524,7 +544,12 @@ fn thread_mention_row(
                 color,
                 &ui::BOT,
                 sub,
-                Some(Badge::new(word).variant(variant).build(&t.k).a11y_hidden()),
+                Some(
+                    Badge::new(word)
+                        .variant(variant)
+                        .build(&t.kit)
+                        .a11y_hidden(),
+                ),
             )
         }
     };
@@ -614,7 +639,7 @@ fn slash_row(index: usize, entry: &SlashEntry, active: bool, t: &Theme) -> Popup
         body = body.child(
             Badge::new("Built-in")
                 .variant(BadgeVariant::Subtle)
-                .build(&t.k)
+                .build(&t.kit)
                 .a11y_hidden(),
         );
     }

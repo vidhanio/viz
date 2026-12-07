@@ -45,7 +45,7 @@ pub(super) fn popover(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
             s.home_project_query_changed(query, tx);
         })
         .on_key(on_project_key)
-        .build(&t.k)
+        .build(&t.kit)
         .key(HOME_PROJECT_SEARCH);
 
     let current_path = m.project_path();
@@ -142,7 +142,7 @@ fn picker_item(
                 trailing = trailing.child(
                     rune_kit::Badge::new(env)
                         .variant(rune_kit::BadgeVariant::Subtle)
-                        .build(&t.k)
+                        .build(&t.kit)
                         .a11y_hidden(),
                 );
             }

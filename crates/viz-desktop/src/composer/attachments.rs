@@ -150,7 +150,7 @@ fn insert_reference(index: usize, name: &str, t: &Theme) -> El {
         .on_press_tx(move |s: &mut Desktop, tx| {
             s.composer_insert_attachment_ref(index, tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key("insert-reference")
 }
 
@@ -201,7 +201,7 @@ fn file_row(index: usize, attachment: &DraftAttachment, t: &Theme) -> El {
             .on_press_tx(move |s: &mut Desktop, tx| {
                 s.composer_remove_attachment(index, tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("remove"),
     )
 }
@@ -284,7 +284,7 @@ fn retry_thumbnail(index: usize, message: &str, t: &Theme) -> El {
         .on_press(move |s: &mut Desktop| {
             crate::attachments::retry_draft_image(s, index);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key("retry")
         .pin(None, None, Some(S4), Some(S4))
         .radius(RADIUS_PILL)

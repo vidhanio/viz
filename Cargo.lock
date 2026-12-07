@@ -6234,38 +6234,28 @@ name = "viz-desktop"
 version = "0.1.0"
 dependencies = [
  "anstyle-parse",
+ "fontique 0.14.0",
  "insta",
+ "lucide-static-svg",
+ "proptest",
  "pulldown-cmark",
  "rfd 0.18.0",
  "rune",
  "rune-kit",
  "rune-notify",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "viz-client",
  "viz-config",
- "viz-desktop-ui",
  "viz-draft-markdown",
+ "viz-protocol",
  "viz-transcript",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "viz-desktop-ui"
-version = "0.1.0"
-dependencies = [
- "fontique 0.14.0",
- "lucide-static-svg",
- "proptest",
- "rune",
- "rune-kit",
- "serde",
- "serde-saphyr",
- "toml",
- "viz-protocol",
 ]
 
 [[package]]

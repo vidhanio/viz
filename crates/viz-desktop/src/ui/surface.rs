@@ -1,7 +1,7 @@
 //! Cards, flat popovers, combobox shells, tucked drawers, scroll viewports,
 //! and inline pickers.
 
-use rune::{Align, Color, El, ScrollFade, ScrollSpec, Side, col, row, text};
+use rune::{Color, El, ScrollFade, ScrollSpec, col, row, text};
 use rune_kit::{Keybind, Menu, MenuItem, Placement, ScrollBar, ScrollBarStyle, scrim};
 
 use super::rule;
@@ -83,7 +83,7 @@ impl Card {
 /// without shadows, so it keeps a quiet `theme.hairline` edge.
 fn overlay_fill_surface(el: El, radius: f32, fill: Color, theme: &Theme) -> El {
     let surface = el.radius(radius).fill(fill);
-    if theme.k.dark {
+    if theme.kit.dark {
         surface
     } else {
         surface.border(HAIRLINE, theme.hairline)
@@ -124,44 +124,11 @@ pub fn nested_popover_frame(key: impl Into<String>, width: f32, theme: &Theme) -
     )
 }
 
-/// Mounts a scrolling surface at a keyed anchor.
-///
-/// Rune flips it and fits its
-/// main axis to the available room. The cross-axis bound keeps side-opening
-/// panels short enough to scroll and dropdowns narrow enough to stay in view.
-#[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public anchoring helper signature is shared with viz-desktop; frame, anchor, placement, gap, bounds, and content are independent"
-)]
-pub fn anchored_popover(
-    frame: El,
-    anchor_key: &str,
-    (side, align): (Side, Align),
-    gap: f32,
-    [width, height]: [f32; 2],
-    content: El,
-) -> El {
-    frame
-        .min_w(0.0)
-        .min_h(0.0)
-        .max_w((width - S16).max(0.0))
-        .max_h((height - S16).max(0.0))
-        .child(rune_kit::popover::fit_scroll(content))
-        .anchored_fit(anchor_key, side, align, gap)
-        .instant_changes()
-        .motion_intent(rune::MotionIntent::CUT)
-}
-
 /// Reusable flat combobox / completion shell.
 ///
 /// It has an optional header or plain search
 /// input, hairline rules, a list (usually [`super::option_list`]) or an empty
 /// or loading fallback, optional pinned strip, and optional footer.
-#[expect(
-    missing_debug_implementations,
-    reason = "holds Rune elements and hooks, which are not Debug"
-)]
 pub struct ComboboxShell {
     key: String,
     width: f32,
@@ -405,7 +372,7 @@ pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, th
         .scroll_fade(ScrollFade::strength(S16).linear())
         .scroll_margin(S12)
         .child(content)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.k))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
 /// Mounts a full-screen flat image lightbox backed by `rune_kit::Preview` with

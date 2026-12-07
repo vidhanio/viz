@@ -244,12 +244,12 @@ fn entry_body(request: crate::state::Ticket, count: usize, max_h: f32, t: &'stat
                         .w_full()
                         .wrap_anywhere()
                         .selectable(true)
-                        .selection_color(t.k.selection());
+                        .selection_color(t.kit.selection());
                 }
                 el()
             },
         )
-        .virtual_rows_version((request, t.k.dark));
+        .virtual_rows_version((request, t.kit.dark));
     col()
         .key(format!("entry-output-{}", request.number()))
         .w_full()
@@ -259,7 +259,7 @@ fn entry_body(request: crate::state::Ticket, count: usize, max_h: f32, t: &'stat
             stick_bottom: false,
         })
         .child(body)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit))
 }
 
 fn mount_image_lightbox(
@@ -431,7 +431,7 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
                 };
                 s.timeline_copy_with_feedback(copy_key.clone(), source, tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("copy-path"),
     );
 
@@ -445,7 +445,7 @@ fn header(s: &Desktop, preview: &FilePreview, t: &Theme) -> El {
             .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_close_file_preview(Some(tx));
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("close-preview"),
     )
 }
@@ -480,7 +480,7 @@ fn file_action(s: &Desktop, preview: &FilePreview, t: &Theme) -> Option<El> {
                     s.timeline_download_file(request, tx);
                 }
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("preview-file-action"),
     )
 }
@@ -506,7 +506,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
             |_: &Desktop, index| format!("preview-line-{}", index + 1).into(),
             move |s: &Desktop, index| code_line(s, request, index, range, gutter, t),
         )
-        .virtual_rows_version((request, lines.start, lines.rows.len(), digits, t.k.dark))
+        .virtual_rows_version((request, lines.start, lines.rows.len(), digits, t.kit.dark))
         .on_visible_rows(move |s: &mut Desktop, rows| {
             let Some(preview) = s.widgets.file_preview.as_ref() else {
                 return false;
@@ -529,7 +529,7 @@ fn code_body(preview: &FilePreview, lines: &PreviewLines, max_h: f32, t: &'stati
             stick_bottom: false,
         })
         .child(rows)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit))
 }
 
 fn code_line(
@@ -558,7 +558,7 @@ fn code_line(
         .gap(S8)
         .items_stretch()
         .fill(if selected {
-            t.accent.alpha(if t.k.dark { 0.15 } else { 0.10 })
+            t.accent.alpha(if t.kit.dark { 0.15 } else { 0.10 })
         } else {
             Color::TRANSPARENT
         })
@@ -585,7 +585,7 @@ fn code_line(
                 .min_w(0.0)
                 .wrap_anywhere()
                 .selectable(true)
-                .selection_color(t.k.selection())
+                .selection_color(t.kit.selection())
         }))
 }
 

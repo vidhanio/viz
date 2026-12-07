@@ -58,7 +58,7 @@ pub(super) fn combobox(s: &Desktop, t: &Theme, layer: &mut Vec<El>) {
                 })
         }
     }
-    .build(&t.k)
+    .build(&t.kit)
     .key(PROJECT_FILTER_INPUT);
 
     let filters: Rc<[ProjectFilter]> = options.iter().map(|option| option.to_filter()).collect();

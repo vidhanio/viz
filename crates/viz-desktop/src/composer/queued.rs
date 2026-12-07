@@ -88,7 +88,7 @@ fn card(
                 .control_size(Size::Micro.kit())
                 .disabled(!connected)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| s.composer_edit_queued(run, tx))
-                .build(&t.k)
+                .build(&t.kit)
                 .key("edit"),
         )
         .child(
@@ -100,7 +100,7 @@ fn card(
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                     s.composer_remove_queued(run, tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("remove"),
         );
     let header = row()

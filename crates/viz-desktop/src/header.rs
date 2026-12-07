@@ -96,7 +96,7 @@ pub fn toolbar(s: &Desktop, t: &'static Theme, overlays: &mut Vec<El>) -> Toolba
                 .control_size(Size::Small.kit())
                 .expanded(s.widgets.inspector_pane.is_open())
                 .on_press_tx(|s: &mut Desktop, tx| s.inspector_toggle_pane(tx))
-                .build(&t.k)
+                .build(&t.kit)
                 .a11y_value(if s.widgets.inspector_pane.is_open() {
                     "Open"
                 } else {

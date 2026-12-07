@@ -95,10 +95,6 @@ impl Emphasis {
 /// so trailing badges, shortcuts, or actions never clip or overflow. Supports
 /// `focus_ring_for(input_key)` so keyboard-highlighted combobox rows show their
 /// focus ring while focus stays in the search input.
-#[expect(
-    missing_debug_implementations,
-    reason = "holds Rune elements and hooks, which are not Debug"
-)]
 pub struct ListRow {
     key: String,
     title: String,

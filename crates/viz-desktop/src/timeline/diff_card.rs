@@ -104,7 +104,7 @@ fn diff_card(file: &FileDiff, header: El, offset: bool, t: &Theme) -> El {
                     stick_bottom: false,
                 })
                 .child(body)
-                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k)),
+                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit)),
         )
 }
 
@@ -162,7 +162,7 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                     s.timeline_open_file_preview(open_path.clone(), None, tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("open-file"),
         )
         .child(
@@ -194,7 +194,7 @@ fn diff_header(s: &Desktop, diff: &ToolDiff, tool_key: &str, index: usize, t: &T
                         tx.copy(text);
                     }
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("copy-patch"),
         )
 }
@@ -236,7 +236,7 @@ fn diff_line(line: &rune_kit::diff::Line, t: &Theme) -> El {
                 .shrink()
                 .min_w(0.0)
                 .selectable(true)
-                .selection_color(t.k.selection()),
+                .selection_color(t.kit.selection()),
         );
     if let Some(wash) = wash {
         r = r.fill(wash);

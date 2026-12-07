@@ -47,7 +47,7 @@ pub fn prose(s: &Desktop, key: &str, source: &str, streaming: bool, t: &'static 
     )
     .code_wrap(move |index, _| wrapped_set.contains(&format!("{msg_key_wrap}-code-{index}")))
     .code_frame(move |card, frame| code_frame_card(card, frame, &msg_key, copied_key.as_deref(), t))
-    .build(&t.k)
+    .build(&t.kit)
     .key(key.to_owned())
     .w_full()
     .px(S4)
@@ -111,7 +111,7 @@ pub fn turn_footer(s: &Desktop, turn: &TurnView<'_>, is_latest: bool, t: &Theme)
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                     s.timeline_reply_to(&reply_source, tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("reply"),
         );
     }
@@ -214,7 +214,7 @@ fn code_frame_card(
     let lang = frame.language.unwrap_or("text");
     let code_source = frame.source.to_owned();
     let wrap_key = block_key.clone();
-    let border = if t.k.dark {
+    let border = if t.kit.dark {
         t.hairline
     } else {
         t.border_control
@@ -254,7 +254,7 @@ fn code_frame_card(
                 .on_press(move |s: &mut Desktop| {
                     s.timeline_toggle_code_wrap(wrap_key.clone());
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("wrap"),
         )
         .child(
@@ -265,7 +265,7 @@ fn code_frame_card(
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                     s.timeline_copy_with_feedback(copy_id.clone(), code_source.clone(), tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("copy"),
         );
     col()

@@ -396,7 +396,7 @@ impl RowIndex {
                     let cwd = s.model.thread_state().map_or("", |st| st.cwd.as_str());
                     rune::memo(
                         key.as_str(),
-                        (t.k.dark, copied, wrap_hash, cwd.len(), source.len()),
+                        (t.kit.dark, copied, wrap_hash, cwd.len(), source.len()),
                         || lane(assistant_row::prose(s, key, source, false, t).pb(S4)),
                     )
                 }
@@ -796,7 +796,7 @@ fn render_version(s: &Desktop, t: &Theme) -> u64 {
     let m = &s.model;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     s.widgets.timeline_rows.version.hash(&mut hasher);
-    t.k.dark.hash(&mut hasher);
+    t.kit.dark.hash(&mut hasher);
     m.timeline.copied_key.hash(&mut hasher);
     m.timeline.open_plan_menu.hash(&mut hasher);
     m.timeline.wrapped_code.len().hash(&mut hasher);
@@ -1016,7 +1016,7 @@ pub fn timeline(s: &Desktop, t: &'static Theme, layer: &mut Vec<El>) -> El {
             true
         })
         .child(body)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k));
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit));
     if m.detached() {
         scroll = scroll.on_at_bottom_if(detached_bottom);
     }
@@ -1097,7 +1097,7 @@ fn render_item(s: &Desktop, item: &TimelineItem, pos: StackPos, t: &Theme) -> El
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_open_entry_preview(key.clone(), entry, title.into(), tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("view-entry");
         lane(col().child(card).child(action))
     } else {

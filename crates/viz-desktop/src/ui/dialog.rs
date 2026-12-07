@@ -1,60 +1,10 @@
 //! Dialog body layout on top of `rune_kit::Dialog`, confirmation forms, and
 //! the frameless command-palette sheet (the kit dialog always draws a header).
 
-use rune::{El, Tx, col, el, row, text};
+use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant};
 
-use super::overlay_surface;
-use crate::{
-    motion,
-    theme::{DIALOG_INSET, RADIUS_SURFACE, S8, Size, Theme},
-};
-
-/// A frameless modal sheet without a header row (for the command palette or
-/// custom top search overlays).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public sheet signature is shared with viz-desktop; key, label, width, close handler, body, theme, and layer are all distinct"
-)]
-pub fn sheet<S: 'static>(
-    key: &str,
-    label: &str,
-    width: f32,
-    close: impl Fn(&mut S) + 'static,
-    body: impl IntoIterator<Item = El>,
-    theme: &Theme,
-    layer: &mut Vec<El>,
-) {
-    let panel = overlay_surface(
-        col()
-            .label(label)
-            .children(body)
-            .key(format!("{key}-dialog"))
-            .role("dialog")
-            .w_full()
-            .max_w(width),
-        RADIUS_SURFACE,
-        theme,
-    )
-    .clip_rounded(RADIUS_SURFACE)
-    .transition(motion::dialog())
-    .modal(true, close);
-    layer.push(
-        rune_kit::scrim(format!("{key}-scrim"), |_: &mut S| {})
-            .fill(theme.scrim)
-            .transition(motion::scrim())
-            .a11y_hidden(),
-    );
-    layer.push(
-        el().key(format!("{key}-layer"))
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .padding(DIALOG_INSET)
-            .center()
-            .child(panel),
-    );
-}
+use crate::theme::{DIALOG_INSET, S8, Size, Theme};
 
 /// A dialog's quiet middle-truncated subject (a path or thread title), placed
 /// first in its body.
@@ -90,7 +40,7 @@ pub fn dialog_cancel<S: 'static>(close: impl Fn(&mut S) + 'static, theme: &Theme
         .variant(ButtonVariant::Ghost)
         .control_size(Size::Default.kit())
         .on_press(close)
-        .build(&theme.k)
+        .build(&theme.kit)
 }
 
 /// A confirmation dialog for a sidebar action.
@@ -119,7 +69,7 @@ impl DialogForm<'_> {
                 .variant(self.variant)
                 .control_size(Size::Default.kit())
                 .on_press_tx(submit)
-                .build(&theme.k),
+                .build(&theme.kit),
         ]);
         let mut dialog = rune_kit::Dialog::new("edit", self.title)
             .open(true)

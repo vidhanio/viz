@@ -46,7 +46,7 @@ pub fn empty_state(s: &Desktop, t: &Theme) -> El {
                 .on_press_tx(|s: &mut Desktop, tx| {
                     s.reconnect(tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("retry");
             let mut body = col()
                 .key("empty")

@@ -98,7 +98,7 @@ pub fn new_thread_button(s: &Desktop, size: Size, t: &Theme) -> El {
         .shortcut(Bind::NewThread.label())
         .disabled(!m.connected() || m.selection.new_thread().is_some())
         .on_press_tx(|s: &mut Desktop, tx| s.sidebar_new_thread(tx))
-        .build(&t.k)
+        .build(&t.kit)
         .key("new-thread")
 }
 
@@ -148,7 +148,7 @@ fn utility_bar(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .on_press_tx(|s: &mut Desktop, tx| {
             s.project_pick_folder(crate::state::projects::Destination::Add, tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key("add-project");
 
     row()
@@ -177,7 +177,7 @@ fn search_trigger(t: &Theme) -> El {
         .on_press_tx(|s: &mut Desktop, tx| {
             s.palette_toggle(tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key("sidebar-search-trigger")
         .grow(1.0)
         .shrink()
@@ -209,7 +209,7 @@ fn filter_trigger(s: &Desktop, t: &Theme) -> El {
         .on_press_tx(|s: &mut Desktop, tx| {
             s.sidebar_toggle_project_filter(tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key(filter::FILTER_TRIGGER_KEY)
         .expanded(m.sidebar.filter_open);
     if filter_active {
@@ -255,7 +255,7 @@ fn active_filter_chip(s: &Desktop, t: &Theme) -> Option<El> {
                         tx.instant();
                         s.sidebar_set_project_filter(ProjectFilter::All, tx);
                     })
-                    .build(&t.k)
+                    .build(&t.kit)
                     .key("clear-project-filter"),
             ),
     )

@@ -46,7 +46,7 @@ pub(super) fn column(s: &Desktop, list: &PickerList<'_>, t: &Theme) -> El {
             })
         }
     }
-    .build(&t.k)
+    .build(&t.kit)
     .key(FIELD);
     let header = col()
         .w_full()
@@ -115,7 +115,7 @@ fn model_row(
     let key = model.model.row_key();
     let mut trailing = row().gap(S6).center_y();
     if model.disabled {
-        trailing = trailing.child(rune_kit::Badge::new("Unavailable").build(&t.k));
+        trailing = trailing.child(rune_kit::Badge::new("Unavailable").build(&t.kit));
     }
     let star = if model.favorite {
         &ui::STAR_FILLED
@@ -140,7 +140,7 @@ fn model_row(
             .on_press_tx(move |s: &mut Desktop, tx| {
                 s.model_picker_toggle_favorite(&fav_model, tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key(format!("{key}-star"))
             .focusable(false)
             .preserve_focus_on_press(true)
@@ -148,7 +148,7 @@ fn model_row(
             .group_opacity(rest, 1.0),
     );
     if let Some(hint) = hint {
-        trailing = trailing.child(rune_kit::Keybind::new(&[hint.to_string()]).build(&t.k));
+        trailing = trailing.child(rune_kit::Keybind::new(&[hint.to_string()]).build(&t.kit));
     }
     let mut item = ui::list_row(key, model.label)
         .leading(

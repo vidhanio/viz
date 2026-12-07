@@ -343,7 +343,7 @@ fn zero_projects_hero(t: &Theme) -> El {
         .on_press_tx(|s: &mut Desktop, tx| {
             s.project_pick_folder(crate::state::projects::Destination::Add, tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key("hero-add-project");
 
     let without = rune_kit::Button::new("Start without a project")
@@ -353,7 +353,7 @@ fn zero_projects_hero(t: &Theme) -> El {
         .on_press_tx(|s: &mut Desktop, tx| {
             s.sidebar_new_thread_in(None, None, tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key("hero-without-project");
 
     col()

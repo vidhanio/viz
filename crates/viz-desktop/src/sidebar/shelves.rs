@@ -137,7 +137,7 @@ pub(super) fn settled_drawer(
                                 .on_press(|s: &mut Desktop| {
                                     s.sidebar_load_more_settled();
                                 })
-                                .build(&t.k),
+                                .build(&t.kit),
                         ),
                 );
             }
@@ -152,7 +152,7 @@ pub(super) fn settled_drawer(
             .scroll_anchor()
             .scroll_fade(ScrollFade::strength(S12).linear())
             .child(inner)
-            .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k));
+            .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit));
         drawer = drawer.child(motion::fold_row(scroll));
     }
     drawer
@@ -164,15 +164,9 @@ fn shelf_count(key: impl Into<String>, count: usize, t: &Theme) -> El {
         reason = "thread counts fit comfortably within f64 exact range"
     )]
     let value = count as f64;
-    motion::rolling_count(
-        key,
-        count.to_string(),
-        value,
-        t.mono_micro,
-        t.faint,
-        true,
-        &t.k,
-    )
+    motion::RollingCount::new(key, count.to_string(), value, t.mono_micro, t.faint)
+        .align(motion::RollingAlign::Trailing)
+        .build(&t.kit)
 }
 
 #[expect(

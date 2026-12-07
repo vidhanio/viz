@@ -74,7 +74,7 @@ pub fn thought_inspector(s: &Desktop, key: &str, body: &str, streaming: bool, t:
             true,
             t,
         ))
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k));
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit));
     row()
         .key(format!("{key}-thought-detail"))
         .w_full()
@@ -142,7 +142,7 @@ fn activity_markdown(
         let cwd = s.model.thread_state().map(|st| st.cwd.as_str());
         markdown = super::markdown::with_entity_pills(markdown, prepared.tooltips, cwd, t);
     }
-    markdown.build(&t.k).w_full()
+    markdown.build(&t.kit).w_full()
 }
 
 fn command_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
@@ -172,7 +172,7 @@ fn command_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
                 .wrap_anywhere()
                 .w_full()
                 .selectable(true)
-                .selection_color(t.k.selection())
+                .selection_color(t.kit.selection())
         };
         card = card.child(
             col()
@@ -184,7 +184,7 @@ fn command_inspector(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
                     stick_bottom: tool.status == ToolBadge::Running,
                 })
                 .child(col().w_full().padding(S10).child(output_el))
-                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k)),
+                .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit)),
         );
     }
 
@@ -239,7 +239,7 @@ fn cmd_header(s: &Desktop, tool: &ToolRow, t: &Theme) -> El {
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_copy_with_feedback(copy_id.clone(), cmd_copy.clone(), tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("copy-cmd"),
     )
 }
@@ -321,7 +321,7 @@ fn plain_output_inspector(s: &Desktop, tool: &ToolRow, mono: bool, t: &Theme) ->
                 .on_press_tx(move |_: &mut Desktop, tx: &mut Tx| {
                     tx.copy(copied.clone());
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("copy"),
         );
     let streaming = tool.status == ToolBadge::Running;
@@ -368,7 +368,7 @@ fn literal_output(body: &str, t: &Theme) -> El {
         .color(t.text)
         .wrap_anywhere()
         .selectable(true)
-        .selection_color(t.k.selection())
+        .selection_color(t.kit.selection())
 }
 
 fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, t: &Theme) -> El {
@@ -380,7 +380,7 @@ fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, t: &Them
         .scroll(ScrollSpec { stick_bottom })
         .scroll_fade(rune::ScrollFade::strength(crate::theme::S16).linear())
         .child(col().w_full().padding(S10).child(output))
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.kit))
 }
 
 fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
@@ -413,7 +413,7 @@ fn full_output_status(s: &Desktop, tool: &ToolRow, t: &Theme) -> Option<El> {
         .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
             s.timeline_open_entry_preview(key.clone(), entry, title.clone(), tx);
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key("view-full-output"),
     )
 }

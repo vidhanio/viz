@@ -86,7 +86,7 @@ fn header(t: &Theme) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
                 .on_press_tx(|s: &mut Desktop, tx| s.inspector_toggle_pane(tx))
-                .build(&t.k)
+                .build(&t.kit)
                 .key("inspector-close")
                 .no_window_drag(),
         )
@@ -329,7 +329,7 @@ fn workspace(s: &Desktop, t: &Theme) -> Option<El> {
             .on_press_tx(move |s: &mut Desktop, tx| {
                 s.inspector_open_local_dir(open_path.clone(), tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("inspector-open-folder")
     });
 

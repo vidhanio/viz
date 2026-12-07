@@ -5,7 +5,7 @@ use rune::{Color, El, Icon, el, icon, row, text};
 
 use crate::{
     motion,
-    theme::{DOT, ICON, ICON_SMALL, RADIUS_XS, S4, S6, S24, Theme},
+    theme::{DOT, ICON, S6, Theme},
 };
 
 /// Semantic accent role for status cards, toasts, and inline status elements.
@@ -117,47 +117,8 @@ pub fn dot(color: Color) -> El {
         .a11y_hidden()
 }
 
-/// Background tint of an "on" [`toggle_chip`] (and anything that mirrors one).
+/// Background tint of an "on" toggle chip (and anything that mirrors one).
 #[must_use]
 pub fn toggle_tint(tint: Color, theme: &Theme) -> Color {
-    tint.alpha(if theme.k.dark { 0.22 } else { 0.14 })
-}
-
-/// Flat pressable on/off chip: `tint`-washed with `tint` ink when `on`, muted
-/// and transparent otherwise. Callers attach the press handler and a11y.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public widget signature is shared with viz-desktop; key, optional glyph, label, state, tint, and theme are all independent"
-)]
-pub fn toggle_chip(
-    key: impl Into<String>,
-    glyph: Option<&'static Icon>,
-    label: &str,
-    on: bool,
-    tint: Color,
-    theme: &Theme,
-) -> El {
-    let ink = if on { tint } else { theme.muted };
-    let mut chip = row()
-        .key(key)
-        .role("button")
-        .h(S24)
-        .px(S6)
-        .gap(S4)
-        .center_y()
-        .radius(RADIUS_XS)
-        .preserve_focus_on_press(true)
-        .children(glyph.map(|glyph| icon(glyph, ICON_SMALL).color(ink).a11y_hidden()))
-        .child(
-            text(label)
-                .font(theme.small_medium)
-                .color(ink)
-                .a11y_hidden(),
-        );
-    chip = if on {
-        chip.fill(toggle_tint(tint, theme))
-    } else {
-        chip.hover(theme.hover_wash).press(theme.pressed_wash)
-    };
-    chip
+    tint.alpha(if theme.kit.dark { 0.22 } else { 0.14 })
 }

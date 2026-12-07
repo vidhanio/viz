@@ -51,7 +51,7 @@ pub(super) fn footer(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
                 .on_press_tx(|s: &mut Desktop, tx| {
                     s.reconnect(tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("retry"),
         );
     }
@@ -277,7 +277,7 @@ fn info_button(s: &Desktop, t: &Theme, layer: &mut Vec<El>) -> El {
         .control_size(Size::Compact.kit())
         .expanded(open)
         .on_press_tx(|s: &mut Desktop, tx| s.sidebar_toggle_info_menu(tx))
-        .build(&t.k)
+        .build(&t.kit)
         .key(INFO_TRIGGER_KEY);
 
     if !open {

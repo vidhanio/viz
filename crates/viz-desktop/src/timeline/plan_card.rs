@@ -38,7 +38,7 @@ pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
         .child(
             rune_kit::Badge::new("Plan")
                 .variant(rune_kit::BadgeVariant::Accent)
-                .build(&t.k)
+                .build(&t.kit)
                 .key("plan-badge"),
         )
         .child(subtitle)
@@ -54,7 +54,7 @@ pub fn plan_card(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
         PlanContent::Markdown { text: source, .. } => markdown_body(s, &plan.key, source, t),
     };
 
-    let border = if t.k.dark {
+    let border = if t.kit.dark {
         t.hairline
     } else {
         t.border_control
@@ -120,7 +120,7 @@ fn plan_menu_trigger(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
         .on_press(move |s: &mut Desktop| {
             s.timeline_toggle_plan_menu(toggle_key.clone());
         })
-        .build(&t.k)
+        .build(&t.kit)
         .key(format!("{}-trigger", plan_menu_key(&plan.key)))
         .expanded(menu_open)
 }
@@ -141,15 +141,16 @@ fn plan_header_subtitle(s: &Desktop, plan: &PlanRow, t: &Theme) -> El {
             row()
                 .gap(S4)
                 .center_y()
-                .child(motion::rolling_count(
-                    format!("{}-done", plan.key),
-                    format!("{done}/{total}"),
-                    value,
-                    t.small_medium,
-                    t.text_secondary,
-                    false,
-                    &t.k,
-                ))
+                .child(
+                    motion::RollingCount::new(
+                        format!("{}-done", plan.key),
+                        format!("{done}/{total}"),
+                        value,
+                        t.small_medium,
+                        t.text_secondary,
+                    )
+                    .build(&t.kit),
+                )
                 .child(text("completed").font(t.small).color(t.muted))
         }
         PlanContent::Markdown { path, .. } => {
@@ -202,7 +203,7 @@ fn checklist_body(steps: &[PlanEntry], t: &Theme) -> El {
                         .min_w(0.0),
                 );
             if step.priority == PlanPriority::High && step.status != PlanStatus::Completed {
-                r = r.child(rune_kit::Badge::new("High").build(&t.k).key("priority"));
+                r = r.child(rune_kit::Badge::new("High").build(&t.kit).key("priority"));
             }
             r
         }))
@@ -223,7 +224,7 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
         cwd,
         t,
     )
-    .build(&t.k)
+    .build(&t.kit)
     .w_full();
 
     let mut content = col().w_full().padding(CARD_INSET).child(md);
@@ -262,7 +263,7 @@ fn markdown_body(s: &Desktop, key: &str, source: &str, t: &Theme) -> El {
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_toggle_fold(&toggle_key, false, Some(anchor_key.clone()), Some(tx));
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("toggle"),
         );
 

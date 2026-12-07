@@ -49,15 +49,16 @@ pub fn live_working_header(s: &Desktop, turn: &TurnView<'_>, t: &Theme) -> El {
             row()
                 .center_y()
                 .child(text(prefix).font(t.ui).color(t.muted))
-                .child(motion::rolling_count(
-                    format!("{}-elapsed", turn.key),
-                    label,
-                    value,
-                    t.ui,
-                    t.muted,
-                    false,
-                    &t.k,
-                ))
+                .child(
+                    motion::RollingCount::new(
+                        format!("{}-elapsed", turn.key),
+                        label,
+                        value,
+                        t.ui,
+                        t.muted,
+                    )
+                    .build(&t.kit),
+                )
         },
     );
 

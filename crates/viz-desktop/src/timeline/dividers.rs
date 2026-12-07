@@ -72,7 +72,7 @@ pub fn compaction_divider(s: &Desktop, notice: &CompactionRow, t: &Theme) -> El 
                             .color(t.muted)
                             .wrap()
                             .selectable(true)
-                            .selection_color(t.k.selection()),
+                            .selection_color(t.kit.selection()),
                     ),
             ),
         );
@@ -250,7 +250,7 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
         .fill(t.surface)
         .border(HAIRLINE, t.hairline)
         .child(icon(glyph, ICON_MD).color(t.muted).a11y_hidden())
-        .child(rune_kit::Badge::new(label).build(&t.k).key("kind"))
+        .child(rune_kit::Badge::new(label).build(&t.kit).key("kind"))
         .child(
             text(name)
                 .font(t.small)
@@ -277,7 +277,7 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
                         tx,
                     );
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("preview"),
         );
     }
@@ -291,7 +291,7 @@ pub fn media_card(s: &Desktop, media: &MediaRow, t: &Theme) -> El {
                 .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                     s.timeline_open_url(&url, tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("open"),
         );
     }
@@ -345,7 +345,7 @@ pub fn error_banner(
                 .on_press_tx(|s: &mut Desktop, tx: &mut Tx| {
                     s.timeline_resume(tx);
                 })
-                .build(&t.k)
+                .build(&t.kit)
                 .key("continue"),
         );
     }
@@ -357,7 +357,7 @@ pub fn error_banner(
             .on_press_tx(move |s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_dismiss_error(dismiss_key.clone(), tx);
             })
-            .build(&t.k)
+            .build(&t.kit)
             .key("dismiss"),
     );
     let body = col()

@@ -437,6 +437,6 @@ fn inline_action(
         .control_size(Size::Micro.kit())
         .disabled(disabled)
         .on_press_tx(on_press)
-        .build(&t.k)
+        .build(&t.kit)
         .key(key)
 }

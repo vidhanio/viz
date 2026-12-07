@@ -243,7 +243,7 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, t: &Them
                     rune_kit::Switch::new(on)
                         .disabled(!editable)
                         .on_toggle_tx(toggle)
-                        .build(&t.k)
+                        .build(&t.kit)
                         .a11y_hidden(),
                 )
         }
@@ -312,14 +312,15 @@ pub(super) fn submenu(
         items = items.child(entry.build(t).preserve_focus_on_press(true));
     }
     Some(
-        ui::anchored_popover(
-            ui::nested_popover_frame("model-submenu", SUBMENU_WIDTH, t),
-            &option_key(&option.id),
-            (Side::Right, Align::Start),
-            S4,
-            window,
-            items,
-        )
-        .paint_order(41),
+        ui::nested_popover_frame("model-submenu", SUBMENU_WIDTH, t)
+            .min_w(0.0)
+            .min_h(0.0)
+            .max_w((window[0] - S16).max(0.0))
+            .max_h((window[1] - S16).max(0.0))
+            .child(rune_kit::popover::fit_scroll(items))
+            .anchored_fit(&option_key(&option.id), Side::Right, Align::Start, S4)
+            .instant_changes()
+            .motion_intent(rune::MotionIntent::CUT)
+            .paint_order(41),
     )
 }

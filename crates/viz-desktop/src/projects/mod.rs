@@ -97,7 +97,7 @@ impl OptionRow {
                 row().gap(S4).children(
                     self.badges
                         .into_iter()
-                        .map(|tag| rune_kit::Badge::new(tag).build(&t.k)),
+                        .map(|tag| rune_kit::Badge::new(tag).build(&t.kit)),
                 ),
             );
         }
@@ -399,7 +399,7 @@ fn folders_context(
             .min_w(0.0),
     );
     for tag in folder_badges(data.git, data.project) {
-        location = location.child(rune_kit::Badge::new(tag).build(&t.k));
+        location = location.child(rune_kit::Badge::new(tag).build(&t.kit));
     }
     body = body.child(location);
     let mut tools = row().gap(S4);

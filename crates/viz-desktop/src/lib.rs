@@ -27,7 +27,9 @@ mod git;
 mod header;
 mod home;
 mod inspector;
+mod keymap;
 mod model_picker;
+mod motion;
 
 mod palette;
 mod pills;
@@ -40,8 +42,10 @@ mod scenes;
 mod shell;
 mod sidebar;
 mod state;
+mod theme;
 
 mod timeline;
+mod ui;
 
 use std::{path::Path, time::Duration};
 
@@ -49,7 +53,6 @@ use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
 use viz_client::{Endpoint, SessionHandle};
 use viz_config::Component;
-use viz_desktop_ui::{keymap, motion, theme, ui};
 
 use crate::{
     app::Desktop,
@@ -68,7 +71,7 @@ fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     let t = Theme::get(cx.system_dark());
     let (window_width, window_height) = cx.window_size();
     let window = [window_width, window_height];
-    s.widgets.last_dark.set(t.k.dark);
+    s.widgets.last_dark.set(t.kit.dark);
     cx.help_look(t.help_look());
     let mut overlays = Vec::new();
     let (main, inspector) = if home::is_active(&s.model) {
