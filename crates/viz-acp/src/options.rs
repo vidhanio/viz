@@ -596,74 +596,73 @@ pub fn with_legacy_modes(
     options
 }
 
-/// Gets the options for new sessions and returns any catalog change to persist.
-///
-/// A disposable process fills a missing catalog or model profile. If a model
-/// probe fails after discovering the base catalog, the base catalog is
-/// returned.
-///
-/// # Errors
-///
-/// When `model` is not offered, or probing fails or times out.
-pub async fn catalog(
-    harnesses: &Harnesses,
-    config: &HarnessConfig,
-    cwd: &Path,
-    stored: Option<&Catalog>,
-    model: Option<&str>,
-) -> Result<(Vec<ConfigOption>, Option<Catalog>)> {
-    let mut catalog = stored.cloned();
-    let mut changed = false;
-    if catalog.is_none() {
-        changed |= harnesses.probe(config, cwd, None, &mut catalog).await?;
-    }
-    let Some(current) = &catalog else {
-        return Ok((Vec::new(), None));
-    };
-    let requested = model.or(config.model.as_deref());
-    let offered = requested.filter(|requested| current.offers(requested));
-    match offered {
-        Some(requested) if !current.has_profile(requested) => {
-            match harnesses
-                .probe(config, cwd, Some(requested), &mut catalog)
-                .await
-            {
-                Ok(probed) => changed |= probed,
-                Err(error) if changed => {
-                    tracing::warn!(
-                        model = requested,
-                        error = &error as &dyn std::error::Error,
-                        "ACP model probe failed"
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        None if model.is_some() => return Err(Error::Unavailable("model".to_owned())),
-        Some(_) | None => {}
-    }
-    let catalog = catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))?;
-    let options = catalog.options(config, model);
-    Ok((options, changed.then_some(catalog)))
-}
-
-/// Checks the harness with a disposable process and returns its catalog
-/// with the base options as reported now, keeping known model profiles.
-///
-/// # Errors
-/// When the harness fails to start, open a session, or answer in time.
-pub async fn refresh(
-    harnesses: &Harnesses,
-    config: &HarnessConfig,
-    cwd: &Path,
-    stored: Option<&Catalog>,
-) -> Result<Catalog> {
-    let mut catalog = stored.cloned();
-    harnesses.probe(config, cwd, None, &mut catalog).await?;
-    catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))
-}
-
 impl Harnesses {
+    /// Gets the options for new sessions and returns any catalog change to
+    /// persist.
+    ///
+    /// A disposable process fills a missing catalog or model profile. If a
+    /// model probe fails after discovering the base catalog, the base catalog
+    /// is returned.
+    ///
+    /// # Errors
+    ///
+    /// When `model` is not offered, or probing fails or times out.
+    pub async fn catalog(
+        &self,
+        config: &HarnessConfig,
+        cwd: &Path,
+        stored: Option<&Catalog>,
+        model: Option<&str>,
+    ) -> Result<(Vec<ConfigOption>, Option<Catalog>)> {
+        let mut catalog = stored.cloned();
+        let mut changed = false;
+        if catalog.is_none() {
+            changed |= self.probe(config, cwd, None, &mut catalog).await?;
+        }
+        let Some(current) = &catalog else {
+            return Ok((Vec::new(), None));
+        };
+        let requested = model.or(config.model.as_deref());
+        let offered = requested.filter(|requested| current.offers(requested));
+        match offered {
+            Some(requested) if !current.has_profile(requested) => {
+                match self.probe(config, cwd, Some(requested), &mut catalog).await {
+                    Ok(probed) => changed |= probed,
+                    Err(error) if changed => {
+                        tracing::warn!(
+                            model = requested,
+                            error = &error as &dyn std::error::Error,
+                            "ACP model probe failed"
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            None if model.is_some() => return Err(Error::Unavailable("model".to_owned())),
+            Some(_) | None => {}
+        }
+        let catalog =
+            catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))?;
+        let options = catalog.options(config, model);
+        Ok((options, changed.then_some(catalog)))
+    }
+
+    /// Checks the harness with a disposable process and returns its catalog
+    /// with the base options as reported now, keeping known model profiles.
+    ///
+    /// # Errors
+    /// When the harness fails to start, open a session, or answer in time.
+    pub async fn refresh(
+        &self,
+        config: &HarnessConfig,
+        cwd: &Path,
+        stored: Option<&Catalog>,
+    ) -> Result<Catalog> {
+        let mut catalog = stored.cloned();
+        self.probe(config, cwd, None, &mut catalog).await?;
+        catalog.ok_or_else(|| Error::Unavailable("ACP options catalog".to_owned()))
+    }
+
     /// Learns `catalog` from a disposable process. Without a `model`, an agent
     /// with `session/options` reports the defaults without creating a session.
     /// Otherwise, since ACP cannot fetch settings for an inactive model, this
@@ -715,6 +714,37 @@ impl Harnesses {
         })
         .await
     }
+}
+
+/// Free-function form of [`Harnesses::catalog`] for callers that hold the
+/// harness set separately.
+///
+/// # Errors
+///
+/// As [`Harnesses::catalog`].
+pub async fn catalog(
+    harnesses: &Harnesses,
+    config: &HarnessConfig,
+    cwd: &Path,
+    stored: Option<&Catalog>,
+    model: Option<&str>,
+) -> Result<(Vec<ConfigOption>, Option<Catalog>)> {
+    harnesses.catalog(config, cwd, stored, model).await
+}
+
+/// Free-function form of [`Harnesses::refresh`] for callers that hold the
+/// harness set separately.
+///
+/// # Errors
+///
+/// As [`Harnesses::refresh`].
+pub async fn refresh(
+    harnesses: &Harnesses,
+    config: &HarnessConfig,
+    cwd: &Path,
+    stored: Option<&Catalog>,
+) -> Result<Catalog> {
+    harnesses.refresh(config, cwd, stored).await
 }
 
 impl Client {

@@ -282,7 +282,7 @@ impl Error {
             | Self::InvalidOption(_)) => {
                 let detail = other.to_string();
                 Self::Turn(TurnFailure {
-                    reason: run_failure(&other).reason,
+                    reason: other.run_failure().reason,
                     certainty,
                     retry_at: None,
                     detail,
@@ -290,45 +290,53 @@ impl Error {
             }
         }
     }
-}
 
-/// Classifies any error that ended a run, including errors outside a prompt.
-#[must_use]
-pub fn run_failure(error: &Error) -> RunFailure {
-    match error {
-        Error::Turn(failure) => failure.failure(),
-        Error::Protocol { source, .. } => {
-            TurnFailure::from_protocol(source, "", RunFailureCertainty::PossiblyExecuted).failure()
-        }
-        Error::FrameTooLarge
-        | Error::Json(_)
-        | Error::Version(_)
-        | Error::Unsupported(_)
-        | Error::Spawn { .. }
-        | Error::MissingPipe(_)
-        | Error::Path(_)
-        | Error::Io { .. }
-        | Error::Environment(_)
-        | Error::Unavailable(_)
-        | Error::Selection(_)
-        | Error::InvalidOption(_) => RunFailure {
-            reason: RunFailureReason::Invalid,
-            certainty: RunFailureCertainty::NotDelivered,
-            retry_at: None,
-        },
-        Error::Cancelled => RunFailure {
-            reason: RunFailureReason::Refused,
-            certainty: RunFailureCertainty::NotDelivered,
-            retry_at: None,
-        },
-        Error::Closed(_) | Error::CancelTimeout | Error::Publish(_) | Error::Timeout(_) => {
-            RunFailure {
-                reason: RunFailureReason::HarnessLost,
-                certainty: RunFailureCertainty::PossiblyExecuted,
+    /// Classifies any error that ended a run, including errors outside a
+    /// prompt.
+    #[must_use]
+    pub fn run_failure(&self) -> RunFailure {
+        match self {
+            Self::Turn(failure) => failure.failure(),
+            Self::Protocol { source, .. } => {
+                TurnFailure::from_protocol(source, "", RunFailureCertainty::PossiblyExecuted)
+                    .failure()
+            }
+            Self::FrameTooLarge
+            | Self::Json(_)
+            | Self::Version(_)
+            | Self::Unsupported(_)
+            | Self::Spawn { .. }
+            | Self::MissingPipe(_)
+            | Self::Path(_)
+            | Self::Io { .. }
+            | Self::Environment(_)
+            | Self::Unavailable(_)
+            | Self::Selection(_)
+            | Self::InvalidOption(_) => RunFailure {
+                reason: RunFailureReason::Invalid,
+                certainty: RunFailureCertainty::NotDelivered,
                 retry_at: None,
+            },
+            Self::Cancelled => RunFailure {
+                reason: RunFailureReason::Refused,
+                certainty: RunFailureCertainty::NotDelivered,
+                retry_at: None,
+            },
+            Self::Closed(_) | Self::CancelTimeout | Self::Publish(_) | Self::Timeout(_) => {
+                RunFailure {
+                    reason: RunFailureReason::HarnessLost,
+                    certainty: RunFailureCertainty::PossiblyExecuted,
+                    retry_at: None,
+                }
             }
         }
     }
+}
+
+/// Free-function form of [`Error::run_failure`].
+#[must_use]
+pub fn run_failure(error: &Error) -> RunFailure {
+    error.run_failure()
 }
 
 /// The categories `claude-agent-acp` reports. Codex-only categories are
