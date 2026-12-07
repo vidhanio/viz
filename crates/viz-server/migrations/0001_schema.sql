@@ -249,11 +249,6 @@ CREATE TABLE checkouts (
     CHECK (is_git OR branch IS NULL)
 ) STRICT;
 
-CREATE TABLE scratch_stages (
-    path TEXT PRIMARY KEY NOT NULL,
-    created_at INTEGER NOT NULL
-) STRICT;
-
 CREATE VIEW checkout_paths AS
     SELECT path FROM projects
     UNION SELECT worktree FROM threads WHERE worktree IS NOT NULL;

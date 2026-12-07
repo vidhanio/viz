@@ -200,16 +200,19 @@ impl Workspace {
         default_model: Option<String>,
         placement: Option<&Placement>,
     ) -> Result<(Launched, bool), Error> {
-        let scratch = if args.placement.project.is_none() && placement.is_none() {
-            let title = args.title.as_deref().map_or_else(
-                || from_prompt(args.prompt.as_ref().map_or("", |prompt| &prompt.text)),
-                str::to_owned,
-            );
-            Some(self.prepare_scratch(&title).await?)
-        } else {
-            None
+        let thread = args.child.unwrap_or_else(ThreadId::new);
+        let checkout = match (placement, &args.placement.project) {
+            (Some(placement), _) => placement.checkout.clone(),
+            (None, Some(project)) => Checkout {
+                cwd: project.clone(),
+                worktree: None,
+            },
+            (None, None) => Checkout {
+                cwd: self.scratch_dir(thread).await?,
+                worktree: None,
+            },
         };
-        self.launch_tx(ctx, args, submission, default_model, placement, scratch)
+        self.launch_tx(ctx, args, submission, default_model, thread, checkout)
             .await
     }
 
@@ -224,11 +227,9 @@ impl Workspace {
         args: LaunchThread,
         submission: Option<receipts::Submission<Launched>>,
         default_model: Option<String>,
-        placement: Option<&Placement>,
-        scratch: Option<PreparedScratch>,
+        thread: ThreadId,
+        checkout: Checkout,
     ) -> Result<(Launched, bool), Error> {
-        let placement_checkout = placement.map(|placement| placement.checkout.clone());
-
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
@@ -239,25 +240,9 @@ impl Workspace {
                 }
                 validate_title(args.title.as_deref())?;
                 let (harness, _) = ws.harness(args.placement.harness.as_deref())?;
-                let checkout = match (placement_checkout, scratch) {
-                    (Some(checkout), _) => checkout,
-                    (None, Some(scratch)) => Checkout {
-                        cwd: scratch.adopt(tx).await?,
-                        worktree: None,
-                    },
-                    (None, None) => {
-                        let cwd = if let Some(project) = args.placement.project.as_deref() {
-                            projects::StoredProject::require(tx, project).await?;
-                            project.to_owned()
-                        } else {
-                            projects::path_text(ws.default_cwd())?.to_owned()
-                        };
-                        Checkout {
-                            cwd,
-                            worktree: None,
-                        }
-                    }
-                };
+                if let Some(project) = args.placement.project.as_deref() {
+                    projects::StoredProject::require(tx, project).await?;
+                }
                 // A peer delegating names its thread; a parent here must exist.
                 let parent_environment = ctx.delegator().map(str::to_owned);
                 if let Some(parent) = args.parent
@@ -271,10 +256,10 @@ impl Workspace {
                     default_model,
                     ..SavedSession::default()
                 };
-                let thread = create_thread_record(
+                create_thread_record(
                     tx,
                     &NewThread {
-                        id: args.child,
+                        id: thread,
                         harness,
                         checkout: &checkout,
                         project: args.placement.project.as_deref(),
@@ -1279,7 +1264,7 @@ pub(crate) async fn thread_cwd(
 }
 
 pub(in crate::workspace) struct NewThread<'a> {
-    pub(in crate::workspace) id: Option<ThreadId>,
+    pub(in crate::workspace) id: ThreadId,
     pub(in crate::workspace) harness: &'a str,
     pub(in crate::workspace) checkout: &'a Checkout,
     pub(in crate::workspace) project: Option<&'a str>,
@@ -1293,7 +1278,7 @@ pub(in crate::workspace) async fn create_thread_record(
     db: &mut SqliteConnection,
     new: &NewThread<'_>,
 ) -> Result<ThreadId, Error> {
-    let id = new.id.unwrap_or_else(ThreadId::new);
+    let id = new.id;
     let id_key_3 = id.stored();
     let title_value_3 = new.title.unwrap_or_default();
     let has_title = new.title.is_some();
@@ -2230,23 +2215,6 @@ impl Workspace {
     }
 }
 
-/// A directory awaiting a thread row. Dropped attempts expire through GC.
-pub(super) struct PreparedScratch(String);
-
-impl PreparedScratch {
-    pub(super) async fn adopt(self, db: &mut SqliteConnection) -> Result<String, Error> {
-        let path = self.0.as_str();
-        let removed = sqlx::query!("DELETE FROM scratch_stages WHERE path = ?1", path)
-            .execute(db)
-            .await?
-            .rows_affected();
-        if removed == 0 {
-            return Err(Error::unavailable("scratch stage expired"));
-        }
-        Ok(self.0)
-    }
-}
-
 /// Creates the scratch root in the state directory, which must lie outside
 /// Git so a scratch thread never runs inside someone's repository.
 pub(super) async fn root(state: &Path, cancel: &CancellationToken) -> Result<PathBuf, OpenError> {
@@ -2271,36 +2239,14 @@ pub(super) async fn root(state: &Path, cancel: &CancellationToken) -> Result<Pat
 }
 
 impl Workspace {
-    /// Provisions a private directory for a new projectless thread.
-    pub(super) async fn prepare_scratch(&self, title: &str) -> Result<PreparedScratch, Error> {
-        let Ok(created_at) = jiff::Timestamp::from_millisecond(now()) else {
-            return Err(Error::invalid("invalid scratch creation time"));
-        };
-        let date = created_at
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-            .date()
-            .to_string();
-        let suffix = Uuid::new_v4().simple().to_string();
-        let path = self.scratch.join(scratch_name(&date, title, &suffix[..8]));
-        let cwd = projects::path_text(&path)?.to_owned();
-        let cwd = self
-            .db
-            .write(async move |tx| {
-                let now = now();
-                let cwd_value = cwd.clone();
-                let now_value_3 = now;
-                sqlx::query!(
-                    "INSERT INTO scratch_stages (path, created_at) VALUES (?1, ?2)",
-                    cwd_value,
-                    now_value_3,
-                )
-                .execute(&mut **tx)
-                .await?;
-                Ok(cwd)
-            })
-            .await?;
-        tokio::fs::create_dir(path).await?;
-        Ok(PreparedScratch(cwd))
+    /// Creates the private directory a projectless thread runs in, named for
+    /// the thread. A replayed delegated launch finds its thread's directory
+    /// already there. A directory whose launch never commits is swept by
+    /// reconciliation once it is older than the staging TTL.
+    async fn scratch_dir(&self, thread: ThreadId) -> Result<String, Error> {
+        let path = self.scratch.join(thread.to_string());
+        tokio::fs::create_dir_all(&path).await?;
+        Ok(projects::path_text(&path)?.to_owned())
     }
 }
 
@@ -2503,11 +2449,4 @@ fn slug(text: &str, fallback: &str) -> String {
     } else {
         slug
     }
-}
-
-/// Name a fresh projectless workspace from its creation date, title, and unique
-/// suffix.
-#[must_use]
-pub(crate) fn scratch_name(date: &str, title: &str, suffix: &str) -> String {
-    format!("{date}-{}-{suffix}", slug(title, "thread"))
 }

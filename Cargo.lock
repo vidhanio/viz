@@ -6322,7 +6322,6 @@ dependencies = [
  "hex",
  "image",
  "infer",
- "jiff 1.1.0",
  "listenfd",
  "mime_guess",
  "notify",

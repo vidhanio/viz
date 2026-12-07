@@ -6,19 +6,22 @@
 //!   them.
 //! - Materialized read-only harness attachment directories
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
-//! - Projectless scratch directories (`$STATE/<env>/scratch/<dir>`), owned by
-//!   `threads.cwd` or a registered `projects.path`.
+//! - Projectless scratch directories (`$STATE/<env>/scratch/<thread>`), owned
+//!   by `threads.cwd` or a registered `projects.path`. An unowned one is swept
+//!   only once its modification time is older than the staging TTL, which
+//!   covers a launch between creating the directory and committing its row.
 //!
 //! Managed worktrees are never swept: `.git` is their source of truth, and an
 //! explicit deletion removes one once its database change commits.
 //!
-//! Stages protect files until a transaction adopts them or their TTL expires.
+//! Blob stages protect uploads until a transaction adopts them or their TTL
+//! expires.
 use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use sqlx::SqliteConnection;
@@ -29,6 +32,7 @@ use crate::{error::Error, workspace::StoredId};
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 const STAGE_TTL_MS: i64 = 10 * 60 * 1000;
+const STAGE_TTL: Duration = Duration::from_millis(STAGE_TTL_MS.unsigned_abs());
 
 pub(super) fn stage_cutoff() -> i64 {
     super::now() - STAGE_TTL_MS
@@ -47,9 +51,6 @@ async fn plan_collection(
 ) -> Result<Vec<String>, Error> {
     let cutoff = stage_cutoff();
     sqlx::query!("DELETE FROM blob_stages WHERE created_at < ?1", cutoff)
-        .execute(&mut *db)
-        .await?;
-    sqlx::query!("DELETE FROM scratch_stages WHERE created_at < ?1", cutoff)
         .execute(&mut *db)
         .await?;
     let preview_cutoff = super::now() - FILE_PREVIEW_TTL_MS;
@@ -99,10 +100,9 @@ async fn live_workspace_paths(
     db: &mut SqliteConnection,
 ) -> Result<(HashSet<String>, HashSet<PathBuf>), Error> {
     let mut live_threads = HashSet::new();
-    let paths: Vec<String> =
-        sqlx::query_scalar!("SELECT path FROM projects UNION SELECT path FROM scratch_stages")
-            .fetch_all(&mut *db)
-            .await?;
+    let paths: Vec<String> = sqlx::query_scalar!("SELECT path FROM projects")
+        .fetch_all(&mut *db)
+        .await?;
     let mut live_paths: HashSet<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let threads = sqlx::query!("SELECT id, cwd FROM threads")
         .fetch_all(&mut *db)
@@ -187,17 +187,7 @@ async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
                     }
                 }
             }
-            let scratch = list_child_entries(&scratch)?
-                .into_iter()
-                .map(|(_, path)| {
-                    let canonical = match fs::canonicalize(&path) {
-                        Ok(canonical) => canonical,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => path.clone(),
-                        Err(error) => return Err(error),
-                    };
-                    Ok((path, canonical))
-                })
-                .collect::<io::Result<Vec<_>>>()?;
+            let scratch = ScratchDir::list_stale(&scratch)?;
             Ok::<_, io::Error>((
                 digests,
                 orphans,
@@ -240,12 +230,9 @@ async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
                 sweep(&path, "orphaned attachment directory");
             }
         }
-        for (path, canonical) in scratch {
-            if !live_paths
-                .iter()
-                .any(|live| live.starts_with(&path) || live.starts_with(&canonical))
-            {
-                sweep(&path, "orphaned scratch directory");
+        for dir in scratch {
+            if !dir.is_used(&live_paths) {
+                sweep(&dir.path, "orphaned scratch directory");
             }
         }
     })
@@ -286,6 +273,43 @@ async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> 
         .await?;
     }
     Ok(())
+}
+
+/// A scratch directory old enough to sweep if nothing uses it.
+struct ScratchDir {
+    path: PathBuf,
+    /// The resolved path, so a symlinked state directory still matches the
+    /// `cwd` a thread recorded.
+    canonical: PathBuf,
+}
+
+impl ScratchDir {
+    /// The directories under `root` last modified before the staging TTL.
+    fn list_stale(root: &Path) -> io::Result<Vec<Self>> {
+        let cutoff = SystemTime::now()
+            .checked_sub(STAGE_TTL)
+            .unwrap_or(UNIX_EPOCH);
+        let mut stale = Vec::new();
+        for (_, path) in list_child_entries(root)? {
+            if fs::metadata(&path)?.modified()? >= cutoff {
+                continue;
+            }
+            let canonical = match fs::canonicalize(&path) {
+                Ok(canonical) => canonical,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => path.clone(),
+                Err(error) => return Err(error),
+            };
+            stale.push(Self { path, canonical });
+        }
+        Ok(stale)
+    }
+
+    /// Whether a thread or project runs in or below this directory.
+    fn is_used(&self, live_paths: &HashSet<PathBuf>) -> bool {
+        live_paths
+            .iter()
+            .any(|live| live.starts_with(&self.path) || live.starts_with(&self.canonical))
+    }
 }
 
 fn list_child_entries(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {

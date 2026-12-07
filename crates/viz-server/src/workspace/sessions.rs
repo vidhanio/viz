@@ -869,7 +869,7 @@ impl Workspace {
                 let thread = threads::create_thread_record(
                     tx,
                     &NewThread {
-                        id: None,
+                        id: ThreadId::new(),
                         harness: &harness_name,
                         checkout: &checkout,
                         project: input.project.as_deref(),
