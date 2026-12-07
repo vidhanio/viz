@@ -53,7 +53,7 @@ Push every invariant as high as possible:
 Run everything inside the Nix dev shell (`direnv exec . ...`):
 
 ```sh
-cargo xtask verify                # treefmt, strict clippy, workspace clippy, arch + crate tests
+cargo xtask verify                # treefmt, unified workspace clippy, unused_crate_dependencies, arch + crate tests
 cargo xtask verify -p <crate>     # focused verification for one or more crates
 ```
 

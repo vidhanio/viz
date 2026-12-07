@@ -6,66 +6,19 @@ use std::{
     process::{Command, ExitCode},
 };
 
-/// Crates that must always pass the full strict Clippy ratchet. Workspace
-/// crates missing from it get only the default lints.
-///
-/// Every workspace crate is listed: promoting these lints into
-/// `[workspace.lints]` deletes this list and the default pass together.
-const RATCHETED_CRATES: &[&str] = &[
-    "viz",
-    "viz-acp",
-    "viz-client",
-    "viz-config",
-    "viz-desktop",
-    "viz-draft-markdown",
-    "viz-git",
-    "viz-protocol",
-    "viz-rpc",
-    "viz-server",
-    "viz-transcript",
-    "viz-tui",
-    "xtask",
-];
-
 /// The disposable database the `sqlx` macros inspect while compiling.
 const DATABASE_PATH: &str = "target/sqlx-check.sqlite3";
 const MIGRATIONS_DIR: &str = "crates/viz-server/migrations";
 
-const STRICT_LINTS: &[&str] = &[
-    "allow_attributes",
-    "wildcard_enum_match_arm",
-    "let_underscore_must_use",
-    "map_err_ignore",
-    "unwrap_used",
-    "unwrap_in_result",
-    "panic",
-    "unreachable",
-    "multiple_inherent_impl",
-    "partial_pub_fields",
-    "rest_pat_in_fully_bound_structs",
-    "empty_structs_with_brackets",
-    "empty_enum_variants_with_brackets",
-    "renamed_function_params",
-    "clone_on_ref_ptr",
-    "verbose_file_reads",
-    "excessive_nesting",
-    "min_ident_chars",
-    "many_single_char_names",
-    "items_after_statements",
-    "manual_let_else",
-];
-
 struct VerifyArgs {
     packages: Vec<String>,
     smoke: bool,
-    strict_clippy_only: bool,
 }
 
 impl VerifyArgs {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut packages = Vec::new();
         let mut smoke = false;
-        let mut strict_clippy_only = false;
         let mut index = 0;
         while index < args.len() {
             match args[index].as_str() {
@@ -80,18 +33,10 @@ impl VerifyArgs {
                     smoke = true;
                     index += 1;
                 }
-                "--strict-clippy-only" => {
-                    strict_clippy_only = true;
-                    index += 1;
-                }
                 flag => return Err(format!("unknown option `{flag}`")),
             }
         }
-        Ok(Self {
-            packages,
-            smoke,
-            strict_clippy_only,
-        })
+        Ok(Self { packages, smoke })
     }
 }
 
@@ -114,23 +59,6 @@ impl Workspace {
 
     /// Runs every verification step, stopping at the first failure.
     fn verify(&self, args: &VerifyArgs) -> ExitCode {
-        let strict_packages: Vec<String> = if args.packages.is_empty() {
-            RATCHETED_CRATES
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect()
-        } else {
-            args.packages.clone()
-        };
-
-        if args.strict_clippy_only {
-            return if self.run_strict_clippy(&strict_packages, &[]) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-        }
-
         let database_url = match self.prepare_database() {
             Ok(url) => url,
             Err(error) => {
@@ -143,73 +71,30 @@ impl Workspace {
         if !self.run_step("treefmt", "treefmt", &["--fail-on-change"], &database_env) {
             return ExitCode::FAILURE;
         }
-        if !self.run_strict_clippy(&strict_packages, &database_env) {
-            return ExitCode::FAILURE;
-        }
-        if !self.run_workspace_clippy(&strict_packages, &database_env) {
+        if !self.run_clippy(&args.packages, &database_env) {
             return ExitCode::FAILURE;
         }
         if !self.run_unused_deps(&database_env) {
             return ExitCode::FAILURE;
         }
-        if !self.run_tests(&strict_packages, args.smoke, &database_env) {
+        if !self.run_tests(&args.packages, args.smoke, &database_env) {
             return ExitCode::FAILURE;
         }
         ExitCode::SUCCESS
     }
 
-    /// Lints the workspace crates the strict pass skips with the default
-    /// lints, and passes when there are none.
-    fn run_workspace_clippy(&self, strict_packages: &[String], extra_env: &[(&str, &str)]) -> bool {
-        let packages = match self.unratcheted_packages(strict_packages) {
-            Ok(packages) => packages,
-            Err(error) => {
-                eprintln!("FAILED: workspace clippy: {error}");
-                return false;
-            }
-        };
+    fn run_clippy(&self, packages: &[String], extra_env: &[(&str, &str)]) -> bool {
+        let mut cmd_args: Vec<&str> = vec!["clippy"];
         if packages.is_empty() {
-            eprintln!("==> workspace clippy: skipped, every workspace crate is ratcheted");
-            return true;
+            cmd_args.push("--workspace");
+        } else {
+            for package in packages {
+                cmd_args.push("-p");
+                cmd_args.push(package.as_str());
+            }
         }
-        let mut command = vec!["clippy", "--all-targets", "--no-deps"];
-        for package in &packages {
-            command.extend(["-p", package.as_str()]);
-        }
-        command.extend(["--", "-D", "warnings"]);
-        self.run_step("workspace clippy", "cargo", &command, extra_env)
-    }
-
-    /// Workspace crates in neither the ratchet nor `strict_packages`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message when `cargo tree` cannot list the workspace.
-    fn unratcheted_packages(&self, strict_packages: &[String]) -> Result<Vec<String>, String> {
-        let output = Command::new("cargo")
-            .current_dir(&self.root)
-            .args(["tree", "--workspace", "--depth", "0", "--prefix", "none"])
-            .args(["--format", "{p}"])
-            .output()
-            .map_err(|error| format!("could not run `cargo tree`: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "`cargo tree` exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        let members = String::from_utf8(output.stdout)
-            .map_err(|error| format!("`cargo tree` printed invalid UTF-8: {error}"))?;
-        // Each member prints as `name version (path)`, separated by blank
-        // lines.
-        Ok(members
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .filter(|name| !RATCHETED_CRATES.contains(name))
-            .filter(|name| !strict_packages.iter().any(|strict| strict == name))
-            .map(str::to_owned)
-            .collect())
+        cmd_args.extend(["--all-targets", "--no-deps", "--", "-D", "warnings"]);
+        self.run_step("clippy", "cargo", &cmd_args, extra_env)
     }
 
     fn run_unused_deps(&self, extra_env: &[(&str, &str)]) -> bool {
@@ -265,33 +150,6 @@ impl Workspace {
         Ok(database_url)
     }
 
-    fn run_strict_clippy(&self, packages: &[String], extra_env: &[(&str, &str)]) -> bool {
-        let mut cmd_args: Vec<String> = vec!["clippy".to_owned()];
-        for package in packages {
-            cmd_args.push("-p".to_owned());
-            cmd_args.push(package.clone());
-        }
-        cmd_args.extend([
-            "--no-deps".to_owned(),
-            "--all-targets".to_owned(),
-            "--".to_owned(),
-            "-D".to_owned(),
-            "warnings".to_owned(),
-            "-D".to_owned(),
-            "unused_qualifications".to_owned(),
-        ]);
-        for lint in STRICT_LINTS {
-            cmd_args.push("-D".to_owned());
-            cmd_args.push(format!("clippy::{lint}"));
-        }
-        let strict_dir = self.root.join("scripts/strict");
-        let refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
-        let env_val = strict_dir.to_string_lossy();
-        let mut env = extra_env.to_vec();
-        env.push(("CLIPPY_CONF_DIR", env_val.as_ref()));
-        self.run_step("strict clippy", "cargo", &refs, &env)
-    }
-
     fn run_tests(&self, packages: &[String], smoke: bool, extra_env: &[(&str, &str)]) -> bool {
         let test_runner: &[&str] = if has_nextest() {
             &[
@@ -313,19 +171,26 @@ impl Workspace {
             return false;
         }
 
-        let test_packages: Vec<&str> = packages
-            .iter()
-            .map(String::as_str)
-            .filter(|name| *name != "xtask")
-            .collect();
-        if !test_packages.is_empty() {
-            let mut args = test_runner.to_vec();
-            for package in &test_packages {
-                args.push("-p");
-                args.push(package);
-            }
-            if !self.run_step("crate tests", "cargo", &args, extra_env) {
+        let mut test_args = test_runner.to_vec();
+        if packages.is_empty() {
+            test_args.extend(["--workspace", "--exclude", "xtask"]);
+            if !self.run_step("crate tests", "cargo", &test_args, extra_env) {
                 return false;
+            }
+        } else {
+            let selected: Vec<&str> = packages
+                .iter()
+                .map(String::as_str)
+                .filter(|name| *name != "xtask")
+                .collect();
+            if !selected.is_empty() {
+                for package in selected {
+                    test_args.push("-p");
+                    test_args.push(package);
+                }
+                if !self.run_step("crate tests", "cargo", &test_args, extra_env) {
+                    return false;
+                }
             }
         }
 
@@ -420,8 +285,7 @@ fn main() -> ExitCode {
 }
 
 const fn usage() -> &'static str {
-    "Usage: cargo xtask verify [-p <crate> ...] [--smoke] [--strict-clippy-only]\n\n\
-     Runs treefmt, strict Clippy on ratcheted (or specified) crates, workspace Clippy,\n\
-     architectural invariant tests (tests/arch.rs), and crate tests.\n\
-     --strict-clippy-only runs only the strict Clippy pass."
+    "Usage: cargo xtask verify [-p <crate> ...] [--smoke]\n\n\
+     Runs treefmt, unified workspace Clippy, unused_crate_dependencies,\n\
+     architectural invariant tests (tests/arch.rs), and crate tests."
 }

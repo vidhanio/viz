@@ -84,34 +84,12 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
+              ./clippy.toml
               ./crates/viz-desktop/themes
               ./crates/viz-desktop/icons
               ./crates/viz-server/migrations
             ];
           };
-          # Keep this list in sync with `RATCHETED_CRATES` in
-          # `crates/xtask/src/main.rs`; the strict pass itself is delegated to
-          # xtask so the lint set has one source of truth.
-          ratchetedCrates = [
-            "viz"
-            "viz-acp"
-            "viz-client"
-            "viz-config"
-            "viz-desktop"
-            "viz-draft-markdown"
-            "viz-git"
-            "viz-protocol"
-            "viz-rpc"
-            "viz-server"
-            "viz-transcript"
-            "viz-tui"
-            "xtask"
-          ];
-          workspaceCrates = lib.mapAttrsToList (
-            dir: _: (lib.importTOML ./crates/${dir}/Cargo.toml).package.name
-          ) (lib.filterAttrs (_: type: type == "directory") (builtins.readDir ./crates));
-          # Crates outside the ratchet get only the default lints.
-          unratchetedCrates = lib.subtractLists ratchetedCrates workspaceCrates;
           commonArgs = {
             inherit src;
             strictDeps = true;
@@ -243,17 +221,13 @@
                   sqlx database create
                   sqlx migrate run --source crates/viz-server/migrations
                 '';
-                # Like `cargo xtask verify`: the default lints for crates outside
-                # the ratchet, skipped when there are none, then the strict pass
-                # with xtask's package list and lint set.
-                buildPhaseCargoCommand = lib.concatLines (
-                  lib.optional (unratchetedCrates != [ ]) (
-                    "cargoWithProfile clippy --locked --all-targets --no-deps "
-                    + lib.concatMapStringsSep " " (name: "--package ${name}") unratchetedCrates
-                    + " -- --deny warnings"
-                  )
-                  ++ [ "cargo xtask verify --strict-clippy-only" ]
-                );
+                # Match `cargo xtask verify`: unified workspace Clippy with
+                # `[workspace.lints]` and root `clippy.toml`, plus unused crate
+                # dependency verification.
+                buildPhaseCargoCommand = ''
+                  cargoWithProfile clippy --locked --workspace --all-targets --no-deps -- --deny warnings
+                  cargoWithProfile clippy --locked --workspace --lib --no-deps -- --deny unused_crate_dependencies --allow unfulfilled_lint_expectations
+                '';
               }
             );
           };
