@@ -17,7 +17,7 @@ use viz_acp::{ClientRequest, TerminalAccess};
 use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
 
 use super::{
-    Workspace, git,
+    Workspace,
     git::Placement,
     requests::Replies,
     runs,
@@ -565,10 +565,7 @@ impl Workspace {
         if prepare
             && self
                 .db
-                .read(async move |db| {
-                    Ok(threads::thread_exists(db, thread).await?
-                        && !git::thread_checkout_removing(db, thread).await?)
-                })
+                .read(async move |db| threads::thread_exists(db, thread).await)
                 .await?
         {
             let lifetime = mailbox.lifetime.clone();

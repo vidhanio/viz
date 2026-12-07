@@ -155,7 +155,6 @@ impl Workspace {
             .db
             .read(async move |db| {
                 let binding = StoredThread::require(db, thread).await?.into_binding();
-                super::git::admit_checkout(db, &binding.checkout).await?;
                 let has_history = !runs::replay_prompts(db, thread, true).await?.is_empty();
                 Ok((binding, has_history))
             })

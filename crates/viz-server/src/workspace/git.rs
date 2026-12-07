@@ -199,201 +199,6 @@ impl Workspace {
             changes: wire_changes(changes),
         })
     }
-
-    /// Clears a finished or unarmed removal and wakes the threads it excluded.
-    pub(super) async fn clear_removal(&self, path: &str) -> Result<(), Error> {
-        let path = path.to_owned();
-        let supervisor = self.supervisor.clone();
-        self.db
-            .write(async move |tx| {
-                let path_key = path.as_str();
-                sqlx::query!("DELETE FROM worktree_removals WHERE path = ?1", path_key)
-                    .execute(&mut **tx)
-                    .await?;
-                let path_value_2 = path;
-                let rows = sqlx::query!(
-                    "SELECT id FROM threads
-                     WHERE worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')",
-                    path_value_2,
-                )
-                .fetch_all(&mut **tx)
-                .await?;
-                let mut threads = Vec::with_capacity(rows.len());
-                for row in rows {
-                    threads.push(ThreadId::from_stored(&row.id)?);
-                }
-                tx.after(move || {
-                    for thread in threads {
-                        super::supervisor::wake(&supervisor, thread);
-                    }
-                });
-                Ok(())
-            })
-            .await
-    }
-
-    pub(super) async fn finish_removal(
-        &self,
-        path: &str,
-        token: &str,
-        force: bool,
-    ) -> Result<(), Error> {
-        let result = remove_released(&self.worktrees, path, token, force).await;
-        self.clear_removal(path).await?;
-        result
-    }
-
-    /// Startup resolves every intent before queued turns can be claimed. An
-    /// unarmed intent never authorized removal of a marked checkout.
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "recovery distinguishes legacy tokens, in-use paths, and removal failures"
-    )]
-    pub(super) async fn recover_worktree_removals(&self) -> Result<(), Error> {
-        struct Removal {
-            path: String,
-            token: Option<String>,
-            force: bool,
-        }
-
-        let intents: Vec<Removal> = self
-            .db
-            .read(async |db| {
-                let rows = sqlx::query!("SELECT path, token, force FROM worktree_removals",)
-                    .fetch_all(&mut *db)
-                    .await?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| Removal {
-                        path: row.path,
-                        token: row.token,
-                        force: row.force != 0,
-                    })
-                    .collect())
-            })
-            .await?;
-        for Removal { path, token, force } in intents {
-            if let Some(token) = token {
-                // Legacy release rows could coexist with a thread bound to
-                // that path after a failed removal. Clear those intents.
-                if let Err(error) = self
-                    .db
-                    .read({
-                        let path = path.clone();
-                        async move |db| Self::require_unused(db, &path, None).await
-                    })
-                    .await
-                {
-                    if !matches!(
-                        error,
-                        Error::Placement(threads::PlacementRejection::InUse { .. })
-                    ) {
-                        return Err(error);
-                    }
-                } else if let Err(error) =
-                    remove_released(&self.worktrees, &path, &token, force).await
-                {
-                    tracing::warn!(%path, error = %viz_rpc::Report(&error), "recovering worktree removal");
-                }
-            }
-            self.clear_removal(&path).await?;
-        }
-        Ok(())
-    }
-}
-
-/// The writer orders reservations against run claims and checkout binding.
-pub(super) async fn reserve_removal(
-    db: &mut SqliteConnection,
-    path: &str,
-    force: bool,
-) -> Result<(), Error> {
-    let path_value_3 = path;
-    let busy = sqlx::query_scalar!(
-        "SELECT EXISTS (
-            SELECT 1 FROM worktree_removals AS r
-            WHERE r.path = ?1 OR (r.path >= ?1 || '/' AND r.path < ?1 || '0')
-               OR (?1 >= r.path || '/' AND ?1 < r.path || '0')
-         ) OR EXISTS (
-            SELECT 1 FROM runs JOIN threads ON threads.id = runs.thread
-            WHERE runs.status = 'running'
-              AND (worktree = ?1 OR cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0'))
-         ) != 0",
-        path_value_3,
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    if busy != 0 {
-        return Err(viz_git::Error::Busy.into());
-    }
-    let path_value_4 = path;
-    let force_value = force;
-    sqlx::query!(
-        "INSERT INTO worktree_removals (path, force) VALUES (?1, ?2)",
-        path_value_4,
-        force_value,
-    )
-    .execute(&mut *db)
-    .await?;
-    Ok(())
-}
-
-pub(super) async fn arm_removal(
-    db: &mut SqliteConnection,
-    path: &str,
-    token: &str,
-) -> Result<(), Error> {
-    let path_value_5 = path;
-    let token_value = token;
-    sqlx::query!(
-        "UPDATE worktree_removals SET token = ?2 WHERE path = ?1",
-        path_value_5,
-        token_value,
-    )
-    .execute(&mut *db)
-    .await?;
-    Ok(())
-}
-
-pub(super) async fn thread_checkout_removing(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<bool, Error> {
-    let thread_key = thread.stored();
-    Ok(sqlx::query_scalar!(
-        "SELECT EXISTS (
-            SELECT 1 FROM threads AS t JOIN worktree_removals AS r
-            WHERE t.id = ?1 AND (
-                t.worktree = r.path OR t.cwd = r.path
-                OR (t.cwd >= r.path || '/' AND t.cwd < r.path || '0')
-            )
-        ) != 0",
-        thread_key,
-    )
-    .fetch_one(&mut *db)
-    .await?
-        != 0)
-}
-
-pub(super) async fn admit_checkout(
-    db: &mut SqliteConnection,
-    checkout: &Checkout,
-) -> Result<(), Error> {
-    let checkout_cwd = checkout.cwd.clone();
-    let checkout_worktree = checkout.worktree.clone();
-    let removing = sqlx::query_scalar!(
-        "SELECT EXISTS (SELECT 1 FROM worktree_removals AS r
-         WHERE ?2 = r.path OR ?1 = r.path
-           OR (?1 >= r.path || '/' AND ?1 < r.path || '0')) != 0",
-        checkout_cwd,
-        checkout_worktree,
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    if removing != 0 {
-        return Err(viz_git::Error::Busy.into());
-    }
-    Ok(())
 }
 
 pub(super) fn checkout_path(repo: &Repository) -> Result<&Path, viz_git::Error> {
@@ -482,7 +287,6 @@ fn wire_file(file: viz_git::ChangedFile) -> GitChangesFile {
     }
 }
 
-const RELEASE_MARKER: &str = "viz-worktree-release";
 const OWNER_MARKER: &str = "viz-managed-checkout";
 
 pub(super) async fn repository(path: &str) -> Option<PathBuf> {
@@ -684,41 +488,14 @@ pub(super) async fn managed(root: &Path, path: &str) -> bool {
             .is_ok_and(|owner| root.to_str() == Some(owner.as_str()))
 }
 
-/// Marks the exact checkout selected for removal so a retry cannot delete a
-/// different worktree created later at the same path.
-pub(super) async fn prepare_release(path: &str, force: bool) -> Result<String, Error> {
+/// Checks that a worktree has no uncommitted changes. Thread deletion commits
+/// before it removes the worktree, so this preflight is what lets a dirty
+/// worktree still abort the deletion.
+pub(super) async fn require_clean(path: &str) -> Result<(), Error> {
     let cancel = CancellationToken::new();
     let repo = discover(Path::new(path), &cancel).await?;
-    if !force {
-        repo.require_clean(&cancel).await?;
-    }
-    let token = uuid::Uuid::new_v4().to_string();
-    tokio::fs::write(repo.identity().git_dir.join(RELEASE_MARKER), &token).await?;
-    Ok(token)
-}
-
-/// Removes the marked instance if it still exists.
-pub(super) async fn remove_released(
-    root: &Path,
-    path: &str,
-    token: &str,
-    force: bool,
-) -> Result<(), Error> {
-    match tokio::fs::symlink_metadata(path).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-        Ok(_) => {}
-    }
-    let cancel = CancellationToken::new();
-    let repo = match discover(Path::new(path), &cancel).await {
-        Err(Error::Git(viz_git::Error::NotRepository)) => return Ok(()),
-        result => result?,
-    };
-    match tokio::fs::read_to_string(repo.identity().git_dir.join(RELEASE_MARKER)).await {
-        Ok(marker) if marker == token => remove(root, path, force).await,
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
+    repo.require_clean(&cancel).await?;
+    Ok(())
 }
 
 pub(super) async fn remove(root: &Path, path: &str, force: bool) -> Result<(), Error> {
@@ -940,35 +717,12 @@ impl Workspace {
         let path = path.to_owned();
         self.jobs
             .spawn(async move {
-                if !managed(&workspace.worktrees, &path).await {
-                    return Err(threads::PlacementRejection::Unmanaged(path).into());
-                }
                 let unused = path.clone();
                 workspace
                     .db
-                    .write(async move |tx| {
-                        Self::require_unused(tx, &unused, None).await?;
-                        reserve_removal(tx, &unused, force).await
-                    })
+                    .read(async move |db| Self::require_unused(db, &unused, None).await)
                     .await?;
-                let prepared = async {
-                    let token = prepare_release(&path, force).await?;
-                    let armed_path = path.clone();
-                    let armed_token = token.clone();
-                    workspace
-                        .db
-                        .write(async move |tx| arm_removal(tx, &armed_path, &armed_token).await)
-                        .await?;
-                    Ok::<_, Error>(token)
-                }
-                .await;
-                match prepared {
-                    Ok(token) => workspace.finish_removal(&path, &token, force).await,
-                    Err(error) => {
-                        workspace.clear_removal(&path).await?;
-                        Err(error)
-                    }
-                }
+                remove(&workspace.worktrees, &path, force).await
             })
             .await
             .map_err(viz_git::Error::from)?
@@ -1074,10 +828,6 @@ impl Workspace {
                     return Err(threads::TitleRejection::Moved.into());
                 }
                 runs::require_idle(tx, thread).await?;
-                if thread_checkout_removing(tx, thread).await? {
-                    return Err(viz_git::Error::Busy.into());
-                }
-                admit_checkout(tx, &next_checkout).await?;
                 let prompted = runs::has_history(tx, thread).await?;
                 let mut session = current.session;
                 session.handoff = threads::handoff(prompted, session.handoff, || Handoff::Moved {

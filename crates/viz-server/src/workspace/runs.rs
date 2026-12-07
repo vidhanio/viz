@@ -566,10 +566,7 @@ impl Head {
         workspace: &Workspace,
     ) -> Result<Option<(Claimed, Grant)>, Error> {
         let (claim, head) = next(db, thread).await?;
-        if claim != Claim::Start(self.id)
-            || head.is_none()
-            || super::git::thread_checkout_removing(db, thread).await?
-        {
+        if claim != Claim::Start(self.id) || head.is_none() {
             return Ok(None);
         }
         let Some(grant) = workspace.admit_run(db, thread).await? else {

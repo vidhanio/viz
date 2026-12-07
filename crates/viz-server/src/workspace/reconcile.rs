@@ -9,8 +9,8 @@
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<dir>`), owned by
 //!   `threads.cwd` or a registered `projects.path`.
 //!
-//! Managed worktrees are removed only for explicit deletion intents recorded
-//! in `worktree_removals`.
+//! Managed worktrees are never swept: `.git` is their source of truth, and an
+//! explicit deletion removes one once its database change commits.
 //!
 //! Stages protect files until a transaction adopts them or their TTL expires.
 use std::{

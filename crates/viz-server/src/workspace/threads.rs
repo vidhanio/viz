@@ -628,100 +628,86 @@ impl Workspace {
             .map_err(viz_git::Error::from)?
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "deletion releases checkouts, delegations, runs, and rows together"
-    )]
     async fn delete_now(
         self: &Arc<Self>,
         thread: ThreadId,
         remove_worktree: bool,
     ) -> Result<(), Error> {
-        let (binding, removal) = if remove_worktree {
-            let path = self
-                .db
-                .read(async move |db| {
-                    StoredThread::require(db, thread)
-                        .await?
-                        .into_binding()
-                        .checkout
-                        .worktree
-                        .ok_or_else(|| Error::invalid("the thread runs in no worktree"))
-                })
-                .await?;
-            if !git::managed(&self.worktrees, &path).await {
-                return Err(PlacementRejection::Unmanaged(path).into());
-            }
-            let owned = path.clone();
-            let ws = Arc::clone(self);
-            let (reply, closed) = oneshot::channel();
-            self.db
-                .write(async move |tx| {
-                    let binding = StoredThread::require(tx, thread).await?.into_binding();
-                    if binding.checkout.worktree.as_deref() != Some(owned.as_str()) {
-                        return Err(TitleRejection::Moved.into());
-                    }
-                    runs::require_idle(tx, thread).await?;
-                    Self::require_unused(tx, &owned, Some(thread)).await?;
-                    git::reserve_removal(tx, &owned, false).await?;
-                    tx.after(move || ws.post(thread, ThreadMsg::Close(reply)));
-                    Ok(())
-                })
-                .await?;
-            let prepared = async {
-                closed.await.map_err(|error| {
-                    tracing::debug!(%error, "the thread supervisor stopped before releasing its checkout");
-                    supervisor_closed()
-                })?;
-                let token = git::prepare_release(&path, false).await?;
-                let binding = self
-                    .delete_record(thread, Some((path.clone(), token.clone())))
-                    .await?;
-                Ok::<_, Error>((binding, Some((path.clone(), token))))
-            }
-            .await;
-            match prepared {
-                Ok(deleted) => deleted,
-                Err(error) => {
-                    self.clear_removal(&path).await?;
-                    return Err(error);
-                }
-            }
+        let removal = if remove_worktree {
+            Some(self.prepare_deletion(thread).await?)
         } else {
-            (self.delete_record(thread, None).await?, None)
+            None
         };
+        let binding = self.delete_record(thread, removal.as_deref()).await?;
         self.housekeep(&binding, Housekeeping::Delete);
         if let Err(error) = tokio::fs::remove_dir_all(self.attachment_dir(thread)).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(%thread, error = &error as &dyn std::error::Error, "removing materialized thread attachments");
         }
-        if let Some((path, token)) = removal {
-            self.finish_removal(&path, &token, false).await?;
+        if let Some(path) = removal
+            && let Err(error) = git::remove(&self.worktrees, &path, false).await
+        {
+            tracing::warn!(
+                %path,
+                error = &error as &dyn std::error::Error,
+                "removing a deleted thread's worktree"
+            );
         }
         Ok(())
+    }
+
+    /// Stops the harness and checks a managed worktree before its deletion
+    /// commits. A removal that fails after the commit only leaves the
+    /// directory behind; `.git` still lists it for an explicit retry.
+    async fn prepare_deletion(&self, thread: ThreadId) -> Result<String, Error> {
+        let path = self
+            .db
+            .read(async move |db| {
+                StoredThread::require(db, thread)
+                    .await?
+                    .into_binding()
+                    .checkout
+                    .worktree
+                    .ok_or_else(|| Error::invalid("the thread runs in no worktree"))
+            })
+            .await?;
+        if !git::managed(&self.worktrees, &path).await {
+            return Err(PlacementRejection::Unmanaged(path).into());
+        }
+        let unused = path.clone();
+        self.db
+            .read(async move |db| Self::require_unused(db, &unused, Some(thread)).await)
+            .await?;
+        self.close_thread(thread).await?;
+        git::require_clean(&path).await?;
+        Ok(path)
+    }
+
+    async fn close_thread(&self, thread: ThreadId) -> Result<(), Error> {
+        let (reply, closed) = oneshot::channel();
+        self.post(thread, ThreadMsg::Close(reply));
+        thread_closed(closed).await
     }
 
     async fn delete_record(
         self: &Arc<Self>,
         thread: ThreadId,
-        release: Option<(String, String)>,
+        worktree: Option<&str>,
     ) -> Result<Binding, Error> {
-        // A removal already closed the session before marking the checkout.
-        let wait_for_close = release.is_none();
         let (reply, closed) = oneshot::channel();
         let ws = Arc::clone(self);
+        let worktree = worktree.map(str::to_owned);
         let binding = self
             .db
             .write(async move |tx| {
                 let binding = StoredThread::require(tx, thread).await?.into_binding();
-                if let Some((path, token)) = release {
-                    // A send can queue work while the removal is being
-                    // prepared.
+                if let Some(path) = worktree {
+                    if binding.checkout.worktree.as_deref() != Some(path.as_str()) {
+                        return Err(TitleRejection::Moved.into());
+                    }
                     runs::require_idle(tx, thread).await?;
-                    git::arm_removal(tx, &path, &token).await?;
-                } else if git::thread_checkout_removing(tx, thread).await? {
-                    return Err(viz_git::Error::Busy.into());
+                    Self::require_unused(tx, &path, Some(thread)).await?;
                 }
                 delegations::release_delegations_of(tx, thread).await?;
                 let waiting = runs::waiting_group(tx, thread).await?;
@@ -748,14 +734,17 @@ impl Workspace {
                 Ok(binding)
             })
             .await?;
-        if wait_for_close {
-            closed.await.map_err(|error| {
-                tracing::debug!(%error, "the thread supervisor stopped before releasing its checkout");
-                supervisor_closed()
-            })?;
-        }
+        thread_closed(closed).await?;
         Ok(binding)
     }
+}
+
+/// Waits until the supervisor has closed a thread's task and its session.
+async fn thread_closed(closed: oneshot::Receiver<()>) -> Result<(), Error> {
+    closed.await.map_err(|error| {
+        tracing::debug!(%error, "the thread supervisor stopped before releasing its checkout");
+        supervisor_closed()
+    })
 }
 
 /// The input a send runs: inputs an interrupt held, oldest first, then the
@@ -1304,7 +1293,6 @@ pub(in crate::workspace) async fn create_thread_record(
     db: &mut SqliteConnection,
     new: &NewThread<'_>,
 ) -> Result<ThreadId, Error> {
-    git::admit_checkout(db, new.checkout).await?;
     let id = new.id.unwrap_or_else(ThreadId::new);
     let id_key_3 = id.stored();
     let title_value_3 = new.title.unwrap_or_default();

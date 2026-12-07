@@ -249,12 +249,6 @@ CREATE TABLE checkouts (
     CHECK (is_git OR branch IS NULL)
 ) STRICT;
 
-CREATE TABLE worktree_removals (
-    path TEXT PRIMARY KEY,
-    token TEXT,
-    force INTEGER NOT NULL DEFAULT 0 CHECK (force IN (0, 1))
-) STRICT;
-
 CREATE TABLE scratch_stages (
     path TEXT PRIMARY KEY NOT NULL,
     created_at INTEGER NOT NULL

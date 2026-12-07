@@ -49,9 +49,7 @@ impl Workspace {
         let begun = self
             .db
             .write(async move |tx| {
-                if !threads::thread_exists(tx, thread).await?
-                    || super::git::thread_checkout_removing(tx, thread).await?
-                {
+                if !threads::thread_exists(tx, thread).await? {
                     return Ok(None);
                 }
                 let (run, entry) = runs::begin_unprompted(tx, thread).await?;

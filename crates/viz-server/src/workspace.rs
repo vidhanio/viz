@@ -256,7 +256,6 @@ impl Workspace {
         self: &Arc<Self>,
         supervisor: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Error> {
-        self.recover_worktree_removals().await?;
         self.jobs.spawn(supervisor);
         let (configurations, queued) = self
             .db
