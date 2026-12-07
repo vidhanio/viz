@@ -87,7 +87,9 @@ fn arb_host_id() -> impl Strategy<Value = HostId> {
 }
 
 fn arb_segment() -> impl Strategy<Value = String> {
-    "[a-zA-Z0-9._-]{1,24}"
+    "[a-zA-Z0-9._-]{1,24}".prop_filter("normalized path segment", |seg| {
+        !matches!(seg.as_str(), "." | "..")
+    })
 }
 
 fn arb_viz_uri() -> impl Strategy<Value = VizUri> {
@@ -354,6 +356,8 @@ proptest! {
         prop_assert_eq!(VizUri::parse(&format!("viz://unknown/{path}")), None);
         prop_assert_eq!(VizUri::parse("viz://thread/not-a-uuid"), None);
         prop_assert_eq!(VizUri::parse("viz://skill/"), None);
+        prop_assert_eq!(VizUri::parse("viz://file/a/."), None);
+        prop_assert_eq!(VizUri::parse("viz://file/a/.."), None);
         prop_assert_eq!(VizUri::parse(" viz://skill/ok"), None);
     }
 }
