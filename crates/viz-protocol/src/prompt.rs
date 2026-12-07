@@ -221,6 +221,41 @@ impl Prompt {
         self.refs.extend(other.refs.iter().cloned());
     }
 
+    /// What [`Prompt::append`] added to `base` to make this prompt, if this
+    /// prompt is exactly `base` with another prompt appended.
+    #[must_use]
+    pub fn appended_to(&self, base: &Self) -> Option<Self> {
+        let added_refs = self.refs.get(base.refs.len()..)?;
+        if self.refs.get(..base.refs.len())? != base.refs.as_slice() {
+            return None;
+        }
+        let rest = self.text.strip_prefix(base.text.as_str())?;
+        let (start, rest) = match rest.strip_prefix("\n\n") {
+            Some(added) if !base.text.is_empty() => (self.text.len() - added.len(), added),
+            _ => (base.text.len(), rest),
+        };
+        let mut added = Self {
+            text: String::with_capacity(rest.len()),
+            refs: added_refs.to_vec(),
+        };
+        let mut end = start;
+        for anchor in self.anchors() {
+            if anchor.range.start < start {
+                continue;
+            }
+            let index = anchor.index.checked_sub(base.refs.len())?;
+            added.text.push_str(&self.text[end..anchor.range.start]);
+            added
+                .text
+                .push_str(&Self::reference_link(&anchor.label, index));
+            end = anchor.range.end;
+        }
+        added.text.push_str(&self.text[end..]);
+        let mut rebuilt = base.clone();
+        rebuilt.append(&added);
+        (rebuilt == *self).then_some(added)
+    }
+
     /// Appends a typed target and returns its escaped Markdown link.
     pub fn reference(&mut self, label: &str, target: PromptRef) -> String {
         let index = self.refs.len();
@@ -244,7 +279,46 @@ impl Prompt {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    /// A prompt of plain words and references to files.
+    fn prompt() -> impl Strategy<Value = Prompt> {
+        let piece = prop_oneof!["[a-z \n]{0,8}".prop_map(Err), "[a-z]{1,4}".prop_map(Ok),];
+        proptest::collection::vec(piece, 0..6).prop_map(|pieces| {
+            let mut prompt = Prompt::default();
+            for piece in pieces {
+                match piece {
+                    Err(text) => prompt.text.push_str(&text),
+                    Ok(name) => {
+                        let target = PromptRef::File {
+                            path: name.clone(),
+                            directory: false,
+                        };
+                        let link = prompt.reference(&name, target);
+                        prompt.text.push_str(&link);
+                    }
+                }
+            }
+            prompt
+        })
+    }
+
+    proptest! {
+        /// Whatever was appended to a prompt is recovered, and appending it
+        /// again rebuilds the same prompt.
+        #[test]
+        fn appended_to_inverts_append(base in prompt(), added in prompt()) {
+            let mut combined = base.clone();
+            combined.append(&added);
+            let recovered = combined.appended_to(&base);
+            prop_assert!(recovered.is_some());
+            let mut rebuilt = base;
+            rebuilt.append(&recovered.unwrap_or_default());
+            prop_assert_eq!(rebuilt, combined);
+        }
+    }
 
     /// Appended references keep pointing at their own targets.
     #[test]

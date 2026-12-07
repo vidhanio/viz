@@ -709,7 +709,7 @@ impl Desktop {
     }
 
     /// Carries out a step [`viz_client::draft::DraftSync`] decided.
-    fn draft_action(&mut self, action: Option<viz_client::draft::DraftAction>) {
+    pub(crate) fn draft_action(&mut self, action: Option<viz_client::draft::DraftAction>) {
         use viz_client::draft::DraftAction;
         match action {
             None => {}
@@ -738,6 +738,10 @@ impl Desktop {
                 );
             }
             Some(DraftAction::Show(prompt)) => self.show_saved_draft(&prompt),
+            Some(DraftAction::Merge { show, write }) => {
+                self.show_saved_draft(&show);
+                self.spawn_write_draft(write, Duration::ZERO);
+            }
         }
     }
 
@@ -795,6 +799,8 @@ impl Desktop {
         if let Some(viz_client::draft::DraftAction::Write(write)) = action {
             self.spawn_write_draft(write, delay);
         }
+        // `save` never reads, shows, or merges; a write of this draft still
+        // in flight sends the newer text when it settles.
     }
 
     /// Saves or deletes a draft that may not be open.
@@ -803,8 +809,10 @@ impl Desktop {
         id: viz_client::protocol::DraftId,
         draft: Option<viz_client::protocol::Draft>,
     ) {
-        let write = self.model.cache.local.sync.write(id, draft);
-        self.spawn_write_draft(write, Duration::ZERO);
+        let cache = &mut self.model.cache;
+        if let Some(write) = cache.local.sync.write(id, draft, &cache.workspace) {
+            self.spawn_write_draft(write, Duration::ZERO);
+        }
     }
 
     pub(crate) fn abort_draft_writes(&mut self) {
@@ -840,21 +848,23 @@ impl Desktop {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let res = viz_client::draft::write_draft(&live.client, write).await;
+            // Local attachments never reach a synced prompt (see
+            // `wire_prompt`), so there is nothing to upload.
+            let res = viz_client::draft::write_draft(&live.client, write, &[]).await;
             ui.update(move |desktop, tx| {
                 if desktop.model.connection.live.id != session_id {
                     return;
                 }
                 desktop.draft_write_tasks.remove(&id);
                 match res {
-                    Ok(revision) => {
+                    Ok(reply) => {
                         let current = desktop.open_draft_prompt();
                         let action = desktop
                             .model
                             .cache
                             .local
                             .sync
-                            .saved(id, ticket, revision, &current);
+                            .saved(id, ticket, reply, &current);
                         desktop.draft_action(action);
                     }
                     Err(viz_client::Error::Closed(_)) => {}

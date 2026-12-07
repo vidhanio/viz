@@ -757,16 +757,9 @@ mod tests {
                 Some(RunStatus::Cancelled),
                 "scope {scope:?}"
             );
-            let draft_id = fixture
-                .ws
-                .db
-                .read(async move |db| super::super::drafts::thread_draft_id(db, thread).await)
-                .await
-                .expect("read thread draft id")
-                .expect("stop should move pending user input into the thread draft");
             let draft = fixture
                 .ws
-                .read_draft(draft_id)
+                .read_draft(viz_protocol::DraftId::for_thread(thread))
                 .await
                 .expect("read draft body")
                 .expect("draft body");

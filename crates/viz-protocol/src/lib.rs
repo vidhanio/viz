@@ -39,7 +39,7 @@ pub use connections::{
     ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
 };
 pub use drafts::{
-    DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSaved, DraftSummary, DraftTarget, ReadDraft,
+    DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSummary, DraftTarget, DraftWritten, ReadDraft,
     SaveDraft,
 };
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
@@ -231,8 +231,8 @@ macro_rules! with_methods {
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
             workspace $crate::ReadDraft => "draft.read", Option<DraftBody>, OP;
-            workspace $crate::SaveDraft => "draft.save", DraftSaved, OP, revisioned;
-            workspace $crate::DeleteDraft => "draft.delete", Empty, OP, revisioned;
+            workspace $crate::SaveDraft => "draft.save", DraftWritten, OP, revisioned;
+            workspace $crate::DeleteDraft => "draft.delete", DraftWritten, OP, revisioned;
             workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
             workspace $crate::RenameProject => "project.rename", Empty, OP_PEER, revisioned;
             workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;

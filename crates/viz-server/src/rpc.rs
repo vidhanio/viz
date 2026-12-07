@@ -11,15 +11,14 @@ use serde_json::value::RawValue;
 use viz_protocol::{
     AnswerChild, AnswerRequest, Base64Bytes, BlobContent, BranchList, BrowseFolders, CancelChild,
     ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread, DeleteDraft,
-    DeleteThread, DraftSaved, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot,
-    HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches,
-    ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListProjects,
-    ListRequests, ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob,
-    ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff,
-    ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup,
-    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
-    TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace,
-    limits,
+    DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot, HarnessList,
+    HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListChildren,
+    ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListProjects, ListRequests,
+    ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob, ReadChild,
+    ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadRequestBody,
+    ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup, SaveDraft,
+    SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult, TriageThread,
+    Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace, limits,
 };
 
 use crate::{
@@ -380,16 +379,13 @@ pub(crate) fn route(method: &str) -> Option<Route> {
         SaveDraft::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<SaveDraft>(raw)?;
-                encode_response::<SaveDraft>(DraftSaved {
-                    revision: server.workspace.save_draft(input.draft).await?,
-                })
+                encode_response::<SaveDraft>(server.workspace.save_draft(input).await?)
             })
         })),
         DeleteDraft::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
                 let input = ctx.params::<DeleteDraft>(raw)?;
-                server.workspace.delete_draft(input.draft).await?;
-                encode_response::<DeleteDraft>(Empty {})
+                encode_response::<DeleteDraft>(server.workspace.delete_draft(input).await?)
             })
         })),
         ListProjects::NAME => Some(Route::Service(|server, ctx, raw| {

@@ -135,9 +135,17 @@ CREATE TABLE drafts (
     launch TEXT,
     prompt TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 1,
-    CHECK ((thread IS NULL) <> (launch IS NULL))
+    revision INTEGER NOT NULL,
+    CHECK ((thread IS NULL) <> (launch IS NULL)),
+    -- A thread's draft is addressed by the thread's own UUID.
+    CHECK (thread IS NULL OR id = thread)
 ) STRICT;
+
+-- Every draft save takes the next value, so a revision is never reused, even
+-- by a draft deleted and created again: a write expecting an old revision
+-- cannot match a recreated draft.
+CREATE TABLE draft_revisions (last INTEGER NOT NULL) STRICT;
+INSERT INTO draft_revisions (last) VALUES (0);
 
 CREATE TABLE blobs (
     id TEXT PRIMARY KEY,

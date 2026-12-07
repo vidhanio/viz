@@ -186,7 +186,9 @@ impl EnvState {
     pub fn forget_thread_view(&mut self, id: ThreadId) {
         self.local.folds.remove(&id);
         self.local.prompt_history.remove(&id);
-        self.local.drafts.remove(&super::drafts::thread_draft(id));
+        self.local
+            .drafts
+            .remove(&viz_client::protocol::DraftId::for_thread(id));
         if self
             .open_thread
             .as_ref()

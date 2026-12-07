@@ -343,7 +343,7 @@ impl Session<'_> {
             return;
         };
         let discarding = write.draft.is_none();
-        let save = viz_client::draft::write_draft(&live.client, write);
+        let save = viz_client::draft::write_draft(&live.client, write, &self.app.attachments);
         if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), save).await {
             if discarding {
                 tracing::warn!(%error, "couldn't discard the draft before quitting");

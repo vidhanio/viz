@@ -1,13 +1,17 @@
 //! Unsent thread and launch drafts.
 //!
 //! The directory lists every draft without its prompt; an editor loads the
-//! prompt when it opens the draft. Each save increments the draft's revision,
-//! which names that save's prompt exactly.
+//! prompt when it opens the draft. Each save takes a new workspace-wide
+//! revision, which names that save's prompt exactly, and an editor's save or
+//! deletion applies only to the revision it was based on.
 
 use sqlx::SqliteConnection;
-use viz_protocol::{Draft, DraftBody, DraftId, DraftSummary, DraftTarget, Prompt, ThreadId};
+use viz_protocol::{
+    DeleteDraft, DraftBody, DraftId, DraftSummary, DraftTarget, DraftWritten, Prompt, SaveDraft,
+    ThreadId,
+};
 
-use super::{StoredId, Workspace, from_json, json, now, threads};
+use super::{StoredId, Workspace, blobs, from_json, json, now, threads};
 use crate::error::Error;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -37,21 +41,6 @@ impl DraftRow {
             updated_at: self.updated_at,
             revision: self.revision.cast_unsigned(),
         })
-    }
-}
-
-pub(super) async fn thread_draft_id(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Option<DraftId>, Error> {
-    let thread_key = thread.stored();
-    let id: Option<Vec<u8>> =
-        sqlx::query_scalar!("SELECT id FROM drafts WHERE thread = ?1", thread_key,)
-            .fetch_optional(db)
-            .await?;
-    match id {
-        Some(id) => Ok(Some(DraftId::from_stored(&id)?)),
-        None => Ok(None),
     }
 }
 
@@ -101,7 +90,27 @@ pub(super) async fn summary(
     row.map(DraftRow::into_summary).transpose()
 }
 
-/// Appends `prompt` to `thread`'s server draft, creating one if absent.
+/// Takes the next workspace-wide draft revision.
+async fn next_revision(db: &mut SqliteConnection) -> Result<i64, Error> {
+    Ok(
+        sqlx::query_scalar!("UPDATE draft_revisions SET last = last + 1 RETURNING last")
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+/// The revision `draft` is saved at, if it exists.
+async fn revision(db: &mut SqliteConnection, draft: DraftId) -> Result<Option<u64>, Error> {
+    let draft_key = draft.stored();
+    let revision: Option<i64> =
+        sqlx::query_scalar!("SELECT revision FROM drafts WHERE id = ?1", draft_key)
+            .fetch_optional(db)
+            .await?;
+    Ok(revision.map(i64::cast_unsigned))
+}
+
+/// Appends `prompt` to `thread`'s composer draft ([`DraftId::for_thread`]),
+/// creating it if absent.
 pub(super) async fn append_to_thread(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -110,41 +119,36 @@ pub(super) async fn append_to_thread(
     if prompt.is_blank() {
         return Ok(());
     }
+    let draft_key = DraftId::for_thread(thread).stored();
     let thread_key = thread.stored();
     let updated_at = now();
-    let existing = sqlx::query!(
-        "SELECT id, prompt FROM drafts WHERE thread = ?1",
+    let existing: Option<String> =
+        sqlx::query_scalar!("SELECT prompt FROM drafts WHERE id = ?1", draft_key)
+            .fetch_optional(&mut *db)
+            .await?;
+    let merged = match existing {
+        Some(saved) => {
+            let mut merged: Prompt = from_json(&saved)?;
+            merged.append(prompt);
+            merged
+        }
+        None => prompt.clone(),
+    };
+    let prompt_json = json(&merged)?;
+    let revision = next_revision(db).await?;
+    sqlx::query!(
+        "INSERT INTO drafts (id, thread, prompt, updated_at, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (id) DO UPDATE SET prompt = excluded.prompt,
+            updated_at = excluded.updated_at, revision = excluded.revision",
+        draft_key,
         thread_key,
+        prompt_json,
+        updated_at,
+        revision,
     )
-    .fetch_optional(&mut *db)
+    .execute(&mut *db)
     .await?;
-    if let Some(row) = existing {
-        let mut merged: Prompt = from_json(&row.prompt)?;
-        merged.append(prompt);
-        let prompt_json = json(&merged)?;
-        sqlx::query!(
-            "UPDATE drafts SET prompt = ?2, updated_at = ?3, revision = revision + 1
-             WHERE id = ?1",
-            row.id,
-            prompt_json,
-            updated_at,
-        )
-        .execute(&mut *db)
-        .await?;
-    } else {
-        let draft_key = DraftId::new().stored();
-        let prompt_json = json(prompt)?;
-        sqlx::query!(
-            "INSERT INTO drafts (id, thread, prompt, updated_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            draft_key,
-            thread_key,
-            prompt_json,
-            updated_at,
-        )
-        .execute(&mut *db)
-        .await?;
-    }
     Ok(())
 }
 
@@ -155,60 +159,81 @@ impl Workspace {
             .await
     }
 
-    /// Saves a draft and returns the revision it committed. A thread keeps
-    /// one draft, so saving another replaces it.
-    pub(crate) async fn save_draft(&self, draft: Draft) -> Result<u64, Error> {
+    /// Saves a draft if it is still at the revision the caller expects. A
+    /// thread's draft is the one with [`DraftId::for_thread`]. Every
+    /// attachment it references must be a stored blob, checked in the same
+    /// transaction, so a saved draft never names bytes that are gone.
+    pub(crate) async fn save_draft(&self, save: SaveDraft) -> Result<DraftWritten, Error> {
+        let SaveDraft {
+            draft,
+            expected_revision,
+        } = save;
         self.db
             .write(async move |tx| {
                 let (thread, launch) = match &draft.target {
                     DraftTarget::Thread { thread } => {
-                        threads::require_thread(tx, *thread).await?;
-                        let replaced = thread_draft_id(tx, *thread)
-                            .await?
-                            .filter(|previous| *previous != draft.id);
-                        if let Some(previous) = replaced {
-                            let previous_key = previous.stored();
-                            sqlx::query!("DELETE FROM drafts WHERE id = ?1", previous_key)
-                                .execute(&mut **tx)
-                                .await?;
+                        if draft.id != DraftId::for_thread(*thread) {
+                            return Err(Error::invalid(format!(
+                                "thread {thread}'s draft is {}",
+                                DraftId::for_thread(*thread)
+                            )));
                         }
+                        threads::require_thread(tx, *thread).await?;
                         (Some(*thread), None)
                     }
                     DraftTarget::Launch(launch) => (None, Some(json(launch)?)),
                 };
-                let draft_key_3 = draft.id.stored();
-                let thread_key_2 = thread.map(StoredId::stored);
-                let launch_value = launch;
-                let draft_prompt_json = json(&draft.prompt)?;
-                let draft_updated_at = draft.updated_at;
-                Ok(sqlx::query_scalar!(
-                    "INSERT INTO drafts (id, thread, launch, prompt, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                blobs::validate_prompt(tx, &draft.prompt).await?;
+                let current = revision(tx, draft.id).await?;
+                if current != expected_revision {
+                    return Ok(DraftWritten::Conflict { revision: current });
+                }
+                let revision = next_revision(tx).await?;
+                let draft_key = draft.id.stored();
+                let thread_key = thread.map(StoredId::stored);
+                let prompt_json = json(&draft.prompt)?;
+                let updated_at = draft.updated_at;
+                sqlx::query!(
+                    "INSERT INTO drafts (id, thread, launch, prompt, updated_at, revision)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT (id) DO UPDATE SET thread = excluded.thread,
                         launch = excluded.launch, prompt = excluded.prompt,
-                        updated_at = excluded.updated_at, revision = revision + 1
-                     RETURNING revision",
-                    draft_key_3,
-                    thread_key_2,
-                    launch_value,
-                    draft_prompt_json,
-                    draft_updated_at,
+                        updated_at = excluded.updated_at, revision = excluded.revision",
+                    draft_key,
+                    thread_key,
+                    launch,
+                    prompt_json,
+                    updated_at,
+                    revision,
                 )
-                .fetch_one(&mut **tx)
-                .await?
-                .cast_unsigned())
+                .execute(&mut **tx)
+                .await?;
+                Ok(DraftWritten::Saved {
+                    revision: revision.cast_unsigned(),
+                })
             })
             .await
     }
 
-    pub(crate) async fn delete_draft(&self, draft: DraftId) -> Result<(), Error> {
+    /// Deletes a draft if it is still at the revision the caller expects. A
+    /// draft that is already gone counts as deleted.
+    pub(crate) async fn delete_draft(&self, delete: DeleteDraft) -> Result<DraftWritten, Error> {
         self.db
             .write(async move |tx| {
-                let draft_key = draft.stored();
+                match revision(tx, delete.draft).await? {
+                    None => return Ok(DraftWritten::Deleted),
+                    Some(current) if current != delete.expected_revision => {
+                        return Ok(DraftWritten::Conflict {
+                            revision: Some(current),
+                        });
+                    }
+                    Some(_) => {}
+                }
+                let draft_key = delete.draft.stored();
                 sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)
                     .execute(&mut **tx)
                     .await?;
-                Ok(())
+                Ok(DraftWritten::Deleted)
             })
             .await
     }

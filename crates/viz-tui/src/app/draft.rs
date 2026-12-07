@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use viz_client::{
     Ticket,
-    draft::{DraftAction, DraftSync, DraftWrite, decode, encode, thread_draft},
+    draft::{DraftAction, DraftReply, DraftSync, DraftWrite, decode, encode},
     protocol::{DraftBody, DraftId, DraftLaunch, DraftTarget, Prompt, ReadDraft, ThreadId},
     time::now_ms,
 };
@@ -20,7 +20,7 @@ pub enum DraftOutcome {
     Saved {
         draft: DraftId,
         ticket: Ticket,
-        revision: u64,
+        reply: DraftReply,
     },
     Failed {
         draft: DraftId,
@@ -64,11 +64,14 @@ pub fn draft_write(app: &mut App) -> Option<DraftWrite> {
         Some(thread) => DraftTarget::Thread { thread },
         None => DraftTarget::Launch(Box::new(app.settings.draft())),
     };
-    debug_assert!(app.thread.is_none_or(|thread| thread_draft(thread) == id));
+    debug_assert!(
+        app.thread
+            .is_none_or(|thread| DraftId::for_thread(thread) == id)
+    );
     let current = draft_prompt(app);
     match app.draft.sync.save(&current, target, now_ms())? {
         DraftAction::Write(write) => Some(write),
-        DraftAction::Read(_) | DraftAction::Show(_) => None,
+        DraftAction::Read(_) | DraftAction::Show(_) | DraftAction::Merge { .. } => None,
     }
 }
 
@@ -76,11 +79,16 @@ pub(super) fn clear_launch_draft(app: &mut App) {
     if app.thread.is_none()
         && let Some(id) = app.draft.sync.open_id()
     {
-        let write = app.draft.sync.write(id, None);
+        let write = app
+            .workspace
+            .as_ref()
+            .and_then(|workspace| app.draft.sync.write(id, None, workspace));
         app.draft.sync.close();
         app.draft.due = None;
         app.draft.inherited = DraftLaunch::default();
-        send_draft_write(app, write);
+        if let Some(write) = write {
+            send_draft_write(app, write);
+        }
     }
 }
 
@@ -98,7 +106,7 @@ pub(super) fn leave_draft(app: &mut App) {
 }
 
 pub(super) fn load_draft(app: &mut App, thread: ThreadId) {
-    let id = thread_draft(thread);
+    let id = DraftId::for_thread(thread);
     if app.draft.sync.open_id() != Some(id) {
         open_draft(app, id);
     }
@@ -149,8 +157,8 @@ pub(super) fn on_draft(app: &mut App, outcome: DraftOutcome) {
         DraftOutcome::Saved {
             draft,
             ticket,
-            revision,
-        } => app.draft.sync.saved(draft, ticket, revision, &current),
+            reply,
+        } => app.draft.sync.saved(draft, ticket, reply, &current),
         DraftOutcome::Failed {
             draft,
             ticket,
@@ -196,11 +204,19 @@ pub(super) fn act(app: &mut App, action: Option<DraftAction>) {
             {
                 adopt_launch(app, *launch);
             }
-            app.editor.set_draft(decode(&prompt));
-            app.completion = None;
+            show_prompt(app, &prompt);
+        }
+        Some(DraftAction::Merge { show, write }) => {
+            show_prompt(app, &show);
+            send_draft_write(app, write);
         }
         None => {}
     }
+}
+
+fn show_prompt(app: &mut App, prompt: &Prompt) {
+    app.editor.set_draft(decode(prompt));
+    app.completion = None;
 }
 
 pub(super) fn read_draft(app: &mut App, draft: DraftId) {
@@ -217,12 +233,13 @@ pub(super) fn send_draft_write(app: &App, write: DraftWrite) {
     } else {
         "save the draft"
     };
+    let attachments = app.attachments.clone();
     app.fetch_quiet(move |client| async move {
-        let outcome = match viz_client::draft::write_draft(&client, write).await {
-            Ok(revision) => DraftOutcome::Saved {
+        let outcome = match viz_client::draft::write_draft(&client, write, &attachments).await {
+            Ok(reply) => DraftOutcome::Saved {
                 draft,
                 ticket,
-                revision,
+                reply,
             },
             Err(viz_client::Error::Closed(_)) => return Ok(Update::Done),
             Err(error) => DraftOutcome::Failed {

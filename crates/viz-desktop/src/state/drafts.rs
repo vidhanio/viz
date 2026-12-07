@@ -5,20 +5,22 @@
 //! [`viz_client::draft::DraftSync`] in the environment cache. Other drafts are
 //! the workspace directory's summaries; their prompts load when they open. A
 //! thread's draft reuses the thread's UUID as its id, so each thread has
-//! exactly one. Attachments stay on this client: their bytes are local, so
-//! the synced prompt keeps only text and other references, and a draft with
-//! attachments is parked here while another one is open.
+//! exactly one. Local attachments stay on this client: their bytes are only
+//! here, so the synced prompt keeps text, stored blobs, and other references,
+//! and a draft with local attachments is parked here while another one is
+//! open.
 
-pub use viz_client::draft::thread_draft;
 use viz_client::{
     draft::{decode, encode},
     placement::LaunchSettings,
-    protocol::{DraftId, DraftLaunch, DraftTarget, Prompt, PromptRef},
+    protocol::{BlobDigest, DraftId, DraftLaunch, DraftTarget, Prompt, PromptRef},
 };
 
 use super::{DraftData, Model, NewThread};
 
-/// The prompt a draft syncs as: everything but local attachments.
+/// The prompt a draft syncs as: everything but local attachments. An
+/// attachment already stored as a blob (a stopped prompt returned to its
+/// draft) is kept.
 #[must_use]
 pub fn wire_prompt(draft: &DraftData) -> Prompt {
     let mut shared = DraftData {
@@ -26,9 +28,10 @@ pub fn wire_prompt(draft: &DraftData) -> Prompt {
         pills: draft.pills.clone(),
         ..DraftData::default()
     };
-    shared
-        .pills
-        .retain(|pill| !matches!(pill.reference.target, PromptRef::Attachment { .. }));
+    shared.pills.retain(|pill| {
+        !matches!(&pill.reference.target,
+            PromptRef::Attachment { id, .. } if !BlobDigest::is_valid(id))
+    });
     encode(&shared)
 }
 
@@ -69,7 +72,7 @@ impl Model {
             ));
         }
         let thread = self.selection.selected()?;
-        Some((thread_draft(thread), DraftTarget::Thread { thread }))
+        Some((DraftId::for_thread(thread), DraftTarget::Thread { thread }))
     }
 
     /// Unlaunched threads' drafts other than the open one: those the server

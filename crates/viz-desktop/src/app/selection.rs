@@ -16,7 +16,7 @@ use super::Desktop;
 use crate::{
     state::{
         DraftData, NewThread, PaneSwitch, Picker, SessionId, Status, draft_branch_options,
-        drafts::{thread_draft, wire_prompt},
+        drafts::wire_prompt,
         home_project_options,
         shell::ActiveTarget,
         step_index,
@@ -197,7 +197,7 @@ impl Desktop {
             .cache
             .local
             .drafts
-            .remove(&thread_draft(thread))
+            .remove(&DraftId::for_thread(thread))
             .unwrap_or_default();
         let text = mem::take(&mut restored.text);
         let pills = mem::take(&mut restored.pills);
@@ -383,13 +383,13 @@ impl Desktop {
                     .model
                     .environment_view_mut(environment)
                     .drafts
-                    .entry(thread_draft(thread))
+                    .entry(DraftId::for_thread(thread))
                     .or_default();
                 prepend_draft(saved, pending.draft);
                 if active {
                     let prompt = wire_prompt(saved);
                     self.save_draft_prompt(
-                        thread_draft(thread),
+                        DraftId::for_thread(thread),
                         DraftTarget::Thread { thread },
                         prompt,
                     );

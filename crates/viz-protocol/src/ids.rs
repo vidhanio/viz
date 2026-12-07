@@ -163,6 +163,15 @@ ids! {
     JournalEpoch => "epc_", "journal epoch";
 }
 
+impl DraftId {
+    /// The id of `thread`'s composer draft. A thread has at most one draft,
+    /// and every client and the server address it by the thread's UUID.
+    #[must_use]
+    pub const fn for_thread(thread: ThreadId) -> Self {
+        Self(thread.as_uuid())
+    }
+}
+
 /// An application-specific fingerprint of a machine containing 1–256
 /// non-control Unicode characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -652,9 +652,7 @@ impl Desktop {
         self.abort_draft_writes();
         let pending: Vec<_> = self.model.cache.local.sync.reconnect().collect();
         for action in pending {
-            if let viz_client::draft::DraftAction::Write(write) = action {
-                self.spawn_write_draft(write, std::time::Duration::ZERO);
-            }
+            self.draft_action(Some(action));
         }
     }
 

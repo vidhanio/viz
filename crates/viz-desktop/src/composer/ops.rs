@@ -667,7 +667,7 @@ impl Desktop {
                     .cache
                     .local
                     .drafts
-                    .entry(crate::state::drafts::thread_draft(id))
+                    .entry(viz_client::protocol::DraftId::for_thread(id))
                     .or_default(),
             ),
         }

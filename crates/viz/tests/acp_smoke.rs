@@ -3050,7 +3050,18 @@ async fn permanent_spawn_failure_is_an_invalid_option() -> Result<()> {
 /// existing draft) in the same transaction.
 #[tokio::test]
 async fn stop_moves_pending_input_into_thread_draft() -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftTarget, ReadDraft, SaveDraft};
+    stop_pending_input_into_draft(Some("existing draft"), "existing draft\n\nfirst\n\nsecond").await
+}
+
+/// With an empty composer, the stopped prompt becomes the thread's draft,
+/// the one its composer opens.
+#[tokio::test]
+async fn stop_into_an_empty_composer_creates_the_thread_draft() -> Result<()> {
+    stop_pending_input_into_draft(None, "first\n\nsecond").await
+}
+
+async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &str) -> Result<()> {
+    use viz_client::protocol::{Draft, DraftId, DraftTarget, DraftWritten, ReadDraft, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -3059,17 +3070,21 @@ async fn stop_moves_pending_input_into_thread_draft() -> Result<()> {
         let endpoint = daemon.endpoint();
         let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;
-        let draft_id = DraftId::new();
-        client
-            .request(&SaveDraft {
-                draft: Draft {
-                    id: draft_id,
-                    target: DraftTarget::Thread { thread },
-                    prompt: Prompt::new("existing draft"),
-                    updated_at: 1,
-                },
-            })
-            .await?;
+        let draft_id = DraftId::for_thread(thread);
+        if let Some(existing) = existing {
+            let written = client
+                .request(&SaveDraft {
+                    draft: Draft {
+                        id: draft_id,
+                        target: DraftTarget::Thread { thread },
+                        prompt: Prompt::new(existing),
+                        updated_at: 1,
+                    },
+                    expected_revision: None,
+                })
+                .await?;
+            ensure!(matches!(written, DraftWritten::Saved { .. }));
+        }
 
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
@@ -3115,7 +3130,7 @@ async fn stop_moves_pending_input_into_thread_draft() -> Result<()> {
             .await?
             .context("thread draft disappeared")?;
         ensure!(
-            draft.prompt.text == "existing draft\n\nfirst\n\nsecond",
+            draft.prompt.text == expected,
             "stop did not append pending input to the thread draft: {:?}",
             draft.prompt.text
         );
@@ -3804,6 +3819,7 @@ async fn workspace_bootstrap_lists_large_drafts_and_rejects_an_old_epoch() -> Re
                         prompt: Prompt::new("D".repeat(800_000)),
                         updated_at: index,
                     },
+                    expected_revision: None,
                 })
                 .await?;
         }
@@ -4116,10 +4132,7 @@ impl Editor {
     }
 
     async fn act(&mut self, mut action: Option<viz_client::draft::DraftAction>) -> Result<()> {
-        use viz_client::{
-            draft::DraftAction,
-            protocol::{DeleteDraft, ReadDraft, SaveDraft},
-        };
+        use viz_client::{draft::DraftAction, protocol::ReadDraft};
         while let Some(next) = action.take() {
             action = match next {
                 DraftAction::Show(prompt) => {
@@ -4130,21 +4143,23 @@ impl Editor {
                     let body = self.driver.request(&ReadDraft { draft }).await?;
                     self.sync.loaded(draft, body, &self.prompt)
                 }
-                DraftAction::Write(write) => {
-                    let revision = if let Some(draft) = write.draft {
-                        self.driver.request(&SaveDraft { draft }).await?.revision
-                    } else {
-                        self.driver
-                            .request(&DeleteDraft { draft: write.id })
-                            .await?;
-                        0
-                    };
-                    self.sync
-                        .saved(write.id, write.ticket, revision, &self.prompt)
+                DraftAction::Merge { show, write } => {
+                    self.prompt = show;
+                    self.write(write).await?
                 }
+                DraftAction::Write(write) => self.write(write).await?,
             };
         }
         Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        write: viz_client::draft::DraftWrite,
+    ) -> Result<Option<viz_client::draft::DraftAction>> {
+        let (id, ticket) = (write.id, write.ticket);
+        let reply = viz_client::draft::write_draft(&self.driver.requests(), write, &[]).await?;
+        Ok(self.sync.saved(id, ticket, reply, &self.prompt))
     }
 
     async fn type_and_save(&mut self, text: &str) -> Result<()> {
@@ -4219,7 +4234,7 @@ async fn two_editors_follow_one_draft() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftTarget, SaveDraft};
+    use viz_client::protocol::{Draft, DraftId, DraftTarget, DraftWritten, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -4231,8 +4246,9 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
 
         let id = DraftId::new();
         let mut latest = 0;
+        let mut revision = None;
         for updated_at in 1..=1100 {
-            if writer
+            let Ok(DraftWritten::Saved { revision: saved }) = writer
                 .request(&SaveDraft {
                     draft: Draft {
                         id,
@@ -4240,12 +4256,13 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
                         prompt: Prompt::new(format!("draft {updated_at}")),
                         updated_at,
                     },
+                    expected_revision: revision,
                 })
                 .await
-                .is_err()
-            {
+            else {
                 break;
-            }
+            };
+            revision = Some(saved);
             latest = updated_at;
         }
         ensure!(latest > 0, "no draft save was acknowledged");

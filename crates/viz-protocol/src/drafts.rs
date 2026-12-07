@@ -41,17 +41,23 @@ pub struct DraftLaunch {
     pub options: BTreeMap<String, OptionValue>,
 }
 
-/// Create or replace a draft. A thread's draft replaces any other draft of
-/// that thread.
+/// Create or replace a draft, if it is still at `expected_revision`. A
+/// thread's draft has the id [`DraftId::for_thread`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveDraft {
     pub draft: Draft,
+    /// The revision this save replaces, or `None` to create a draft that does
+    /// not exist. A draft at any other revision is left as it is and the
+    /// save reports [`DraftWritten::Conflict`].
+    pub expected_revision: Option<u64>,
 }
 
-/// Discard a draft.
+/// Discard a draft, if it is still at `expected_revision`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteDraft {
     pub draft: DraftId,
+    /// The revision this deletion discards.
+    pub expected_revision: u64,
 }
 
 /// A saved draft as the workspace directory lists it: everything but its
@@ -65,9 +71,11 @@ pub struct DraftSummary {
     pub preview: String,
     /// Unix milliseconds of the last edit.
     pub updated_at: i64,
-    /// Counts the draft's saves. A body read at a revision is that save's
-    /// prompt, so a client compares revisions, never timestamps, to tell an
-    /// old prompt from a new one.
+    /// Names the draft's latest save. Every save of any draft takes a new,
+    /// larger revision, and none is ever reused, even by a draft deleted and
+    /// created again. A body read at a revision is that save's prompt, so a
+    /// client compares revisions, never timestamps, to tell an old prompt
+    /// from a new one.
     pub revision: u64,
 }
 
@@ -84,8 +92,15 @@ pub struct DraftBody {
     pub prompt: Prompt,
 }
 
-/// The revision a [`SaveDraft`] committed.
+/// What a [`SaveDraft`] or [`DeleteDraft`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DraftSaved {
-    pub revision: u64,
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DraftWritten {
+    /// The draft is saved at `revision`.
+    Saved { revision: u64 },
+    /// The draft is gone.
+    Deleted,
+    /// The draft was not at the expected revision, so nothing changed. It is
+    /// at `revision` now, or does not exist.
+    Conflict { revision: Option<u64> },
 }
