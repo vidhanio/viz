@@ -54,16 +54,7 @@ pub(super) fn thread_card(
     let allow_actions = model.connected() && !renaming;
 
     let menu_target = crate::state::ContextMenuTarget::SidebarThread(id);
-    menu::thread_context_menu(
-        desktop,
-        thread,
-        menu_target,
-        shelf,
-        now,
-        window_width,
-        theme,
-        layer,
-    );
+    menu::thread_context_menu(desktop, thread, menu_target, window_width, theme, layer);
 
     let title = title_row(desktop, thread, shelf, selected, renaming, theme);
     let status = row_status(thread, shelf, now, allow_actions, theme);
@@ -141,7 +132,7 @@ pub(super) fn thread_card(
         card,
         Placement::Right,
         hovered_preview,
-        || hover_card::thread_preview(desktop, thread, now, theme),
+        || hover_card::thread_preview(desktop, thread, theme),
         theme,
         layer,
     )
@@ -156,7 +147,7 @@ fn row_status(
 ) -> Option<El> {
     let rest = resting_status(thread, shelf, now, theme);
     let actions = allow_actions
-        .then(|| hover_actions(thread, shelf, now, theme))
+        .then(|| hover_actions(thread, shelf, theme))
         .flatten();
     match (rest, actions) {
         (Some(rest), Some(actions)) => Some(
@@ -221,7 +212,7 @@ fn resting_status(thread: &ThreadSummary, shelf: Shelf, now: i64, theme: &Theme)
     })
 }
 
-fn hover_actions(thread: &ThreadSummary, shelf: Shelf, _now: i64, theme: &Theme) -> Option<El> {
+fn hover_actions(thread: &ThreadSummary, shelf: Shelf, theme: &Theme) -> Option<El> {
     let id = thread.id;
     let action_btn =
         |glyph: &'static rune::Icon, label: &'static str, action: TriageAction, undo| {

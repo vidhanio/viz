@@ -21,16 +21,20 @@ use crate::{
 /// after tokens` when known, destructive-tinted rules and inline error on
 /// failure) plus an expandable summary panel when the harness supplies one.
 pub fn compaction_divider(desktop: &Desktop, notice: &CompactionRow, theme: &Theme) -> El {
-    let fold_key = format!("{}-summary", notice.key);
-    let has_summary = !notice.summary.trim().is_empty();
-    let open = has_summary && desktop.model.is_fold_open(&fold_key, false);
+    let fold = (!notice.summary.trim().is_empty()).then(|| {
+        let key = format!("{}-summary", notice.key);
+        let open = desktop.model.is_fold_open(&key, false);
+        SummaryFold { key, open }
+    });
+    let has_summary = fold.is_some();
+    let open = fold.as_ref().is_some_and(|fold| fold.open);
     let failed = notice.status == CompactionStatus::Failed;
     let rule_color = if failed {
         theme.danger.alpha(0.30)
     } else {
         theme.hairline
     };
-    let pill = compaction_pill(notice, fold_key, has_summary, open, theme);
+    let pill = compaction_pill(notice, fold, theme);
     let line = row()
         .key(format!("{}-line", notice.key))
         .role("separator")
@@ -58,30 +62,32 @@ pub fn compaction_divider(desktop: &Desktop, notice: &CompactionRow, theme: &The
 
     let mut block = col().key(notice.key.clone()).w_full().child(line);
     if open {
-        block = block.child(
-            col().key("summary").w_full().pb(S6).child(
-                col()
-                    .w_full()
-                    .padding(CARD_INSET)
-                    .radius(RADIUS_CARD)
-                    .fill(theme.surface_recessed)
-                    .border(HAIRLINE, theme.hairline)
-                    .child(
-                        text(notice.summary.trim())
-                            .font(theme.small)
-                            .color(theme.muted)
-                            .wrap()
-                            .selectable(true)
-                            .selection_color(theme.kit.selection()),
-                    ),
-            ),
-        );
+        block = block.child(compaction_summary_panel(&notice.summary, theme));
     }
     if has_summary {
         motion::fold_row(block)
     } else {
         block
     }
+}
+
+fn compaction_summary_panel(summary: &str, theme: &Theme) -> El {
+    col().key("summary").w_full().pb(S6).child(
+        col()
+            .w_full()
+            .padding(CARD_INSET)
+            .radius(RADIUS_CARD)
+            .fill(theme.surface_recessed)
+            .border(HAIRLINE, theme.hairline)
+            .child(
+                text(summary.trim())
+                    .font(theme.small)
+                    .color(theme.muted)
+                    .wrap()
+                    .selectable(true)
+                    .selection_color(theme.kit.selection()),
+            ),
+    )
 }
 
 fn compaction_content(notice: &CompactionRow, theme: &Theme) -> (El, &'static str) {
@@ -141,17 +147,12 @@ fn compaction_content(notice: &CompactionRow, theme: &Theme) -> (El, &'static st
     (inner, label)
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "the compaction pill's running and error flags are independent display states"
-)]
-fn compaction_pill(
-    notice: &CompactionRow,
-    fold_key: String,
-    has_summary: bool,
+struct SummaryFold {
+    key: String,
     open: bool,
-    theme: &Theme,
-) -> El {
+}
+
+fn compaction_pill(notice: &CompactionRow, fold: Option<SummaryFold>, theme: &Theme) -> El {
     let (content, label) = compaction_content(notice, theme);
     let mut pill = row()
         .key(format!("{}-pill", notice.key))
@@ -172,10 +173,10 @@ fn compaction_pill(
     {
         pill = pill.help(err.to_owned());
     }
-    if has_summary {
+    if let Some(SummaryFold { key, open }) = fold {
         pill = ui::disclosure(pill, open, theme)
             .label(label)
-            .on_press_tx(super::toggle_fold(fold_key, false, None))
+            .on_press_tx(super::toggle_fold(key, false, None))
             .child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
     pill

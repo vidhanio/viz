@@ -156,7 +156,10 @@ fn open_with_system(path: &Path) -> Result<(), String> {
 
 /// Both wide strings are NUL-terminated and outlive the shell call.
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "ShellExecuteW is the Windows API for opening files"
+)]
 fn open_with_system(path: &Path) -> Result<(), String> {
     use std::{os::windows::ffi::OsStrExt as _, ptr::null};
 

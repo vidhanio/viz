@@ -176,7 +176,10 @@ fn folder_options(page: &ProjectPage) -> Vec<OptionRow> {
         .iter()
         .map(|entry| {
             let item = OptionRow::new(&entry.name, &ui::FOLDER, Action::Browse(entry.path.clone()))
-                .badges(folder_badges(entry.git, entry.project));
+                .badges(folder_badges(FolderFlags {
+                    git: entry.git,
+                    project: entry.project,
+                }));
             if let Some(issue) = entry.issue {
                 let mut item = item.detail(issue_label(issue)).disabled(true);
                 item.notice = true;
@@ -188,12 +191,14 @@ fn folder_options(page: &ProjectPage) -> Vec<OptionRow> {
         .collect()
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "git and project are independent folder facts, not one combined mode"
-)]
-fn folder_badges(git: bool, project: bool) -> Vec<&'static str> {
-    [(git, "Git"), (project, "Project")]
+#[derive(Clone, Copy)]
+struct FolderFlags {
+    git: bool,
+    project: bool,
+}
+
+fn folder_badges(flags: FolderFlags) -> Vec<&'static str> {
+    [(flags.git, "Git"), (flags.project, "Project")]
         .into_iter()
         .filter_map(|(show, label)| show.then_some(label))
         .collect()
@@ -337,7 +342,10 @@ fn folders_context(
             .grow(1.0)
             .min_w(0.0),
     );
-    for tag in folder_badges(data.git, data.project) {
+    for tag in folder_badges(FolderFlags {
+        git: data.git,
+        project: data.project,
+    }) {
         location = location.child(rune_kit::Badge::new(tag).build(&theme.kit));
     }
     body = body.child(location);

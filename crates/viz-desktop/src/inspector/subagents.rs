@@ -174,7 +174,7 @@ impl SubagentRow<'_> {
                             .max_lines(3)
                     }))
             },
-            |child| crate::sidebar::thread_preview(desktop, child, desktop.model.clock_ms(), theme),
+            |child| crate::sidebar::thread_preview(desktop, child, theme),
         )
     }
 

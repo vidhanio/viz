@@ -61,82 +61,93 @@ fn should_show_env(desktop: &Desktop) -> bool {
             .is_some_and(|env| !model.is_local_env(env))
 }
 
-/// Shared low-chroma context-strip pill trigger (`24px` height, `12px` icon,
-/// subtle hover wash).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "context strip pill trigger configures icon, optional label, state, and chevron"
-)]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "one context-strip pill composes its icon, value, and interaction state"
-)]
-pub(super) fn strip_pill(
-    key: &'static str,
-    a11y_label: &str,
-    glyph: &'static Icon,
-    label: Option<&str>,
-    open: bool,
-    disabled: bool,
-    show_chevron: bool,
-    theme: &Theme,
-) -> El {
-    let ink = if open { theme.text } else { theme.muted };
-    let fill = if open {
-        theme.hover_wash
-    } else {
-        Color::TRANSPARENT
-    };
-    let mut trigger = row()
-        .key(key)
-        .role("combobox")
-        .label(a11y_label)
-        .help(a11y_label)
-        .expanded(open)
-        .h(S24)
-        .px(S6)
-        .gap(5.0)
-        .center_y()
-        .radius(RADIUS_SM)
-        .fill(fill)
-        .disabled(disabled)
-        .focusable(!disabled)
-        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent);
-    if !disabled {
-        trigger = trigger
-            .hover_group()
-            .hover(theme.hover_wash)
-            .press(theme.pressed_wash)
-            .press_scale(motion::PRESS_SCALE);
+/// Interaction state of a context-strip pill trigger.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PillState {
+    Disabled,
+    Closed,
+    Open,
+}
+
+impl PillState {
+    pub(super) const fn active(open: bool) -> Self {
+        if open { Self::Open } else { Self::Closed }
     }
-    trigger = trigger.child(
-        icon(glyph, ICON_SMALL)
-            .color(ink)
-            .group_color(theme.text)
-            .a11y_hidden(),
-    );
-    if let Some(label) = label {
+}
+
+/// Configuration for a low-chroma context-strip pill trigger (`24px` height,
+/// `12px` icon, subtle hover wash).
+#[derive(Clone, Copy)]
+pub(super) struct StripPill<'a> {
+    pub(super) key: &'static str,
+    pub(super) a11y_label: &'a str,
+    pub(super) glyph: &'static Icon,
+    pub(super) label: Option<&'a str>,
+    pub(super) state: PillState,
+    pub(super) show_chevron: bool,
+}
+
+impl StripPill<'_> {
+    pub(super) fn build(self, theme: &Theme) -> El {
+        let open = self.state == PillState::Open;
+        let disabled = self.state == PillState::Disabled;
+        let ink = if open { theme.text } else { theme.muted };
+        let fill = if open {
+            theme.hover_wash
+        } else {
+            Color::TRANSPARENT
+        };
+        let mut trigger = row()
+            .key(self.key)
+            .role("combobox")
+            .label(self.a11y_label)
+            .help(self.a11y_label)
+            .expanded(open)
+            .h(S24)
+            .px(S6)
+            .gap(5.0)
+            .center_y()
+            .radius(RADIUS_SM)
+            .fill(fill)
+            .disabled(disabled)
+            .focusable(!disabled)
+            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent);
+        if !disabled {
+            trigger = trigger
+                .hover_group()
+                .hover(theme.hover_wash)
+                .press(theme.pressed_wash)
+                .press_scale(motion::PRESS_SCALE);
+        }
         trigger = trigger.child(
-            text(label)
-                .font(theme.small)
-                .color(ink)
-                .group_color(theme.text)
-                .max_w(168.0)
-                .shrink()
-                .truncate()
-                .a11y_hidden(),
-        );
-    }
-    if show_chevron {
-        trigger = trigger.child(
-            motion::chevron(&ui::CHEVRON_OPEN, ICON_SMALL, open, std::f32::consts::PI)
-                .key("chevron")
+            icon(self.glyph, ICON_SMALL)
                 .color(ink)
                 .group_color(theme.text)
                 .a11y_hidden(),
         );
+        if let Some(label) = self.label {
+            trigger = trigger.child(
+                text(label)
+                    .font(theme.small)
+                    .color(ink)
+                    .group_color(theme.text)
+                    .max_w(168.0)
+                    .shrink()
+                    .truncate()
+                    .a11y_hidden(),
+            );
+        }
+        if self.show_chevron {
+            trigger = trigger.child(
+                motion::chevron(&ui::CHEVRON_OPEN, ICON_SMALL, open, std::f32::consts::PI)
+                    .key("chevron")
+                    .color(ink)
+                    .group_color(theme.text)
+                    .a11y_hidden(),
+            );
+        }
+        trigger
     }
-    trigger
 }
 
 fn env_selector(desktop: &Desktop, compact: bool, theme: &Theme, layer: &mut Vec<El>) -> El {
@@ -147,16 +158,16 @@ fn env_selector(desktop: &Desktop, compact: bool, theme: &Theme, layer: &mut Vec
     let is_local = model.is_local_env(current);
     let display = if is_local { "This device" } else { current };
     let glyph = if is_local { &ui::LAPTOP } else { &ui::SERVER };
-    let trigger = strip_pill(
-        TRIGGER,
-        &format!("Environment: {display}"),
+    let a11y_label = format!("Environment: {display}");
+    let trigger = StripPill {
+        key: TRIGGER,
+        a11y_label: &a11y_label,
         glyph,
-        (!compact).then_some(display),
-        open,
-        false,
-        true,
-        theme,
-    )
+        label: (!compact).then_some(display),
+        state: PillState::active(open),
+        show_chevron: true,
+    }
+    .build(theme)
     .on_press(|desktop: &mut Desktop| {
         desktop.composer_toggle_picker(Picker::HomeEnv, None);
     });
@@ -224,16 +235,21 @@ fn worktree_mode_selector(
         }
     };
     let path = project.path.clone();
-    let trigger = strip_pill(
-        TRIGGER,
-        &format!("Checkout mode: {label}"),
+    let a11y_label = format!("Checkout mode: {label}");
+    let state = if sending {
+        PillState::Disabled
+    } else {
+        PillState::active(open)
+    };
+    let trigger = StripPill {
+        key: TRIGGER,
+        a11y_label: &a11y_label,
         glyph,
-        (!compact).then_some(label.as_str()),
-        open,
-        sending,
-        true,
-        theme,
-    )
+        label: (!compact).then_some(label.as_str()),
+        state,
+        show_chevron: true,
+    }
+    .build(theme)
     .on_press_tx(move |desktop: &mut Desktop, tx| {
         desktop.composer_toggle_checkout_picker(Picker::DraftCheckout, path.clone(), tx);
     });

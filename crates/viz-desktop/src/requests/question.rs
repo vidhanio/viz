@@ -272,7 +272,6 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
     let sending = app.model.requests.sending.contains(&id);
     let disabled = sending || !app.model.connected();
     let fields = question_fields(schema);
-    let last = step + 1 >= fields.len();
     let header = row()
         .key("question-header")
         .gap(S8)
@@ -327,7 +326,7 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
     let error = form.and_then(|form| form.error.as_deref());
     content =
         content.children(error.map(|message| text(message).font(theme.small).color(theme.danger)));
-    let controls = controls(id, step, last, disabled, theme);
+    let controls = controls(id, step, fields.len(), disabled, theme);
     Some(
         ui::tucked_drawer(
             format!("question-{id}"),
@@ -406,11 +405,14 @@ fn deferred(
         .transition(crate::motion::tucked_deck())
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "last and disabled are independent step states, not one mode"
-)]
-fn controls(id: HarnessRequestId, step: usize, last: bool, disabled: bool, theme: &Theme) -> El {
+fn controls(
+    id: HarnessRequestId,
+    step: usize,
+    total_steps: usize,
+    disabled: bool,
+    theme: &Theme,
+) -> El {
+    let last = step + 1 >= total_steps;
     row()
         .key("question-actions")
         .gap(S4)

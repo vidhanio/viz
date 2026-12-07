@@ -5,7 +5,7 @@ use rune::{El, Icon};
 use rune_kit::{Menu, MenuEntry, MenuItem};
 use viz_client::{
     protocol::{Project, ThreadId, ThreadSummary, TriageAction},
-    triage::Shelf,
+    triage::{Shelf, ThreadTriage as _},
 };
 
 use crate::{
@@ -56,12 +56,11 @@ pub(super) fn thread_context_menu(
     desktop: &Desktop,
     thread: &ThreadSummary,
     target: ContextMenuTarget,
-    shelf: Shelf,
-    _now: i64,
     window_width: f32,
     theme: &Theme,
     layer: &mut Vec<El>,
 ) {
+    let shelf = thread.shelf();
     let model = &desktop.model;
     let Some(context) = model
         .sidebar

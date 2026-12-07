@@ -59,13 +59,21 @@ impl Desktop {
                 workspace,
                 thread,
             } => {
+                let watched = thread
+                    .as_ref()
+                    .map(|baseline| (baseline.request, baseline.thread));
                 self.handle_connected(
-                    session,
-                    hello,
-                    same_host,
-                    environments,
-                    harnesses,
-                    workspace,
+                    ConnectedPayload {
+                        session,
+                        version: hello.version,
+                        environment: hello.environment,
+                        local_host: same_host,
+                        rev: workspace.seq,
+                        environments,
+                        harnesses,
+                        workspace: workspace.state,
+                        watched,
+                    },
                     thread,
                     tx,
                 );
@@ -109,38 +117,14 @@ impl Desktop {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "unpacks SessionEvent::Connected fields directly into workspace and watch sync"
-    )]
     fn handle_connected(
         &mut self,
-        session: SessionId,
-        hello: viz_client::protocol::Hello,
-        same_host: bool,
-        environments: Vec<Environment>,
-        harnesses: Vec<Harness>,
-        workspace: viz_client::protocol::Snapshot<WorkspaceSnapshot>,
+        payload: ConnectedPayload,
         thread: Option<ConnectedThread>,
         mut tx: Option<&mut Tx>,
     ) {
-        let watched = thread
-            .as_ref()
-            .map(|baseline| (baseline.request, baseline.thread));
-        self.apply_connected(
-            ConnectedPayload {
-                session,
-                version: hello.version,
-                environment: hello.environment,
-                local_host: same_host,
-                rev: workspace.seq,
-                environments,
-                harnesses,
-                workspace: workspace.state,
-                watched,
-            },
-            tx.as_deref_mut(),
-        );
+        let session = payload.session;
+        self.apply_connected(payload, tx.as_deref_mut());
         if let Some(baseline) = thread {
             self.on_session_change(
                 session,

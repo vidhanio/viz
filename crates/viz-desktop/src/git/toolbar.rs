@@ -52,9 +52,15 @@ pub fn thread(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> 
     } else {
         &ui::GIT_BRANCH
     };
-    let disabled = !model.connected() || model.busy();
-    let mut trigger = trigger(THREAD_CHECKOUT, label, glyph, open, disabled, theme);
-    if !disabled {
+    let state = if !model.connected() || model.busy() {
+        TriggerState::Disabled
+    } else if open {
+        TriggerState::Open
+    } else {
+        TriggerState::Closed
+    };
+    let mut trigger = trigger(THREAD_CHECKOUT, label, glyph, state, theme);
+    if state != TriggerState::Disabled {
         trigger = trigger.on_press_tx(toggle(Picker::ThreadCheckout, &project.path));
     }
     let mismatch = worktree.is_none() && current_branch != branch;
@@ -156,20 +162,17 @@ fn toggle(picker: Picker, project: &str) -> impl Fn(&mut Desktop, &mut Tx) + 'st
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriggerState {
+    Disabled,
+    Closed,
+    Open,
+}
+
 /// A ghost checkout picker trigger in the thread toolbar.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    clippy::too_many_arguments,
-    reason = "one popover trigger composes its icon, label, and selection styling"
-)]
-fn trigger(
-    key: &str,
-    label: &str,
-    glyph: &'static Icon,
-    open: bool,
-    disabled: bool,
-    theme: &Theme,
-) -> El {
+fn trigger(key: &str, label: &str, glyph: &'static Icon, state: TriggerState, theme: &Theme) -> El {
+    let disabled = state == TriggerState::Disabled;
+    let open = state == TriggerState::Open;
     let ink = if disabled { theme.faint } else { theme.muted };
     let mut trigger = ui::picker_trigger(format!("{key}-trigger"), open, Size::Default, theme)
         .label(format!("Checkout: {label}"))

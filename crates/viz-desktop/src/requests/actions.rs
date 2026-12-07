@@ -10,6 +10,11 @@ use viz_client::{
 
 use crate::{app::Desktop, state::requests::pending};
 
+enum StepInput {
+    Text(String),
+    Choice { value: FormValue, advance: bool },
+}
+
 impl Desktop {
     /// Submits an answer to a pending harness request directly over
     /// `viz-client`.
@@ -125,25 +130,14 @@ impl Desktop {
         advance: bool,
         tx: &mut Tx,
     ) {
-        self.step_question(id, None, Some(value), advance, tx);
+        self.step_question(id, StepInput::Choice { value, advance }, tx);
     }
 
     pub fn request_next(&mut self, id: HarnessRequestId, text: String, tx: &mut Tx) {
-        self.step_question(id, Some(text), None, true, tx);
+        self.step_question(id, StepInput::Text(text), tx);
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stepping a question updates the form cursor and editor as one transition"
-    )]
-    fn step_question(
-        &mut self,
-        id: HarnessRequestId,
-        text: Option<String>,
-        choice: Option<FormValue>,
-        advance: bool,
-        tx: &mut Tx,
-    ) {
+    fn step_question(&mut self, id: HarnessRequestId, input: StepInput, tx: &mut Tx) {
         if !self.model.connected() || self.model.requests.sending.contains(&id) {
             return;
         }
@@ -153,30 +147,37 @@ impl Desktop {
         let steps = question_fields(&schema);
         let form = self.model.requests.form_mut(id);
         form.error = None;
+        let advance = match &input {
+            StepInput::Text(_) => true,
+            StepInput::Choice { advance, .. } => *advance,
+        };
         if let Some(field) = steps.get(form.step) {
             let name = field.name;
-            if let Some(choice) = choice {
-                form.fields.insert(name.to_owned(), choice);
-            }
             let selectable = !field.options.is_empty();
-            if let Some(text) = text.filter(|_| !selectable) {
-                if text.is_empty() {
-                    form.raw_inputs.remove(name);
-                } else {
-                    form.raw_inputs.insert(name.to_owned(), text.clone());
+            match input {
+                StepInput::Choice { value, .. } => {
+                    form.fields.insert(name.to_owned(), value);
                 }
-                form.fields.remove(name);
-                match parse_field_text(field, text) {
-                    Ok(Some(value)) => {
-                        form.fields.insert(name.to_owned(), value);
+                StepInput::Text(text) if !selectable => {
+                    if text.is_empty() {
+                        form.raw_inputs.remove(name);
+                    } else {
+                        form.raw_inputs.insert(name.to_owned(), text.clone());
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        form.error = Some(viz_client::report(&error));
-                        self.finish_mutation(Some(tx), true);
-                        return;
+                    form.fields.remove(name);
+                    match parse_field_text(field, text) {
+                        Ok(Some(value)) => {
+                            form.fields.insert(name.to_owned(), value);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            form.error = Some(viz_client::report(&error));
+                            self.finish_mutation(Some(tx), true);
+                            return;
+                        }
                     }
                 }
+                StepInput::Text(_) => {}
             }
             if advance && let Err(error) = validate_answer(field, form.fields.get(name)) {
                 form.error = Some(viz_client::report(&error));

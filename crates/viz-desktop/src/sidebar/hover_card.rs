@@ -43,7 +43,7 @@ pub fn wrap_hover_card(
 }
 
 /// Shared title, standing, and metadata body for a hovered thread card.
-pub fn thread_preview(desktop: &Desktop, thread: &ThreadSummary, _now: i64, theme: &Theme) -> El {
+pub fn thread_preview(desktop: &Desktop, thread: &ThreadSummary, theme: &Theme) -> El {
     let project = thread
         .project
         .as_deref()

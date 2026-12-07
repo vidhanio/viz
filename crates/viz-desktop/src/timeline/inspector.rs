@@ -1,7 +1,7 @@
 //! Expanded tool detail inspectors (command ANSI terminal output, file diffs,
 //! search matches, MCP structured I/O, and reasoning traces).
 
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, rich, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, rich, row, text};
 use rune_kit::{IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
 
 use super::{ansi::parse_ansi, diff_card::file_diffs_inspector, search_card::search_inspector};
@@ -74,10 +74,8 @@ pub fn thought_inspector(
         .child(activity_markdown(
             desktop,
             body,
-            theme.ui,
             theme.text_secondary,
             streaming,
-            true,
             theme,
         ))
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit));
@@ -128,32 +126,24 @@ fn compact_thought_preview(body: &str) -> String {
     lines.join("\n")
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    clippy::too_many_arguments,
-    reason = "activity Markdown composes its heading, body, and transcript context"
-)]
 fn activity_markdown(
     desktop: &Desktop,
     body: &str,
-    font: TextStyle,
     color: Color,
     streaming: bool,
-    interactive: bool,
     theme: &Theme,
 ) -> El {
     let prepared = super::markdown::prepare_entity_markdown(body, &desktop.model);
-    let mut markdown = Markdown::new(prepared.text.into_owned())
-        .style(theme.markdown().body_font(font).text(color))
+    let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
+    let markdown = Markdown::new(prepared.text.into_owned())
+        .style(theme.markdown().body_font(theme.ui).text(color))
         .streaming(streaming)
-        .selectable(interactive)
-        .scroll_wide(interactive)
-        .copy_source(interactive);
-    if interactive {
-        let cwd = desktop.model.thread_state().map(|st| st.cwd.as_str());
-        markdown = super::markdown::with_entity_pills(markdown, prepared.tooltips, cwd, theme);
-    }
-    markdown.build(&theme.kit).w_full()
+        .selectable(true)
+        .scroll_wide(true)
+        .copy_source(true);
+    super::markdown::with_entity_pills(markdown, prepared.tooltips, cwd, theme)
+        .build(&theme.kit)
+        .w_full()
 }
 
 fn command_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
@@ -373,7 +363,7 @@ fn tool_output(desktop: &Desktop, body: &str, literal: bool, streaming: bool, th
     if literal {
         literal_output(body, theme)
     } else {
-        activity_markdown(desktop, body, theme.ui, theme.text, streaming, true, theme)
+        activity_markdown(desktop, body, theme.text, streaming, theme)
     }
 }
 

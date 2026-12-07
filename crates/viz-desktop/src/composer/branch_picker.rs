@@ -7,7 +7,7 @@ use rune::{El, KeyEvent, Tx};
 use rune_kit::{Placement, PopupItem, PopupList};
 use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
-use super::context_strip::{close_picker, strip_pill};
+use super::context_strip::{PillState, StripPill, close_picker};
 use crate::{
     app::{DRAFT_BRANCH_LIST, DRAFT_BRANCH_SEARCH, Desktop},
     state::{NewThread, Picker, draft_branch_options, worktree_label},
@@ -53,16 +53,8 @@ pub(super) fn selector(
         WorktreeTarget::New { base, .. } => base.as_deref(),
         WorktreeTarget::Existing { path } => {
             let name = worktree_label(checkouts, path);
-            return strip_pill(
-                TRIGGER,
-                &format!("Branch: {name}"),
-                &ui::GIT_BRANCH,
-                (!compact).then_some(name.as_str()),
-                false,
-                true,
-                false,
-                theme,
-            );
+            let shown = (!compact).then_some(name.as_str());
+            return branch_pill(&name, shown, PillState::Disabled, false, theme);
         }
         WorktreeTarget::Local => project.branch.as_deref(),
     };
@@ -73,19 +65,17 @@ pub(super) fn selector(
         (_, None) => "Select ref".to_owned(),
     };
     let path = project.path.clone();
-    let trigger = strip_pill(
-        TRIGGER,
-        &format!("Branch: {label}"),
-        &ui::GIT_BRANCH,
-        (!compact).then_some(label.as_str()),
-        open,
-        sending,
-        true,
-        theme,
-    )
-    .on_press_tx(move |desktop: &mut Desktop, tx| {
-        desktop.toggle_draft_branch_picker(path.clone(), tx);
-    });
+    let state = if sending {
+        PillState::Disabled
+    } else {
+        PillState::active(open)
+    };
+    let shown = (!compact).then_some(label.as_str());
+    let trigger = branch_pill(&label, shown, state, true, theme).on_press_tx(
+        move |desktop: &mut Desktop, tx| {
+            desktop.toggle_draft_branch_picker(path.clone(), tx);
+        },
+    );
     if open {
         popover(
             desktop,
@@ -99,6 +89,25 @@ pub(super) fn selector(
         );
     }
     trigger
+}
+
+fn branch_pill(
+    name: &str,
+    label: Option<&str>,
+    state: PillState,
+    show_chevron: bool,
+    theme: &Theme,
+) -> El {
+    let a11y_label = format!("Branch: {name}");
+    StripPill {
+        key: "draft-branch-trigger",
+        a11y_label: &a11y_label,
+        glyph: &ui::GIT_BRANCH,
+        label,
+        state,
+        show_chevron,
+    }
+    .build(theme)
 }
 
 #[expect(

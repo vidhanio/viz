@@ -17,7 +17,6 @@ mod shelves;
 
 use rune::{El, TextStyle, col, row, text};
 use rune_kit::{ButtonVariant, IconButtonVariant};
-use viz_client::triage::ThreadTriage as _;
 
 use crate::{
     app::Desktop,
@@ -72,18 +71,7 @@ pub fn overlays(desktop: &Desktop, window_width: f32, theme: &Theme, layer: &mut
         && let crate::state::ContextMenuTarget::HeaderThread(id) = context.target
         && let Some(thread) = desktop.model.summary(id)
     {
-        let now = desktop.model.clock_ms();
-        let shelf = thread.shelf();
-        menu::thread_context_menu(
-            desktop,
-            thread,
-            context.target,
-            shelf,
-            now,
-            window_width,
-            theme,
-            layer,
-        );
+        menu::thread_context_menu(desktop, thread, context.target, window_width, theme, layer);
     }
     actions::dialog(desktop, theme, layer);
 }
