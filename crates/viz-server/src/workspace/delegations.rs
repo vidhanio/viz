@@ -645,7 +645,7 @@ impl Workspace {
             return Ok(Vec::new());
         }
         self.db
-            .read(async move |db| super::attachments::attachment_infos(db, thread, &ids).await)
+            .read(async move |db| super::blobs::attachment_infos(db, thread, &ids).await)
             .await
     }
 

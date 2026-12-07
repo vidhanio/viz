@@ -8,7 +8,7 @@ use std::sync::Arc;
 use viz_protocol::ThreadId;
 
 use super::{
-    Workspace, admission, attachments,
+    Workspace, admission, blobs,
     db::Tx,
     runs::{self, Claimed},
     sessions::{Bound, SessionSlot, persist_snapshot},
@@ -148,7 +148,7 @@ impl Workspace {
             Some(output) => (output.session, output.entries, output.snapshot),
             None => (String::new(), Vec::new(), None),
         };
-        let extracted = attachments::extract_media_blobs(self, &mut entries, None).await?;
+        let extracted = blobs::extract_media_blobs(self, &mut entries, None).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
             publisher.push(self, Some(thread), &session, entry).await?;
@@ -266,7 +266,7 @@ impl Workspace {
     ) -> Result<Finished, Error> {
         let Bound { session, .. } = self.session(thread, slot, &turn.cancel).await?;
         let files =
-            attachments::materialize(self, thread, claim.id, claim.prompt.attachments().collect())
+            blobs::materialize(self, thread, claim.id, claim.prompt.attachments().collect())
                 .await?;
         let prompt = claim.prompt;
         let (cwd, handoff, saved) = self
@@ -326,7 +326,7 @@ impl Workspace {
         mut live: Option<viz_acp::LiveTurn>,
         snapshot: Option<SessionSnapshot>,
     ) -> Result<(), Error> {
-        let extracted = attachments::extract_media_blobs(self, &mut entries, live.as_mut()).await?;
+        let extracted = blobs::extract_media_blobs(self, &mut entries, live.as_mut()).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
             publisher.push(self, Some(thread), session, entry).await?;
@@ -340,7 +340,7 @@ impl Workspace {
                     return Ok(());
                 }
                 let persisted = !prepared.is_empty() || snapshot.is_some();
-                attachments::link_media_blobs(tx, thread, &extracted).await?;
+                blobs::link_media_blobs(tx, thread, &extracted).await?;
                 let relist = match snapshot {
                     Some(snapshot) => persist_snapshot(tx, thread, snapshot, None).await?,
                     None => false,

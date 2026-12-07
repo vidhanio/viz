@@ -13,7 +13,7 @@ use viz_protocol::{
 
 use super::{
     Workspace,
-    attachments::ExtractedMedia,
+    blobs::ExtractedMedia,
     requests,
     sessions::persist_snapshot,
     store::{self, StoredThread},
@@ -808,7 +808,7 @@ pub(super) async fn settle_turn(
     run: RunId,
     batch: SettlementBatch<'_>,
 ) -> Result<bool, Error> {
-    super::attachments::link_media_blobs(db, thread, batch.media).await?;
+    super::blobs::link_media_blobs(db, thread, batch.media).await?;
     let relist = match batch.snapshot {
         Some(snapshot) => persist_snapshot(db, thread, snapshot, None).await?,
         None => false,

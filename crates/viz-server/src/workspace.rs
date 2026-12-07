@@ -3,7 +3,6 @@
 
 mod admission;
 mod agent;
-mod attachments;
 mod blobs;
 mod checkouts;
 pub(crate) mod db;
@@ -508,7 +507,7 @@ impl Workspace {
     ) -> Result<viz_protocol::BlobInfo, Error> {
         let id = id.to_owned();
         self.db
-            .read(async move |db| attachments::stat(db, thread, &id).await)
+            .read(async move |db| blobs::stat(db, thread, &id).await)
             .await
     }
 
@@ -528,7 +527,7 @@ impl Workspace {
         mime: String,
         bytes: Vec<u8>,
     ) -> Result<viz_protocol::BlobInfo, Error> {
-        attachments::validate_name(&name)?;
+        blobs::validate_name(&name)?;
         let blob = self.blobs.stage_bytes(principal_key, bytes, &mime).await?;
         Ok(viz_protocol::BlobInfo {
             reference: viz_protocol::BlobRef {
@@ -571,7 +570,7 @@ impl Workspace {
         let (file, mime) = self
             .db
             .read(async move |db| {
-                let info = attachments::stat(db, thread, &attachment).await?;
+                let info = blobs::stat(db, thread, &attachment).await?;
                 Ok((
                     blobs.open_file(info.reference.blob.as_str())?,
                     info.reference.mime,

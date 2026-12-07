@@ -10,7 +10,7 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, attachments, delegations, git, projects, receipts, requests,
+    Workspace, blobs, delegations, git, projects, receipts, requests,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
@@ -264,9 +264,9 @@ impl Workspace {
                         && parent_environment.is_none()
                     {
                         let ids: Vec<String> = prompt.attachments().map(|item| item.id).collect();
-                        attachments::share_attachments(tx, parent, thread, &ids).await?;
+                        blobs::share_attachments(tx, parent, thread, &ids).await?;
                     }
-                    attachments::claim_prompt(tx, &ctx.principal.key(), thread, prompt).await?;
+                    blobs::claim_prompt(tx, &ctx.principal.key(), thread, prompt).await?;
                     Some(runs::enqueue(tx, thread, NewRun::new(prompt)).await?)
                 } else {
                     None
@@ -311,7 +311,7 @@ impl Workspace {
                 }
                 let steer = runs::active_run_from(tx, thread).await?;
                 if let Some(prompt) = &args.prompt {
-                    attachments::claim_prompt(tx, &principal.key(), thread, prompt).await?;
+                    blobs::claim_prompt(tx, &principal.key(), thread, prompt).await?;
                 }
                 let held = runs::take_held(tx, thread).await?;
                 let (prompt, origin) = merge_held(&held, args.prompt);

@@ -104,9 +104,8 @@ impl Workspace {
         .unwrap_or_default();
         let mut extracted = Vec::new();
         for turn in &mut turns {
-            extracted.extend(
-                super::attachments::extract_media_blobs(self, &mut turn.entries, None).await?,
-            );
+            extracted
+                .extend(super::blobs::extract_media_blobs(self, &mut turn.entries, None).await?);
         }
         self.record_import(input, harness.to_owned(), checkout, turns, extracted)
             .await
@@ -118,7 +117,7 @@ impl Workspace {
         harness_name: String,
         checkout: super::decisions::placement::Checkout,
         turns: Vec<viz_acp::LoadedTurn>,
-        extracted: Vec<super::attachments::ExtractedMedia>,
+        extracted: Vec<super::blobs::ExtractedMedia>,
     ) -> Result<Launched, Error> {
         let derived_title = if input.title.is_none() {
             turns
@@ -156,7 +155,7 @@ impl Workspace {
                 if let Some(title) = derived_title.as_deref() {
                     store::set_title(tx, thread, title).await?;
                 }
-                super::attachments::link_media_blobs(tx, thread, &extracted).await?;
+                super::blobs::link_media_blobs(tx, thread, &extracted).await?;
                 persist_turns(tx, thread, &input.session, &turns).await?;
                 tx.after(move || {
                     drop((turns, extracted));
