@@ -122,10 +122,6 @@
                       cp crates/rune/assets/Inter-{Regular,Medium,SemiBold}.ttf crates/rune-text/assets/
                       substituteInPlace crates/rune-text/src/fonts/default_fonts.rs \
                         --replace-fail '../../../rune/assets/' '../../assets/'
-                      mkdir -p crates/rune-fx/src/shaders
-                      cp crates/rune/src/shaders/clip.wgsl crates/rune-fx/src/shaders/
-                      substituteInPlace crates/rune-fx/src/pipes.rs \
-                        --replace-fail '../../rune/src/shaders/clip.wgsl' 'shaders/clip.wgsl'
                     '';
                   }
                 else
@@ -263,6 +259,8 @@
 
             LD_LIBRARY_PATH = lib.makeLibraryPath desktopRuntimeLibs;
             RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+            SCCACHE_DIR = "/tmp/viz-sccache";
+            SCCACHE_CACHE_SIZE = "8G";
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
             shellHook = ''

@@ -241,6 +241,7 @@ pub(super) fn thread_context_menu(
             MenuEntry::Item(item) => menu.item(*item),
             MenuEntry::Separator => menu.separator(),
             MenuEntry::Label(label) => menu.group_label(label),
+            MenuEntry::Custom(row) => menu.custom(row),
         };
     }
     let anchor = menu.build(&t.overlay, layer);

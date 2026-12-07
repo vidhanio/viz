@@ -568,19 +568,30 @@ async fn visible(
     inclusive: bool,
     limit: usize,
 ) -> Result<Vec<(Entry, u64)>, Error> {
-    let (comparison, order) = match (direction, inclusive) {
-        (Direction::Back, false) => ("<", "DESC"),
-        (Direction::Back, true) => ("<=", "DESC"),
-        (Direction::Forward, false) => (">", "ASC"),
-        (Direction::Forward, true) => (">=", "ASC"),
+    let sql: &'static str = match (direction, inclusive) {
+        (Direction::Back, false) => {
+            "SELECT id, data, payload_bytes, rev FROM entries
+             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id < ?2)
+             ORDER BY id DESC LIMIT ?3"
+        }
+        (Direction::Back, true) => {
+            "SELECT id, data, payload_bytes, rev FROM entries
+             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id <= ?2)
+             ORDER BY id DESC LIMIT ?3"
+        }
+        (Direction::Forward, false) => {
+            "SELECT id, data, payload_bytes, rev FROM entries
+             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id > ?2)
+             ORDER BY id ASC LIMIT ?3"
+        }
+        (Direction::Forward, true) => {
+            "SELECT id, data, payload_bytes, rev FROM entries
+             WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id >= ?2)
+             ORDER BY id ASC LIMIT ?3"
+        }
     };
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let sql = format!(
-        "SELECT id, data, payload_bytes, rev FROM entries
-         WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id {comparison} ?2)
-         ORDER BY id {order} LIMIT ?3"
-    );
-    let rows = sqlx::query_as::<_, SizedRow>(&sql)
+    let rows = sqlx::query_as::<_, SizedRow>(sql)
         .bind(thread.stored())
         .bind(anchor.map(StoredId::stored))
         .bind(limit)

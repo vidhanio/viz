@@ -142,7 +142,7 @@ impl Journal {
                 cursor.seq = last;
                 return Ok(Some((cursor, changes, true)));
             }
-            last = row.seq.unwrap_or(0).cast_unsigned();
+            last = row.seq.cast_unsigned();
             used += bytes + 1;
             changes.push(if thread.is_some() {
                 Payload::Thread(super::from_json(&row.payload)?)

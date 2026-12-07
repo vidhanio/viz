@@ -13,7 +13,7 @@ publish = false
 name = "viz"
 
 [workspace.dependencies]
-agent-client-protocol = "~5.5.0"
+agent-client-protocol = "~5.6.1"
 anstyle-parse = "1"
 anyhow = "1"
 base64 = "0.23"
@@ -21,7 +21,7 @@ bytes = "1"
 clap = "4"
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 crossterm = "0.29"
-fontique = { version = "0.12", default-features = false, features = [
+fontique = { version = "0.14", default-features = false, features = [
   "std",
   "system",
   "fontconfig-dlopen",
@@ -41,9 +41,9 @@ jiff = "1"
 jsonrpsee-types = "0.26"
 libc = "0.2"
 listenfd = "1"
-lucide-static-svg = "1.77"
+lucide-static-svg = "1.88"
 mime_guess = "2"
-notify = "8"
+notify = "9"
 nucleo-matcher = "0.3"
 percent-encoding = "2"
 process-wrap = { version = "11", default-features = false, features = [
@@ -54,7 +54,7 @@ process-wrap = { version = "11", default-features = false, features = [
 proptest = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false }
-sqlx = { version = "0.8", default-features = false, features = [
+sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
   "migrate",
@@ -65,7 +65,7 @@ rustix = "1"
 sd-notify = "0.5"
 secrecy = { version = "0.10", features = ["serde"] }
 serde = "1"
-serde-saphyr = { version = "2", default-features = false, features = [
+serde-saphyr = { version = "3", default-features = false, features = [
   "deserialize",
 ] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -74,7 +74,7 @@ shlex = "2"
 similar = "3"
 tempfile = "3"
 terminal-colorsaurus = "1"
-windows-sys = "0.61"
+windows-sys = "0.101"
 thiserror = "2"
 tokio = "1"
 tokio-util = "0.7"
