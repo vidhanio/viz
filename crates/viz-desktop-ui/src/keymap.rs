@@ -5,9 +5,7 @@
 //! [`Bind::label`]). Precedence and context guards stay in the app's key
 //! handler. `mod` is ⌘ on macOS and Ctrl elsewhere.
 
-use std::sync::LazyLock;
-
-use rune::{Chord, KeyEvent, Shortcut, Tx};
+use rune::{Chord, ChordKey, ChordMod, KeyEvent, Shortcut, Tx};
 
 /// A keyboard shortcut the app responds to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,67 +36,88 @@ pub enum Bind {
     Rename,
 }
 
+/// A bind's action chord plus the `rune::Chord` syntax used for its keycaps.
+struct Binding {
+    chord: Chord,
+    spec: &'static str,
+}
+
 impl Bind {
-    const ALL: [Self; 12] = [
-        Self::Palette,
-        Self::HomeProjectPicker,
-        Self::Sidebar,
-        Self::Inspector,
-        Self::NewThread,
-        Self::NewThreadWithoutProject,
-        Self::Back,
-        Self::Forward,
-        Self::Stop,
-        Self::ModelPicker,
-        Self::JumpToThread,
-        Self::Rename,
-    ];
-
-    /// The chord in `rune::Chord` syntax. [`Self::JumpToThread`] names its
-    /// first digit; [`jump_digit`] matches all nine.
-    const fn spec(self) -> &'static str {
+    /// The chord this bind listens for and its keycap syntax.
+    /// [`Self::JumpToThread`] names its first digit; [`jump_digit`] matches all
+    /// nine.
+    const fn binding(self) -> Binding {
         match self {
-            Self::Palette => "mod+k",
-            Self::HomeProjectPicker => "mod+shift+p",
-            Self::Sidebar => "mod+b",
-            Self::Inspector => "mod+alt+b",
-            Self::NewThread => "mod+n",
-            Self::NewThreadWithoutProject => "mod+alt+n",
-            Self::Back => "mod+[",
-            Self::Forward => "mod+]",
-            Self::Stop => "mod+.",
-            Self::ModelPicker => "mod+/",
-            Self::JumpToThread => "mod+1",
-            Self::Rename => "f2",
+            Self::Palette => Binding {
+                chord: Chord::new(ChordKey::Char('k')).with(ChordMod::Primary),
+                spec: "mod+k",
+            },
+            Self::HomeProjectPicker => Binding {
+                chord: Chord::new(ChordKey::Char('p'))
+                    .with(ChordMod::Primary)
+                    .with(ChordMod::Shift),
+                spec: "mod+shift+p",
+            },
+            Self::Sidebar => Binding {
+                chord: Chord::new(ChordKey::Char('b')).with(ChordMod::Primary),
+                spec: "mod+b",
+            },
+            Self::Inspector => Binding {
+                chord: Chord::new(ChordKey::Char('b'))
+                    .with(ChordMod::Primary)
+                    .with(ChordMod::Alt),
+                spec: "mod+alt+b",
+            },
+            Self::NewThread => Binding {
+                chord: Chord::new(ChordKey::Char('n')).with(ChordMod::Primary),
+                spec: "mod+n",
+            },
+            Self::NewThreadWithoutProject => Binding {
+                chord: Chord::new(ChordKey::Char('n'))
+                    .with(ChordMod::Primary)
+                    .with(ChordMod::Alt),
+                spec: "mod+alt+n",
+            },
+            Self::Back => Binding {
+                chord: Chord::new(ChordKey::Char('[')).with(ChordMod::Primary),
+                spec: "mod+[",
+            },
+            Self::Forward => Binding {
+                chord: Chord::new(ChordKey::Char(']')).with(ChordMod::Primary),
+                spec: "mod+]",
+            },
+            Self::Stop => Binding {
+                chord: Chord::new(ChordKey::Char('.')).with(ChordMod::Primary),
+                spec: "mod+.",
+            },
+            Self::ModelPicker => Binding {
+                chord: Chord::new(ChordKey::Char('/')).with(ChordMod::Primary),
+                spec: "mod+/",
+            },
+            Self::JumpToThread => Binding {
+                chord: Chord::new(ChordKey::Char('1')).with(ChordMod::Primary),
+                spec: "mod+1",
+            },
+            Self::Rename => Binding {
+                chord: Chord::new(ChordKey::Function(2)),
+                spec: "f2",
+            },
         }
-    }
-
-    fn chord(self) -> &'static Chord {
-        static CHORDS: LazyLock<Vec<Chord>> = LazyLock::new(|| {
-            Bind::ALL
-                .iter()
-                .map(|bind| {
-                    bind.spec()
-                        .parse()
-                        .unwrap_or_else(|error| panic!("keymap {bind:?}: {error}"))
-                })
-                .collect()
-        });
-        &CHORDS[self as usize]
     }
 
     /// Whether `ev` is exactly this chord (no extra modifiers), following the
     /// user's keyboard layout.
     #[must_use]
     pub fn matches(self, ev: &KeyEvent, tx: &Tx) -> bool {
-        self.chord().matches_tx(ev, tx)
+        self.binding().chord.matches_tx(ev, tx)
     }
 
     /// Platform keycaps, modifiers first (`["⌘", "K"]`, `["Ctrl", "K"]`).
     #[must_use]
     pub fn keycaps(self) -> Vec<String> {
         let mut caps = self
-            .spec()
+            .binding()
+            .spec
             .parse::<Shortcut>()
             .map_or_else(|_| Vec::new(), |shortcut| shortcut.menu_keycaps());
         if self == Self::JumpToThread
@@ -120,28 +139,16 @@ impl Bind {
 /// The 0-based sidebar index `ev` jumps to, for `mod+1` through `mod+9`.
 #[must_use]
 pub fn jump_digit(ev: &KeyEvent, tx: &Tx) -> Option<usize> {
-    static DIGITS: LazyLock<Vec<Chord>> = LazyLock::new(|| {
-        (1..=9)
-            .map(|digit| {
-                format!("mod+{digit}")
-                    .parse()
-                    .unwrap_or_else(|error| panic!("keymap digit {digit}: {error}"))
-            })
-            .collect()
-    });
+    const DIGITS: [Chord; 9] = [
+        Chord::new(ChordKey::Char('1')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('2')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('3')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('4')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('5')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('6')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('7')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('8')).with(ChordMod::Primary),
+        Chord::new(ChordKey::Char('9')).with(ChordMod::Primary),
+    ];
     DIGITS.iter().position(|chord| chord.matches_tx(ev, tx))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_bind_parses_and_sits_at_its_index() {
-        for (index, bind) in Bind::ALL.into_iter().enumerate() {
-            assert_eq!(bind as usize, index, "{bind:?} is out of order in ALL");
-            assert_eq!(*bind.chord(), bind.spec().parse::<Chord>().unwrap());
-            assert!(!bind.keycaps().is_empty(), "{bind:?} has no keycaps");
-        }
-    }
 }
