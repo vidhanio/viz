@@ -15,7 +15,6 @@ use viz_protocol::HarnessIcon;
 use super::{
     Workspace,
     sessions::{load_catalog, save_catalog},
-    store,
 };
 use crate::{acp, error::Error, wire::Harness};
 
@@ -43,8 +42,8 @@ impl Workspace {
     /// The named harnesses as their stored catalogues describe them now,
     /// skipping names that aren't configured. Starts refreshes for the stale.
     async fn stored_harnesses(self: &Arc<Self>, names: Vec<&str>) -> Result<Vec<Harness>, Error> {
-        let now = store::now();
-        let names = store::json(&names)?;
+        let now = super::now();
+        let names = super::json(&names)?;
         let stored = self
             .db
             .read(async move |db| {
@@ -136,7 +135,7 @@ impl Workspace {
                 .fetch_optional(&mut *db)
                 .await?;
                 let due = times.as_ref().is_none_or(|times| {
-                    refresh_due(store::now(), times.checked_at, times.failed_at)
+                    refresh_due(super::now(), times.checked_at, times.failed_at)
                 });
                 let stored = load_catalog(db, &name_owned).await?;
                 Ok((due, stored))
@@ -159,7 +158,7 @@ impl Workspace {
                 Ok(catalog) => {
                     save_catalog(tx, &name, catalog).await?;
                     let __sqlx_arg21_0 = name;
-                    let __sqlx_arg21_1 = store::now();
+                    let __sqlx_arg21_1 = super::now();
                     sqlx::query!(
                         "UPDATE harness_catalogs SET checked_at = ?2, failed_at = NULL WHERE name = ?1", __sqlx_arg21_0, __sqlx_arg21_1,)
                     .execute(&mut **tx)
@@ -169,7 +168,7 @@ impl Workspace {
                 Err(_) => {
                     let __sqlx_arg22_0 = name;
                     let __sqlx_arg22_1 = "null";
-                    let __sqlx_arg22_2 = store::now();
+                    let __sqlx_arg22_2 = super::now();
                     sqlx::query!(
                         "INSERT INTO harness_catalogs (name, data, failed_at) VALUES (?1, ?2, ?3)
                          ON CONFLICT(name) DO UPDATE SET failed_at = excluded.failed_at", __sqlx_arg22_0, __sqlx_arg22_1, __sqlx_arg22_2,)

@@ -16,7 +16,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     files::{FileError, LineWindowSpec, RegularFile, sniff_mime},
-    projects, runs, store, transcript,
+    projects, runs, threads, transcript,
 };
 use crate::{error::Error, rpc::handlers};
 
@@ -45,7 +45,7 @@ handlers! {
         SearchFiles, |workspace, SearchFiles { root, query, limit }| {
             let cwd = match root {
                 FileRoot::Thread { thread } => {
-                    workspace.db.read(async move |db| store::thread_cwd(db, thread).await).await?
+                    workspace.db.read(async move |db| threads::thread_cwd(db, thread).await).await?
                 }
                 FileRoot::Project { project } => {
                     workspace.db.read(async move |db| Ok(projects::StoredProject::require(db, &project).await?.path)).await?
@@ -136,7 +136,7 @@ handlers! {
             workspace
                 .db
                 .write(async move |tx| {
-                    store::require_thread(tx, thread).await?;
+                    threads::require_thread(tx, thread).await?;
                     let waiting = super::runs::waiting_group(tx, thread).await?;
                     let removed = runs::remove(tx, thread, run).await?;
                     if let Some(group) = waiting {

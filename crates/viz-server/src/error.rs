@@ -6,10 +6,9 @@
 use viz_protocol::{RunId, ThreadId};
 
 use crate::workspace::{
-    FileError,
-    decisions::{lifecycle, placement, threads},
-    projects, requests,
+    FileError, projects, requests,
     runs::{Busy, NotQueued},
+    threads,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -29,11 +28,11 @@ pub(crate) enum Error {
     #[error(transparent)]
     NotQueued(#[from] NotQueued),
     #[error(transparent)]
-    Thread(#[from] threads::Rejection),
+    Thread(#[from] threads::TitleRejection),
     #[error(transparent)]
-    Placement(#[from] placement::Rejection),
+    Placement(#[from] threads::PlacementRejection),
     #[error(transparent)]
-    Triage(#[from] lifecycle::Rejection),
+    Triage(#[from] threads::TriageRejection),
     #[error(transparent)]
     Project(#[from] projects::Rejection),
     #[error(transparent)]

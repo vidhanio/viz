@@ -15,7 +15,7 @@ use viz_protocol::{
     starts_turn,
 };
 
-use super::{Workspace, from_json, store::require_thread};
+use super::{Workspace, from_json, threads::require_thread};
 use crate::{
     acp::Output,
     error::Error,

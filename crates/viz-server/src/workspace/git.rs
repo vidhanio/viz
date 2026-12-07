@@ -24,19 +24,10 @@ use viz_protocol::{
 
 use super::{
     Workspace, projects, runs,
-    store::{self, Handoff, StoredThread},
+    threads::{self, Checkout, Handoff, Placed, Site, StoredThread},
     worker::{ThreadMsg, worker_closed},
 };
-use crate::{
-    error::Error,
-    workspace::{
-        StoredId,
-        decisions::{
-            placement::{self, Checkout, Placed, Site},
-            threads,
-        },
-    },
-};
+use crate::{error::Error, workspace::StoredId};
 
 /// Seeds new checkout rows before their project and thread changes are
 /// projected.
@@ -183,7 +174,7 @@ impl Workspace {
     ) -> Result<(String, Repository), Error> {
         let cwd = self
             .db
-            .read(async move |db| store::thread_cwd(db, thread).await)
+            .read(async move |db| threads::thread_cwd(db, thread).await)
             .await?;
         let repo = Repository::discover(Path::new(&cwd), &self.closing).await?;
         Ok((cwd, repo))
@@ -274,9 +265,7 @@ impl Workspace {
                 {
                     if !matches!(
                         error,
-                        Error::Placement(
-                            crate::workspace::decisions::placement::Rejection::InUse { .. }
-                        )
+                        Error::Placement(threads::PlacementRejection::InUse { .. })
                     ) {
                         return Err(error);
                     }
@@ -560,7 +549,7 @@ pub(super) async fn create(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("repo");
-    let parent = root.join(placement::repository_dir(repo_name));
+    let parent = root.join(threads::repository_dir(repo_name));
     tokio::fs::create_dir_all(&parent).await?;
     let parent = tokio::fs::canonicalize(parent).await?;
     if !parent.starts_with(root) {
@@ -569,7 +558,7 @@ pub(super) async fn create(
         ));
     }
     let names = repo.branches(&cancel).await?;
-    let branch = placement::available_branch(
+    let branch = threads::available_branch(
         title,
         branch,
         branch_prefix,
@@ -631,9 +620,9 @@ async fn worktree_cwd(root: &Path, prefix: &Path) -> Result<PathBuf, Error> {
 }
 
 async fn vacant(parent: &Path, branch: &str) -> Result<PathBuf, Error> {
-    let stem = placement::worktree_stem(branch);
+    let stem = threads::worktree_stem(branch);
     for suffix in 1.. {
-        let path = parent.join(placement::numbered(&stem, suffix));
+        let path = parent.join(threads::numbered(&stem, suffix));
         match tokio::fs::symlink_metadata(&path).await {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
             Err(error) => return Err(error.into()),
@@ -708,7 +697,7 @@ pub(super) async fn remove_released(
 
 pub(super) async fn remove(root: &Path, path: &str, force: bool) -> Result<(), Error> {
     if !managed(root, path).await {
-        return Err(placement::Rejection::Unmanaged(path.to_owned()).into());
+        return Err(threads::PlacementRejection::Unmanaged(path.to_owned()).into());
     }
     let cancel = CancellationToken::new();
     let path = Path::new(path);
@@ -772,7 +761,7 @@ fn prefix<'a>(repo: &Repository, path: &'a Path) -> Result<&'a Path, Error> {
 impl Workspace {
     /// Whether a thread's checkout is a place in the project it is filed
     /// under.
-    pub(super) async fn within(&self, binding: &store::Binding) -> bool {
+    pub(super) async fn within(&self, binding: &threads::Binding) -> bool {
         let Some(project) = &binding.project else {
             return false;
         };
@@ -781,7 +770,7 @@ impl Workspace {
             return true;
         }
         let (here, there) = tokio::join!(repository(cwd), repository(project));
-        placement::within(
+        threads::within(
             Site {
                 path: cwd,
                 repository: here.as_deref(),
@@ -914,7 +903,7 @@ impl Workspace {
             Some(user) => Some(ThreadId::from_stored(&user)?),
             None => None,
         };
-        Ok(placement::removable(path, user)?)
+        Ok(threads::removable(path, user)?)
     }
 
     pub(super) async fn remove_worktree(
@@ -927,7 +916,7 @@ impl Workspace {
         self.jobs
             .spawn(async move {
                 if !managed(&workspace.worktrees, &path).await {
-                    return Err(placement::Rejection::Unmanaged(path).into());
+                    return Err(threads::PlacementRejection::Unmanaged(path).into());
                 }
                 let unused = path.clone();
                 workspace
@@ -961,7 +950,7 @@ impl Workspace {
     }
 
     /// Moves an idle thread. Its harness stops; the next run starts a new
-    /// session in the new directory (see [`store::SavedSession::handoff`]).
+    /// session in the new directory (see [`threads::SavedSession::handoff`]).
     /// Placement and rebinding run as a tracked job so a new worktree is
     /// either bound or discarded even if the caller stops waiting.
     pub(super) async fn move_thread(self: &Arc<Self>, args: MoveThread) -> Result<Moved, Error> {
@@ -978,7 +967,7 @@ impl Workspace {
         let project = binding
             .project
             .clone()
-            .ok_or(threads::Rejection::NoProject)?;
+            .ok_or(threads::TitleRejection::NoProject)?;
         let source = Placed {
             project: Some(&project),
             checkout: &binding.checkout,
@@ -1009,14 +998,14 @@ impl Workspace {
     async fn rebind(
         self: &Arc<Self>,
         thread: ThreadId,
-        before: store::Binding,
+        before: threads::Binding,
         placement: Placement,
     ) -> Result<(), Error> {
         let ws = Arc::clone(self);
         let (reply, result) = oneshot::channel();
         self.db
             .write(async move |tx| {
-                store::require_thread(tx, thread).await?;
+                threads::require_thread(tx, thread).await?;
                 tx.after(move || {
                     ws.post(
                         thread,
@@ -1037,7 +1026,7 @@ impl Workspace {
     pub(super) async fn apply_checkout(
         self: &Arc<Self>,
         thread: ThreadId,
-        before: &store::Binding,
+        before: &threads::Binding,
         placement: &Placement,
     ) -> Result<(), Error> {
         let dest = placement
@@ -1054,7 +1043,7 @@ impl Workspace {
             .write(async move |tx| {
                 let current = StoredThread::require(tx, thread).await?.into_binding();
                 if current.checkout != expected_checkout {
-                    return Err(threads::Rejection::Moved.into());
+                    return Err(threads::TitleRejection::Moved.into());
                 }
                 runs::require_idle(tx, thread).await?;
                 if thread_checkout_removing(tx, thread).await? {
@@ -1070,7 +1059,7 @@ impl Workspace {
                 let __sqlx_arg11_0 = thread.stored();
                 let __sqlx_arg11_1 = next_checkout.cwd;
                 let __sqlx_arg11_2 = next_checkout.worktree;
-                let __sqlx_arg11_3 = store::json(&session)?;
+                let __sqlx_arg11_3 = super::json(&session)?;
                 sqlx::query!(
                     "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure = NULL,
                         session = ?4

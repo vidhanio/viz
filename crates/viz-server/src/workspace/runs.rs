@@ -20,7 +20,7 @@ use super::{
     db::Tx,
     requests,
     sessions::persist_snapshot,
-    store::{self, StoredThread},
+    threads::{self, StoredThread},
     transcript,
     transcript::{PreparedEntry, Publication},
 };
@@ -28,10 +28,7 @@ use crate::{
     acp::SessionSnapshot,
     error::Error,
     wire::{EntryId, NewEntry, Run, RunKind},
-    workspace::{
-        StoredId,
-        decisions::{lifecycle, titles},
-    },
+    workspace::StoredId,
 };
 
 /// Who queued a run, as stored in `runs.kind`.
@@ -62,7 +59,7 @@ impl Workspace {
             .read(async move |db| queued_inputs(db, thread, after, limit).await)
             .await?;
         let inputs: Vec<QueuedInputSummary> = inputs.into_iter().map(Into::into).collect();
-        let (inputs, next) = super::state_wire::queue_page(inputs, limit, limits::PAGE_WIRE_BYTES);
+        let (inputs, next) = threads::queue_page(inputs, limit, limits::PAGE_WIRE_BYTES);
         Ok(QueuePage { inputs, next })
     }
 }
@@ -147,7 +144,7 @@ async fn set_held(db: &mut SqliteConnection, thread: ThreadId, held: bool) -> Re
 /// Releases a held queue so its inputs run as they are. Idempotent: releasing
 /// a queue that is not held does nothing.
 pub(super) async fn release(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
-    store::require_thread(db, thread).await?;
+    threads::require_thread(db, thread).await?;
     set_held(db, thread, false).await
 }
 
@@ -178,7 +175,7 @@ pub(super) async fn take_held(
     cancel_queued(db, &runs, "merged into a later input").await?;
     prompts
         .into_iter()
-        .map(|prompt| store::from_json(&prompt))
+        .map(|prompt| super::from_json(&prompt))
         .collect()
 }
 
@@ -200,7 +197,7 @@ pub(super) async fn read_status(
         .await?;
         status.as_deref().map(decode_status).transpose()?
     };
-    Ok(crate::workspace::decisions::threads::status(
+    Ok(crate::workspace::threads::status(
         working,
         setup_failed,
         last,
@@ -267,7 +264,7 @@ async fn queue_rows(
     for row in rows {
         inputs.push(QueuedInput {
             run: RunId::from_stored(&row.id)?,
-            prompt: store::from_json(&row.prompt)?,
+            prompt: super::from_json(&row.prompt)?,
         });
     }
     Ok(inputs)
@@ -310,7 +307,7 @@ pub(crate) async fn read_run(
     run: Option<RunId>,
 ) -> Result<Option<Run>, Error> {
     if run.is_none() {
-        store::require_thread(db, thread).await?;
+        threads::require_thread(db, thread).await?;
     }
     let __sqlx_arg69_0 = thread.stored();
     let __sqlx_arg69_1 = run.map(StoredId::stored);
@@ -359,7 +356,7 @@ pub(super) async fn enqueue(
     let __sqlx_arg70_0 = id.stored();
     let __sqlx_arg70_1 = thread.stored();
     let __sqlx_arg70_2 = new.origin.as_str();
-    let __sqlx_arg70_3 = store::json(new.prompt)?;
+    let __sqlx_arg70_3 = super::json(new.prompt)?;
     let __sqlx_arg70_4 = new.existing_entry.map(StoredId::stored);
     let __sqlx_arg70_5 = new.steers.map(StoredId::stored);
     sqlx::query!(
@@ -375,10 +372,10 @@ pub(super) async fn enqueue(
     .execute(&mut *db)
     .await?;
     let record = StoredThread::require(db, thread).await?;
-    let title = titles::enqueue(record.title, &new.prompt.display_text());
-    store::set_title(db, thread, &title).await?;
+    let title = threads::enqueue(record.title, &new.prompt.display_text());
+    threads::set_title(db, thread, &title).await?;
     if new.origin == Origin::Prompt {
-        store::touch(db, thread, lifecycle::on_input).await?;
+        threads::touch(db, thread, threads::on_input).await?;
         let __sqlx_arg71_0 = thread.stored();
         sqlx::query!(
             "UPDATE threads SET last_input_at = updated_at WHERE id = ?1",
@@ -387,7 +384,7 @@ pub(super) async fn enqueue(
         .execute(&mut *db)
         .await?;
     } else {
-        store::touch(db, thread, lifecycle::on_agent_activity).await?;
+        threads::touch(db, thread, threads::on_agent_activity).await?;
     }
     Ok(id)
 }
@@ -396,7 +393,7 @@ pub(crate) async fn active_run_from(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Option<RunId>, Error> {
-    store::require_thread(db, thread).await?;
+    threads::require_thread(db, thread).await?;
     active_run(db, thread).await
 }
 
@@ -475,7 +472,7 @@ pub(super) async fn replay_prompts(
     rows.into_iter()
         .map(|row| {
             Ok(ReplayPrompt {
-                prompt: store::from_json::<Prompt>(&row.prompt)?.display_text(),
+                prompt: super::from_json::<Prompt>(&row.prompt)?.display_text(),
                 answer: row.answer.unwrap_or_default(),
             })
         })
@@ -528,7 +525,7 @@ pub(super) async fn next(
     let head = match head {
         None => None,
         Some(row) => {
-            let prompt: Prompt = store::from_json(&row.prompt)?;
+            let prompt: Prompt = super::from_json(&row.prompt)?;
             let entry = row
                 .prompt_entry
                 .as_deref()
@@ -627,7 +624,7 @@ pub(super) async fn begin_unprompted(
     let run = RunId::new();
     let __sqlx_arg76_0 = run.stored();
     let __sqlx_arg76_1 = thread.stored();
-    let __sqlx_arg76_2 = store::json(&Prompt::default())?;
+    let __sqlx_arg76_2 = super::json(&Prompt::default())?;
     let __sqlx_arg76_3 = entry.stored();
     sqlx::query!(
         "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
@@ -639,7 +636,7 @@ pub(super) async fn begin_unprompted(
     )
     .execute(&mut *db)
     .await?;
-    store::touch(db, thread, lifecycle::on_agent_activity).await?;
+    threads::touch(db, thread, threads::on_agent_activity).await?;
     Ok((run, entry))
 }
 
@@ -657,7 +654,7 @@ pub(super) async fn record_finished(
     let run = RunId::new();
     let __sqlx_arg77_0 = run.stored();
     let __sqlx_arg77_1 = thread.stored();
-    let __sqlx_arg77_2 = store::json(prompt)?;
+    let __sqlx_arg77_2 = super::json(prompt)?;
     let __sqlx_arg77_3 = prompt_entry.stored();
     sqlx::query!(
         "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
@@ -747,7 +744,7 @@ fn decode_failure(
 /// transaction that withdraws the run's requests and signals its worker.
 pub(super) async fn request_stop(db: &mut SqliteConnection, run: RunId) -> Result<(), Error> {
     let __sqlx_arg79_0 = run.stored();
-    let __sqlx_arg79_1 = store::now();
+    let __sqlx_arg79_1 = super::now();
     sqlx::query!(
         "UPDATE runs SET stop_requested_at = ?2 WHERE id = ?1 AND status = 'running'",
         __sqlx_arg79_0,
@@ -905,11 +902,11 @@ async fn settle(
     let __sqlx_arg82_2 = end.answer;
     let __sqlx_arg82_3 = end.error;
     let __sqlx_arg82_4 = entry.stored();
-    let __sqlx_arg82_5 = end.usage.as_ref().map(store::json).transpose()?;
+    let __sqlx_arg82_5 = end.usage.as_ref().map(super::json).transpose()?;
     let __sqlx_arg82_6 = failure.map(|failure| failure_name(failure.reason));
     let __sqlx_arg82_7 = failure.map(|failure| certainty_name(failure.certainty));
     let __sqlx_arg82_8 = failure.and_then(|failure| failure.retry_at);
-    let __sqlx_arg82_9 = late_outcome.as_ref().map(store::json).transpose()?;
+    let __sqlx_arg82_9 = late_outcome.as_ref().map(super::json).transpose()?;
     sqlx::query!(
         "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5, usage = ?6,
          failure_reason = ?7, failure_certainty = ?8, retry_at = ?9, late_outcome = ?10
@@ -928,10 +925,7 @@ async fn settle(
     .execute(&mut *db)
     .await?;
     requests::withdraw_pending(db, Some(run), crate::workspace::requests::on_settle(ended)).await?;
-    store::touch(db, thread, |current| {
-        lifecycle::on_run_end(current, watched)
-    })
-    .await
+    threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
 }
 
 /// Ends a running run whose settlement could not write an end entry, after
@@ -1091,7 +1085,7 @@ pub(super) async fn remove(
     }
     Ok(QueuedInput {
         run,
-        prompt: store::from_json(&prompt)?,
+        prompt: super::from_json(&prompt)?,
     })
 }
 
@@ -1197,7 +1191,7 @@ impl Workspace {
         let Some(harness) = self.harnesses.get(&harness) else {
             return Ok(Some(Grant::Ungrouped));
         };
-        let model = store::session_model(thread, &session);
+        let model = threads::session_model(thread, &session);
         let group = model
             .as_deref()
             .or(harness.model.as_deref())

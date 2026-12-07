@@ -12,13 +12,10 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, from_json, json, now, runs, state_wire,
-    store::{self, StoredThread},
+    Workspace, from_json, json, now, runs,
+    threads::{self, StoredThread},
 };
-use crate::{
-    error::Error,
-    workspace::{StoredId, decisions::lifecycle},
-};
+use crate::{error::Error, workspace::StoredId};
 
 /// The raw row shape before ids and JSON are decoded.
 #[derive(Debug, sqlx::FromRow)]
@@ -137,7 +134,7 @@ pub(in crate::workspace) async fn pending_requests_after(
     after: Option<HarnessRequestId>,
     limit: usize,
 ) -> Result<Vec<RunRequest>, Error> {
-    store::require_thread(db, thread).await?;
+    threads::require_thread(db, thread).await?;
     let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
     let __sqlx_arg106_0 = thread.stored();
     let __sqlx_arg106_1 = after.map(StoredId::stored);
@@ -463,10 +460,7 @@ impl Workspace {
                 }
                 let watched = tx.is_watched(thread);
                 let request = insert_request(tx, thread, run, body).await?;
-                store::touch(tx, thread, |current| {
-                    lifecycle::on_request(current, watched)
-                })
-                .await?;
+                threads::touch(tx, thread, |current| threads::on_request(current, watched)).await?;
                 Ok(Some(request.id))
             })
             .await
@@ -484,7 +478,7 @@ impl Workspace {
             .db
             .read(async move |db| pending_requests_after(db, thread, after, limit).await)
             .await?;
-        let (requests, next) = state_wire::request_page(requests, limit, limits::PAGE_WIRE_BYTES);
+        let (requests, next) = threads::request_page(requests, limit, limits::PAGE_WIRE_BYTES);
         Ok(RequestPage { requests, next })
     }
 

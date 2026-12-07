@@ -18,7 +18,7 @@ use viz_protocol::{
     ThreadSummary, WorkspaceChange, limits,
 };
 
-use super::{StoredId, Workspace, delegations, drafts, projects, store, transcript};
+use super::{StoredId, Workspace, delegations, drafts, projects, threads, transcript};
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
 const MAX_ROWS: u64 = 8192;
@@ -145,9 +145,9 @@ impl Journal {
             last = row.seq.unwrap_or(0).cast_unsigned();
             used += bytes + 1;
             changes.push(if thread.is_some() {
-                Payload::Thread(store::from_json(&row.payload)?)
+                Payload::Thread(super::from_json(&row.payload)?)
             } else {
-                Payload::Directory(store::from_json(&row.payload)?)
+                Payload::Directory(super::from_json(&row.payload)?)
             });
         }
         Ok(Some((cursor, changes, false)))
@@ -266,7 +266,7 @@ impl Journal {
                         Err(error) => return Err(error),
                     }),
                 ));
-                Some(store::thread_row(db, thread).await?.map_or(
+                Some(threads::thread_row(db, thread).await?.map_or(
                     WorkspaceChange::ThreadRemoved { thread },
                     |record| WorkspaceChange::ThreadUpsert {
                         thread: Box::new(self.summary(record)),
@@ -312,7 +312,7 @@ impl Journal {
         ])
     }
 
-    fn summary(&self, mut record: store::ThreadRecord) -> ThreadSummary {
+    fn summary(&self, mut record: threads::ThreadRecord) -> ThreadSummary {
         if let Some(name) = self.names.get(&record.summary.harness) {
             record.summary.harness_name.clone_from(name);
         }
@@ -323,10 +323,10 @@ impl Journal {
         db: &mut SqliteConnection,
         thread: ThreadId,
     ) -> Result<ThreadState, Error> {
-        let mut state = store::state_row(db, thread).await?;
+        let mut state = threads::state_row(db, thread).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
-        super::state_wire::project(&mut state);
+        threads::project(&mut state);
         Ok(state)
     }
 
@@ -358,7 +358,7 @@ impl Journal {
                 project: Box::new(super::projects::preview(row)),
             }
         });
-        let threads = store::thread_rows(db, None, None)
+        let threads = threads::thread_rows(db, None, None)
             .await?
             .into_iter()
             .map(|row| WorkspaceChange::ThreadUpsert {
@@ -663,7 +663,7 @@ impl Workspace {
         let (opened, lease) = oneshot::channel();
         self.db
             .write(async move |tx| {
-                let changed = store::mark_read(tx, thread).await?;
+                let changed = threads::mark_read(tx, thread).await?;
                 tx.after_views(move |views| {
                     if changed {
                         ws.relist(thread);

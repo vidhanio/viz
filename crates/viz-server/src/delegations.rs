@@ -23,7 +23,7 @@ use crate::{
     environments::{LinkState, Peers},
     error::Error,
     rpc::{CallCtx, Principal},
-    workspace::{DelegatedRun, Delegation, Dispatch, Outcome, Workspace, decisions::titles},
+    workspace::{DelegatedRun, Delegation, Dispatch, Outcome, Workspace, threads},
 };
 
 /// How often owed delegations are looked over without being woken.
@@ -156,7 +156,7 @@ impl Delegations {
         let title = match input.title.as_deref().map(str::trim) {
             Some(title) if (1..=200).contains(&title.chars().count()) => title.to_owned(),
             Some(_) => return Err(Error::invalid("a task title must have 1 to 200 characters")),
-            None => titles::from_prompt(&input.text),
+            None => threads::from_prompt(&input.text),
         };
         let delegation = Delegation {
             text: input.text,

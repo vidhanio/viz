@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::SqliteConnection;
 use viz_protocol::{IdempotencyKey, Launched, Sent, StopScope, Stopped, ThreadId};
 
-use super::{StoredId, db::Tx, store};
+use super::{StoredId, db::Tx};
 use crate::{error::Error, rpc::CallCtx};
 
 pub(super) struct Operation<R> {
@@ -85,7 +85,7 @@ impl<R: Serialize + DeserializeOwned> Operation<R> {
             Ok(Stored {
                 thread: ThreadId::from_stored(&row.thread)?,
                 digest: row.digest,
-                response: store::from_json(&row.response)?,
+                response: super::from_json(&row.response)?,
             })
         })
         .transpose()
@@ -174,7 +174,7 @@ impl<R: Serialize + DeserializeOwned> Submission<R> {
         let __sqlx_arg64_2 = self.key();
         let __sqlx_arg64_3 = self.digest.as_slice();
         let __sqlx_arg64_4 = thread.stored();
-        let __sqlx_arg64_5 = store::json(response)?;
+        let __sqlx_arg64_5 = super::json(response)?;
         sqlx::query!(
             "INSERT INTO receipts (namespace, operation, key, digest, thread, response)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

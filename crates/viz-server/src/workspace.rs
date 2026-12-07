@@ -3,7 +3,6 @@
 
 mod blobs;
 pub(crate) mod db;
-pub(crate) mod decisions;
 mod delegations;
 mod drafts;
 mod files;
@@ -18,14 +17,10 @@ pub(crate) mod requests;
 pub(crate) mod rpc;
 pub(crate) mod runs;
 mod runtime;
-mod scratch;
 mod sessions;
 mod state_dir;
-mod state_wire;
-pub(crate) mod store;
-mod thread;
+pub(crate) mod threads;
 mod transcript;
-mod triage;
 mod worker;
 
 use std::{
@@ -67,7 +62,7 @@ use crate::{
     config::{Config, HarnessConfig},
     error::Error,
     wire::{EntryPage, ThreadState, WaitResult},
-    workspace::decisions::placement::Checkout,
+    workspace::threads::Checkout,
 };
 
 pub(crate) struct Workspace {
@@ -201,7 +196,7 @@ impl Workspace {
         let db = Arc::new(db);
         let blobs = blobs::BlobStore::open(&dir, Arc::clone(&db))?;
         let closing = CancellationToken::new();
-        let scratch = scratch::root(&dir, &closing).await?;
+        let scratch = threads::root(&dir, &closing).await?;
         if !state.is_fresh() {
             reconcile::reconcile_startup(&dir, blobs.root(), &db).await?;
         }
@@ -256,7 +251,7 @@ impl Workspace {
             .db
             .read(async |db| {
                 Ok((
-                    store::pending_configurations(db).await?,
+                    threads::pending_configurations(db).await?,
                     runs::queued_threads(db).await?,
                 ))
             })
@@ -326,7 +321,7 @@ impl Workspace {
             .read(async move |db| {
                 Ok((
                     journal.cursor(db).await?.seq,
-                    store::thread_rows(db, archived, project.as_deref()).await?,
+                    threads::thread_rows(db, archived, project.as_deref()).await?,
                 ))
             })
             .await?;
@@ -338,7 +333,7 @@ impl Workspace {
 
     /// Summaries for thread records, with their harness names and worktree
     /// branches, in list order.
-    fn summaries(&self, records: Vec<store::ThreadRecord>) -> Vec<crate::wire::ThreadSummary> {
+    fn summaries(&self, records: Vec<threads::ThreadRecord>) -> Vec<crate::wire::ThreadSummary> {
         let mut threads: Vec<_> = records
             .into_iter()
             .map(|mut record| {
@@ -347,12 +342,7 @@ impl Workspace {
             })
             .collect();
         threads.sort_by_cached_key(|(thread, activity)| {
-            crate::workspace::decisions::lifecycle::sort_key(
-                thread.shelf,
-                &thread.lifecycle,
-                activity,
-                thread.id,
-            )
+            threads::sort_key(thread.shelf, &thread.lifecycle, activity, thread.id)
         });
         threads.into_iter().map(|(thread, _)| thread).collect()
     }
@@ -362,12 +352,12 @@ impl Workspace {
         let mut state = self
             .db
             .read(async move |db| {
-                let mut state = store::state_row(db, thread).await?;
+                let mut state = threads::state_row(db, thread).await?;
                 state.live = views.live().snapshot(thread).3;
                 Ok(state)
             })
             .await?;
-        state_wire::project(&mut state);
+        threads::project(&mut state);
         Ok(state)
     }
 
@@ -588,7 +578,7 @@ impl Workspace {
         let base = match root {
             Some(viz_protocol::FileRoot::Thread { thread }) => Some(
                 self.db
-                    .read(async move |db| store::thread_cwd(db, thread).await)
+                    .read(async move |db| threads::thread_cwd(db, thread).await)
                     .await?,
             ),
             Some(viz_protocol::FileRoot::Project { project }) => Some(

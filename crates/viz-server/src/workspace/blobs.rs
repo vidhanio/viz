@@ -27,7 +27,7 @@ use super::{
     Workspace,
     db::Database,
     files::{FileError, RegularFile, ensure_private_dir, sync_dir},
-    store,
+    threads,
 };
 use crate::{
     acp::Output,
@@ -62,7 +62,7 @@ impl StagedBlob {
         if removed == 0 {
             return Err(Error::unavailable("blob stage expired"));
         }
-        record_blob(db, &self.id, self.size, mime, store::now()).await
+        record_blob(db, &self.id, self.size, mime, super::now()).await
     }
 }
 
@@ -143,7 +143,7 @@ impl BlobStore {
                 require_available_digest(transaction, &blob).await?;
                 let __sqlx_arg5_0 = stage.clone();
                 let __sqlx_arg5_1 = blob;
-                let __sqlx_arg5_2 = store::now();
+                let __sqlx_arg5_2 = super::now();
                 let __sqlx_arg5_3 = principal;
                 sqlx::query!(
                     "INSERT INTO blob_stages \
@@ -247,7 +247,7 @@ impl BlobStore {
                 .execute(&mut **transaction)
                 .await?;
                 let __sqlx_arg7_0 = blob.stage.clone();
-                let __sqlx_arg7_1 = store::now();
+                let __sqlx_arg7_1 = super::now();
                 let updated = sqlx::query!(
                     "UPDATE blob_stages SET ready = 1, created_at = ?2 WHERE id = ?1",
                     __sqlx_arg7_0,
@@ -259,7 +259,7 @@ impl BlobStore {
                 if updated == 0 {
                     return Err(Error::unavailable("blob stage expired"));
                 }
-                record_blob(transaction, &blob.id, blob.size, &mime, store::now()).await?;
+                record_blob(transaction, &blob.id, blob.size, &mime, super::now()).await?;
                 Ok(blob)
             })
             .await
@@ -788,7 +788,7 @@ pub(super) async fn stat(
     thread: ThreadId,
     id: &str,
 ) -> Result<BlobInfo, Error> {
-    store::require_thread(db, thread).await?;
+    threads::require_thread(db, thread).await?;
     lookup(db, thread, id).await?.ok_or_else(|| {
         Error::not_found(format!(
             "attachment {id} does not belong to thread {thread}"

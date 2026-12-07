@@ -7,10 +7,7 @@
 use sqlx::SqliteConnection;
 use viz_protocol::{Draft, DraftBody, DraftId, DraftSummary, DraftTarget, Prompt, ThreadId};
 
-use super::{
-    StoredId, Workspace,
-    store::{self, from_json, json},
-};
+use super::{StoredId, Workspace, from_json, json, threads};
 use crate::error::Error;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -118,7 +115,7 @@ impl Workspace {
             .write(async move |tx| {
                 let (thread, launch) = match &draft.target {
                     DraftTarget::Thread { thread } => {
-                        store::require_thread(tx, *thread).await?;
+                        threads::require_thread(tx, *thread).await?;
                         let replaced = thread_draft_id(tx, *thread)
                             .await?
                             .filter(|previous| *previous != draft.id);

@@ -21,7 +21,7 @@ use image::{
 };
 use viz_protocol::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue, limits};
 
-use super::{Workspace, blobs::BlobFile, projects, store};
+use super::{Workspace, blobs::BlobFile, projects};
 use crate::error::Error;
 
 /// Maximum bytes scanned while skipping lines before or after a requested
@@ -927,7 +927,7 @@ impl Workspace {
     ) -> Result<(BlobFile, String), Error> {
         let staged = self.blobs.put(rendered.bytes).await?;
         let preview_mime = rendered.mime;
-        let now = store::now();
+        let now = super::now();
         let kind = preview_mime;
         let file = self.blobs.open_blob(&staged.id).await?;
         let insert_blob = source_blob.map(str::to_owned);

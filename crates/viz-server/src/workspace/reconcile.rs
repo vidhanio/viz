@@ -24,14 +24,14 @@ use std::{
 use sqlx::SqliteConnection;
 use viz_protocol::{BlobDigest, ThreadId};
 
-use super::{Workspace, blobs::blob_path, db::Database, store};
+use super::{Workspace, blobs::blob_path, db::Database};
 use crate::{error::Error, workspace::StoredId};
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 const STAGE_TTL_MS: i64 = 10 * 60 * 1000;
 
 pub(super) fn stage_cutoff() -> i64 {
-    store::now() - STAGE_TTL_MS
+    super::now() - STAGE_TTL_MS
 }
 /// File previews are memoized by a revision that stops being requested once
 /// the file changes, so age bounds them. Attachment previews go with their
@@ -55,7 +55,7 @@ async fn plan_collection(
         .execute(&mut *db)
         .await?;
     sqlx::query("DELETE FROM previews WHERE source_file IS NOT NULL AND created_at < ?1")
-        .bind(store::now() - FILE_PREVIEW_TTL_MS)
+        .bind(super::now() - FILE_PREVIEW_TTL_MS)
         .execute(&mut *db)
         .await?;
     loop {
@@ -82,7 +82,7 @@ async fn plan_collection(
             .await?;
         }
     }
-    let __sqlx_arg26_0 = store::json(on_disk)?;
+    let __sqlx_arg26_0 = super::json(on_disk)?;
     sqlx::query!(
         "INSERT OR IGNORE INTO blob_collections (id)
          SELECT value FROM json_each(?1) AS disk
@@ -270,7 +270,7 @@ async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> 
     .map_err(Error::worker("blob collection"))??;
     if !completed.is_empty() {
         db.write(async move |tx| {
-            let __sqlx_arg27_0 = store::json(&completed)?;
+            let __sqlx_arg27_0 = super::json(&completed)?;
             sqlx::query!(
                 "DELETE FROM blob_collections
                  WHERE id IN (SELECT value FROM json_each(?1))",

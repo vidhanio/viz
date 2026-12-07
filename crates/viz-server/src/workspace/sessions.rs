@@ -20,7 +20,9 @@ use viz_protocol::{
 
 use super::{
     Workspace, projects, runs,
-    store::{self, Binding, Configuration, Handoff, NewThread, SavedSession, StoredThread},
+    threads::{
+        self, Binding, Checkout, Configuration, Handoff, NewThread, SavedSession, StoredThread,
+    },
     transcript,
     transcript::{PreparedEntry, Publication, Publisher},
 };
@@ -30,8 +32,8 @@ use crate::{
     wire::NewEntry,
     workspace::{
         StoredId,
-        decisions::{lifecycle::on_run_end, options::Labels, titles},
         runs::Settlement,
+        threads::{Labels, observed, on_run_end},
     },
 };
 
@@ -237,7 +239,7 @@ impl Workspace {
                 let mut session = StoredThread::require(tx, thread).await?.saved_session();
                 session.session_id = running_id;
                 session.handoff = handoff;
-                store::save_session(tx, thread, &session).await
+                threads::save_session(tx, thread, &session).await
             })
             .await
     }
@@ -348,10 +350,10 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                store::record_setup_failure(tx, thread, &failure).await?;
-                let (current, _) = store::lifecycle(tx, thread).await?;
+                threads::record_setup_failure(tx, thread, &failure).await?;
+                let (current, _) = threads::lifecycle(tx, thread).await?;
                 let next = on_run_end(&current, tx.is_watched(thread));
-                store::save_lifecycle(tx, thread, &next).await?;
+                threads::save_lifecycle(tx, thread, &next).await?;
                 tx.after(move || ws.relist(thread));
                 Ok(())
             })
@@ -461,7 +463,7 @@ pub(super) async fn save_catalog(
     data: &Catalog,
 ) -> Result<(), Error> {
     let __sqlx_arg46_0 = name;
-    let __sqlx_arg46_1 = store::json(data)?;
+    let __sqlx_arg46_1 = super::json(data)?;
     sqlx::query!(
         "INSERT INTO harness_catalogs (name, data) VALUES (?1, ?2)
          ON CONFLICT (name) DO UPDATE SET data = excluded.data",
@@ -486,7 +488,7 @@ async fn update_catalog(
     }
     if !snapshot.commands.is_empty() {
         let __sqlx_arg47_0 = name;
-        let __sqlx_arg47_1 = store::json(&snapshot.commands)?;
+        let __sqlx_arg47_1 = super::json(&snapshot.commands)?;
         sqlx::query!(
             "UPDATE harness_catalogs SET commands = ?2 WHERE name = ?1",
             __sqlx_arg47_0,
@@ -583,7 +585,7 @@ async fn write_configuration_queue(
     Labels { model, thinking }: Labels<'_>,
 ) -> Result<bool, Error> {
     let __sqlx_arg48_0 = record.id.stored();
-    let __sqlx_arg48_1 = store::json(session)?;
+    let __sqlx_arg48_1 = super::json(session)?;
     let __sqlx_arg48_2 = model;
     let __sqlx_arg48_3 = thinking;
     sqlx::query!(
@@ -634,7 +636,7 @@ async fn save_snapshot(
     snapshot: SessionSnapshot,
     desired: Option<&Desired>,
 ) -> Result<bool, Error> {
-    let title = titles::observed(
+    let title = observed(
         record.title.clone(),
         record.user_title,
         snapshot.title.as_deref(),
@@ -661,7 +663,7 @@ async fn save_snapshot(
         || thinking != record.thinking.as_deref()
         || record.setup_failed();
     let __sqlx_arg49_0 = record.id.stored();
-    let __sqlx_arg49_1 = store::json(&session)?;
+    let __sqlx_arg49_1 = super::json(&session)?;
     let __sqlx_arg49_2 = title;
     let __sqlx_arg49_3 = model;
     let __sqlx_arg49_4 = thinking;
@@ -822,14 +824,14 @@ impl Workspace {
         self: &Arc<Self>,
         input: ImportSession,
         harness_name: String,
-        checkout: super::decisions::placement::Checkout,
+        checkout: Checkout,
         turns: Vec<viz_acp::LoadedTurn>,
         extracted: Vec<super::blobs::ExtractedMedia>,
     ) -> Result<Launched, Error> {
         let derived_title = if input.title.is_none() {
             turns
                 .first()
-                .map(|turn| super::decisions::titles::from_prompt(&turn.prompt))
+                .map(|turn| super::threads::from_prompt(&turn.prompt))
                 .filter(|title| !title.is_empty())
         } else {
             None
@@ -842,7 +844,7 @@ impl Workspace {
                 if let Some(thread) = bound(tx, &harness_name, &input.session).await? {
                     return Ok(thread);
                 }
-                let thread = store::create_thread_record(
+                let thread = threads::create_thread_record(
                     tx,
                     &NewThread {
                         id: None,
@@ -860,7 +862,7 @@ impl Workspace {
                 )
                 .await?;
                 if let Some(title) = derived_title.as_deref() {
-                    store::set_title(tx, thread, title).await?;
+                    threads::set_title(tx, thread, title).await?;
                 }
                 super::blobs::link_media_blobs(tx, thread, &extracted).await?;
                 persist_turns(tx, thread, &input.session, &turns).await?;

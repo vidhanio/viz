@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId};
 
-use super::{Workspace, store};
+use super::{Workspace, threads};
 use crate::error::Error;
 use crate::workspace::StoredId;
 
@@ -129,7 +129,7 @@ fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
         parent: ThreadId::from_stored(&row.parent)?,
         environment: row.environment,
         title: row.title,
-        input: row.input.as_deref().map(store::from_json).transpose()?,
+        input: row.input.as_deref().map(super::from_json).transpose()?,
         started: row.started != 0,
         dispatch: if row.dispatched != 0 {
             Dispatch::PossiblyReceived
@@ -353,7 +353,7 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                store::require_thread(tx, parent).await?;
+                threads::require_thread(tx, parent).await?;
                 if let Some(request) = &request_id
                     && let Some(task) =
                         select(tx, Selection::ParentRequest(parent, request.clone()))
@@ -378,7 +378,7 @@ impl Workspace {
                 let __sqlx_arg36_2 = environment;
                 let __sqlx_arg36_3 = request_id;
                 let __sqlx_arg36_4 = title;
-                let __sqlx_arg36_5 = store::json(&delegation)?;
+                let __sqlx_arg36_5 = super::json(&delegation)?;
                 let __sqlx_arg36_6 = child.stored();
                 let __sqlx_arg36_7 = delegation.thread.is_some();
                 sqlx::query!(
@@ -570,7 +570,7 @@ impl Workspace {
                 .await?;
                 if let Some(ended) = ended {
                     let parent = ThreadId::from_stored(&ended.parent)?;
-                    if !store::thread_exists(tx, parent).await? {
+                    if !threads::thread_exists(tx, parent).await? {
                         let __sqlx_arg43_0 = id.stored();
                         sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", __sqlx_arg43_0,)
                             .execute(&mut **tx)
@@ -658,7 +658,7 @@ impl Workspace {
         let binding = self
             .db
             .read(async move |db| {
-                Ok(store::StoredThread::require(db, child)
+                Ok(threads::StoredThread::require(db, child)
                     .await?
                     .into_binding())
             })

@@ -12,7 +12,8 @@ use super::{
     db::Tx,
     runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
     sessions::{Bound, SessionSlot, persist_snapshot},
-    store::{Handoff, StoredThread},
+    threads,
+    threads::{Handoff, StoredThread},
     transcript,
     transcript::{PreparedEntry, Publisher},
     worker::{ThreadInbox, Turn},
@@ -24,7 +25,7 @@ use crate::{
     },
     error::Error,
     wire::{NewEntry, RunId, RunStatus},
-    workspace::decisions::handoff::{self, Reason},
+    workspace::threads::Reason,
 };
 
 impl Workspace {
@@ -49,7 +50,7 @@ impl Workspace {
         let begun = self
             .db
             .write(async move |tx| {
-                if !super::store::thread_exists(tx, thread).await?
+                if !super::threads::thread_exists(tx, thread).await?
                     || super::git::thread_checkout_removing(tx, thread).await?
                 {
                     return Ok(None);
@@ -409,7 +410,7 @@ async fn handoff_note(
         Handoff::Moved { from } => Reason::Moved { from, to: cwd },
         Handoff::Reopened => Reason::Reopened,
     };
-    Ok(handoff::note(
+    Ok(threads::note(
         reason,
         turns
             .iter()
@@ -437,7 +438,7 @@ mod tests {
         wire::RunStatus,
         workspace::{
             runs::{Stop, TurnEnd},
-            store,
+            threads,
         },
     };
 
@@ -470,13 +471,14 @@ mod tests {
         async fn running_run(&self) -> (ThreadId, RunId) {
             let thread = ThreadId::new();
             let cwd = self.ws.cwd.to_string_lossy().into_owned();
-            let session = store::json(&store::SavedSession::default()).expect("session");
-            let prompt = store::json(&ProtocolPrompt::new("prompt")).expect("prompt");
+            let session =
+                crate::workspace::json(&threads::SavedSession::default()).expect("session");
+            let prompt = crate::workspace::json(&ProtocolPrompt::new("prompt")).expect("prompt");
             self.ws
                 .db
                 .write(async move |tx| {
                     let thread_id = StoredId::stored(thread);
-                    let now = store::now();
+                    let now = crate::workspace::now();
                     sqlx::query!(
                         "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, session)
                          VALUES (?1, '', 0, 'echo', ?2, ?3, ?4)",
@@ -506,7 +508,8 @@ mod tests {
         }
 
         async fn queued_run(&self, thread: ThreadId) -> RunId {
-            let prompt = store::json(&ProtocolPrompt::new("queued prompt")).expect("prompt");
+            let prompt =
+                crate::workspace::json(&ProtocolPrompt::new("queued prompt")).expect("prompt");
             let run = RunId::new();
             self.ws
                 .db
@@ -637,7 +640,7 @@ mod tests {
                 .expect("run row");
             let status = Some(runs::decode_status(&status).expect("stored status"));
             let late_outcome = late_outcome
-                .map(|json| store::from_json::<RunEnd>(&json))
+                .map(|json| crate::workspace::from_json::<RunEnd>(&json))
                 .transpose()
                 .expect("stored late outcome");
             (status, requested_at, late_outcome, end_entry)
@@ -655,7 +658,7 @@ mod tests {
                     .fetch_all(&mut *db)
                     .await?;
                     rows.into_iter()
-                        .map(|data| store::from_json::<EntryData>(&data))
+                        .map(|data| crate::workspace::from_json::<EntryData>(&data))
                         .collect()
                 })
                 .await

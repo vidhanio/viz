@@ -22,7 +22,8 @@ use super::{
     requests::Replies,
     runs,
     sessions::{self, SessionSlot},
-    store::{self, Configuration},
+    threads,
+    threads::Configuration,
     transcript::PreparedEntry,
 };
 use crate::{
@@ -39,12 +40,12 @@ pub(super) enum ThreadMsg {
         reply: Option<oneshot::Sender<Result<(), Error>>>,
     },
     Rebind {
-        before: Box<store::Binding>,
+        before: Box<threads::Binding>,
         after: Placement,
         reply: oneshot::Sender<Result<(), Error>>,
     },
     Title(String),
-    Housekeep(Box<store::Binding>, Housekeeping),
+    Housekeep(Box<threads::Binding>, Housekeeping),
     Close(oneshot::Sender<()>),
 }
 
@@ -542,7 +543,7 @@ impl Workspace {
             && self
                 .db
                 .read(async move |db| {
-                    Ok(store::thread_exists(db, thread).await?
+                    Ok(threads::thread_exists(db, thread).await?
                         && !git::thread_checkout_removing(db, thread).await?)
                 })
                 .await?
