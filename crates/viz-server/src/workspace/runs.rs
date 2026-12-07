@@ -14,6 +14,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     attachments::ExtractedMedia,
+    requests,
     sessions::persist_snapshot,
     store::{self, PreparedEntry, Publication, StoredThread},
 };
@@ -922,12 +923,7 @@ async fn settle(
     )
     .execute(&mut *db)
     .await?;
-    store::withdraw_pending(
-        db,
-        Some(run),
-        crate::workspace::decisions::requests::on_settle(ended),
-    )
-    .await?;
+    requests::withdraw_pending(db, Some(run), crate::workspace::requests::on_settle(ended)).await?;
     store::touch(db, thread, |current| {
         lifecycle::on_run_end(current, watched)
     })
@@ -981,12 +977,8 @@ async fn release_without_entry(
     .await?
     .rows_affected();
     if changed != 0 {
-        store::withdraw_pending(
-            db,
-            Some(run),
-            crate::workspace::decisions::requests::on_settle(ended),
-        )
-        .await?;
+        requests::withdraw_pending(db, Some(run), crate::workspace::requests::on_settle(ended))
+            .await?;
     }
     Ok(())
 }
@@ -997,7 +989,7 @@ async fn release_without_entry(
 /// asked to continue; questions it was waiting on are withdrawn, and it asks
 /// again if it still needs them.
 pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
-    store::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
+    requests::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
     let running = sqlx::query!(
         "SELECT id, thread, stop_requested_at IS NOT NULL AS stopped
          FROM runs WHERE status = 'running'",

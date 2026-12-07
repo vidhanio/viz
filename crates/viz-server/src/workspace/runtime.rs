@@ -162,7 +162,7 @@ impl Workspace {
                 let current = runs::status(tx, thread, run).await? == Some(RunStatus::Running);
                 let relist = if current {
                     for id in unresolved {
-                        super::store::withdraw_gone(tx, thread, id, false).await?;
+                        super::requests::withdraw_gone(tx, thread, id, false).await?;
                     }
                     let watched = tx.is_watched(thread);
                     runs::settle_turn(

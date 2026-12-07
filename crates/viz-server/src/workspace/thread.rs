@@ -10,7 +10,7 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, attachments, delegations, git, projects, receipts,
+    Workspace, attachments, delegations, git, projects, receipts, requests,
     runs::{self, NewRun, Origin},
     scratch,
     store::{self, NewThread, SavedSession, StoredThread},
@@ -340,7 +340,7 @@ impl Workspace {
                     )
                     .execute(&mut **tx)
                     .await?;
-                    store::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
+                    requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
                 }
                 tx.after(move || {
                     ws.relist(thread);
@@ -465,7 +465,7 @@ impl Workspace {
                 }
                 let active = cancellation.active;
                 if let Some(active) = active {
-                    store::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
+                    requests::withdraw_pending(tx, Some(active), Withdrawal::Cancelled).await?;
                 }
                 // A turn stop addresses the attempt that was running, not a
                 // later queued run. Only when nothing was running does the

@@ -2,17 +2,12 @@
 
 mod entry_wire;
 mod lifecycle;
-mod requests;
 mod threads;
 mod transcript;
 
 pub(super) use self::{
     entry_wire::{live_preview, read_entry, serialized_len, truncate_owned},
     lifecycle::lifecycle,
-    requests::{
-        insert_request, pending_requests_after, read_request, read_request_body, request_state,
-        save_request_state, withdraw_gone, withdraw_pending,
-    },
     threads::{
         Binding, Configuration, Handoff, NewThread, SavedSession, StoredThread, ThreadRecord,
         create_thread_record, mark_read, pending_configurations, record_setup_failure,

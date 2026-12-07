@@ -652,7 +652,7 @@ pub(in crate::workspace) async fn state_row(
     let projected =
         super::super::sessions::projected_options(db, &record.harness, &session).await?;
     let status = super::super::runs::read_status(db, thread, record.setup_failed()).await?;
-    let requests = super::requests::pending_requests(db, thread).await?;
+    let requests = crate::workspace::requests::pending_requests(db, thread).await?;
     let queue = super::super::runs::read_queue(db, thread).await?;
     let held = !queue.is_empty() && super::super::runs::is_held(db, thread).await?;
     let setup_failure = record.setup_failure()?;

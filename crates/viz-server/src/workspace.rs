@@ -22,7 +22,7 @@ mod previews;
 pub(crate) mod projects;
 mod receipts;
 mod reconcile;
-mod requests;
+pub(crate) mod requests;
 pub(crate) mod rpc;
 pub(crate) mod runs;
 mod runtime;
