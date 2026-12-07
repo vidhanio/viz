@@ -2,7 +2,7 @@
 //! runs end.
 //!
 //! A run's kind says who queued it. User inputs run before the server's own
-//! runs (task results and resumes), each group in the order queued. A quota
+//! runs (resumes), each group in the order queued. A quota
 //! group admits at most its configured number of concurrent attempts; SQLite
 //! is the authority, and a refused claim records its wait on the thread row.
 
@@ -39,9 +39,6 @@ pub(super) enum Origin {
     Prompt,
     /// The server asking the agent to continue after a stop.
     Resume,
-    /// A delegated task's result, from when results were pushed to the
-    /// parent; only read from older databases.
-    Wake,
     /// The agent continuing on its own after its turn ended.
     Unprompted,
 }
@@ -70,7 +67,6 @@ impl Origin {
         match self {
             Self::Prompt => "prompt",
             Self::Resume => "resume",
-            Self::Wake => "wake",
             Self::Unprompted => "unprompted",
         }
     }
@@ -79,7 +75,6 @@ impl Origin {
         Ok(match value {
             "prompt" => Self::Prompt,
             "resume" => Self::Resume,
-            "wake" => Self::Wake,
             "unprompted" => Self::Unprompted,
             _ => return Err(Error::corrupt(format_args!("unknown run kind {value}"))),
         })
@@ -87,7 +82,7 @@ impl Origin {
 
     const fn wire(self) -> RunKind {
         match self {
-            Self::Prompt | Self::Resume | Self::Wake => RunKind::Prompt,
+            Self::Prompt | Self::Resume => RunKind::Prompt,
             Self::Unprompted => RunKind::Unprompted,
         }
     }
@@ -289,11 +284,7 @@ impl RunRow {
             thread,
             kind: Origin::parse(&self.kind)?.wire(),
             state: run_state(decode_status(&self.status)?, self.answer, self.error),
-            // Usage is shown, not relied on: one this version cannot read is
-            // left out.
-            usage: self
-                .usage
-                .and_then(|usage| serde_json::from_str(&usage).ok()),
+            usage: self.usage.as_deref().map(super::from_json).transpose()?,
             failure: decode_failure(self.failure_reason, self.failure_certainty, self.retry_at)?,
         })
     }
@@ -1196,20 +1187,13 @@ impl Workspace {
         if self.quota_groups.is_empty() {
             return Ok(Some(Grant::Ungrouped));
         }
-        let thread_key_16 = thread.stored();
-        let row = sqlx::query!(
-            "SELECT harness, session FROM threads WHERE id = ?1",
-            thread_key_16,
-        )
-        .fetch_one(&mut *db)
-        .await?;
-        let (harness, session) = (row.harness, row.session);
-        let Some(harness) = self.harnesses.get(&harness) else {
+        let record = StoredThread::require(db, thread).await?;
+        let Some(harness) = self.harnesses.get(&record.harness) else {
             return Ok(Some(Grant::Ungrouped));
         };
-        let model = threads::session_model(thread, &session);
-        let group = model
-            .as_deref()
+        let session = record.saved_session();
+        let group = session
+            .model()
             .or(harness.model.as_deref())
             .and_then(|model| harness.quota_models.get(model))
             .or(harness.quota_group.as_ref());

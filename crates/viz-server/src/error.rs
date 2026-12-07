@@ -63,7 +63,7 @@ pub(crate) enum Error {
     WriterStopped,
     #[error("a workspace SQLite write panicked")]
     WriterPanicked,
-    /// A stored value this version cannot interpret.
+    /// A stored value that does not decode.
     #[error("corrupt workspace record: {0}")]
     Corrupt(String),
     #[error(transparent)]

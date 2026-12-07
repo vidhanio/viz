@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -763,30 +763,23 @@ pub(in crate::workspace) enum Handoff {
 
 /// An accepted configuration batch, pending until its thread task reports the
 /// outcome.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(in crate::workspace) struct Configuration {
     pub id: Uuid,
     pub changes: Vec<OptionChange>,
 }
 
-/// What the server keeps about a thread's ACP session.
-///
-/// The harness's options and commands are a cache of what it last reported;
-/// one this version cannot read is dropped and reported again when the session
-/// opens, rather than making the thread unreadable.
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+/// What the server keeps about a thread's ACP session. The harness's options
+/// and commands are what it last reported.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(in crate::workspace) struct SavedSession {
     pub(in crate::workspace) session_id: Option<String>,
-    #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) options: Vec<ConfigOption>,
-    #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) commands: Vec<Command>,
     pub(in crate::workspace) desired: Desired,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(in crate::workspace) configurations: Vec<Configuration>,
     pub(in crate::workspace) images: bool,
-    #[serde(deserialize_with = "or_default")]
     pub(in crate::workspace) usage: Option<Usage>,
     /// The harness's latest title for the session.
     pub(in crate::workspace) title: Option<String>,
@@ -830,16 +823,6 @@ impl SavedSession {
             })
             .or(self.default_model.as_deref())
     }
-}
-
-/// Reads a cached value, or its default when this version cannot.
-pub(in crate::workspace) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned + Default,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Debug)]
@@ -901,7 +884,7 @@ pub(in crate::workspace) struct StoredThread {
     parent_environment: Option<String>,
     lifecycle: Lifecycle,
     pub(in crate::workspace) updated_at: i64,
-    session: String,
+    session: SavedSession,
     pub(in crate::workspace) model: Option<String>,
     pub(in crate::workspace) thinking: Option<String>,
     /// Why setup failed, as JSON. Its presence is the failure flag.
@@ -962,7 +945,7 @@ impl ThreadRow {
                 unread: self.unread != 0,
             },
             updated_at: self.updated_at,
-            session: self.session,
+            session: super::from_json(&self.session)?,
             model: self.model,
             thinking: self.thinking,
             setup_failure: self.setup_failure,
@@ -1026,7 +1009,7 @@ impl StoredThread {
     }
 
     pub(in crate::workspace) fn saved_session(&self) -> SavedSession {
-        decode_session(self.id, &self.session)
+        self.session.clone()
     }
 
     pub(in crate::workspace) fn worktree(&self) -> Option<ThreadWorktree> {
@@ -1038,7 +1021,7 @@ impl StoredThread {
 
     pub(in crate::workspace) fn into_binding(self) -> Binding {
         Binding {
-            session: decode_session(self.id, &self.session),
+            session: self.session,
             harness: self.harness,
             checkout: Checkout {
                 cwd: self.cwd,
@@ -1081,24 +1064,6 @@ impl StoredThread {
     }
 }
 
-/// The raw model id in a persisted session row, for admission queries that do
-/// not need the rest of the thread.
-pub(in crate::workspace) fn session_model(thread: ThreadId, text: &str) -> Option<String> {
-    decode_session(thread, text).model().map(str::to_owned)
-}
-
-/// A session this version cannot read at all starts over: the harness reports
-/// its options again, and the thread hands its history to a new session.
-fn decode_session(thread: ThreadId, text: &str) -> SavedSession {
-    serde_json::from_str(text).unwrap_or_else(|error| {
-        tracing::warn!(%thread, error = &error as &dyn std::error::Error, "discarding an unreadable saved session");
-        SavedSession {
-            handoff: Some(Handoff::Reopened),
-            ..SavedSession::default()
-        }
-    })
-}
-
 pub(in crate::workspace) async fn pending_configurations(
     db: &mut SqliteConnection,
 ) -> Result<Vec<(ThreadId, Uuid)>, Error> {
@@ -1111,7 +1076,7 @@ pub(in crate::workspace) async fn pending_configurations(
     let mut pending = Vec::new();
     for row in rows {
         let thread = ThreadId::from_stored(&row.id)?;
-        let saved = decode_session(thread, &row.session);
+        let saved: SavedSession = super::from_json(&row.session)?;
         pending.extend(
             saved
                 .configurations

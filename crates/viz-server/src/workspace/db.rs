@@ -120,58 +120,10 @@ pub enum DatabaseError {
         #[source]
         source: MigrateError,
     },
-    #[error(
-        "the database at {path} predates this version's sqlx schema (found table `{table}`); \
-         stop viz, move {directory} aside (for example, `mv {directory} {directory}.pre-sqlx`), \
-         and start viz again"
-    )]
-    Legacy {
-        path: PathBuf,
-        directory: PathBuf,
-        table: String,
-    },
     #[error("initializing the change journal")]
     Journal(#[source] Error),
     #[error("starting the database writer")]
     Writer(#[source] std::io::Error),
-}
-
-/// Rejects a pre-sqlx state database before migrations touch it.
-async fn check_legacy(database: &mut SqliteConnection, path: &Path) -> Result<(), DatabaseError> {
-    let opening = |source| DatabaseError::Open {
-        path: path.to_owned(),
-        source,
-    };
-    let has_migrations: i64 = sqlx::query_scalar!(
-        r#"SELECT EXISTS (
-               SELECT 1 FROM sqlite_master
-               WHERE type = 'table' AND name = '_sqlx_migrations'
-           ) AS "present!: i64""#
-    )
-    .fetch_one(&mut *database)
-    .await
-    .map_err(opening)?;
-    if has_migrations != 0 {
-        return Ok(());
-    }
-    let legacy_table: Option<String> = sqlx::query_scalar!(
-        r#"SELECT name AS "name!: String" FROM sqlite_master
-           WHERE type = 'table'
-             AND name NOT LIKE 'sqlite_%'
-             AND name <> '_sqlx_migrations'
-           ORDER BY name LIMIT 1"#
-    )
-    .fetch_optional(&mut *database)
-    .await
-    .map_err(opening)?;
-    let Some(table) = legacy_table else {
-        return Ok(());
-    };
-    Err(DatabaseError::Legacy {
-        path: path.to_owned(),
-        directory: path.parent().unwrap_or_else(|| Path::new(".")).to_owned(),
-        table,
-    })
 }
 
 impl Database {
@@ -184,7 +136,6 @@ impl Database {
         };
         let writer_options = writer_options(path);
         let mut writer = writer_options.connect().await.map_err(opening)?;
-        check_legacy(&mut writer, path).await?;
         sqlx::migrate!("./migrations")
             .run(&mut writer)
             .await

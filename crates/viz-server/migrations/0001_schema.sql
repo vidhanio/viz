@@ -42,7 +42,7 @@ CREATE INDEX threads_capacity_group ON threads(capacity_group, capacity_position
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'wake', 'unprompted')),
+    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'unprompted')),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
     prompt TEXT NOT NULL,
     prompt_entry BLOB CHECK (length(prompt_entry) = 16),
