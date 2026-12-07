@@ -17,7 +17,6 @@ mod harnesses;
 mod ids;
 mod import;
 pub(crate) mod journal;
-mod notifications;
 mod previews;
 pub(crate) mod projects;
 mod receipts;
@@ -54,7 +53,7 @@ pub(crate) use self::{
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome},
     files::FileError,
     ids::StoredId,
-    notifications::{Change, LiveUpdate, WatchLease},
+    journal::{Change, LiveUpdate, WatchLease},
 };
 use serde::{Serialize, de::DeserializeOwned};
 

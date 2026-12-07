@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     journal::Journal,
-    notifications::{LiveViews, Views},
+    journal::{LiveViews, Views},
 };
 use crate::error::Error;
 
