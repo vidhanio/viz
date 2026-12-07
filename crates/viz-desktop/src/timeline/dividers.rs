@@ -271,7 +271,7 @@ pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
                 .truncate(),
         );
 
-    if let (Some(thread), Some(blob)) = (desktop.model.selection.selected(), &media.blob) {
+    if let (Some(_), Some(blob)) = (desktop.model.selection.selected(), &media.blob) {
         let id = blob.id.clone();
         let preview_name = name.to_owned();
         card = card.child(
@@ -280,12 +280,7 @@ pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
                 .control_size(Size::Micro.kit())
                 .icon(&ui::EYE)
                 .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
-                    desktop.timeline_open_attachment_preview(
-                        thread,
-                        id.clone(),
-                        preview_name.clone(),
-                        tx,
-                    );
+                    desktop.timeline_open_attachment_preview(id.clone(), preview_name.clone(), tx);
                 })
                 .build(&theme.kit)
                 .key("preview"),

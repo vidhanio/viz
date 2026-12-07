@@ -9,7 +9,7 @@ use viz_client::{
     content::DownloadedContent,
     protocol::{
         CancelChild, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent, FileRoot,
-        LineWindow, ListEntries, ReadFile, SendInput, ThreadId, VizUri, limits,
+        LineWindow, ListEntries, PromptAttachment, ReadFile, SendInput, ThreadId, VizUri, limits,
     },
 };
 
@@ -379,7 +379,7 @@ impl Desktop {
         self.finish_mutation(None, true);
     }
 
-    pub fn timeline_load_images(&mut self, ids: Vec<String>) {
+    pub fn timeline_load_images(&mut self, images: Vec<PromptAttachment>) {
         let Some(thread) = self
             .model
             .selection
@@ -388,7 +388,7 @@ impl Desktop {
         else {
             return;
         };
-        for id in ids {
+        for PromptAttachment { id, mime, .. } in images {
             let ticket = self.model.tickets.next();
             let slot = self
                 .model
@@ -403,9 +403,14 @@ impl Desktop {
                 AsyncSlot::Idle => {}
             }
             let started = slot.begin(ticket);
-            let fetch = MediaFetch { thread, id };
+            let fetch = MediaFetch {
+                thread,
+                id,
+                mime,
+                ticket,
+            };
             if started && self.model.connection.live.request_media(fetch.clone()) {
-                self.spawn_read_attachment(fetch, AttachmentRead::Inline(ticket));
+                self.spawn_read_attachment(fetch.id.clone(), AttachmentRead::Inline(fetch));
             }
         }
         self.finish_mutation(None, true);
@@ -631,13 +636,7 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
-    pub fn timeline_open_attachment_preview(
-        &mut self,
-        thread: ThreadId,
-        id: String,
-        name: String,
-        tx: &mut Tx,
-    ) {
+    pub fn timeline_open_attachment_preview(&mut self, id: String, name: String, tx: &mut Tx) {
         let request = self.model.tickets.next();
         self.widgets.preview_image = None;
         self.widgets.file_preview = Some(FilePreview {
@@ -654,7 +653,7 @@ impl Desktop {
             self.finish_mutation(Some(tx), true);
             return;
         }
-        self.spawn_read_attachment(MediaFetch { thread, id }, AttachmentRead::Preview(request));
+        self.spawn_read_attachment(id, AttachmentRead::Preview(request));
         self.finish_mutation(Some(tx), true);
     }
 
@@ -724,7 +723,7 @@ impl Desktop {
             }
             VizUri::Attachment { thread, id } => {
                 let name = attachment_name(&self.model, thread, &id);
-                self.timeline_open_attachment_preview(thread, id, name, tx);
+                self.timeline_open_attachment_preview(id, name, tx);
             }
             VizUri::Model {
                 harness,
@@ -1085,9 +1084,8 @@ impl Desktop {
         }
     }
 
-    fn spawn_read_attachment(&mut self, fetch: MediaFetch, read: AttachmentRead) {
-        let id = fetch.id.clone();
-        let on_done_fetch = fetch.clone();
+    fn spawn_read_attachment(&mut self, id: String, read: AttachmentRead) {
+        let on_done = read.clone();
         let sent = self.spawn_rpc(
             move |live| async move {
                 let blob = viz_client::protocol::BlobDigest::try_from(id)
@@ -1097,23 +1095,22 @@ impl Desktop {
                     .map_err(|error| viz_client::report(&error))
             },
             move |desktop, _tx, result| {
-                desktop.apply_attachment_loaded(on_done_fetch, read, result);
+                desktop.apply_attachment_loaded(on_done, result);
             },
         );
         if !sent {
-            self.apply_attachment_loaded(fetch, read, Err("Server disconnected".into()));
+            self.apply_attachment_loaded(read, Err("Server disconnected".into()));
         }
     }
 
     fn apply_attachment_loaded(
         &mut self,
-        fetch: MediaFetch,
         read: AttachmentRead,
         result: Result<DownloadedContent, String>,
     ) {
         match read {
             AttachmentRead::Preview(request) => self.show_attachment_preview(request, result),
-            AttachmentRead::Inline(ticket) => self.install_inline_attachment(fetch, ticket, result),
+            AttachmentRead::Inline(fetch) => self.install_inline_attachment(fetch, result),
         }
     }
 
@@ -1154,33 +1151,46 @@ impl Desktop {
         }
     }
 
-    /// Records an inline prompt image download and decodes it, then starts
-    /// the next queued download for the open thread.
+    /// Releases an inline prompt image download's admission, records and
+    /// decodes it if its slot still waits for it, then starts the next queued
+    /// download for the open thread.
     fn install_inline_attachment(
         &mut self,
         fetch: MediaFetch,
-        ticket: Ticket,
         result: Result<DownloadedContent, String>,
     ) {
-        let current = self
-            .model
-            .open_thread()
-            .and_then(|open| open.media_slots.get(&fetch.id))
-            .and_then(AsyncSlot::ticket);
-        if current != Some(ticket) {
-            return;
-        }
-        let env = self.model.active_env_key().to_owned();
-        let next = self
+        let promotion = self
             .model
             .connection
             .live
             .finish_media(&fetch, self.model.selection.selected());
-        let MediaFetch { thread, id } = fetch;
-        let decodable = matches!(
-            &result,
-            Ok(content) if content.mime.starts_with("image/") && !content.bytes.is_empty()
-        );
+        for dropped in &promotion.dropped {
+            self.reset_media_slot(dropped);
+        }
+        if self.media_slot_ticket(&fetch) == Some(fetch.ticket) {
+            self.record_inline_attachment(fetch, result);
+        }
+        if let Some(next) = promotion.next {
+            if self.model.connected() && self.media_slot_ticket(&next) == Some(next.ticket) {
+                self.spawn_read_attachment(next.id.clone(), AttachmentRead::Inline(next));
+            } else {
+                // Nothing waits for it any more; free its admission.
+                self.install_inline_attachment(next, Err("no longer shown".into()));
+            }
+        }
+    }
+
+    fn record_inline_attachment(
+        &mut self,
+        fetch: MediaFetch,
+        result: Result<DownloadedContent, String>,
+    ) {
+        let env = self.model.active_env_key().to_owned();
+        let MediaFetch {
+            thread, id, mime, ..
+        } = fetch;
+        let decodable = mime.starts_with("image/")
+            && matches!(&result, Ok(content) if !content.bytes.is_empty());
         if let Some(open) = self.model.cache.open_thread_existing_mut(thread) {
             let slot = open.media_slots.entry(id.clone()).or_default();
             match &result {
@@ -1190,17 +1200,26 @@ impl Desktop {
             }
         }
         if decodable && let Ok(content) = result {
-            self.decode_thread_attachment_image(&env, thread, id, &content.mime, content.bytes);
+            self.decode_thread_attachment_image(&env, thread, id, &mime, content.bytes);
         }
-        if let Some(next) = next
-            && self.model.connected()
-            && let Some(ticket) = self
-                .model
-                .open_thread()
-                .and_then(|open| open.media_slots.get(&next.id))
-                .and_then(AsyncSlot::ticket)
+    }
+
+    /// The ticket of the load `fetch`'s slot is waiting for, if any.
+    fn media_slot_ticket(&self, fetch: &MediaFetch) -> Option<Ticket> {
+        self.model
+            .cache
+            .open_thread(fetch.thread)
+            .and_then(|open| open.media_slots.get(&fetch.id))
+            .and_then(AsyncSlot::ticket)
+    }
+
+    /// Lets a slot whose queued fetch was dropped load again when shown.
+    fn reset_media_slot(&mut self, fetch: &MediaFetch) {
+        if self.media_slot_ticket(fetch) == Some(fetch.ticket)
+            && let Some(open) = self.model.cache.open_thread_existing_mut(fetch.thread)
+            && let Some(slot) = open.media_slots.get_mut(&fetch.id)
         {
-            self.spawn_read_attachment(next, AttachmentRead::Inline(ticket));
+            *slot = AsyncSlot::Idle;
         }
     }
 }

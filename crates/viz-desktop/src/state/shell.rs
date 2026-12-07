@@ -213,12 +213,33 @@ pub struct EntryFetch {
     pub ticket: super::Ticket,
 }
 
-/// One inline attachment preview download.
+/// One inline attachment preview download, admitted for the media slot
+/// `(thread, id)` that `ticket` started.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MediaFetch {
     pub thread: ThreadId,
-    /// The attachment id.
+    /// The attachment's blob digest.
     pub id: String,
+    /// The media type the prompt's reference gives the attachment. A blob
+    /// keeps the type it was first stored with, which another reference to
+    /// the same bytes may not share.
+    pub mime: String,
+    pub ticket: super::Ticket,
+}
+
+impl MediaFetch {
+    fn same_slot(&self, other: &Self) -> bool {
+        self.thread == other.thread && self.id == other.id
+    }
+}
+
+/// What finishing one media fetch frees: the next fetch to start, and the
+/// queued fetches for other threads that were dropped instead, whose slots
+/// must stop showing that they load.
+#[derive(Debug, Default)]
+pub struct MediaPromotion {
+    pub next: Option<MediaFetch>,
+    pub dropped: Vec<MediaFetch>,
 }
 
 /// Ephemeral per-connection session state cleared atomically whenever the
@@ -237,7 +258,8 @@ pub struct LiveSession {
     pub pending_entries: HashMap<(ThreadId, EntryId), super::Ticket>,
     /// Queued entry hydrations waiting for a concurrency slot.
     pub queued_entries: VecDeque<EntryFetch>,
-    /// In-flight inline attachment preview fetches.
+    /// In-flight inline attachment preview fetches, each released when its
+    /// read completes, whatever the UI shows by then.
     pub pending_media: HashSet<MediaFetch>,
     /// Queued inline attachment preview fetches waiting for a concurrency slot.
     pub queued_media: VecDeque<MediaFetch>,
@@ -309,7 +331,12 @@ impl LiveSession {
     /// [`MAX_CONCURRENT_MEDIA_FETCHES`], returning `true` if it should dispatch
     /// immediately.
     pub fn request_media(&mut self, fetch: MediaFetch) -> bool {
-        if self.pending_media.contains(&fetch) || self.queued_media.contains(&fetch) {
+        if self
+            .pending_media
+            .iter()
+            .chain(&self.queued_media)
+            .any(|other| other.same_slot(&fetch))
+        {
             return false;
         }
         if self.pending_media.len() < MAX_CONCURRENT_MEDIA_FETCHES {
@@ -321,24 +348,28 @@ impl LiveSession {
         }
     }
 
-    /// Marks `fetch` complete and promotes the next queued inline media fetch
-    /// for `active_thread`, if any.
+    /// Releases `fetch`'s admission and promotes the next queued inline
+    /// media fetch for `active_thread`, if any, dropping queued fetches for
+    /// other threads on the way.
     pub fn finish_media(
         &mut self,
         fetch: &MediaFetch,
         active_thread: Option<ThreadId>,
-    ) -> Option<MediaFetch> {
+    ) -> MediaPromotion {
         self.pending_media.remove(fetch);
+        let mut promotion = MediaPromotion::default();
         if self.pending_media.len() >= MAX_CONCURRENT_MEDIA_FETCHES {
-            return None;
+            return promotion;
         }
         while let Some(next) = self.queued_media.pop_front() {
             if active_thread == Some(next.thread) {
                 self.pending_media.insert(next.clone());
-                return Some(next);
+                promotion.next = Some(next);
+                break;
             }
+            promotion.dropped.push(next);
         }
-        None
+        promotion
     }
 }
 
@@ -611,5 +642,50 @@ impl Default for DisclosureState {
             tool_clock: 0,
             focused: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every finished fetch frees its admission, so at most
+    /// [`MAX_CONCURRENT_MEDIA_FETCHES`] run and none is held after its read;
+    /// queued fetches for a thread no longer shown are handed back rather
+    /// than silently dropped.
+    #[test]
+    fn finished_media_fetches_always_free_their_admission() {
+        let mut tickets = super::super::Ticket::default();
+        let shown = ThreadId::from_u128(1);
+        let hidden = ThreadId::from_u128(2);
+        let mut fetch = |thread, id: &str| MediaFetch {
+            thread,
+            id: id.to_owned(),
+            mime: "image/png".to_owned(),
+            ticket: tickets.next(),
+        };
+        let mut live = LiveSession::default();
+        let started: Vec<_> = (0..MAX_CONCURRENT_MEDIA_FETCHES)
+            .map(|index| fetch(shown, &index.to_string()))
+            .collect();
+        for started in &started {
+            assert!(live.request_media(started.clone()));
+        }
+        let elsewhere = fetch(hidden, "elsewhere");
+        let next = fetch(shown, "next");
+        assert!(!live.request_media(elsewhere.clone()), "queued");
+        assert!(!live.request_media(next.clone()), "queued");
+        assert!(
+            !live.request_media(fetch(shown, "next")),
+            "one fetch per slot"
+        );
+
+        let promotion = live.finish_media(&started[0], Some(shown));
+        assert_eq!(promotion.next, Some(next.clone()));
+        assert_eq!(promotion.dropped, [elsewhere]);
+        for done in started.iter().skip(1).chain([&next]) {
+            live.finish_media(done, Some(hidden));
+        }
+        assert!(live.pending_media.is_empty() && live.queued_media.is_empty());
     }
 }

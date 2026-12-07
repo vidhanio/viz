@@ -30,7 +30,7 @@ use std::{
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
-use viz_client::protocol::{Attention, RunStatus, StopReason, ToolDiff, limits};
+use viz_client::protocol::{Attention, PromptAttachment, RunStatus, StopReason, ToolDiff, limits};
 
 use self::{
     user_row::StackPos,
@@ -1002,7 +1002,7 @@ fn hydration_requests(
 
 /// Image attachment ids of visible prompts with no decoded image, marking
 /// decoded ones as recently seen so the bounded image cache keeps them.
-fn visible_images(desktop: &mut Desktop, range: Range<usize>) -> Vec<String> {
+fn visible_images(desktop: &mut Desktop, range: Range<usize>) -> Vec<PromptAttachment> {
     let Some(thread) = desktop.model.selection.selected() else {
         return Vec::new();
     };
@@ -1026,7 +1026,7 @@ fn visible_images(desktop: &mut Desktop, range: Range<usize>) -> Vec<String> {
         };
         for attachment in user.prompt.attachments() {
             if attachment.mime.starts_with("image/") && !media.touch(&attachment.id) {
-                missing.push(attachment.id);
+                missing.push(attachment);
             }
         }
     }

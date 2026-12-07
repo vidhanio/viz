@@ -9,9 +9,10 @@ use viz_client::protocol::{EntryId, ThreadId};
 use super::Model;
 
 /// Correlates an inline media slot or the open overlay.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum AttachmentRead {
-    Inline(super::Ticket),
+    /// An inline image, holding one of the session's media admissions.
+    Inline(super::MediaFetch),
     Preview(super::Ticket),
 }
 
