@@ -11,13 +11,11 @@ pub(crate) mod decisions;
 mod delegations;
 mod drafts;
 mod files;
-mod folders;
 mod git;
 mod harnesses;
 mod ids;
 mod import;
 pub(crate) mod journal;
-mod previews;
 pub(crate) mod projects;
 mod receipts;
 mod reconcile;
@@ -31,7 +29,6 @@ mod state_dir;
 mod state_wire;
 pub(crate) mod store;
 mod thread;
-mod thumbs;
 mod transcript;
 mod triage;
 mod worker;
@@ -556,7 +553,7 @@ impl Workspace {
             let info = self.stat_blob(thread, attachment).await?;
             if let Some(chunk) = self
                 .preview(
-                    previews::Source::Blob {
+                    files::Source::Blob {
                         id: info.reference.blob.as_str(),
                         size: info.size,
                         mime: &info.reference.mime,
@@ -640,7 +637,7 @@ impl Workspace {
         };
         if let Some((bytes, total, mime)) = self
             .preview(
-                previews::Source::File {
+                files::Source::File {
                     path: &resolved,
                     revision,
                     mime: &mime,
@@ -656,7 +653,7 @@ impl Workspace {
         let (bytes, total) = tokio::task::spawn_blocking(move || {
             let mut file =
                 files::RegularFile::open(&resolved).map_err(Error::file("open the image"))?;
-            previews::verify_revision(file.revision(), revision)
+            files::verify_revision(file.revision(), revision)
                 .map_err(Error::file("open the image"))?;
             file.read_range(0, limit)
                 .map_err(Error::file("read the image"))
@@ -738,13 +735,13 @@ fn read_file_blocking(
             })
         }
         viz_protocol::ContentVariant::Preview { max_px } => {
-            let clamped = thumbs::clamp_px(max_px);
+            let clamped = files::clamp_px(max_px);
             let (header, total) = file
-                .read_range(0, thumbs::HEADER_PROBE_BYTES)
+                .read_range(0, files::HEADER_PROBE_BYTES)
                 .map_err(Error::file("inspect the image"))?;
             let mime = files::sniff_mime(read_path, &header);
-            if !thumbs::is_raster_image_mime(mime)
-                || thumbs::probe_dimensions(&header)
+            if !files::is_raster_image_mime(mime)
+                || files::probe_dimensions(&header)
                     .is_some_and(|(w, h)| w <= clamped && h <= clamped)
             {
                 let (bytes, total) = file
