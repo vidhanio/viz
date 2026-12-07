@@ -623,6 +623,18 @@ impl Workspace {
         }
     }
 
+    /// Holds the placement's checkout while a launch or move uses it, if it
+    /// is a linked worktree that an explicit removal could target.
+    pub(super) async fn reserve_placement(
+        &self,
+        placement: &Placement,
+    ) -> Result<Option<super::reservations::Reservation>, Error> {
+        let Some(path) = placement.checkout.worktree.as_deref() else {
+            return Ok(None);
+        };
+        Ok(Some(self.reservations.acquire(PathBuf::from(path)).await?))
+    }
+
     pub(crate) async fn list_worktrees(&self, project: &str) -> Result<WorktreeList, Error> {
         let project = project.to_owned();
         let (project, filed) = self
@@ -717,6 +729,7 @@ impl Workspace {
         let path = path.to_owned();
         self.jobs
             .spawn(async move {
+                let _reservation = workspace.reservations.acquire(PathBuf::from(&path)).await?;
                 let unused = path.clone();
                 workspace
                     .db
@@ -763,11 +776,19 @@ impl Workspace {
                 if placement.checkout == binding.checkout {
                     return workspace.moved(thread).await;
                 }
-                let result = workspace.rebind(thread, binding, placement.clone()).await;
-                if result.is_err() {
-                    discard(&workspace.worktrees, Path::new(&project), &placement).await;
+                match workspace.reserve_placement(&placement).await {
+                    Ok(_reservation) => {
+                        let result = workspace.rebind(thread, binding, placement.clone()).await;
+                        if result.is_err() {
+                            discard(&workspace.worktrees, Path::new(&project), &placement).await;
+                        }
+                        result?;
+                    }
+                    Err(error) => {
+                        discard(&workspace.worktrees, Path::new(&project), &placement).await;
+                        return Err(error);
+                    }
                 }
-                result?;
                 workspace.moved(thread).await
             })
             .await

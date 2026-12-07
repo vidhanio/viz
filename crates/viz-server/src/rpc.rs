@@ -546,10 +546,14 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                     .write(async move |tx| {
                         threads::require_thread(tx, input.thread).await?;
                         let removed = runs::remove(tx, input.thread, input.run).await?;
-                        tx.after(move || {
-                            workspace.relist(input.thread);
-                            workspace.wake(input.thread);
-                        });
+                        let working = runs::is_working(tx, input.thread).await?;
+                        let relist = Arc::clone(&workspace);
+                        tx.after(move || relist.relist(input.thread));
+                        if !working {
+                            let withdraw = Arc::clone(&workspace);
+                            tx.after(move || withdraw.withdraw(input.thread));
+                        }
+                        tx.after(move || workspace.wake(input.thread));
                         Ok(removed)
                     })
                     .await?;

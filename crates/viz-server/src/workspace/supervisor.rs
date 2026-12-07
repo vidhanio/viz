@@ -18,7 +18,7 @@ use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
 
 use super::{
     Workspace,
-    capacity::{Capacity, Decision},
+    capacity::{Capacity, Decision, QuotaSlot},
     git::Placement,
     requests::Replies,
     runs,
@@ -60,16 +60,23 @@ pub(super) enum SupervisorMsg {
     Admit {
         thread: ThreadId,
         group: Option<String>,
-        reply: oneshot::Sender<Decision>,
+        reply: oneshot::Sender<Option<QuotaSlot>>,
     },
     /// Restores a waiting thread's place in its group's line after a restart.
     Enqueue {
         thread: ThreadId,
         group: String,
     },
+    /// The run claim committed: the provisional slot becomes a held one.
+    Confirm(ThreadId),
+    /// The run claim did not commit: give up the provisional slot but keep the
+    /// thread's place in line.
+    Rollback(ThreadId),
     /// The thread's turn ended, or it has nothing to run: frees its slot and
     /// its place in line.
     Release(ThreadId),
+    /// The last runnable input was stopped or removed before a turn started.
+    Withdraw(ThreadId),
     Shutdown,
 }
 
@@ -134,13 +141,32 @@ impl Supervisor {
         ws: &Arc<Workspace>,
         thread: ThreadId,
         group: Option<String>,
-        reply: oneshot::Sender<Decision>,
+        reply: oneshot::Sender<Option<QuotaSlot>>,
     ) {
         let decision = self.capacity.admit(thread, group);
-        if reply.send(decision).is_err() && decision == Decision::Admitted {
-            self.capacity.release(thread);
+        let slot = match decision {
+            Decision::Admitted => Some(QuotaSlot::new(thread, ws.supervisor.clone())),
+            Decision::Queued | Decision::StillQueued => None,
+        };
+        if reply.send(slot).is_err() {
+            tracing::debug!("the quota admission caller stopped waiting");
         }
+        self.publish_waits(ws);
         self.wake_startable(ws);
+    }
+
+    /// Writes change markers for every wait that changed since the last
+    /// publish, without blocking the supervisor on the SQLite writer.
+    fn publish_waits(&mut self, ws: &Arc<Workspace>) {
+        for thread in self.capacity.take_changed() {
+            let ws = Arc::clone(ws);
+            let jobs = ws.jobs.clone();
+            jobs.spawn(async move {
+                if let Err(error) = ws.announce_wait(thread).await {
+                    tracing::warn!(%thread, error = %viz_rpc::Report(&error), "announcing a quota wait");
+                }
+            });
+        }
     }
 
     /// Wakes every thread that is first in a line whose group has room.
@@ -326,9 +352,20 @@ impl Workspace {
                 } => supervisor.admit(&ws, thread, group, reply),
                 SupervisorMsg::Enqueue { thread, group } => {
                     supervisor.capacity.enqueue(thread, group);
+                    supervisor.publish_waits(&ws);
                 }
-                SupervisorMsg::Release(thread) => {
+                SupervisorMsg::Confirm(thread) => {
+                    supervisor.capacity.confirm(thread);
+                    supervisor.publish_waits(&ws);
+                    supervisor.wake_startable(&ws);
+                }
+                SupervisorMsg::Rollback(thread) => {
+                    supervisor.capacity.rollback(thread);
+                    supervisor.wake_startable(&ws);
+                }
+                SupervisorMsg::Release(thread) | SupervisorMsg::Withdraw(thread) => {
                     supervisor.capacity.release(thread);
+                    supervisor.publish_waits(&ws);
                     supervisor.wake_startable(&ws);
                 }
             }
@@ -435,12 +472,11 @@ impl Workspace {
                 }
                 () = std::future::ready(()), if ready => {
                     let stepped = self.step(thread, &mut mailbox, &mut slot, prepare).await;
-                    if let Some(more) = retry.after_step(thread, stepped) {
-                        ready = more;
-                        prepare = false;
-                    } else {
-                        ready = false;
+                    match retry.after_step(thread, stepped) {
+                        Progress::MoreWork => ready = true,
+                        Progress::Idle | Progress::Retry => ready = false,
                     }
+                    prepare = false;
                     continue;
                 }
                 () = retry.due() => {
@@ -597,6 +633,7 @@ impl Workspace {
             }
         }
         if mailbox.lifetime.is_cancelled() {
+            self.release_quota(thread);
             return Ok(false);
         }
         let (claim, head) = self
@@ -652,12 +689,13 @@ impl Workspace {
         slot: &mut SessionSlot,
         head: runs::Head,
     ) -> Result<bool, Error> {
-        let Some(_quota) = self.admit(thread).await? else {
+        let Some(mut quota) = self.admit(thread).await? else {
             return Ok(false);
         };
         let Some(claim) = self.claim_head(thread, head, &mailbox.lifetime).await? else {
-            return Ok(false);
+            return Ok(true);
         };
+        quota.confirm()?;
         let mut turn = Turn::new(claim.id, &mailbox.lifetime);
         let (result, unresolved) = mailbox
             .drive(
@@ -710,20 +748,33 @@ struct Retry {
     delay: Duration,
 }
 
+/// What the scheduler should do after one step.
+enum Progress {
+    /// No more work is ready right now.
+    Idle,
+    /// Run another step immediately.
+    MoreWork,
+    /// The step failed; wait for the backoff timer.
+    Retry,
+}
+
 impl Retry {
-    /// Resets the backoff after a successful step and returns whether more
-    /// work is ready; after a failed one, logs it, schedules a retry, and
-    /// returns `None`.
-    fn after_step(&mut self, thread: ThreadId, stepped: Result<bool, Error>) -> Option<bool> {
+    /// Resets the backoff after a successful step; after a failed one, logs
+    /// it and schedules a retry.
+    fn after_step(&mut self, thread: ThreadId, stepped: Result<bool, Error>) -> Progress {
         match stepped {
-            Ok(more) => {
+            Ok(true) => {
                 *self = Self::default();
-                Some(more)
+                Progress::MoreWork
+            }
+            Ok(false) => {
+                *self = Self::default();
+                Progress::Idle
             }
             Err(error) => {
                 tracing::error!(%thread, error = %viz_rpc::Report(&error), "ACP scheduler failed");
                 self.schedule();
-                None
+                Progress::Retry
             }
         }
     }

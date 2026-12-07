@@ -194,7 +194,7 @@ pub(super) async fn read_status(
 }
 
 /// Whether a run is queued or running.
-pub(super) async fn is_working(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
+pub(crate) async fn is_working(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
     let thread_key_3 = thread.stored();
     Ok(sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM pending_runs WHERE thread = ?1) != 0",

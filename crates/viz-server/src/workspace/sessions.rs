@@ -312,7 +312,7 @@ impl Workspace {
             return Err(Error::unavailable("ACP configuration cancelled"));
         }
         if let Some((harness, snapshot)) = &snapshot {
-            self.catalogue.learn(harness, snapshot);
+            self.catalogue.learn(harness, snapshot).await?;
         }
         let (desired, result) = match outcome {
             Ok(desired) => (Some(desired), Ok(())),
@@ -350,7 +350,7 @@ impl Workspace {
         desired: &Desired,
     ) -> Result<(), Error> {
         let snapshot = session.snapshot().await;
-        self.catalogue.learn(harness, &snapshot);
+        self.catalogue.learn(harness, &snapshot).await?;
         let desired = desired.clone();
         let ws = Arc::clone(self);
         self.db

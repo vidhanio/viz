@@ -6,7 +6,7 @@
 use viz_protocol::{RunId, ThreadId};
 
 use crate::workspace::{
-    FileError, projects, requests,
+    FileError, projects, requests, reservations,
     runs::{Busy, NotQueued},
     threads,
 };
@@ -31,6 +31,8 @@ pub(crate) enum Error {
     Thread(#[from] threads::TitleRejection),
     #[error(transparent)]
     Placement(#[from] threads::PlacementRejection),
+    #[error(transparent)]
+    Reservation(#[from] reservations::ReservationError),
     #[error(transparent)]
     Triage(#[from] threads::TriageRejection),
     #[error(transparent)]
@@ -202,6 +204,7 @@ impl Error {
             | Self::Key(_)
             | Self::Harness(viz_acp::Error::InvalidOption(_)) => Kind::Invalid,
             Self::Unavailable(_)
+            | Self::Reservation(_)
             | Self::PeerTransport { .. }
             | Self::Storage(..)
             | Self::Blob { .. }

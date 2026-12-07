@@ -4,9 +4,10 @@
 //! in memory: a restart probes again. The list answers from it. A refresh runs
 //! in the background, one at a time per harness, when a catalogue was never
 //! fetched or is an hour old; a failed refresh is retried after five minutes.
-//! Each refresh is announced, so clients list harnesses again. Whether a
-//! harness can run is not tracked: a turn that fails says why in its own
-//! transcript.
+//! One task owns the reports and publishes each revision to readers; every
+//! update arrives over its channel, and a changed report is announced so
+//! clients list harnesses again. Whether a harness can run is not tracked: a
+//! turn that fails says why in its own transcript.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -15,7 +16,7 @@ use std::{
 };
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use viz_acp::{Catalog, SessionSnapshot};
 use viz_protocol::{HarnessIcon, SlashCommand};
 
@@ -34,6 +35,9 @@ struct Reported {
     commands: Vec<SlashCommand>,
     checked_at: Option<i64>,
     failed_at: Option<i64>,
+    /// Bumped whenever live learning changes what this report offers. A probe
+    /// that started before a newer live report must not replace it.
+    revision: u64,
 }
 
 impl Reported {
@@ -44,7 +48,9 @@ impl Reported {
 
     /// Merges a live session's options into the catalogue, and replaces the
     /// commands when the session reported any.
-    fn learn(&mut self, snapshot: &SessionSnapshot) {
+    fn learn(&mut self, snapshot: &SessionSnapshot) -> bool {
+        let previous_catalog = self.catalog.clone();
+        let previous_commands = self.commands.clone();
         if let Some(merged) =
             Catalog::merge(self.catalog.as_ref(), &snapshot.options, &snapshot.opened)
         {
@@ -53,6 +59,24 @@ impl Reported {
         if !snapshot.commands.is_empty() {
             self.commands.clone_from(&snapshot.commands);
         }
+        self.catalog != previous_catalog || self.commands != previous_commands
+    }
+
+    /// Applies a completed refresh only when no live session reported anything
+    /// newer while it ran.
+    fn refreshed(&mut self, catalog: Catalog, revision: u64, at: i64) -> bool {
+        self.checked_at = Some(at);
+        self.failed_at = None;
+        if self.revision != revision || self.catalog.as_ref() == Some(&catalog) {
+            return false;
+        }
+        self.catalog = Some(catalog);
+        self.revision += 1;
+        true
+    }
+
+    const fn failed(&mut self, at: i64) {
+        self.failed_at = Some(at);
     }
 
     fn harness(&self, workspace: &Workspace, id: &str, config: &HarnessConfig) -> Harness {
@@ -70,37 +94,175 @@ impl Reported {
     }
 }
 
-/// Every harness's last report, by harness id. Each update is one synchronous
-/// closure on the watch value, so readers always see a whole report and no
-/// borrow is held across an await.
+/// A read-only view of the latest published reports.
 #[derive(Debug, Clone)]
-pub(super) struct Catalogue(watch::Sender<HashMap<String, Reported>>);
+pub(super) struct Catalogue {
+    reports: watch::Receiver<Arc<HashMap<String, Reported>>>,
+    updates: mpsc::UnboundedSender<Update>,
+}
+
+/// The catalogue task's owned reports, its publish channel, and its update
+/// inbox. Only the task holding this value mutates a report.
+pub(super) struct CatalogueOwner {
+    reports: HashMap<String, Reported>,
+    published: watch::Sender<Arc<HashMap<String, Reported>>>,
+    inbox: mpsc::UnboundedReceiver<Update>,
+}
+
+enum Update {
+    Learned {
+        harness: String,
+        snapshot: Box<SessionSnapshot>,
+        done: oneshot::Sender<()>,
+    },
+    Probed {
+        harness: String,
+        catalog: Option<Catalog>,
+        revision: u64,
+        reply: oneshot::Sender<Reported>,
+    },
+}
 
 impl Catalogue {
-    pub(super) fn new() -> Self {
-        Self(watch::Sender::new(HashMap::new()))
+    pub(super) fn new() -> (Self, CatalogueOwner) {
+        let (published, reports) = watch::channel(Arc::new(HashMap::new()));
+        let (updates, inbox) = mpsc::unbounded_channel();
+        (
+            Self { reports, updates },
+            CatalogueOwner {
+                reports: HashMap::new(),
+                published,
+                inbox,
+            },
+        )
     }
 
     /// The options a new session of `harness` starts from, if it reported any.
     pub(super) fn catalog(&self, harness: &str) -> Option<Catalog> {
-        self.0
+        self.reports
             .borrow()
             .get(harness)
             .and_then(|reported| reported.catalog.clone())
     }
 
-    /// Learns what a live session of `harness` reported.
-    pub(super) fn learn(&self, harness: &str, snapshot: &SessionSnapshot) {
-        self.update(harness, |reported| reported.learn(snapshot));
-    }
-
     fn reported(&self, harness: &str) -> Reported {
-        self.0.borrow().get(harness).cloned().unwrap_or_default()
+        self.reports
+            .borrow()
+            .get(harness)
+            .cloned()
+            .unwrap_or_default()
     }
 
-    fn update(&self, harness: &str, change: impl FnOnce(&mut Reported)) {
-        self.0
-            .send_modify(|reports| change(reports.entry(harness.to_owned()).or_default()));
+    fn snapshot(&self, harness: &str) -> (u64, Option<Catalog>) {
+        let reports = self.reports.borrow();
+        reports.get(harness).map_or((0, None), |reported| {
+            (reported.revision, reported.catalog.clone())
+        })
+    }
+
+    /// Publishes what a live session of `harness` reported, after the owner
+    /// has merged it into the latest report. Returns once readers can see it.
+    pub(super) async fn learn(
+        &self,
+        harness: &str,
+        snapshot: &SessionSnapshot,
+    ) -> Result<(), Error> {
+        let (done, applied) = oneshot::channel();
+        self.updates
+            .send(Update::Learned {
+                harness: harness.to_owned(),
+                snapshot: Box::new(snapshot.clone()),
+                done,
+            })
+            .map_err(catalogue_closed_with)?;
+        applied.await.map_err(catalogue_closed_with)
+    }
+
+    /// Merges a probe result into the latest report. A report learned while
+    /// the probe ran is newer and wins.
+    async fn probe(
+        &self,
+        harness: &str,
+        catalog: Option<Catalog>,
+        revision: u64,
+    ) -> Result<Reported, Error> {
+        let (reply, reported) = oneshot::channel();
+        self.updates
+            .send(Update::Probed {
+                harness: harness.to_owned(),
+                catalog,
+                revision,
+                reply,
+            })
+            .map_err(catalogue_closed_with)?;
+        reported.await.map_err(catalogue_closed_with)
+    }
+}
+
+fn catalogue_closed() -> Error {
+    Error::unavailable("the harness catalogue stopped")
+}
+
+fn catalogue_closed_with(error: impl std::fmt::Display) -> Error {
+    tracing::debug!(%error, "the harness catalogue stopped");
+    catalogue_closed()
+}
+
+impl CatalogueOwner {
+    /// Merges a live snapshot and publishes the resulting report, returning
+    /// whether what clients see changed.
+    fn learned(&mut self, harness: &str, snapshot: &SessionSnapshot) -> bool {
+        let reported = self.reports.entry(harness.to_owned()).or_default();
+        let changed = reported.learn(snapshot);
+        if changed {
+            reported.revision += 1;
+        }
+        self.publish();
+        changed
+    }
+
+    /// Applies a refresh only to the report revision it started from.
+    fn refreshed(&mut self, harness: &str, catalog: Catalog, revision: u64, at: i64) -> bool {
+        let changed = self
+            .reports
+            .get_mut(harness)
+            .is_some_and(|reported| reported.refreshed(catalog, revision, at));
+        self.publish();
+        changed
+    }
+
+    fn failed(&mut self, harness: &str, at: i64) {
+        self.reports
+            .entry(harness.to_owned())
+            .or_default()
+            .failed(at);
+        self.publish();
+    }
+
+    fn probed(
+        &mut self,
+        harness: &str,
+        catalog: Option<Catalog>,
+        revision: u64,
+    ) -> (Reported, bool) {
+        let reported = self.reports.entry(harness.to_owned()).or_default();
+        let changed = if reported.revision == revision
+            && let Some(catalog) = catalog
+            && reported.catalog.as_ref() != Some(&catalog)
+        {
+            reported.catalog = Some(catalog);
+            reported.revision += 1;
+            true
+        } else {
+            false
+        };
+        let reported = reported.clone();
+        self.publish();
+        (reported, changed)
+    }
+
+    fn publish(&self) {
+        self.published.send_replace(Arc::new(self.reports.clone()));
     }
 }
 
@@ -123,58 +285,100 @@ impl Workspace {
         harnesses
     }
 
-    pub(super) async fn catalogue(self: Arc<Self>, mut inbox: mpsc::UnboundedReceiver<String>) {
+    /// Owns the catalogue reports for the workspace's lifetime.
+    pub(super) async fn catalogue(
+        self: Arc<Self>,
+        mut owner: CatalogueOwner,
+        mut checks: mpsc::UnboundedReceiver<String>,
+    ) {
         let mut active = HashSet::new();
-        let mut checks = FuturesUnordered::new();
+        let mut running = FuturesUnordered::new();
         loop {
             tokio::select! {
                 () = self.closing.cancelled() => return,
-                Some(name) = inbox.recv() => {
-                    if active.insert(name.clone()) {
-                        let ws = Arc::clone(&self);
-                        checks.push(async move {
-                            if let Err(error) = ws.run_check(&name).await {
-                                tracing::warn!(harness = %name, error = %viz_rpc::Report(&error), "refreshing an ACP harness catalogue");
+                Some(update) = owner.inbox.recv() => {
+                    self.apply_catalogue_update(&mut owner, update);
+                }
+                Some(name) = checks.recv() => {
+                    if !active.insert(name.clone()) {
+                        continue;
+                    }
+                    let now = super::now();
+                    let Some(reported) = owner.reports.get(&name) else {
+                        active.remove(&name);
+                        continue;
+                    };
+                    if !reported.refresh_due(now) {
+                        active.remove(&name);
+                        continue;
+                    }
+                    let revision = reported.revision;
+                    let stored = reported.catalog.clone();
+                    let ws = Arc::clone(&self);
+                    running.push(async move {
+                        let result = ws.run_check(&name, stored).await;
+                        (name, revision, result)
+                    });
+                }
+                Some((name, revision, result)) = running.next() => {
+                    active.remove(&name);
+                    let now = super::now();
+                    match result {
+                        Ok(catalog) => {
+                            if owner.refreshed(&name, catalog, revision, now) {
+                                self.harnesses_changed();
                             }
-                            name
-                        });
+                        }
+                        Err(error) => {
+                            tracing::warn!(harness = %name, error = %viz_rpc::Report(&error), "refreshing an ACP harness catalogue");
+                            owner.failed(&name, now);
+                        }
                     }
                 }
-                Some(name) = checks.next() => { active.remove(&name); }
             }
         }
     }
 
-    async fn run_check(&self, name: &str) -> Result<(), Error> {
-        let (_, config) = self.harness(Some(name))?;
-        let stored = self.catalogue.reported(name);
-        if !stored.refresh_due(super::now()) {
-            return Ok(());
+    fn apply_catalogue_update(&self, owner: &mut CatalogueOwner, update: Update) {
+        match update {
+            Update::Learned {
+                harness,
+                snapshot,
+                done,
+            } => {
+                if owner.learned(&harness, &snapshot) {
+                    self.harnesses_changed();
+                }
+                if done.send(()).is_err() {
+                    tracing::debug!("the catalogue learner stopped waiting");
+                }
+            }
+            Update::Probed {
+                harness,
+                catalog,
+                revision,
+                reply,
+            } => {
+                let (reported, changed) = owner.probed(&harness, catalog, revision);
+                if changed {
+                    self.harnesses_changed();
+                }
+                if reply.send(reported).is_err() {
+                    tracing::debug!("the catalogue probe stopped waiting");
+                }
+            }
         }
-        let result = acp::refresh(
+    }
+
+    async fn run_check(&self, name: &str, stored: Option<Catalog>) -> Result<Catalog, Error> {
+        let (_, config) = self.harness(Some(name))?;
+        Ok(acp::refresh(
             &self.harness_processes,
             config,
             self.default_cwd(),
-            stored.catalog.as_ref(),
+            stored.as_ref(),
         )
-        .await;
-        let now = super::now();
-        match result {
-            Ok(catalog) => {
-                self.catalogue.update(name, |reported| {
-                    reported.catalog = Some(catalog);
-                    reported.checked_at = Some(now);
-                    reported.failed_at = None;
-                });
-                self.harnesses_changed();
-                Ok(())
-            }
-            Err(error) => {
-                self.catalogue
-                    .update(name, |reported| reported.failed_at = Some(now));
-                Err(error.into())
-            }
-        }
+        .await?)
     }
 
     /// The harness as listed once its catalogue knows `model`'s options,
@@ -185,7 +389,7 @@ impl Workspace {
     /// so every client relists.
     pub(crate) async fn probe_model(&self, name: &str, model: &str) -> Result<Harness, Error> {
         let (_, config) = self.harness(Some(name))?;
-        let stored = self.catalogue.catalog(name);
+        let (revision, stored) = self.catalogue.snapshot(name);
         let (_, updated) = acp::catalog(
             &self.harness_processes,
             config,
@@ -194,12 +398,8 @@ impl Workspace {
             Some(model),
         )
         .await?;
-        if let Some(updated) = updated {
-            self.catalogue
-                .update(name, |reported| reported.catalog = Some(updated));
-            self.harnesses_changed();
-        }
-        Ok(self.catalogue.reported(name).harness(self, name, config))
+        let reported = self.catalogue.probe(name, updated, revision).await?;
+        Ok(reported.harness(self, name, config))
     }
 }
 

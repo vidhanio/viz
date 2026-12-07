@@ -2,12 +2,14 @@
 //!
 //! A quota group bounds how many turns of its harness or model run at once.
 //! A thread asks for a slot before it claims its next run and holds the slot
-//! until that turn ends; a refused thread waits in its group's line, first come
-//! first served, and the supervisor wakes whoever is first once a slot frees.
-//! Nothing here is durable: startup settles every run a previous process left
-//! running and refills the lines in the order the queued runs were sent.
+//! until that turn ends. An admitted thread keeps its place in the line while
+//! its SQLite claim is written; if the claim fails or the head changed, it
+//! rolls the provisional slot back and retries, so leaving the line and
+//! starting a run are not separate decisions. Nothing here is durable: startup
+//! settles every run a previous process left running and refills the lines in
+//! the order the queued runs were sent.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use viz_protocol::{CapacityWait, ThreadId, ThreadStatus};
@@ -22,7 +24,8 @@ use crate::error::Error;
 /// What admission decided for one thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Decision {
-    /// The thread holds a slot, or its run belongs to no group.
+    /// The thread holds a provisional or confirmed slot, or its run belongs
+    /// to no group.
     Admitted,
     /// The thread joined a line, or moved to another group's line.
     Queued,
@@ -37,10 +40,17 @@ pub(super) struct Capacity {
     limits: BTreeMap<String, i64>,
     /// The threads waiting in each group, first in line at the front.
     lines: BTreeMap<String, VecDeque<ThreadId>>,
-    /// The group each thread holding a slot holds it in.
+    /// The group each thread with a confirmed slot holds it in.
     holders: HashMap<ThreadId, String>,
+    /// Slots granted for a run whose SQLite claim has not committed yet.
+    /// These threads stay in their line until [`Capacity::confirm`], so a
+    /// failed claim does not lose their place.
+    provisional: HashMap<ThreadId, String>,
     /// Which group each waiting thread waits in, for thread state.
     published: watch::Sender<HashMap<ThreadId, String>>,
+    /// Threads whose published wait changed since the supervisor last
+    /// announced them.
+    changed: HashSet<ThreadId>,
 }
 
 impl Capacity {
@@ -50,7 +60,9 @@ impl Capacity {
             limits,
             lines: BTreeMap::new(),
             holders: HashMap::new(),
+            provisional: HashMap::new(),
             published,
+            changed: HashSet::new(),
         };
         (capacity, Waits(waits))
     }
@@ -60,6 +72,8 @@ impl Capacity {
     /// leaves any line and is admitted.
     pub(super) fn admit(&mut self, thread: ThreadId, group: Option<String>) -> Decision {
         let Some(group) = group else {
+            self.holders.remove(&thread);
+            self.provisional.remove(&thread);
             self.leave_line(thread);
             return Decision::Admitted;
         };
@@ -67,32 +81,54 @@ impl Capacity {
         if !waiting_here {
             self.leave_line(thread);
         }
+        if self.provisional.contains_key(&thread) {
+            return Decision::Admitted;
+        }
         let first = self.first_in(&group).is_none_or(|front| front == thread);
         if first && self.has_room(&group) {
-            self.leave_line(thread);
-            self.holders.insert(thread, group);
+            self.provisional.insert(thread, group);
             return Decision::Admitted;
         }
         if waiting_here {
             return Decision::StillQueued;
         }
         self.lines.entry(group).or_default().push_back(thread);
-        self.publish();
+        self.publish(thread);
         Decision::Queued
     }
 
     /// Puts `thread` at the back of `group`'s line without admitting it, to
     /// restore the order queued runs were sent in after a restart.
     pub(super) fn enqueue(&mut self, thread: ThreadId, group: String) {
-        if !self.waits_in(thread, &group) {
+        if !self.waits_in(thread, &group)
+            && !self.holders.contains_key(&thread)
+            && !self.provisional.contains_key(&thread)
+        {
             self.lines.entry(group).or_default().push_back(thread);
-            self.publish();
+            self.publish(thread);
         }
+    }
+
+    /// Confirms the provisional slot `thread` was granted once its run claim
+    /// has committed, and takes it out of the line.
+    pub(super) fn confirm(&mut self, thread: ThreadId) {
+        let Some(group) = self.provisional.remove(&thread) else {
+            return;
+        };
+        self.holders.insert(thread, group);
+        self.leave_line(thread);
+    }
+
+    /// Gives up a provisional slot without leaving the line, so the thread
+    /// keeps its FIFO place while it retries or waits for a wake.
+    pub(super) fn rollback(&mut self, thread: ThreadId) {
+        self.provisional.remove(&thread);
     }
 
     /// Frees the slot `thread` holds, if any, and takes it out of any line.
     pub(super) fn release(&mut self, thread: ThreadId) {
         self.holders.remove(&thread);
+        self.provisional.remove(&thread);
         self.leave_line(thread);
     }
 
@@ -102,12 +138,19 @@ impl Capacity {
         let mut startable = Vec::new();
         for group in self.lines.keys() {
             if let Some(front) = self.first_in(group)
+                && !self.provisional.contains_key(&front)
+                && !self.holders.contains_key(&front)
                 && self.has_room(group)
             {
                 startable.push(front);
             }
         }
         startable
+    }
+
+    /// Threads whose announced wait changed since this was last called.
+    pub(super) fn take_changed(&mut self) -> Vec<ThreadId> {
+        self.changed.drain().collect()
     }
 
     fn waits_in(&self, thread: ThreadId, group: &str) -> bool {
@@ -124,6 +167,7 @@ impl Capacity {
         let held = self
             .holders
             .values()
+            .chain(self.provisional.values())
             .filter(|holder| holder.as_str() == group)
             .count();
         let limit = self.limits.get(group).copied().unwrap_or(i64::MAX);
@@ -139,18 +183,27 @@ impl Capacity {
             !line.is_empty()
         });
         if left {
-            self.publish();
+            self.publish(thread);
         }
     }
 
-    fn publish(&self) {
+    fn publish(&mut self, thread: ThreadId) {
+        let waiting = self.waiting();
+        if *self.published.borrow() == waiting {
+            return;
+        }
+        self.published.send_replace(waiting);
+        self.changed.insert(thread);
+    }
+
+    fn waiting(&self) -> HashMap<ThreadId, String> {
         let mut waiting = HashMap::new();
         for (group, line) in &self.lines {
             for thread in line {
                 waiting.insert(*thread, group.clone());
             }
         }
-        self.published.send_replace(waiting);
+        waiting
     }
 }
 
@@ -170,17 +223,51 @@ impl Waits {
     }
 }
 
-/// A quota slot a thread holds for one turn. Dropping it frees the slot, so
-/// every way a turn ends gives it back.
+/// A quota slot a thread holds for one turn. A provisional slot is rolled back
+/// on drop; a confirmed one is released, so every way a turn ends gives the
+/// slot back without leaving its line entry behind.
 #[derive(Debug)]
 pub(super) struct QuotaSlot {
     thread: ThreadId,
     supervisor: mpsc::UnboundedSender<SupervisorMsg>,
+    confirmed: bool,
+}
+
+impl QuotaSlot {
+    /// Creates the guard for a slot the supervisor just admitted. The slot is
+    /// provisional until its run claim commits.
+    pub(super) const fn new(
+        thread: ThreadId,
+        supervisor: mpsc::UnboundedSender<SupervisorMsg>,
+    ) -> Self {
+        Self {
+            thread,
+            supervisor,
+            confirmed: false,
+        }
+    }
+
+    /// Confirms the provisional slot after the run claim commits.
+    pub(super) fn confirm(&mut self) -> Result<(), Error> {
+        self.supervisor
+            .send(SupervisorMsg::Confirm(self.thread))
+            .map_err(|error| {
+                tracing::debug!(%error, "confirming a quota slot");
+                supervisor_closed()
+            })?;
+        self.confirmed = true;
+        Ok(())
+    }
 }
 
 impl Drop for QuotaSlot {
     fn drop(&mut self) {
-        drop(self.supervisor.send(SupervisorMsg::Release(self.thread)));
+        let message = if self.confirmed {
+            SupervisorMsg::Release(self.thread)
+        } else {
+            SupervisorMsg::Rollback(self.thread)
+        };
+        drop(self.supervisor.send(message));
     }
 }
 
@@ -202,26 +289,22 @@ impl Workspace {
         if self.supervisor.send(admit).is_err() {
             return Err(supervisor_closed());
         }
-        let decision = decided.await.map_err(|error| {
+        decided.await.map_err(|error| {
             tracing::debug!(%error, "the thread supervisor stopped before deciding admission");
             supervisor_closed()
-        })?;
-        match decision {
-            Decision::Admitted => Ok(Some(QuotaSlot {
-                thread,
-                supervisor: self.supervisor.clone(),
-            })),
-            Decision::Queued => {
-                self.announce_wait(thread).await?;
-                Ok(None)
-            }
-            Decision::StillQueued => Ok(None),
-        }
+        })
     }
 
     /// Takes a thread that has nothing to run out of any line.
     pub(super) fn release_quota(&self, thread: ThreadId) {
         drop(self.supervisor.send(SupervisorMsg::Release(thread)));
+    }
+
+    /// Takes a thread out of its line before its next run can start. Called
+    /// after a commit stopped or removed the last runnable input, so a stop or
+    /// queue removal cannot leave a thread waiting for work it no longer has.
+    pub(crate) fn withdraw(&self, thread: ThreadId) {
+        drop(self.supervisor.send(SupervisorMsg::Withdraw(thread)));
     }
 
     /// Restores the lines after a restart: each thread with runnable queued
@@ -255,7 +338,7 @@ impl Workspace {
 
     /// Commits a change marker for `thread`, so subscribers project its new
     /// wait: the wait itself lives only in memory.
-    async fn announce_wait(&self, thread: ThreadId) -> Result<(), Error> {
+    pub(super) async fn announce_wait(&self, thread: ThreadId) -> Result<(), Error> {
         self.db
             .write(async move |tx| {
                 let thread_key = thread.stored();

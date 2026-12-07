@@ -136,7 +136,9 @@ impl References {
 struct OnDisk {
     /// Well-formed blob digests; SQLite decides which are unreferenced.
     digests: Vec<String>,
-    /// Everything swept unless [`References`] keeps it.
+    /// Old scratch directories, checked against references during the sweep.
+    scratch: Vec<ScratchDir>,
+    /// Everything else swept unless [`References`] keeps it.
     candidates: Candidates,
 }
 
@@ -148,7 +150,6 @@ struct Candidates {
     uploads: Vec<(String, PathBuf)>,
     /// Materialized attachment directories, by thread id.
     attachments: Vec<(String, PathBuf)>,
-    scratch: Vec<ScratchDir>,
 }
 
 impl OnDisk {
@@ -163,11 +164,11 @@ impl OnDisk {
         }
         Ok(Self {
             digests,
+            scratch: ScratchDir::list_stale(&dir.join("scratch"))?,
             candidates: Candidates {
                 orphans,
                 uploads: list_child_entries(&blobs.join("uploads"))?,
                 attachments: list_child_entries(&dir.join("attachments"))?,
-                scratch: ScratchDir::list_stale(&dir.join("scratch"))?,
             },
         })
     }
@@ -206,11 +207,6 @@ impl Candidates {
                 sweep(&path, "orphaned attachment directory");
             }
         }
-        for dir in self.scratch {
-            if !dir.is_used(&references.paths) {
-                sweep(&dir.path, "orphaned scratch directory");
-            }
-        }
     }
 }
 
@@ -227,7 +223,7 @@ pub(super) async fn reconcile_startup(
     blobs_root: &Path,
     db: &Database,
 ) -> Result<(), ReconcileError> {
-    collect(dir, blobs_root, db)
+    collect(dir, blobs_root, db, None)
         .await
         .map_err(ReconcileError::Read)
 }
@@ -254,7 +250,14 @@ impl Workspace {
             );
             return;
         }
-        if let Err(error) = collect(&self.dir, self.blobs.root(), &self.db).await {
+        if let Err(error) = collect(
+            &self.dir,
+            self.blobs.root(),
+            &self.db,
+            Some(&self.reservations),
+        )
+        .await
+        {
             tracing::warn!(error = %viz_rpc::Report(&error), "collecting workspace files");
         }
     }
@@ -262,11 +265,17 @@ impl Workspace {
 
 /// Reused digest paths need an intent to exclude a new publisher while the
 /// unlink runs. Unique paths are listed before taking their reference snapshot.
-async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
+async fn collect(
+    dir: &Path,
+    blobs: &Path,
+    db: &Database,
+    reservations: Option<&super::reservations::Reservations>,
+) -> Result<(), Error> {
     let scan_dir = dir.to_owned();
     let scan_blobs = blobs.to_owned();
     let OnDisk {
         digests,
+        scratch,
         candidates,
     } = tokio::task::spawn_blocking(move || OnDisk::scan(&scan_dir, &scan_blobs))
         .await
@@ -277,9 +286,33 @@ async fn collect(dir: &Path, blobs: &Path, db: &Database) -> Result<(), Error> {
         .await?;
     finish_collection(blobs, db, intents).await?;
     let references = db.read(async |db| References::read(db).await).await?;
-    tokio::task::spawn_blocking(move || candidates.sweep(&references))
-        .await
-        .map_err(Error::worker("orphan sweep"))
+    let mut scratch = scratch;
+    let mut held = Vec::new();
+    if let Some(reservations) = reservations {
+        let mut retained = Vec::with_capacity(scratch.len());
+        for dir in scratch {
+            match reservations.acquire(dir.path.clone()).await {
+                Ok(reservation) => {
+                    held.push(reservation);
+                    retained.push(dir);
+                }
+                Err(super::reservations::ReservationError::Busy(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        scratch = retained;
+    }
+    tokio::task::spawn_blocking(move || {
+        candidates.sweep(&references);
+        for dir in scratch {
+            if !dir.is_used(&references.paths) {
+                sweep(&dir.path, "orphaned scratch directory");
+            }
+        }
+        drop(held);
+    })
+    .await
+    .map_err(Error::worker("orphan sweep"))
 }
 
 async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> Result<(), Error> {
@@ -333,7 +366,12 @@ impl ScratchDir {
             .unwrap_or(UNIX_EPOCH);
         let mut stale = Vec::new();
         for (_, path) in list_child_entries(root)? {
-            if fs::metadata(&path)?.modified()? >= cutoff {
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if !metadata.file_type().is_dir() || metadata.modified()? >= cutoff {
                 continue;
             }
             let canonical = match fs::canonicalize(&path) {
@@ -362,7 +400,11 @@ fn list_child_entries(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     };
     let mut out = Vec::new();
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if let Ok(name) = entry.file_name().into_string() {
             out.push((name, entry.path()));
         }

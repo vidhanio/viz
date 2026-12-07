@@ -237,11 +237,6 @@ impl RegularFile {
 
     /// Reads a 1-based line window, bounding both skipped and returned bytes
     /// and stopping the scan at the end of the requested window or at EOF.
-    #[expect(
-        clippy::too_many_lines,
-        clippy::excessive_nesting,
-        reason = "line scanning tracks byte budget, UTF-8, and line count together"
-    )]
     pub(crate) fn read_line_window(
         self,
         window: LineWindowSpec,
@@ -279,44 +274,17 @@ impl RegularFile {
             });
         }
 
-        let mut out = Vec::new();
-        let mut line_count = 0;
-        let mut byte_capped = false;
-        let mut deferred_line = false;
-        while line_count < window.count.max(1) {
-            let remaining = max_bytes.saturating_sub(out.len());
-            if remaining == 0 {
-                deferred_line = !reader.fill_buf()?.is_empty();
-                break;
-            }
-            let before = out.len();
-            let read = read_line_bounded(&mut reader, &mut out, remaining.saturating_add(1))?;
-            if read == 0 {
-                break;
-            }
-            let utf8_tail = utf8_tail(&out[before..])?;
-            if read > remaining {
-                byte_capped = true;
-                if line_count == 0 {
-                    let complete = out.ends_with(b"\n");
-                    if !complete {
-                        let (_, complete) =
-                            scan_lines(&mut reader, 1, &mut scan_budget, utf8_tail)?;
-                        deferred_line = !complete;
-                    }
-                    out.truncate(max_bytes);
-                    line_count = 1;
-                } else {
-                    out.truncate(before);
-                    deferred_line = true;
-                }
-                break;
-            }
-            if !utf8_tail.is_empty() {
-                return Err(FileError::InvalidUtf8);
-            }
-            line_count += 1;
-        }
+        let CollectedLines {
+            bytes: out,
+            line_count,
+            byte_capped,
+            deferred: deferred_line,
+        } = collect_lines(
+            &mut reader,
+            window.count.max(1),
+            max_bytes,
+            &mut scan_budget,
+        )?;
         let has_more = deferred_line || !reader.fill_buf()?.is_empty();
         let total_lines = (!has_more).then_some(current_line.saturating_add(line_count));
         let text = decode_utf8_prefix(&out, byte_capped).ok_or(FileError::InvalidUtf8)?;
@@ -330,6 +298,67 @@ impl RegularFile {
             size,
         })
     }
+}
+
+/// Lines collected for a window, with the flags its caller reports.
+struct CollectedLines {
+    bytes: Vec<u8>,
+    line_count: u32,
+    byte_capped: bool,
+    deferred: bool,
+}
+
+/// Collects at most `limit` lines while bounding both the returned bytes and
+/// the bytes scanned to finish an over-long first line.
+fn collect_lines(
+    reader: &mut BufReader<File>,
+    limit: u32,
+    max_bytes: usize,
+    scan_budget: &mut u64,
+) -> Result<CollectedLines, FileError> {
+    let mut out = Vec::new();
+    let mut line_count = 0;
+    let mut byte_capped = false;
+    let mut deferred = false;
+    while line_count < limit {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            deferred = !reader.fill_buf()?.is_empty();
+            break;
+        }
+        let before = out.len();
+        let read = read_line_bounded(reader, &mut out, remaining.saturating_add(1))?;
+        if read == 0 {
+            break;
+        }
+        let tail = utf8_tail(&out[before..])?;
+        if read > remaining {
+            byte_capped = true;
+            if line_count == 0 {
+                let complete = out.ends_with(b"\n");
+                if !complete {
+                    let (_, complete) = scan_lines(reader, 1, scan_budget, tail)?;
+                    deferred = !complete;
+                }
+                out.truncate(max_bytes);
+                line_count = 1;
+            } else {
+                out.truncate(before);
+                deferred = true;
+            }
+            break;
+        }
+        if !tail.is_empty() {
+            return Err(FileError::InvalidUtf8);
+        }
+        line_count += 1;
+    }
+    Ok(CollectedLines {
+        bytes: out,
+        line_count,
+        byte_capped,
+        deferred,
+    })
 }
 
 /// Sniffs a MIME type from magic bytes first, falling back to `path`'s

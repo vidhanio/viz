@@ -30,6 +30,7 @@ use super::{
     OpenError, Workspace, blobs, canonical, delegations,
     git::{self, Placement},
     json, now, projects, receipts, requests,
+    reservations::Reservation,
     runs::{self, NewRun, Origin},
     supervisor::{ThreadMsg, supervisor_closed},
     transcript::{serialized_len, truncate_owned},
@@ -96,8 +97,9 @@ impl Workspace {
             within: *within,
         });
         if let Some(shared) = request.inherit_placement(placed) {
+            let reservation = self.reserve_placement(&shared).await?;
             return self
-                .launch_in(request, Some(&shared))
+                .launch_in(request, Some(&shared), reservation.as_ref())
                 .await
                 .map(|(launched, _)| launched);
         }
@@ -106,7 +108,7 @@ impl Workspace {
         // resolves an inherited (`None`) target from its settings.
         if request.args.placement.project.is_none() && request.args.placement.worktree.is_none() {
             return self
-                .launch_in(request, None)
+                .launch_in(request, None, None)
                 .await
                 .map(|(launched, _)| launched);
         }
@@ -162,10 +164,22 @@ impl Workspace {
                 let placement = workspace
                     .place(&project, Path::new(&source), target.as_ref(), &title)
                     .await?;
-                let result = workspace.launch_in(request, Some(&placement)).await;
-                if !matches!(result, Ok((_, true))) {
-                    git::discard(&workspace.worktrees, Path::new(&project), &placement).await;
-                }
+                let result = match workspace.reserve_placement(&placement).await {
+                    Ok(reservation) => {
+                        let result = workspace
+                            .launch_in(request, Some(&placement), reservation.as_ref())
+                            .await;
+                        if !matches!(result, Ok((_, true))) {
+                            git::discard(&workspace.worktrees, Path::new(&project), &placement)
+                                .await;
+                        }
+                        result
+                    }
+                    Err(error) => {
+                        git::discard(&workspace.worktrees, Path::new(&project), &placement).await;
+                        Err(error)
+                    }
+                };
                 result.map(|(launched, _)| launched)
             })
             .await
@@ -195,21 +209,30 @@ impl Workspace {
         self: &Arc<Self>,
         request: LaunchRequest,
         placement: Option<&Placement>,
+        _reservation: Option<&Reservation>,
     ) -> Result<(Launched, bool), Error> {
         let thread = request.args.child.unwrap_or_else(ThreadId::new);
-        let checkout = match (placement, &request.args.placement.project) {
-            (Some(placement), _) => placement.checkout.clone(),
-            (None, Some(project)) => Checkout {
-                cwd: project.clone(),
-                worktree: None,
-            },
-            (None, None) => Checkout {
-                cwd: self.scratch_dir(thread).await?,
-                worktree: None,
-            },
+        let (checkout, scratch) = match (placement, &request.args.placement.project) {
+            (Some(placement), _) => (placement.checkout.clone(), None),
+            (None, Some(project)) => (
+                Checkout {
+                    cwd: project.clone(),
+                    worktree: None,
+                },
+                None,
+            ),
+            (None, None) => {
+                let scratch = self.scratch_dir(thread).await?;
+                let checkout = Checkout {
+                    cwd: projects::path_text(&scratch.path)?.to_owned(),
+                    worktree: None,
+                };
+                (checkout, Some(scratch))
+            }
         };
         let ws = Arc::clone(self);
-        self.db
+        let written = self
+            .db
             .write(async move |tx| {
                 if let Some(submission) = &request.submission
                     && let Some(found) = submission.replay_delivery(tx, request.args.child).await?
@@ -232,7 +255,14 @@ impl Workspace {
                 });
                 Ok((launched, true))
             })
-            .await
+            .await;
+        if written.is_err()
+            && let Some(scratch) = &scratch
+            && scratch.created
+        {
+            discard_failed_scratch(scratch).await;
+        }
+        written
     }
 
     /// Queues an input, steering a running turn. Without a prompt, asks the
@@ -435,7 +465,11 @@ impl Workspace {
                 }
                 let delegations =
                     scope == StopScope::All && delegations::stop_delegations_of(tx, thread).await?;
+                let working = runs::is_working(tx, thread).await?;
                 tx.after(move || {
+                    if !working {
+                        ws.withdraw(thread);
+                    }
                     ws.wake(thread);
                     if delegations {
                         ws.delegations.notify_one();
@@ -555,18 +589,23 @@ impl Workspace {
         } else {
             None
         };
-        let binding = self.delete_record(thread, removal.as_deref()).await?;
+        let binding = self
+            .delete_record(
+                thread,
+                removal.as_ref().map(|removal| removal.path.as_str()),
+            )
+            .await?;
         self.housekeep(&binding, Housekeeping::Delete);
         if let Err(error) = tokio::fs::remove_dir_all(self.attachment_dir(thread)).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(%thread, error = &error as &dyn std::error::Error, "removing materialized thread attachments");
         }
-        if let Some(path) = removal
-            && let Err(error) = git::remove(&self.worktrees, &path, false).await
+        if let Some(removal) = removal
+            && let Err(error) = git::remove(&self.worktrees, &removal.path, false).await
         {
             tracing::warn!(
-                %path,
+                path = %removal.path,
                 error = &error as &dyn std::error::Error,
                 "removing a deleted thread's worktree"
             );
@@ -577,7 +616,7 @@ impl Workspace {
     /// Stops the harness and checks a managed worktree before its deletion
     /// commits. A removal that fails after the commit only leaves the
     /// directory behind; `.git` still lists it for an explicit retry.
-    async fn prepare_deletion(&self, thread: ThreadId) -> Result<String, Error> {
+    async fn prepare_deletion(&self, thread: ThreadId) -> Result<Removal, Error> {
         let path = self
             .db
             .read(async move |db| {
@@ -589,16 +628,23 @@ impl Workspace {
                     .ok_or_else(|| Error::invalid("the thread runs in no worktree"))
             })
             .await?;
+        let reservation = self.reservations.acquire(PathBuf::from(&path)).await?;
         if !git::managed(&self.worktrees, &path).await {
             return Err(PlacementRejection::Unmanaged(path).into());
         }
+        self.db
+            .read(async move |db| runs::require_idle(db, thread).await)
+            .await?;
         let unused = path.clone();
         self.db
             .read(async move |db| Self::require_unused(db, &unused, Some(thread)).await)
             .await?;
         self.close_thread(thread).await?;
         git::require_clean(&path).await?;
-        Ok(path)
+        Ok(Removal {
+            path,
+            _reservation: reservation,
+        })
     }
 
     async fn close_thread(&self, thread: ThreadId) -> Result<(), Error> {
@@ -632,6 +678,7 @@ impl Workspace {
                     .execute(&mut **tx)
                     .await?;
                 tx.after_views(move |views| {
+                    ws.withdraw(thread);
                     ws.post(thread, ThreadMsg::Close(reply));
                     views.remove(thread);
                     ws.settled(thread);
@@ -2246,11 +2293,52 @@ impl Workspace {
     /// the thread. A replayed delegated launch finds its thread's directory
     /// already there. A directory whose launch never commits is swept by
     /// reconciliation once it is older than the staging TTL.
-    async fn scratch_dir(&self, thread: ThreadId) -> Result<String, Error> {
+    async fn scratch_dir(&self, thread: ThreadId) -> Result<ScratchDir, Error> {
         let path = self.scratch.join(thread.to_string());
-        tokio::fs::create_dir_all(&path).await?;
-        Ok(projects::path_text(&path)?.to_owned())
+        let reservation = self.reservations.acquire(path.clone()).await?;
+        let created = match tokio::fs::create_dir(&path).await {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !created && !tokio::fs::symlink_metadata(&path).await?.is_dir() {
+            return Err(Error::invalid(format!(
+                "{} is not a directory",
+                path.display()
+            )));
+        }
+        Ok(ScratchDir {
+            path,
+            created,
+            _reservation: reservation,
+        })
     }
+}
+
+/// A projectless thread's directory and the launch that created it, kept
+/// reserved until the thread row commits.
+struct ScratchDir {
+    path: PathBuf,
+    created: bool,
+    _reservation: Reservation,
+}
+
+async fn discard_failed_scratch(scratch: &ScratchDir) {
+    if let Err(error) = tokio::fs::remove_dir_all(&scratch.path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %scratch.path.display(),
+            error = &error as &dyn std::error::Error,
+            "removing a scratch directory whose launch failed"
+        );
+    }
+}
+
+/// A managed worktree kept reserved from the idle check through its removal.
+struct Removal {
+    path: String,
+    _reservation: Reservation,
 }
 
 /// The branch prefix of generated names.

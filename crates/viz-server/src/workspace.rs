@@ -23,6 +23,7 @@ pub(crate) mod projects;
 mod receipts;
 mod reconcile;
 pub(crate) mod requests;
+pub(crate) mod reservations;
 pub(crate) mod runs;
 mod runtime;
 mod sessions;
@@ -98,6 +99,8 @@ pub(crate) struct Workspace {
     catalogue: harnesses::Catalogue,
     /// Which quota group each waiting thread waits in.
     waits: capacity::Waits,
+    /// Paths transiently held across filesystem work.
+    pub(crate) reservations: reservations::Reservations,
     checks: tokio::sync::mpsc::UnboundedSender<String>,
     /// Woken when a task needs the task supervisor: stopped, or owed to a
     /// thread.
@@ -197,7 +200,8 @@ impl Workspace {
             .await
             .unwrap_or_else(|_| config.cwd.clone());
         let path = state.database().to_owned();
-        let catalogue = harnesses::Catalogue::new();
+        let (catalogue, catalogue_owner) = harnesses::Catalogue::new();
+        let (reservations, reservation_inbox) = reservations::Reservations::new();
         let (capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
         let journal = Arc::new(journal::Journal::new(
             config.environment.clone(),
@@ -244,6 +248,7 @@ impl Workspace {
             supervisor,
             catalogue,
             waits,
+            reservations,
             checks,
             delegations: Arc::new(Notify::new()),
             agent: sessions::AgentContext::new(&config.environment, &config.socket),
@@ -252,9 +257,10 @@ impl Workspace {
             harness_processes: Arc::default(),
         });
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, capacity);
-        let catalogue = Arc::clone(&workspace).catalogue(check_inbox);
+        let catalogue = Arc::clone(&workspace).catalogue(catalogue_owner, check_inbox);
+        let reservations = Arc::clone(&workspace).keep_reservations(reservation_inbox);
         let supervisor = async move {
-            tokio::join!(supervisor, catalogue);
+            tokio::join!(supervisor, catalogue, reservations);
         };
         Ok((workspace, supervisor))
     }
