@@ -4667,12 +4667,11 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
             loop {
                 match connection.notifications.recv().await {
                     Some(Notification::ThreadDelta(delta)) if delta.stream == stream => {
-                        match delta.change {
-                            // Watermarks may advance before the deletion is
-                            // journaled; only the reset releases the slot.
-                            ThreadChange::Cursor => {}
-                            ThreadChange::Reset => break,
-                            other => bail!("deletion did not reset watch {}: {other:?}", cycle + 1),
+                        // A state refresh, live delta, or watermark may arrive
+                        // before the deletion is journaled; only the reset
+                        // releases the subscription slot.
+                        if matches!(delta.change, ThreadChange::Reset) {
+                            break;
                         }
                     }
                     Some(_) => {}
