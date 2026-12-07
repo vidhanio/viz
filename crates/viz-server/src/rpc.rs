@@ -10,15 +10,16 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use viz_protocol::{
     AnswerChild, AnswerRequest, Base64Bytes, BlobContent, BranchList, BrowseFolders, CancelChild,
-    ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread, DeleteDraft,
-    DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot, HarnessList,
-    HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches, ListChildren,
-    ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListProjects, ListRequests,
-    ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob, ReadChild,
-    ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadRequestBody,
-    ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup, SaveDraft,
-    SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult, TriageThread,
-    Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace, limits,
+    CancelDelivery, ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread,
+    DeleteDraft, DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot,
+    HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches,
+    ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListProjects,
+    ListRequests, ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob,
+    ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff,
+    ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup,
+    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
+    TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace,
+    limits,
 };
 
 use crate::{
@@ -530,6 +531,14 @@ pub(crate) fn route(method: &str) -> Option<Route> {
             Box::pin(async move {
                 let input = ctx.params::<StopThread>(raw)?;
                 encode_response::<StopThread>(server.workspace.stop(input).await?)
+            })
+        })),
+        CancelDelivery::NAME => Some(Route::Service(|server, ctx, raw| {
+            Box::pin(async move {
+                let input = ctx.params::<CancelDelivery>(raw)?;
+                encode_response::<CancelDelivery>(
+                    server.workspace.cancel_delivery(ctx, input).await?,
+                )
             })
         })),
         RetrySetup::NAME => Some(Route::Service(|server, ctx, raw| {

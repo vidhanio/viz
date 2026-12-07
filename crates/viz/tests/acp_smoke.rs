@@ -618,13 +618,24 @@ async fn keyed_submissions_replay_across_daemon_restart() -> Result<()> {
         ensure!(replayed == launched, "two launches committed under one key");
         let thread = launched.thread;
         let run = launched.run.context("launch did not create a run")?;
-        ensure!(wait_answer(&client, thread, run).await? == "echo: first prompt");
+        let answer = wait_answer(&client, thread, run).await?;
+        ensure!(answer == "echo: first prompt", "{answer:?}");
 
         let input = SendInput {
             thread,
             prompt: Some(Prompt::new("second prompt")),
-            request_id: Some(key),
+            request_id: Some(IdempotencyKey::generate()),
         };
+        ensure!(
+            client
+                .request(&SendInput {
+                    request_id: Some(key),
+                    ..input.clone()
+                })
+                .await
+                .is_err(),
+            "a launch's key was accepted for a send"
+        );
         let sent = client.request(&input).await?;
         ensure!(
             client.request(&input).await? == sent,
@@ -2089,6 +2100,138 @@ async fn sending_twice_while_busy_merges_into_one_steering_prompt() -> Result<()
     result.context("merged steering test timed out")?
 }
 
+/// Each keyed send merged into one queued prompt keeps its own key: a
+/// retry of the second after a lost reply replays it instead of appending
+/// it again, and its key is refused for a different input.
+#[tokio::test]
+async fn a_merged_send_replays_under_its_own_key() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        send(&client, thread, &format!("hold {}", release.display())).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let keyed = |text: &str| SendInput {
+            thread,
+            prompt: Some(Prompt::new(text)),
+            request_id: Some(IdempotencyKey::generate()),
+        };
+        let first = client.request(&keyed("first")).await?.run;
+        let second_input = keyed("second");
+        let second = client.request(&second_input).await?.run;
+        ensure!(first == second, "the second send did not merge");
+        ensure!(
+            client.request(&second_input).await?.run == second,
+            "the retried send was not replayed"
+        );
+        let reused = SendInput {
+            prompt: Some(Prompt::new("different")),
+            ..second_input
+        };
+        ensure!(
+            client.request(&reused).await.is_err(),
+            "a key was accepted for a different input"
+        );
+
+        fs::write(&release, "")?;
+        let answer = wait_answer(&client, thread, first).await?;
+        ensure!(
+            answer == "echo: first\n\nsecond",
+            "the retry changed the merged prompt: {answer:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("merged send replay test timed out")?
+}
+
+/// A delegating parent that lost a delivery's reply cancels its key on the
+/// child's environment: a delivery that has not arrived is fenced and
+/// refused whenever it does, and one accepted first is returned, with the
+/// run it queued stopped.
+#[tokio::test]
+async fn a_cancelled_delivery_is_never_accepted() -> Result<()> {
+    use viz_client::protocol::{CancelDelivery, DeliveryCancelled};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let delivery = |child, text: &str, key: &IdempotencyKey| LaunchThread {
+            child: Some(child),
+            parent: Some(parent),
+            prompt: Some(Prompt::new(text)),
+            request_id: Some(key.clone()),
+            ..LaunchThread::default()
+        };
+
+        let child = ThreadId::new();
+        let key = IdempotencyKey::generate();
+        let cancel = CancelDelivery {
+            thread: child,
+            request_id: key.clone(),
+        };
+        ensure!(client.request(&cancel).await? == DeliveryCancelled::Fenced);
+        ensure!(
+            client
+                .request(&delivery(child, "late", &key))
+                .await
+                .is_err(),
+            "a fenced delivery was accepted"
+        );
+        ensure!(client.request(&cancel).await? == DeliveryCancelled::Fenced);
+
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let child = ThreadId::new();
+        let key = IdempotencyKey::generate();
+        let launched = client
+            .request(&delivery(
+                child,
+                &format!("hold {}", release.display()),
+                &key,
+            ))
+            .await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let cancel = CancelDelivery {
+            thread: child,
+            request_id: key,
+        };
+        ensure!(client.request(&cancel).await? == DeliveryCancelled::Accepted { launched });
+        fs::write(&release, "")?;
+        let run = launched.run.context("the delivery queued no run")?;
+        let outcome = client
+            .request(&WaitThread {
+                thread: child,
+                run: Some(run),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        ensure!(
+            outcome.run.map(|run| run.state) == Some(RunState::Cancelled),
+            "the accepted delivery's run was not stopped"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("delivery fence test timed out")?
+}
+
 async fn wait_pending_state(
     client: &mut TestClient,
     thread: ThreadId,
@@ -3158,7 +3301,7 @@ async fn a_merge_that_would_hide_a_reference_is_refused() -> Result<()> {
         let thread = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
-        let held = send(&client, thread, &format!("hold {}", release.display())).await?;
+        send(&client, thread, &format!("hold {}", release.display())).await?;
         while !started.exists() {
             time::sleep(Duration::from_millis(10)).await;
         }

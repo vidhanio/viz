@@ -1,7 +1,11 @@
 //! Delivers runs to child threads and caches their outcomes on the origin.
 //!
 //! Each delivery has an idempotency key. The child identity exists before
-//! dispatch, and the origin follows the acknowledged run after reconnect.
+//! dispatch, and the origin follows the acknowledged run after reconnect. A
+//! stopped task whose delivery may have arrived cancels that key on the
+//! child's environment, which either fences it, so it is never accepted, or
+//! returns the delivery accepted first; the stop then addresses exactly the
+//! run that delivery queued.
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -12,10 +16,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, ChildThread, DelegateThread,
-    IdempotencyKey, LaunchThread, Launched, ListRequests, Prompt, PromptAttachment, RequestState,
-    RunId, RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, Stopped, ThreadId,
-    WaitResult, WaitThread,
+    AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
+    DelegateThread, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched, ListRequests,
+    Prompt, PromptAttachment, RequestState, RunId, RunRequest, RunState, RunStatus, SendInput,
+    StopScope, StopThread, ThreadId, WaitResult, WaitThread,
 };
 
 use crate::{
@@ -304,13 +308,9 @@ impl Delegations {
     }
 
     /// Takes the task's next step, returning whether it is done.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the delegation state machine advances one durable phase in a single readable sequence"
-    )]
     async fn step(&self, id: RunId) -> Result<bool, Error> {
         // Subscribed before the read, so a cancel after it still interrupts
-        // the wait below.
+        // the wait in `follow`.
         let mut cancelled = self.cancelled.subscribe();
         let Some(task) = self.workspace.delegation(id).await? else {
             return Ok(true);
@@ -319,87 +319,106 @@ impl Delegations {
             return Ok(true);
         }
         if task.environment != self.peers.local && self.peers.get(&task.environment).is_none() {
-            if task.stop
-                && (task.dispatch == Dispatch::PossiblyReceived
-                    || task.status == RunStatus::Running)
-            {
-                return Err(Error::unavailable(format!(
-                    "cannot confirm cancellation: environment {} is no longer configured",
-                    task.environment
-                )));
-            }
-            let outcome = if task.stop {
-                Outcome::of(RunStatus::Cancelled)
-            } else {
-                Outcome::failed(format!(
-                    "environment {} is no longer configured",
-                    task.environment
-                ))
-            };
-            self.settle(id, outcome).await?;
-            return Ok(false);
+            self.abandon(&task).await?;
+        } else if task.status == RunStatus::Queued {
+            self.dispatch(&task).await?;
+        } else {
+            self.follow(&task, &mut cancelled).await?;
         }
-        if task.status == RunStatus::Queued {
-            if task.stop {
-                if task.dispatch == Dispatch::PossiblyReceived
-                    && let Some(stopped) = self.stop_child(&task).await?
-                {
-                    self.workspace
-                        .delegation_started(
-                            id,
-                            Launched {
-                                thread: task.child,
-                                run: stopped.run,
-                            },
-                        )
-                        .await?;
-                } else {
-                    self.settle(id, Outcome::of(RunStatus::Cancelled)).await?;
-                }
-                return Ok(false);
-            }
-            match self.launch(&task).await {
-                Ok(Some(child)) => self.workspace.delegation_started(id, child).await?,
-                Ok(None) => {}
-                Err(error) if error.rejected() => {
-                    self.settle(id, Outcome::failed(viz_rpc::report(&error)))
-                        .await?;
-                }
-                Err(error) => return Err(error),
-            }
-            return Ok(false);
+        Ok(false)
+    }
+
+    /// Settles a task whose environment is no longer configured.
+    async fn abandon(&self, task: &DelegatedRun) -> Result<(), Error> {
+        if task.stop
+            && (task.dispatch == Dispatch::PossiblyReceived || task.status == RunStatus::Running)
+        {
+            return Err(Error::unavailable(format!(
+                "cannot confirm cancellation: environment {} is no longer configured",
+                task.environment
+            )));
         }
-        let child = task.child;
-        // A stop is re-sent on every step until the child is seen to end, so
-        // it survives a partition and a restart.
+        let outcome = if task.stop {
+            Outcome::of(RunStatus::Cancelled)
+        } else {
+            Outcome::failed(format!(
+                "environment {} is no longer configured",
+                task.environment
+            ))
+        };
+        self.settle(task.id, outcome).await
+    }
+
+    /// Delivers a task not yet acknowledged, or, once it is stopped, decides
+    /// its delivery: one never sent is cancelled here, and one that may have
+    /// arrived is fenced on its environment, or followed as the delivery
+    /// accepted there first.
+    async fn dispatch(&self, task: &DelegatedRun) -> Result<(), Error> {
         if task.stop {
-            self.stop_child(&task).await?;
+            return match task.dispatch {
+                Dispatch::Unsent => {
+                    self.settle(task.id, Outcome::of(RunStatus::Cancelled))
+                        .await
+                }
+                Dispatch::PossiblyReceived => match self.cancel_delivery(task).await? {
+                    DeliveryCancelled::Fenced => {
+                        self.settle(task.id, Outcome::of(RunStatus::Cancelled))
+                            .await
+                    }
+                    DeliveryCancelled::Accepted { launched } => {
+                        self.workspace.delegation_started(task.id, launched).await
+                    }
+                },
+            };
+        }
+        match self.launch(task).await {
+            Ok(Some(child)) => self.workspace.delegation_started(task.id, child).await,
+            Ok(None) => Ok(()),
+            Err(error) if error.rejected() => {
+                self.settle(task.id, Outcome::failed(viz_rpc::report(&error)))
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Follows a delivered task's child until it is idle, or, once the task
+    /// is stopped, until the run its delivery queued ends.
+    async fn follow(
+        &self,
+        task: &DelegatedRun,
+        cancelled: &mut watch::Receiver<()>,
+    ) -> Result<(), Error> {
+        // A stop is re-sent on every step until the run is seen to end, so it
+        // survives a partition and a restart.
+        if task.stop {
+            self.stop_child(task).await?;
         }
         // A task is its child's work, not one run: input sent to a busy child
         // steers its turn and carries the work on in a run of its own.
+        let run = task.run.filter(|_| task.stop);
         let waited = tokio::select! {
-            waited = self.wait(&task.environment, child) => waited,
-            _ = cancelled.changed(), if !task.stop => return Ok(false),
+            waited = self.wait(&task.environment, task.child, run) => waited,
+            _ = cancelled.changed(), if !task.stop => return Ok(()),
         };
         match waited {
-            Ok(waited) if waited.timed_out => {}
+            Ok(waited) if waited.timed_out => Ok(()),
             Ok(waited) => {
                 let outcome = Outcome::from_run(task.stop, waited.run.map(|run| run.state));
-                self.settle(id, outcome).await?;
+                self.settle(task.id, outcome).await
             }
             Err(error) if error.rejected() => {
                 self.settle(
-                    id,
+                    task.id,
                     Outcome::failed(format!(
                         "its child thread is gone: {}",
                         viz_rpc::report(&error)
                     )),
                 )
-                .await?;
+                .await
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         }
-        Ok(false)
     }
 
     async fn settle(&self, id: RunId, outcome: Outcome) -> Result<(), Error> {
@@ -486,14 +505,20 @@ impl Delegations {
         }
     }
 
-    /// Waits for the child to go idle; the result is its latest run.
-    async fn wait(&self, environment: &str, thread: ThreadId) -> Result<WaitResult, Error> {
+    /// Waits for `run` to end, or without one for the child to go idle; the
+    /// result is that run, or the child's latest.
+    async fn wait(
+        &self,
+        environment: &str,
+        thread: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<WaitResult, Error> {
         if environment == self.peers.local {
-            self.workspace.wait_run(thread, None, WAIT).await
+            self.workspace.wait_run(thread, run, WAIT).await
         } else {
             let wait = WaitThread {
                 thread,
-                run: None,
+                run,
                 timeout_ms: Some(u64::try_from(WAIT.as_millis()).unwrap_or(u64::MAX)),
             };
             self.peers.call(environment, &wait, WAIT).await
@@ -588,12 +613,16 @@ impl Delegations {
         }
     }
 
-    /// Tells a cancelled task's child to stop its turn and any pending work.
-    /// Returns `None` if the child does not exist on the target environment.
-    async fn stop_child(&self, task: &DelegatedRun) -> Result<Option<Stopped>, Error> {
+    /// Tells a cancelled task's child to stop the run its delivery queued,
+    /// leaving work delivered by others alone. A child or run that is gone
+    /// has nothing left to stop; the wait that follows reports it.
+    async fn stop_child(&self, task: &DelegatedRun) -> Result<(), Error> {
+        let scope = task
+            .run
+            .map_or(StopScope::All, |run| StopScope::Run { run });
         let stop = StopThread {
             thread: task.child,
-            scope: StopScope::All,
+            scope,
         };
         let result = if task.environment == self.peers.local {
             self.workspace.stop(stop).await
@@ -603,10 +632,28 @@ impl Delegations {
                 .await
         };
         match result {
-            // The child is gone or was never created.
-            Err(error) if error.rejected() => Ok(None),
-            Ok(stopped) => Ok(Some(stopped)),
+            Err(error) if error.rejected() => Ok(()),
             Err(error) => Err(error),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Decides a delivery that may have reached the task's environment: it is
+    /// fenced there unless it was accepted first. Repeating it after a lost
+    /// reply repeats the same decision.
+    async fn cancel_delivery(&self, task: &DelegatedRun) -> Result<DeliveryCancelled, Error> {
+        let cancel = CancelDelivery {
+            thread: task.child,
+            request_id: delivery_key(task)?,
+        };
+        if task.environment == self.peers.local {
+            self.workspace
+                .cancel_delivery(&CallCtx::operator(Principal::Local), cancel)
+                .await
+        } else {
+            self.peers
+                .call(&task.environment, &cancel, Duration::ZERO)
+                .await
         }
     }
 }

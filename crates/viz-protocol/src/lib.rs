@@ -33,10 +33,11 @@ pub use catalog::{
     ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
 };
 pub use connections::{
-    AnswerChild, CancelChild, ChildQuestion, ChildThread, ChildThreads, DelegateThread,
-    Environment, EnvironmentList, EnvironmentStatus, ListChildren, ListEnvironments, Notification,
-    ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind, RunState, RunStatus,
-    ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch, WorkspaceChange,
+    AnswerChild, CancelChild, CancelDelivery, ChildQuestion, ChildThread, ChildThreads,
+    DelegateThread, DeliveryCancelled, Environment, EnvironmentList, EnvironmentStatus,
+    ListChildren, ListEnvironments, Notification, ReadChild, ReadChildQuestion, ReadThreadState,
+    Run, RunKind, RunState, RunStatus, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch,
+    WorkspaceChange,
 };
 pub use drafts::{
     DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSummary, DraftTarget, DraftWritten, ReadDraft,
@@ -227,6 +228,7 @@ macro_rules! with_methods {
             workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
             workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
             workspace $crate::StopThread => "thread.stop", Stopped, OP_PEER;
+            workspace $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER;
             workspace $crate::RetrySetup => "thread.retrySetup", Empty, OP;
             workspace $crate::DeleteThread => "thread.delete", Empty, OP;
             workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;

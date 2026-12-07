@@ -18,15 +18,17 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
-    Attention, ConfigOption, HarnessRequestId, LaunchThread, Launched, Lifecycle, OptionChange,
-    OptionRole, OptionValue, Patch, Prompt, RequestBody, RequestBodyView, RunId, RunRequest,
-    RunStatus, SendInput, Sent, Shelf, Standing, StopScope, StopThread, Stopped, ThreadId,
-    ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated, ThreadWorktree, TriageAction,
-    TriageThread, Triaged, UpdateThread, Withdrawal, limits,
+    Attention, CancelDelivery, ConfigOption, DeliveryCancelled, HarnessRequestId, LaunchThread,
+    Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBody,
+    RequestBodyView, RunId, RunRequest, RunStatus, SendInput, Sent, Shelf, Standing, StopScope,
+    StopThread, Stopped, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
+    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
 
 use super::{
-    OpenError, RequestKey, Workspace, blobs, canonical, delegations, drafts,
+    OpenError, Workspace, blobs, canonical, delegations,
+    deliveries::{self, Cancellation, Delivery, Operation, RequestKey},
+    drafts,
     git::{self, Placement},
     json, now, projects, requests,
     reservations::Reservation,
@@ -67,14 +69,14 @@ impl Workspace {
                 "a preallocated child requires a parent and request id",
             ));
         }
-        let request_key = match self.accept_launch(&ctx, &mut args).await? {
+        let delivery = match self.accept_launch(&ctx, &mut args).await? {
             Accepted::Replayed(launched) => return Ok(launched),
-            Accepted::New(request_key) => request_key,
+            Accepted::New(delivery) => delivery,
         };
         let request = LaunchRequest {
             ctx,
             args,
-            request_key,
+            delivery,
         };
         let workspace = Arc::clone(self);
         self.jobs
@@ -136,10 +138,10 @@ impl Workspace {
         self.launch_in(request, thread, site).await
     }
 
-    /// Resolves the launch's idempotency key and returns an earlier launch for
-    /// it if one already committed. Runs before resolving mutable placement
-    /// defaults or preparing a checkout; the accepting transaction checks
-    /// again for racing launches.
+    /// Keys the launch by its request ID and returns what an earlier launch
+    /// under that key produced, if one was accepted. Runs before resolving
+    /// mutable placement defaults or preparing a checkout; the accepting
+    /// transaction checks again for racing launches.
     async fn accept_launch(
         &self,
         ctx: &CallCtx,
@@ -148,16 +150,15 @@ impl Workspace {
         let Some(id) = args.request_id.take() else {
             return Ok(Accepted::New(None));
         };
-        let key = RequestKey::from_ctx(ctx, id);
-        let has_prompt = args.prompt.is_some();
-        let (key, replay) = self
+        let delivery = Delivery::new(RequestKey::from_ctx(ctx, id), Operation::Launch, args)?;
+        let (delivery, replay) = self
             .db
             .read(async move |db| {
-                let replay = find_launched(db, &key, has_prompt).await?;
-                Ok((key, replay))
+                let replay = delivery.accepted(db).await?;
+                Ok((delivery, replay))
             })
             .await?;
-        Ok(replay.map_or_else(|| Accepted::New(Some(key)), Accepted::Replayed))
+        Ok(replay.map_or_else(|| Accepted::New(Some(delivery)), Accepted::Replayed))
     }
 
     /// Records a launched thread at `site`, or returns the thread an earlier
@@ -174,14 +175,16 @@ impl Workspace {
         let written = self
             .db
             .write(async move |tx| {
-                if let Some(key) = &request.request_key
-                    && let Some(found) =
-                        find_launched(tx, key, request.args.prompt.is_some()).await?
+                if let Some(delivery) = &request.delivery
+                    && let Some(found) = delivery.accepted(tx).await?
                 {
                     return Ok(Recorded::Replayed(found));
                 }
                 request.create_thread(tx, &ws, thread, &checkout).await?;
                 let run = request.queue_prompt(tx, thread).await?;
+                if let Some(delivery) = &request.delivery {
+                    delivery.accept(tx, Launched { thread, run }).await?;
+                }
                 tx.after(move || {
                     ws.relist(thread);
                     if run.is_none() {
@@ -225,23 +228,28 @@ impl Workspace {
         mut args: SendInput,
     ) -> Result<Sent, Error> {
         let thread = args.thread;
-        let request_key = args
+        let delivery = args
             .request_id
             .take()
-            .map(|id| RequestKey::from_ctx(ctx, id));
+            .map(|id| Delivery::new(RequestKey::from_ctx(ctx, id), Operation::Send, &args))
+            .transpose()?;
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                if let Some(key) = &request_key
-                    && let Some(run) = runs::find_by_request(tx, thread, key).await?
+                if let Some(delivery) = &delivery
+                    && let Some(accepted) = delivery.accepted(tx).await?
                 {
+                    // The digest covers the operation and thread, so this
+                    // is a send to this thread, which always queues a run.
+                    let run = accepted
+                        .run
+                        .ok_or_else(|| Error::corrupt("an accepted send recorded no run"))?;
                     return Ok(Sent { run });
                 }
                 let steer = runs::active_run_from(tx, thread).await?;
                 let run = if let Some(prompt) = &args.prompt {
                     blobs::validate_prompt(tx, prompt).await?;
-                    runs::enqueue_user_input(tx, thread, prompt, steer, request_key.as_ref())
-                        .await?
+                    runs::enqueue_user_input(tx, thread, prompt, steer).await?
                 } else {
                     let resume = Prompt::new(runs::RESUME_PROMPT);
                     runs::enqueue(
@@ -251,11 +259,21 @@ impl Workspace {
                             prompt: &resume,
                             origin: Origin::Resume,
                             steers: steer,
-                            request: request_key.as_ref(),
                         },
                     )
                     .await?
                 };
+                if let Some(delivery) = &delivery {
+                    delivery
+                        .accept(
+                            tx,
+                            Launched {
+                                thread,
+                                run: Some(run),
+                            },
+                        )
+                        .await?;
+                }
                 if let Some(active) = steer {
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
                 }
@@ -328,6 +346,41 @@ impl Workspace {
                 Ok(stopped)
             })
             .await
+    }
+
+    /// Decides the caller's keyed delivery to `args.thread` as cancelled,
+    /// unless one was accepted first; then stops the run it queued. The
+    /// decision commits on the writer that accepts launches and sends, so a
+    /// delivery still on its way is refused once this returns
+    /// [`DeliveryCancelled::Fenced`]. Repeating it repeats the same decision.
+    pub(crate) async fn cancel_delivery(
+        self: &Arc<Self>,
+        ctx: &CallCtx,
+        args: CancelDelivery,
+    ) -> Result<DeliveryCancelled, Error> {
+        let CancelDelivery { thread, request_id } = args;
+        let key = RequestKey::from_ctx(ctx, request_id);
+        let decided = self
+            .db
+            .write(async move |tx| deliveries::cancel(tx, &key, thread).await)
+            .await?;
+        let launched = match decided {
+            Cancellation::Fenced => return Ok(DeliveryCancelled::Fenced),
+            Cancellation::Accepted(launched) => launched,
+        };
+        if let Some(run) = launched.run {
+            let stop = StopThread {
+                thread: launched.thread,
+                scope: StopScope::Run { run },
+            };
+            match self.stop(stop).await {
+                // The run or its thread is gone, so nothing is left to stop.
+                Err(error) if error.rejected() => {}
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            }
+        }
+        Ok(DeliveryCancelled::Accepted { launched })
     }
 
     /// Asks the supervisor to open the session again. The surfaced failure
@@ -531,41 +584,6 @@ async fn thread_closed(closed: oneshot::Receiver<()>) -> Result<(), Error> {
     })
 }
 
-/// Looks up an earlier launch committed under `request`.
-async fn find_launched(
-    db: &mut SqliteConnection,
-    request: &RequestKey,
-    has_prompt: bool,
-) -> Result<Option<Launched>, Error> {
-    let namespace = request.namespace();
-    let request_id = request.id();
-    let Some(thread_bytes): Option<Vec<u8>> = sqlx::query_scalar!(
-        "SELECT id FROM threads WHERE request_namespace = ?1 AND request_id = ?2",
-        namespace,
-        request_id,
-    )
-    .fetch_optional(&mut *db)
-    .await?
-    else {
-        return Ok(None);
-    };
-    let thread = ThreadId::from_stored(&thread_bytes)?;
-    let run = if has_prompt {
-        sqlx::query_scalar!(
-            "SELECT id FROM runs WHERE thread = ?1 ORDER BY id ASC LIMIT 1",
-            thread_bytes,
-        )
-        .fetch_optional(&mut *db)
-        .await?
-        .as_deref()
-        .map(RunId::from_stored)
-        .transpose()?
-    } else {
-        None
-    };
-    Ok(Some(Launched { thread, run }))
-}
-
 /// What a launch's transaction recorded.
 enum Recorded {
     /// This launch's thread.
@@ -597,15 +615,15 @@ impl LaunchSite {
 /// Whether a launch is new or an earlier delivery's replay.
 enum Accepted {
     Replayed(Launched),
-    /// A launch to record, with its idempotency key when the caller sent one.
-    New(Option<RequestKey>),
+    /// A launch to record, keyed when the caller sent a request ID.
+    New(Option<Delivery>),
 }
 
 /// A launch on its way to the transaction that records it.
 struct LaunchRequest {
     ctx: CallCtx,
     args: LaunchThread,
-    request_key: Option<RequestKey>,
+    delivery: Option<Delivery>,
 }
 
 impl LaunchRequest {
@@ -665,7 +683,6 @@ impl LaunchRequest {
                 parent_environment: self.ctx.delegator(),
                 title: args.title.as_deref(),
                 session,
-                request: self.request_key.as_ref(),
             },
         )
         .await?;
@@ -1182,7 +1199,6 @@ pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) parent_environment: Option<&'a str>,
     pub(in crate::workspace) title: Option<&'a str>,
     pub(in crate::workspace) session: SavedSession,
-    pub(in crate::workspace) request: Option<&'a RequestKey>,
 }
 
 pub(in crate::workspace) async fn create_thread_record(
@@ -1201,12 +1217,10 @@ pub(in crate::workspace) async fn create_thread_record(
     let parent_environment_value = new.parent_environment;
     let session_json_2 = json(&new.session)?;
     let now_value_2 = now();
-    let request_namespace = new.request.map(RequestKey::namespace);
-    let request_id = new.request.map(RequestKey::id);
     sqlx::query!(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
-            parent_environment, session, updated_at, request_namespace, request_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            parent_environment, session, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         id_key_3,
         title_value_3,
         has_title,
@@ -1218,8 +1232,6 @@ pub(in crate::workspace) async fn create_thread_record(
         parent_environment_value,
         session_json_2,
         now_value_2,
-        request_namespace,
-        request_id,
     )
     .execute(db)
     .await?;

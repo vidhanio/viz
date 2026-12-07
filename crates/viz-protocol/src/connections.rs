@@ -236,6 +236,27 @@ impl ChildThread {
     }
 }
 
+/// `delivery.cancel`: cancel this caller's keyed launch or send to `thread`.
+///
+/// Decided on the server that owns the thread; a delegating parent that lost
+/// the delivery's reply calls it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelDelivery {
+    pub thread: ThreadId,
+    pub request_id: crate::IdempotencyKey,
+}
+
+/// How [`CancelDelivery`] was decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DeliveryCancelled {
+    /// Nothing was accepted under the key, and nothing ever will be.
+    Fenced,
+    /// The delivery was accepted first; the run it queued was told to stop.
+    Accepted { launched: crate::Launched },
+}
+
 /// `thread.cancelChild`: stop a delegated child and its descendants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

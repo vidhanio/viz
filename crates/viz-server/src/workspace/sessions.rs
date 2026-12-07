@@ -794,7 +794,6 @@ impl Workspace {
                             session_id: Some(input.session.clone()),
                             ..SavedSession::default()
                         },
-                        request: None,
                     },
                 )
                 .await?;
