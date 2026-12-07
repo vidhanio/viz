@@ -90,15 +90,6 @@ pub(super) async fn summary(
     row.map(DraftRow::into_summary).transpose()
 }
 
-/// Takes the next workspace-wide draft revision.
-async fn next_revision(db: &mut SqliteConnection) -> Result<i64, Error> {
-    Ok(
-        sqlx::query_scalar!("UPDATE draft_revisions SET last = last + 1 RETURNING last")
-            .fetch_one(db)
-            .await?,
-    )
-}
-
 /// The revision `draft` is saved at, if it exists.
 async fn revision(db: &mut SqliteConnection, draft: DraftId) -> Result<Option<u64>, Error> {
     let draft_key = draft.stored();
@@ -135,17 +126,13 @@ pub(super) async fn append_to_thread(
         None => prompt.clone(),
     };
     let prompt_json = json(&merged)?;
-    let revision = next_revision(db).await?;
     sqlx::query!(
-        "INSERT INTO drafts (id, thread, prompt, updated_at, revision)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (id) DO UPDATE SET prompt = excluded.prompt,
-            updated_at = excluded.updated_at, revision = excluded.revision",
+        "INSERT OR REPLACE INTO drafts (id, thread, prompt, updated_at)
+         VALUES (?1, ?2, ?3, ?4)",
         draft_key,
         thread_key,
         prompt_json,
         updated_at,
-        revision,
     )
     .execute(&mut *db)
     .await?;
@@ -188,25 +175,20 @@ impl Workspace {
                 if current != expected_revision {
                     return Ok(DraftWritten::Conflict { revision: current });
                 }
-                let revision = next_revision(tx).await?;
                 let draft_key = draft.id.stored();
                 let thread_key = thread.map(StoredId::stored);
                 let prompt_json = json(&draft.prompt)?;
                 let updated_at = draft.updated_at;
-                sqlx::query!(
-                    "INSERT INTO drafts (id, thread, launch, prompt, updated_at, revision)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT (id) DO UPDATE SET thread = excluded.thread,
-                        launch = excluded.launch, prompt = excluded.prompt,
-                        updated_at = excluded.updated_at, revision = excluded.revision",
+                let revision = sqlx::query_scalar!(
+                    "INSERT OR REPLACE INTO drafts (id, thread, launch, prompt, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5) RETURNING revision",
                     draft_key,
                     thread_key,
                     launch,
                     prompt_json,
                     updated_at,
-                    revision,
                 )
-                .execute(&mut **tx)
+                .fetch_one(&mut **tx)
                 .await?;
                 Ok(DraftWritten::Saved {
                     revision: revision.cast_unsigned(),

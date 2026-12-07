@@ -557,6 +557,9 @@ impl Workspace {
                 }
                 delegations::release_delegations_of(tx, thread).await?;
                 let thread_key_2 = thread.stored();
+                sqlx::query!("DELETE FROM deliveries WHERE thread = ?1", thread_key_2)
+                    .execute(&mut **tx)
+                    .await?;
                 sqlx::query!("DELETE FROM threads WHERE id = ?1", thread_key_2,)
                     .execute(&mut **tx)
                     .await?;
