@@ -4,7 +4,7 @@ mod actions;
 pub use actions::page;
 use rune::{El, Icon, col, row, text};
 use rune_kit::ButtonVariant;
-use viz_client::protocol::{EnvironmentStatus, FolderIssue, ImportSession};
+use viz_client::protocol::{EnvironmentStatus, FolderIssue};
 
 use crate::{
     app::Desktop,
@@ -95,10 +95,6 @@ pub fn option_key(index: usize) -> String {
     format!("project-option-{index}")
 }
 
-const fn push(view: View) -> Action {
-    Action::Push(view, String::new())
-}
-
 pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
     let mut options = match &page.view {
         View::Folders => folder_options(page),
@@ -128,21 +124,6 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
                     .disabled(env.status == EnvironmentStatus::Unreachable)
             })
             .collect(),
-        View::Harnesses => model
-            .harnesses()
-            .iter()
-            .map(|harness| {
-                OptionRow::new(
-                    &harness.name,
-                    ui::harness_icon(&harness.id),
-                    push(View::Sessions {
-                        harness: harness.id.clone(),
-                        project: model.project().map(|project| project.path.clone()),
-                    }),
-                )
-            })
-            .collect(),
-        View::Sessions { harness, project } => session_options(page, harness, project.as_deref()),
     };
     if !matches!(page.view, View::Folders) {
         options = rank(options, &page.query);
@@ -213,44 +194,6 @@ const fn issue_label(issue: FolderIssue) -> &'static str {
     }
 }
 
-fn session_options(page: &ProjectPage, harness: &str, project: Option<&str>) -> Vec<OptionRow> {
-    let Some(ProjectReply::Sessions(result)) = &page.data else {
-        return Vec::new();
-    };
-    result
-        .sessions
-        .iter()
-        .map(|session| {
-            let action = session.thread.map_or_else(
-                || {
-                    Action::Import(ImportSession {
-                        harness: harness.into(),
-                        session: session.id.clone(),
-                        project: project.map(str::to_owned),
-                        title: session.title.clone(),
-                    })
-                },
-                Action::Open,
-            );
-            let detail = session.updated_at.as_ref().map_or_else(
-                || session.cwd.clone(),
-                |time| format!("{}  ·  {time}", session.cwd),
-            );
-            OptionRow::new(
-                session.title.as_deref().unwrap_or(&session.id),
-                ui::harness_icon(harness),
-                action,
-            )
-            .detail(detail)
-            .badges(if session.thread.is_some() {
-                vec!["Imported"]
-            } else {
-                Vec::new()
-            })
-        })
-        .collect()
-}
-
 pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action, ButtonVariant)> {
     Some(match &page.view {
         View::Folders if matches!(&page.data, Some(ProjectReply::Folders(data)) if data.issue.is_none()) => {
@@ -260,11 +203,7 @@ pub const fn submit(page: &ProjectPage) -> Option<(&'static str, Action, ButtonV
                 ("Add project", Action::SubmitFolder, ButtonVariant::Submit)
             }
         }
-        View::Folders
-        | View::Projects
-        | View::Harnesses
-        | View::Sessions { .. }
-        | View::Environments => return None,
+        View::Folders | View::Projects | View::Environments => return None,
     })
 }
 
@@ -310,19 +249,8 @@ pub fn context(page: &ProjectPage, count: usize, theme: &Theme) -> El {
     if page.pending() {
         body = body.child(status("Working…", theme).key("pending"));
     }
-    match (&page.view, &page.data) {
-        (View::Folders, Some(ProjectReply::Folders(data))) => {
-            body = folders_context(body, data, page, count, theme);
-        }
-        (View::Sessions { .. }, Some(ProjectReply::Sessions(result))) if !result.supported => {
-            body = body.child(status("This harness cannot list saved sessions.", theme));
-        }
-        (View::Sessions { .. }, Some(ProjectReply::Sessions(result)))
-            if result.sessions.is_empty() =>
-        {
-            body = body.child(status("No saved sessions", theme));
-        }
-        _ => {}
+    if let Some(ProjectReply::Folders(data)) = &page.data {
+        body = folders_context(body, data, page, count, theme);
     }
     body
 }
@@ -382,17 +310,6 @@ fn folders_context(
 }
 
 pub fn footer(page: &ProjectPage, theme: &Theme) -> Option<El> {
-    if let Some((label, action, variant)) = submit(page) {
-        return Some(button(label, variant, action, page.pending(), theme));
-    }
-    if matches!(&page.data, Some(ProjectReply::Sessions(result)) if result.next.is_some()) {
-        return Some(button(
-            "Load more",
-            ButtonVariant::Outline,
-            Action::MoreSessions,
-            page.pending(),
-            theme,
-        ));
-    }
-    None
+    let (label, action, variant) = submit(page)?;
+    Some(button(label, variant, action, page.pending(), theme))
 }

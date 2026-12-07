@@ -563,40 +563,6 @@ pub(super) async fn begin_unprompted(
     Ok((run, entry))
 }
 
-/// Records a run that already finished elsewhere, such as a turn imported
-/// from a harness's saved history, through the same settlement as a live run.
-/// It counts as seen: nobody was waiting for it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the finished run prompt, entry, settlement, and staging are one insert"
-)]
-pub(super) async fn record_finished(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    prompt: &Prompt,
-    prompt_entry: EntryId,
-    settlement: Settlement,
-    prepared: &PreparedEntry,
-) -> Result<RunId, Error> {
-    let run = RunId::new();
-    let run_key = run.stored();
-    let thread_key = thread.stored();
-    let prompt_json = super::json(prompt)?;
-    let prompt_entry_key = prompt_entry.stored();
-    sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
-         VALUES (?1, ?2, 'prompt', 'running', ?3, ?4)",
-        run_key,
-        thread_key,
-        prompt_json,
-        prompt_entry_key,
-    )
-    .execute(&mut *db)
-    .await?;
-    settle(db, thread, run, settlement, prepared, true).await?;
-    Ok(run)
-}
-
 pub(super) async fn has_queue(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
     let thread_key = thread.stored();
     Ok(sqlx::query_scalar!(
@@ -1228,22 +1194,6 @@ impl Settlement {
                     retry_at: None,
                 }),
                 answer: None,
-                usage: None,
-            },
-            late_outcome: None,
-        }
-    }
-
-    /// A turn that completed outside viz, with its answer.
-    #[must_use]
-    pub(super) const fn imported(answer: String) -> Self {
-        Self {
-            status: EndStatus::Completed,
-            end: RunEnd {
-                stop_reason: Some(viz_protocol::StopReason::EndTurn),
-                error: None,
-                failure: None,
-                answer: Some(answer),
                 usage: None,
             },
             late_outcome: None,

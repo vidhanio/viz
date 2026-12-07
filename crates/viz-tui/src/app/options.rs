@@ -5,9 +5,8 @@ use viz_client::{
     options::{ModelLevels, OptionRole, model_name, select_option},
     protocol::{
         ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness, HarnessOptions,
-        HarnessSession, ImportSession, MoveThread, OptionChange, OptionChoice, OptionKind,
-        OptionValue, RemoveWorktree, SearchHit, ThreadDeleted, ThreadStatus, ThreadSummary,
-        Worktree, WorktreeTarget,
+        MoveThread, OptionChange, OptionChoice, OptionKind, OptionValue, RemoveWorktree, SearchHit,
+        ThreadDeleted, ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
     },
     triage::{Attention, Shelf, ThreadTriage as _},
 };
@@ -35,32 +34,6 @@ impl ResumeView {
             Self::Archived => "Archived",
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ImportChoice {
-    pub harness: String,
-    pub session: String,
-    pub project: Option<String>,
-    pub title: Option<String>,
-    pub existing: Option<viz_client::protocol::ThreadId>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ImportPage {
-    pub harness: String,
-    pub supported: bool,
-    pub sessions: Vec<HarnessSession>,
-    pub next: Option<String>,
-    pub append: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ImportBrowser {
-    pub harness: String,
-    pub project: Option<String>,
-    pub sessions: Vec<HarnessSession>,
-    pub next: Option<String>,
 }
 
 pub fn option(app: &App, wanted: OptionRole) -> Option<ConfigOption> {
@@ -685,145 +658,6 @@ fn choose_worktree(app: &mut App, target: WorktreeTarget) {
     app.settings.worktree = Some(target);
 }
 
-pub fn open_import(app: &mut App, args: &str) {
-    if app.harnesses.is_empty() {
-        app.flash("Loading harnesses…");
-        return;
-    }
-    let query = args.trim();
-    if !query.is_empty()
-        && let Some(harness) = app.harnesses.iter().find(|harness| {
-            harness.id.eq_ignore_ascii_case(query) || harness.name.eq_ignore_ascii_case(query)
-        })
-    {
-        start_import_harness(app, harness.id.clone());
-        return;
-    }
-    let current = app.harness().map(|harness| harness.id.as_str());
-    let items: Vec<Item<Choice>> = app
-        .harnesses
-        .iter()
-        .map(|harness| Item {
-            label: harness.name.clone(),
-            detail: String::new(),
-            current: current == Some(harness.id.as_str()),
-            value: Choice::ImportHarness(harness.id.clone()),
-        })
-        .collect();
-    app.pick = Some(Picker::new("Import sessions from harness", items));
-}
-
-pub(super) fn start_import_harness(app: &mut App, harness: String) {
-    let project = registered_project(app);
-    app.import = ImportBrowser {
-        harness: harness.clone(),
-        project: project.clone(),
-        sessions: Vec::new(),
-        next: None,
-    };
-    app.fetch_harness_sessions(harness, project, None);
-    app.flash("Loading saved sessions…");
-}
-
-pub fn show_import_sessions(app: &mut App, page: ImportPage) {
-    let ImportPage {
-        harness,
-        supported,
-        sessions,
-        next,
-        append,
-    } = page;
-    if app.import.harness != harness {
-        return;
-    }
-    if !supported {
-        app.flash("This harness cannot list saved sessions");
-        return;
-    }
-    if append {
-        for session in sessions {
-            if !app
-                .import
-                .sessions
-                .iter()
-                .any(|existing| existing.id == session.id)
-            {
-                app.import.sessions.push(session);
-            }
-        }
-    } else {
-        app.import.sessions = sessions;
-    }
-    app.import.next = next;
-    if app.import.sessions.is_empty() {
-        app.flash("No saved sessions found");
-        return;
-    }
-    let items = import_items(app);
-    let harness_name = app
-        .harnesses
-        .iter()
-        .find(|harness| harness.id == app.import.harness)
-        .map_or_else(
-            || app.import.harness.clone(),
-            |harness| harness.name.clone(),
-        );
-    app.pick = Some(Picker::new(format!("Import · {harness_name}"), items));
-}
-
-fn import_items(app: &App) -> Vec<Item<Choice>> {
-    let mut items: Vec<Item<Choice>> = app
-        .import
-        .sessions
-        .iter()
-        .map(|session| import_item(app, session))
-        .collect();
-    if let Some(cursor) = app.import.next.clone() {
-        items.push(Item {
-            label: "Load more sessions…".to_owned(),
-            detail: String::new(),
-            current: false,
-            value: Choice::MoreSessions {
-                harness: app.import.harness.clone(),
-                project: app.import.project.clone(),
-                cursor,
-            },
-        });
-    }
-    items
-}
-
-fn import_item(app: &App, session: &HarnessSession) -> Item<Choice> {
-    let label = session
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or(&session.id)
-        .to_owned();
-    let detail = [
-        Some(shorten_home(&session.cwd)),
-        session.updated_at.clone(),
-        session.thread.map(|_| "imported".to_owned()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
-    Item {
-        label,
-        detail,
-        current: session.thread.is_some() && session.thread == app.thread,
-        value: Choice::ImportSession(ImportChoice {
-            harness: app.import.harness.clone(),
-            session: session.id.clone(),
-            project: app.import.project.clone(),
-            title: session.title.clone(),
-            existing: session.thread,
-        }),
-    }
-}
-
 pub fn open_environments(app: &mut App) {
     if app.environments.is_empty() {
         app.waiting = Waiting::Environments;
@@ -1115,16 +949,6 @@ pub fn chose(app: &mut App, pick: Pick) {
         Choice::PickBranch { project } => app.fetch_branches(project),
         Choice::PickRemoveWorktree(worktrees) => open_remove_worktree(app, worktrees),
         Choice::RemoveWorktree { path, force } => choose_remove_worktree(app, path, force),
-        Choice::ImportHarness(harness) => start_import_harness(app, harness),
-        Choice::ImportSession(import) => choose_import(app, import),
-        Choice::MoreSessions {
-            harness,
-            project,
-            cursor,
-        } => {
-            app.fetch_harness_sessions(harness, project, Some(cursor));
-            app.flash("Loading more sessions…");
-        }
         Choice::Environment(environment) => choose_environment(app, &environment),
         Choice::Detach(index) => choose_detach(app, index),
         Choice::Delete(thread) => choose_delete(app, thread),
@@ -1141,20 +965,6 @@ fn choose_remove_worktree(app: &mut App, path: String, force: bool) {
     } else {
         "Removing worktree…"
     });
-}
-
-fn choose_import(app: &mut App, import: ImportChoice) {
-    if let Some(thread) = import.existing {
-        app.switch_to(thread, import.title);
-    } else {
-        app.import_session(ImportSession {
-            harness: import.harness,
-            session: import.session,
-            project: import.project,
-            title: import.title,
-        });
-        app.flash("Importing session…");
-    }
 }
 
 fn choose_environment(app: &mut App, environment: &str) {
@@ -1252,16 +1062,6 @@ fn thread_badge(thread: &ThreadSummary) -> (&'static str, Option<&'static str>) 
             None => ("·", None),
         },
     }
-}
-
-fn shorten_home(path: &str) -> String {
-    std::env::var("HOME")
-        .ok()
-        .filter(|home| !home.is_empty() && path.starts_with(home.as_str()))
-        .map_or_else(
-            || path.to_owned(),
-            |home| format!("~{}", &path[home.len()..]),
-        )
 }
 
 const fn has_choices(option: &ConfigOption) -> bool {

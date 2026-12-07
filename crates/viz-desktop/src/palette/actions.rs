@@ -240,7 +240,6 @@ impl Desktop {
             // surface.
             CommandId::AddProject
             | CommandId::Projects
-            | CommandId::Import
             | CommandId::Env
             | CommandId::Resume
             | CommandId::Search
@@ -342,7 +341,6 @@ enum ThreadCommand {
 const fn command_view(command: CommandId) -> Option<ProjectView> {
     match command {
         CommandId::Projects => Some(ProjectView::Projects),
-        CommandId::Import => Some(ProjectView::Harnesses),
         CommandId::Env => Some(ProjectView::Environments),
         CommandId::AddProject
         | CommandId::New

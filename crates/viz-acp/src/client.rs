@@ -29,13 +29,13 @@ use crate::{
     schema::{
         ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
         ContentBlock, DeleteSessionRequest, DeleteSessionResponse, Implementation,
-        InitialSessionConfigOption, InitializeRequest, ListSessionsRequest, ListSessionsResponse,
-        LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
-        ResumeSessionRequest, ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue,
-        SessionId, SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
-        SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-        SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt,
-        SystemPromptMode, UnarchiveSessionRequest, UnarchiveSessionResponse,
+        InitialSessionConfigOption, InitializeRequest, LoadSessionRequest, LoadSessionResponse,
+        NewSessionRequest, NewSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
+        SessionConfigOption, SessionConfigOptionValue, SessionId, SessionModeState,
+        SessionOptionsRequest, SessionOptionsResponse, SetSessionConfigOptionRequest,
+        SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+        SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt, SystemPromptMode,
+        UnarchiveSessionRequest, UnarchiveSessionResponse,
     },
     session::SessionSink,
 };
@@ -427,23 +427,6 @@ impl Client {
             Err(error) if error.is_method_missing() => Ok(None),
             Err(error) => Err(error),
         }
-    }
-
-    /// Reads a page of sessions. Use the response cursor to fetch the next
-    /// page.
-    ///
-    /// # Errors
-    /// Returns capability or ACP request errors.
-    pub async fn list_sessions(
-        &self,
-        request: ListSessionsRequest,
-    ) -> Result<ListSessionsResponse> {
-        require(self.capabilities().list, "session/list")?;
-        require(
-            request.archived.is_none() || self.capabilities().archive,
-            "session/list archived filter",
-        )?;
-        self.request(request).await
     }
 
     /// Changes the session's advertised mode.

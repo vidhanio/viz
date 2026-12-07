@@ -17,7 +17,6 @@ pub(super) fn run(app: &mut App, command: CommandId, args: &str) {
     match command {
         CommandId::New => start_new(app, "── new thread ──"),
         CommandId::Resume => super::options::open_threads(app),
-        CommandId::Import => super::options::open_import(app, args),
         CommandId::Search => search(app, args),
         CommandId::Model => super::options::open_models(app),
         CommandId::Thinking => super::options::open_thinking(app),

@@ -35,7 +35,7 @@ Crate guides: [crates/viz-server/AGENTS.md](crates/viz-server/AGENTS.md) (migrat
 5. **Changes come from commits.** The writer projects each transaction before commit and broadcasts its ordered batch in memory after commit. It pins subscriptions and their baseline between commits. Clients reconnect and take a fresh baseline on any gap or lag.
 6. **Crash, restart, reboot, and upgrade are one event.** On startup, the server settles interrupted runs and queues continuations for runs the user did not stop. Graceful shutdown simply exits.
 7. **Minimal owned state:**
-   - **Projects** are focused: auto-generated UUID, `name`, and `path`. `.git` is the source of truth for worktrees and branches; ACP harnesses are the source of truth for session options, commands, and saved sessions.
+   - **Projects** are focused: auto-generated UUID, `name`, and `path`. `.git` is the source of truth for worktrees and branches; ACP harnesses are the source of truth for session options and commands.
    - **Clients** (`viz-desktop`, `viz-tui`, CLI) are thin wrappers over `viz-client`; shared rules live in `viz-client`, shared presentation copy in `viz-transcript::present`, and server policy in `viz-server`.
 
 ## Invariant Hierarchy & Coding Rules

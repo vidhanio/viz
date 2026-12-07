@@ -150,7 +150,7 @@ impl Workspace {
         self.blobs.extract_media(&mut entries, None).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
-            publisher.push(self, Some(thread), &session, entry).await?;
+            publisher.push(self, thread, &session, entry).await?;
         }
         let publications = publisher.finish();
         let unresolved = turn.unresolved.clone();
@@ -324,7 +324,7 @@ impl Workspace {
             .await?;
         let mut publisher = Publisher::default();
         for entry in entries {
-            publisher.push(self, Some(thread), session, entry).await?;
+            publisher.push(self, thread, session, entry).await?;
         }
         let prepared = publisher.finish();
         let session = session.to_owned();
@@ -689,7 +689,7 @@ mod tests {
     async fn stage(ws: &Arc<Workspace>, thread: ThreadId) -> Vec<transcript::Publication> {
         let mut publisher = Publisher::default();
         publisher
-            .push(ws, Some(thread), "session", answer())
+            .push(ws, thread, "session", answer())
             .await
             .expect("stage answer");
         publisher.finish()

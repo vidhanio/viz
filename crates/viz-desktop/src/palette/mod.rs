@@ -25,7 +25,7 @@ const fn command_glyph(command: CommandId) -> &'static Icon {
     match command {
         CommandId::Projects => &ui::FOLDER,
         CommandId::HarnessSettings => &ui::SETTINGS,
-        CommandId::Import | CommandId::Archive => &ui::ARCHIVE,
+        CommandId::Archive => &ui::ARCHIVE,
         CommandId::AddProject => &ui::FOLDER_PLUS,
         CommandId::Env => &ui::GLOBE,
         CommandId::NewScratch => &ui::MESSAGE_SQUARE_DASHED,
@@ -319,7 +319,6 @@ const fn shortcut(command: CommandId) -> Option<Bind> {
         CommandId::Model => Some(Bind::ModelPicker),
         CommandId::Projects
         | CommandId::AddProject
-        | CommandId::Import
         | CommandId::Env
         | CommandId::Resume
         | CommandId::Search

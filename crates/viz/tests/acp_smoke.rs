@@ -31,14 +31,14 @@ use viz_client::{
     protocol::{
         AnswerRequest, Body, CapacityWait, ConfigureThread, CreateProject, DelegateThread,
         DeleteThread, Entry, EntryAnchor, EntryData, FormValue, Harness, HarnessOptions,
-        HarnessRequestId, IdempotencyKey, ImportSession, LaunchThread, Launched, ListChildren,
-        ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListRequests,
-        ListThreads, LiveTurn, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch,
-        Placement, Prompt, PromptRef, ReadChild, ReadThreadState, RenameProject, RequestAnswer,
-        RequestBody, RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason,
-        RunId, RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope,
-        StopThread, ThreadChange, ThreadId, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
-        UpdateThread, WaitThread, WatchGeneration, WorktreeTarget, limits, rpc::ErrorCode,
+        HarnessRequestId, IdempotencyKey, LaunchThread, Launched, ListChildren, ListEntries,
+        ListEnvironments, ListHarnesses, ListRequests, ListThreads, LiveTurn, OptionChange,
+        OptionRole, OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild,
+        ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
+        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadState,
+        ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitThread, WatchGeneration,
+        WorktreeTarget, limits, rpc::ErrorCode,
     },
 };
 
@@ -3007,80 +3007,6 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("the autonomous tool call never showed its terminal output")?
-}
-
-/// Importing a harness's saved session records each replayed turn as a
-/// finished run, through the same settlement as a live one, and the thread
-/// then prompts the same session.
-#[tokio::test]
-async fn importing_a_saved_session_records_its_turns() -> Result<()> {
-    let daemon = Daemon::new()?;
-    let mut server = daemon.spawn()?;
-
-    let result = time::timeout(Duration::from_secs(30), async {
-        let endpoint = daemon.endpoint();
-        let client = connect(&mut server, &endpoint).await?;
-        let listed = client
-            .request(&ListHarnessSessions {
-                harness: "echo".to_owned(),
-                project: None,
-                cursor: None,
-            })
-            .await?;
-        ensure!(
-            listed.supported
-                && listed
-                    .sessions
-                    .iter()
-                    .any(|saved| saved.id == "saved-session"),
-            "the saved session was not listed: {listed:?}"
-        );
-        let import = ImportSession {
-            harness: "echo".to_owned(),
-            session: "saved-session".to_owned(),
-            project: None,
-            title: None,
-        };
-        let thread = client.request(&import).await?.thread;
-        ensure!(
-            client.request(&import).await?.thread == thread,
-            "importing the session twice made a second thread"
-        );
-
-        let page = client
-            .request(&ListEntries {
-                thread,
-                anchor: EntryAnchor::Latest,
-                limit: Some(50),
-            })
-            .await?;
-        let answers: Vec<_> = page
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.data {
-                EntryData::Run(end) => end.answer.as_deref(),
-                EntryData::Prompt { .. }
-                | EntryData::Transcript(_)
-                | EntryData::ToolUpdate { .. }
-                | EntryData::Continued
-                | EntryData::Resumed
-                | EntryData::TaskResult { .. } => None,
-            })
-            .collect();
-        ensure!(
-            answers == ["first answer", "second answer"],
-            "the imported turns ended as {answers:?}"
-        );
-        let answer = complete(&client, thread, "after import").await?;
-        ensure!(
-            answer == "echo: after import",
-            "the imported thread answered {answer:?}"
-        );
-        Ok(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("import test timed out")?
 }
 
 /// A configured harness no session has started yet is checked the first

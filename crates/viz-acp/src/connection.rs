@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    Error, ObservedUpdate,
+    Error,
     error::Result,
     interaction::Incoming,
     local_io::Host,
@@ -35,51 +35,20 @@ const MAX_ACP_LINE_BYTES: usize = 32 * 1024 * 1024;
 pub const OUTGOING_CAPACITY: usize = 128;
 const OUTGOING_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_REPLAY_BYTES: usize = 32 * 1024 * 1024;
 
 pub enum UpdateSink {
     Ignore,
     Options(watch::Sender<Option<Vec<SessionConfigOption>>>),
-    Replay {
-        session: String,
-        bytes: usize,
-        updates: Vec<ObservedUpdate>,
-        completed: oneshot::Sender<Vec<ObservedUpdate>>,
-    },
 }
 
 impl UpdateSink {
-    fn deliver(
-        &mut self,
-        notification: SessionNotification,
-        observed_at: i64,
-        frame_bytes: usize,
-    ) -> bool {
+    fn deliver(&mut self, notification: SessionNotification) {
         match self {
-            Self::Ignore => true,
+            Self::Ignore => {}
             Self::Options(send) => {
                 if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
                     send.send_replace(Some(update.config_options));
                 }
-                true
-            }
-            Self::Replay {
-                session,
-                bytes,
-                updates,
-                ..
-            } => {
-                if notification.session_id.0.as_ref() == session.as_str() {
-                    *bytes += frame_bytes;
-                    if *bytes > MAX_REPLAY_BYTES {
-                        return false;
-                    }
-                    updates.push(ObservedUpdate {
-                        update: notification.update,
-                        observed_at,
-                    });
-                }
-                true
             }
         }
     }
@@ -426,13 +395,6 @@ impl Actor {
         if let Some(session) = &mut self.session {
             session.prompt_boundary();
         }
-        if matches!(self.updates, UpdateSink::Replay { .. })
-            && let UpdateSink::Replay {
-                updates, completed, ..
-            } = std::mem::replace(&mut self.updates, UpdateSink::Ignore)
-        {
-            reply_to(completed, updates);
-        }
     }
 
     pub async fn stop_terminals(&mut self) {
@@ -552,7 +514,8 @@ impl Actor {
         if let Some(session) = &mut self.session {
             return session.deliver(notification, observed_at, frame_bytes);
         }
-        self.updates.deliver(notification, observed_at, frame_bytes)
+        self.updates.deliver(notification);
+        true
     }
 
     async fn dispatch(&mut self, line: &str) -> Result<()> {

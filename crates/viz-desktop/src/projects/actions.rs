@@ -4,9 +4,7 @@
 use std::time::Duration;
 
 use rune::Tx;
-use viz_client::protocol::{
-    BrowseFolders, CreateProject, ImportSession, ListHarnessSessions, Project,
-};
+use viz_client::protocol::{BrowseFolders, CreateProject, Project};
 
 use crate::{
     app::Desktop,
@@ -20,8 +18,6 @@ const LOOKUP_DELAY: Duration = Duration::from_millis(180);
 
 enum ProjectRequest {
     Browse(BrowseFolders),
-    Sessions(ListHarnessSessions),
-    Import(ImportSession),
     Add(String),
 }
 
@@ -111,10 +107,6 @@ impl Desktop {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive project-action dispatch keeps page transitions ordered"
-    )]
     pub fn project_action(&mut self, action: ProjectAction, tx: &mut Tx) {
         let Some(current) = page(&self.model) else {
             return;
@@ -123,7 +115,6 @@ impl Desktop {
             return;
         }
         match action {
-            ProjectAction::Push(view, query) => self.project_push(view, query, tx),
             ProjectAction::Browse(path) => {
                 if let Some(current) = page_mut(&mut self.model) {
                     current.query = path;
@@ -159,29 +150,6 @@ impl Desktop {
             ProjectAction::Activate(path) => {
                 if let Some(project) = self.model.cache.project(&path).cloned() {
                     self.open_project(&project, tx);
-                }
-            }
-            ProjectAction::Import(args) => {
-                self.send_project_request(ProjectRequest::Import(args), tx);
-                self.finish_mutation(Some(tx), true);
-            }
-            ProjectAction::Open(thread) => {
-                self.palette_close(Some(tx));
-                self.select_thread(thread, Some(tx));
-            }
-            ProjectAction::MoreSessions => {
-                if let (
-                    ProjectView::Sessions { harness, project },
-                    Some(ProjectReply::Sessions(result)),
-                ) = (&current.view, &current.data)
-                {
-                    let req = ListHarnessSessions {
-                        harness: harness.clone(),
-                        project: project.clone(),
-                        cursor: result.next.clone(),
-                    };
-                    self.send_project_request(ProjectRequest::Sessions(req), tx);
-                    self.finish_mutation(Some(tx), true);
                 }
             }
             ProjectAction::Switch(environment) => {
@@ -225,14 +193,7 @@ impl Desktop {
                     .map(str::to_owned),
                 show_hidden: current.show_hidden,
             }),
-            ProjectView::Sessions { harness, project } => {
-                ProjectRequest::Sessions(ListHarnessSessions {
-                    harness: harness.clone(),
-                    project: project.clone(),
-                    cursor: None,
-                })
-            }
-            ProjectView::Projects | ProjectView::Harnesses | ProjectView::Environments => return,
+            ProjectView::Projects | ProjectView::Environments => return,
         };
         self.send_project_request(command, tx);
     }
@@ -250,10 +211,7 @@ impl Desktop {
         let ticket = self.model.tickets.next();
         let pages = &mut self.model.palette.pages;
         if let Some(page) = pages.stack.last_mut() {
-            let write = !matches!(
-                command,
-                ProjectRequest::Browse(_) | ProjectRequest::Sessions(_)
-            );
+            let write = matches!(command, ProjectRequest::Add(_));
             page.phase = PagePhase::Request { ticket, write };
             page.error = None;
         } else {
@@ -318,12 +276,6 @@ impl Desktop {
                 tx.animated();
                 self.open_project(&project, tx);
             }
-            ProjectReply::Imported(thread) => {
-                tx.animated();
-                self.palette_close(Some(tx));
-                self.select_thread(thread, Some(tx));
-            }
-            ProjectReply::Sessions(reply) => merge_sessions(&mut self.model, reply),
             result @ ProjectReply::Folders(_) => {
                 if let Some(page) = page_mut(&mut self.model) {
                     page.data = Some(result);
@@ -365,28 +317,12 @@ fn page_mut(model: &mut Model) -> Option<&mut ProjectPage> {
     model.palette.pages.stack.last_mut()
 }
 
-fn merge_sessions(model: &mut Model, mut reply: viz_client::protocol::HarnessSessions) {
-    if let Some(page) = page_mut(model) {
-        if let Some(ProjectReply::Sessions(previous)) = &mut page.data {
-            previous
-                .sessions
-                .retain(|session| !reply.sessions.iter().any(|next| next.id == session.id));
-            previous.sessions.append(&mut reply.sessions);
-            previous.next = reply.next;
-        } else {
-            page.data = Some(ProjectReply::Sessions(reply));
-        }
-    }
-}
-
 async fn execute_project_request(
     client: &viz_client::Client,
     command: ProjectRequest,
 ) -> Result<ProjectReply, viz_client::Error> {
     let reply = match command {
         ProjectRequest::Browse(args) => ProjectReply::Folders(client.request(&args).await?),
-        ProjectRequest::Sessions(args) => ProjectReply::Sessions(client.request(&args).await?),
-        ProjectRequest::Import(args) => ProjectReply::Imported(client.request(&args).await?.thread),
         ProjectRequest::Add(path) => ProjectReply::Added(
             client
                 .request(&CreateProject { path, name: None })

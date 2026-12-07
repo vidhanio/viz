@@ -47,9 +47,7 @@ pub use client::{OpenSession, SessionSetup};
 use connection::UpdateSink;
 pub use error::Error;
 pub use failure::{TurnFailure, run_failure};
-pub use housekeeping::{
-    Housekeeping, LoadedTurn, SavedSession, housekeep, load_history, saved_sessions,
-};
+pub use housekeeping::{Housekeeping, housekeep};
 pub use interaction::{ClientEvents, ClientRequest};
 pub use local_io::TerminalAccess;
 pub use options::{Capabilities, Catalog, Desired, HarnessConfig, Selection, catalog, refresh};

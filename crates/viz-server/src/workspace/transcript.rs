@@ -263,11 +263,6 @@ pub(in crate::workspace) struct Publisher {
 }
 
 impl Publisher {
-    /// How many publications are staged.
-    pub(in crate::workspace) const fn len(&self) -> usize {
-        self.staged.len()
-    }
-
     /// The staged publications, in output order.
     pub(in crate::workspace) fn finish(self) -> Vec<Publication> {
         self.staged
@@ -281,7 +276,7 @@ impl Publisher {
     pub(in crate::workspace) async fn push(
         &mut self,
         workspace: &Workspace,
-        thread: Option<ThreadId>,
+        thread: ThreadId,
         session: &str,
         output: Output,
     ) -> Result<(), Error> {
@@ -290,7 +285,7 @@ impl Publisher {
             Output::Entry(entry) => return self.push_entry(blobs, *entry).await,
             Output::ToolPatch(report) => report,
         };
-        if let (Some(thread), false) = (thread, self.tools.contains_key(&report.id))
+        if !self.tools.contains_key(&report.id)
             && let Some(target) = stored_tool(workspace, thread, session, &report.id).await?
         {
             self.tools.insert(report.id.clone(), target);

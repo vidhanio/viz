@@ -101,7 +101,7 @@ enum Command {
         #[command(flatten)]
         options: ClientOptions,
     },
-    /// List harnesses and their options, and import their saved sessions.
+    /// List harnesses and their options.
     Harness {
         #[command(subcommand)]
         command: catalog::HarnessCommand,

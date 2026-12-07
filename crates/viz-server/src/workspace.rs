@@ -73,7 +73,6 @@ use crate::{
     config::{Config, HarnessConfig},
     error::Error,
     wire::{EntryPage, ThreadState, WaitResult},
-    workspace::threads::Checkout,
 };
 
 pub(crate) type DirectoryEvents = tokio::sync::broadcast::Receiver<Change>;
@@ -617,23 +616,6 @@ impl Workspace {
             .get(id)
             .and_then(|harness| harness.name.as_deref())
             .unwrap_or(id)
-    }
-
-    /// The checkout of `project`, or the default directory (pure SQLite check;
-    /// zero Git or filesystem I/O).
-    async fn checkout_for(
-        &self,
-        db: &mut sqlx::SqliteConnection,
-        project: Option<&str>,
-    ) -> Result<Checkout, Error> {
-        let cwd = match project {
-            Some(project) => projects::StoredProject::require(db, project).await?.path,
-            None => projects::path_text(&self.cwd)?.to_owned(),
-        };
-        Ok(Checkout {
-            cwd,
-            worktree: None,
-        })
     }
 
     fn default_cwd(&self) -> &Path {

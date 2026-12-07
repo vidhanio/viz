@@ -49,7 +49,6 @@ pub struct HarnessConfig {
 pub struct Capabilities {
     pub load: bool,
     pub resume: bool,
-    pub list: bool,
     pub close: bool,
     pub delete: bool,
     pub options: bool,
@@ -71,7 +70,6 @@ impl From<&InitializeResponse> for Capabilities {
         Self {
             load: agent.load_session,
             resume: session.resume.is_some(),
-            list: session.list.is_some(),
             close: session.close.is_some(),
             delete: session.delete.is_some(),
             options: session.options.is_some(),

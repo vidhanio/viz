@@ -12,14 +12,14 @@ use viz_protocol::{
     AnswerChild, AnswerRequest, Base64Bytes, BlobContent, BranchList, BrowseFolders, CancelChild,
     CancelDelivery, ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread,
     DeleteDraft, DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot,
-    HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches,
-    ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListProjects,
-    ListRequests, ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob,
-    ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff,
-    ReadGitStatus, ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject,
-    RetrySetup, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread,
-    ThreadStateResult, TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch,
-    WatchGit, WatchWorkspace, limits,
+    HarnessList, HarnessOptions, HarnessOptionsResult, LaunchThread, ListBranches, ListChildren,
+    ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListRequests, ListThreads,
+    ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob, ReadChild,
+    ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus,
+    ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup,
+    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
+    TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace,
+    limits,
 };
 
 use crate::{
@@ -609,20 +609,6 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 encode_response::<ListHarnesses>(HarnessList {
                     harnesses: server.workspace.list_harnesses(),
                 })
-            })
-        })),
-        ListHarnessSessions::NAME => Some(Route::Service(|server, ctx, raw| {
-            Box::pin(async move {
-                let input = ctx.params::<ListHarnessSessions>(raw)?;
-                encode_response::<ListHarnessSessions>(
-                    server.workspace.harness_sessions(input).await?,
-                )
-            })
-        })),
-        ImportSession::NAME => Some(Route::Service(|server, ctx, raw| {
-            Box::pin(async move {
-                let input = ctx.params::<ImportSession>(raw)?;
-                encode_response::<ImportSession>(server.workspace.import(input).await?)
             })
         })),
         HarnessOptions::NAME => Some(Route::Service(|server, ctx, raw| {

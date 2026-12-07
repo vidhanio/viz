@@ -16,12 +16,11 @@ use viz_client::{
     protocol::{
         EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch,
         FormValue, GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey,
-        ImportSession, Launched, ListBranches, ListEntries, ListEnvironments, ListHarnessSessions,
-        ListHarnesses, ListWorktrees, Method, OptionValue, PromptAttachment, PromptRef,
-        RemoveWorktree, RequestBody, RequestBodyView, RequestState, RunRequest, SearchFiles,
-        SearchHit, SearchThreads, SendInput, StopScope, StopThread, ThreadChange, ThreadId,
-        ThreadState, ThreadStatus, ThreadSummary, UsageCost, WorkspaceChange, Worktree,
-        WorktreeTarget, limits,
+        Launched, ListBranches, ListEntries, ListEnvironments, ListHarnesses, ListWorktrees,
+        Method, OptionValue, PromptAttachment, PromptRef, RemoveWorktree, RequestBody,
+        RequestBodyView, RequestState, RunRequest, SearchFiles, SearchHit, SearchThreads,
+        SendInput, StopScope, StopThread, ThreadChange, ThreadId, ThreadState, ThreadStatus,
+        ThreadSummary, UsageCost, WorkspaceChange, Worktree, WorktreeTarget, limits,
     },
     submission_id,
     workspace::WorkspaceReplica,
@@ -34,7 +33,7 @@ pub mod draft;
 pub mod options;
 pub mod requests;
 
-use options::{ImportBrowser, ResumeView};
+use options::ResumeView;
 
 pub use self::{
     agents::{Agent, Standing},
@@ -86,7 +85,6 @@ pub enum Update {
         id: IdempotencyKey,
         outcome: SubmissionOutcome,
     },
-    Imported(Launched),
     History {
         watch: WatchId,
         thread: ThreadId,
@@ -133,7 +131,6 @@ pub enum Update {
     WorktreeDirty {
         path: String,
     },
-    HarnessSessions(options::ImportPage),
     Search {
         query: String,
         hits: Vec<SearchHit>,
@@ -170,13 +167,6 @@ pub enum Choice {
     RemoveWorktree {
         path: String,
         force: bool,
-    },
-    ImportHarness(String),
-    ImportSession(options::ImportChoice),
-    MoreSessions {
-        harness: String,
-        project: Option<String>,
-        cursor: String,
     },
     Environment(String),
     Detach(Option<usize>),
@@ -233,7 +223,6 @@ pub struct App {
     pub attachments: Vec<DraftAttachment>,
     pub resume_view: ResumeView,
     pub model_tab: usize,
-    pub import: ImportBrowser,
     pub git: Option<GitStatus>,
     pub watch_id: Option<WatchId>,
     pub git_watch: Option<WatchId>,
@@ -316,7 +305,6 @@ impl App {
             attachments: Vec::new(),
             resume_view: ResumeView::Project,
             model_tab: 0,
-            import: ImportBrowser::default(),
             git: None,
             watch_id: None,
             git_watch: None,
@@ -674,7 +662,6 @@ impl App {
         }
         match update {
             Update::Submitted { id, outcome } => self.on_submitted(id, outcome),
-            Update::Imported(launched) => self.on_imported(launched),
             Update::History {
                 watch,
                 thread,
@@ -713,7 +700,6 @@ impl App {
                 options::pick_branches(self, branches, default.as_deref());
             }
             Update::WorktreeDirty { path } => options::confirm_force_remove_worktree(self, path),
-            Update::HarnessSessions(page) => options::show_import_sessions(self, page),
             Update::Search { query, hits } => options::pick_search(self, &query, hits),
             Update::WorktreeRemoved { path } => {
                 self.say(Line::styled(
@@ -724,11 +710,6 @@ impl App {
             Update::Draft(outcome) => draft::on_draft(self, outcome),
             Update::Failed { action, error } => self.on_failed(action, &error),
         }
-    }
-
-    fn on_imported(&mut self, launched: Launched) {
-        self.switch_to(launched.thread, None);
-        self.flash("Imported session");
     }
 
     fn on_diff(&mut self, thread: ThreadId, diff: &GitDiff) {
@@ -1164,37 +1145,6 @@ impl App {
                 }) if !force => Ok(Update::WorktreeDirty { path }),
                 Err(error) => Err(error),
             }
-        });
-    }
-
-    fn fetch_harness_sessions(
-        &mut self,
-        harness: String,
-        project: Option<String>,
-        cursor: Option<String>,
-    ) {
-        let append = cursor.is_some();
-        self.fetch("list saved sessions", move |client| async move {
-            let res = client
-                .request(&ListHarnessSessions {
-                    harness: harness.clone(),
-                    project,
-                    cursor,
-                })
-                .await?;
-            Ok(Update::HarnessSessions(options::ImportPage {
-                harness,
-                supported: res.supported,
-                sessions: res.sessions,
-                next: res.next,
-                append,
-            }))
-        });
-    }
-
-    fn import_session(&mut self, params: ImportSession) {
-        self.fetch("import the session", move |client| async move {
-            client.request(&params).await.map(Update::Imported)
         });
     }
 

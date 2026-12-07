@@ -17,7 +17,6 @@ pub enum CommandId {
     New,
     NewScratch,
     Resume,
-    Import,
     Search,
     Model,
     Thinking,
@@ -146,15 +145,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         args: None,
         description: "Switch to another thread",
         surfaces: TUI_ONLY,
-    },
-    CommandSpec {
-        id: CommandId::Import,
-        title: "Import harness session",
-        slash: Some("import"),
-        aliases: &[],
-        args: None,
-        description: "Import a saved harness session",
-        surfaces: ALL,
     },
     CommandSpec {
         id: CommandId::Search,
@@ -437,7 +427,6 @@ impl CommandId {
             Self::New => !cx.drafting,
             Self::Model | Self::Thinking | Self::HarnessSettings => cx.can_pick_model,
             Self::Projects => cx.has_projects,
-            Self::Import => cx.has_harnesses,
             Self::Env => cx.environments > 1,
             Self::Settle => cx
                 .open()
@@ -480,7 +469,6 @@ pub struct CommandContext<'a> {
     pub thread: Option<&'a ThreadSummary>,
     pub busy: bool,
     pub has_projects: bool,
-    pub has_harnesses: bool,
     pub can_pick_model: bool,
     pub environments: usize,
 }

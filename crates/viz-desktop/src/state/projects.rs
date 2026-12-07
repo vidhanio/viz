@@ -1,16 +1,11 @@
 //! View stack and server results for project workflows.
 
-use viz_client::protocol::{FolderEntries, HarnessSessions, Project, ThreadId};
+use viz_client::protocol::{FolderEntries, Project};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectView {
     Folders,
     Projects,
-    Harnesses,
-    Sessions {
-        harness: String,
-        project: Option<String>,
-    },
     Environments,
 }
 
@@ -20,8 +15,6 @@ impl ProjectView {
         match self {
             Self::Folders => "Choose project folder",
             Self::Projects => "Projects",
-            Self::Harnesses => "Import harness session",
-            Self::Sessions { .. } => "Saved sessions",
             Self::Environments => "Switch environment",
         }
     }
@@ -30,9 +23,7 @@ impl ProjectView {
     pub const fn placeholder(&self) -> &'static str {
         match self {
             Self::Folders => "Server directory path",
-            Self::Projects | Self::Harnesses | Self::Sessions { .. } | Self::Environments => {
-                "Filter…"
-            }
+            Self::Projects | Self::Environments => "Filter…",
         }
     }
 }
@@ -40,9 +31,7 @@ impl ProjectView {
 #[derive(Debug, Clone)]
 pub enum ProjectReply {
     Folders(FolderEntries),
-    Sessions(HarnessSessions),
     Added(Project),
-    Imported(ThreadId),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,13 +95,9 @@ pub struct ProjectPages {
 
 #[derive(Debug, Clone)]
 pub enum ProjectAction {
-    Push(ProjectView, String),
     Browse(String),
     SubmitFolder,
     Hidden,
     Activate(String),
-    Import(viz_client::protocol::ImportSession),
-    Open(ThreadId),
-    MoreSessions,
     Switch(String),
 }

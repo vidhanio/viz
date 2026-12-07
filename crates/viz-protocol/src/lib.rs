@@ -28,10 +28,7 @@ mod tool;
 mod transcript;
 mod uri;
 
-pub use catalog::{
-    ContextUsage, Harness, HarnessIcon, HarnessSession, HarnessSessions, ImportSession,
-    ListHarnessSessions, Project, ThreadWorktree, WorktreeTarget,
-};
+pub use catalog::{ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget};
 pub use connections::{
     AnswerChild, CancelChild, CancelDelivery, ChildQuestion, ChildThread, ChildThreads,
     DelegateThread, DeliveryCancelled, Environment, EnvironmentList, EnvironmentStatus,
@@ -225,8 +222,6 @@ macro_rules! with_methods {
             workspace $crate::RemoveProject => "project.remove", Empty, OP_PEER;
             workspace $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
             workspace $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;
-            workspace $crate::ListHarnessSessions => "harness.sessions", HarnessSessions, OP;
-            workspace $crate::ImportSession => "thread.import", Launched, OP;
             workspace $crate::SearchFiles => "files.search", FileList, OP;
             workspace $crate::ReadFile => "files.read", FileContent, OP;
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
