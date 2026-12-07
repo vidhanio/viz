@@ -23,13 +23,13 @@ pub const MENU_WIDTH: f32 = 196.0;
 /// The shell every picker trigger shares: a ghost combobox row of `size` height
 /// that washes while hovered or open. Callers add the glyph, label, and
 /// [`picker_chevron`].
-pub fn picker_trigger(key: impl Into<String>, open: bool, size: Size, t: &Theme) -> El {
+pub fn picker_trigger(key: impl Into<String>, open: bool, size: Size, theme: &Theme) -> El {
     row()
         .key(key)
         .role("combobox")
         .expanded(open)
         .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .hover_group()
         .h(size.height())
         .px(if size.height() < S28 { S6 } else { S8 })
@@ -37,21 +37,21 @@ pub fn picker_trigger(key: impl Into<String>, open: bool, size: Size, t: &Theme)
         .center_y()
         .min_w(0.0)
         .radius(RADIUS_CONTROL)
-        .hover(t.hover_wash)
+        .hover(theme.hover_wash)
         .fill(if open {
-            t.hover_wash
+            theme.hover_wash
         } else {
-            rune::Color::TRANSPARENT
+            Color::TRANSPARENT
         })
 }
 
 /// A [`picker_trigger`]'s trailing chevron, turned while its popover is open.
 #[must_use]
-pub fn picker_chevron(open: bool, t: &Theme) -> El {
+pub fn picker_chevron(open: bool, theme: &Theme) -> El {
     motion::chevron(&super::CHEVRON_OPEN, ICON_SMALL, open, std::f32::consts::PI)
         .key("chevron")
-        .color(t.muted)
-        .group_color(t.text)
+        .color(theme.muted)
+        .group_color(theme.text)
         .a11y_hidden()
 }
 
@@ -65,13 +65,13 @@ pub enum Card {
 impl Card {
     /// The surface alone, for compound cards whose children own their insets.
     #[must_use]
-    pub fn frame(self, t: &Theme) -> El {
+    pub fn frame(self, theme: &Theme) -> El {
         match self {
             Self::Surface => col()
                 .w_full()
                 .radius(RADIUS_CARD)
-                .fill(t.surface)
-                .border(HAIRLINE, t.hairline),
+                .fill(theme.surface)
+                .border(HAIRLINE, theme.hairline),
         }
     }
 }
@@ -80,20 +80,20 @@ impl Card {
 ///
 /// Dark mode separates floating surfaces by stepping `fill` above the surface
 /// underneath, so no outer border is needed. Light mode sits white-on-white
-/// without shadows, so it keeps a quiet `t.hairline` edge.
-fn overlay_fill_surface(el: El, radius: f32, fill: Color, t: &Theme) -> El {
+/// without shadows, so it keeps a quiet `theme.hairline` edge.
+fn overlay_fill_surface(el: El, radius: f32, fill: Color, theme: &Theme) -> El {
     let surface = el.radius(radius).fill(fill);
-    if t.k.dark {
+    if theme.k.dark {
         surface
     } else {
-        surface.border(HAIRLINE, t.hairline)
+        surface.border(HAIRLINE, theme.hairline)
     }
 }
 
 /// Flat raised overlay surface matching borderless dark-mode context menus.
 #[must_use]
-pub fn overlay_surface(el: El, radius: f32, t: &Theme) -> El {
-    overlay_fill_surface(el, radius, t.surface_raised, t)
+pub fn overlay_surface(el: El, radius: f32, theme: &Theme) -> El {
+    overlay_fill_surface(el, radius, theme.surface_raised, theme)
 }
 
 /// Flat raised popover surface at a fixed width for app-drawn popovers,
@@ -101,25 +101,26 @@ pub fn overlay_surface(el: El, radius: f32, t: &Theme) -> El {
 ///
 /// The [`RADIUS_CONTROL`] corner is concentric with [`RADIUS_XS`] rows inset
 /// by [`MENU_INSET`], so list bodies should pad by exactly that inset.
-pub fn popover_frame(key: impl Into<String>, width: f32, t: &Theme) -> El {
+pub fn popover_frame(key: impl Into<String>, width: f32, theme: &Theme) -> El {
     overlay_surface(
         col().key(key).w(width).clip_rounded(RADIUS_CONTROL),
         RADIUS_CONTROL,
-        t,
+        theme,
     )
 }
 
 /// Flat raised popover surface for a secondary popover anchored directly over
 /// another raised overlay (such as a submenu or nested access picker).
 ///
-/// Dark mode steps up to `t.surface_nested` so the child separates from its
-/// parent without an outer border; light mode relies on its `t.hairline` edge.
-pub fn nested_popover_frame(key: impl Into<String>, width: f32, t: &Theme) -> El {
+/// Dark mode steps up to `theme.surface_nested` so the child separates from its
+/// parent without an outer border; light mode relies on its `theme.hairline`
+/// edge.
+pub fn nested_popover_frame(key: impl Into<String>, width: f32, theme: &Theme) -> El {
     overlay_fill_surface(
         col().key(key).w(width).clip_rounded(RADIUS_CONTROL),
         RADIUS_CONTROL,
-        t.surface_nested,
-        t,
+        theme.surface_nested,
+        theme,
     )
 }
 
@@ -129,6 +130,10 @@ pub fn nested_popover_frame(key: impl Into<String>, width: f32, t: &Theme) -> El
 /// main axis to the available room. The cross-axis bound keeps side-opening
 /// panels short enough to scroll and dropdowns narrow enough to stay in view.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public anchoring helper signature is shared with viz-desktop; frame, anchor, placement, gap, bounds, and content are independent"
+)]
 pub fn anchored_popover(
     frame: El,
     anchor_key: &str,
@@ -247,22 +252,22 @@ impl ComboboxShell {
         self
     }
 
-    /// Builds the flat combobox shell against `t`.
+    /// Builds the flat combobox shell against `theme`.
     #[must_use]
-    pub fn build(self, t: &Theme) -> El {
+    pub fn build(self, theme: &Theme) -> El {
         let mut shell = col()
             .key(format!("{}-shell", self.key))
             .clip_rounded(RADIUS_CONTROL)
             .w(self.width);
 
         if let Some(header) = self.header {
-            shell = shell.child(header).child(rule(t));
+            shell = shell.child(header).child(rule(theme));
         }
 
         if let Some(search) = self.search {
             shell = shell
                 .child(row().w_full().px(S6).py(S4).child(search))
-                .child(rule(t));
+                .child(rule(theme));
         }
 
         if let Some(list) = self.list {
@@ -272,17 +277,17 @@ impl ComboboxShell {
         }
 
         if let Some(strip) = self.strip {
-            shell = shell.child(rule(t)).child(strip);
+            shell = shell.child(rule(theme)).child(strip);
         }
 
         if let Some(footer) = self.footer {
-            shell = shell.child(rule(t)).child(if self.footer_padded {
+            shell = shell.child(rule(theme)).child(if self.footer_padded {
                 row().w_full().px(S8).py(S6).child(footer)
             } else {
                 footer
             });
         }
-        overlay_fill_surface(shell, RADIUS_CONTROL, t.surface_raised, t)
+        overlay_fill_surface(shell, RADIUS_CONTROL, theme.surface_raised, theme)
     }
 
     /// Builds the combobox shell as a modal anchored dialog with a
@@ -298,19 +303,23 @@ impl ComboboxShell {
         gap: f32,
         a11y_label: &str,
         close: fn(&mut S),
-        t: &Theme,
+        theme: &Theme,
         layer: &mut Vec<El>,
     ) {
         let scrim_key = format!("{}-scrim", self.key);
         let dialog = self
-            .build(t)
+            .build(theme)
             .role("dialog")
             .label(a11y_label)
             .focus_return(anchor)
             .modal(true, close);
         layer.push(scrim(scrim_key, close));
         layer.push(rune_kit::popover::anchored(
-            &t.overlay, dialog, anchor, placement, gap,
+            &theme.overlay,
+            dialog,
+            anchor,
+            placement,
+            gap,
         ));
     }
 }
@@ -323,7 +332,7 @@ pub fn hint_bar<'a>(
     hints: impl IntoIterator<Item = (&'a [&'a str], &'a str)>,
     trailing: Option<(&'a [&'a str], &'a str)>,
     compact: bool,
-    t: &Theme,
+    theme: &Theme,
 ) -> El {
     let mut bar = row()
         .w_full()
@@ -331,33 +340,33 @@ pub fn hint_bar<'a>(
         .gap(if compact { S10 } else { S16 })
         .center_y();
     bar = if compact {
-        bar.py(S6).fill(t.surface_recessed)
+        bar.py(S6).fill(theme.surface_recessed)
     } else {
         bar.h(Size::Large.height())
     };
-    let font = if compact { t.micro } else { t.small };
+    let font = if compact { theme.micro } else { theme.small };
     for (keys, name) in hints {
-        bar = bar.child(hint_pair(keys, name, font, t));
+        bar = bar.child(hint_pair(keys, name, font, theme));
     }
     if let Some((keys, name)) = trailing {
         bar = bar
             .child(rune::spacer())
-            .child(hint_pair(keys, name, font, t));
+            .child(hint_pair(keys, name, font, theme));
     }
     bar
 }
 
-fn hint_pair(keys: &[&str], name: &str, font: rune::TextStyle, t: &Theme) -> El {
+fn hint_pair(keys: &[&str], name: &str, font: rune::TextStyle, theme: &Theme) -> El {
     let mut item = row().gap(S4).center_y();
     if !keys.is_empty() {
-        item = item.child(Keybind::new(keys).build(&t.overlay));
+        item = item.child(Keybind::new(keys).build(&theme.overlay));
     }
-    item.child(text(name).font(font).color(t.faint))
+    item.child(text(name).font(font).color(theme.faint))
 }
 
 /// Flat drawer tucked cleanly behind the composer's top border (`@`/`$`/`/`
 /// completion menus, approvals, questions).
-pub fn tucked_drawer(key: impl Into<String>, order: i16, body: El, t: &Theme) -> El {
+pub fn tucked_drawer(key: impl Into<String>, order: i16, body: El, theme: &Theme) -> El {
     col()
         .key(key)
         .paint_order(order)
@@ -365,8 +374,8 @@ pub fn tucked_drawer(key: impl Into<String>, order: i16, body: El, t: &Theme) ->
         .mb(-COMPOSER_DRAWER_OVERLAP)
         .pb(COMPOSER_DRAWER_OVERLAP)
         .corners([RADIUS_CARD, RADIUS_CARD, 0.0, 0.0])
-        .fill(t.surface_drawer)
-        .border(HAIRLINE, t.hairline)
+        .fill(theme.surface_drawer)
+        .border(HAIRLINE, theme.hairline)
         .transition(motion::tucked_menu())
         .child(body)
 }
@@ -383,7 +392,7 @@ pub enum ScrollMode {
 
 /// Standard scroll viewport with linear `16pt` scroll edge fades, scroll
 /// anchoring, `12pt` reveal margin, and themed overlay scrollbar.
-pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, t: &Theme) -> El {
+pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, theme: &Theme) -> El {
     col()
         .key(key)
         .w_full()
@@ -396,7 +405,7 @@ pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, t:
         .scroll_fade(ScrollFade::strength(S16).linear())
         .scroll_margin(S12)
         .child(content)
-        .scroll_bar_styled(ScrollBarStyle::scroll_view(&t.k))
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.k))
 }
 
 /// Mounts a full-screen flat image lightbox backed by `rune_kit::Preview` with
@@ -415,20 +424,20 @@ pub fn image_lightbox<S: 'static>(
     on_close: fn(&mut S, &mut rune::Tx),
     overlay: Option<El>,
     reduced: bool,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) {
     layer.push(
         rune::el()
             .key(scrim_key)
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(t.scrim)
+            .fill(theme.scrim)
             .transition(motion::scrim()),
     );
     let viewer = rune_kit::Preview::new(lens, natural, picture)
         .icons(&super::MINUS, &super::PLUS)
         .on_close(on_close)
-        .build(zoom, &t.overlay, window, reduced);
+        .build(zoom, &theme.overlay, window, reduced);
     layer.push(viewer.children(overlay));
 }
 

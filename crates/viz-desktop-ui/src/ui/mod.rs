@@ -74,20 +74,20 @@ pub enum NavKey {
 
 /// Keycaps for `chord` in an overlay surface.
 #[must_use]
-pub fn keybind(chord: Bind, t: &Theme) -> El {
-    rune_kit::Keybind::new(&chord.keycaps()).build(&t.overlay)
+pub fn keybind(chord: Bind, theme: &Theme) -> El {
+    rune_kit::Keybind::new(&chord.keycaps()).build(&theme.overlay)
 }
 
 /// A horizontal hairline across its parent, snapped to whole device pixels.
 #[must_use]
-pub fn rule(t: &Theme) -> El {
-    rune::hairline(t.hairline).w_full().a11y_hidden()
+pub fn rule(theme: &Theme) -> El {
+    rune::hairline(theme.hairline).w_full().a11y_hidden()
 }
 
 /// A section title: small, medium, muted.
 #[must_use]
-pub fn section(label: &str, t: &Theme) -> El {
-    text(label).font(t.small_medium).color(t.muted)
+pub fn section(label: &str, theme: &Theme) -> El {
+    text(label).font(theme.small_medium).color(theme.muted)
 }
 
 /// A glyph centered in an icon-wide box one line tall, so it sits on the first
@@ -117,27 +117,27 @@ pub fn drag_guard(key: &str) -> El {
 /// Circular ring spinner (`rune_kit::Loader`), paused at 12 o'clock under
 /// reduced motion.
 #[must_use]
-pub fn radar(size: f32, color: Color, t: &Theme) -> El {
-    Loader::new().size(size).color(color).build(&t.k)
+pub fn radar(size: f32, color: Color, theme: &Theme) -> El {
+    Loader::new().size(size).color(color).build(&theme.k)
 }
 
 /// Accent circular spinner at [`ICON_SMALL`] size.
 #[must_use]
-pub fn spinner(t: &Theme) -> El {
-    radar(ICON_SMALL, t.accent, t)
+pub fn spinner(theme: &Theme) -> El {
+    radar(ICON_SMALL, theme.accent, theme)
 }
 
 /// Makes `row` an expand/collapse control: button role, `expanded` state,
 /// hover wash and group, and a keyboard focus ring. Callers add the
 /// [`disclosure_chevron`], layout, and press handler.
 #[must_use]
-pub fn disclosure(row: El, open: bool, t: &Theme) -> El {
+pub fn disclosure(row: El, open: bool, theme: &Theme) -> El {
     row.role("button")
         .expanded(open)
-        .hover(t.hover_wash)
+        .hover(theme.hover_wash)
         .hover_group()
         .focusable(true)
-        .focus_ring(HAIRLINE, -HAIRLINE, t.accent)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
 }
 
 /// Button state for a two-state toggle that opens nothing (a chosen answer,
@@ -147,6 +147,10 @@ pub fn disclosure(row: El, open: bool, t: &Theme) -> El {
 /// reads `aria-pressed`. `expanded` is for menu and popover triggers; on a
 /// toggle it announced a collapsed popup that does not exist.
 #[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public API consumed by viz-desktop with independent on and disabled flags; replacing them with an enum would change an out-of-scope call site"
+)]
 pub const fn toggle_state(on: bool, disabled: bool) -> rune_kit::State {
     if disabled {
         rune_kit::State::Disabled
@@ -159,11 +163,11 @@ pub const fn toggle_state(on: bool, disabled: bool) -> rune_kit::State {
 
 /// The right-pointing chevron of a [`disclosure`] that turns down when open.
 #[must_use]
-pub fn disclosure_chevron(open: bool, size: f32, t: &Theme) -> El {
+pub fn disclosure_chevron(open: bool, size: f32, theme: &Theme) -> El {
     crate::motion::chevron(&CHEVRON, size, open, std::f32::consts::FRAC_PI_2)
         .key("chevron")
-        .color(t.faint)
-        .group_color(t.text)
+        .color(theme.faint)
+        .group_color(theme.text)
         .a11y_hidden()
 }
 
@@ -178,35 +182,50 @@ pub fn nav_key(ev: &KeyEvent, has_preedit: bool, tx: &Tx) -> Option<NavKey> {
     if ev.mods.ctrl {
         return ctrl_nav_key(&ev.key);
     }
-    match ev.key {
-        Key::Down => Some(NavKey::Down),
-        Key::Up => Some(NavKey::Up),
-        Key::Enter if !tx.key_repeat() => Some(NavKey::Enter),
-        Key::Escape => Some(NavKey::Escape),
-        _ => None,
+    if matches!(ev.key, Key::Down) {
+        return Some(NavKey::Down);
     }
+    if matches!(ev.key, Key::Up) {
+        return Some(NavKey::Up);
+    }
+    if matches!(ev.key, Key::Enter) && !tx.key_repeat() {
+        return Some(NavKey::Enter);
+    }
+    if matches!(ev.key, Key::Escape) {
+        return Some(NavKey::Escape);
+    }
+    None
 }
 
 /// Decodes Emacs-style `Ctrl+N` / `Ctrl+P` list navigation keys.
 #[must_use]
 pub fn ctrl_nav_key(key: &Key) -> Option<NavKey> {
-    match key {
-        Key::Text(t) if t.eq_ignore_ascii_case("n") => Some(NavKey::Down),
-        Key::Text(t) if t.eq_ignore_ascii_case("p") => Some(NavKey::Up),
-        Key::Command('n' | 'N') => Some(NavKey::Down),
-        Key::Command('p' | 'P') => Some(NavKey::Up),
-        _ => None,
+    if let Key::Text(text) = key {
+        if text.eq_ignore_ascii_case("n") {
+            return Some(NavKey::Down);
+        }
+        if text.eq_ignore_ascii_case("p") {
+            return Some(NavKey::Up);
+        }
+        return None;
     }
+    if matches!(key, Key::Command('n' | 'N')) {
+        return Some(NavKey::Down);
+    }
+    if matches!(key, Key::Command('p' | 'P')) {
+        return Some(NavKey::Up);
+    }
+    None
 }
 
 /// Selectable wrapped monospace code block body.
 #[must_use]
-pub fn code(body: &str, t: &Theme) -> El {
+pub fn code(body: &str, theme: &Theme) -> El {
     text(body)
-        .font(t.mono)
-        .color(t.text)
+        .font(theme.mono)
+        .color(theme.text)
         .wrap_anywhere()
         .w_full()
         .selectable(true)
-        .selection_color(t.k.selection())
+        .selection_color(theme.k.selection())
 }

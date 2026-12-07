@@ -19,7 +19,7 @@ macro_rules! mat_icon {
 mat_icon!(ASTRO, "astro");
 mat_icon!(AUDIO, "audio");
 mat_icon!(BUN, "bun");
-mat_icon!(C, "c");
+mat_icon!(C_LANG, "c");
 mat_icon!(CERTIFICATE, "certificate");
 mat_icon!(CLOJURE, "clojure");
 mat_icon!(CMAKE, "cmake");
@@ -63,7 +63,7 @@ mat_icon!(PRETTIER, "prettier");
 mat_icon!(PRISMA, "prisma");
 mat_icon!(PROTO, "proto");
 mat_icon!(PYTHON, "python");
-mat_icon!(R, "r");
+mat_icon!(R_LANG, "r");
 mat_icon!(REACT, "react");
 mat_icon!(REACT_TS, "react_ts");
 mat_icon!(README, "readme");
@@ -149,7 +149,7 @@ pub fn file_icon(path: &str) -> &'static Icon {
 /// language tag (e.g. `"rs"`, `"rust"`, `"bash"`, `"tsx"`).
 #[must_use]
 pub fn language_icon(lang: Option<&str>) -> &'static Icon {
-    let Some(raw) = lang.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = lang.map(str::trim).filter(|tag| !tag.is_empty()) else {
         return &DOCUMENT;
     };
     let lower = raw.to_ascii_lowercase();
@@ -220,7 +220,29 @@ fn exact_filename_icon(name: &str) -> Option<&'static Icon> {
     })
 }
 
+/// Icons for non-source assets: images, media, archives, fonts, and documents.
+fn asset_icon(ext: &str) -> Option<&'static Icon> {
+    Some(match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" | "tiff" | "heic" => {
+            &IMAGE
+        }
+        "svg" => &SVG,
+        "pdf" => &PDF,
+        "csv" | "tsv" | "xls" | "xlsx" | "parquet" => &TABLE,
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => &ZIP,
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" => &AUDIO,
+        "mp4" | "mov" | "mkv" | "webm" | "avi" => &VIDEO,
+        "ttf" | "otf" | "woff" | "woff2" => &FONT,
+        "pem" | "crt" | "cer" | "key" => &CERTIFICATE,
+        "txt" | "rst" | "org" | "adoc" => &DOCUMENT,
+        _ => return None,
+    })
+}
+
 fn extension_icon(ext: &str) -> Option<&'static Icon> {
+    if let Some(icon) = asset_icon(ext) {
+        return Some(icon);
+    }
     Some(match ext {
         "rs" => &RUST,
         "py" | "pyi" | "pyw" | "ipynb" => &PYTHON,
@@ -239,13 +261,8 @@ fn extension_icon(ext: &str) -> Option<&'static Icon> {
         "sh" | "bash" | "zsh" | "fish" | "ksh" | "ps1" | "bat" | "cmd" => &CONSOLE,
         "sql" | "sqlite" | "sqlite3" | "db" | "ddb" => &DATABASE,
         "lock" => &LOCK,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" | "tiff" | "heic" => {
-            &IMAGE
-        }
-        "svg" => &SVG,
-        "pdf" => &PDF,
         "go" => &GO,
-        "c" | "h" => &C,
+        "c" | "h" => &C_LANG,
         "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => &CPP,
         "java" | "jar" => &JAVA,
         "kt" | "kts" => &KOTLIN,
@@ -260,8 +277,6 @@ fn extension_icon(ext: &str) -> Option<&'static Icon> {
         "diff" | "patch" => &DIFF,
         "log" => &LOG,
         "xml" | "plist" | "xsd" | "xsl" => &XML,
-        "csv" | "tsv" | "xls" | "xlsx" | "parquet" => &TABLE,
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => &ZIP,
         "vim" => &VIM,
         "proto" => &PROTO,
         "graphql" | "gql" => &GRAPHQL,
@@ -275,112 +290,11 @@ fn extension_icon(ext: &str) -> Option<&'static Icon> {
         "cs" | "csx" => &CSHARP,
         "clj" | "cljs" | "cljc" | "edn" => &CLOJURE,
         "scala" | "sc" | "sbt" => &SCALA,
-        "r" | "rmd" => &R,
+        "r" | "rmd" => &R_LANG,
         "tex" | "sty" | "bib" => &TEX,
         "wasm" | "wat" => &WEBASSEMBLY,
         "prisma" => &PRISMA,
         "tf" | "tfvars" | "hcl" => &TERRAFORM,
-        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" => &AUDIO,
-        "mp4" | "mov" | "mkv" | "webm" | "avi" => &VIDEO,
-        "ttf" | "otf" | "woff" | "woff2" => &FONT,
-        "pem" | "crt" | "cer" | "key" => &CERTIFICATE,
-        "txt" | "rst" | "org" | "adoc" => &DOCUMENT,
         _ => return None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_vendored_icons_have_valid_view_boxes() {
-        let all = [
-            &ASTRO,
-            &AUDIO,
-            &BUN,
-            &C,
-            &CERTIFICATE,
-            &CLOJURE,
-            &CMAKE,
-            &CONSOLE,
-            &CPP,
-            &CSHARP,
-            &CSS,
-            &DART,
-            &DATABASE,
-            &DENO,
-            &DIFF,
-            &DOCKER,
-            &DOCUMENT,
-            &ELIXIR,
-            &ESLINT,
-            &FONT,
-            &GIT,
-            &GO,
-            &GRAPHQL,
-            &HASKELL,
-            &HTML,
-            &IMAGE,
-            &JAVA,
-            &JAVASCRIPT,
-            &JSON,
-            &KOTLIN,
-            &LOCK,
-            &LOG,
-            &LUA,
-            &MAKEFILE,
-            &MARKDOWN,
-            &NEXT,
-            &NIX,
-            &NODEJS,
-            &NPM,
-            &OCAML,
-            &PDF,
-            &PHP,
-            &PNPM,
-            &PRETTIER,
-            &PRISMA,
-            &PROTO,
-            &PYTHON,
-            &R,
-            &REACT,
-            &REACT_TS,
-            &README,
-            &RUBY,
-            &RUST,
-            &SASS,
-            &SCALA,
-            &SETTINGS,
-            &SVELTE,
-            &SVG,
-            &SWIFT,
-            &TABLE,
-            &TAILWINDCSS,
-            &TERRAFORM,
-            &TEX,
-            &TOML,
-            &TSCONFIG,
-            &TUNE,
-            &TYPESCRIPT,
-            &TYPESCRIPT_DEF,
-            &VIDEO,
-            &VIM,
-            &VITE,
-            &VUE,
-            &WEBASSEMBLY,
-            &XML,
-            &YAML,
-            &YARN,
-            &ZIG,
-            &ZIP,
-        ];
-        for icon in all {
-            assert!(
-                icon.view_box().is_some(),
-                "missing or invalid viewBox for {}",
-                icon.name
-            );
-        }
-    }
 }

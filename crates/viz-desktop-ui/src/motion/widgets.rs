@@ -41,6 +41,10 @@ pub fn chevron(glyph: &'static Icon, size: f32, open: bool, open_radians: f32) -
 
 /// Fixed-box in-place icon swap using additive dissolve (no midpoint alpha dip)
 /// and crisp scale morphing (Send <-> Stop, Copy <-> Check, running <-> done).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public widget signature is shared with viz-desktop, which keeps the six semantic parameters"
+)]
 pub fn icon_morph(
     slot_key: impl Into<String>,
     state_key: impl Into<String>,
@@ -72,6 +76,10 @@ pub fn icon_morph(
 ///
 /// Pass `trailing = true` for right-aligned counters (`+42`, `10s`) so adding
 /// a digit widens to the left without shifting surviving columns.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public widget signature is shared with viz-desktop; the counter needs its key, label, value, type, ink, alignment, and kit"
+)]
 pub fn rolling_count(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -79,7 +87,7 @@ pub fn rolling_count(
     font: TextStyle,
     color: Color,
     trailing: bool,
-    k: &Kit,
+    kit: &Kit,
 ) -> El {
     let mut rolling = RollingText::new(key, label)
         .font(font)
@@ -89,12 +97,12 @@ pub fn rolling_count(
     if trailing {
         rolling = rolling.trailing();
     }
-    rolling.build(k)
+    rolling.build(kit)
 }
 
 /// Right-aligned `+added -removed` rolling diff stat pair in tabular monospace.
 #[must_use]
-pub fn rolling_diff_stat(key_prefix: &str, added: u32, removed: u32, t: &Theme) -> El {
+pub fn rolling_diff_stat(key_prefix: &str, added: u32, removed: u32, theme: &Theme) -> El {
     row()
         .key(format!("{key_prefix}-stat"))
         .gap(S6)
@@ -103,19 +111,19 @@ pub fn rolling_diff_stat(key_prefix: &str, added: u32, removed: u32, t: &Theme) 
             format!("{key_prefix}-add"),
             format!("+{added}"),
             f64::from(added),
-            t.mono_small,
-            t.success,
+            theme.mono_small,
+            theme.success,
             true,
-            &t.k,
+            &theme.k,
         ))
         .child(rolling_count(
             format!("{key_prefix}-del"),
             format!("-{removed}"),
             f64::from(removed),
-            t.mono_small,
-            t.danger,
+            theme.mono_small,
+            theme.danger,
             true,
-            &t.k,
+            &theme.k,
         ))
 }
 

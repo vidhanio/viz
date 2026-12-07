@@ -12,50 +12,36 @@ use crate::{
 
 /// A frameless modal sheet without a header row (for the command palette or
 /// custom top search overlays).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public sheet signature is shared with viz-desktop; key, label, width, close handler, body, theme, and layer are all distinct"
+)]
 pub fn sheet<S: 'static>(
     key: &str,
     label: &str,
     width: f32,
     close: impl Fn(&mut S) + 'static,
     body: impl IntoIterator<Item = El>,
-    t: &Theme,
-    layer: &mut Vec<El>,
-) {
-    modal(
-        key,
-        col().label(label).children(body),
-        width,
-        close,
-        t,
-        layer,
-    );
-}
-
-/// Mounts a flat opaque modal panel (`t.surface_raised`) over a scrim
-/// (`t.scrim`) with Escape and outside-click dismissal.
-fn modal<S: 'static>(
-    key: &str,
-    panel: El,
-    width: f32,
-    close: impl Fn(&mut S) + 'static,
-    t: &Theme,
+    theme: &Theme,
     layer: &mut Vec<El>,
 ) {
     let panel = overlay_surface(
-        panel
+        col()
+            .label(label)
+            .children(body)
             .key(format!("{key}-dialog"))
             .role("dialog")
             .w_full()
             .max_w(width),
         RADIUS_SURFACE,
-        t,
+        theme,
     )
     .clip_rounded(RADIUS_SURFACE)
     .transition(motion::dialog())
     .modal(true, close);
     layer.push(
         rune_kit::scrim(format!("{key}-scrim"), |_: &mut S| {})
-            .fill(t.scrim)
+            .fill(theme.scrim)
             .transition(motion::scrim())
             .a11y_hidden(),
     );
@@ -72,10 +58,10 @@ fn modal<S: 'static>(
 
 /// A dialog's quiet middle-truncated subject (a path or thread title), placed
 /// first in its body.
-pub fn dialog_subject(subject: &str, t: &Theme) -> El {
+pub fn dialog_subject(subject: &str, theme: &Theme) -> El {
     text(subject)
-        .font(t.ui_medium)
-        .color(t.text)
+        .font(theme.ui_medium)
+        .color(theme.text)
         .truncate_middle()
         .w_full()
         .px(DIALOG_INSET)
@@ -99,19 +85,16 @@ pub fn dialog_actions(buttons: impl IntoIterator<Item = El>) -> El {
 }
 
 /// The standard ghost `Cancel` button that dismisses a dialog via `close`.
-pub fn dialog_cancel<S: 'static>(close: impl Fn(&mut S) + 'static, t: &Theme) -> El {
+pub fn dialog_cancel<S: 'static>(close: impl Fn(&mut S) + 'static, theme: &Theme) -> El {
     Button::new("Cancel")
         .variant(ButtonVariant::Ghost)
         .control_size(Size::Default.kit())
         .on_press(close)
-        .build(&t.k)
+        .build(&theme.k)
 }
 
 /// A confirmation dialog for a sidebar action.
-#[expect(
-    missing_debug_implementations,
-    reason = "holds Rune elements and hooks, which are not Debug"
-)]
+#[derive(Debug)]
 pub struct DialogForm<'a> {
     pub title: &'a str,
     /// What the action is about, as [`dialog_subject`].
@@ -127,16 +110,16 @@ impl DialogForm<'_> {
         self,
         close: impl Fn(&mut S) + Clone + 'static,
         submit: impl Fn(&mut S, &mut Tx) + Clone + 'static,
-        t: &Theme,
+        theme: &Theme,
         layer: &mut Vec<El>,
     ) {
         let actions = dialog_actions([
-            dialog_cancel(close.clone(), t),
+            dialog_cancel(close.clone(), theme),
             Button::new(self.action)
                 .variant(self.variant)
                 .control_size(Size::Default.kit())
                 .on_press_tx(submit)
-                .build(&t.k),
+                .build(&theme.k),
         ]);
         let mut dialog = rune_kit::Dialog::new("edit", self.title)
             .open(true)
@@ -146,10 +129,10 @@ impl DialogForm<'_> {
             dialog = dialog.description(detail);
         }
         if let Some(subject) = self.subject {
-            dialog = dialog.child(dialog_subject(subject, t));
+            dialog = dialog.child(dialog_subject(subject, theme));
         }
         dialog
             .child(dialog_body(None, actions))
-            .build(&t.overlay, layer);
+            .build(&theme.overlay, layer);
     }
 }
