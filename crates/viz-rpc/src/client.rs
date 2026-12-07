@@ -12,7 +12,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, ReadHalf},
     net::UnixStream,
     sync::{mpsc, oneshot, watch},
     time::timeout,
@@ -226,8 +226,12 @@ struct Opened {
 }
 
 impl Opened {
-    /// Opens `endpoint`, buffering the stream for the handshake.
-    async fn open(endpoint: &Endpoint) -> Result<Self> {
+    /// Opens `endpoint` and completes the handshake within one deadline.
+    ///
+    /// The returned [`Opened`] is the same buffered stream the handshake used,
+    /// so a server that sent the reply and the first notification together does
+    /// not lose the notification.
+    async fn connect(endpoint: &Endpoint, request: &HelloRequest) -> Result<(Self, Hello)> {
         let name = endpoint.to_string();
         let (io, ssh): (Box<dyn Io>, _) = match endpoint {
             Endpoint::Unix { path } => {
@@ -253,23 +257,15 @@ impl Opened {
                 )
             }
         };
-        Ok(Self {
+        let mut opened = Self {
             lines: Lines::new(io),
             ssh,
-        })
-    }
-
-    /// Completes the handshake within one deadline.
-    ///
-    /// The returned [`Opened`] is the same buffered stream the handshake used,
-    /// so a server that sent the reply and the first notification together does
-    /// not lose the notification.
-    async fn handshake(mut self, request: &HelloRequest) -> Result<(Self, Hello)> {
-        let result = timeout(HELLO_TIMEOUT, self.exchange_hello(request)).await;
+        };
+        let result = timeout(HELLO_TIMEOUT, opened.exchange_hello(request)).await;
         match result {
-            Ok(Ok(hello)) => Ok((self, hello)),
-            Ok(Err(failed)) => Err(self.failure(failed).await),
-            Err(_) => Err(self.failure(Failed::Timeout).await),
+            Ok(Ok(hello)) => Ok((opened, hello)),
+            Ok(Err(failed)) => Err(opened.failure(failed).await),
+            Err(_) => Err(opened.failure(Failed::Timeout).await),
         }
     }
 
@@ -397,8 +393,7 @@ pub async fn dial_peer(
     endpoint: &Endpoint,
     hello: &HelloRequest,
 ) -> Result<(BufReader<Box<dyn Io>>, Hello)> {
-    let opened = Opened::open(endpoint).await?;
-    let (opened, hello) = opened.handshake(hello).await?;
+    let (opened, hello) = Opened::connect(endpoint, hello).await?;
     Ok((opened.lines.into_inner(), hello))
 }
 
@@ -459,8 +454,7 @@ impl Client {
         hello: &HelloRequest,
         deliver: bool,
     ) -> Result<Connection> {
-        let opened = Opened::open(endpoint).await?;
-        let (opened, hello) = opened.handshake(hello).await?;
+        let (opened, hello) = Opened::connect(endpoint, hello).await?;
         // The first lookup reads the machine id; later calls use the cache.
         let local = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
             .await
@@ -480,9 +474,26 @@ impl Client {
         };
         // Split the buffered reader so already-read frames stay on the read
         // half while the writer drains its own queue independently.
-        let (read, write) = tokio::io::split(opened.lines.into_inner());
-        let (outgoing, lines) = mpsc::channel(WRITE_QUEUE);
-        let writer = tokio::spawn(Writer { write, control }.run(lines));
+        let (read, mut write) = tokio::io::split(opened.lines.into_inner());
+        let (outgoing, mut lines) = mpsc::channel::<String>(WRITE_QUEUE);
+        // There is deliberately no write timeout: a blocked peer write must
+        // not close a healthy connection, while the reader stays free to
+        // notice EOF.
+        let writer = tokio::spawn(async move {
+            while let Some(line) = lines.recv().await {
+                let result = async {
+                    write.write_all(line.as_bytes()).await?;
+                    write.write_all(b"\n").await
+                }
+                .await;
+                if let Err(error) = result {
+                    let _sent = control.send(Control::Close(
+                        format!("writing to the server: {error}").into(),
+                    ));
+                    return;
+                }
+            }
+        });
         let actor = Actor {
             reader: Lines::new(read),
             calls: call_rx,
@@ -724,37 +735,5 @@ impl Actor {
             },
             Err(error) => Some(format!("the server sent an invalid notification: {error}").into()),
         }
-    }
-}
-
-/// Writes encoded lines for one connection, reporting a failed write to the
-/// connection actor.
-struct Writer {
-    /// The write half, split from the buffered reader.
-    write: WriteHalf<BufReader<Box<dyn Io>>>,
-    /// Receives the close reason and cancellation instructions.
-    control: mpsc::UnboundedSender<Control>,
-}
-
-impl Writer {
-    /// Writes admitted lines until the queue closes or a write fails.
-    ///
-    /// There is deliberately no write timeout: a blocked peer write must not
-    /// close a healthy connection, while the reader stays free to notice EOF.
-    async fn run(mut self, mut lines: mpsc::Receiver<String>) {
-        while let Some(line) = lines.recv().await {
-            if let Err(error) = self.write_line(&line).await {
-                let _sent = self.control.send(Control::Close(
-                    format!("writing to the server: {error}").into(),
-                ));
-                return;
-            }
-        }
-    }
-
-    /// Writes one line, appending the framing newline.
-    async fn write_line(&mut self, line: &str) -> std::io::Result<()> {
-        self.write.write_all(line.as_bytes()).await?;
-        self.write.write_all(b"\n").await
     }
 }
