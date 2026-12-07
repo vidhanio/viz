@@ -9,17 +9,17 @@ use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use viz_protocol::{
-    AnswerChild, AnswerRequest, AttachmentContent, Base64Bytes, BranchList, BrowseFolders,
-    CancelChild, ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread,
-    DeleteDraft, DeleteThread, DraftSaved, Empty, EntryContent, EnvironmentList, FileBytes,
-    FileList, FileRoot, HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession,
-    LaunchThread, ListBranches, ListChildren, ListEntries, ListEnvironments, ListHarnessSessions,
-    ListHarnesses, ListProjects, ListRequests, ListThreads, ListWorktrees, Method, MoveThread,
-    ProjectResult, ReadAttachment, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile,
-    ReadFileBytes, ReadGitDiff, ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree,
-    RenameProject, RetrySetup, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput,
-    StageBlob, StopThread, ThreadStateResult, TriageThread, Unwatch, UnwatchGit, UpdateThread,
-    WaitThread, Watch, WatchGit, WatchWorkspace, limits,
+    AnswerChild, AnswerRequest, Base64Bytes, BlobContent, BranchList, BrowseFolders, CancelChild,
+    ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread, DeleteDraft,
+    DeleteThread, DraftSaved, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot,
+    HarnessList, HarnessOptions, HarnessOptionsResult, ImportSession, LaunchThread, ListBranches,
+    ListChildren, ListEntries, ListEnvironments, ListHarnessSessions, ListHarnesses, ListProjects,
+    ListRequests, ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob,
+    ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff,
+    ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup,
+    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
+    TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace,
+    limits,
 };
 
 use crate::{
@@ -36,16 +36,6 @@ pub(crate) enum Principal {
     Local,
     /// Peer environment asserted by a caller on the private Unix socket.
     Peer(Arc<str>),
-}
-
-impl Principal {
-    /// Stable principal key scoping staged content-plane blobs.
-    pub(crate) fn key(&self) -> String {
-        match self {
-            Self::Local => "local".to_owned(),
-            Self::Peer(id) => format!("peer:{id}"),
-        }
-    }
 }
 
 /// Authenticated caller context threaded through every RPC dispatch and
@@ -158,16 +148,16 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 })
             })
         })),
-        ReadAttachment::NAME => Some(Route::Service(|server, ctx, raw| {
+        ReadBlob::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
-                let input = ctx.params::<ReadAttachment>(raw)?;
+                let input = ctx.params::<ReadBlob>(raw)?;
                 let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, input.max_bytes);
                 let (bytes, total, mime) = server
                     .workspace
-                    .read_attachment(input.thread, &input.attachment, limit)
+                    .read_blob_content(&input.blob, limit)
                     .await?;
-                whole("attachment", total, limit)?;
-                encode_response::<ReadAttachment>(AttachmentContent {
+                whole("blob", total, limit)?;
+                encode_response::<ReadBlob>(BlobContent {
                     mime,
                     data: Base64Bytes(bytes),
                 })
@@ -213,18 +203,18 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 )
             })
         })),
-        StageBlob::NAME => Some(Route::Service(|server, ctx, raw| {
+        PutBlob::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
-                let input = ctx.params::<StageBlob>(raw)?;
+                let input = ctx.params::<PutBlob>(raw)?;
                 whole(
                     "blob",
                     input.data.0.len() as u64,
                     limits::ATTACHMENT_TOTAL_BYTES,
                 )?;
-                encode_response::<StageBlob>(
+                encode_response::<PutBlob>(
                     server
                         .workspace
-                        .stage_blob(&ctx.principal.key(), input.name, input.mime, input.data.0)
+                        .put_blob(input.name, input.mime, input.data.0)
                         .await?,
                 )
             })

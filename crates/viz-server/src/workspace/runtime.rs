@@ -8,7 +8,7 @@ use std::sync::Arc;
 use viz_protocol::ThreadId;
 
 use super::{
-    Workspace, blobs,
+    Workspace,
     db::Tx,
     runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
     sessions::{Bound, SessionSlot, persist_snapshot},
@@ -147,7 +147,7 @@ impl Workspace {
             Some(output) => (output.session, output.entries, output.snapshot),
             None => (String::new(), Vec::new(), None),
         };
-        let extracted = blobs::extract_media_blobs(self, &mut entries, None).await?;
+        self.blobs.extract_media(&mut entries, None).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
             publisher.push(self, Some(thread), &session, entry).await?;
@@ -173,7 +173,6 @@ impl Workspace {
                         runs::SettlementBatch {
                             session: &session,
                             publications: &publications,
-                            media: &extracted,
                             snapshot,
                             catalogue: &ws.catalogue,
                             natural: settlement,
@@ -252,9 +251,11 @@ impl Workspace {
         turn: &Turn,
     ) -> Result<Finished, Error> {
         let Bound { session, .. } = self.session(thread, slot, &turn.cancel).await?;
-        let files =
-            blobs::materialize(self, thread, claim.id, claim.prompt.attachments().collect())
-                .await?;
+        let dest = self.attachment_dir(thread).join(claim.id.to_string());
+        let files = self
+            .blobs
+            .materialize(&dest, claim.prompt.attachments().collect())
+            .await?;
         let prompt = claim.prompt;
         let (cwd, handoff, saved) = self
             .db
@@ -317,7 +318,9 @@ impl Workspace {
         mut live: Option<viz_acp::LiveTurn>,
         snapshot: Option<SessionSnapshot>,
     ) -> Result<(), Error> {
-        let extracted = blobs::extract_media_blobs(self, &mut entries, live.as_mut()).await?;
+        self.blobs
+            .extract_media(&mut entries, live.as_mut())
+            .await?;
         let mut publisher = Publisher::default();
         for entry in entries {
             publisher.push(self, Some(thread), session, entry).await?;
@@ -331,7 +334,6 @@ impl Workspace {
                     return Ok(());
                 }
                 let persisted = !prepared.is_empty() || snapshot.is_some();
-                blobs::link_media_blobs(tx, thread, &extracted).await?;
                 let relist = match snapshot {
                     Some(snapshot) => {
                         persist_snapshot(tx, thread, snapshot, None, &ws.catalogue).await?
@@ -589,7 +591,6 @@ mod tests {
                         runs::SettlementBatch {
                             session: "session",
                             publications: &publications,
-                            media: &[],
                             snapshot: None,
                             catalogue: &catalogue,
                             natural,

@@ -17,7 +17,7 @@ use viz_protocol::{
 
 use crate::{
     Client, Error,
-    draft::{DraftAttachment, stage_prompt_attachments},
+    draft::{DraftAttachment, upload_prompt_attachments},
 };
 
 /// Which composer target initiated an asynchronous attachment read.
@@ -63,7 +63,7 @@ pub enum SubmissionOutcome {
 }
 
 impl Submission {
-    /// Stages `attachments`, then submits once under `id`.
+    /// Uploads `attachments`, then submits once under `id`.
     pub async fn submit(
         self,
         client: &Client,
@@ -82,7 +82,7 @@ impl Submission {
                     }
                     launch.request_id = Some(id);
                     if let Some(prompt) = &mut launch.prompt {
-                        stage_prompt_attachments(client, attachments, prompt).await?;
+                        upload_prompt_attachments(client, attachments, prompt).await?;
                     }
                     Ok(SubmissionOutcome::Created(
                         client.request(launch.as_ref()).await?,
@@ -94,7 +94,7 @@ impl Submission {
                 async {
                     input.request_id = Some(id);
                     if let Some(prompt) = &mut input.prompt {
-                        stage_prompt_attachments(client, attachments, prompt).await?;
+                        upload_prompt_attachments(client, attachments, prompt).await?;
                     }
                     Ok(SubmissionOutcome::Sent(client.request(&input).await?))
                 }

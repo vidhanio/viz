@@ -68,14 +68,14 @@ pub use lifecycle::{
 };
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
-    AttachmentContent, Base64Bytes, BlobInfo, BranchList, ConfigureThread, CreateProject,
-    DeleteThread, Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot,
-    FileSearchKind, FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult,
-    LineWindow, ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread,
-    Moved, OptionChange, Patch, ProjectList, ProjectResult, ReadAttachment, ReadEntry, ReadFile,
+    Base64Bytes, BlobContent, BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread,
+    Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot, FileSearchKind,
+    FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult, LineWindow,
+    ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread, Moved,
+    OptionChange, Patch, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadEntry, ReadFile,
     ReadFileBytes, ReadRequestBody, RemoveProject, RemoveWorktree, RenameProject, RequestPage,
-    RetrySetup, SearchFiles, SendInput, Sent, StageBlob, StopScope, StopThread, Stopped,
-    UpdateThread, Worktree, WorktreeList,
+    RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread, Stopped, UpdateThread,
+    Worktree, WorktreeList,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
@@ -208,11 +208,11 @@ macro_rules! with_methods {
     ($callback:ident) => {
         $callback! {
             server $crate::ListEnvironments => "environments.list", EnvironmentList, OP;
-            server $crate::ReadAttachment => "attachment.read", AttachmentContent, OP;
+            server $crate::ReadBlob => "blob.read", BlobContent, OP;
             server $crate::ReadFileBytes => "file.read", FileBytes, OP;
             server $crate::ReadEntry => "entry.read", EntryContent, OP_PEER;
             server $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER;
-            server $crate::StageBlob => "blob.stage", BlobInfo, OP_PEER;
+            server $crate::PutBlob => "blob.put", BlobInfo, OP_PEER;
             delegations $crate::CancelChild => "thread.cancelChild", ChildThread, OP;
             delegations $crate::DelegateThread => "thread.delegate", ChildThread, OP;
             delegations $crate::ListChildren => "threads.children", ChildThreads, OP;

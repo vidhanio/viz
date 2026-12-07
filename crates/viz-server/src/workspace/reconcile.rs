@@ -1,20 +1,19 @@
 //! Reconciliation of the files and checkouts the workspace database owns.
 //!
 //! SQLite is the single source of truth for:
-//! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`), kept
-//!   while `thread_attachments` or a transcript payload references them.
+//! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`), swept by
+//!   mark-and-sweep GC once older than one hour and unreferenced by
+//!   `entries.payload_blob`, `drafts.prompt`, `runs.prompt`, `entries.data`, or
+//!   `delegated_runs.input`.
 //! - Materialized read-only harness attachment directories
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<thread>`), owned
-//!   by `threads.cwd` or a registered `projects.path`. An unowned one is swept
-//!   only once its modification time is older than the staging TTL, which
-//!   covers a launch between creating the directory and committing its row.
+//!   by `threads.cwd` or a registered `projects.path`, swept once older than
+//!   the scratch grace window.
 //!
 //! Managed worktrees are never swept: `.git` is their source of truth, and an
 //! explicit deletion removes one once its database change commits.
-//!
-//! Blob stages protect uploads until a transaction adopts them or their TTL
-//! expires.
+
 use std::{
     collections::HashSet,
     fs, io,
@@ -24,68 +23,137 @@ use std::{
 };
 
 use sqlx::SqliteConnection;
-use viz_protocol::{BlobDigest, ThreadId};
+use viz_protocol::{BlobDigest, Body, EntryData, Prompt, ThreadId};
 
-use super::{Workspace, blobs::blob_path, db::Database};
+use super::{Workspace, blobs::blob_path, db::Database, delegations::Delegation};
 use crate::{error::Error, workspace::StoredId};
 
 const RECONCILE_EVERY: Duration = Duration::from_mins(1);
-const STAGE_TTL_MS: i64 = 10 * 60 * 1000;
-const STAGE_TTL: Duration = Duration::from_millis(STAGE_TTL_MS.unsigned_abs());
+const BLOB_GC_AGE_MS: i64 = 60 * 60 * 1000;
+const BLOB_GC_AGE: Duration = Duration::from_millis(BLOB_GC_AGE_MS.unsigned_abs());
+const SCRATCH_TTL: Duration = Duration::from_mins(10);
 
-pub(super) fn stage_cutoff() -> i64 {
-    super::now() - STAGE_TTL_MS
-}
-/// Plans deletion of unreferenced digests, including files that never acquired
-/// a blob row. Removing a source can release further blobs in the same
-/// transaction.
-async fn plan_collection(
-    db: &mut SqliteConnection,
-    on_disk: &[String],
-) -> Result<Vec<String>, Error> {
-    let cutoff = stage_cutoff();
-    sqlx::query!("DELETE FROM blob_stages WHERE created_at < ?1", cutoff)
-        .execute(&mut *db)
-        .await?;
-    loop {
-        let ids: Vec<String> = sqlx::query_scalar!(
-            "DELETE FROM blobs
-             WHERE NOT EXISTS (SELECT 1 FROM thread_attachments WHERE blob = blobs.id)
-               AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
-               AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = blobs.id)
-             RETURNING id",
-        )
+/// Collects every blob digest referenced by SQLite rows.
+async fn referenced_blobs(db: &mut SqliteConnection) -> Result<HashSet<String>, Error> {
+    let mut referenced = HashSet::new();
+
+    let payload_blobs: Vec<String> = sqlx::query_scalar!(
+        r#"SELECT payload_blob AS "payload_blob!" FROM entries WHERE payload_blob IS NOT NULL"#
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    referenced.extend(payload_blobs);
+
+    let draft_prompts: Vec<String> = sqlx::query_scalar!("SELECT prompt FROM drafts")
         .fetch_all(&mut *db)
         .await?;
-        if ids.is_empty() {
-            break;
-        }
-        for id in ids {
-            let id_value = id;
-            sqlx::query!("INSERT INTO blob_collections (id) VALUES (?1)", id_value,)
-                .execute(&mut *db)
-                .await?;
-        }
+    for raw in draft_prompts {
+        collect_prompt_blobs(&raw, &mut referenced)?;
     }
-    let on_disk_json = super::json(on_disk)?;
-    sqlx::query!(
-        "INSERT OR IGNORE INTO blob_collections (id)
-         SELECT value FROM json_each(?1) AS disk
-         WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id = disk.value)
-           AND NOT EXISTS (SELECT 1 FROM blob_stages WHERE blob = disk.value)",
-        on_disk_json,
+
+    let run_prompts: Vec<String> = sqlx::query_scalar!("SELECT prompt FROM runs")
+        .fetch_all(&mut *db)
+        .await?;
+    for raw in run_prompts {
+        collect_prompt_blobs(&raw, &mut referenced)?;
+    }
+
+    let entry_rows: Vec<String> =
+        sqlx::query_scalar!("SELECT data FROM entries WHERE kind IN ('prompt', 'transcript')")
+            .fetch_all(&mut *db)
+            .await?;
+    for raw in entry_rows {
+        collect_entry_blobs(&raw, &mut referenced)?;
+    }
+
+    let delegation_inputs: Vec<String> = sqlx::query_scalar!(
+        r#"SELECT input AS "input!" FROM delegated_runs WHERE input IS NOT NULL"#
     )
-    .execute(&mut *db)
+    .fetch_all(&mut *db)
     .await?;
-    Ok(sqlx::query_scalar!("SELECT id FROM blob_collections")
-        .fetch_all(db)
-        .await?)
+    for raw in delegation_inputs {
+        let delegation: Delegation = super::from_json(&raw)?;
+        referenced.extend(delegation.attachments);
+    }
+
+    Ok(referenced)
 }
 
-/// What the database still references, read after blob collection.
+fn collect_prompt_blobs(raw: &str, out: &mut HashSet<String>) -> Result<(), Error> {
+    let prompt: Prompt = super::from_json(raw)?;
+    for attachment in prompt.attachments() {
+        out.insert(attachment.id);
+    }
+    Ok(())
+}
+
+fn collect_entry_blobs(raw: &str, out: &mut HashSet<String>) -> Result<(), Error> {
+    match super::from_json::<EntryData>(raw)? {
+        EntryData::Prompt { prompt } => {
+            for attachment in prompt.attachments() {
+                out.insert(attachment.id);
+            }
+        }
+        EntryData::Transcript(entry) => {
+            if let Body::Media(media) = entry.body
+                && let Some(blob) = media.blob
+            {
+                out.insert(blob.id);
+            }
+        }
+        EntryData::ToolUpdate { .. }
+        | EntryData::Run(_)
+        | EntryData::Continued
+        | EntryData::Resumed
+        | EntryData::TaskResult { .. } => {}
+    }
+    Ok(())
+}
+
+/// Deletes `blobs` rows older than `cutoff` that have no references anywhere in
+/// SQLite, and returns the digest paths to unlink from disk (both swept rows
+/// and stale orphan files missing from `blobs`).
+async fn sweep_unreferenced_blobs(
+    db: &mut SqliteConnection,
+    blobs_root: &Path,
+    on_disk: &[DiskBlob],
+    cutoff: i64,
+) -> Result<Vec<PathBuf>, Error> {
+    let all_blobs: HashSet<String> = sqlx::query_scalar!("SELECT id FROM blobs")
+        .fetch_all(&mut *db)
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut unlink: Vec<PathBuf> = on_disk
+        .iter()
+        .filter(|disk| disk.stale && !all_blobs.contains(&disk.id))
+        .map(|disk| disk.path.clone())
+        .collect();
+
+    let old_blobs: Vec<String> =
+        sqlx::query_scalar!("SELECT id FROM blobs WHERE created_at < ?1", cutoff)
+            .fetch_all(&mut *db)
+            .await?;
+    if old_blobs.is_empty() {
+        return Ok(unlink);
+    }
+
+    let referenced = referenced_blobs(db).await?;
+    for id in old_blobs {
+        if referenced.contains(&id) {
+            continue;
+        }
+        sqlx::query!("DELETE FROM blobs WHERE id = ?1", id)
+            .execute(&mut *db)
+            .await?;
+        unlink.push(blob_path(blobs_root, &id)?);
+    }
+    Ok(unlink)
+}
+
+/// Live workspace references for sweeping attachment and scratch directories.
 struct References {
-    /// Upload stages a transaction has not adopted yet.
-    stages: HashSet<String>,
     /// Every thread id, which owns its attachment directory.
     threads: HashSet<String>,
     /// Every project path and thread `cwd`, which keep scratch directories.
@@ -94,14 +162,10 @@ struct References {
 
 impl References {
     async fn read(db: &mut SqliteConnection) -> Result<Self, Error> {
-        let stages: Vec<String> = sqlx::query_scalar!("SELECT id FROM blob_stages")
-            .fetch_all(&mut *db)
-            .await?;
         let projects: Vec<String> = sqlx::query_scalar!("SELECT path FROM projects")
             .fetch_all(&mut *db)
             .await?;
         let mut references = Self {
-            stages: stages.into_iter().collect(),
             threads: HashSet::new(),
             paths: projects.into_iter().map(PathBuf::from).collect(),
         };
@@ -118,10 +182,18 @@ impl References {
     }
 }
 
-/// What a collection pass lists on disk before reading any references.
+/// One well-formed digest file found under `blobs/sha256/`.
+struct DiskBlob {
+    id: String,
+    path: PathBuf,
+    /// Whether the file's modification time is older than [`BLOB_GC_AGE`].
+    stale: bool,
+}
+
+/// What a reconciliation pass lists on disk before reading SQLite references.
 struct OnDisk {
-    /// Well-formed blob digests; SQLite decides which are unreferenced.
-    digests: Vec<String>,
+    /// Well-formed blob digests on disk.
+    blobs: Vec<DiskBlob>,
     /// Old scratch directories, checked against references during the sweep.
     scratch: Vec<ScratchDir>,
     /// Everything else swept unless [`References`] keeps it.
@@ -130,30 +202,36 @@ struct OnDisk {
 
 /// Files and directories swept unless the database references them.
 struct Candidates {
-    /// Files in the blob shards that are not a well-formed digest.
+    /// Stray files in the blob shards that are not a well-formed digest.
     orphans: Vec<PathBuf>,
-    /// Staged uploads, by stage id.
-    uploads: Vec<(String, PathBuf)>,
+    /// Stale temporary upload files older than [`BLOB_GC_AGE`].
+    stale_uploads: Vec<PathBuf>,
     /// Materialized attachment directories, by thread id.
     attachments: Vec<(String, PathBuf)>,
 }
 
 impl OnDisk {
     /// Lists the workspace's blob, upload, attachment, and scratch files.
-    fn scan(dir: &Path, blobs: &Path) -> io::Result<Self> {
-        let mut digests = Vec::new();
+    fn scan(dir: &Path, blobs_root: &Path, blob_cutoff: SystemTime) -> io::Result<Self> {
+        let mut blobs = Vec::new();
         let mut orphans = Vec::new();
-        for (prefix, shard) in list_child_entries(&blobs.join("sha256"))? {
+        for (prefix, shard) in list_child_entries(&blobs_root.join("sha256"))? {
             if shard.is_dir() {
-                Self::scan_shard(&prefix, &shard, &mut digests, &mut orphans)?;
+                Self::scan_shard(&prefix, &shard, blob_cutoff, &mut blobs, &mut orphans)?;
+            }
+        }
+        let mut stale_uploads = Vec::new();
+        for (_, path) in list_child_entries(&blobs_root.join("uploads"))? {
+            if is_older_than(&path, blob_cutoff)? {
+                stale_uploads.push(path);
             }
         }
         Ok(Self {
-            digests,
+            blobs,
             scratch: ScratchDir::list_stale(&dir.join("scratch"))?,
             candidates: Candidates {
                 orphans,
-                uploads: list_child_entries(&blobs.join("uploads"))?,
+                stale_uploads,
                 attachments: list_child_entries(&dir.join("attachments"))?,
             },
         })
@@ -163,12 +241,14 @@ impl OnDisk {
     fn scan_shard(
         prefix: &str,
         shard: &Path,
-        digests: &mut Vec<String>,
+        blob_cutoff: SystemTime,
+        blobs: &mut Vec<DiskBlob>,
         orphans: &mut Vec<PathBuf>,
     ) -> io::Result<()> {
         for (id, path) in list_child_entries(shard)? {
             if BlobDigest::is_valid(&id) && prefix == &id[..2] {
-                digests.push(id);
+                let stale = is_older_than(&path, blob_cutoff)?;
+                blobs.push(DiskBlob { id, path, stale });
             } else {
                 orphans.push(path);
             }
@@ -181,12 +261,10 @@ impl Candidates {
     /// Removes every candidate the database does not reference.
     fn sweep(self, references: &References) {
         for path in self.orphans {
-            sweep(&path, "orphaned blob temporary");
+            sweep(&path, "orphaned blob file");
         }
-        for (name, path) in self.uploads {
-            if !references.stages.contains(&name) {
-                sweep(&path, "unreferenced upload");
-            }
+        for path in self.stale_uploads {
+            sweep(&path, "stale temporary upload");
         }
         for (name, path) in self.attachments {
             if !references.threads.contains(&name) {
@@ -249,28 +327,33 @@ impl Workspace {
     }
 }
 
-/// Reused digest paths need an intent to exclude a new publisher while the
-/// unlink runs. Unique paths are listed before taking their reference snapshot.
 async fn collect(
     dir: &Path,
-    blobs: &Path,
+    blobs_root: &Path,
     db: &Database,
     reservations: Option<&super::reservations::Reservations>,
 ) -> Result<(), Error> {
+    let blob_cutoff_time = SystemTime::now()
+        .checked_sub(BLOB_GC_AGE)
+        .unwrap_or(UNIX_EPOCH);
+    let blob_cutoff_ms = super::now() - BLOB_GC_AGE_MS;
+
     let scan_dir = dir.to_owned();
-    let scan_blobs = blobs.to_owned();
+    let scan_blobs = blobs_root.to_owned();
     let OnDisk {
-        digests,
+        blobs,
         scratch,
         candidates,
-    } = tokio::task::spawn_blocking(move || OnDisk::scan(&scan_dir, &scan_blobs))
+    } = tokio::task::spawn_blocking(move || OnDisk::scan(&scan_dir, &scan_blobs, blob_cutoff_time))
         .await
         .map_err(Error::worker("orphan scan"))?
         .map_err(Error::storage("listing files for collection"))?;
-    let intents = db
-        .write(async move |tx| plan_collection(tx, &digests).await)
+
+    let gc_root = blobs_root.to_owned();
+    let unlink_blobs = db
+        .write(async move |tx| sweep_unreferenced_blobs(tx, &gc_root, &blobs, blob_cutoff_ms).await)
         .await?;
-    finish_collection(blobs, db, intents).await?;
+
     let references = db.read(async |db| References::read(db).await).await?;
     let mut scratch = scratch;
     let mut held = Vec::new();
@@ -288,7 +371,19 @@ async fn collect(
         }
         scratch = retained;
     }
+
     tokio::task::spawn_blocking(move || {
+        // Re-check mtime before unlinking so a concurrent PutBlob that
+        // refreshed the same digest with a new file is never removed.
+        for path in unlink_blobs {
+            match is_older_than(&path, blob_cutoff_time) {
+                Ok(true) => sweep(&path, "unreferenced blob"),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "checking blob age before unlink");
+                }
+            }
+        }
         candidates.sweep(&references);
         for dir in scratch {
             if !dir.is_used(&references.paths) {
@@ -301,41 +396,6 @@ async fn collect(
     .map_err(Error::worker("orphan sweep"))
 }
 
-async fn finish_collection(root: &Path, db: &Database, intents: Vec<String>) -> Result<(), Error> {
-    if intents.is_empty() {
-        return Ok(());
-    }
-    let root = root.to_owned();
-    let completed = tokio::task::spawn_blocking(move || {
-        let mut completed = Vec::new();
-        for id in intents {
-            let path = blob_path(&root, &id)?;
-            match remove_path(&path) {
-                Ok(()) => completed.push(id),
-                Err(error) => tracing::warn!(%id, %error, "collecting blob"),
-            }
-        }
-        Ok::<_, Error>(completed)
-    })
-    .await
-    .map_err(Error::worker("blob collection"))??;
-    if !completed.is_empty() {
-        db.write(async move |tx| {
-            let completed_json = super::json(&completed)?;
-            sqlx::query!(
-                "DELETE FROM blob_collections
-                 WHERE id IN (SELECT value FROM json_each(?1))",
-                completed_json,
-            )
-            .execute(&mut **tx)
-            .await?;
-            Ok(())
-        })
-        .await?;
-    }
-    Ok(())
-}
-
 /// A scratch directory old enough to sweep if nothing uses it.
 struct ScratchDir {
     path: PathBuf,
@@ -345,10 +405,10 @@ struct ScratchDir {
 }
 
 impl ScratchDir {
-    /// The directories under `root` last modified before the staging TTL.
+    /// The directories under `root` last modified before [`SCRATCH_TTL`].
     fn list_stale(root: &Path) -> io::Result<Vec<Self>> {
         let cutoff = SystemTime::now()
-            .checked_sub(STAGE_TTL)
+            .checked_sub(SCRATCH_TTL)
             .unwrap_or(UNIX_EPOCH);
         let mut stale = Vec::new();
         for (_, path) in list_child_entries(root)? {
@@ -375,6 +435,14 @@ impl ScratchDir {
         live_paths
             .iter()
             .any(|live| live.starts_with(&self.path) || live.starts_with(&self.canonical))
+    }
+}
+
+fn is_older_than(path: &Path, cutoff: SystemTime) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.modified()? < cutoff),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

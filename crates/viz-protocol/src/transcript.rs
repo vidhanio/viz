@@ -81,8 +81,8 @@ pub struct Segment {
 /// On-disk content-addressed media payload extracted at server ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaBlob {
-    /// Thread-scoped attachment identifier (canonical SHA-256 hex digest)
-    /// readable via `attachment.read`.
+    /// Content-addressed blob identifier (canonical SHA-256 hex digest)
+    /// readable via `blob.read`.
     pub id: String,
     /// Media MIME type.
     pub mime: String,

@@ -22,7 +22,7 @@ use crate::{
     wire::{Entry, EntryPage, NewEntry, SearchHit},
     workspace::{
         StoredId,
-        blobs::{BlobFile, BlobStore, StagedBlob},
+        blobs::{BlobFile, BlobStore},
     },
 };
 
@@ -39,18 +39,23 @@ const fn kind(data: &NewEntry) -> &'static str {
     }
 }
 
-/// An entry's stored form, with its payload blob already written. The blob's
-/// stage is adopted in the transaction that records the reference.
+/// An entry's spilled payload blob digest and validated byte length.
+struct SpilledPayload {
+    id: viz_protocol::BlobDigest,
+    bytes: i64,
+}
+
+/// An entry's stored form, with its spilled payload blob already committed.
 pub(in crate::workspace) struct PreparedEntry {
     data: String,
-    blob: Option<StagedBlob>,
+    payload: Option<SpilledPayload>,
 }
 
 impl PreparedEntry {
     pub(in crate::workspace) fn inline(data: &NewEntry) -> Result<Self, Error> {
         Ok(Self {
             data: serde_json::to_string(data)?,
-            blob: None,
+            payload: None,
         })
     }
 
@@ -62,30 +67,28 @@ impl PreparedEntry {
         if full.len() <= limits::ENTRY_WIRE_BUDGET {
             return Ok(Self {
                 data: full,
-                blob: None,
+                payload: None,
             });
         }
         let mut projected = data.clone();
         project_data(&mut projected, limits::ENTRY_WIRE_BUDGET);
+        let stored = blobs.put(full.into_bytes(), "application/json").await?;
+        let bytes = i64::try_from(stored.size).map_err(Error::corrupt)?;
         Ok(Self {
             data: serde_json::to_string(&projected)?,
-            blob: Some(blobs.put(full.into_bytes()).await?),
+            payload: Some(SpilledPayload {
+                id: stored.id,
+                bytes,
+            }),
         })
     }
 
-    /// Records the payload blob, returning its id and size for the row.
-    async fn record_blob(
-        &self,
-        db: &mut SqliteConnection,
-    ) -> Result<(Option<&str>, Option<i64>), Error> {
-        let Some(blob) = &self.blob else {
-            return Ok((None, None));
-        };
-        blob.adopt(db, "application/json").await?;
-        Ok((
-            Some(&blob.id),
-            Some(i64::try_from(blob.size).map_err(Error::corrupt)?),
-        ))
+    fn payload_id(&self) -> Option<&str> {
+        self.payload.as_ref().map(|payload| payload.id.as_str())
+    }
+
+    fn payload_bytes(&self) -> Option<i64> {
+        self.payload.as_ref().map(|payload| payload.bytes)
     }
 }
 
@@ -115,7 +118,8 @@ async fn insert(
     prepared: &PreparedEntry,
     session: Option<&str>,
 ) -> Result<i64, Error> {
-    let (blob, size) = prepared.record_blob(db).await?;
+    let blob = prepared.payload_id();
+    let size = prepared.payload_bytes();
     let tool = match data {
         NewEntry::Transcript(TranscriptEntry {
             body: Body::Tool(call),
@@ -439,11 +443,10 @@ impl Publication {
             title,
         }) = &self.revision
         {
-            let (blob, bytes) = prepared.record_blob(db).await?;
+            let blob_value_2 = prepared.payload_id();
+            let bytes_value = prepared.payload_bytes();
             let id_key_2 = id.stored();
             let prepared_data_2 = prepared.data.as_str();
-            let blob_value_2 = blob;
-            let bytes_value = bytes;
             let seq = sqlx::query_scalar!(
                 "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
                     rev = rev + 1

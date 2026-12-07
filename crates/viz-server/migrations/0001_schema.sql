@@ -146,33 +146,6 @@ CREATE TABLE blobs (
     created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE blob_stages (
-    id TEXT PRIMARY KEY NOT NULL,
-    blob TEXT,
-    created_at INTEGER NOT NULL,
-    principal TEXT,
-    ready INTEGER NOT NULL DEFAULT 0
-        CHECK (ready = 0 OR (ready = 1 AND blob IS NOT NULL AND principal IS NOT NULL))
-) STRICT;
-
-CREATE INDEX blob_stages_blob ON blob_stages(blob);
-CREATE UNIQUE INDEX blob_stages_client ON blob_stages(blob, principal) WHERE ready = 1;
-
-CREATE TABLE blob_collections (
-    id TEXT PRIMARY KEY NOT NULL
-) STRICT;
-
-CREATE TABLE thread_attachments (
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    id TEXT NOT NULL,
-    blob TEXT NOT NULL REFERENCES blobs(id) ON DELETE RESTRICT,
-    name TEXT NOT NULL,
-    mime TEXT NOT NULL,
-    PRIMARY KEY (thread, id)
-) STRICT;
-
-CREATE INDEX thread_attachments_blob ON thread_attachments(blob);
-
 CREATE TABLE delegated_runs (
     seq INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),

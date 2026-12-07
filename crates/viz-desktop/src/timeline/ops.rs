@@ -1086,19 +1086,15 @@ impl Desktop {
     }
 
     fn spawn_read_attachment(&mut self, fetch: MediaFetch, read: AttachmentRead) {
-        let thread = fetch.thread;
         let id = fetch.id.clone();
         let on_done_fetch = fetch.clone();
         let sent = self.spawn_rpc(
             move |live| async move {
-                viz_client::content::attachment(
-                    &live.client,
-                    thread,
-                    &id,
-                    limits::ATTACHMENT_TOTAL_BYTES,
-                )
-                .await
-                .map_err(|error| viz_client::report(&error))
+                let blob = viz_client::protocol::BlobDigest::try_from(id)
+                    .map_err(|error| error.to_string())?;
+                viz_client::content::read_blob(&live.client, &blob, limits::ATTACHMENT_TOTAL_BYTES)
+                    .await
+                    .map_err(|error| viz_client::report(&error))
             },
             move |desktop, _tx, result| {
                 desktop.apply_attachment_loaded(on_done_fetch, read, result);

@@ -13,7 +13,6 @@ use viz_protocol::{
 
 use super::{
     RequestKey,
-    blobs::ExtractedMedia,
     harnesses::Catalogue,
     requests,
     sessions::persist_snapshot,
@@ -723,7 +722,6 @@ pub(super) async fn steer_requested(db: &mut SqliteConnection, run: RunId) -> Re
 pub(super) struct SettlementBatch<'a> {
     pub(super) session: &'a str,
     pub(super) publications: &'a [Publication],
-    pub(super) media: &'a [ExtractedMedia],
     pub(super) snapshot: Option<SessionSnapshot>,
     /// What pending configuration in the snapshot projects against.
     pub(super) catalogue: &'a Catalogue,
@@ -746,7 +744,6 @@ pub(super) async fn settle_turn(
     run: RunId,
     batch: SettlementBatch<'_>,
 ) -> Result<bool, Error> {
-    super::blobs::link_media_blobs(db, thread, batch.media).await?;
     let relist = match batch.snapshot {
         Some(snapshot) => persist_snapshot(db, thread, snapshot, None, batch.catalogue).await?,
         None => false,

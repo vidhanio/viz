@@ -637,9 +637,13 @@ pub async fn write_draft(client: &crate::Client, write: DraftWrite) -> crate::Re
 /// with the staged blobs' digests.
 ///
 /// # Errors
+/// Uploads local attachments via `blob.put` and rewrites their prompt links to
+/// the returned content digests.
 ///
-/// Returns a transport error or the server's rejection of a stage.
-pub async fn stage_prompt_attachments(
+/// # Errors
+///
+/// Returns a transport error or the server's rejection of a blob upload.
+pub async fn upload_prompt_attachments(
     client: &crate::Client,
     attachments: &[DraftAttachment],
     prompt: &mut Prompt,
@@ -654,7 +658,7 @@ pub async fn stage_prompt_attachments(
         });
         if let Some(first) = matching.next() {
             let info =
-                crate::content::stage_blob(client, &file.name, &file.mime, &file.bytes).await?;
+                crate::content::put_blob(client, &file.name, &file.mime, &file.bytes).await?;
             let blob = info.reference.blob.to_string();
             first.clone_from(&blob);
             for id in matching {

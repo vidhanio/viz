@@ -597,17 +597,16 @@ impl Workspace {
             .await
     }
 
-    /// The attachments `ids` of `thread`, for a task it delegates.
+    /// Metadata for the blob digests `ids` attached to a delegated task.
     pub(crate) async fn attachment_infos(
         &self,
-        thread: ThreadId,
         ids: Vec<String>,
     ) -> Result<Vec<viz_protocol::BlobInfo>, Error> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         self.db
-            .read(async move |db| super::blobs::attachment_infos(db, thread, &ids).await)
+            .read(async move |db| super::blobs::infos(db, &ids).await)
             .await
     }
 

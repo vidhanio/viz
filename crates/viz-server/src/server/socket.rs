@@ -16,9 +16,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, Empty, JournalCursor, Method as _, ReadAttachment, ReadEntry, ReadFileBytes,
-    ReadRequestBody, Snapshot, StageBlob, StreamId, ThreadChange, ThreadSnapshot, Unwatch,
-    UnwatchGit, Watch, WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, limits,
+    Delta, Empty, JournalCursor, Method as _, PutBlob, ReadBlob, ReadEntry, ReadFileBytes,
+    ReadRequestBody, Snapshot, StreamId, ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit, Watch,
+    WatchGit, WatchPage, WatchWorkspace, WorkspaceChange, limits,
 };
 
 use super::{Server, SessionError, parse_request};
@@ -348,11 +348,11 @@ impl SessionState {
 fn is_bulk(method: &str) -> bool {
     matches!(
         method,
-        ReadAttachment::NAME
+        ReadBlob::NAME
             | ReadEntry::NAME
             | ReadFileBytes::NAME
             | ReadRequestBody::NAME
-            | StageBlob::NAME
+            | PutBlob::NAME
     )
 }
 

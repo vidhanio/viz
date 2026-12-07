@@ -543,47 +543,40 @@ impl Workspace {
             .await
     }
 
-    /// Stages one complete principal-owned upload.
-    pub(crate) async fn stage_blob(
+    /// Stores one whole content-addressed blob and returns its metadata.
+    pub(crate) async fn put_blob(
         &self,
-        principal_key: &str,
         name: String,
         mime: String,
         bytes: Vec<u8>,
     ) -> Result<viz_protocol::BlobInfo, Error> {
         blobs::validate_name(&name)?;
-        let blob = self.blobs.stage_bytes(principal_key, bytes, &mime).await?;
+        let limit = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
+        if bytes.len() > limit {
+            return Err(Error::invalid(format!(
+                "blob too large to transfer ({} MiB > {} MiB)",
+                (bytes.len() as u64).div_ceil(viz_protocol::limits::MIB as u64),
+                (limit as u64).div_ceil(viz_protocol::limits::MIB as u64),
+            )));
+        }
+        let stored = self.blobs.put(bytes, &mime).await?;
         Ok(viz_protocol::BlobInfo {
             reference: viz_protocol::BlobRef {
-                blob: viz_protocol::BlobDigest::try_from(blob.id)?,
+                blob: stored.id,
                 name,
                 mime,
             },
-            size: blob.size,
+            size: stored.size,
         })
     }
 
-    /// Reads one thread-owned attachment, bounded to `limit` bytes.
-    pub(crate) async fn read_attachment(
+    /// Reads one content-addressed blob, bounded to `limit` bytes.
+    pub(crate) async fn read_blob_content(
         &self,
-        thread: ThreadId,
-        attachment: &str,
+        blob: &viz_protocol::BlobDigest,
         limit: usize,
     ) -> Result<FileRead, Error> {
-        let attachment = attachment.to_owned();
-        let blobs = self.blobs.clone();
-        let (file, mime) = self
-            .db
-            .read(async move |db| {
-                let info = blobs::stat(db, thread, &attachment).await?;
-                Ok((
-                    blobs.open_file(info.reference.blob.as_str())?,
-                    info.reference.mime,
-                ))
-            })
-            .await?;
-        let (bytes, total) = file.range(0, limit).await?;
-        Ok((bytes, total, mime))
+        self.blobs.read_content(blob, limit).await
     }
 
     /// Resolves a client file path against an optional thread or project root.

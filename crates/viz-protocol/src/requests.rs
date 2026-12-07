@@ -525,23 +525,21 @@ impl<'de> Deserialize<'de> for Base64Bytes {
     }
 }
 
-/// `attachment.read` params: the whole attachment.
+/// `blob.read` params: read one content-addressed blob by digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadAttachment {
-    /// Thread owning the attachment (membership verified on every read).
-    pub thread: ThreadId,
-    /// Attachment identifier within `thread`.
-    pub attachment: String,
+pub struct ReadBlob {
+    /// Canonical lowercase SHA-256 hex digest.
+    pub blob: crate::BlobDigest,
     /// Most decoded bytes the caller will accept.
     pub max_bytes: u64,
 }
 
-/// `attachment.read` result.
+/// `blob.read` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachmentContent {
+pub struct BlobContent {
     /// Media type of the returned bytes.
     pub mime: String,
-    /// Whole attachment bytes.
+    /// Whole blob bytes.
     pub data: Base64Bytes,
 }
 
@@ -597,9 +595,9 @@ pub struct ReadRequestBody {
     pub max_bytes: u64,
 }
 
-/// `blob.stage` params: upload one whole blob before referencing it.
+/// `blob.put` params: store one whole content-addressed blob.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StageBlob {
+pub struct PutBlob {
     /// Display name.
     pub name: String,
     /// Media type.

@@ -418,11 +418,7 @@ impl Delegations {
             .ok_or_else(|| Error::corrupt("an unlaunched task lost its request"))?;
         let local = task.environment == self.peers.local;
         let mut prompt = Prompt::new(input.text);
-        for info in self
-            .workspace
-            .attachment_infos(task.parent, input.attachments)
-            .await?
-        {
+        for info in self.workspace.attachment_infos(input.attachments).await? {
             if !local {
                 let bytes = self
                     .workspace

@@ -10,7 +10,7 @@ use tokio::{
 };
 use viz_rpc::{
     Client, Endpoint,
-    protocol::{Base64Bytes, PROTOCOL_VERSION, StageBlob},
+    protocol::{Base64Bytes, PROTOCOL_VERSION, PutBlob},
 };
 
 /// A burst of ordinary calls waits for writer capacity instead of tearing down
@@ -45,7 +45,7 @@ async fn concurrent_calls_wait_for_writer_capacity() -> Result<(), Box<dyn std::
         let client = client.clone();
         calls.spawn(async move {
             client
-                .request(&StageBlob {
+                .request(&PutBlob {
                     name: "stalled".into(),
                     mime: "application/octet-stream".into(),
                     data: Base64Bytes(vec![0; 512 * 1024]),

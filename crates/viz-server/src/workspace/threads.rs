@@ -258,7 +258,6 @@ impl Workspace {
             .request_id
             .take()
             .map(|id| RequestKey::from_ctx(ctx, id));
-        let principal = ctx.principal.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
@@ -269,7 +268,7 @@ impl Workspace {
                 }
                 let steer = runs::active_run_from(tx, thread).await?;
                 let run = if let Some(prompt) = &args.prompt {
-                    blobs::claim_prompt(tx, &principal.key(), thread, prompt).await?;
+                    blobs::validate_prompt(tx, prompt).await?;
                     runs::enqueue_user_input(tx, thread, prompt, steer, request_key.as_ref())
                         .await?
                 } else {
@@ -680,8 +679,7 @@ impl LaunchRequest {
         Ok(())
     }
 
-    /// Queues the launch prompt as the thread's first run. A prompt from a
-    /// parent here shares that parent's attachments with the new thread.
+    /// Queues the launch prompt as the thread's first run.
     async fn queue_prompt(
         &self,
         db: &mut SqliteConnection,
@@ -690,11 +688,7 @@ impl LaunchRequest {
         let Some(prompt) = &self.args.prompt else {
             return Ok(None);
         };
-        if let Some(parent) = self.local_parent() {
-            let ids: Vec<String> = prompt.attachments().map(|item| item.id).collect();
-            blobs::share_attachments(db, parent, thread, &ids).await?;
-        }
-        blobs::claim_prompt(db, &self.ctx.principal.key(), thread, prompt).await?;
+        blobs::validate_prompt(db, prompt).await?;
         Ok(Some(runs::enqueue(db, thread, NewRun::new(prompt)).await?))
     }
 

@@ -1,9 +1,8 @@
-//! Content-addressed blob storage and attachment claims.
+//! Content-addressed blob storage and prompt attachment validation.
 //!
-//! Blobs live at `$STATE/<env>/blobs/sha256/ab/<hex>` with atomic private
-//! writes. Attachments add principal-scoped claim authorization, thread
-//! membership, media extraction, prompt byte budgeting, and read-only harness
-//! materialization.
+//! Blobs live at `$STATE/<env>/blobs/sha256/<ab>/<hex>` with atomic private
+//! writes (`0600` temp file -> fsync -> rename -> dir fsync) and a row in
+//! `blobs`. Unreferenced blobs older than one hour are swept by `reconcile`.
 
 use std::{
     collections::HashSet,
@@ -20,53 +19,36 @@ use sha2::{Digest as _, Sha256};
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 use viz_protocol::{
-    BlobInfo, BlobRef, Body, ContentKind, LiveTurn, Media, MediaBlob, RunId, ThreadId,
+    BlobDigest, BlobInfo, BlobRef, Body, ContentKind, LiveTurn, Media, MediaBlob, Prompt, PromptRef,
 };
 
 use super::{
-    Workspace,
     db::Database,
     files::{FileError, RegularFile, ensure_private_dir, sync_dir},
-    threads,
 };
 use crate::{
     acp::Output,
     error::Error,
     wire::{PromptAttachment, StoredAttachment},
-    workspace::StoredId,
 };
 
-/// Content-addressed files whose publication and collection share SQLite's
-/// writer.
+const TOTAL_LIMIT: usize = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
+
+/// Content-addressed blob directory paired with its SQLite `blobs` table.
 #[derive(Debug, Clone)]
 pub(crate) struct BlobStore {
     root: PathBuf,
     db: Arc<Database>,
 }
 
-/// A published blob waiting for its referencing transaction.
-#[derive(Debug)]
-pub(super) struct StagedBlob {
-    pub(super) id: String,
+/// Metadata for a blob committed to disk and SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoredBlob {
+    pub(super) id: BlobDigest,
     pub(super) size: u64,
-    stage: String,
 }
 
-impl StagedBlob {
-    pub(super) async fn adopt(&self, db: &mut SqliteConnection, mime: &str) -> Result<(), Error> {
-        let stage = self.stage.as_str();
-        let removed = sqlx::query!("DELETE FROM blob_stages WHERE id = ?1", stage)
-            .execute(&mut *db)
-            .await?
-            .rows_affected();
-        if removed == 0 {
-            return Err(Error::unavailable("blob stage expired"));
-        }
-        record_blob(db, &self.id, self.size, mime, super::now()).await
-    }
-}
-
-/// A temporary upload that removes its file unless publication consumes it.
+/// A temporary upload file that removes itself unless publication consumes it.
 ///
 /// The guard lives on the blocking thread that writes the file, so dropping
 /// the async future still leaves the write guarded until it finishes.
@@ -80,7 +62,6 @@ impl TempUpload {
         Self { path, remove: true }
     }
 
-    /// Keeps the file after it has been renamed into the content store.
     const fn keep(&mut self) {
         self.remove = false;
     }
@@ -102,24 +83,6 @@ impl Drop for TempUpload {
 }
 
 impl BlobStore {
-    /// Writes complete bytes to a guarded private temporary file.
-    async fn write_temp(&self, stage: &str, bytes: Vec<u8>) -> Result<TempUpload, Error> {
-        let temp = TempUpload::new(self.root.join("uploads").join(stage));
-        tokio::task::spawn_blocking(move || {
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temp.path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            Ok::<_, io::Error>(temp)
-        })
-        .await
-        .map_err(Error::worker("blob writer"))?
-        .map_err(Error::storage("writing a blob"))
-    }
-
     /// Opens or creates the private (`0700`) blob root under `workspace_dir`.
     pub(crate) fn open(workspace_dir: &Path, db: Arc<Database>) -> Result<Self, super::OpenError> {
         let root = workspace_dir.join("blobs");
@@ -134,179 +97,58 @@ impl BlobStore {
         &self.root
     }
 
-    /// Reserves a known digest and its principal in one transaction before
-    /// writing, so collection skips the stage while its bytes are in flight.
-    async fn reserve(&self, blob: String, principal: Option<String>) -> Result<String, Error> {
-        let stage = Uuid::new_v4().to_string();
-        self.db
-            .write(async move |transaction| {
-                require_available_digest(transaction, &blob).await?;
-                let stage_id = stage.clone();
-                let blob_value = blob;
-                let now_value = super::now();
-                let principal_value = principal;
-                sqlx::query!(
-                    "INSERT INTO blob_stages \
-                     (id, blob, created_at, principal) VALUES (?1, ?2, ?3, ?4)",
-                    stage_id,
-                    blob_value,
-                    now_value,
-                    principal_value,
-                )
-                .execute(&mut **transaction)
-                .await?;
-                Ok(stage)
-            })
-            .await
-    }
-
-    /// Writes and publishes one temporary upload, keeping the published file
-    /// guarded until the caller records its reference.
-    async fn write_and_publish(
-        &self,
-        stage: &str,
-        id: &str,
-        bytes: Vec<u8>,
-    ) -> Result<TempUpload, Error> {
-        let temp = self.write_temp(stage, bytes).await?;
-        self.publish(id, temp).await
-    }
-
-    /// Stages the digest before writing its bytes so collection skips it.
-    pub(super) async fn put(&self, bytes: Vec<u8>) -> Result<StagedBlob, Error> {
-        let id = sha256_hex(&bytes);
+    /// Writes `bytes` atomically to its content-addressed digest path and
+    /// records (or refreshes `created_at` on) its `blobs` row.
+    pub(super) async fn put(&self, bytes: Vec<u8>, mime: &str) -> Result<StoredBlob, Error> {
+        let id = BlobDigest::try_from(sha256_hex(&bytes))?;
         let size = bytes.len() as u64;
-        let stage = self.reserve(id.clone(), None).await?;
-        let blob = StagedBlob {
-            id: id.clone(),
-            size,
-            stage: stage.clone(),
+        let Ok(stored_size) = i64::try_from(size) else {
+            return Err(too_large());
         };
-        let mut temp = match self.write_and_publish(&stage, &id, bytes).await {
-            Ok(temp) => temp,
-            Err(error) => {
-                self.discard(&stage).await;
-                return Err(error);
-            }
-        };
-        temp.keep();
-        Ok(blob)
-    }
-
-    /// Stages one complete principal-owned upload and publishes it atomically.
-    pub(super) async fn stage_bytes(
-        &self,
-        principal: &str,
-        bytes: Vec<u8>,
-        mime: &str,
-    ) -> Result<StagedBlob, Error> {
-        let size = bytes.len() as u64;
-        let limit = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
-        if size > limit as u64 {
-            return Err(Error::invalid(format!(
-                "blob too large to transfer ({} MiB > {} MiB)",
-                size.div_ceil(viz_protocol::limits::MIB as u64),
-                (limit as u64).div_ceil(viz_protocol::limits::MIB as u64)
-            )));
-        }
-        let id = sha256_hex(&bytes);
-        let stage = self.reserve(id.clone(), Some(principal.to_owned())).await?;
-        let blob = StagedBlob {
-            id: id.clone(),
-            size,
-            stage: stage.clone(),
-        };
-        let result = async {
-            let mut temp = self.write_and_publish(&stage, &id, bytes).await?;
-            let blob = self.mark_ready(blob, mime).await?;
-            temp.keep();
-            Ok(blob)
-        }
-        .await;
-        if result.is_err() {
-            self.discard(&stage).await;
-        }
-        result
-    }
-
-    /// Marks one published stage ready and records its blob row in one
-    /// transaction, replacing an older ready stage for the same digest and
-    /// principal.
-    async fn mark_ready(&self, blob: StagedBlob, mime: &str) -> Result<StagedBlob, Error> {
-        let mime = mime.to_owned();
-        self.db
-            .write(async move |transaction| {
-                let blob_id_2 = blob.id.clone();
-                let stage_id_2 = blob.stage.clone();
-                sqlx::query!(
-                    "DELETE FROM blob_stages WHERE blob = ?1 AND ready = 1
-                     AND principal = (SELECT principal FROM blob_stages WHERE id = ?2)",
-                    blob_id_2,
-                    stage_id_2,
-                )
-                .execute(&mut **transaction)
-                .await?;
-                let stage_id_3 = blob.stage.clone();
-                let now_value_2 = super::now();
-                let updated = sqlx::query!(
-                    "UPDATE blob_stages SET ready = 1, created_at = ?2 WHERE id = ?1",
-                    stage_id_3,
-                    now_value_2,
-                )
-                .execute(&mut **transaction)
-                .await?
-                .rows_affected();
-                if updated == 0 {
-                    return Err(Error::unavailable("blob stage expired"));
-                }
-                record_blob(transaction, &blob.id, blob.size, &mime, super::now()).await?;
-                Ok(blob)
-            })
-            .await
-    }
-
-    /// Removes a failed stage's reservation. The temporary-file guard already
-    /// removed its file, and the collection sweep remains responsible for
-    /// leftovers from a crashed process.
-    async fn discard(&self, stage: &str) {
-        let failed_stage = stage.to_owned();
-        let result = self
-            .db
-            .write(async move |transaction| {
-                sqlx::query!("DELETE FROM blob_stages WHERE id = ?1", failed_stage)
-                    .execute(&mut **transaction)
-                    .await?;
-                Ok(())
-            })
-            .await;
-        if let Err(error) = result {
-            tracing::debug!(error = %error, stage, "releasing a discarded stage");
-        }
-    }
-
-    /// Moves a written temporary file to its digest path and syncs the shard.
-    ///
-    /// The returned guard still removes the published file if its reference is
-    /// not recorded; dropping the blocking task's result also removes it.
-    async fn publish(&self, id: &str, mut temp: TempUpload) -> Result<TempUpload, Error> {
-        let path = blob_path(&self.root, id)?;
-        tokio::task::spawn_blocking(move || {
-            let Some(parent) = path.parent() else {
+        let temp_path = self.root.join("uploads").join(Uuid::new_v4().to_string());
+        let final_path = blob_path(&self.root, id.as_str())?;
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let mut temp = TempUpload::new(temp_path);
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&temp.path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            let Some(parent) = final_path.parent() else {
                 return Err(io::Error::other("a blob path has no shard"));
             };
-            let parent = parent.to_path_buf();
-            ensure_private_dir(&parent)?;
-            // Concurrent publishers of the same digest replace it atomically
-            // with identical bytes. Expiry can leave an orphan, but a writer
-            // whose stage expired cannot commit a reference to it.
-            fs::rename(&temp.path, &path)?;
-            temp.path = path;
-            sync_dir(&parent)?;
-            Ok::<_, io::Error>(temp)
+            ensure_private_dir(parent)?;
+            fs::rename(&temp.path, &final_path)?;
+            temp.keep();
+            sync_dir(parent)
         })
         .await
-        .map_err(Error::worker("blob publisher"))?
-        .map_err(Error::storage("publishing a blob"))
+        .map_err(Error::worker("blob writer"))?
+        .map_err(Error::storage("writing a blob"))?;
+
+        let blob_id = id.as_str().to_owned();
+        let mime = mime.to_owned();
+        let created_at = super::now();
+        self.db
+            .write(async move |tx| {
+                sqlx::query!(
+                    "INSERT INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (id) DO UPDATE SET created_at = excluded.created_at",
+                    blob_id,
+                    stored_size,
+                    mime,
+                    created_at,
+                )
+                .execute(&mut **tx)
+                .await?;
+                Ok(())
+            })
+            .await?;
+
+        Ok(StoredBlob { id, size })
     }
 
     pub(super) async fn open_blob(&self, id: &str) -> Result<BlobFile, Error> {
@@ -325,6 +167,130 @@ impl BlobStore {
             file: Arc::new(file),
         })
     }
+
+    /// Reads one stored blob up to `limit` bytes together with its total byte
+    /// length and stored MIME type.
+    pub(super) async fn read_content(
+        &self,
+        blob: &BlobDigest,
+        limit: usize,
+    ) -> Result<(Vec<u8>, u64, String), Error> {
+        let id = blob.as_str().to_owned();
+        let blobs = self.clone();
+        let (file, mime) = self
+            .db
+            .read(async move |db| {
+                let mime: String = sqlx::query_scalar!("SELECT mime FROM blobs WHERE id = ?1", id)
+                    .fetch_optional(&mut *db)
+                    .await?
+                    .ok_or_else(|| Error::MissingBlob(id.clone()))?;
+                Ok((blobs.open_file(&id)?, mime))
+            })
+            .await?;
+        let (bytes, total) = file.range(0, limit).await?;
+        Ok((bytes, total, mime))
+    }
+
+    /// Extracts inline base64 payloads from agent-emitted [`Body::Media`]
+    /// blocks into the blob store, replacing inline bytes with a [`MediaBlob`]
+    /// reference before entries are persisted or broadcast.
+    pub(super) async fn extract_media(
+        &self,
+        entries: &mut [Output],
+        live: Option<&mut LiveTurn>,
+    ) -> Result<(), Error> {
+        for output in entries {
+            if let Output::Entry(entry) = output
+                && let Body::Media(media) = &mut entry.body
+            {
+                self.extract_one_media(media).await?;
+            }
+        }
+        if let Some(live) = live {
+            for entry in &mut live.entries {
+                if let Body::Media(media) = &mut entry.body {
+                    self.extract_one_media(media).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn extract_one_media(&self, media: &mut Media) -> Result<(), Error> {
+        if media.blob.is_some() {
+            return Ok(());
+        }
+        let Some((raw_base64, mime)) = inline_media_payload(media) else {
+            return Ok(());
+        };
+        let Ok(bytes) = STANDARD.decode(&raw_base64) else {
+            tracing::warn!("skipping invalid base64 payload in agent media block");
+            return Ok(());
+        };
+        if bytes.len() > TOTAL_LIMIT {
+            tracing::warn!(
+                size = bytes.len(),
+                "dropping oversized inline base64 payload in agent media block"
+            );
+            strip_inline_media_data(media);
+            return Ok(());
+        }
+        let stored = self.put(bytes, &mime).await?;
+        strip_inline_media_data(media);
+        media.blob = Some(MediaBlob {
+            id: stored.id.to_string(),
+            mime,
+            size: stored.size,
+        });
+        Ok(())
+    }
+
+    /// Materializes isolated read-only copies of a run's attachments on disk
+    /// for an external ACP harness without holding any SQLite lock during file
+    /// I/O.
+    pub(super) async fn materialize(
+        &self,
+        dest_root: &Path,
+        refs: Vec<PromptAttachment>,
+    ) -> Result<Vec<StoredAttachment>, Error> {
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blobs = self.clone();
+        let resolved = self
+            .db
+            .read(async move |db| {
+                let mut resolved = Vec::with_capacity(refs.len());
+                for item in refs {
+                    let size = blob_size(db, &item.id)
+                        .await?
+                        .ok_or_else(|| Error::MissingBlob(item.id.clone()))?;
+                    let file = blobs.open_file(&item.id)?;
+                    resolved.push((item, file, size));
+                }
+                Ok(resolved)
+            })
+            .await?;
+        let mut written = HashSet::new();
+        let mut saved = Vec::with_capacity(resolved.len());
+        for (PromptAttachment { id, name, mime }, blob, size) in resolved {
+            validate_name(&name)?;
+            let directory = dest_root.join(&id);
+            let path = if written.insert((id.clone(), name.clone())) {
+                blob.materialize_copy(&directory, &name, size.min(TOTAL_LIMIT as u64))
+                    .await?
+            } else {
+                directory.join(&name)
+            };
+            saved.push(StoredAttachment {
+                id,
+                name,
+                mime,
+                path,
+            });
+        }
+        Ok(saved)
+    }
 }
 
 /// Computes the canonical lowercase 64-character SHA-256 hex digest of `bytes`.
@@ -336,24 +302,10 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// Maps a validated SHA-256 hex digest to its `sha256/<ab>/<hex>` path inside
 /// `root`.
 pub(crate) fn blob_path(root: &Path, blob_id: &str) -> Result<PathBuf, Error> {
-    if !viz_protocol::BlobDigest::is_valid(blob_id) {
+    if !BlobDigest::is_valid(blob_id) {
         return Err(Error::invalid("invalid blob identifier"));
     }
     Ok(root.join("sha256").join(&blob_id[..2]).join(blob_id))
-}
-
-async fn require_available_digest(db: &mut SqliteConnection, id: &str) -> Result<(), Error> {
-    let id_value = id;
-    let collecting = sqlx::query_scalar!(
-        "SELECT EXISTS (SELECT 1 FROM blob_collections WHERE id = ?1) != 0",
-        id_value,
-    )
-    .fetch_one(db)
-    .await?;
-    if collecting != 0 {
-        return Err(Error::unavailable("blob collection in progress"));
-    }
-    Ok(())
 }
 
 pub(super) struct BlobFile {
@@ -380,9 +332,9 @@ impl BlobFile {
             .0)
     }
 
-    /// Materializes an isolated, read-only (`0400`) copy of `blob_id` inside
-    /// `dest_dir` for an external harness. Canonical blobs are never
-    /// hardlinked so a harness cannot mutate shared content in place.
+    /// Materializes an isolated, read-only (`0400`) copy inside `dest_dir` for
+    /// an external harness. Canonical blobs are never hardlinked so a harness
+    /// cannot mutate shared content in place.
     pub(crate) async fn materialize_copy(
         &self,
         dest_dir: &Path,
@@ -409,7 +361,6 @@ impl BlobFile {
     }
 }
 
-/// Why reading the blob `blob` failed.
 fn blob_error(blob: &str, error: FileError) -> Error {
     match error {
         FileError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -426,243 +377,34 @@ fn blob_error(blob: &str, error: FileError) -> Error {
     }
 }
 
-/// Records a blob file that a row is about to reference.
-pub(super) async fn record_blob(
-    db: &mut SqliteConnection,
-    id: &str,
-    size: u64,
-    mime: &str,
-    created_at: i64,
-) -> Result<(), Error> {
-    let Ok(size) = i64::try_from(size) else {
-        return Err(too_large());
-    };
-    let id_value_2 = id;
-    let size_value = size;
-    let mime_value = mime;
-    let created_at_value = created_at;
-    sqlx::query!(
-        "INSERT OR IGNORE INTO blobs (id, size, mime, created_at) VALUES (?1, ?2, ?3, ?4)",
-        id_value_2,
-        size_value,
-        mime_value,
-        created_at_value,
-    )
-    .execute(&mut *db)
-    .await?;
-    Ok(())
-}
-
-const TOTAL_LIMIT: usize = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
-
-/// Agent media with a staged file ready to be linked to its thread.
-pub(super) struct ExtractedMedia {
-    blob: StagedBlob,
-    mime: String,
-}
-
-/// Links each referenced blob and charges it against the prompt attachment
-/// budget.
-pub(super) async fn claim_prompt(
-    db: &mut SqliteConnection,
-    principal_key: &str,
-    thread: ThreadId,
-    prompt: &viz_protocol::Prompt,
-) -> Result<(), Error> {
-    let mut seen = HashSet::new();
-    let mut staged = Vec::new();
-    let mut stored = Vec::new();
-    for anchor in prompt.anchors() {
-        if let viz_protocol::PromptRef::Attachment { id, name, mime } = anchor.target
-            && seen.insert(anchor.index)
-        {
-            validate_name(name)?;
-            if lookup(db, thread, id).await?.is_some() {
-                stored.push(id.clone());
-            } else {
-                staged.push(BlobRef {
-                    blob: digest(id.clone())?,
-                    name: name.clone(),
-                    mime: mime.clone(),
-                });
-            }
-        }
-    }
-    if seen.len() != prompt.attachments().count() {
-        return Err(Error::invalid("each attachment needs an inline reference"));
-    }
-    claim_staged(db, principal_key, thread, &staged, &stored).await?;
-    Ok(())
-}
-
-/// Authorizes and links content-plane staged blobs and thread-owned stored
-/// attachment ids into `thread_attachments` under one unified `TOTAL_LIMIT`
-/// prompt byte budget.
-async fn claim_staged(
-    db: &mut SqliteConnection,
-    principal_key: &str,
-    thread: ThreadId,
-    staged: &[BlobRef],
-    stored_ids: &[String],
-) -> Result<Vec<PromptAttachment>, Error> {
-    let mut remaining = TOTAL_LIMIT;
-    let mut attachments = Vec::with_capacity(staged.len() + stored_ids.len());
-    for item in staged {
-        validate_name(&item.name)?;
-        let blob_id_3 = item.blob.as_str();
-        let principal_key_value = principal_key;
-        let stage_cutoff_2 = super::reconcile::stage_cutoff();
-        let authorized = sqlx::query!(
-            "DELETE FROM blob_stages WHERE blob = ?1 AND principal = ?2 AND ready = 1
-               AND created_at >= ?3",
-            blob_id_3,
-            principal_key_value,
-            stage_cutoff_2,
-        )
-        .execute(&mut *db)
-        .await?
-        .rows_affected()
-            != 0
-            || lookup(db, thread, item.blob.as_str()).await?.is_some();
-        if !authorized {
-            return Err(Error::invalid(format!(
-                "attachment blob {} is not staged by this client or owned by thread {thread}",
-                item.blob
-            )));
-        }
-        let size = blob_size(db, item.blob.as_str()).await?.ok_or_else(|| {
-            Error::invalid(format!("attachment blob {} is not stored", item.blob))
-        })?;
-        let Ok(size) = usize::try_from(size) else {
-            return Err(too_large());
-        };
-        remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
-        link_attachment(db, thread, item.blob.as_str(), &item.name, &item.mime).await?;
-        attachments.push(PromptAttachment {
-            id: item.blob.to_string(),
-            name: item.name.clone(),
-            mime: item.mime.clone(),
-        });
-    }
-    for id in stored_ids {
-        let info = owned(db, thread, id).await?;
-        let Ok(size) = usize::try_from(info.size) else {
-            return Err(too_large());
-        };
-        remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
-        attachments.push(PromptAttachment {
-            id: id.clone(),
-            name: info.reference.name,
-            mime: info.reference.mime,
-        });
-    }
-    Ok(attachments)
-}
-
-/// Extracts inline base64 payloads from agent-emitted [`Body::Media`] blocks
-/// into [`super::blobs::BlobStore`], replacing the inline bytes with a
-/// [`MediaBlob`] reference before entries are persisted or broadcast.
-pub(super) async fn extract_media_blobs(
-    workspace: &Workspace,
-    entries: &mut [Output],
-    live: Option<&mut LiveTurn>,
-) -> Result<Vec<ExtractedMedia>, Error> {
-    let mut extracted = Vec::new();
-    for output in entries {
-        if let Output::Entry(entry) = output
-            && let Body::Media(media) = &mut entry.body
-            && let Some(item) = extract_media(workspace, media).await?
-        {
-            extracted.push(item);
-        }
-    }
-    if let Some(live) = live {
-        for entry in &mut live.entries {
-            if let Body::Media(media) = &mut entry.body
-                && let Some(item) = extract_media(workspace, media).await?
-            {
-                extracted.push(item);
-            }
-        }
-    }
-    Ok(extracted)
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "media extraction walks nested ACP content while preserving order"
-)]
-async fn extract_media(
-    workspace: &Workspace,
-    media: &mut Media,
-) -> Result<Option<ExtractedMedia>, Error> {
-    if media.blob.is_some() {
-        return Ok(None);
-    }
-    let (raw_base64, mime) = match media.block.kind {
+fn inline_media_payload(media: &Media) -> Option<(String, String)> {
+    match media.block.kind {
         ContentKind::Image | ContentKind::Audio => {
-            let Some(obj) = media.block.payload.as_object() else {
-                return Ok(None);
-            };
-            let Some(data) = obj
+            let obj = media.block.payload.as_object()?;
+            let data = obj
                 .get("data")
                 .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-            else {
-                return Ok(None);
-            };
+                .filter(|text| !text.is_empty())?;
             let mime = obj
                 .get("mimeType")
                 .and_then(Value::as_str)
-                .unwrap_or("application/octet-stream")
-                .to_owned();
-            (data.to_owned(), mime)
+                .unwrap_or("application/octet-stream");
+            Some((data.to_owned(), mime.to_owned()))
         }
         ContentKind::Resource => {
-            let Some(resource) = media
-                .block
-                .payload
-                .get("resource")
-                .and_then(Value::as_object)
-            else {
-                return Ok(None);
-            };
-            let Some(data) = resource
+            let resource = media.block.payload.get("resource")?.as_object()?;
+            let data = resource
                 .get("blob")
                 .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-            else {
-                return Ok(None);
-            };
+                .filter(|text| !text.is_empty())?;
             let mime = resource
                 .get("mimeType")
                 .and_then(Value::as_str)
-                .unwrap_or("application/octet-stream")
-                .to_owned();
-            (data.to_owned(), mime)
+                .unwrap_or("application/octet-stream");
+            Some((data.to_owned(), mime.to_owned()))
         }
-        ContentKind::Text | ContentKind::ResourceLink | ContentKind::Other => return Ok(None),
-    };
-    let Ok(bytes) = STANDARD.decode(&raw_base64) else {
-        tracing::warn!("skipping invalid base64 payload in agent media block");
-        return Ok(None);
-    };
-    if bytes.len() > TOTAL_LIMIT {
-        tracing::warn!(
-            size = bytes.len(),
-            "dropping oversized inline base64 payload in agent media block"
-        );
-        strip_inline_media_data(media);
-        return Ok(None);
+        ContentKind::Text | ContentKind::ResourceLink | ContentKind::Other => None,
     }
-    let blob = workspace.blobs.put(bytes).await?;
-    strip_inline_media_data(media);
-    media.blob = Some(MediaBlob {
-        id: blob.id.clone(),
-        mime: mime.clone(),
-        size: blob.size,
-    });
-    Ok(Some(ExtractedMedia { blob, mime }))
 }
 
 fn strip_inline_media_data(media: &mut Media) {
@@ -686,101 +428,59 @@ fn strip_inline_media_data(media: &mut Media) {
     }
 }
 
-/// Commits `blobs` and `thread_attachments` membership rows for agent-emitted
-/// media extracted by [`extract_media_blobs`].
-pub(super) async fn link_media_blobs(
+/// Validates every attachment referenced by `prompt`: names are safe, every
+/// attachment appears inline, every blob digest exists in `blobs`, and total
+/// bytes fit within [`TOTAL_LIMIT`].
+pub(super) async fn validate_prompt(
     db: &mut SqliteConnection,
-    thread: ThreadId,
-    items: &[ExtractedMedia],
+    prompt: &Prompt,
 ) -> Result<(), Error> {
-    for ExtractedMedia { blob, mime } in items {
-        blob.adopt(db, mime).await?;
-        let thread_key = thread.stored();
-        let blob_id_4 = blob.id.clone();
-        let media_name = format!("media-{}", &blob.id[..8]);
-        let mime_value_2 = mime;
-        sqlx::query!(
-            "INSERT OR IGNORE INTO thread_attachments (thread, id, blob, name, mime)
-             VALUES (?1, ?2, ?2, ?3, ?4)",
-            thread_key,
-            blob_id_4,
-            media_name,
-            mime_value_2,
-        )
-        .execute(&mut *db)
-        .await?;
+    let mut seen = HashSet::new();
+    let mut remaining = TOTAL_LIMIT;
+    for anchor in prompt.anchors() {
+        if let PromptRef::Attachment { id, name, .. } = anchor.target
+            && seen.insert(anchor.index)
+        {
+            validate_name(name)?;
+            let digest = BlobDigest::try_from(id.clone())?;
+            let size = blob_size(db, digest.as_str())
+                .await?
+                .ok_or_else(|| Error::invalid(format!("attachment blob {digest} is not stored")))?;
+            let Ok(size) = usize::try_from(size) else {
+                return Err(too_large());
+            };
+            remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
+        }
+    }
+    if seen.len() != prompt.attachments().count() {
+        return Err(Error::invalid("each attachment needs an inline reference"));
     }
     Ok(())
 }
 
-/// Gives `child` the attachments `ids` of `parent`, within one prompt's
-/// budget, for a task delegated on this environment.
-pub(super) async fn share_attachments(
+/// Looks up stored metadata for each blob digest in `ids`.
+pub(super) async fn infos(
     db: &mut SqliteConnection,
-    parent: ThreadId,
-    child: ThreadId,
-    ids: &[String],
-) -> Result<Vec<PromptAttachment>, Error> {
-    let mut remaining = TOTAL_LIMIT;
-    let mut attachments = Vec::with_capacity(ids.len());
-    for id in ids {
-        let info = owned(db, parent, id).await?;
-        let Ok(size) = usize::try_from(info.size) else {
-            return Err(too_large());
-        };
-        remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
-        link_attachment(
-            db,
-            child,
-            info.reference.blob.as_str(),
-            &info.reference.name,
-            &info.reference.mime,
-        )
-        .await?;
-        attachments.push(PromptAttachment {
-            id: id.clone(),
-            name: info.reference.name,
-            mime: info.reference.mime,
-        });
-    }
-    Ok(attachments)
-}
-
-/// The attachments `ids` of `thread`, for staging on another environment.
-pub(super) async fn attachment_infos(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
     ids: &[String],
 ) -> Result<Vec<BlobInfo>, Error> {
     let mut infos = Vec::with_capacity(ids.len());
     for id in ids {
-        infos.push(owned(db, thread, id).await?);
+        let digest = BlobDigest::try_from(id.clone())?;
+        let key = digest.as_str();
+        let row = sqlx::query!("SELECT size, mime FROM blobs WHERE id = ?1", key)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or_else(|| Error::invalid(format!("attachment blob {digest} is not stored")))?;
+        infos.push(BlobInfo {
+            reference: BlobRef {
+                name: format!("attachment-{}", &key[..8]),
+                blob: digest,
+                mime: row.mime,
+            },
+            size: u64::try_from(row.size).map_err(Error::corrupt)?,
+        });
     }
     Ok(infos)
-}
-
-async fn link_attachment(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    blob: &str,
-    name: &str,
-    mime: &str,
-) -> Result<(), Error> {
-    let thread_key_2 = thread.stored();
-    let blob_value_2 = blob;
-    let name_value = name;
-    let mime_value_3 = mime;
-    sqlx::query!(
-        "INSERT INTO thread_attachments (thread, id, blob, name, mime) VALUES (?1, ?2, ?2, ?3, ?4)
-         ON CONFLICT (thread, id) DO UPDATE SET name = excluded.name, mime = excluded.mime",
-        thread_key_2,
-        blob_value_2,
-        name_value,
-        mime_value_3,
-    )
-    .execute(&mut *db)
-    .await?;
-    Ok(())
 }
 
 async fn blob_size(db: &mut SqliteConnection, blob: &str) -> Result<Option<u64>, Error> {
@@ -789,103 +489,6 @@ async fn blob_size(db: &mut SqliteConnection, blob: &str) -> Result<Option<u64>,
         .await?;
     size.map(|size| u64::try_from(size).map_err(Error::corrupt))
         .transpose()
-}
-
-/// Returns thread-scoped attachment metadata without leaking whether a blob
-/// exists on any other thread.
-pub(super) async fn stat(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    id: &str,
-) -> Result<BlobInfo, Error> {
-    threads::require_thread(db, thread).await?;
-    lookup(db, thread, id).await?.ok_or_else(|| {
-        Error::not_found(format!(
-            "attachment {id} does not belong to thread {thread}"
-        ))
-    })
-}
-
-/// Materializes isolated read-only copies of a run's attachments on disk for
-/// an external ACP harness without holding any SQLite lock during file I/O.
-pub(super) async fn materialize(
-    workspace: &Workspace,
-    thread: ThreadId,
-    run: RunId,
-    refs: Vec<PromptAttachment>,
-) -> Result<Vec<StoredAttachment>, Error> {
-    if refs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let blobs = workspace.blobs.clone();
-    let resolved = workspace
-        .db
-        .read(async move |db| {
-            let mut resolved = Vec::with_capacity(refs.len());
-            for item in refs {
-                let info = owned(db, thread, &item.id).await?;
-                let file = blobs.open_file(info.reference.blob.as_str())?;
-                resolved.push((item, file, info.size));
-            }
-            Ok(resolved)
-        })
-        .await?;
-    let parent = workspace.attachment_dir(thread).join(run.to_string());
-    let mut written = HashSet::new();
-    let mut saved = Vec::with_capacity(resolved.len());
-    for (PromptAttachment { id, name, mime }, blob, size) in resolved {
-        validate_name(&name)?;
-        let directory = parent.join(&id);
-        let path = if written.insert((id.clone(), name.clone())) {
-            blob.materialize_copy(&directory, &name, size.min(TOTAL_LIMIT as u64))
-                .await?
-        } else {
-            directory.join(&name)
-        };
-        saved.push(StoredAttachment {
-            id,
-            name,
-            mime,
-            path,
-        });
-    }
-    Ok(saved)
-}
-
-async fn owned(db: &mut SqliteConnection, thread: ThreadId, id: &str) -> Result<BlobInfo, Error> {
-    lookup(db, thread, id).await?.ok_or_else(|| {
-        Error::invalid(format!(
-            "attachment {id} does not belong to thread {thread}"
-        ))
-    })
-}
-
-async fn lookup(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    id: &str,
-) -> Result<Option<BlobInfo>, Error> {
-    let thread_key_3 = thread.stored();
-    let id_value_3 = id;
-    let row = sqlx::query!(
-        "SELECT a.blob, a.name, a.mime, b.size FROM thread_attachments AS a
-         JOIN blobs AS b ON b.id = a.blob WHERE a.thread = ?1 AND a.id = ?2",
-        thread_key_3,
-        id_value_3,
-    )
-    .fetch_optional(db)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    Ok(Some(BlobInfo {
-        reference: BlobRef {
-            blob: digest(row.blob)?,
-            name: row.name,
-            mime: row.mime,
-        },
-        size: u64::try_from(row.size).map_err(Error::corrupt)?,
-    }))
 }
 
 pub(super) fn validate_name(name: &str) -> Result<(), Error> {
@@ -904,8 +507,4 @@ pub(super) fn validate_name(name: &str) -> Result<(), Error> {
 
 fn too_large() -> Error {
     Error::invalid("attachments exceed 20 MiB total")
-}
-
-fn digest(value: String) -> Result<viz_protocol::BlobDigest, Error> {
-    Ok(viz_protocol::BlobDigest::try_from(value)?)
 }

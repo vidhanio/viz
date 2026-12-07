@@ -2,9 +2,9 @@
 
 use tokio::io::AsyncWriteExt as _;
 use viz_protocol::{
-    AttachmentContent, Base64Bytes, BlobInfo, EntryContent, EntryId, FileBytes, FileRoot,
-    HarnessRequestId, ReadAttachment, ReadEntry, ReadFileBytes, ReadRequestBody, RequestBody,
-    StageBlob, ThreadId,
+    Base64Bytes, BlobContent, BlobDigest, BlobInfo, EntryContent, EntryId, FileBytes, FileRoot,
+    HarnessRequestId, PutBlob, ReadBlob, ReadEntry, ReadFileBytes, ReadRequestBody, RequestBody,
+    ThreadId,
 };
 
 use crate::{Client, Error, Result};
@@ -47,26 +47,24 @@ fn bounded(
     })
 }
 
-/// Reads a thread-owned attachment up to `max_bytes`.
+/// Reads a content-addressed blob up to `max_bytes`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Rpc`] when the value is too large.
-pub async fn attachment(
+/// Returns [`Error::Rpc`] when the blob is missing or exceeds `max_bytes`.
+pub async fn read_blob(
     client: &Client,
-    thread: ThreadId,
-    attachment: &str,
+    blob: &BlobDigest,
     max_bytes: usize,
 ) -> Result<DownloadedContent> {
-    const METHOD: &str = "attachment.read";
-    let AttachmentContent { mime, data } = client
-        .request(&ReadAttachment {
-            thread,
-            attachment: attachment.to_owned(),
+    const METHOD: &str = "blob.read";
+    let BlobContent { mime, data } = client
+        .request(&ReadBlob {
+            blob: blob.clone(),
             max_bytes: max_bytes as u64,
         })
         .await?;
-    bounded(METHOD, "attachment", max_bytes, mime, data)
+    bounded(METHOD, "blob", max_bytes, mime, data)
 }
 
 /// Reads a regular file up to `max_bytes`.
@@ -186,19 +184,19 @@ pub async fn request_body(
         .await
 }
 
-/// Uploads one whole blob and returns its content-addressed metadata.
+/// Uploads one whole content-addressed blob and returns its metadata.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Rpc`] when the server rejects or the blob exceeds
 /// [`viz_protocol::limits::ATTACHMENT_TOTAL_BYTES`].
-pub async fn stage_blob(client: &Client, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
+pub async fn put_blob(client: &Client, name: &str, mime: &str, bytes: &[u8]) -> Result<BlobInfo> {
     let limit = viz_protocol::limits::ATTACHMENT_TOTAL_BYTES;
     if bytes.len() > limit {
-        return Err(too_large("blob.stage", "blob", bytes.len() as u64, limit));
+        return Err(too_large("blob.put", "blob", bytes.len() as u64, limit));
     }
     client
-        .request(&StageBlob {
+        .request(&PutBlob {
             name: name.to_owned(),
             mime: mime.to_owned(),
             data: Base64Bytes(bytes.to_vec()),

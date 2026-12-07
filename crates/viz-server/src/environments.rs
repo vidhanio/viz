@@ -15,7 +15,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{Base64Bytes, Method, StageBlob};
+use viz_protocol::{Base64Bytes, Method, PutBlob};
 use viz_rpc::{Client, Endpoint, PeerIdentity};
 
 use crate::{
@@ -233,7 +233,7 @@ impl Peers {
         .map(Some)
     }
 
-    /// Stages a raw blob over the peer's link before a task claims it.
+    /// Uploads a raw blob over the peer's link before a task references it.
     pub(crate) async fn push_blob(&self, id: &str, sha: &str, bytes: Vec<u8>) -> Result<(), Error> {
         let peer = self.require(id)?;
         let _permit = peer
@@ -245,7 +245,7 @@ impl Peers {
             let client = peer.connect(false).await?;
             match timeout(
                 UPLOAD_TIMEOUT,
-                client.request(&StageBlob {
+                client.request(&PutBlob {
                     name: sha.to_owned(),
                     mime: "application/octet-stream".to_owned(),
                     data: Base64Bytes(bytes),

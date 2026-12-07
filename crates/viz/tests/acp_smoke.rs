@@ -1095,15 +1095,15 @@ async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()
     let list = ListThreads::default();
     let bytes = b"attachment data\n".repeat(40_000);
     let (blob, _) = tokio::try_join!(
-        viz_client::content::stage_blob(&client, "fixture.txt", "text/plain", &bytes),
+        viz_client::content::put_blob(&client, "fixture.txt", "text/plain", &bytes),
         driver.request(&list),
     )?;
-    let id = blob.reference.blob.to_string();
+    let digest = blob.reference.blob;
     let mut prompt = Prompt::new("with attachment");
     prompt.append_reference(
         "fixture.txt",
         PromptRef::Attachment {
-            id: id.clone(),
+            id: digest.to_string(),
             name: "fixture.txt".into(),
             mime: "text/plain".into(),
         },
@@ -1116,7 +1116,7 @@ async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()
         })
         .await?;
     let (download, _) = tokio::try_join!(
-        viz_client::content::attachment(&client, thread, &id, bytes.len()),
+        viz_client::content::read_blob(&client, &digest, bytes.len()),
         driver.request(&list),
     )?;
     ensure!(download.bytes == bytes, "the attachment changed in transit");
@@ -1151,28 +1151,30 @@ async fn saving_an_oversized_file_reports_the_limit() -> Result<()> {
     result.context("oversized file test timed out")?
 }
 
+/// A blob uploaded with `blob.put` survives daemon restart, can be referenced
+/// in a prompt, and reads back identically via `blob.read`.
 #[tokio::test]
-async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
+async fn a_put_blob_round_trips_through_a_prompt_across_restart() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(20), async {
         let endpoint = daemon.endpoint();
         let driver = connect(&mut server, &endpoint).await?;
-        let bytes = b"staged before restart";
+        let bytes = b"uploaded before restart";
         let requests = driver.requests();
         let blob =
-            viz_client::content::stage_blob(&requests, "note.txt", "text/plain", bytes).await?;
+            viz_client::content::put_blob(&requests, "note.txt", "text/plain", bytes).await?;
         drop(driver);
         stop(&mut server).await?;
         server = daemon.spawn()?;
 
         let driver = connect(&mut server, &endpoint).await?;
-        let id = blob.reference.blob.to_string();
+        let digest = blob.reference.blob;
         let mut prompt = Prompt::new("read this");
         prompt.append_reference(
             "note.txt",
             PromptRef::Attachment {
-                id: id.clone(),
+                id: digest.to_string(),
                 name: blob.reference.name,
                 mime: blob.reference.mime,
             },
@@ -1183,71 +1185,140 @@ async fn a_client_can_claim_a_staged_attachment_after_restart() -> Result<()> {
                 ..LaunchThread::default()
             })
             .await?;
+        let run = launched.run.context("launch did not create a run")?;
+        let answer = wait_answer(&driver, launched.thread, run).await?;
+        ensure!(
+            answer.contains("read this"),
+            "unexpected answer: {answer:?}"
+        );
         let requests = driver.requests();
-        let download =
-            viz_client::content::attachment(&requests, launched.thread, &id, bytes.len()).await?;
+        let download = viz_client::content::read_blob(&requests, &digest, bytes.len()).await?;
         ensure!(download.bytes == bytes);
         Ok(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("attachment was not claimed after restart")?
+    result.context("put-blob round-trip test timed out")?
 }
 
+/// Mark-and-sweep GC deletes unreferenced blobs (and disk-only orphans) older
+/// than one hour, while preserving referenced blobs of any age.
 #[tokio::test]
-async fn startup_finishes_blob_collection_before_accepting_the_digest_again() -> Result<()> {
+async fn reconcile_gc_sweeps_old_unreferenced_blobs_and_keeps_referenced_ones() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(20), async {
         let endpoint = daemon.endpoint();
         let driver = connect(&mut server, &endpoint).await?;
-        let bytes = b"collect and upload again";
         let requests = driver.requests();
-        let blob =
-            viz_client::content::stage_blob(&requests, "note.txt", "text/plain", bytes).await?;
-        let id = blob.reference.blob.as_str();
-        let path = daemon
-            .database
-            .with_file_name("blobs")
-            .join("sha256")
-            .join(&id[..2])
-            .join(id);
+
+        let kept_bytes = b"referenced attachment bytes";
+        let kept =
+            viz_client::content::put_blob(&requests, "kept.txt", "text/plain", kept_bytes).await?;
+        let orphan_bytes = b"unreferenced orphan bytes";
+        let orphan =
+            viz_client::content::put_blob(&requests, "orphan.txt", "text/plain", orphan_bytes)
+                .await?;
+
+        let mut prompt = Prompt::new("keep this attachment");
+        prompt.append_reference(
+            "kept.txt",
+            PromptRef::Attachment {
+                id: kept.reference.blob.to_string(),
+                name: kept.reference.name.clone(),
+                mime: kept.reference.mime.clone(),
+            },
+        );
+        let launched = driver
+            .request(&LaunchThread {
+                prompt: Some(prompt),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("launch did not create a run")?;
+        wait_answer(&driver, launched.thread, run).await?;
+
+        let blobs_root = daemon.database.with_file_name("blobs").join("sha256");
+        let kept_id = kept.reference.blob.as_str();
+        let orphan_id = orphan.reference.blob.as_str();
+        let kept_path = blobs_root.join(&kept_id[..2]).join(kept_id);
+        let orphan_path = blobs_root.join(&orphan_id[..2]).join(orphan_id);
+        let disk_only_id = "0".repeat(64);
+        let disk_only_dir = blobs_root.join("00");
+        let disk_only_path = disk_only_dir.join(&disk_only_id);
+
         drop(driver);
         stop(&mut server).await?;
 
-        // Simulate a daemon stopped after committing collection and before
-        // unlink.
+        // Age both committed blobs and a disk-only orphan past the 1h GC
+        // window.
+        let two_hours_ago = std::time::SystemTime::now() - Duration::from_hours(2);
+        fs::create_dir_all(&disk_only_dir)?;
+        fs::write(&disk_only_path, b"disk only orphan")?;
+        for path in [&kept_path, &orphan_path, &disk_only_path] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_modified(two_hours_ago)?;
+        }
         {
             use sqlx::Connection as _;
             let url = format!("sqlite://{}", daemon.database.display());
             let mut db = sqlx::SqliteConnection::connect(&url).await?;
-            let mut tx = db.begin().await?;
-            sqlx::query("DELETE FROM blob_stages WHERE blob = ?1")
-                .bind(id)
-                .execute(&mut *tx)
+            let old_ms = 1_i64;
+            sqlx::query("UPDATE blobs SET created_at = ?1")
+                .bind(old_ms)
+                .execute(&mut db)
                 .await?;
-            sqlx::query("DELETE FROM blobs WHERE id = ?1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("INSERT INTO blob_collections (id) VALUES (?1)")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
         }
+
+        // Restart triggers startup reconciliation (mark-and-sweep GC).
         server = daemon.spawn()?;
         let driver = connect(&mut server, &endpoint).await?;
-        ensure!(!path.exists(), "the committed unlink was left pending");
         let requests = driver.requests();
-        let staged =
-            viz_client::content::stage_blob(&requests, "note.txt", "text/plain", bytes).await?;
-        ensure!(staged == blob, "the same digest could not be staged again");
+
+        ensure!(
+            !orphan_path.exists(),
+            "old unreferenced blob file survived GC"
+        );
+        ensure!(
+            !disk_only_path.exists(),
+            "old disk-only orphan blob file survived GC"
+        );
+        ensure!(kept_path.exists(), "referenced blob file was swept by GC");
+
+        let read_orphan =
+            viz_client::content::read_blob(&requests, &orphan.reference.blob, orphan_bytes.len())
+                .await;
+        ensure!(
+            matches!(
+                read_orphan,
+                Err(Error::Rpc {
+                    code: ErrorCode::NOT_FOUND,
+                    ..
+                })
+            ),
+            "swept blob was still readable: {read_orphan:?}"
+        );
+
+        let read_kept =
+            viz_client::content::read_blob(&requests, &kept.reference.blob, kept_bytes.len())
+                .await?;
+        ensure!(
+            read_kept.bytes == kept_bytes,
+            "referenced blob bytes changed"
+        );
+
+        // Re-uploading the previously swept digest works cleanly.
+        let reuploaded =
+            viz_client::content::put_blob(&requests, "orphan.txt", "text/plain", orphan_bytes)
+                .await?;
+        ensure!(reuploaded == orphan, "re-uploading swept digest failed");
         Ok(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("interrupted blob collection did not settle")?
+    result.context("blob mark-and-sweep GC test timed out")?
 }
 
 /// Editors show a pill's sigil; the wire and the harness see only its name.
