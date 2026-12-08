@@ -1,42 +1,368 @@
 //! Questions: the durable request rows, answer rules, and the turn-owned
 //! reply channels that deliver committed answers.
 
-use std::{collections::HashMap, future::poll_fn, sync::Arc, task::Poll, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::poll_fn,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 use sqlx::SqliteConnection;
 use tokio::{sync::oneshot, time::Instant};
 use viz_protocol::{
-    AnswerRequest, AnsweredBy, AnsweredRequest, HarnessRequestId, RequestAnswer, RequestBody,
-    RequestBodyView, RequestPage, RequestState, RunId, RunRequest, RunStatus, ThreadId, Withdrawal,
-    limits, question_fields,
+    AnswerRequest, AnsweredBy, AnsweredRequest, FieldKind, FieldOption, FormValue,
+    HarnessRequestId, QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestPage,
+    RequestState, RunId, RunRequest, RunStatus, ThreadId, Withdrawal, limits,
 };
 
 use super::{
-    Workspace, from_json, json, now, runs,
+    Workspace, now, runs,
     threads::{self, StoredThread},
+    transcript::serialized_len,
 };
 use crate::{error::Error, workspace::StoredId};
 
-/// The raw row shape before ids and JSON are decoded.
+/// The flat columns of a `run_requests` row, before its fields and answer
+/// are read.
 #[derive(Debug, sqlx::FromRow)]
 struct RequestRow {
     id: Vec<u8>,
     thread: Vec<u8>,
     run: Vec<u8>,
     created_at: i64,
-    body: String,
-    state: String,
+    body_kind: String,
+    body_message: String,
+    state_kind: String,
+    settled_at: Option<i64>,
+    answered_by: Option<String>,
+    answered_by_thread: Option<Vec<u8>>,
+    answer_kind: Option<String>,
+    withdrawal_reason: Option<String>,
 }
 
-fn decode(row: &RequestRow) -> Result<RunRequest, Error> {
-    Ok(RunRequest {
-        id: HarnessRequestId::from_stored(&row.id)?,
-        thread: ThreadId::from_stored(&row.thread)?,
-        run: RunId::from_stored(&row.run)?,
-        created_at: row.created_at,
-        body: RequestBodyView::Inline(from_json(&row.body)?),
-        state: from_json(&row.state)?,
+impl RequestRow {
+    async fn decode(self, db: &mut SqliteConnection) -> Result<RunRequest, Error> {
+        let id = HarnessRequestId::from_stored(&self.id)?;
+        let body = match self.body_kind.as_str() {
+            "question" => RequestBody::Question {
+                message: self.body_message,
+                fields: fields(db, id).await?,
+            },
+            other => return Err(Error::corrupt(format_args!("unknown request body {other}"))),
+        };
+        let state = StateColumns {
+            kind: self.state_kind,
+            settled_at: self.settled_at,
+            answered_by: self.answered_by,
+            answered_by_thread: self.answered_by_thread,
+            answer_kind: self.answer_kind,
+            withdrawal_reason: self.withdrawal_reason,
+        }
+        .decode(db, id)
+        .await?;
+        Ok(RunRequest {
+            id,
+            thread: ThreadId::from_stored(&self.thread)?,
+            run: RunId::from_stored(&self.run)?,
+            created_at: self.created_at,
+            body: RequestBodyView::Inline(body),
+            state,
+        })
+    }
+}
+
+async fn decode_all(
+    db: &mut SqliteConnection,
+    rows: Vec<RequestRow>,
+) -> Result<Vec<RunRequest>, Error> {
+    let mut requests = Vec::with_capacity(rows.len());
+    for row in rows {
+        requests.push(row.decode(db).await?);
+    }
+    Ok(requests)
+}
+
+/// A request's state as its row's columns hold it; an accepted answer's
+/// values are `run_request_answers`.
+#[derive(Debug)]
+struct StateColumns {
+    kind: String,
+    settled_at: Option<i64>,
+    answered_by: Option<String>,
+    answered_by_thread: Option<Vec<u8>>,
+    answer_kind: Option<String>,
+    withdrawal_reason: Option<String>,
+}
+
+impl StateColumns {
+    async fn decode(
+        self,
+        db: &mut SqliteConnection,
+        request: HarnessRequestId,
+    ) -> Result<RequestState, Error> {
+        let malformed = || Error::corrupt("a stored request state is malformed");
+        match self.kind.as_str() {
+            "pending" => Ok(RequestState::Pending),
+            "answered" => {
+                let by = match (self.answered_by.as_deref(), self.answered_by_thread) {
+                    (Some("user"), None) => AnsweredBy::User,
+                    (Some("agent"), Some(thread)) => {
+                        AnsweredBy::Agent(ThreadId::from_stored(&thread)?)
+                    }
+                    _ => return Err(malformed()),
+                };
+                let answer = match self.answer_kind.as_deref() {
+                    Some("accept") => RequestAnswer::Accept {
+                        fields: answers(db, request).await?,
+                    },
+                    Some("decline") => RequestAnswer::Decline,
+                    _ => return Err(malformed()),
+                };
+                Ok(RequestState::Answered {
+                    at: self.settled_at.ok_or_else(malformed)?,
+                    by,
+                    answer,
+                })
+            }
+            "withdrawn" => Ok(RequestState::Withdrawn {
+                at: self.settled_at.ok_or_else(malformed)?,
+                reason: withdrawal(self.withdrawal_reason.as_deref().ok_or_else(malformed)?)?,
+            }),
+            other => Err(Error::corrupt(format_args!(
+                "unknown request state {other}"
+            ))),
+        }
+    }
+}
+
+const fn withdrawal_name(reason: Withdrawal) -> &'static str {
+    match reason {
+        Withdrawal::Cancelled => "cancelled",
+        Withdrawal::Steered => "steered",
+        Withdrawal::Harness => "harness",
+        Withdrawal::TurnEnded => "turn_ended",
+        Withdrawal::Restarted => "restarted",
+    }
+}
+
+fn withdrawal(name: &str) -> Result<Withdrawal, Error> {
+    Ok(match name {
+        "cancelled" => Withdrawal::Cancelled,
+        "steered" => Withdrawal::Steered,
+        "harness" => Withdrawal::Harness,
+        "turn_ended" => Withdrawal::TurnEnded,
+        "restarted" => Withdrawal::Restarted,
+        other => return Err(Error::corrupt(format_args!("unknown withdrawal {other}"))),
     })
+}
+
+const fn field_kind_name(kind: FieldKind) -> &'static str {
+    match kind {
+        FieldKind::Text => "text",
+        FieldKind::Integer => "integer",
+        FieldKind::Number => "number",
+        FieldKind::Boolean => "boolean",
+        FieldKind::Choices => "choices",
+        FieldKind::Unsupported => "unsupported",
+    }
+}
+
+fn field_kind(name: &str) -> Result<FieldKind, Error> {
+    Ok(match name {
+        "text" => FieldKind::Text,
+        "integer" => FieldKind::Integer,
+        "number" => FieldKind::Number,
+        "boolean" => FieldKind::Boolean,
+        "choices" => FieldKind::Choices,
+        "unsupported" => FieldKind::Unsupported,
+        other => return Err(Error::corrupt(format_args!("unknown field kind {other}"))),
+    })
+}
+
+fn position(index: usize) -> Result<i64, Error> {
+    i64::try_from(index).map_err(Error::corrupt)
+}
+
+/// The fields of question `request`, in the harness's order.
+async fn fields(
+    db: &mut SqliteConnection,
+    request: HarnessRequestId,
+) -> Result<Vec<QuestionField>, Error> {
+    let request_key = request.stored();
+    let mut fields = sqlx::query!(
+        "SELECT name, title, description, required, kind FROM run_request_fields
+         WHERE request = ?1 ORDER BY position",
+        request_key,
+    )
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(QuestionField {
+            name: row.name,
+            title: row.title,
+            description: row.description,
+            required: row.required != 0,
+            kind: field_kind(&row.kind)?,
+            options: Vec::new(),
+        })
+    })
+    .collect::<Result<Vec<_>, Error>>()?;
+    let options = sqlx::query!(
+        "SELECT field_position, value, label, description FROM run_request_field_options
+         WHERE request = ?1 ORDER BY field_position, position",
+        request_key,
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for row in options {
+        usize::try_from(row.field_position)
+            .ok()
+            .and_then(|index| fields.get_mut(index))
+            .ok_or_else(|| Error::corrupt("a field option belongs to no field"))?
+            .options
+            .push(FieldOption {
+                value: row.value,
+                label: row.label,
+                description: row.description,
+            });
+    }
+    Ok(fields)
+}
+
+async fn save_fields(
+    db: &mut SqliteConnection,
+    request: HarnessRequestId,
+    fields: &[QuestionField],
+) -> Result<(), Error> {
+    let request_key = request.stored();
+    for (field_index, field) in fields.iter().enumerate() {
+        let field_position = position(field_index)?;
+        let kind = field_kind_name(field.kind);
+        sqlx::query!(
+            "INSERT INTO run_request_fields (request, position, name, title, description,
+                required, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            request_key,
+            field_position,
+            field.name,
+            field.title,
+            field.description,
+            field.required,
+            kind,
+        )
+        .execute(&mut *db)
+        .await?;
+        for (index, option) in field.options.iter().enumerate() {
+            let option_position = position(index)?;
+            sqlx::query!(
+                "INSERT INTO run_request_field_options (request, field_position, position, value,
+                    label, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                request_key,
+                field_position,
+                option_position,
+                option.value,
+                option.label,
+                option.description,
+            )
+            .execute(&mut *db)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The values of request `request`'s accepted answer, by field.
+async fn answers(
+    db: &mut SqliteConnection,
+    request: HarnessRequestId,
+) -> Result<BTreeMap<String, FormValue>, Error> {
+    let request_key = request.stored();
+    let rows = sqlx::query!(
+        "SELECT field, kind, value_boolean, value_number, value_text FROM run_request_answers
+         WHERE request = ?1",
+        request_key,
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let mut answers = BTreeMap::new();
+    for row in rows {
+        let malformed =
+            || Error::corrupt(format_args!("a stored {} answer is malformed", row.kind));
+        let value = match row.kind.as_str() {
+            "boolean" => FormValue::Boolean(row.value_boolean.ok_or_else(malformed)? != 0),
+            "number" => FormValue::Number(
+                row.value_number
+                    .as_deref()
+                    .ok_or_else(malformed)?
+                    .parse()
+                    .map_err(Error::corrupt)?,
+            ),
+            "text" => FormValue::Text(row.value_text.ok_or_else(malformed)?),
+            "choices" => FormValue::Choices(
+                sqlx::query_scalar!(
+                    "SELECT value FROM run_request_answer_choices
+                     WHERE request = ?1 AND field = ?2 ORDER BY position",
+                    request_key,
+                    row.field,
+                )
+                .fetch_all(&mut *db)
+                .await?,
+            ),
+            other => return Err(Error::corrupt(format_args!("unknown answer kind {other}"))),
+        };
+        answers.insert(row.field, value);
+    }
+    Ok(answers)
+}
+
+async fn save_answers(
+    db: &mut SqliteConnection,
+    request: HarnessRequestId,
+    answers: &BTreeMap<String, FormValue>,
+) -> Result<(), Error> {
+    let request_key = request.stored();
+    for (field, value) in answers {
+        let (kind, boolean, number, text) = match value {
+            FormValue::Boolean(value) => ("boolean", Some(*value), None, None),
+            FormValue::Number(value) => ("number", None, Some(value.to_string()), None),
+            FormValue::Text(value) => ("text", None, None, Some(value.as_str())),
+            FormValue::Choices(_) => ("choices", None, None, None),
+        };
+        sqlx::query!(
+            "INSERT INTO run_request_answers (request, field, kind, value_boolean, value_number,
+                value_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            request_key,
+            field,
+            kind,
+            boolean,
+            number,
+            text,
+        )
+        .execute(&mut *db)
+        .await?;
+        let FormValue::Choices(choices) = value else {
+            continue;
+        };
+        for (index, choice) in choices.iter().enumerate() {
+            let choice_position = position(index)?;
+            sqlx::query!(
+                "INSERT INTO run_request_answer_choices (request, field, position, value)
+                 VALUES (?1, ?2, ?3, ?4)",
+                request_key,
+                field,
+                choice_position,
+                choice,
+            )
+            .execute(&mut *db)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 fn inline_body(request: &RunRequest) -> Result<&RequestBody, Error> {
@@ -55,14 +381,18 @@ pub(in crate::workspace) async fn read_request(
     let thread_key = thread.stored();
     let row = sqlx::query_as!(
         RequestRow,
-        "SELECT id, thread, run, created_at, body, state FROM run_requests
-         WHERE id = ?1 AND thread = ?2",
+        "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+         FROM run_requests WHERE id = ?1 AND thread = ?2",
         id_key,
         thread_key,
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
-    row.as_ref().map(decode).transpose()
+    match row {
+        Some(row) => Ok(Some(row.decode(db).await?)),
+        None => Ok(None),
+    }
 }
 
 pub(in crate::workspace) async fn request_state(
@@ -72,14 +402,20 @@ pub(in crate::workspace) async fn request_state(
 ) -> Result<Option<RequestState>, Error> {
     let id_key = id.stored();
     let thread_key = thread.stored();
-    let state: Option<String> = sqlx::query_scalar!(
-        "SELECT state FROM run_requests WHERE id = ?1 AND thread = ?2",
+    let row = sqlx::query_as!(
+        StateColumns,
+        "SELECT state_kind AS kind, settled_at, answered_by, answered_by_thread, answer_kind,
+                withdrawal_reason
+         FROM run_requests WHERE id = ?1 AND thread = ?2",
         id_key,
         thread_key,
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
-    state.as_deref().map(from_json).transpose()
+    match row {
+        Some(row) => Ok(Some(row.decode(db, id).await?)),
+        None => Ok(None),
+    }
 }
 
 /// Records a reply channel that closed. At settlement, pending questions
@@ -90,25 +426,30 @@ pub(in crate::workspace) async fn withdraw_gone(
     id: HarnessRequestId,
     include_pending: bool,
 ) -> Result<(), Error> {
-    let gone = RequestState::Withdrawn {
-        at: now(),
-        reason: Withdrawal::Harness,
-    };
     let id_key = id.stored();
     let thread_key = thread.stored();
-    let gone_json = json(&gone)?;
+    let at = now();
+    let reason = withdrawal_name(Withdrawal::Harness);
     let include_pending_value = include_pending;
-    sqlx::query!(
-        "UPDATE run_requests SET state = ?3, pending = 0
+    let withdrawn = sqlx::query!(
+        "UPDATE run_requests SET state_kind = 'withdrawn', settled_at = ?3, answered_by = NULL,
+            answered_by_thread = NULL, answer_kind = NULL, withdrawal_reason = ?4
          WHERE id = ?1 AND thread = ?2
-           AND (json_extract(state, '$.type') = 'answered' OR (?4 AND pending = 1))",
+           AND (state_kind = 'answered' OR (?5 AND state_kind = 'pending'))",
         id_key,
         thread_key,
-        gone_json,
+        at,
+        reason,
         include_pending_value,
     )
-    .execute(db)
-    .await?;
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if withdrawn != 0 {
+        sqlx::query!("DELETE FROM run_request_answers WHERE request = ?1", id_key)
+            .execute(db)
+            .await?;
+    }
     Ok(())
 }
 
@@ -119,13 +460,15 @@ pub(in crate::workspace) async fn pending_requests(
     let thread_key = thread.stored();
     let rows = sqlx::query_as!(
         RequestRow,
-        "SELECT id, thread, run, created_at, body, state FROM run_requests
-         WHERE thread = ?1 AND pending = 1 ORDER BY id",
+        "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+         FROM run_requests
+         WHERE thread = ?1 AND state_kind = 'pending' ORDER BY id",
         thread_key,
     )
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
-    rows.iter().map(decode).collect()
+    decode_all(db, rows).await
 }
 
 /// Reads at most `limit` pending requests after `after`, plus one lookahead
@@ -144,33 +487,72 @@ pub(in crate::workspace) async fn pending_requests_after(
     let limit_value = limit;
     let rows = sqlx::query_as!(
         RequestRow,
-        "SELECT id, thread, run, created_at, body, state FROM run_requests
-         WHERE thread = ?1 AND pending = 1 AND (?2 IS NULL OR id > ?2)
+        "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+         FROM run_requests
+         WHERE thread = ?1 AND state_kind = 'pending' AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3",
         thread_key,
         after_key,
         limit_value,
     )
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
-    rows.iter().map(decode).collect()
+    decode_all(db, rows).await
 }
 
+/// Writes the state `request` moved to from pending.
 pub(in crate::workspace) async fn save_request_state(
     db: &mut SqliteConnection,
     request: &RunRequest,
 ) -> Result<(), Error> {
     let request_key = request.id.stored();
-    let state_json = json(&request.state)?;
-    let is_pending = matches!(request.state, RequestState::Pending);
+    let (kind, settled_at, answered_by, answered_by_thread, answer, withdrawal) =
+        match &request.state {
+            RequestState::Pending => ("pending", None, None, None, None, None),
+            RequestState::Answered { at, by, answer } => {
+                let (by, thread) = match by {
+                    AnsweredBy::User => ("user", None),
+                    AnsweredBy::Agent(thread) => ("agent", Some(thread.stored())),
+                };
+                ("answered", Some(*at), Some(by), thread, Some(answer), None)
+            }
+            RequestState::Withdrawn { at, reason } => (
+                "withdrawn",
+                Some(*at),
+                None,
+                None,
+                None,
+                Some(withdrawal_name(*reason)),
+            ),
+        };
+    let answer_kind = answer.map(|answer| match answer {
+        RequestAnswer::Accept { .. } => "accept",
+        RequestAnswer::Decline => "decline",
+    });
     sqlx::query!(
-        "UPDATE run_requests SET state = ?2, pending = ?3 WHERE id = ?1",
+        "UPDATE run_requests SET state_kind = ?2, settled_at = ?3, answered_by = ?4,
+            answered_by_thread = ?5, answer_kind = ?6, withdrawal_reason = ?7
+         WHERE id = ?1",
         request_key,
-        state_json,
-        is_pending,
+        kind,
+        settled_at,
+        answered_by,
+        answered_by_thread,
+        answer_kind,
+        withdrawal,
     )
-    .execute(db)
+    .execute(&mut *db)
     .await?;
+    sqlx::query!(
+        "DELETE FROM run_request_answers WHERE request = ?1",
+        request_key
+    )
+    .execute(&mut *db)
+    .await?;
+    if let Some(RequestAnswer::Accept { fields }) = answer {
+        save_answers(db, request.id, fields).await?;
+    }
     Ok(())
 }
 
@@ -188,25 +570,24 @@ pub(in crate::workspace) async fn insert_request(
         body: RequestBodyView::Inline(body),
         state: RequestState::Pending,
     };
-    let body = inline_body(&request)?;
+    let RequestBody::Question { message, fields } = inline_body(&request)?;
     let request_key = request.id.stored();
     let thread_key = thread.stored();
     let run_key = run.stored();
     let request_created_at = request.created_at;
-    let body_json = json(body)?;
-    let state_json = json(&request.state)?;
     sqlx::query!(
-        "INSERT INTO run_requests (id, thread, run, created_at, body, state, pending)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+        "INSERT INTO run_requests (id, thread, run, created_at, body_kind, body_message,
+            state_kind)
+         VALUES (?1, ?2, ?3, ?4, 'question', ?5, 'pending')",
         request_key,
         thread_key,
         run_key,
         request_created_at,
-        body_json,
-        state_json,
+        message,
     )
-    .execute(db)
+    .execute(&mut *db)
     .await?;
+    save_fields(db, request.id, fields).await?;
     Ok(request)
 }
 
@@ -220,13 +601,15 @@ pub(in crate::workspace) async fn withdraw_pending(
     let run_key = run.map(StoredId::stored);
     let rows = sqlx::query_as!(
         RequestRow,
-        "SELECT id, thread, run, created_at, body, state FROM run_requests
-         WHERE pending = 1 AND (?1 IS NULL OR run = ?1)",
+        "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+         FROM run_requests
+         WHERE state_kind = 'pending' AND (?1 IS NULL OR run = ?1)",
         run_key,
     )
     .fetch_all(&mut *db)
     .await?;
-    let pending = rows.iter().map(decode).collect::<Result<Vec<_>, Error>>()?;
+    let pending = decode_all(db, rows).await?;
     let at = now();
     let mut threads = Vec::new();
     for mut request in pending {
@@ -246,35 +629,6 @@ pub(in crate::workspace) async fn withdraw_pending(
         }
     }
     Ok(threads)
-}
-
-/// Reads a request body bounded to `limit` bytes. `None` means the row does
-/// not exist in `thread`.
-pub(in crate::workspace) async fn read_request_body(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    id: HarnessRequestId,
-    limit: usize,
-) -> Result<Option<(Vec<u8>, u64)>, Error> {
-    let limit = i64::try_from(limit).map_err(Error::corrupt)?;
-    let id_key = id.stored();
-    let thread_key = thread.stored();
-    let limit_value = limit;
-    let row = sqlx::query!(
-        "SELECT COALESCE(length(CAST(body AS BLOB)), 0) AS \"total!: i64\",
-                COALESCE(substr(CAST(body AS BLOB), 1, ?3), X'') AS \"bytes!: Vec<u8>\"
-         FROM run_requests WHERE id = ?1 AND thread = ?2",
-        id_key,
-        thread_key,
-        limit_value,
-    )
-    .fetch_optional(db)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let total = row.total;
-    Ok(Some((row.bytes, total.cast_unsigned())))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -329,12 +683,11 @@ pub(crate) fn decide(
     }
     match (body, &answer) {
         (RequestBody::Question { .. }, RequestAnswer::Decline) => {}
-        (RequestBody::Question { schema, .. }, RequestAnswer::Accept { fields }) => {
-            let form = question_fields(schema);
+        (RequestBody::Question { fields: form, .. }, RequestAnswer::Accept { fields }) => {
             for (name, value) in fields {
                 let field = form
                     .iter()
-                    .find(|field| field.name == name)
+                    .find(|field| field.name == *name)
                     .ok_or(Rejection::InvalidAnswer("a field is not in the form"))?;
                 if !field.accepts(value) {
                     return Err(Rejection::InvalidAnswer(
@@ -344,7 +697,7 @@ pub(crate) fn decide(
             }
             if form
                 .iter()
-                .any(|field| field.required && !fields.contains_key(field.name))
+                .any(|field| field.required && !fields.contains_key(&field.name))
             {
                 return Err(Rejection::InvalidAnswer("a required field is missing"));
             }
@@ -547,10 +900,10 @@ impl Workspace {
         input: viz_protocol::ReadRequestBody,
     ) -> Result<RequestBody, Error> {
         let limit = crate::rpc::bounded(limits::REQUEST_BODY_BYTES, input.max_bytes);
-        let (bytes, total) = self
+        let request = self
             .db
             .read(async move |db| {
-                read_request_body(db, input.thread, input.request, limit)
+                read_request(db, input.thread, input.request)
                     .await?
                     .ok_or_else(|| {
                         Error::not_found(format!(
@@ -560,8 +913,9 @@ impl Workspace {
                     })
             })
             .await?;
-        crate::rpc::whole("request body", total, limit)?;
-        serde_json::from_slice(&bytes).map_err(Error::corrupt)
+        let body = inline_body(&request)?.clone();
+        crate::rpc::whole("request body", serialized_len(&body) as u64, limit)?;
+        Ok(body)
     }
 
     /// Resolves a pending request even if the RPC caller disconnects while

@@ -5,37 +5,67 @@
 //! revision, which names that save's prompt exactly, and an editor's save or
 //! deletion applies only to the revision it was based on.
 
+use std::collections::BTreeMap;
+
 use sqlx::SqliteConnection;
 use viz_protocol::{
-    DeleteDraft, DraftBody, DraftId, DraftSummary, DraftTarget, DraftWritten, Prompt, SaveDraft,
-    ThreadId,
+    DeleteDraft, Draft, DraftBody, DraftId, DraftLaunch, DraftSummary, DraftTarget, DraftWritten,
+    OptionValue, Prompt, SaveDraft, ThreadId,
 };
 
-use super::{StoredId, Workspace, blobs, from_json, json, now, threads};
+use super::{
+    StoredId, Workspace, blobs,
+    columns::{OptionValueColumns, PlacementColumns},
+    now, prompts, threads,
+};
 use crate::error::Error;
 
 #[derive(Debug, sqlx::FromRow)]
 struct DraftRow {
     id: Vec<u8>,
+    target: String,
     thread: Option<Vec<u8>>,
-    launch: Option<String>,
-    prompt: String,
+    prompt_text: String,
+    launch_project: Option<String>,
+    launch_worktree: Option<String>,
+    launch_worktree_base: Option<String>,
+    launch_worktree_branch: Option<String>,
+    launch_worktree_path: Option<String>,
+    launch_harness: Option<String>,
+    launch_model: Option<String>,
+    launch_thinking: Option<String>,
+    launch_remote_base: Option<i64>,
     updated_at: i64,
     revision: i64,
 }
 
 impl DraftRow {
-    fn into_summary(self) -> Result<DraftSummary, Error> {
-        let target = match (self.thread, self.launch) {
-            (Some(thread), _) => DraftTarget::Thread {
+    async fn into_summary(self, db: &mut SqliteConnection) -> Result<DraftSummary, Error> {
+        let id = DraftId::from_stored(&self.id)?;
+        let target = match (self.target.as_str(), self.thread, self.launch_remote_base) {
+            ("thread", Some(thread), None) => DraftTarget::Thread {
                 thread: ThreadId::from_stored(&thread)?,
             },
-            (None, Some(launch)) => DraftTarget::Launch(Box::new(from_json(&launch)?)),
-            (None, None) => return Err(Error::corrupt("draft without a target")),
+            ("launch", None, Some(remote_base)) => DraftTarget::Launch(Box::new(DraftLaunch {
+                placement: PlacementColumns {
+                    project: self.launch_project,
+                    worktree: self.launch_worktree,
+                    worktree_base: self.launch_worktree_base,
+                    worktree_branch: self.launch_worktree_branch,
+                    worktree_path: self.launch_worktree_path,
+                    harness: self.launch_harness,
+                    model: self.launch_model,
+                    thinking: self.launch_thinking,
+                }
+                .into_placement()?,
+                remote_base: remote_base != 0,
+                options: launch_options(db, id).await?,
+            })),
+            _ => return Err(Error::corrupt("a draft's target is malformed")),
         };
-        let prompt: Prompt = from_json(&self.prompt)?;
+        let prompt = prompts::draft_prompt(db, id, self.prompt_text).await?;
         Ok(DraftSummary {
-            id: DraftId::from_stored(&self.id)?,
+            id,
             target,
             preview: prompt.preview(),
             updated_at: self.updated_at,
@@ -44,35 +74,63 @@ impl DraftRow {
     }
 }
 
+async fn launch_options(
+    db: &mut SqliteConnection,
+    draft: DraftId,
+) -> Result<BTreeMap<String, OptionValue>, Error> {
+    let draft_key = draft.stored();
+    sqlx::query!(
+        "SELECT option, value_select, value_boolean FROM draft_launch_options WHERE draft = ?1",
+        draft_key,
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok((
+            row.option,
+            OptionValueColumns::decode(row.value_select, row.value_boolean)?,
+        ))
+    })
+    .collect()
+}
+
 pub(super) async fn read_draft(
     db: &mut SqliteConnection,
     draft: DraftId,
 ) -> Result<Option<DraftBody>, Error> {
     let draft_key = draft.stored();
     let row = sqlx::query!(
-        "SELECT revision, prompt FROM drafts WHERE id = ?1",
+        "SELECT revision, prompt_text FROM drafts WHERE id = ?1",
         draft_key,
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
-    row.map(|row| {
-        Ok(DraftBody {
-            revision: row.revision.cast_unsigned(),
-            prompt: from_json(&row.prompt)?,
-        })
-    })
-    .transpose()
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(DraftBody {
+        revision: row.revision.cast_unsigned(),
+        prompt: prompts::draft_prompt(db, draft, row.prompt_text).await?,
+    }))
 }
 
 pub(super) async fn summaries(db: &mut SqliteConnection) -> Result<Vec<DraftSummary>, Error> {
     let rows = sqlx::query_as!(
         DraftRow,
-        "SELECT id, thread, launch, prompt, updated_at, revision FROM drafts
-         ORDER BY updated_at DESC",
+        "SELECT id, target, thread, prompt_text, launch_project, launch_worktree,
+                launch_worktree_base, launch_worktree_branch, launch_worktree_path,
+                launch_harness, launch_model, launch_thinking, launch_remote_base, updated_at,
+                revision
+         FROM drafts ORDER BY updated_at DESC",
     )
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
-    rows.into_iter().map(DraftRow::into_summary).collect()
+    let mut summaries = Vec::with_capacity(rows.len());
+    for row in rows {
+        summaries.push(row.into_summary(db).await?);
+    }
+    Ok(summaries)
 }
 
 pub(super) async fn summary(
@@ -82,12 +140,74 @@ pub(super) async fn summary(
     let draft_key = draft.stored();
     let row = sqlx::query_as!(
         DraftRow,
-        "SELECT id, thread, launch, prompt, updated_at, revision FROM drafts WHERE id = ?1",
+        "SELECT id, target, thread, prompt_text, launch_project, launch_worktree,
+                launch_worktree_base, launch_worktree_branch, launch_worktree_path,
+                launch_harness, launch_model, launch_thinking, launch_remote_base, updated_at,
+                revision
+         FROM drafts WHERE id = ?1",
         draft_key,
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
-    row.map(DraftRow::into_summary).transpose()
+    match row {
+        Some(row) => Ok(Some(row.into_summary(db).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Writes `draft` at a new revision, replacing any earlier save, and returns
+/// the revision.
+async fn write(db: &mut SqliteConnection, draft: &Draft) -> Result<i64, Error> {
+    let draft_key = draft.id.stored();
+    sqlx::query!("DELETE FROM drafts WHERE id = ?1", draft_key)
+        .execute(&mut *db)
+        .await?;
+    let (target, thread, launch) = match &draft.target {
+        DraftTarget::Thread { thread } => ("thread", Some(thread.stored()), None),
+        DraftTarget::Launch(launch) => ("launch", None, Some(launch.as_ref())),
+    };
+    let placement = launch
+        .map(|launch| PlacementColumns::of(&launch.placement))
+        .unwrap_or_default();
+    let remote_base = launch.map(|launch| launch.remote_base);
+    let revision = sqlx::query_scalar!(
+        "INSERT INTO drafts (id, target, thread, prompt_text, launch_project, launch_worktree,
+            launch_worktree_base, launch_worktree_branch, launch_worktree_path, launch_harness,
+            launch_model, launch_thinking, launch_remote_base, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         RETURNING revision",
+        draft_key,
+        target,
+        thread,
+        draft.prompt.text,
+        placement.project,
+        placement.worktree,
+        placement.worktree_base,
+        placement.worktree_branch,
+        placement.worktree_path,
+        placement.harness,
+        placement.model,
+        placement.thinking,
+        remote_base,
+        draft.updated_at,
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    prompts::save_draft_refs(db, draft.id, &draft.prompt).await?;
+    for (option, value) in launch.into_iter().flat_map(|launch| &launch.options) {
+        let value = OptionValueColumns::of(value);
+        sqlx::query!(
+            "INSERT INTO draft_launch_options (draft, option, value_select, value_boolean)
+             VALUES (?1, ?2, ?3, ?4)",
+            draft_key,
+            option,
+            value.select,
+            value.boolean,
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(revision)
 }
 
 /// The revision `draft` is saved at, if it exists.
@@ -110,31 +230,24 @@ pub(super) async fn append_to_thread(
     if prompt.is_blank() {
         return Ok(());
     }
-    let draft_key = DraftId::for_thread(thread).stored();
-    let thread_key = thread.stored();
-    let updated_at = now();
-    let existing: Option<String> =
-        sqlx::query_scalar!("SELECT prompt FROM drafts WHERE id = ?1", draft_key)
-            .fetch_optional(&mut *db)
-            .await?;
-    let merged = match existing {
+    let draft = DraftId::for_thread(thread);
+    let merged = match read_draft(db, draft).await? {
         Some(saved) => {
-            let mut merged: Prompt = from_json(&saved)?;
+            let mut merged = saved.prompt;
             merged.append(prompt);
             merged
         }
         None => prompt.clone(),
     };
-    let prompt_json = json(&merged)?;
-    sqlx::query!(
-        "INSERT OR REPLACE INTO drafts (id, thread, prompt, updated_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        draft_key,
-        thread_key,
-        prompt_json,
-        updated_at,
+    write(
+        db,
+        &Draft {
+            id: draft,
+            target: DraftTarget::Thread { thread },
+            prompt: merged,
+            updated_at: now(),
+        },
     )
-    .execute(&mut *db)
     .await?;
     Ok(())
 }
@@ -160,39 +273,21 @@ impl Workspace {
         } = save;
         self.db
             .write_revisioned(async move |tx| {
-                let (thread, launch) = match &draft.target {
-                    DraftTarget::Thread { thread } => {
-                        if draft.id != DraftId::for_thread(*thread) {
-                            return Err(Error::invalid(format!(
-                                "thread {thread}'s draft is {}",
-                                DraftId::for_thread(*thread)
-                            )));
-                        }
-                        threads::require_thread(tx, *thread).await?;
-                        (Some(*thread), None)
+                if let DraftTarget::Thread { thread } = &draft.target {
+                    if draft.id != DraftId::for_thread(*thread) {
+                        return Err(Error::invalid(format!(
+                            "thread {thread}'s draft is {}",
+                            DraftId::for_thread(*thread)
+                        )));
                     }
-                    DraftTarget::Launch(launch) => (None, Some(json(launch)?)),
-                };
+                    threads::require_thread(tx, *thread).await?;
+                }
                 blobs::validate_prompt(tx, &draft.prompt).await?;
                 let current = revision(tx, draft.id).await?;
                 if current != expected_revision {
                     return Ok(DraftWritten::Conflict { revision: current });
                 }
-                let draft_key = draft.id.stored();
-                let thread_key = thread.map(StoredId::stored);
-                let prompt_json = json(&draft.prompt)?;
-                let updated_at = draft.updated_at;
-                let revision = sqlx::query_scalar!(
-                    "INSERT OR REPLACE INTO drafts (id, thread, launch, prompt, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5) RETURNING revision",
-                    draft_key,
-                    thread_key,
-                    launch,
-                    prompt_json,
-                    updated_at,
-                )
-                .fetch_one(&mut **tx)
-                .await?;
+                let revision = write(tx, &draft).await?;
                 Ok(DraftWritten::Saved {
                     revision: revision.cast_unsigned(),
                 })

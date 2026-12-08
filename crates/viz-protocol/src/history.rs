@@ -186,8 +186,7 @@ pub enum PlanStatus {
 
 /// Why a run's turn stopped.
 ///
-/// Serializes as a lowercase `snake_case` string so existing SQLite
-/// `entries.data` JSON rows deserialize directly, while preserving any unknown
+/// Serializes as a lowercase `snake_case` string, preserving any unknown
 /// harness value via [`Self::Other`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StopReason {

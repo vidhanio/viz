@@ -3,7 +3,7 @@
 use rune::Tx;
 use viz_client::{
     protocol::{
-        AnswerRequest, FormValue, HarnessRequestId, RequestAnswer, RequestBody, question_fields,
+        AnswerRequest, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
     },
     question::{parse_field_text, validate_answer},
 };
@@ -79,21 +79,20 @@ impl Desktop {
     }
 
     pub fn request_back(&mut self, id: HarnessRequestId, text: String, tx: &mut Tx) {
-        if let Some(schema) = question_schema(&self.model, id) {
-            let steps = question_fields(&schema);
+        if let Some(steps) = question_fields(&self.model, id) {
             let form = self.model.requests.form_mut(id);
             if let Some(field) = steps.get(form.step)
                 && field.options.is_empty()
             {
                 if text.is_empty() {
-                    form.raw_inputs.remove(field.name);
+                    form.raw_inputs.remove(&field.name);
                 } else {
-                    form.raw_inputs.insert(field.name.to_owned(), text.clone());
+                    form.raw_inputs.insert(field.name.clone(), text.clone());
                 }
                 if let Ok(Some(value)) = parse_field_text(field, text) {
-                    form.fields.insert(field.name.to_owned(), value);
+                    form.fields.insert(field.name.clone(), value);
                 } else {
-                    form.fields.remove(field.name);
+                    form.fields.remove(&field.name);
                 }
             }
         }
@@ -104,10 +103,9 @@ impl Desktop {
     }
 
     pub fn request_typed(&mut self, id: HarnessRequestId, text: String, tx: &mut Tx) {
-        let Some(schema) = question_schema(&self.model, id) else {
+        let Some(steps) = question_fields(&self.model, id) else {
             return;
         };
-        let steps = question_fields(&schema);
         let form = self.model.requests.form_mut(id);
         let Some(field) = steps
             .get(form.step)
@@ -116,9 +114,9 @@ impl Desktop {
             return;
         };
         if text.is_empty() {
-            form.raw_inputs.remove(field.name);
+            form.raw_inputs.remove(&field.name);
         } else {
-            form.raw_inputs.insert(field.name.to_owned(), text);
+            form.raw_inputs.insert(field.name.clone(), text);
         }
         self.finish_mutation(Some(tx), true);
     }
@@ -141,10 +139,9 @@ impl Desktop {
         if !self.model.connected() || self.model.requests.sending.contains(&id) {
             return;
         }
-        let Some(schema) = question_schema(&self.model, id) else {
+        let Some(steps) = question_fields(&self.model, id) else {
             return;
         };
-        let steps = question_fields(&schema);
         let form = self.model.requests.form_mut(id);
         form.error = None;
         let advance = match &input {
@@ -152,7 +149,7 @@ impl Desktop {
             StepInput::Choice { advance, .. } => *advance,
         };
         if let Some(field) = steps.get(form.step) {
-            let name = field.name;
+            let name = field.name.as_str();
             let selectable = !field.options.is_empty();
             match input {
                 StepInput::Choice { value, .. } => {
@@ -212,8 +209,11 @@ impl Desktop {
     }
 }
 
-fn question_schema(model: &crate::state::Model, id: HarnessRequestId) -> Option<serde_json::Value> {
+fn question_fields(
+    model: &crate::state::Model,
+    id: HarnessRequestId,
+) -> Option<Vec<QuestionField>> {
     let request = pending(model).find(|request| request.id == id)?;
-    let RequestBody::Question { schema, .. } = request.body.inline()?;
-    Some(schema.clone())
+    let RequestBody::Question { fields, .. } = request.body.inline()?;
+    Some(fields.clone())
 }

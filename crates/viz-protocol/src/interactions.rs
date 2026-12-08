@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{HarnessRequestId, RunId, ThreadId};
 
@@ -29,7 +28,7 @@ pub enum RequestBodyView {
     /// The complete body, safe to show and answer.
     Inline(RequestBody),
     /// The body did not fit the inline reply. The message is enough to show
-    /// the request; the schema must be read over `request.body`.
+    /// the request; the fields must be read over `request.body`.
     Deferred { message_preview: String },
 }
 
@@ -52,8 +51,8 @@ pub enum RequestBody {
     /// Fill in a form, or decline to.
     Question {
         message: String,
-        /// A JSON Schema object whose properties are primitive fields.
-        schema: Value,
+        /// The form's fields, in the order the harness listed them.
+        fields: Vec<crate::QuestionField>,
     },
 }
 

@@ -1,25 +1,21 @@
 //! Durable delivery and cached outcomes for a parent's delegated runs.
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
-use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId};
+use viz_protocol::{BlobDigest, ChildThread, Placement, RunId, RunStatus, ThreadId};
 
-use super::{Workspace, threads};
+use super::{Workspace, columns::PlacementColumns, threads};
 use crate::{error::Error, workspace::StoredId};
 
 /// What a task asks of its child, kept until the child exists.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Delegation {
     pub(crate) text: String,
-    #[serde(default)]
     pub(crate) placement: Placement,
     /// An earlier child of the same thread to give the task to.
-    #[serde(default)]
     pub(crate) thread: Option<ThreadId>,
     /// Attachments of the delegating thread the child receives, named as
     /// the parent's prompt names them.
-    #[serde(default)]
     pub(crate) attachments: Vec<viz_protocol::BlobRef>,
 }
 
@@ -81,7 +77,16 @@ struct DelegatedRow {
     parent: Vec<u8>,
     environment: String,
     title: String,
-    input: Option<String>,
+    input_text: Option<String>,
+    input_project: Option<String>,
+    input_worktree: Option<String>,
+    input_worktree_base: Option<String>,
+    input_worktree_branch: Option<String>,
+    input_worktree_path: Option<String>,
+    input_harness: Option<String>,
+    input_model: Option<String>,
+    input_thinking: Option<String>,
+    input_thread: Option<Vec<u8>>,
     started: i64,
     status: String,
     stop: i64,
@@ -114,15 +119,39 @@ const fn encode(status: RunStatus) -> &'static str {
     }
 }
 
-fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
+async fn decode(db: &mut SqliteConnection, row: DelegatedRow) -> Result<DelegatedRun, Error> {
+    let id = RunId::from_stored(&row.id)?;
+    let input = match row.input_text {
+        Some(text) => Some(Delegation {
+            text,
+            placement: PlacementColumns {
+                project: row.input_project,
+                worktree: row.input_worktree,
+                worktree_base: row.input_worktree_base,
+                worktree_branch: row.input_worktree_branch,
+                worktree_path: row.input_worktree_path,
+                harness: row.input_harness,
+                model: row.input_model,
+                thinking: row.input_thinking,
+            }
+            .into_placement()?,
+            thread: row
+                .input_thread
+                .as_deref()
+                .map(ThreadId::from_stored)
+                .transpose()?,
+            attachments: attachments(db, id).await?,
+        }),
+        None => None,
+    };
     let task = DelegatedRun {
-        id: RunId::from_stored(&row.id)?,
+        id,
         child: ThreadId::from_stored(&row.child)?,
         run: row.run.as_deref().map(RunId::from_stored).transpose()?,
         parent: ThreadId::from_stored(&row.parent)?,
         environment: row.environment,
         title: row.title,
-        input: row.input.as_deref().map(super::from_json).transpose()?,
+        input,
         started: row.started != 0,
         dispatch: if row.dispatched != 0 {
             Dispatch::PossiblyReceived
@@ -159,55 +188,69 @@ async fn select(
         Selection::Id(id) => {
             let id_key = id.stored();
             sqlx::query_as!(
-            DelegatedRow,
-            "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, dispatched
-             FROM delegated_runs WHERE id = ?1 ORDER BY seq", id_key,)
+                DelegatedRow,
+                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                    input_worktree_base, input_worktree_branch, input_worktree_path,
+                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    stop, result, error, child, run, dispatched
+             FROM delegated_runs WHERE id = ?1 ORDER BY seq",
+                id_key,
+            )
             .fetch_all(&mut *db)
             .await?
         }
         Selection::Latest => {
             sqlx::query_as!(
-            DelegatedRow,
-            "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, dispatched
+                DelegatedRow,
+                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                    input_worktree_base, input_worktree_branch, input_worktree_path,
+                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    stop, result, error, child, run, dispatched
              FROM delegated_runs
              WHERE seq = (
                  SELECT max(latest.seq) FROM delegated_runs AS latest
                  WHERE latest.child = delegated_runs.child
              ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
              ORDER BY seq",
-        )
+            )
             .fetch_all(&mut *db)
             .await?
         }
         Selection::ChildLatest(child) => {
             let child_key = child.stored();
             sqlx::query_as!(
-            DelegatedRow,
-            "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, dispatched
+                DelegatedRow,
+                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                    input_worktree_base, input_worktree_branch, input_worktree_path,
+                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    stop, result, error, child, run, dispatched
              FROM delegated_runs
              WHERE child = ?1 AND seq = (
                  SELECT max(latest.seq) FROM delegated_runs AS latest
                  WHERE latest.child = delegated_runs.child
              ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
-             ORDER BY seq", child_key,)
+             ORDER BY seq",
+                child_key,
+            )
             .fetch_all(&mut *db)
             .await?
         }
         Selection::ParentLatest(parent) => {
             let parent_key = parent.map(StoredId::stored);
             sqlx::query_as!(
-            DelegatedRow,
-            "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, dispatched
+                DelegatedRow,
+                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                    input_worktree_base, input_worktree_branch, input_worktree_path,
+                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    stop, result, error, child, run, dispatched
              FROM delegated_runs
              WHERE (?1 IS NULL OR parent = ?1) AND seq = (
                  SELECT max(latest.seq) FROM delegated_runs AS latest
                  WHERE latest.child = delegated_runs.child
              ) AND EXISTS (SELECT 1 FROM threads WHERE threads.id = delegated_runs.parent)
-             ORDER BY seq", parent_key,)
+             ORDER BY seq",
+                parent_key,
+            )
             .fetch_all(&mut *db)
             .await?
         }
@@ -215,36 +258,75 @@ async fn select(
             let parent_key = parent.stored();
             let request_value = request;
             sqlx::query_as!(
-            DelegatedRow,
-            "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, dispatched
-             FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq", parent_key, request_value,)
-        .fetch_all(&mut *db)
-        .await?
+                DelegatedRow,
+                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                    input_worktree_base, input_worktree_branch, input_worktree_path,
+                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    stop, result, error, child, run, dispatched
+             FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq",
+                parent_key,
+                request_value,
+            )
+            .fetch_all(&mut *db)
+            .await?
         }
         Selection::ChildRun(child, run) => {
             let child_key = child.stored();
             let run_key = run.stored();
             sqlx::query_as!(
-            DelegatedRow,
-            "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, dispatched
-             FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq", child_key, run_key,)
+                DelegatedRow,
+                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                    input_worktree_base, input_worktree_branch, input_worktree_path,
+                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    stop, result, error, child, run, dispatched
+             FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq",
+                child_key,
+                run_key,
+            )
             .fetch_all(&mut *db)
             .await?
         }
         Selection::Unfinished => {
             sqlx::query_as!(
-            DelegatedRow,
-            "SELECT id, parent, environment, title, input, started, status, stop, result, error,
-                    child, run, dispatched
+                DelegatedRow,
+                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                    input_worktree_base, input_worktree_branch, input_worktree_path,
+                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    stop, result, error, child, run, dispatched
              FROM delegated_runs WHERE status IN ('pending', 'running') ORDER BY seq",
-        )
+            )
             .fetch_all(&mut *db)
             .await?
         }
     };
-    rows.into_iter().map(decode).collect()
+    let mut tasks = Vec::with_capacity(rows.len());
+    for row in rows {
+        tasks.push(decode(db, row).await?);
+    }
+    Ok(tasks)
+}
+
+/// The attachments delegated run `run` gives its child, in order.
+async fn attachments(
+    db: &mut SqliteConnection,
+    run: RunId,
+) -> Result<Vec<viz_protocol::BlobRef>, Error> {
+    let run_key = run.stored();
+    sqlx::query!(
+        "SELECT blob, name, mime FROM delegated_run_attachments WHERE run = ?1 ORDER BY position",
+        run_key,
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(viz_protocol::BlobRef {
+            blob: BlobDigest::try_from(row.blob).map_err(Error::corrupt)?,
+            name: row.name,
+            mime: row.mime,
+        })
+    })
+    .collect()
 }
 
 async fn read(db: &mut SqliteConnection, id: RunId) -> Result<Option<DelegatedRun>, Error> {
@@ -306,6 +388,49 @@ pub(crate) enum RecordedDelegation {
     Existing(DelegatedRun),
 }
 
+/// Writes the attachments of newly recorded delegated run `run`.
+async fn save_attachments(
+    db: &mut SqliteConnection,
+    run: RunId,
+    attachments: &[viz_protocol::BlobRef],
+) -> Result<(), Error> {
+    let run_key = run.stored();
+    for (index, attachment) in attachments.iter().enumerate() {
+        let position = i64::try_from(index).map_err(Error::corrupt)?;
+        let blob = attachment.blob.as_str();
+        sqlx::query!(
+            "INSERT INTO delegated_run_attachments (run, position, blob, name, mime)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            run_key,
+            position,
+            blob,
+            attachment.name,
+            attachment.mime,
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Checks that `child` is an earlier child `parent` delegated to
+/// `environment` and that its last task reached it.
+async fn require_idle_child(
+    db: &mut SqliteConnection,
+    parent: ThreadId,
+    environment: &str,
+    child: ThreadId,
+) -> Result<(), Error> {
+    let prior = read_child(db, child)
+        .await?
+        .filter(|prior| prior.parent == parent && prior.environment == environment)
+        .ok_or(Error::NoChild(child))?;
+    if !prior.started || prior.status == RunStatus::Queued {
+        return Err(Error::invalid("the child thread has an undelivered run"));
+    }
+    Ok(())
+}
+
 impl Workspace {
     /// Records a task `parent` delegates, or returns the one an earlier
     /// request with the same id recorded.
@@ -334,36 +459,44 @@ impl Workspace {
                     return Ok(RecordedDelegation::Existing(task));
                 }
                 if let Some(child) = delegation.thread {
-                    let prior = read_child(tx, child)
-                        .await?
-                        .filter(|prior| prior.parent == parent && prior.environment == environment)
-                        .ok_or(Error::NoChild(child))?;
-                    if !prior.started || prior.status == RunStatus::Queued {
-                        return Err(Error::invalid("the child thread has an undelivered run"));
-                    }
+                    require_idle_child(tx, parent, &environment, child).await?;
                 }
                 let id = RunId::new();
                 let child = delegation.thread.unwrap_or_else(ThreadId::new);
                 let id_key = id.stored();
                 let parent_key = parent.stored();
-                let delegation_json = super::json(&delegation)?;
                 let child_key = child.stored();
-                let has_delegation_thread = delegation.thread.is_some();
+                let placement = PlacementColumns::of(&delegation.placement);
+                let input_thread = delegation.thread.map(StoredId::stored);
                 sqlx::query!(
                     "INSERT INTO delegated_runs
-                     (id, parent, environment, request_id, title, input, status, child, started)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
+                     (id, parent, environment, request_id, title, input_text, input_project,
+                      input_worktree, input_worktree_base, input_worktree_branch,
+                      input_worktree_path, input_harness, input_model, input_thinking,
+                      input_thread, status, child, started)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                             'pending', ?16, ?17)",
                     id_key,
                     parent_key,
                     environment,
                     request_id,
                     title,
-                    delegation_json,
+                    delegation.text,
+                    placement.project,
+                    placement.worktree,
+                    placement.worktree_base,
+                    placement.worktree_branch,
+                    placement.worktree_path,
+                    placement.harness,
+                    placement.model,
+                    placement.thinking,
+                    input_thread,
                     child_key,
-                    has_delegation_thread,
+                    input_thread.is_some(),
                 )
                 .execute(&mut **tx)
                 .await?;
+                save_attachments(tx, id, &delegation.attachments).await?;
                 let task = read(tx, id)
                     .await?
                     .ok_or_else(|| Error::corrupt("task vanished"))?;
@@ -482,7 +615,11 @@ impl Workspace {
                 let launched_run_key = launched.run.map(StoredId::stored);
                 sqlx::query!(
                     "UPDATE delegated_runs SET child = ?2, started = 1, run = ?3,
-                     status = 'running', input = NULL
+                     status = 'running', input_text = NULL, input_project = NULL,
+                     input_worktree = NULL, input_worktree_base = NULL,
+                     input_worktree_branch = NULL, input_worktree_path = NULL,
+                     input_harness = NULL, input_model = NULL, input_thinking = NULL,
+                     input_thread = NULL
                      WHERE id = ?1 AND status = 'pending'",
                     id_key,
                     launched_thread_key,
@@ -513,7 +650,11 @@ impl Workspace {
                 let outcome_error = outcome.error;
                 let ended = sqlx::query!(
                     "UPDATE delegated_runs
-                     SET status = ?2, result = ?3, error = ?4, input = NULL
+                     SET status = ?2, result = ?3, error = ?4, input_text = NULL,
+                     input_project = NULL, input_worktree = NULL, input_worktree_base = NULL,
+                     input_worktree_branch = NULL, input_worktree_path = NULL,
+                     input_harness = NULL, input_model = NULL, input_thinking = NULL,
+                     input_thread = NULL
                      WHERE id = ?1 AND status IN ('pending', 'running')
                      RETURNING parent, child",
                     id_key,

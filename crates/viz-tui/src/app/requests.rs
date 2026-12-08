@@ -2,7 +2,6 @@ use crossterm::event::{KeyCode, KeyEvent};
 use viz_client::{
     protocol::{
         AnswerRequest, FieldKind, FormValue, RequestAnswer, RequestBody, RunRequest, ThreadId,
-        question_fields,
     },
     question::{parse_field_text, validate_answer},
 };
@@ -93,9 +92,9 @@ pub(super) fn answer_field(
     let Some(answering) = &mut app.answering else {
         return;
     };
-    let RequestBody::Question { schema, .. } = &answering.body;
-    let fields: Vec<_> = question_fields(schema)
-        .into_iter()
+    let RequestBody::Question { fields, .. } = &answering.body;
+    let fields: Vec<_> = fields
+        .iter()
         .filter(|field| field.kind != FieldKind::Unsupported)
         .collect();
     let Some(field) = fields.get(answering.field) else {
@@ -110,7 +109,7 @@ pub(super) fn answer_field(
     match value {
         Ok(value) => {
             if let Some(value) = value {
-                answering.values.insert(field.name.to_owned(), value);
+                answering.values.insert(field.name.clone(), value);
             }
             answering.field += 1;
             answering.error = None;
@@ -147,9 +146,9 @@ pub struct Choices {
 }
 
 pub fn request_choices(body: &RequestBody, field: usize) -> Option<Choices> {
-    let RequestBody::Question { schema, .. } = body;
-    let fields: Vec<_> = question_fields(schema)
-        .into_iter()
+    let RequestBody::Question { fields, .. } = body;
+    let fields: Vec<_> = fields
+        .iter()
         .filter(|field| field.kind != FieldKind::Unsupported)
         .collect();
     let field = fields.get(field)?;
@@ -157,12 +156,12 @@ pub fn request_choices(body: &RequestBody, field: usize) -> Option<Choices> {
         labels: field
             .options
             .iter()
-            .map(|option| option.label.to_owned())
+            .map(|option| option.label.clone())
             .collect(),
         values: field
             .options
             .iter()
-            .map(|option| option.value.to_owned())
+            .map(|option| option.value.clone())
             .collect(),
         multiple: field.kind == FieldKind::Choices,
         boolean: field.kind == FieldKind::Boolean,

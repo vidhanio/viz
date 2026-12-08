@@ -1,11 +1,10 @@
 //! The nine preview states: home, sidebar, timeline, composer, pickers, and
 //! harness questions.
 
-use serde_json::json;
 use viz_client::protocol::{
-    ContextUsage, EntryId, FileSearchKind, FileSearchMatch, Harness, HarnessIcon, HarnessRequestId,
-    PlanStatus, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, SearchHit, ThreadId,
-    ThreadStatus,
+    ContextUsage, EntryId, FieldKind, FieldOption, FileSearchKind, FileSearchMatch, Harness,
+    HarnessIcon, HarnessRequestId, PlanStatus, QuestionField, RequestBody, RequestBodyView,
+    RequestState, RunId, RunRequest, SearchHit, ThreadId, ThreadStatus,
 };
 
 use super::{
@@ -272,20 +271,25 @@ pub(super) fn palette(desktop: &mut Desktop) {
 /// Harness question form awaiting one enum answer.
 pub(super) fn question(desktop: &mut Desktop) {
     seed_workspace(desktop);
-    let schema = json!({
-        "type": "object",
-        "required": ["format"],
-        "properties": {
-            "format": {
-                "type": "string",
-                "title": "Export format",
-                "oneOf": [
-                    {"const": "csv", "title": "CSV", "description": "Use the existing spreadsheet workflow"},
-                    {"const": "json", "title": "JSON", "description": "Preserve nested data"}
-                ]
-            }
-        }
-    });
+    let fields = vec![QuestionField {
+        name: "format".into(),
+        title: "Export format".into(),
+        description: None,
+        required: true,
+        kind: FieldKind::Text,
+        options: vec![
+            FieldOption {
+                value: "csv".into(),
+                label: "CSV".into(),
+                description: Some("Use the existing spreadsheet workflow".into()),
+            },
+            FieldOption {
+                value: "json".into(),
+                label: "JSON".into(),
+                description: Some("Preserve nested data".into()),
+            },
+        ],
+    }];
     let state = desktop
         .model
         .cache
@@ -300,7 +304,7 @@ pub(super) fn question(desktop: &mut Desktop) {
         created_at: 0,
         body: RequestBodyView::Inline(RequestBody::Question {
             message: "Which format should I use for the **sample exports**?".into(),
-            schema,
+            fields,
         }),
         state: RequestState::Pending,
     });

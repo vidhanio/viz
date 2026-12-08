@@ -15,7 +15,7 @@ use viz_protocol::{
     starts_turn,
 };
 
-use super::{Workspace, from_json, threads::require_thread};
+use super::{Workspace, entry_store, threads::require_thread};
 use crate::{
     acp::Output,
     error::Error,
@@ -49,13 +49,16 @@ struct SpilledPayload {
 pub(in crate::workspace) struct PreparedEntry {
     data: String,
     payload: Option<SpilledPayload>,
+    /// The blobs the full entry names, for `entry_blobs`.
+    blobs: Vec<String>,
 }
 
 impl PreparedEntry {
     pub(in crate::workspace) fn inline(data: &NewEntry) -> Result<Self, Error> {
         Ok(Self {
-            data: serde_json::to_string(data)?,
+            data: entry_store::encode(data)?,
             payload: None,
+            blobs: entry_store::blobs(data),
         })
     }
 
@@ -63,11 +66,13 @@ impl PreparedEntry {
         blobs: &BlobStore,
         data: &NewEntry,
     ) -> Result<Self, Error> {
-        let full = serde_json::to_string(data)?;
+        let full = entry_store::encode(data)?;
+        let named = entry_store::blobs(data);
         if full.len() <= limits::ENTRY_WIRE_BUDGET {
             return Ok(Self {
                 data: full,
                 payload: None,
+                blobs: named,
             });
         }
         let mut projected = data.clone();
@@ -75,11 +80,12 @@ impl PreparedEntry {
         let stored = blobs.put(full.into_bytes(), "application/json").await?;
         let bytes = i64::try_from(stored.size).map_err(Error::corrupt)?;
         Ok(Self {
-            data: serde_json::to_string(&projected)?,
+            data: entry_store::encode(&projected)?,
             payload: Some(SpilledPayload {
                 id: stored.id,
                 bytes,
             }),
+            blobs: named,
         })
     }
 
@@ -89,6 +95,25 @@ impl PreparedEntry {
 
     fn payload_bytes(&self) -> Option<i64> {
         self.payload.as_ref().map(|payload| payload.bytes)
+    }
+
+    /// Records the blobs this entry names against stored entry `id`,
+    /// replacing any it named before.
+    async fn name_blobs(&self, db: &mut SqliteConnection, id: EntryId) -> Result<(), Error> {
+        let id_key = id.stored();
+        sqlx::query!("DELETE FROM entry_blobs WHERE entry = ?1", id_key)
+            .execute(&mut *db)
+            .await?;
+        for blob in &self.blobs {
+            sqlx::query!(
+                "INSERT OR IGNORE INTO entry_blobs (entry, blob) VALUES (?1, ?2)",
+                id_key,
+                blob,
+            )
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -141,7 +166,7 @@ async fn insert(
     let tool_value = tool;
     let blob_value = blob;
     let size_value = size;
-    Ok(sqlx::query_scalar!(
+    let seq = sqlx::query_scalar!(
         "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
             payload_bytes)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -155,12 +180,14 @@ async fn insert(
         blob_value,
         size_value,
     )
-    .fetch_one(db)
-    .await?)
+    .fetch_one(&mut *db)
+    .await?;
+    prepared.name_blobs(db, id).await?;
+    Ok(seq)
 }
 
-/// One stored entry: its inline JSON, where its full payload lives, and its
-/// revision.
+/// One stored entry: its inline encoding, where its full payload lives, and
+/// its revision.
 pub(super) struct EntryPayload {
     pub(super) data: String,
     pub(super) blob: Option<String>,
@@ -185,9 +212,9 @@ impl EntryPayload {
                     .read(size)
                     .await
                     .map_err(|error| Error::EntryPayload(Box::new(error)))?;
-                serde_json::from_slice(&bytes).map_err(Error::corrupt)
+                entry_store::decode(&bytes)
             }
-            (None, None) => from_json(&self.data),
+            (None, None) => entry_store::decode(self.data.as_bytes()),
             _ => Err(Error::corrupt("incomplete transcript payload reference")),
         }
     }
@@ -454,6 +481,7 @@ impl Publication {
             .fetch_optional(&mut *db)
             .await?
             .ok_or_else(|| Error::corrupt("missing tool entry"))?;
+            prepared.name_blobs(db, *id).await?;
             if let Some(title) = title {
                 sqlx::query!("DELETE FROM search_entries WHERE rowid = ?1", seq)
                     .execute(&mut *db)
@@ -521,7 +549,7 @@ enum Direction {
     Forward,
 }
 
-/// An entry row with the stored size of its inline JSON.
+/// An entry row, before its stored encoding is decoded.
 #[derive(Debug, sqlx::FromRow)]
 struct SizedRow {
     id: Vec<u8>,
@@ -531,9 +559,11 @@ struct SizedRow {
 }
 
 impl SizedRow {
+    /// The entry, with the wire size of its inline data.
     fn into_entry(self) -> Result<(Entry, u64), Error> {
         let id = EntryId::from_stored(&self.id)?;
-        let stored = u64::try_from(self.data.len()).map_err(Error::corrupt)?;
+        let data = entry_store::decode(self.data.as_bytes())?;
+        let wire = u64::try_from(serialized_len(&data)).map_err(Error::corrupt)?;
         Ok((
             Entry {
                 id,
@@ -542,9 +572,9 @@ impl SizedRow {
                     .payload_bytes
                     .map(|size| u64::try_from(size).map_err(Error::corrupt))
                     .transpose()?,
-                data: from_json(&self.data)?,
+                data,
             },
-            stored,
+            wire,
         ))
     }
 }
@@ -1500,11 +1530,11 @@ fn truncate_tail(text: &mut String, limit: usize) -> bool {
     true
 }
 
-/// Reads one immutable entry payload, bounded to `limit` bytes.
+/// Reads one entry's full data as wire JSON, bounded to `limit` bytes.
 ///
-/// Inline entries are copied up to `limit`; oversized entries are read
-/// directly from disk. The total size is returned so the caller can reject a
-/// value it could not receive whole.
+/// The entry is decoded from its inline row or, when it spilled, from its
+/// payload blob. The total size is returned so the caller can reject a value
+/// it could not receive whole.
 pub(in crate::workspace) async fn read_entry(
     workspace: &Workspace,
     thread: ThreadId,
@@ -1521,17 +1551,11 @@ pub(in crate::workspace) async fn read_entry(
         })
         .await?;
     let rev = stored.rev;
-    let (bytes, total_size) = if let Some(file) = file {
-        file.range(0, limit)
-            .await
-            .map_err(|error| Error::EntryPayload(Box::new(error)))?
-    } else {
-        let bytes = stored.data.into_bytes();
-        let total = bytes.len() as u64;
-        let through = limit.min(bytes.len());
-        (bytes[..through].to_vec(), total)
-    };
-    Ok((bytes, total_size, rev))
+    let data = stored.read(file).await?;
+    let mut bytes = serde_json::to_vec(&data)?;
+    let total = bytes.len() as u64;
+    bytes.truncate(limit);
+    Ok((bytes, total, rev))
 }
 
 #[cfg(test)]

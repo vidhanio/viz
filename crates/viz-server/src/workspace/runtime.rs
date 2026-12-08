@@ -424,9 +424,8 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
     use viz_protocol::{
-        Body, EntryData, Prompt as ProtocolPrompt, RequestBody, RunEnd, RunFailure,
-        RunFailureCertainty, RunFailureReason, RunState, Segment, StopReason, StopScope,
-        StopThread, Stopped, ThreadId, TranscriptEntry,
+        Body, EntryData, RequestBody, RunFailure, RunFailureCertainty, RunFailureReason, RunState,
+        Segment, StopReason, StopScope, StopThread, Stopped, ThreadId, TranscriptEntry,
     };
 
     use super::*;
@@ -434,6 +433,7 @@ mod tests {
         config::Config,
         wire::RunStatus,
         workspace::{
+            entry_store,
             ids::StoredId,
             runs::{Stop, TurnEnd},
             threads, transcript,
@@ -469,21 +469,17 @@ mod tests {
         async fn running_run(&self) -> (ThreadId, RunId) {
             let thread = ThreadId::new();
             let cwd = self.ws.cwd.to_string_lossy().into_owned();
-            let session =
-                crate::workspace::json(&threads::SavedSession::default()).expect("session");
-            let prompt = crate::workspace::json(&ProtocolPrompt::new("prompt")).expect("prompt");
             self.ws
                 .db
                 .write(async move |tx| {
                     let thread_id = StoredId::stored(thread);
                     let now = crate::workspace::now();
                     sqlx::query!(
-                        "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, session)
-                         VALUES (?1, '', 0, 'echo', ?2, ?3, ?4)",
+                        "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at)
+                         VALUES (?1, '', 0, 'echo', ?2, ?3)",
                         thread_id,
                         cwd,
                         now,
-                        session,
                     )
                     .execute(&mut **tx)
                     .await?;
@@ -491,11 +487,10 @@ mod tests {
                     let run_id = StoredId::stored(run);
                     let thread_id = StoredId::stored(thread);
                     sqlx::query!(
-                        "INSERT INTO runs (id, thread, kind, status, prompt)
-                         VALUES (?1, ?2, 'prompt', 'running', ?3)",
+                        "INSERT INTO runs (id, thread, kind, status, prompt_text)
+                         VALUES (?1, ?2, 'prompt', 'running', 'prompt')",
                         run_id,
                         thread_id,
-                        prompt,
                     )
                     .execute(&mut **tx)
                     .await?;
@@ -506,8 +501,6 @@ mod tests {
         }
 
         async fn queued_run(&self, thread: ThreadId) -> RunId {
-            let prompt =
-                crate::workspace::json(&ProtocolPrompt::new("queued prompt")).expect("prompt");
             let run = RunId::new();
             self.ws
                 .db
@@ -515,11 +508,10 @@ mod tests {
                     let run_id = StoredId::stored(run);
                     let thread_id = StoredId::stored(thread);
                     sqlx::query!(
-                        "INSERT INTO runs (id, thread, kind, status, prompt)
-                         VALUES (?1, ?2, 'prompt', 'queued', ?3)",
+                        "INSERT INTO runs (id, thread, kind, status, prompt_text)
+                         VALUES (?1, ?2, 'prompt', 'queued', 'queued prompt')",
                         run_id,
                         thread_id,
-                        prompt,
                     )
                     .execute(&mut **tx)
                     .await?;
@@ -609,7 +601,7 @@ mod tests {
         ) -> (
             Option<RunStatus>,
             Option<i64>,
-            Option<RunEnd>,
+            Option<LateOutcome>,
             Option<Vec<u8>>,
         ) {
             let (status, requested_at, late_outcome, end_entry) = self
@@ -618,26 +610,42 @@ mod tests {
                 .read(async move |db| {
                     let stored_run = run.stored();
                     let row = sqlx::query!(
-                        "SELECT status, stop_requested_at, late_outcome, end_entry
-                         FROM runs WHERE id = ?1",
+                        "SELECT status, stop_requested_at, end_entry FROM runs WHERE id = ?1",
                         stored_run,
                     )
                     .fetch_one(&mut *db)
                     .await?;
+                    let late_outcome = sqlx::query!(
+                        "SELECT stop_reason, answer, error, failure_reason, failure_certainty,
+                                retry_at
+                         FROM run_late_outcomes WHERE run = ?1",
+                        stored_run,
+                    )
+                    .fetch_optional(&mut *db)
+                    .await?
+                    .map(|late| {
+                        Ok::<_, Error>(LateOutcome {
+                            stop_reason: late.stop_reason,
+                            answer: late.answer,
+                            error: late.error,
+                            failure: runs::decode_failure(
+                                late.failure_reason,
+                                late.failure_certainty,
+                                late.retry_at,
+                            )?,
+                        })
+                    })
+                    .transpose()?;
                     Ok((
                         row.status,
                         row.stop_requested_at,
-                        row.late_outcome,
+                        late_outcome,
                         row.end_entry,
                     ))
                 })
                 .await
                 .expect("run row");
             let status = Some(runs::decode_status(&status).expect("stored status"));
-            let late_outcome = late_outcome
-                .map(|json| crate::workspace::from_json::<RunEnd>(&json))
-                .transpose()
-                .expect("stored late outcome");
             (status, requested_at, late_outcome, end_entry)
         }
 
@@ -653,12 +661,21 @@ mod tests {
                     .fetch_all(&mut *db)
                     .await?;
                     rows.into_iter()
-                        .map(|data| crate::workspace::from_json::<EntryData>(&data))
+                        .map(|data| entry_store::decode(data.as_bytes()))
                         .collect()
                 })
                 .await
                 .expect("entries")
         }
+    }
+
+    /// The harness outcome a run kept after a stop won.
+    #[derive(Debug)]
+    struct LateOutcome {
+        stop_reason: Option<String>,
+        answer: Option<String>,
+        error: Option<String>,
+        failure: Option<RunFailure>,
     }
 
     fn answer() -> Output {
@@ -716,7 +733,7 @@ mod tests {
         assert!(requested_at.is_some(), "the stop intent was not durable");
         let late_outcome = late_outcome.expect("the late outcome was not kept as evidence");
         assert_eq!(late_outcome.answer.as_deref(), Some("the answer"));
-        assert_eq!(late_outcome.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(late_outcome.stop_reason.as_deref(), Some("end_turn"));
         assert!(late_outcome.error.is_none());
         assert!(end_entry.is_some());
 
@@ -1030,7 +1047,7 @@ mod tests {
                 run,
                 RequestBody::Question {
                     message: "should not be admitted".to_owned(),
-                    schema: serde_json::json!({"type": "object"}),
+                    fields: Vec::new(),
                 },
             )
             .await

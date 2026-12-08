@@ -21,36 +21,165 @@ CREATE TABLE threads (
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     unread INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
     updated_at INTEGER NOT NULL,
-    session TEXT NOT NULL,
+    -- Display labels of the chosen model and thinking level.
     model TEXT,
     thinking TEXT,
     settled_at INTEGER,
     last_input_at INTEGER,
-    setup_failure TEXT
+    -- The harness session: its id, what it last reported, the launch
+    -- selection it has not yet adopted, and the earlier turns its next prompt
+    -- must carry.
+    session_id TEXT,
+    session_images INTEGER NOT NULL DEFAULT 0 CHECK (session_images IN (0, 1)),
+    session_title TEXT,
+    context_used INTEGER CHECK (context_used >= 0),
+    context_size INTEGER CHECK (context_size >= 0),
+    selection_model TEXT,
+    selection_thinking TEXT,
+    handoff TEXT CHECK (handoff IN ('moved', 'reopened')),
+    handoff_from TEXT,
+    -- Why setup failed, until a session opens or the thread moves.
+    setup_failure_reason TEXT CHECK (setup_failure_reason IN (
+        'spawn', 'timeout', 'unsupported', 'invalid_option', 'auth', 'unknown'
+    )),
+    setup_failure_detail TEXT,
+    CHECK ((context_used IS NULL) = (context_size IS NULL)),
+    CHECK ((handoff IS 'moved') = (handoff_from IS NOT NULL)),
+    CHECK ((setup_failure_reason IS NULL) = (setup_failure_detail IS NULL))
 ) STRICT;
 
 CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
 -- One thread per harness session.
-CREATE UNIQUE INDEX threads_session ON threads(harness, json_extract(session, '$.session_id'))
-    WHERE json_extract(session, '$.session_id') IS NOT NULL;
+CREATE UNIQUE INDEX threads_session ON threads(harness, session_id) WHERE session_id IS NOT NULL;
+
+-- The session's configuration options as the harness last reported them, in
+-- its order. An option value is a choice or a boolean, never both.
+CREATE TABLE thread_options (
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    category TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('select', 'boolean')),
+    value_select TEXT,
+    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
+    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
+    PRIMARY KEY (thread, position)
+) STRICT, WITHOUT ROWID;
+
+-- A select option's choices; a model choice may carry its thinking setting.
+CREATE TABLE thread_option_choices (
+    thread BLOB NOT NULL,
+    option_position INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    value TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    group_label TEXT,
+    thinking_id TEXT,
+    thinking_name TEXT,
+    thinking_description TEXT,
+    thinking_value_select TEXT,
+    thinking_value_boolean INTEGER CHECK (thinking_value_boolean IN (0, 1)),
+    PRIMARY KEY (thread, option_position, position),
+    FOREIGN KEY (thread, option_position)
+        REFERENCES thread_options(thread, position) ON DELETE CASCADE,
+    CHECK ((thinking_id IS NULL) = (thinking_name IS NULL)),
+    CHECK (
+        (thinking_id IS NULL AND thinking_description IS NULL
+            AND thinking_value_select IS NULL AND thinking_value_boolean IS NULL)
+        OR (thinking_id IS NOT NULL
+            AND (thinking_value_select IS NULL) <> (thinking_value_boolean IS NULL))
+    )
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE thread_option_thinking_choices (
+    thread BLOB NOT NULL,
+    option_position INTEGER NOT NULL,
+    choice_position INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    value TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    PRIMARY KEY (thread, option_position, choice_position, position),
+    FOREIGN KEY (thread, option_position, choice_position)
+        REFERENCES thread_option_choices(thread, option_position, position) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+-- The slash commands the session last offered, in its order.
+CREATE TABLE thread_commands (
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    hint TEXT,
+    source TEXT NOT NULL CHECK (source IN ('command', 'mcp')),
+    PRIMARY KEY (thread, position)
+) STRICT, WITHOUT ROWID;
+
+-- The option values the thread wants its session to hold.
+CREATE TABLE thread_desired_options (
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    option TEXT NOT NULL,
+    value_select TEXT,
+    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
+    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
+    PRIMARY KEY (thread, option)
+) STRICT, WITHOUT ROWID;
+
+-- Accepted configuration batches, pending until the thread's task reports
+-- their outcome, in acceptance order.
+CREATE TABLE thread_configurations (
+    seq INTEGER PRIMARY KEY,
+    id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX thread_configurations_thread ON thread_configurations(thread, seq);
+
+CREATE TABLE thread_configuration_changes (
+    configuration BLOB NOT NULL REFERENCES thread_configurations(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    option TEXT NOT NULL,
+    value_select TEXT,
+    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
+    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
+    PRIMARY KEY (configuration, position)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'unprompted')),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
-    prompt TEXT NOT NULL,
+    -- The prompt's Markdown; its references are `run_prompt_refs`.
+    prompt_text TEXT NOT NULL,
     prompt_entry BLOB CHECK (length(prompt_entry) = 16),
     end_entry BLOB CHECK (length(end_entry) = 16),
     answer TEXT,
     error TEXT,
-    usage TEXT,
-    failure_reason TEXT,
-    failure_certainty TEXT,
+    -- The turn's usage; a run without any reported usage has none.
+    usage_context_used INTEGER CHECK (usage_context_used >= 0),
+    usage_context_size INTEGER CHECK (usage_context_size >= 0),
+    usage_cost_currency TEXT,
+    usage_cost_amount REAL,
+    usage_total_tokens INTEGER CHECK (usage_total_tokens >= 0),
+    usage_input_tokens INTEGER CHECK (usage_input_tokens >= 0),
+    usage_output_tokens INTEGER CHECK (usage_output_tokens >= 0),
+    usage_thought_tokens INTEGER CHECK (usage_thought_tokens >= 0),
+    usage_cached_read_tokens INTEGER CHECK (usage_cached_read_tokens >= 0),
+    usage_cached_write_tokens INTEGER CHECK (usage_cached_write_tokens >= 0),
+    failure_reason TEXT CHECK (failure_reason IN (
+        'transient', 'rate_limited', 'quota_exhausted', 'auth', 'policy',
+        'context_exhausted', 'refused', 'invalid', 'harness_lost'
+    )),
+    failure_certainty TEXT CHECK (failure_certainty IN (
+        'not_delivered', 'rejected_before_execution', 'possibly_executed', 'completed'
+    )),
     retry_at INTEGER,
     stop_requested_at INTEGER,
-    late_outcome TEXT,
     steers BLOB CHECK (length(steers) = 16),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
@@ -60,6 +189,13 @@ CREATE TABLE runs (
     ),
     CHECK ((failure_reason IS NULL) = (failure_certainty IS NULL)),
     CHECK (retry_at IS NULL OR failure_reason IS NOT NULL),
+    CHECK ((usage_context_used IS NULL) = (usage_context_size IS NULL)),
+    CHECK ((usage_cost_currency IS NULL) = (usage_cost_amount IS NULL)),
+    CHECK ((usage_total_tokens IS NULL) = (usage_input_tokens IS NULL)
+       AND (usage_total_tokens IS NULL) = (usage_output_tokens IS NULL)),
+    CHECK (usage_total_tokens IS NOT NULL
+        OR (usage_thought_tokens IS NULL AND usage_cached_read_tokens IS NULL
+            AND usage_cached_write_tokens IS NULL)),
     UNIQUE (id, thread)
 ) STRICT;
 
@@ -81,26 +217,173 @@ BEGIN
     SELECT RAISE(ABORT, 'a terminal run keeps its status');
 END;
 
+-- A run's prompt references, in `ref:N` order. An attachment names a stored
+-- blob.
+CREATE TABLE run_prompt_refs (
+    run BLOB NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    kind TEXT NOT NULL
+        CHECK (kind IN ('file', 'attachment', 'link', 'thread', 'environment', 'model')),
+    path TEXT,
+    directory INTEGER CHECK (directory IN (0, 1)),
+    blob_id TEXT REFERENCES blobs(id),
+    name TEXT,
+    mime TEXT,
+    uri TEXT,
+    title TEXT,
+    thread BLOB CHECK (length(thread) = 16),
+    harness TEXT,
+    model TEXT,
+    thinking TEXT,
+    PRIMARY KEY (run, position),
+    CHECK ((path IS NOT NULL) = (kind = 'file')),
+    CHECK ((directory IS NOT NULL) = (kind = 'file')),
+    CHECK ((blob_id IS NOT NULL) = (kind = 'attachment')),
+    CHECK ((mime IS NOT NULL) = (kind = 'attachment')),
+    CHECK ((name IS NOT NULL) = (kind IN ('attachment', 'link', 'environment'))),
+    CHECK ((uri IS NOT NULL) = (kind = 'link')),
+    CHECK (title IS NULL OR kind = 'link'),
+    CHECK ((thread IS NOT NULL) = (kind = 'thread')),
+    CHECK ((model IS NOT NULL) = (kind = 'model')),
+    CHECK ((harness IS NULL AND thinking IS NULL) OR kind = 'model')
+) STRICT;
+
+CREATE INDEX run_prompt_refs_blob ON run_prompt_refs(blob_id) WHERE blob_id IS NOT NULL;
+
+-- The harness outcome that lost to a stop, kept as evidence. It is not the
+-- run's outcome: the run was stopped, not answered.
+CREATE TABLE run_late_outcomes (
+    run BLOB PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    stop_reason TEXT,
+    answer TEXT,
+    error TEXT,
+    failure_reason TEXT CHECK (failure_reason IN (
+        'transient', 'rate_limited', 'quota_exhausted', 'auth', 'policy',
+        'context_exhausted', 'refused', 'invalid', 'harness_lost'
+    )),
+    failure_certainty TEXT CHECK (failure_certainty IN (
+        'not_delivered', 'rejected_before_execution', 'possibly_executed', 'completed'
+    )),
+    retry_at INTEGER,
+    usage_context_used INTEGER CHECK (usage_context_used >= 0),
+    usage_context_size INTEGER CHECK (usage_context_size >= 0),
+    usage_cost_currency TEXT,
+    usage_cost_amount REAL,
+    usage_total_tokens INTEGER CHECK (usage_total_tokens >= 0),
+    usage_input_tokens INTEGER CHECK (usage_input_tokens >= 0),
+    usage_output_tokens INTEGER CHECK (usage_output_tokens >= 0),
+    usage_thought_tokens INTEGER CHECK (usage_thought_tokens >= 0),
+    usage_cached_read_tokens INTEGER CHECK (usage_cached_read_tokens >= 0),
+    usage_cached_write_tokens INTEGER CHECK (usage_cached_write_tokens >= 0),
+    CHECK ((failure_reason IS NULL) = (failure_certainty IS NULL)),
+    CHECK (retry_at IS NULL OR failure_reason IS NOT NULL),
+    CHECK ((usage_context_used IS NULL) = (usage_context_size IS NULL)),
+    CHECK ((usage_cost_currency IS NULL) = (usage_cost_amount IS NULL)),
+    CHECK ((usage_total_tokens IS NULL) = (usage_input_tokens IS NULL)
+       AND (usage_total_tokens IS NULL) = (usage_output_tokens IS NULL)),
+    CHECK (usage_total_tokens IS NOT NULL
+        OR (usage_thought_tokens IS NULL AND usage_cached_read_tokens IS NULL
+            AND usage_cached_write_tokens IS NULL))
+) STRICT;
+
 -- A request belongs to a run of its own thread.
 CREATE TABLE run_requests (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL,
     run BLOB NOT NULL,
     created_at INTEGER NOT NULL,
-    body TEXT NOT NULL,
-    state TEXT NOT NULL,
-    pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
-    FOREIGN KEY (run, thread) REFERENCES runs(id, thread) ON DELETE CASCADE
+    body_kind TEXT NOT NULL CHECK (body_kind IN ('question')),
+    body_message TEXT NOT NULL,
+    state_kind TEXT NOT NULL CHECK (state_kind IN ('pending', 'answered', 'withdrawn')),
+    settled_at INTEGER,
+    answered_by TEXT CHECK (answered_by IN ('user', 'agent')),
+    answered_by_thread BLOB CHECK (length(answered_by_thread) = 16),
+    answer_kind TEXT CHECK (answer_kind IN ('accept', 'decline')),
+    withdrawal_reason TEXT CHECK (withdrawal_reason IN (
+        'cancelled', 'steered', 'harness', 'turn_ended', 'restarted'
+    )),
+    FOREIGN KEY (run, thread) REFERENCES runs(id, thread) ON DELETE CASCADE,
+    CHECK ((state_kind = 'pending') = (settled_at IS NULL)),
+    CHECK ((state_kind = 'answered') = (answered_by IS NOT NULL)),
+    CHECK ((state_kind = 'answered') = (answer_kind IS NOT NULL)),
+    CHECK ((answered_by IS 'agent') = (answered_by_thread IS NOT NULL)),
+    CHECK ((state_kind = 'withdrawn') = (withdrawal_reason IS NOT NULL))
 ) STRICT;
 
-CREATE INDEX run_requests_pending ON run_requests(thread, id) WHERE pending = 1;
+CREATE INDEX run_requests_pending ON run_requests(thread, id) WHERE state_kind = 'pending';
 CREATE INDEX run_requests_run ON run_requests(run);
+
+-- A request stops waiting once: a withdrawn request is final, and nothing
+-- returns to pending. An answer the harness stopped waiting for is
+-- withdrawn.
+CREATE TRIGGER run_requests_settle_once
+BEFORE UPDATE OF state_kind ON run_requests
+WHEN old.state_kind = 'withdrawn'
+  OR (new.state_kind = 'pending' AND old.state_kind <> 'pending')
+  OR (new.state_kind = 'answered' AND old.state_kind = 'answered')
+BEGIN
+    SELECT RAISE(ABORT, 'a settled request keeps its outcome');
+END;
+
+-- A question's fields, in the harness's order.
+CREATE TABLE run_request_fields (
+    request BLOB NOT NULL REFERENCES run_requests(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    required INTEGER NOT NULL CHECK (required IN (0, 1)),
+    kind TEXT NOT NULL
+        CHECK (kind IN ('text', 'integer', 'number', 'boolean', 'choices', 'unsupported')),
+    PRIMARY KEY (request, position),
+    UNIQUE (request, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE run_request_field_options (
+    request BLOB NOT NULL,
+    field_position INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    value TEXT NOT NULL,
+    label TEXT NOT NULL,
+    description TEXT,
+    PRIMARY KEY (request, field_position, position),
+    FOREIGN KEY (request, field_position)
+        REFERENCES run_request_fields(request, position) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+-- An accepted answer's value for each field it fills. A number keeps its
+-- decimal literal, so an integer stays an integer.
+CREATE TABLE run_request_answers (
+    request BLOB NOT NULL REFERENCES run_requests(id) ON DELETE CASCADE,
+    field TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('boolean', 'number', 'text', 'choices')),
+    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
+    value_number TEXT,
+    value_text TEXT,
+    CHECK ((value_boolean IS NOT NULL) = (kind = 'boolean')),
+    CHECK ((value_number IS NOT NULL) = (kind = 'number')),
+    CHECK ((value_text IS NOT NULL) = (kind = 'text')),
+    PRIMARY KEY (request, field)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE run_request_answer_choices (
+    request BLOB NOT NULL,
+    field TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    value TEXT NOT NULL,
+    PRIMARY KEY (request, field, position),
+    FOREIGN KEY (request, field)
+        REFERENCES run_request_answers(request, field) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE entries (
     seq INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     tool_session TEXT,
+    -- The entry, encoded by the server's own storage types. A payload too
+    -- large for one page keeps a shortened projection here and its full
+    -- encoding in `payload_blob`.
     data TEXT NOT NULL,
     rev INTEGER NOT NULL DEFAULT 0,
     kind TEXT NOT NULL DEFAULT '',
@@ -119,6 +402,16 @@ CREATE INDEX entries_payload_blob ON entries(payload_blob) WHERE payload_blob IS
 CREATE INDEX entries_thread_turn_starts ON entries(thread, id)
     WHERE kind IN ('prompt', 'continued', 'resumed', 'task_result');
 
+-- The blobs an entry's data names: prompt attachments and extracted agent
+-- media. A spilled payload is `entries.payload_blob`.
+CREATE TABLE entry_blobs (
+    entry BLOB NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    blob TEXT NOT NULL REFERENCES blobs(id),
+    PRIMARY KEY (entry, blob)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX entry_blobs_blob ON entry_blobs(blob);
+
 CREATE VIRTUAL TABLE search_entries USING fts5(text);
 CREATE TRIGGER entry_search_delete AFTER DELETE ON entries BEGIN
     DELETE FROM search_entries WHERE rowid = old.rowid;
@@ -126,16 +419,78 @@ END;
 
 CREATE TABLE drafts (
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
+    target TEXT NOT NULL CHECK (target IN ('thread', 'launch')),
     thread BLOB UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
-    launch TEXT,
-    prompt TEXT NOT NULL,
+    -- The prompt's Markdown; its references are `draft_prompt_refs`.
+    prompt_text TEXT NOT NULL,
+    -- How a launch draft's thread launches; its options are
+    -- `draft_launch_options`.
+    launch_project TEXT,
+    launch_worktree TEXT CHECK (launch_worktree IN ('local', 'new', 'existing')),
+    launch_worktree_base TEXT,
+    launch_worktree_branch TEXT,
+    launch_worktree_path TEXT,
+    launch_harness TEXT,
+    launch_model TEXT,
+    launch_thinking TEXT,
+    launch_remote_base INTEGER CHECK (launch_remote_base IN (0, 1)),
     updated_at INTEGER NOT NULL,
     -- Delete/recreate cannot reuse an acknowledged draft revision.
     revision INTEGER PRIMARY KEY AUTOINCREMENT,
-    CHECK ((thread IS NULL) <> (launch IS NULL)),
+    CHECK ((target = 'thread') = (thread IS NOT NULL)),
+    CHECK ((target = 'launch') = (launch_remote_base IS NOT NULL)),
+    CHECK (target = 'launch' OR (
+        launch_project IS NULL AND launch_worktree IS NULL AND launch_harness IS NULL
+        AND launch_model IS NULL AND launch_thinking IS NULL
+    )),
+    CHECK ((launch_worktree_base IS NULL AND launch_worktree_branch IS NULL)
+        OR launch_worktree IS 'new'),
+    CHECK ((launch_worktree_path IS NOT NULL) = (launch_worktree IS 'existing')),
     -- A thread's draft is addressed by the thread's own UUID.
     CHECK (thread IS NULL OR id = thread)
 ) STRICT;
+
+-- A draft's prompt references, in `ref:N` order.
+CREATE TABLE draft_prompt_refs (
+    draft BLOB NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    kind TEXT NOT NULL
+        CHECK (kind IN ('file', 'attachment', 'link', 'thread', 'environment', 'model')),
+    path TEXT,
+    directory INTEGER CHECK (directory IN (0, 1)),
+    blob_id TEXT REFERENCES blobs(id),
+    name TEXT,
+    mime TEXT,
+    uri TEXT,
+    title TEXT,
+    thread BLOB CHECK (length(thread) = 16),
+    harness TEXT,
+    model TEXT,
+    thinking TEXT,
+    PRIMARY KEY (draft, position),
+    CHECK ((path IS NOT NULL) = (kind = 'file')),
+    CHECK ((directory IS NOT NULL) = (kind = 'file')),
+    CHECK ((blob_id IS NOT NULL) = (kind = 'attachment')),
+    CHECK ((mime IS NOT NULL) = (kind = 'attachment')),
+    CHECK ((name IS NOT NULL) = (kind IN ('attachment', 'link', 'environment'))),
+    CHECK ((uri IS NOT NULL) = (kind = 'link')),
+    CHECK (title IS NULL OR kind = 'link'),
+    CHECK ((thread IS NOT NULL) = (kind = 'thread')),
+    CHECK ((model IS NOT NULL) = (kind = 'model')),
+    CHECK ((harness IS NULL AND thinking IS NULL) OR kind = 'model')
+) STRICT;
+
+CREATE INDEX draft_prompt_refs_blob ON draft_prompt_refs(blob_id) WHERE blob_id IS NOT NULL;
+
+-- The options a launch draft's thread asks its session for.
+CREATE TABLE draft_launch_options (
+    draft BLOB NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+    option TEXT NOT NULL,
+    value_select TEXT,
+    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
+    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
+    PRIMARY KEY (draft, option)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE blobs (
     id TEXT PRIMARY KEY,
@@ -170,7 +525,6 @@ CREATE TABLE delegated_runs (
     environment TEXT NOT NULL,
     request_id TEXT,
     title TEXT NOT NULL,
-    input TEXT,
     child BLOB NOT NULL CHECK (length(child) = 16),
     run BLOB CHECK (length(run) = 16),
     started INTEGER NOT NULL DEFAULT 0 CHECK (started IN (0, 1)),
@@ -180,8 +534,49 @@ CREATE TABLE delegated_runs (
     result TEXT,
     error TEXT,
     dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
-    UNIQUE (parent, request_id)
+    -- What the task asks of its child, kept until the child exists; its
+    -- attachments are `delegated_run_attachments`.
+    input_text TEXT,
+    input_project TEXT,
+    input_worktree TEXT CHECK (input_worktree IN ('local', 'new', 'existing')),
+    input_worktree_base TEXT,
+    input_worktree_branch TEXT,
+    input_worktree_path TEXT,
+    input_harness TEXT,
+    input_model TEXT,
+    input_thinking TEXT,
+    input_thread BLOB CHECK (length(input_thread) = 16),
+    UNIQUE (parent, request_id),
+    CHECK (input_text IS NOT NULL OR (
+        input_project IS NULL AND input_worktree IS NULL AND input_harness IS NULL
+        AND input_model IS NULL AND input_thinking IS NULL AND input_thread IS NULL
+    )),
+    CHECK ((input_worktree_base IS NULL AND input_worktree_branch IS NULL)
+        OR input_worktree IS 'new'),
+    CHECK ((input_worktree_path IS NOT NULL) = (input_worktree IS 'existing'))
 ) STRICT;
 
 CREATE INDEX delegated_runs_child ON delegated_runs(child, seq);
 CREATE INDEX delegated_runs_parent ON delegated_runs(parent, seq);
+
+-- The delegating thread's attachments a task's child receives, named as the
+-- parent's prompt names them.
+CREATE TABLE delegated_run_attachments (
+    run BLOB NOT NULL REFERENCES delegated_runs(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    blob TEXT NOT NULL REFERENCES blobs(id),
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    PRIMARY KEY (run, position)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX delegated_run_attachments_blob ON delegated_run_attachments(blob);
+
+-- Attachments belong to a task's input, which is forgotten once the child
+-- exists or the task ends.
+CREATE TRIGGER delegated_run_input_cleared
+AFTER UPDATE OF input_text ON delegated_runs
+WHEN new.input_text IS NULL
+BEGIN
+    DELETE FROM delegated_run_attachments WHERE run = new.id;
+END;

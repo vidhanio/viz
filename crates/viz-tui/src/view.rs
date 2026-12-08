@@ -5,7 +5,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr as _;
-use viz_client::protocol::{RequestBody, RequestBodyView, WorktreeTarget, question_fields};
+use viz_client::protocol::{QuestionField, RequestBody, RequestBodyView, WorktreeTarget};
 use viz_transcript::present;
 
 use super::{
@@ -208,12 +208,12 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
         return Vec::new();
     };
     let choices = request_choices(&answering.body, answering.field);
-    let RequestBody::Question { message, schema } = &answering.body;
+    let RequestBody::Question { message, fields } = &answering.body;
     let mut lines = vec![Line::from(vec![
         Span::styled("◆ ", theme::warning()),
         Span::styled(message.clone(), theme::bold()),
     ])];
-    lines.extend(request_fields(answering, schema));
+    lines.extend(request_fields(answering, fields));
     if let Some(choices) = &choices {
         lines.extend(choice_lines(choices, answering));
     }
@@ -242,9 +242,9 @@ fn deferred_request(app: &App, preview: &str) -> Vec<Line<'static>> {
     ]
 }
 
-fn request_fields(answering: &Answering, schema: &serde_json::Value) -> Vec<Line<'static>> {
-    let fields: Vec<_> = question_fields(schema)
-        .into_iter()
+fn request_fields(answering: &Answering, fields: &[QuestionField]) -> Vec<Line<'static>> {
+    let fields: Vec<_> = fields
+        .iter()
         .filter(|field| field.kind != viz_client::protocol::FieldKind::Unsupported)
         .collect();
     let Some(field) = fields.get(answering.field) else {
@@ -259,7 +259,7 @@ fn request_fields(answering: &Answering, schema: &serde_json::Value) -> Vec<Line
         ));
     }
     lines.push(Line::from(spans));
-    if let Some(description) = field.description {
+    if let Some(description) = &field.description {
         lines.push(Line::styled(format!("  {description}"), theme::dim()));
     }
     lines

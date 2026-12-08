@@ -180,7 +180,6 @@ impl Sim {
     async fn seed_thread(&self, harness: &str, session: threads::SavedSession) -> ThreadId {
         let thread = ThreadId::new();
         let cwd = self.ws.cwd.to_string_lossy().into_owned();
-        let session_json = super::json(&session).expect("encode session");
         let harness = harness.to_owned();
         self.ws
             .db
@@ -188,17 +187,16 @@ impl Sim {
                 let id = thread.stored();
                 let now = super::now();
                 sqlx::query!(
-                    "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at, session)
-                     VALUES (?1, 'sim', 0, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO threads (id, title, user_title, harness, cwd, updated_at)
+                     VALUES (?1, 'sim', 0, ?2, ?3, ?4)",
                     id,
                     harness,
                     cwd,
                     now,
-                    session_json,
                 )
                 .execute(&mut **tx)
                 .await?;
-                Ok(())
+                threads::save_session(tx, thread, &session).await
             })
             .await
             .expect("seed thread");
@@ -207,7 +205,7 @@ impl Sim {
 
     async fn seed_run(&self, thread: ThreadId, status: &str, text: &str) -> RunId {
         let run = RunId::new();
-        let prompt = super::json(&Prompt::new(text)).expect("encode prompt");
+        let text = text.to_owned();
         let status = status.to_owned();
         self.ws
             .db
@@ -215,12 +213,12 @@ impl Sim {
                 let run_key = run.stored();
                 let thread_key = thread.stored();
                 sqlx::query!(
-                    "INSERT INTO runs (id, thread, kind, status, prompt)
+                    "INSERT INTO runs (id, thread, kind, status, prompt_text)
                      VALUES (?1, ?2, 'prompt', ?3, ?4)",
                     run_key,
                     thread_key,
                     status,
-                    prompt,
+                    text,
                 )
                 .execute(&mut **tx)
                 .await?;
@@ -247,20 +245,18 @@ impl Sim {
     }
 
     async fn run_prompt(&self, run: RunId) -> Prompt {
-        let raw = self
-            .ws
+        self.ws
             .db
             .read(async move |db| {
                 let run_key = run.stored();
-                Ok(
-                    sqlx::query_scalar!("SELECT prompt FROM runs WHERE id = ?1", run_key)
+                let text =
+                    sqlx::query_scalar!("SELECT prompt_text FROM runs WHERE id = ?1", run_key)
                         .fetch_one(&mut *db)
-                        .await?,
-                )
+                        .await?;
+                super::prompts::run_prompt(db, run, text).await
             })
             .await
-            .expect("read prompt");
-        super::from_json(&raw).expect("decode prompt")
+            .expect("read prompt")
     }
 }
 

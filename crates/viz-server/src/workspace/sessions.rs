@@ -511,18 +511,17 @@ async fn write_configuration_queue(
     Labels { model, thinking }: Labels<'_>,
 ) -> Result<bool, Error> {
     let record_key = record.id.stored();
-    let session_json = super::json(session)?;
     let model_value = model;
     let thinking_value = thinking;
     sqlx::query!(
-        "UPDATE threads SET session = ?2, model = ?3, thinking = ?4 WHERE id = ?1",
+        "UPDATE threads SET model = ?2, thinking = ?3 WHERE id = ?1",
         record_key,
-        session_json,
         model_value,
         thinking_value,
     )
-    .execute(db)
+    .execute(&mut *db)
     .await?;
+    threads::save_session(db, record.id, session).await?;
     Ok(model != record.model.as_deref() || thinking != record.thinking.as_deref())
 }
 
@@ -589,22 +588,21 @@ async fn save_snapshot(
         || thinking != record.thinking.as_deref()
         || record.setup_failed();
     let record_key = record.id.stored();
-    let session_json = super::json(&session)?;
     let title_value = title;
     let model_value = model;
     let thinking_value = thinking;
     sqlx::query!(
-        "UPDATE threads SET session = ?2, title = ?3, model = ?4, thinking = ?5,
-            setup_failure = NULL
+        "UPDATE threads SET title = ?2, model = ?3, thinking = ?4,
+            setup_failure_reason = NULL, setup_failure_detail = NULL
          WHERE id = ?1",
         record_key,
-        session_json,
         title_value,
         model_value,
         thinking_value,
     )
-    .execute(db)
+    .execute(&mut *db)
     .await?;
+    threads::save_session(db, record.id, &session).await?;
     Ok(relist)
 }
 

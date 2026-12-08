@@ -3,8 +3,8 @@
 //! SQLite is the single source of truth for:
 //! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`), swept by
 //!   mark-and-sweep GC once older than one hour and unreferenced by
-//!   `entries.payload_blob`, `drafts.prompt`, `runs.prompt`, `entries.data`, or
-//!   `delegated_runs.input`.
+//!   `entries.payload_blob`, `entry_blobs`, `draft_prompt_refs`,
+//!   `run_prompt_refs`, or `delegated_run_attachments`.
 //! - Materialized read-only harness attachment directories
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<thread>`), owned
@@ -29,13 +29,12 @@ use std::{
 };
 
 use sqlx::SqliteConnection;
-use viz_protocol::{BlobDigest, Body, EntryData, Prompt, ThreadId};
+use viz_protocol::{BlobDigest, ThreadId};
 
 use super::{
     Workspace,
     blobs::{BlobStore, blob_path},
     db::Database,
-    delegations::Delegation,
     reservations::{Reservation, ReservationError, Reservations},
 };
 use crate::{error::Error, workspace::StoredId};
@@ -47,88 +46,6 @@ const SCRATCH_TTL: Duration = Duration::from_mins(10);
 /// The most blobs one pass rechecks on the writer, so a backlog is collected
 /// over several passes instead of stalling other writes.
 const BLOBS_PER_PASS: usize = 128;
-
-/// Collects every blob digest referenced by SQLite rows.
-async fn referenced_blobs(db: &mut SqliteConnection) -> Result<HashSet<String>, Error> {
-    let mut referenced = HashSet::new();
-
-    let payload_blobs: Vec<String> = sqlx::query_scalar!(
-        r#"SELECT payload_blob AS "payload_blob!" FROM entries WHERE payload_blob IS NOT NULL"#
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    referenced.extend(payload_blobs);
-
-    let draft_prompts: Vec<String> = sqlx::query_scalar!("SELECT prompt FROM drafts")
-        .fetch_all(&mut *db)
-        .await?;
-    for raw in draft_prompts {
-        collect_prompt_blobs(&raw, &mut referenced)?;
-    }
-
-    let run_prompts: Vec<String> = sqlx::query_scalar!("SELECT prompt FROM runs")
-        .fetch_all(&mut *db)
-        .await?;
-    for raw in run_prompts {
-        collect_prompt_blobs(&raw, &mut referenced)?;
-    }
-
-    let entry_rows: Vec<String> =
-        sqlx::query_scalar!("SELECT data FROM entries WHERE kind IN ('prompt', 'transcript')")
-            .fetch_all(&mut *db)
-            .await?;
-    for raw in entry_rows {
-        collect_entry_blobs(&raw, &mut referenced)?;
-    }
-
-    let delegation_inputs: Vec<String> = sqlx::query_scalar!(
-        r#"SELECT input AS "input!" FROM delegated_runs WHERE input IS NOT NULL"#
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    for raw in delegation_inputs {
-        let delegation: Delegation = super::from_json(&raw)?;
-        referenced.extend(
-            delegation
-                .attachments
-                .into_iter()
-                .map(|reference| reference.blob.to_string()),
-        );
-    }
-
-    Ok(referenced)
-}
-
-fn collect_prompt_blobs(raw: &str, out: &mut HashSet<String>) -> Result<(), Error> {
-    let prompt: Prompt = super::from_json(raw)?;
-    for attachment in prompt.attachments() {
-        out.insert(attachment.id);
-    }
-    Ok(())
-}
-
-fn collect_entry_blobs(raw: &str, out: &mut HashSet<String>) -> Result<(), Error> {
-    match super::from_json::<EntryData>(raw)? {
-        EntryData::Prompt { prompt } => {
-            for attachment in prompt.attachments() {
-                out.insert(attachment.id);
-            }
-        }
-        EntryData::Transcript(entry) => {
-            if let Body::Media(media) = entry.body
-                && let Some(blob) = media.blob
-            {
-                out.insert(blob.id);
-            }
-        }
-        EntryData::ToolUpdate { .. }
-        | EntryData::Run(_)
-        | EntryData::Continued
-        | EntryData::Resumed
-        | EntryData::TaskResult { .. } => {}
-    }
-    Ok(())
-}
 
 /// A blob that a reader found collectable.
 enum BlobCandidate {
@@ -162,18 +79,21 @@ impl BlobCandidate {
             .filter(|disk| disk.stale && !rows.contains(&disk.id))
             .map(|disk| Self::File(disk.id.clone()))
             .collect();
-        let old: Vec<String> =
-            sqlx::query_scalar!("SELECT id FROM blobs WHERE created_at < ?1", cutoff)
-                .fetch_all(&mut *db)
-                .await?;
-        if !old.is_empty() {
-            let referenced = referenced_blobs(db).await?;
-            candidates.extend(
-                old.into_iter()
-                    .filter(|id| !referenced.contains(id))
-                    .map(Self::Row),
-            );
-        }
+        let limit = i64::try_from(BLOBS_PER_PASS).map_err(Error::corrupt)?;
+        let unreferenced: Vec<String> = sqlx::query_scalar!(
+            "SELECT id FROM blobs WHERE created_at < ?1
+               AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM entry_blobs WHERE blob = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM draft_prompt_refs WHERE blob_id = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = blobs.id)
+               AND NOT EXISTS (SELECT 1 FROM delegated_run_attachments WHERE blob = blobs.id)
+             LIMIT ?2",
+            cutoff,
+            limit,
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        candidates.extend(unreferenced.into_iter().map(Self::Row));
         candidates.truncate(BLOBS_PER_PASS);
         Ok(candidates)
     }
@@ -181,24 +101,17 @@ impl BlobCandidate {
     /// Decides on the writer, while the caller owns the digest, whether the
     /// blob is still collectable, and deletes its row if so. Returns whether
     /// its file may be unlinked.
-    ///
-    /// The reference test matches the digest anywhere in a stored prompt,
-    /// entry, or delegation, which never misses a reference the reader's
-    /// decoding would find.
     async fn collect(&self, db: &mut SqliteConnection, cutoff: i64) -> Result<bool, Error> {
         match self {
             Self::Row(id) => {
                 let deleted = sqlx::query!(
                     "DELETE FROM blobs WHERE id = ?1 AND created_at < ?2
                        AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM drafts WHERE instr(prompt, ?1) > 0)
-                       AND NOT EXISTS (SELECT 1 FROM runs WHERE instr(prompt, ?1) > 0)
+                       AND NOT EXISTS (SELECT 1 FROM entry_blobs WHERE blob = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM draft_prompt_refs WHERE blob_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = ?1)
                        AND NOT EXISTS (
-                           SELECT 1 FROM entries
-                           WHERE kind IN ('prompt', 'transcript') AND instr(data, ?1) > 0
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM delegated_runs WHERE instr(input, ?1) > 0
+                           SELECT 1 FROM delegated_run_attachments WHERE blob = ?1
                        )",
                     id,
                     cutoff,

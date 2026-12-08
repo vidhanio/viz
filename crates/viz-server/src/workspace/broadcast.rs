@@ -140,7 +140,7 @@ impl Effect {
                 }
                 "drafts" => effects.push(Self::Draft(DraftId::from_stored(&blob(0)?)?)),
                 "delegated_runs" => {
-                    effects.push(Self::Child(ThreadId::from_stored(&blob(7)?)?));
+                    effects.push(Self::Child(ThreadId::from_stored(&blob(6)?)?));
                     effects.push(Self::Thread(ThreadId::from_stored(&blob(2)?)?));
                 }
                 _ => {}

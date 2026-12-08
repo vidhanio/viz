@@ -1033,18 +1033,17 @@ impl Workspace {
                 let thread_key = thread.stored();
                 let next_cwd = next_checkout.cwd;
                 let next_worktree = next_checkout.worktree;
-                let session_json = super::json(&session)?;
                 sqlx::query!(
-                    "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure = NULL,
-                        session = ?4
+                    "UPDATE threads SET cwd = ?2, worktree = ?3, setup_failure_reason = NULL,
+                        setup_failure_detail = NULL
                      WHERE id = ?1",
                     thread_key,
                     next_cwd,
                     next_worktree,
-                    session_json,
                 )
                 .execute(&mut **tx)
                 .await?;
+                threads::save_session(tx, thread, &session).await?;
                 tx.after(move || ws.relist(thread));
                 Ok(())
             })

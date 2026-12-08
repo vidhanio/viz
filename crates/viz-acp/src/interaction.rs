@@ -14,7 +14,7 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{FormValue, RequestAnswer, RequestBody};
+use viz_protocol::{FieldKind, FieldOption, FormValue, QuestionField, RequestAnswer, RequestBody};
 
 use crate::{
     local_io::{Host, TerminalAccess},
@@ -245,7 +245,7 @@ impl Incoming {
         };
         let body = RequestBody::Question {
             message: request.message,
-            schema,
+            fields: question_fields(&schema),
         };
         let events = self.events.requests.clone();
         let cancel = CancellationToken::new();
@@ -337,4 +337,145 @@ fn permission_response(choice: Option<PermissionOptionId>) -> RequestPermissionR
 /// Builds a raw JSON-RPC response from an ACP result.
 fn response(id: impl Into<RawJsonRpcId>, result: Result<Value, Error>) -> RawJsonRpcResponse {
     RawJsonRpcResponse::new(id, result.map_err(|error| Box::new(error.into())))
+}
+
+/// Reads the fields of an elicitation's JSON Schema: each property of a
+/// primitive type, with its choices and whether it is required. A property
+/// the form cannot ask for is kept as [`FieldKind::Unsupported`].
+fn question_fields(schema: &Value) -> Vec<QuestionField> {
+    let required = |name: &str| {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(name)))
+    };
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(name, field)| {
+            let mut kind = field_kind(field);
+            let options = match kind {
+                FieldKind::Boolean => vec![
+                    FieldOption {
+                        value: "true".to_owned(),
+                        label: "Yes".to_owned(),
+                        description: None,
+                    },
+                    FieldOption {
+                        value: "false".to_owned(),
+                        label: "No".to_owned(),
+                        description: None,
+                    },
+                ],
+                FieldKind::Text | FieldKind::Choices => field_options(field),
+                FieldKind::Integer | FieldKind::Number | FieldKind::Unsupported => Vec::new(),
+            };
+            if kind == FieldKind::Choices && options.is_empty() {
+                kind = FieldKind::Unsupported;
+            }
+            QuestionField {
+                name: name.clone(),
+                title: field
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name)
+                    .to_owned(),
+                description: field
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                required: required(name),
+                kind,
+                options,
+            }
+        })
+        .collect()
+}
+
+/// A property's kind from its JSON Schema `type`: one primitive type, which
+/// may also allow `null`.
+fn field_kind(field: &Value) -> FieldKind {
+    let type_name = match field.get("type") {
+        None => return FieldKind::Text,
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(Value::Array(kinds)) => {
+            let mut selected = None;
+            for entry in kinds {
+                let Some(kind) = entry.as_str() else {
+                    return FieldKind::Unsupported;
+                };
+                if kind == "null" {
+                    continue;
+                }
+                if selected.replace(kind).is_some() {
+                    return FieldKind::Unsupported;
+                }
+            }
+            let Some(kind) = selected else {
+                return FieldKind::Unsupported;
+            };
+            kind
+        }
+        Some(_) => return FieldKind::Unsupported,
+    };
+    match type_name {
+        "integer" => FieldKind::Integer,
+        "number" => FieldKind::Number,
+        "boolean" => FieldKind::Boolean,
+        "array" => FieldKind::Choices,
+        "string" => FieldKind::Text,
+        _ => FieldKind::Unsupported,
+    }
+}
+
+/// The choices a property offers: titled `oneOf`/`anyOf` constants, or an
+/// `enum` with optional `enumNames`, on the property or its array items.
+fn field_options(field: &Value) -> Vec<FieldOption> {
+    let source = field.get("items").unwrap_or(field);
+    if let Some(variants) = source
+        .get("oneOf")
+        .or_else(|| source.get("anyOf"))
+        .and_then(Value::as_array)
+    {
+        return variants
+            .iter()
+            .filter_map(|variant| {
+                let value = variant.get("const")?.as_str()?;
+                Some(FieldOption {
+                    value: value.to_owned(),
+                    label: variant
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(value)
+                        .to_owned(),
+                    description: variant
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+            })
+            .collect();
+    }
+    source
+        .get("enum")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let value = value.as_str()?;
+            let label = source
+                .get("enumNames")
+                .and_then(|names| names.get(index))
+                .and_then(Value::as_str)
+                .unwrap_or(value);
+            Some(FieldOption {
+                value: value.to_owned(),
+                label: label.to_owned(),
+                description: None,
+            })
+        })
+        .collect()
 }

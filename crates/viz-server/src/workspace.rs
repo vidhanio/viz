@@ -12,20 +12,24 @@
 mod blobs;
 pub(crate) mod broadcast;
 mod capacity;
+mod columns;
 pub(crate) mod db;
 mod delegations;
 mod deliveries;
 mod drafts;
+mod entry_store;
 pub(crate) mod files;
 mod git;
 mod harnesses;
 mod ids;
 pub(crate) mod projects;
+mod prompts;
 mod reconcile;
 pub(crate) mod requests;
 pub(crate) mod reservations;
 pub(crate) mod runs;
 mod runtime;
+mod session_store;
 mod sessions;
 #[cfg(test)]
 mod simulations;
@@ -41,7 +45,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, RunId, ThreadId};
@@ -56,10 +60,6 @@ use self::{db::Database, supervisor::SupervisorMsg};
 
 pub(crate) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     Ok(serde_json::to_string(value)?)
-}
-
-pub(crate) fn from_json<T: DeserializeOwned>(value: &str) -> Result<T, Error> {
-    serde_json::from_str(value).map_err(Error::corrupt)
 }
 
 pub(crate) fn now() -> i64 {

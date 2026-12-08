@@ -8,10 +8,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use viz_protocol::{
     AnswerRequest, AnsweredBy, BlobDigest, CancelDelivery, DeliveryCancelled, Draft, DraftId,
-    DraftLaunch, DraftTarget, DraftWritten, EntryId, FormValue, HarnessRequestId, HostId,
-    IdempotencyKey, Launched, Placement, ProjectId, Prompt, PromptAttachment, RequestAnswer,
-    RequestBody, RequestBodyView, RequestState, RunId, RunState, RunStatus, SaveDraft, StopScope,
-    StopThread, ThreadId, VizUri, Withdrawal, WorktreeTarget,
+    DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind, FieldOption, FormValue,
+    HarnessRequestId, HostId, IdempotencyKey, Launched, Placement, ProjectId, Prompt,
+    PromptAttachment, QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestState,
+    RunId, RunState, RunStatus, SaveDraft, StopScope, StopThread, ThreadId, VizUri, Withdrawal,
+    WorktreeTarget,
 };
 
 fn assert_round_trip<T>(value: &T) -> Value
@@ -441,12 +442,9 @@ fn independent_expected_run_and_delivery_wire_shapes() {
     serde_json::from_value::<RunStatus>(json!("bogus")).expect_err("unknown status rejected");
 }
 
-/// Independent expected `snake_case` JSON shapes for requests and drafts.
+/// Independent expected `snake_case` JSON shapes for requests.
 #[test]
-fn independent_expected_request_and_draft_wire_shapes() {
-    let thread = ThreadId::from_u128(1);
-    let draft_id = DraftId::for_thread(thread);
-
+fn independent_expected_request_wire_shapes() {
     let expected_deferred = json!({
         "state": "deferred",
         "message_preview": "Big form",
@@ -463,16 +461,41 @@ fn independent_expected_request_and_draft_wire_shapes() {
         "state": "inline",
         "type": "question",
         "message": "Pick one",
-        "schema": { "type": "object" },
+        "fields": [{
+            "name": "color",
+            "title": "Color",
+            "description": null,
+            "required": true,
+            "kind": "choices",
+            "options": [{ "value": "red", "label": "Red", "description": null }],
+        }],
     });
     assert_eq!(
         serde_json::to_value(RequestBodyView::Inline(RequestBody::Question {
             message: "Pick one".to_owned(),
-            schema: json!({ "type": "object" }),
+            fields: vec![QuestionField {
+                name: "color".to_owned(),
+                title: "Color".to_owned(),
+                description: None,
+                required: true,
+                kind: FieldKind::Choices,
+                options: vec![FieldOption {
+                    value: "red".to_owned(),
+                    label: "Red".to_owned(),
+                    description: None,
+                }],
+            }],
         }))
         .expect("encode"),
         expected_inline
     );
+}
+
+/// Independent expected `snake_case` JSON shapes for drafts.
+#[test]
+fn independent_expected_draft_wire_shapes() {
+    let thread = ThreadId::from_u128(1);
+    let draft_id = DraftId::for_thread(thread);
 
     let expected_conflict = json!({ "outcome": "conflict", "revision": 7 });
     assert_eq!(

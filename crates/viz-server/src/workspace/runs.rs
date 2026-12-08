@@ -5,7 +5,6 @@
 //! runs (resumes). Quota admission happens before a claim, in memory; see
 //! `capacity`.
 
-use futures_util::TryStreamExt as _;
 use sqlx::SqliteConnection;
 use viz_protocol::{
     Prompt, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus,
@@ -13,8 +12,9 @@ use viz_protocol::{
 };
 
 use super::{
+    columns::UsageColumns,
     harnesses::Catalogs,
-    requests,
+    prompts, requests,
     sessions::persist_snapshot,
     threads::{self, StoredThread},
     transcript,
@@ -135,7 +135,16 @@ struct RunRow {
     status: String,
     answer: Option<String>,
     error: Option<String>,
-    usage: Option<String>,
+    usage_context_used: Option<i64>,
+    usage_context_size: Option<i64>,
+    usage_cost_currency: Option<String>,
+    usage_cost_amount: Option<f64>,
+    usage_total_tokens: Option<i64>,
+    usage_input_tokens: Option<i64>,
+    usage_output_tokens: Option<i64>,
+    usage_thought_tokens: Option<i64>,
+    usage_cached_read_tokens: Option<i64>,
+    usage_cached_write_tokens: Option<i64>,
     failure_reason: Option<String>,
     failure_certainty: Option<String>,
     retry_at: Option<i64>,
@@ -143,12 +152,24 @@ struct RunRow {
 
 impl RunRow {
     fn into_run(self, thread: ThreadId) -> Result<Run, Error> {
+        let usage = UsageColumns {
+            context_used: self.usage_context_used,
+            context_size: self.usage_context_size,
+            cost_currency: self.usage_cost_currency,
+            cost_amount: self.usage_cost_amount,
+            total_tokens: self.usage_total_tokens,
+            input_tokens: self.usage_input_tokens,
+            output_tokens: self.usage_output_tokens,
+            thought_tokens: self.usage_thought_tokens,
+            cached_read_tokens: self.usage_cached_read_tokens,
+            cached_write_tokens: self.usage_cached_write_tokens,
+        };
         Ok(Run {
             id: RunId::from_stored(&self.id)?,
             thread,
             kind: Origin::parse(&self.kind)?.wire(),
             state: run_state(decode_status(&self.status)?, self.answer, self.error),
-            usage: self.usage.as_deref().map(super::from_json).transpose()?,
+            usage: usage.into_usage()?,
             failure: decode_failure(self.failure_reason, self.failure_certainty, self.retry_at)?,
         })
     }
@@ -166,8 +187,10 @@ pub(crate) async fn latest_run(
     let thread_key = thread.stored();
     let row = sqlx::query_as!(
         RunRow,
-        "SELECT id, kind, status, answer, error, usage, failure_reason, failure_certainty,
-                retry_at
+        "SELECT id, kind, status, answer, error, usage_context_used, usage_context_size,
+                usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
+                usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
+                usage_cached_write_tokens, failure_reason, failure_certainty, retry_at
          FROM runs WHERE thread = ?1
          ORDER BY id DESC LIMIT 1",
         thread_key,
@@ -191,8 +214,10 @@ pub(crate) async fn require_run(
     let run_key = run.stored();
     let row = sqlx::query_as!(
         RunRow,
-        "SELECT id, kind, status, answer, error, usage, failure_reason, failure_certainty,
-                retry_at
+        "SELECT id, kind, status, answer, error, usage_context_used, usage_context_size,
+                usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
+                usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
+                usage_cached_write_tokens, failure_reason, failure_certainty, retry_at
          FROM runs WHERE thread = ?1 AND id = ?2",
         thread_key,
         run_key,
@@ -230,7 +255,7 @@ pub(super) async fn enqueue_user_input(
 ) -> Result<RunId, Error> {
     let thread_key = thread.stored();
     let pending = sqlx::query!(
-        "SELECT id, prompt FROM runs
+        "SELECT id, prompt_text FROM runs
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'",
         thread_key,
     )
@@ -248,23 +273,23 @@ pub(super) async fn enqueue_user_input(
         .await;
     };
     let id = RunId::from_stored(&row.id)?;
-    let queued: Prompt = super::from_json(&row.prompt)?;
+    let queued = prompts::run_prompt(db, id, row.prompt_text).await?;
     let merged = queued.joined(prompt).ok_or_else(|| {
         Error::invalid(
             "this input would change the pending prompt's references; send it after the pending prompt starts",
         )
     })?;
     super::blobs::validate_prompt(db, &merged).await?;
-    let prompt_json = super::json(&merged)?;
     let steers_key = steers.map(StoredId::stored);
     sqlx::query!(
-        "UPDATE runs SET prompt = ?2, steers = COALESCE(steers, ?3) WHERE id = ?1",
+        "UPDATE runs SET prompt_text = ?2, steers = COALESCE(steers, ?3) WHERE id = ?1",
         row.id,
-        prompt_json,
+        merged.text,
         steers_key,
     )
     .execute(&mut *db)
     .await?;
+    prompts::save_run_refs(db, id, &merged).await?;
     record_input_activity(db, thread, &merged, Origin::Prompt).await?;
     Ok(id)
 }
@@ -278,19 +303,19 @@ pub(super) async fn enqueue(
     let id_key = id.stored();
     let thread_key = thread.stored();
     let origin_text = new.origin.as_str();
-    let prompt_json = super::json(new.prompt)?;
     let steers_key = new.steers.map(StoredId::stored);
     sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt, steers)
+        "INSERT INTO runs (id, thread, kind, status, prompt_text, steers)
          VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
         id_key,
         thread_key,
         origin_text,
-        prompt_json,
+        new.prompt.text,
         steers_key,
     )
     .execute(&mut *db)
     .await?;
+    prompts::save_run_refs(db, id, new.prompt).await?;
     record_input_activity(db, thread, new.prompt, new.origin).await?;
     Ok(id)
 }
@@ -385,21 +410,27 @@ pub(super) async fn handoff_turns(
     budget: usize,
 ) -> Result<Vec<ReplayPrompt>, Error> {
     let thread_key = thread.stored();
-    let mut rows = sqlx::query_as!(
-        ReplayRow,
-        "SELECT prompt, answer FROM runs
-         WHERE thread = ?1 AND kind = 'prompt' AND prompt_entry IS NOT NULL
-           AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-         ORDER BY id DESC",
-        thread_key,
-    )
-    .fetch(&mut *db);
     let mut turns = Vec::new();
     let mut size = 0;
-    while size <= budget
-        && let Some(row) = rows.try_next().await?
-    {
-        let turn = row.into_turn()?;
+    let mut before: Option<Vec<u8>> = None;
+    while size <= budget {
+        let row = sqlx::query_as!(
+            ReplayRow,
+            "SELECT id, prompt_text, answer FROM runs
+             WHERE thread = ?1 AND kind = 'prompt' AND prompt_entry IS NOT NULL
+               AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+               AND (?2 IS NULL OR id < ?2)
+             ORDER BY id DESC LIMIT 1",
+            thread_key,
+            before,
+        )
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some(row) = row else {
+            break;
+        };
+        before = Some(row.id.clone());
+        let turn = row.into_turn(db).await?;
         size += turn.prompt.len() + turn.answer.len();
         turns.push(turn);
     }
@@ -414,28 +445,31 @@ pub(super) async fn latest_prompt(
     let thread_key = thread.stored();
     let row = sqlx::query_as!(
         ReplayRow,
-        "SELECT prompt, answer FROM runs WHERE thread = ?1 AND kind = 'prompt'
+        "SELECT id, prompt_text, answer FROM runs WHERE thread = ?1 AND kind = 'prompt'
          ORDER BY id DESC LIMIT 1",
         thread_key,
     )
     .fetch_optional(&mut *db)
     .await?;
-    Ok(row
-        .map(ReplayRow::into_turn)
-        .transpose()?
-        .map(|turn| turn.prompt))
+    match row {
+        Some(row) => Ok(Some(row.into_turn(db).await?.prompt)),
+        None => Ok(None),
+    }
 }
 
 #[derive(sqlx::FromRow)]
 struct ReplayRow {
-    prompt: String,
+    id: Vec<u8>,
+    prompt_text: String,
     answer: Option<String>,
 }
 
 impl ReplayRow {
-    fn into_turn(self) -> Result<ReplayPrompt, Error> {
+    async fn into_turn(self, db: &mut SqliteConnection) -> Result<ReplayPrompt, Error> {
+        let prompt =
+            prompts::run_prompt(db, RunId::from_stored(&self.id)?, self.prompt_text).await?;
         Ok(ReplayPrompt {
-            prompt: super::from_json::<Prompt>(&self.prompt)?.display_text(),
+            prompt: prompt.display_text(),
             answer: self.answer.unwrap_or_default(),
         })
     }
@@ -464,7 +498,7 @@ pub(super) async fn next(
     let active = active_run(db, thread).await?;
     let thread_key = thread.stored();
     let head = sqlx::query!(
-        "SELECT id, kind, prompt, prompt_entry
+        "SELECT id, kind, prompt_text, prompt_entry
          FROM runs
          WHERE thread = ?1 AND status = 'queued'
          ORDER BY kind <> 'prompt', id LIMIT 1",
@@ -480,7 +514,8 @@ pub(super) async fn next(
     let head = match head {
         None => None,
         Some(row) => {
-            let prompt: Prompt = super::from_json(&row.prompt)?;
+            let prompt =
+                prompts::run_prompt(db, RunId::from_stored(&row.id)?, row.prompt_text).await?;
             let entry = row
                 .prompt_entry
                 .as_deref()
@@ -570,14 +605,12 @@ pub(super) async fn begin_unprompted(
     let run = RunId::new();
     let run_key = run.stored();
     let thread_key = thread.stored();
-    let default_prompt_json = super::json(&Prompt::default())?;
     let entry_key = entry.stored();
     sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt, prompt_entry)
-         VALUES (?1, ?2, 'unprompted', 'running', ?3, ?4)",
+        "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry)
+         VALUES (?1, ?2, 'unprompted', 'running', '', ?3)",
         run_key,
         thread_key,
-        default_prompt_json,
         entry_key,
     )
     .execute(&mut *db)
@@ -620,7 +653,7 @@ const fn certainty_name(certainty: RunFailureCertainty) -> &'static str {
     }
 }
 
-fn decode_failure(
+pub(super) fn decode_failure(
     reason: Option<String>,
     certainty: Option<String>,
     retry_at: Option<i64>,
@@ -764,7 +797,7 @@ async fn committed_stop(
 /// intent that committed first.
 ///
 /// If the stop won, the run ends cancelled even when the harness had answered;
-/// that outcome is retained in `runs.late_outcome` and its final transcript
+/// that outcome is retained in `run_late_outcomes` and its final transcript
 /// entries still commit as evidence. If this transaction commits first, the
 /// response decides the outcome, and a later stop finds no running row and
 /// changes nothing.
@@ -826,28 +859,42 @@ async fn settle(
     let answer_value = end.answer;
     let error_value = end.error;
     let entry_key = entry.stored();
-    let usage_json = end.usage.as_ref().map(super::json).transpose()?;
+    let usage = UsageColumns::of(end.usage.as_ref())?;
     let failure_reason = failure.map(|failure| failure_name(failure.reason));
     let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
     let retry_at = failure.and_then(|failure| failure.retry_at);
-    let late_outcome_json = late_outcome.as_ref().map(super::json).transpose()?;
     sqlx::query!(
-        "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5, usage = ?6,
-         failure_reason = ?7, failure_certainty = ?8, retry_at = ?9, late_outcome = ?10
+        "UPDATE runs SET status = ?2, answer = ?3, error = ?4, end_entry = ?5,
+         usage_context_used = ?6, usage_context_size = ?7, usage_cost_currency = ?8,
+         usage_cost_amount = ?9, usage_total_tokens = ?10, usage_input_tokens = ?11,
+         usage_output_tokens = ?12, usage_thought_tokens = ?13, usage_cached_read_tokens = ?14,
+         usage_cached_write_tokens = ?15, failure_reason = ?16, failure_certainty = ?17,
+         retry_at = ?18
          WHERE id = ?1",
         run_key,
         ended_status,
         answer_value,
         error_value,
         entry_key,
-        usage_json,
+        usage.context_used,
+        usage.context_size,
+        usage.cost_currency,
+        usage.cost_amount,
+        usage.total_tokens,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.thought_tokens,
+        usage.cached_read_tokens,
+        usage.cached_write_tokens,
         failure_reason,
         failure_certainty,
         retry_at,
-        late_outcome_json,
     )
     .execute(&mut *db)
     .await?;
+    if let Some(late) = &late_outcome {
+        save_late_outcome(db, run, late).await?;
+    }
     requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
     threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
 }
@@ -884,8 +931,11 @@ async fn release_without_entry(
     let retry_at = failure.and_then(|failure| failure.retry_at);
     let changed = sqlx::query!(
         "UPDATE runs SET status = ?2, answer = NULL, error = ?3, end_entry = NULL,
-         usage = NULL, failure_reason = ?4, failure_certainty = ?5, retry_at = ?6,
-         late_outcome = NULL
+         usage_context_used = NULL, usage_context_size = NULL, usage_cost_currency = NULL,
+         usage_cost_amount = NULL, usage_total_tokens = NULL, usage_input_tokens = NULL,
+         usage_output_tokens = NULL, usage_thought_tokens = NULL,
+         usage_cached_read_tokens = NULL, usage_cached_write_tokens = NULL,
+         failure_reason = ?4, failure_certainty = ?5, retry_at = ?6
          WHERE id = ?1 AND status = 'running'",
         run_key,
         ended_status,
@@ -900,6 +950,52 @@ async fn release_without_entry(
     if changed != 0 {
         requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
     }
+    Ok(())
+}
+
+/// Keeps the harness outcome that lost to a stop as evidence for `run`.
+async fn save_late_outcome(
+    db: &mut SqliteConnection,
+    run: RunId,
+    late: &RunEnd,
+) -> Result<(), Error> {
+    let run_key = run.stored();
+    let stop_reason = late
+        .stop_reason
+        .as_ref()
+        .map(viz_protocol::StopReason::as_str);
+    let failure = late.failure.as_ref();
+    let failure_reason = failure.map(|failure| failure_name(failure.reason));
+    let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
+    let retry_at = failure.and_then(|failure| failure.retry_at);
+    let usage = UsageColumns::of(late.usage.as_ref())?;
+    sqlx::query!(
+        "INSERT INTO run_late_outcomes (run, stop_reason, answer, error, failure_reason,
+            failure_certainty, retry_at, usage_context_used, usage_context_size,
+            usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
+            usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
+            usage_cached_write_tokens)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        run_key,
+        stop_reason,
+        late.answer,
+        late.error,
+        failure_reason,
+        failure_certainty,
+        retry_at,
+        usage.context_used,
+        usage.context_size,
+        usage.cost_currency,
+        usage.cost_amount,
+        usage.total_tokens,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.thought_tokens,
+        usage.cached_read_tokens,
+        usage.cached_write_tokens,
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -966,17 +1062,20 @@ pub(super) async fn cancel(
     match scope {
         StopScope::Turn | StopScope::All => {
             let thread_key = thread.stored();
-            let pending_prompt: Option<String> = sqlx::query_scalar!(
-                "SELECT prompt FROM runs
+            let pending = sqlx::query!(
+                "SELECT id, prompt_text FROM runs
                  WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'",
                 thread_key,
             )
             .fetch_optional(&mut *db)
             .await?;
-            let returned_prompt = pending_prompt
-                .as_deref()
-                .map(super::from_json::<Prompt>)
-                .transpose()?;
+            let returned_prompt = match pending {
+                Some(row) => {
+                    let run = RunId::from_stored(&row.id)?;
+                    Some(prompts::run_prompt(db, run, row.prompt_text).await?)
+                }
+                None => None,
+            };
             sqlx::query!(
                 "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
                  WHERE thread = ?1 AND status = 'queued'",

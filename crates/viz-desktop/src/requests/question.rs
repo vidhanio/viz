@@ -4,7 +4,7 @@ use rune::{El, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, IconButtonVariant, Markdown};
 use viz_client::protocol::{
     FieldKind, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
-    RequestBodyView, ThreadId, question_fields,
+    RequestBodyView, ThreadId,
 };
 
 use super::{Digits, choice_button, on_digit};
@@ -31,8 +31,8 @@ pub fn sync(app: &mut Desktop) {
     app.widgets.request_step = current;
     let value = current.and_then(|(id, step)| {
         let request = question(&app.model)?;
-        let RequestBody::Question { schema, .. } = request.body.inline()?;
-        let name = question_fields(schema).get(step)?.name;
+        let RequestBody::Question { fields, .. } = request.body.inline()?;
+        let name = fields.get(step)?.name.as_str();
         let form = app.model.requests.forms.get(&id)?;
         if let Some(raw) = form.raw_inputs.get(name) {
             return Some(raw.clone());
@@ -51,9 +51,9 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
     if kind == FieldKind::Choices {
         let mut values = question(&app.model)
             .and_then(|request| {
-                let RequestBody::Question { schema, .. } = request.body.inline()?;
+                let RequestBody::Question { fields, .. } = request.body.inline()?;
                 let form = app.model.requests.forms.get(&id)?;
-                let name = question_fields(schema).get(form.step)?.name;
+                let name = fields.get(form.step)?.name.as_str();
                 match form.fields.get(name)? {
                     FormValue::Choices(values) => Some(values.clone()),
                     FormValue::Boolean(_) | FormValue::Number(_) | FormValue::Text(_) => None,
@@ -84,21 +84,20 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if let Some(request) = question(&app.model)
-        && let Some(RequestBody::Question { schema, .. }) = request.body.inline()
+        && let Some(RequestBody::Question { fields, .. }) = request.body.inline()
     {
         let form = app.model.requests.forms.get(&request.id);
         if !form.is_some_and(|form| form.collapsed)
             && !app.model.requests.sending.contains(&request.id)
         {
             let id = request.id;
-            let fields = question_fields(schema);
             let Some(field) = fields.get(form.map_or(0, |form| form.step)) else {
                 return false;
             };
             let kind = field.kind;
             let chosen = super::digit(event, tx, Digits::Alt)
                 .and_then(|digit| field.options.get(digit - 1))
-                .map(|option| option.value.to_owned());
+                .map(|option| option.value.clone());
             if let Some(value) = chosen {
                 if !tx.key_repeat() {
                     select(app, id, kind, &value, tx);
@@ -140,12 +139,12 @@ fn action(
 fn editor(
     app: &Desktop,
     id: HarnessRequestId,
-    field: &QuestionField<'_>,
+    field: &QuestionField,
     disabled: bool,
     theme: &Theme,
 ) -> El {
     let options = &field.options;
-    let label = field.title;
+    let label = field.title.as_str();
     if field.kind == FieldKind::Unsupported {
         return col()
             .w_full()
@@ -188,31 +187,26 @@ fn editor(
         .requests
         .forms
         .get(&id)
-        .and_then(|form| form.fields.get(field.name));
+        .and_then(|form| form.fields.get(&field.name));
     let kind = field.kind;
-    let keyboard: Vec<_> = options
-        .iter()
-        .map(|option| option.value.to_owned())
-        .collect();
+    let keyboard: Vec<_> = options.iter().map(|option| option.value.clone()).collect();
     col()
         .gap(S4)
         .child(text(label).font(theme.small).color(theme.text))
-        .children(options.iter().copied().enumerate().map(|(index, option)| {
+        .children(options.iter().enumerate().map(|(index, option)| {
             let active = match selected {
-                Some(FormValue::Choices(values)) => {
-                    values.iter().any(|entry| entry == option.value)
-                }
-                Some(FormValue::Text(text)) => text == option.value,
+                Some(FormValue::Choices(values)) => values.contains(&option.value),
+                Some(FormValue::Text(text)) => *text == option.value,
                 Some(FormValue::Boolean(flag)) => option.value == flag.to_string(),
                 _ => false,
             };
-            let value = option.value.to_owned();
+            let value = option.value.clone();
             row()
                 .key(format!("question-choice-{index}"))
                 .center_y()
                 .gap(S8)
                 .child(
-                    choice_button(option.label, index, disabled, Digits::Alt)
+                    choice_button(&option.label, index, disabled, Digits::Alt)
                         .variant(ButtonVariant::Ghost)
                         .control_size(Size::Small.kit())
                         .state(if disabled {
@@ -231,6 +225,7 @@ fn editor(
                 .children(
                     option
                         .description
+                        .as_deref()
                         .map(|hint| text(hint).font(theme.small).color(theme.muted).grow(1.0)),
                 )
         }))
@@ -262,7 +257,7 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
             theme,
         ));
     }
-    let Some(RequestBody::Question { message, schema }) = request.body.inline() else {
+    let Some(RequestBody::Question { message, fields }) = request.body.inline() else {
         return None;
     };
     let id = request.id;
@@ -271,7 +266,6 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
     let collapsed = form.is_some_and(|form| form.collapsed);
     let sending = app.model.requests.sending.contains(&id);
     let disabled = sending || !app.model.connected();
-    let fields = question_fields(schema);
     let header = row()
         .key("question-header")
         .gap(S8)
@@ -319,6 +313,7 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
             .children(
                 field
                     .description
+                    .as_deref()
                     .map(|description| prose(description, theme)),
             )
             .child(editor(app, id, field, disabled, theme));

@@ -17,7 +17,7 @@ pub enum FieldError {
 /// # Errors
 /// Returns a parse error for malformed or incompatible typed input.
 pub fn parse_field_text(
-    field: &QuestionField<'_>,
+    field: &QuestionField,
     text: String,
 ) -> Result<Option<FormValue>, FieldError> {
     if text.trim().is_empty() {
@@ -30,10 +30,7 @@ pub fn parse_field_text(
 /// Checks a field before advancing or submitting.
 /// # Errors
 /// Returns an error for a missing required answer or an invalid value.
-pub fn validate_answer(
-    field: &QuestionField<'_>,
-    value: Option<&FormValue>,
-) -> Result<(), FieldError> {
+pub fn validate_answer(field: &QuestionField, value: Option<&FormValue>) -> Result<(), FieldError> {
     match value {
         None if field.required => Err(FieldError::Required),
         Some(FormValue::Choices(values)) if values.is_empty() && field.required => {

@@ -8,8 +8,8 @@ use serde::Serialize;
 use viz_client::{
     Client, HydrateThreadState as _,
     protocol::{
-        HarnessRequestId, ReadThreadState, RequestAnswer, RequestBody, RequestBodyView,
-        RequestState, RunRequest, ThreadId, question_fields,
+        HarnessRequestId, QuestionField, ReadThreadState, RequestAnswer, RequestBody,
+        RequestBodyView, RequestState, RunRequest, ThreadId,
     },
 };
 
@@ -27,7 +27,7 @@ pub struct Question {
     #[serde(skip)]
     message: String,
     #[serde(skip)]
-    schema: serde_json::Value,
+    fields: Vec<QuestionField>,
 }
 
 impl Question {
@@ -40,12 +40,12 @@ impl Question {
                 viz_client::content::request_body(client, request.thread, request.id).await?
             }
         };
-        let RequestBody::Question { message, schema } = body.clone();
+        let RequestBody::Question { message, fields } = body.clone();
         request.body = RequestBodyView::Inline(body);
         Ok(Self {
             request,
             message,
-            schema,
+            fields,
         })
     }
 
@@ -109,7 +109,7 @@ impl WriteText for Question {
     /// The question, and the fields an answer fills in.
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         writeln!(out, "\nquestion {}: {}", self.id(), self.message)?;
-        for field in question_fields(&self.schema) {
+        for field in &self.fields {
             let required = if field.required { ", required" } else { "" };
             writeln!(
                 out,
@@ -140,7 +140,7 @@ impl AnswerArgs {
         if self.decline {
             return Ok(RequestAnswer::Decline);
         }
-        let fields = question_fields(&question.schema);
+        let fields = &question.fields;
         let mut given = self.fields;
         let text = self.text.join(" ");
         if !text.trim().is_empty() {
@@ -148,7 +148,7 @@ impl AnswerArgs {
                 return Err(AnswerError::NotOneField(fields.len()));
             };
             given.push(Assignment {
-                name: field.name.to_owned(),
+                name: field.name.clone(),
                 value: text,
             });
         }
@@ -162,9 +162,9 @@ impl AnswerArgs {
                 Err(source) => return Err(AnswerError::Field { name, source }),
             };
         }
-        for field in &fields {
-            if field.required && !values.contains_key(field.name) {
-                return Err(AnswerError::Required(field.name.to_owned()));
+        for field in fields {
+            if field.required && !values.contains_key(&field.name) {
+                return Err(AnswerError::Required(field.name.clone()));
             }
         }
         Ok(RequestAnswer::Accept { fields: values })

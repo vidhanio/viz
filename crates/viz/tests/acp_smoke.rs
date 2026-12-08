@@ -2680,8 +2680,8 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
                  CREATE TABLE answer_test_child (
                      parent INTEGER REFERENCES answer_test_parent(id) DEFERRABLE INITIALLY DEFERRED
                  );
-                 CREATE TRIGGER fail_answer_commit AFTER UPDATE OF pending ON run_requests
-                 WHEN OLD.pending = 1 AND NEW.pending = 0
+                 CREATE TRIGGER fail_answer_commit AFTER UPDATE OF state_kind ON run_requests
+                 WHEN OLD.state_kind = 'pending' AND NEW.state_kind = 'answered'
                  BEGIN INSERT INTO answer_test_child VALUES (1); END;",
             )
             .execute(&mut db)
@@ -2824,12 +2824,14 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
             serde_json::to_vec(&body)?.len() > limits::MAX_MESSAGE_BYTES,
             "the fixture form fits a control frame and does not test the boundary"
         );
-        let RequestBody::Question { schema, .. } = &body;
+        let RequestBody::Question { fields, .. } = &body;
         ensure!(
-            schema["properties"]["answer"]["description"]
-                .as_str()
+            fields
+                .iter()
+                .find(|field| field.name == "answer")
+                .and_then(|field| field.description.as_deref())
                 .is_some_and(|description| description.len() > 1_000_000),
-            "the content-plane read lost the original schema"
+            "the content-plane read lost the original fields"
         );
 
         let mut hydrated = state.clone();

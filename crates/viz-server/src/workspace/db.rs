@@ -542,8 +542,8 @@ mod schema_tests {
             .expect("apply the schema");
         sqlx::query(
             "INSERT INTO threads \
-             (id, title, user_title, harness, cwd, updated_at, session) \
-             VALUES (?, 'schema test', 0, 'echo', '/tmp', 0, '{}')",
+             (id, title, user_title, harness, cwd, updated_at) \
+             VALUES (?, 'schema test', 0, 'echo', '/tmp', 0)",
         )
         .bind([1_u8; 16].to_vec())
         .execute(&pool)
@@ -561,7 +561,7 @@ mod schema_tests {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO runs \
-             (id, thread, kind, status, prompt, end_entry, error) \
+             (id, thread, kind, status, prompt_text, end_entry, error) \
              VALUES (?, ?, 'prompt', ?, 'schema test', ?, ?)",
         )
         .bind([id; 16].to_vec())
@@ -603,16 +603,17 @@ mod schema_tests {
             .expect("insert a run");
         sqlx::query(
             "INSERT INTO threads \
-             (id, title, user_title, harness, cwd, updated_at, session) \
-             VALUES (?, 'other', 0, 'echo', '/tmp', 0, '{}')",
+             (id, title, user_title, harness, cwd, updated_at) \
+             VALUES (?, 'other', 0, 'echo', '/tmp', 0)",
         )
         .bind([8_u8; 16].to_vec())
         .execute(&pool)
         .await
         .expect("insert another thread");
         let error = sqlx::query(
-            "INSERT INTO run_requests (id, thread, run, created_at, body, state, pending) \
-             VALUES (?, ?, ?, 0, '{}', 'pending', 1)",
+            "INSERT INTO run_requests \
+             (id, thread, run, created_at, body_kind, body_message, state_kind) \
+             VALUES (?, ?, ?, 0, 'question', 'schema test', 'pending')",
         )
         .bind([9_u8; 16].to_vec())
         .bind([8_u8; 16].to_vec())

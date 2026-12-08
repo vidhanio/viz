@@ -133,7 +133,6 @@ pub fn question(model: &Model) -> Option<&RunRequest> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use viz_client::protocol::{
         AttachmentCapabilities, RunId, ThreadId, ThreadState, ThreadStatus,
     };
@@ -186,7 +185,7 @@ mod tests {
             2,
             RequestBodyView::Inline(RequestBody::Question {
                 message: "second".into(),
-                schema: json!({"type": "object"}),
+                fields: Vec::new(),
             }),
         );
         model.cache.open_thread_mut(thread).state = Some(state(vec![deferred, inline]));
