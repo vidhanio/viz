@@ -2,15 +2,13 @@
 
 use std::time::Duration;
 
-use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
-    net::UnixListener,
-    task::JoinSet,
-    time,
-};
+use tokio::{net::UnixListener, task::JoinSet, time};
 use viz_rpc::{
-    Client, Endpoint,
-    protocol::{Base64Bytes, PROTOCOL_VERSION, PutBlob},
+    Client, Endpoint, Frames,
+    protocol::{
+        Hello, HostId, PROTOCOL_VERSION, PutBlob, WireBytes, encode,
+        rpc::{ResponseFrame, ServerFrame},
+    },
 };
 
 /// A burst of ordinary calls waits for writer capacity instead of tearing down
@@ -21,19 +19,22 @@ async fn concurrent_calls_wait_for_writer_capacity() -> Result<(), Box<dyn std::
     let path = root.path().join("viz.sock");
     let listener = UnixListener::bind(&path)?;
     let peer = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await?;
-        let mut reader = BufReader::new(&mut socket);
-        let mut hello = String::new();
-        reader.read_line(&mut hello).await?;
-        drop(reader);
-        socket
-            .write_all(
-                format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"protocol\":{PROTOCOL_VERSION},\"version\":\"test\",\"environment\":\"test\",\"host\":\"test\"}}}}\n"
-                )
-                .as_bytes(),
-            )
-            .await?;
+        let (socket, _) = listener.accept().await?;
+        let mut frames = Frames::new(socket);
+        let _hello = frames.next().await?;
+        let reply = ServerFrame::<()>::Response(ResponseFrame {
+            id: 0,
+            result: Ok(WireBytes(
+                encode(&Hello {
+                    protocol: PROTOCOL_VERSION,
+                    version: "test".into(),
+                    environment: "test".into(),
+                    host: HostId::try_from("test".to_owned()).expect("valid host id"),
+                })
+                .expect("encode hello"),
+            )),
+        });
+        frames.write(&encode(&reply).expect("encode reply")).await?;
         // Keep the connection open without reading, so the write side fills.
         std::future::pending::<()>().await;
         Ok::<(), std::io::Error>(())
@@ -48,7 +49,7 @@ async fn concurrent_calls_wait_for_writer_capacity() -> Result<(), Box<dyn std::
                 .request(&PutBlob {
                     name: "stalled".into(),
                     mime: "application/octet-stream".into(),
-                    data: Base64Bytes(vec![0; 512 * 1024]),
+                    data: WireBytes(vec![0; 512 * 1024]),
                 })
                 .await
         });

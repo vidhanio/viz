@@ -22,7 +22,7 @@ pub struct TranscriptEntry {
 
 /// The content of an [`TranscriptEntry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type", content = "data")]
+#[serde(rename_all = "snake_case")]
 pub enum Body {
     /// Agent prose.
     Text(Segment),
@@ -46,10 +46,8 @@ pub struct Compaction {
     pub summary: String,
     pub error: Option<String>,
     /// Context tokens used before compaction, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_before: Option<u64>,
     /// Context tokens used after compaction, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_after: Option<u64>,
     /// Unix milliseconds of the first and last report.
     pub started_at: i64,
@@ -96,7 +94,6 @@ pub struct Media {
     pub block: ContentBlock,
     /// Content-addressed blob reference when inline binary bytes were extracted
     /// to disk at ingestion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<MediaBlob>,
     pub source: TextKind,
     /// Unix milliseconds when the block was observed.
@@ -122,7 +119,7 @@ pub struct Plan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type")]
+#[serde(rename_all = "snake_case")]
 pub enum PlanContent {
     Items { entries: Vec<PlanEntry> },
     Markdown { text: String, path: Option<String> },
@@ -142,7 +139,7 @@ pub struct LiveTurn {
 pub struct ContentBlock {
     pub kind: ContentKind,
     /// The original block with its ACP field names.
-    pub payload: serde_json::Value,
+    pub payload: crate::JsonValue,
 }
 
 /// The content types clients can use to render a block.
@@ -168,7 +165,6 @@ pub struct LiveTextAppend {
     pub text: String,
     /// Updated Unix millisecond timestamp of the last observed chunk, if
     /// present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
 }
 
@@ -181,7 +177,6 @@ pub struct LiveTextAppend {
 pub struct LiveDelta {
     pub turn: Option<String>,
     pub upsert: Vec<TranscriptEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub append: Vec<LiveTextAppend>,
     pub remove: Vec<String>,
 }

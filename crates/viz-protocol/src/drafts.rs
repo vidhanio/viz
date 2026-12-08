@@ -12,7 +12,6 @@ use crate::{DraftId, OptionValue, Placement, Prompt, ThreadId};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     pub id: DraftId,
-    #[serde(flatten)]
     pub target: DraftTarget,
     pub prompt: Prompt,
     /// Unix milliseconds of the last edit.
@@ -21,7 +20,7 @@ pub struct Draft {
 
 /// What a draft will be sent to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "for", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum DraftTarget {
     /// An existing thread; it has at most one draft.
     Thread { thread: ThreadId },
@@ -32,12 +31,9 @@ pub enum DraftTarget {
 /// How a draft's new thread launches.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftLaunch {
-    #[serde(flatten)]
     pub placement: Placement,
     /// A new worktree bases on the remote-tracking ref.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_base: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, OptionValue>,
 }
 
@@ -65,7 +61,6 @@ pub struct DeleteDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSummary {
     pub id: DraftId,
-    #[serde(flatten)]
     pub target: DraftTarget,
     /// [`Prompt::preview`] of the draft's prompt.
     pub preview: String,
@@ -94,7 +89,7 @@ pub struct DraftBody {
 
 /// What a [`SaveDraft`] or [`DeleteDraft`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum DraftWritten {
     /// The draft is saved at `revision`.
     Saved { revision: u64 },

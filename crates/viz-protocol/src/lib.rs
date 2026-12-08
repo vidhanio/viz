@@ -10,6 +10,7 @@
 mod catalog;
 mod connections;
 mod drafts;
+mod encoding;
 mod fold;
 mod folders;
 mod form;
@@ -40,6 +41,9 @@ pub use drafts::{
     DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSummary, DraftTarget, DraftWritten, ReadDraft,
     SaveDraft,
 };
+pub use encoding::{
+    Encoded, Json, JsonNumber, JsonObject, JsonValue, WireBytes, decode, encode, encoded_len,
+};
 pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField};
@@ -65,8 +69,8 @@ pub use interactions::{
 pub use lifecycle::{Lifecycle, Standing, ThreadUpdated, TriageAction, TriageThread, Triaged};
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
-    Base64Bytes, BlobContent, BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread,
-    Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot, FileSearchKind,
+    BlobContent, BlobInfo, BranchList, ConfigureThread, CreateProject, DeleteThread, Empty,
+    EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot, FileSearchKind,
     FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult, LineWindow,
     ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread, Moved,
     OptionChange, Patch, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadEntry, ReadFile,
@@ -96,7 +100,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -130,7 +134,7 @@ impl MethodScope {
 /// capability scope, and its result type. Sealed: the protocol defines every
 /// method.
 pub trait Method: Serialize + DeserializeOwned + Send + Sync + private::Sealed {
-    /// The JSON-RPC method name.
+    /// The method name on the wire.
     const NAME: &'static str;
     /// Caller scopes allowed to invoke this method.
     const SCOPE: MethodScope;
@@ -242,17 +246,17 @@ macro_rules! with_methods {
 
 with_methods!(methods);
 
-/// The first line a client sends: the connection's handshake.
+/// The first request a client sends: the connection's handshake. `protocol`
+/// stays its first field in every version, so a server reads it before the
+/// rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloRequest {
     /// The protocol version the client speaks.
     pub protocol: u32,
     /// The environment to reach: this server when absent or equal to it, or a
     /// configured peer the server proxies to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
     /// The calling environment when the caller is another viz server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<PeerHello>,
 }
 
@@ -263,13 +267,12 @@ pub struct PeerHello {
     pub source: String,
     /// Whether the peer delegates (peer scope) rather than proxying its user
     /// (operator scope).
-    #[serde(default)]
     pub delegation: bool,
 }
 
 /// Data on the error that refuses a [`HelloRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum HelloError {
     /// The server speaks another protocol version.
     Protocol {
@@ -290,7 +293,19 @@ pub enum HelloError {
     },
 }
 
+/// The protocol version leading an encoded [`HelloRequest`] or [`Hello`],
+/// whichever version encoded the rest.
+///
+/// # Errors
+///
+/// Returns an error when `encoded` does not start with a version.
+pub fn leading_protocol(encoded: &[u8]) -> Result<u32, postcard::Error> {
+    postcard::take_from_bytes(encoded).map(|(protocol, _rest)| protocol)
+}
+
 /// The serving environment, as the handshake's success reply describes it.
+/// `protocol` stays its first field in every version, so a client reads it
+/// before the rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// Protocol version spoken by the server.

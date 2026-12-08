@@ -9,19 +9,28 @@ use serde_json::{Value, json};
 use viz_protocol::{
     AnswerRequest, AnsweredBy, BlobDigest, CancelDelivery, DeliveryCancelled, Draft, DraftId,
     DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind, FieldOption, FormValue,
-    HarnessRequestId, HostId, IdempotencyKey, Launched, Placement, ProjectId, Prompt,
+    HarnessRequestId, HostId, IdempotencyKey, Json, Launched, Patch, Placement, ProjectId, Prompt,
     PromptAttachment, QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestState,
-    RunId, RunState, RunStatus, SaveDraft, StopScope, StopThread, ThreadId, VizUri, Withdrawal,
-    WorktreeTarget,
+    RunId, RunState, RunStatus, SaveDraft, StopScope, StopThread, ThreadId, VizUri, WireBytes,
+    Withdrawal, WorktreeTarget, decode, encode,
 };
 
 fn assert_round_trip<T>(value: &T) -> Value
 where
     T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
 {
-    let encoded = serde_json::to_value(value).expect("serialize wire value");
-    let decoded: T = serde_json::from_value(encoded.clone()).expect("deserialize wire value");
-    assert_eq!(&decoded, value, "round-trip mismatch for {encoded}");
+    let postcard_bytes = encode(value).expect("encode postcard wire value");
+    let postcard_decoded: T = decode(&postcard_bytes).expect("decode postcard wire value");
+    assert_eq!(
+        &postcard_decoded,
+        value,
+        "postcard round-trip mismatch ({} bytes)",
+        postcard_bytes.len()
+    );
+
+    let encoded = serde_json::to_value(value).expect("serialize json wire value");
+    let decoded: T = serde_json::from_value(encoded.clone()).expect("deserialize json wire value");
+    assert_eq!(&decoded, value, "json round-trip mismatch for {encoded}");
     encoded
 }
 
@@ -178,7 +187,7 @@ fn arb_form_value() -> impl Strategy<Value = FormValue> {
     prop_oneof![
         any::<bool>().prop_map(FormValue::Boolean),
         (-10_000_i64..10_000_i64)
-            .prop_map(|number| FormValue::Number(serde_json::Number::from(number))),
+            .prop_map(|number| FormValue::Number(Json(serde_json::Number::from(number)))),
         "[a-zA-Z0-9 _-]{0,32}".prop_map(FormValue::Text),
         prop::collection::vec("[a-zA-Z0-9_-]{1,12}", 0..4).prop_map(FormValue::Choices),
     ]
@@ -392,15 +401,32 @@ proptest! {
     }
 }
 
-/// Independent expected `snake_case` JSON shapes for runs and deliveries so
-/// serializer and deserializer cannot silently agree on the wrong wire format.
+/// Independent expected `snake_case` JSON shapes (externally tagged, matching
+/// postcard's serde conventions) and compact postcard binary properties.
 #[test]
 fn independent_expected_run_and_delivery_wire_shapes() {
     let thread = ThreadId::from_u128(1);
     let run = RunId::from_u128(2);
     let key = IdempotencyKey::try_from("req-key-1".to_owned()).expect("valid key");
 
-    let expected_state = json!({ "status": "cancelled" });
+    // Prefixed UUIDs are 16 raw bytes in postcard.
+    assert_eq!(encode(&thread).expect("encode id").len(), 16);
+    assert_eq!(encode(&run).expect("encode id").len(), 16);
+
+    // WireBytes stays raw in postcard and base64 in JSON.
+    let raw = WireBytes(vec![0, 1, 2, 255]);
+    assert_eq!(encode(&raw).expect("encode bytes"), vec![4, 0, 1, 2, 255]);
+    assert_eq!(
+        serde_json::to_value(&raw).expect("json bytes"),
+        json!("AAEC/w==")
+    );
+
+    // Patch is a regular 3-variant enum.
+    for patch in [Patch::Keep, Patch::Clear, Patch::Set("hello".to_owned())] {
+        assert_round_trip(&patch);
+    }
+
+    let expected_state = json!("cancelled");
     assert_eq!(
         serde_json::to_value(RunState::Cancelled).expect("encode"),
         expected_state
@@ -410,16 +436,17 @@ fn independent_expected_run_and_delivery_wire_shapes() {
         RunState::Cancelled
     );
 
-    let expected_fenced = json!({ "outcome": "fenced" });
+    let expected_fenced = json!("fenced");
     assert_eq!(
         serde_json::to_value(DeliveryCancelled::Fenced).expect("encode"),
         expected_fenced
     );
     let expected_accepted = json!({
-        "outcome": "accepted",
-        "launched": {
-            "thread": thread.to_string(),
-            "run": run.to_string(),
+        "accepted": {
+            "launched": {
+                "thread": thread.to_string(),
+                "run": run.to_string(),
+            }
         }
     });
     assert_eq!(
@@ -446,8 +473,9 @@ fn independent_expected_run_and_delivery_wire_shapes() {
 #[test]
 fn independent_expected_request_wire_shapes() {
     let expected_deferred = json!({
-        "state": "deferred",
-        "message_preview": "Big form",
+        "deferred": {
+            "message_preview": "Big form",
+        }
     });
     assert_eq!(
         serde_json::to_value(RequestBodyView::Deferred {
@@ -458,17 +486,19 @@ fn independent_expected_request_wire_shapes() {
     );
 
     let expected_inline = json!({
-        "state": "inline",
-        "type": "question",
-        "message": "Pick one",
-        "fields": [{
-            "name": "color",
-            "title": "Color",
-            "description": null,
-            "required": true,
-            "kind": "choices",
-            "options": [{ "value": "red", "label": "Red", "description": null }],
-        }],
+        "inline": {
+            "question": {
+                "message": "Pick one",
+                "fields": [{
+                    "name": "color",
+                    "title": "Color",
+                    "description": null,
+                    "required": true,
+                    "kind": "choices",
+                    "options": [{ "value": "red", "label": "Red", "description": null }],
+                }],
+            }
+        }
     });
     assert_eq!(
         serde_json::to_value(RequestBodyView::Inline(RequestBody::Question {
@@ -497,7 +527,7 @@ fn independent_expected_draft_wire_shapes() {
     let thread = ThreadId::from_u128(1);
     let draft_id = DraftId::for_thread(thread);
 
-    let expected_conflict = json!({ "outcome": "conflict", "revision": 7 });
+    let expected_conflict = json!({ "conflict": { "revision": 7 } });
     assert_eq!(
         serde_json::to_value(DraftWritten::Conflict { revision: Some(7) }).expect("encode"),
         expected_conflict
@@ -506,8 +536,11 @@ fn independent_expected_draft_wire_shapes() {
     let expected_save = json!({
         "draft": {
             "id": draft_id.to_string(),
-            "for": "thread",
-            "thread": thread.to_string(),
+            "target": {
+                "thread": {
+                    "thread": thread.to_string(),
+                }
+            },
             "prompt": { "text": "draft text", "refs": [] },
             "updated_at": 100,
         },
@@ -527,6 +560,6 @@ fn independent_expected_draft_wire_shapes() {
         expected_save
     );
 
-    serde_json::from_value::<DraftWritten>(json!({ "outcome": "unknown" }))
+    serde_json::from_value::<DraftWritten>(json!("unknown"))
         .expect_err("unknown draft outcome rejected");
 }

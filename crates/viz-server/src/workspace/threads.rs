@@ -1872,11 +1872,11 @@ pub(in crate::workspace) fn request_page(
     budget: usize,
 ) -> (Vec<RunRequest>, Option<HarnessRequestId>) {
     let mut page: Vec<RunRequest> = Vec::new();
-    let mut used = 0;
+    let mut used: usize = 0;
     for request in requests {
         let request = self::request(request);
-        let bytes = serialized_len(&request) + 1;
-        if page.len() >= limit || (!page.is_empty() && used + bytes > budget) {
+        let bytes = serialized_len(&request).saturating_add(1);
+        if page.len() >= limit || (!page.is_empty() && used.saturating_add(bytes) > budget) {
             let next = page.last().map(|request| request.id);
             return (page, next);
         }
@@ -1955,8 +1955,8 @@ mod tests {
         assert!(serialized_len(&full) > REQUEST_BYTES);
         assert!(fields[0].description.is_some());
         let deferred = serde_json::to_value(&state.requests[0].body).expect("serialize body");
-        assert_eq!(deferred["state"], "deferred");
-        assert!(deferred.get("fields").is_none());
+        assert!(deferred.get("deferred").is_some(), "got {deferred}");
+        assert!(deferred["deferred"].get("fields").is_none());
         assert_eq!(original, full);
     }
 

@@ -161,7 +161,8 @@ impl UsageColumns {
             (Some(currency), Some(amount)) => Some(UsageCost {
                 currency,
                 amount: serde_json::Number::from_f64(amount)
-                    .ok_or_else(|| Error::corrupt("a usage cost is not a finite number"))?,
+                    .ok_or_else(|| Error::corrupt("a usage cost is not a finite number"))?
+                    .into(),
             }),
             _ => return Err(Error::corrupt("a usage cost lacks its currency or amount")),
         };

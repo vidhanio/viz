@@ -470,7 +470,7 @@ impl From<&wire::ContentBlock> for ContentBlock {
     fn from(block: &wire::ContentBlock) -> Self {
         Self {
             kind: block.kind.into(),
-            payload: block.payload.clone(),
+            payload: block.payload.0.clone(),
         }
     }
 }
@@ -479,7 +479,7 @@ impl From<ContentBlock> for wire::ContentBlock {
     fn from(block: ContentBlock) -> Self {
         Self {
             kind: block.kind.into(),
-            payload: block.payload,
+            payload: block.payload.into(),
         }
     }
 }
@@ -518,15 +518,15 @@ impl From<&wire::ToolCall> for ToolCall {
             locations: call.locations.iter().map(FileTarget::from).collect(),
             arguments: call.arguments.clone(),
             display_output: call.display_output.clone(),
-            raw_input: call.raw_input.clone(),
-            raw_output: call.raw_output.clone(),
+            raw_input: call.raw_input.as_deref().cloned(),
+            raw_output: call.raw_output.as_deref().cloned(),
             content: call.content.iter().map(ToolContent::from).collect(),
             terminals: call.terminals.iter().map(Terminal::from).collect(),
             started_at: call.started_at,
             ended_at: call.ended_at,
             exit: call.exit.as_ref().map(Exit::from),
             review: call.review.as_ref().map(Review::from),
-            meta: call.meta.clone(),
+            meta: call.meta.as_deref().cloned(),
         }
     }
 }
@@ -547,8 +547,8 @@ impl From<ToolCall> for wire::ToolCall {
                 .collect(),
             arguments: call.arguments,
             display_output: call.display_output,
-            raw_input: call.raw_input,
-            raw_output: call.raw_output,
+            raw_input: call.raw_input.map(wire::Json),
+            raw_output: call.raw_output.map(wire::Json),
             content: call
                 .content
                 .into_iter()
@@ -563,7 +563,7 @@ impl From<ToolCall> for wire::ToolCall {
             ended_at: call.ended_at,
             exit: call.exit.map(wire::Exit::from),
             review: call.review.map(wire::Review::from),
-            meta: call.meta,
+            meta: call.meta.map(wire::Json),
         }
     }
 }
@@ -1151,7 +1151,7 @@ impl From<&wire::TurnUsage> for TurnUsage {
             }),
             cost: usage.cost.as_ref().map(|cost| UsageCost {
                 currency: cost.currency.clone(),
-                amount: cost.amount.clone(),
+                amount: cost.amount.0.clone(),
             }),
             tokens: usage.tokens.as_ref().map(|tokens| TurnTokens {
                 total: tokens.total_tokens,
@@ -1174,7 +1174,7 @@ impl From<TurnUsage> for wire::TurnUsage {
             }),
             cost: usage.cost.map(|cost| wire::UsageCost {
                 currency: cost.currency,
-                amount: cost.amount,
+                amount: cost.amount.into(),
             }),
             tokens: usage.tokens.map(|tokens| wire::TurnTokens {
                 total_tokens: tokens.total,
@@ -1214,6 +1214,103 @@ impl From<TaskOutcome> for wire::TaskOutcome {
             environment: outcome.environment,
             thread: outcome.thread.map(wire::ThreadId::from_uuid),
             status: outcome.status.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Number, json};
+    use viz_protocol as wire;
+
+    use super::*;
+
+    fn sample_tool() -> wire::ToolCall {
+        let mut meta = Map::new();
+        meta.insert("k".to_owned(), json!(["a", 1, true]));
+        let mut tool = wire::ToolCall::new("tool-1".to_owned());
+        tool.title = "Run checks".to_owned();
+        tool.name = Some("bash".to_owned());
+        tool.status = wire::ToolCallStatus::Completed;
+        tool.raw_input = Some(wire::Json(json!({"cmd": "cargo test"})));
+        tool.raw_output = Some(wire::Json(json!({"ok": true})));
+        tool.meta = Some(wire::Json(meta));
+        tool.content = vec![wire::ToolContent::Block(Box::new(wire::ContentBlock {
+            kind: wire::ContentKind::Text,
+            payload: wire::Json(json!({"type": "text", "text": "done"})),
+        }))];
+        tool
+    }
+
+    fn sample_run_end() -> wire::RunEnd {
+        wire::RunEnd {
+            stop_reason: Some(wire::StopReason::EndTurn),
+            answer: Some("ok".to_owned()),
+            error: None,
+            usage: Some(wire::TurnUsage {
+                context: Some(wire::ContextUsage {
+                    used: 120,
+                    size: 1000,
+                }),
+                cost: Some(wire::UsageCost {
+                    currency: "USD".to_owned(),
+                    amount: wire::Json(Number::from(3)),
+                }),
+                tokens: Some(wire::TurnTokens {
+                    total_tokens: 15,
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    thought_tokens: None,
+                    cached_read_tokens: None,
+                    cached_write_tokens: None,
+                }),
+            }),
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn entry_data_round_trips_through_stored_json_and_postcard() {
+        let mut prompt = wire::Prompt::new("hi");
+        prompt.append_reference(
+            "a.rs",
+            wire::PromptRef::File {
+                path: "a.rs".to_owned(),
+                directory: false,
+            },
+        );
+
+        let samples = [
+            wire::EntryData::Prompt { prompt },
+            wire::EntryData::Transcript(wire::TranscriptEntry {
+                key: "k1".to_owned(),
+                order: 3,
+                body: wire::Body::Tool(Box::new(sample_tool())),
+            }),
+            wire::EntryData::Run(sample_run_end()),
+            wire::EntryData::Continued,
+            wire::EntryData::Resumed,
+            wire::EntryData::TaskResult {
+                thread: wire::ThreadId::from_u128(9),
+                text: "done".to_owned(),
+                outcome: Some(wire::TaskOutcome {
+                    title: "child".to_owned(),
+                    environment: "local".to_owned(),
+                    thread: Some(wire::ThreadId::from_u128(9)),
+                    status: wire::RunStatus::Completed,
+                }),
+            },
+        ];
+
+        for sample in samples {
+            let stored = encode(&sample).expect("encode stored entry");
+            let from_sql = decode(stored.as_bytes()).expect("decode stored entry");
+            assert_eq!(from_sql, sample);
+
+            let wire_bytes = wire::encode(&from_sql).expect("encode postcard entry");
+            let from_wire: wire::EntryData =
+                wire::decode(&wire_bytes).expect("decode postcard entry");
+            assert_eq!(from_wire, sample);
         }
     }
 }

@@ -32,7 +32,6 @@ ignore = "0.4"
 infer = "0.22"
 insta = { version = "1", features = ["json"] }
 jiff = "1"
-jsonrpsee-types = "0.26"
 libc = "0.2"
 listenfd = "1"
 lucide-static-svg = "1.88"
@@ -40,6 +39,7 @@ mime_guess = "2"
 notify = "9"
 nucleo-matcher = "0.3"
 percent-encoding = "2"
+postcard = { version = "1", features = ["use-std"] }
 process-wrap = { version = "11", default-features = false, features = [
   "tokio1",
   "kill-on-drop",

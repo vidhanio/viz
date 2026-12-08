@@ -661,6 +661,7 @@ fn setup_failure(error: &Error) -> SetupFailure {
         | Error::Directory { .. }
         | Error::NotADirectory(_)
         | Error::Params(_)
+        | Error::Encode(_)
         | Error::Key(_)
         | Error::Git(_) => SetupFailureReason::Unknown,
     };

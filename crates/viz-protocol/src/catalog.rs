@@ -41,7 +41,7 @@ pub struct ThreadWorktree {
 
 /// Where in a project's Git repository a thread runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum WorktreeTarget {
     /// The project's own checkout.
     Local,
@@ -49,10 +49,8 @@ pub enum WorktreeTarget {
     New {
         /// Branch, remote-tracking branch or commit to start from; defaults
         /// to the project's base branch, else the source checkout's HEAD.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
         /// New branch name; defaults to `viz/` and a slug of the thread title.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
     },
     /// An existing linked worktree of the project's repository.

@@ -1404,7 +1404,7 @@ async fn fetch_entry(
     thread: ThreadId,
     entry: EntryId,
 ) -> Result<HydratedEntry, String> {
-    let (rev, bytes) = viz_client::content::entry_revisioned(
+    let (rev, data) = viz_client::content::entry_revisioned(
         content,
         thread,
         entry,
@@ -1412,16 +1412,10 @@ async fn fetch_entry(
     )
     .await
     .map_err(|error| viz_client::report(&error))?;
-    tokio::task::spawn_blocking(move || {
-        serde_json::from_slice::<EntryData>(&bytes)
-            .map(|data| HydratedEntry {
-                rev,
-                data: Box::new(data),
-            })
-            .map_err(|error| viz_client::report(&error))
+    Ok(HydratedEntry {
+        rev,
+        data: Box::new(data),
     })
-    .await
-    .map_err(|error| viz_client::report(&error))?
 }
 
 #[cfg(test)]

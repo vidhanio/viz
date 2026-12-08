@@ -23,7 +23,7 @@ pub struct RunRequest {
 
 /// A request body as delivered on the control plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum RequestBodyView {
     /// The complete body, safe to show and answer.
     Inline(RequestBody),
@@ -46,7 +46,7 @@ impl RequestBodyView {
 
 /// What the harness asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum RequestBody {
     /// Fill in a form, or decline to.
     Question {
@@ -58,7 +58,7 @@ pub enum RequestBody {
 
 /// A reply to a pending request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum RequestAnswer {
     /// Answer a question with values for its fields.
     Accept { fields: BTreeMap<String, FormValue> },
@@ -68,17 +68,17 @@ pub enum RequestAnswer {
 
 /// A form field's value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(rename_all = "snake_case")]
 pub enum FormValue {
     Boolean(bool),
-    Number(serde_json::Number),
+    Number(crate::JsonNumber),
     Text(String),
     Choices(Vec<String>),
 }
 
 /// Who answered a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "thread", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum AnsweredBy {
     /// A person, through a client.
     User,
@@ -87,7 +87,7 @@ pub enum AnsweredBy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum RequestState {
     Pending,
     Answered {
@@ -138,6 +138,5 @@ pub struct AnswerRequest {
     pub answer: RequestAnswer,
     /// The delegating thread answering for its child, when the answer comes
     /// from another environment's agent. A client answers as the user.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<ThreadId>,
 }

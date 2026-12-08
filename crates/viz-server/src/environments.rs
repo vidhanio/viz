@@ -15,7 +15,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{Base64Bytes, Method, PutBlob};
+use viz_protocol::{Method, PutBlob, WireBytes};
 use viz_rpc::{Client, Endpoint, PeerIdentity};
 
 use crate::{
@@ -253,7 +253,7 @@ impl Peers {
                 client.request(&PutBlob {
                     name: reference.name.clone(),
                     mime: reference.mime.clone(),
-                    data: Base64Bytes(bytes),
+                    data: WireBytes(bytes),
                 }),
             )
             .await

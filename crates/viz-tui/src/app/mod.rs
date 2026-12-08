@@ -1050,9 +1050,7 @@ impl App {
         self.fetch("fetch the full entry", move |client| async move {
             let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
             let data = match content::entry_revisioned(&client, thread, entry, limit).await {
-                Ok((rev, bytes)) => serde_json::from_slice::<EntryData>(&bytes)
-                    .map(|data| (rev, Box::new(data)))
-                    .map_err(|error| viz_client::report(&error)),
+                Ok((rev, data)) => Ok((rev, Box::new(data))),
                 Err(error) => Err(viz_client::report(&error)),
             };
             Ok(Update::Hydrated {

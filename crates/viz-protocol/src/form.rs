@@ -62,8 +62,7 @@ impl QuestionField {
             FieldKind::Integer => text
                 .trim()
                 .parse::<i64>()
-                .map(serde_json::Number::from)
-                .map(FormValue::Number)
+                .map(|number| FormValue::Number(serde_json::Number::from(number).into()))
                 .map_err(|_| FormParseError::InvalidInteger),
             #[expect(
                 clippy::map_err_ignore,
@@ -72,7 +71,7 @@ impl QuestionField {
             FieldKind::Number => text
                 .trim()
                 .parse::<serde_json::Number>()
-                .map(FormValue::Number)
+                .map(|number| FormValue::Number(number.into()))
                 .map_err(|_| FormParseError::InvalidNumber),
             FieldKind::Text if self.options.is_empty() => Ok(FormValue::Text(text)),
             FieldKind::Boolean | FieldKind::Choices | FieldKind::Text | FieldKind::Unsupported => {

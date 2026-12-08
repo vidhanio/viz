@@ -1,7 +1,7 @@
 //! Server failures before they are mapped onto a transport response.
 //!
 //! Callers branch on [`Error::kind`] or on a variant; only `crate::wire` knows
-//! JSON-RPC codes.
+//! RPC error codes.
 
 use viz_protocol::{RunId, ThreadId};
 
@@ -99,7 +99,9 @@ pub(crate) enum Error {
     #[error("not a directory: {0}")]
     NotADirectory(std::path::PathBuf),
     #[error("invalid parameters")]
-    Params(#[source] serde_json::Error),
+    Params(#[source] postcard::Error),
+    #[error("encoding a reply")]
+    Encode(#[source] postcard::Error),
     #[error(transparent)]
     Key(#[from] viz_protocol::InvalidKey),
     #[error(transparent)]
@@ -109,15 +111,9 @@ pub(crate) enum Error {
     Harness(#[from] viz_acp::Error),
 }
 
-/// Failures of the JSON-RPC exchange itself.
+/// Failures of the RPC exchange itself.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RequestError {
-    #[error("malformed JSON")]
-    Malformed(#[source] serde_json::Error),
-    #[error("not a JSON-RPC 2.0 request")]
-    NotARequest(#[source] serde_json::Error),
-    #[error("expected a JSON-RPC 2.0 request with an ID")]
-    NoId,
     #[error("unknown method {0}")]
     UnknownMethod(String),
     #[error("{0} is not permitted for this session")]
@@ -202,6 +198,7 @@ impl Error {
             | Self::WriterPanicked
             | Self::Corrupt(_)
             | Self::Json(_)
+            | Self::Encode(_)
             | Self::Io(_)
             | Self::Harness(_) => Kind::Internal,
         }

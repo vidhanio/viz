@@ -1,10 +1,18 @@
-//! JSON-RPC envelopes shared by control clients and environment peers.
+//! RPC frames shared by control clients and environment peers.
+//!
+//! Each frame is one postcard value; the transport prefixes it with its length.
+//! A client sends [`RequestFrame`]s, the first of which is the
+//! [`crate::HELLO`] handshake, and the server answers each with a
+//! [`ResponseFrame`] carrying the same id, interleaved with the subscription
+//! [`Notification`]s it pushes. These envelopes and the leading `protocol`
+//! field of the handshake are the only layout every protocol version shares,
+//! so a version mismatch is always detected rather than misread.
 
 use std::fmt;
 
-pub use jsonrpsee_types::{Id, Request as IncomingRequest, TwoPointZero};
-use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{GitFailure, HelloError, Notification, WireBytes, decode, encode};
 
 /// Numeric error code, preserving codes returned by a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,125 +36,78 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// An error returned by a JSON-RPC method.
-#[derive(Debug, Deserialize, Serialize)]
+/// An error returned by a method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: ErrorCode,
     pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    /// Machine-readable detail, for the errors a caller acts on.
+    pub data: Option<RpcErrorData>,
 }
 
-/// A JSON-RPC call with typed parameters.
-#[derive(Debug, Serialize)]
-pub struct Request<'a, P> {
-    jsonrpc: TwoPointZero,
-    id: Id<'a>,
-    method: &'static str,
-    params: &'a P,
+/// Machine-readable detail on an [`RpcError`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcErrorData {
+    /// Why the server refused the handshake.
+    Hello(HelloError),
+    /// Why a Git operation failed.
+    Git(GitFailure),
 }
 
-impl<'a, P> Request<'a, P> {
-    /// Wraps parameters for a call with the supplied correlation ID.
-    pub const fn new(id: Id<'a>, method: &'static str, params: &'a P) -> Self {
-        Self {
-            jsonrpc: TwoPointZero,
-            id,
-            method,
-            params,
-        }
-    }
+/// One call from a client: `params` is the postcard encoding of the method's
+/// params type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestFrame {
+    /// Correlates the response; unique among the connection's open calls.
+    pub id: u64,
+    /// The [`crate::Method::NAME`] called.
+    pub method: String,
+    pub params: WireBytes,
 }
 
-/// A response with exactly one successful result or error.
-#[derive(Debug, Serialize)]
-pub struct Response<'a, R> {
-    /// Always the JSON-RPC 2.0 marker.
-    pub jsonrpc: TwoPointZero,
-    pub id: Id<'a>,
-    #[serde(flatten)]
-    pub payload: Payload<R>,
-}
-
-/// A successful result can itself be JSON null.
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum Payload<R> {
-    Result { result: R },
-    Error { error: RpcError },
-}
-
-impl<R> Payload<R> {
-    /// Returns the method result or the remote error.
+impl RequestFrame {
+    /// Encodes a call to `method` with `params`.
     ///
     /// # Errors
-    /// Returns the RPC error supplied by the server.
-    pub fn into_result(self) -> Result<R, RpcError> {
-        match self {
-            Self::Result { result } => Ok(result),
-            Self::Error { error } => Err(error),
-        }
-    }
-}
-
-impl<'a, R> Response<'a, R> {
-    /// Wraps the result of a request for transmission.
-    pub fn new(id: Id<'a>, result: Result<R, RpcError>) -> Self {
-        let payload = match result {
-            Ok(result) => Payload::Result { result },
-            Err(error) => Payload::Error { error },
-        };
-        Self {
-            jsonrpc: TwoPointZero,
-            id,
-            payload,
-        }
-    }
-}
-
-impl<'de, R: Deserialize<'de>> Deserialize<'de> for Response<'_, R> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(bound(deserialize = "R: Deserialize<'de>"))]
-        struct Fields<R> {
-            jsonrpc: TwoPointZero,
-            #[serde(deserialize_with = "owned_id")]
-            id: Id<'static>,
-            #[serde(default, deserialize_with = "present")]
-            result: Option<R>,
-            #[serde(default, deserialize_with = "present")]
-            error: Option<RpcError>,
-        }
-
-        fn owned_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Id<'static>, D::Error> {
-            Id::deserialize(deserializer).map(Id::into_owned)
-        }
-
-        fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-            deserializer: D,
-        ) -> Result<Option<T>, D::Error> {
-            T::deserialize(deserializer).map(Some)
-        }
-
-        let Fields {
-            jsonrpc,
-            id,
-            result,
-            error,
-        } = Fields::deserialize(deserializer)?;
-        let payload = match (result, error) {
-            (Some(result), None) => Payload::Result { result },
-            (None, Some(error)) => Payload::Error { error },
-            _ => {
-                return Err(de::Error::custom(
-                    "response must contain exactly one of result and error",
-                ));
-            }
-        };
+    ///
+    /// Returns an error when `params` cannot be encoded.
+    pub fn new<P: Serialize + ?Sized>(
+        id: u64,
+        method: &str,
+        params: &P,
+    ) -> Result<Self, postcard::Error> {
         Ok(Self {
-            jsonrpc,
             id,
-            payload,
+            method: method.to_owned(),
+            params: WireBytes(encode(params)?),
         })
     }
+
+    /// Decodes the params as `P`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the params are not one `P`.
+    pub fn params<P: DeserializeOwned>(&self) -> Result<P, postcard::Error> {
+        decode(&self.params.0)
+    }
+}
+
+/// One frame from the server. The notification type is a parameter only so
+/// the server can write changes it encoded once per commit
+/// ([`crate::Encoded`]); everyone else reads the default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerFrame<N = Notification> {
+    Response(ResponseFrame),
+    Notification(N),
+}
+
+/// The reply to the [`RequestFrame`] with the same id: the postcard encoding
+/// of the method's wire response, or why it failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseFrame {
+    pub id: u64,
+    pub result: Result<WireBytes, RpcError>,
 }

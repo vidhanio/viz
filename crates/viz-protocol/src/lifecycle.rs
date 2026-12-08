@@ -16,7 +16,7 @@ pub struct Lifecycle {
 
 /// Whether the user is done with a thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Standing {
     #[default]
     Open,
@@ -29,7 +29,7 @@ pub enum Standing {
 
 /// A change to a thread's [`Lifecycle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum TriageAction {
     /// Done with it. Refused while it works.
     Settle,
@@ -49,7 +49,6 @@ pub enum TriageAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageThread {
     pub thread: ThreadId,
-    #[serde(flatten)]
     pub action: TriageAction,
 }
 

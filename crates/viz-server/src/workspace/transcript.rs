@@ -4,7 +4,7 @@
 //! An entry too large for one wire page keeps a shortened projection inline,
 //! for paging, and its full JSON in a blob, for the content channel.
 
-use std::{collections::HashMap, io};
+use std::collections::HashMap;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -951,28 +951,13 @@ const TEXT_CAP: usize = limits::TOOL_TEXT_WIRE_BYTES;
 const DIFF_CONTEXT_LINES: usize = 3;
 const DIFF_TEXT_CAP: usize = TEXT_CAP * 2;
 
-/// Zero-allocation writer counting exact JSON byte length.
-struct CountingWriter(usize);
-
-impl io::Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Computes the exact serialized JSON byte length of `value` without
-/// allocating an intermediate `String` or `Vec<u8>`.
+/// The exact encoded byte length of `value` on the wire, without allocating
+/// its encoding.
 pub(in crate::workspace) fn serialized_len(value: &impl Serialize) -> usize {
-    let mut counter = CountingWriter(0);
-    if let Err(error) = serde_json::to_writer(&mut counter, value) {
-        tracing::debug!(%error, "counting serialized JSON");
-    }
-    counter.0
+    viz_protocol::encoded_len(value).unwrap_or_else(|error| {
+        tracing::debug!(%error, "measuring an encoded value");
+        usize::MAX
+    })
 }
 
 fn fits(value: &impl Serialize, budget: usize) -> bool {
@@ -1118,7 +1103,7 @@ fn minimal_body(body: &Body) -> Body {
         Body::Media(media) => Body::Media(Box::new(Media {
             block: ContentBlock {
                 kind: media.block.kind,
-                payload: Value::Object(serde_json::Map::new()),
+                payload: Value::Object(serde_json::Map::new()).into(),
             },
             blob: media.blob.as_ref().map(|blob| viz_protocol::MediaBlob {
                 id: truncate_owned(&blob.id, 256),
@@ -1190,7 +1175,7 @@ pub(in crate::workspace) fn live_preview(mut live: LiveTurn) -> LiveTurn {
     let mut budget = limits::FIRST_PAGE_WIRE_BYTES;
     let mut kept = 0;
     for entry in live.entries.iter().rev() {
-        let bytes = serialized_len(entry) + 1;
+        let bytes = serialized_len(entry).saturating_add(1);
         if bytes > budget {
             break;
         }
@@ -1328,7 +1313,7 @@ fn tool_preview(tool: &mut ToolCall, budget: usize) -> bool {
     {
         let mut preview = tool.input_text().unwrap_or_default();
         truncate_head(&mut preview, TEXT_CAP);
-        tool.raw_input = Some(Value::String(preview));
+        tool.raw_input = Some(Value::String(preview).into());
         changed = true;
     }
 
@@ -1530,17 +1515,16 @@ fn truncate_tail(text: &mut String, limit: usize) -> bool {
     true
 }
 
-/// Reads one entry's full data as wire JSON, bounded to `limit` bytes.
+/// Reads one entry's full data with its encoded size and revision.
 ///
 /// The entry is decoded from its inline row or, when it spilled, from its
-/// payload blob. The total size is returned so the caller can reject a value
-/// it could not receive whole.
+/// payload blob. The encoded size is returned so the caller can reject a value
+/// it could not send whole.
 pub(in crate::workspace) async fn read_entry(
     workspace: &Workspace,
     thread: ThreadId,
     entry: EntryId,
-    limit: usize,
-) -> Result<(Vec<u8>, u64, u64), Error> {
+) -> Result<(NewEntry, u64, u64), Error> {
     let blobs = workspace.blobs.clone();
     let (stored, file) = workspace
         .db
@@ -1552,10 +1536,8 @@ pub(in crate::workspace) async fn read_entry(
         .await?;
     let rev = stored.rev;
     let data = stored.read(file).await?;
-    let mut bytes = serde_json::to_vec(&data)?;
-    let total = bytes.len() as u64;
-    bytes.truncate(limit);
-    Ok((bytes, total, rev))
+    let total = u64::try_from(serialized_len(&data)).map_err(Error::corrupt)?;
+    Ok((data, total, rev))
 }
 
 #[cfg(test)]
@@ -1586,7 +1568,9 @@ mod tests {
         };
         tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
             kind: ContentKind::Text,
-            payload: serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
+            payload: viz_protocol::Json(
+                serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
+            ),
         }))];
         Entry {
             id: EntryId::new(),
@@ -1630,7 +1614,9 @@ mod tests {
         tool.title = "Read file".to_owned();
         tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
             kind: ContentKind::Text,
-            payload: serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
+            payload: viz_protocol::Json(
+                serde_json::json!({"type": "text", "text": "C".repeat(1024 * 1024)}),
+            ),
         }))];
         let mut entry = Entry {
             id: EntryId::new(),
@@ -1702,11 +1688,11 @@ mod tests {
         tool.status = viz_protocol::ToolCallStatus::Completed;
         tool.content = vec![ToolContent::Block(Box::new(ContentBlock {
             kind: ContentKind::Other,
-            payload: Value::Object(
+            payload: viz_protocol::Json(Value::Object(
                 (0..20_000)
                     .map(|index| (format!("k{index}"), Value::from(0)))
                     .collect(),
-            ),
+            )),
         }))];
         let mut entry = Entry {
             id: EntryId::new(),

@@ -10,14 +10,13 @@ use std::{
 };
 
 use serde::Serialize;
-use serde_json::value::{RawValue, to_raw_value};
 use sqlx::{
     Decode, Sqlite,
     sqlite::{PreupdateHookResult, SqliteOperation},
 };
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use viz_protocol::{
-    DraftId, DraftSummary, EntryId, ThreadChange, ThreadId, ThreadState, ThreadSummary,
+    DraftId, DraftSummary, Encoded, EntryId, ThreadChange, ThreadId, ThreadState, ThreadSummary,
     WorkspaceChange, limits,
 };
 
@@ -39,8 +38,15 @@ pub(crate) enum Payload {
 pub(crate) struct Record {
     pub(crate) seq: u64,
     pub(crate) thread: Option<ThreadId>,
-    pub(crate) change: Box<RawValue>,
+    pub(crate) change: RecordChange,
     pub(crate) binding: BindingChange,
+}
+
+/// A committed change, encoded once for every subscriber's frame.
+#[derive(Debug)]
+pub(crate) enum RecordChange {
+    Directory(Encoded<WorkspaceChange>),
+    Thread(Encoded<ThreadChange>),
 }
 
 #[derive(Debug)]
@@ -53,14 +59,20 @@ pub(crate) enum BindingChange {
 impl Record {
     fn encode(seq: u64, thread: Option<ThreadId>, payload: Payload) -> Result<Self, Error> {
         let (change, binding) = match payload {
-            Payload::Directory(change) => (to_raw_value(&change)?, BindingChange::Unchanged),
+            Payload::Directory(change) => (
+                RecordChange::Directory(Encoded::new(&change).map_err(Error::Encode)?),
+                BindingChange::Unchanged,
+            ),
             Payload::Thread(change) => {
                 let binding = match &change {
                     ThreadChange::State(state) => BindingChange::Directory(state.cwd.clone()),
                     ThreadChange::Reset => BindingChange::Removed,
                     ThreadChange::Upsert(_) | ThreadChange::Live(_) => BindingChange::Unchanged,
                 };
-                (to_raw_value(&change)?, binding)
+                (
+                    RecordChange::Thread(Encoded::new(&change).map_err(Error::Encode)?),
+                    binding,
+                )
             }
         };
         Ok(Self {
@@ -368,9 +380,11 @@ impl Publication {
 }
 
 fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
-    let mut used = 0;
+    let mut used: usize = 0;
     items.retain(|item| {
-        let next = used + transcript::serialized_len(item) + 1;
+        let next = used
+            .saturating_add(transcript::serialized_len(item))
+            .saturating_add(1);
         if next <= budget {
             used = next;
             true

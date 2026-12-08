@@ -6,18 +6,17 @@ pub const KIB: usize = 1024;
 /// One mebibyte in bytes.
 pub const MIB: usize = 1024 * 1024;
 
-/// Maximum bytes in one ordinary JSON-RPC message (`2 MiB`).
+/// Maximum bytes in one ordinary RPC message (`2 MiB`).
 ///
-/// Bulk attachments, previews, and full entries travel as base64 in ordinary
-/// replies, so they use [`MAX_LINE_BYTES`] instead.
+/// Bulk attachments, previews, and full entries travel whole in ordinary
+/// replies, so they use [`MAX_FRAME_BYTES`] instead.
 pub const MAX_MESSAGE_BYTES: usize = 2 * MIB;
 
-/// Maximum bytes in one newline-delimited JSON-RPC line.
+/// Maximum bytes in one length-prefixed frame.
 ///
-/// One `20 MiB` payload encodes to `ceil(20 MiB / 3) * 4` base64 bytes. The
-/// extra 64 KiB bounds envelope fields and JSON escaping without admitting a
-/// second whole payload.
-pub const MAX_LINE_BYTES: usize = (ATTACHMENT_TOTAL_BYTES.div_ceil(3) * 4) + 64 * KIB;
+/// One `20 MiB` payload travels as raw bytes; the extra 64 KiB bounds the
+/// envelope fields around it without admitting a second whole payload.
+pub const MAX_FRAME_BYTES: usize = ATTACHMENT_TOTAL_BYTES + 64 * KIB;
 
 /// Maximum decoded bytes in one content payload (`20 MiB`).
 ///
@@ -35,7 +34,7 @@ pub const PROMPT_WIRE_BYTES: usize = MAX_MESSAGE_BYTES - 128 * KIB;
 /// Maximum serialized entry bytes returned in one transcript page
 /// (`MAX_MESSAGE_BYTES - 128 KiB`).
 ///
-/// Leaves headroom for JSON-RPC framing and array separators so a full page
+/// Leaves headroom for the frame envelope and length prefixes so a full page
 /// never exceeds [`MAX_MESSAGE_BYTES`].
 pub const PAGE_WIRE_BYTES: usize = MAX_MESSAGE_BYTES - 128 * KIB;
 

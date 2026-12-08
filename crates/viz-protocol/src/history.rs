@@ -1,10 +1,4 @@
 //! Transcript history, search, and attachments.
-//!
-//! [`EntryData`] and everything it holds (prompts, transcript entries, tool
-//! calls, run ends) is also the server's durable history format: each entry is
-//! stored as this JSON. A change to these types must still read every stored
-//! entry, through a serde default or a migration that rewrites the rows and
-//! their spilled payloads.
 
 use std::{borrow::Cow, fmt, str::FromStr};
 
@@ -34,7 +28,6 @@ pub struct AttachmentCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchThreads {
     pub query: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u16>,
 }
 
@@ -54,7 +47,6 @@ pub struct SearchHit {
     /// Matching text with control characters replaced by spaces.
     pub snippet: String,
     /// Highlighted UTF-8 byte spans within `snippet`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub highlights: Vec<HighlightSpan>,
 }
 
@@ -66,7 +58,7 @@ pub struct SearchHits {
 
 /// Anchor position for [`ListEntries`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "at", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum EntryAnchor {
     /// The newest entries in the thread.
     #[default]
@@ -83,9 +75,7 @@ pub enum EntryAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListEntries {
     pub thread: ThreadId,
-    #[serde(flatten, default)]
     pub anchor: EntryAnchor,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u16>,
 }
 
@@ -94,9 +84,7 @@ pub struct ListEntries {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EntryPage {
     pub entries: Vec<Entry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<EntryId>,
 }
 
@@ -107,14 +95,12 @@ pub struct Entry {
     pub rev: u64,
     /// Full stored JSON byte size when this entry was trimmed for wire
     /// projection; retrieve the complete stored row via `ReadEntry`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full: Option<u64>,
-    #[serde(flatten)]
     pub data: EntryData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum EntryData {
     Prompt {
         prompt: crate::Prompt,
@@ -138,7 +124,6 @@ pub enum EntryData {
         thread: ThreadId,
         /// The child's answer, or why it failed.
         text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<TaskOutcome>,
     },
 }
@@ -149,7 +134,6 @@ pub struct TaskOutcome {
     pub title: String,
     pub environment: String,
     /// The child thread, when the task got one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
     pub status: crate::RunStatus,
 }
@@ -270,10 +254,8 @@ pub struct RunEnd {
     pub error: Option<String>,
     /// The classified failure, when the run failed (synthetic failures may
     /// carry `error` without it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<RunFailure>,
     pub answer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
 }
 
@@ -321,7 +303,6 @@ pub struct RunFailure {
     pub reason: RunFailureReason,
     pub certainty: RunFailureCertainty,
     /// When the provider said the failure clears, in Unix milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
 }
 
@@ -337,7 +318,7 @@ pub struct TurnUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageCost {
     pub currency: String,
-    pub amount: serde_json::Number,
+    pub amount: crate::JsonNumber,
 }
 
 /// The harness's prompt response token account. Some harnesses report session

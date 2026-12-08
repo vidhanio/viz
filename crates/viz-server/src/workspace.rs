@@ -45,7 +45,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde::Serialize;
 use tokio::{sync::Notify, time};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, RunId, ThreadId};
@@ -57,10 +56,6 @@ pub(crate) use self::{
     ids::StoredId,
 };
 use self::{db::Database, supervisor::SupervisorMsg};
-
-pub(crate) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
-    Ok(serde_json::to_string(value)?)
-}
 
 pub(crate) fn now() -> i64 {
     let elapsed = SystemTime::now()
@@ -403,14 +398,14 @@ impl Workspace {
             .await
     }
 
-    /// Reads one stored transcript entry, bounded to `limit` bytes.
+    /// Reads one stored transcript entry whole, with its encoded size and
+    /// revision.
     pub(crate) async fn read_entry(
         &self,
         thread: ThreadId,
         entry: EntryId,
-        limit: usize,
-    ) -> Result<(Vec<u8>, u64, u64), Error> {
-        transcript::read_entry(self, thread, entry, limit).await
+    ) -> Result<(viz_protocol::EntryData, u64, u64), Error> {
+        transcript::read_entry(self, thread, entry).await
     }
 
     pub(crate) async fn watch_snapshot(

@@ -19,7 +19,7 @@ pub struct UnwatchGit {
 
 /// The checkout a one-shot Git read inspects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum GitCheckout {
     /// The checkout a thread runs in.
     Thread { thread: ThreadId },
@@ -29,7 +29,6 @@ pub enum GitCheckout {
         /// Project path.
         project: String,
         /// Absolute path of a worktree root of the project's repository.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
     },
 }
@@ -67,7 +66,7 @@ pub struct GitFileDiff {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "hunks", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum GitDiffContent {
     Text(Vec<GitHunk>),
     /// Binary or above the per-file size limit.

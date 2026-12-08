@@ -66,7 +66,7 @@ impl Delivery {
         let mut hasher = Sha256::new();
         hasher.update(operation.as_str());
         hasher.update([0]);
-        hasher.update(super::json(request)?);
+        hasher.update(viz_protocol::encode(request).map_err(Error::Encode)?);
         Ok(Self {
             key,
             digest: hasher.finalize().into(),

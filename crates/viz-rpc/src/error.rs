@@ -1,6 +1,9 @@
 //! Errors talking to the server.
 
-use crate::protocol::{HELLO, HelloError, PROTOCOL_VERSION, rpc::RpcError};
+use crate::protocol::{
+    HELLO, HelloError, PROTOCOL_VERSION,
+    rpc::{RpcError, RpcErrorData},
+};
 
 /// Errors talking to the server.
 #[derive(Debug, thiserror::Error)]
@@ -21,25 +24,25 @@ pub enum Error {
         /// Whether manual intervention is needed before reconnecting.
         permanent: bool,
     },
-    /// The server returned a JSON-RPC error.
+    /// The server returned an error.
     #[error("{method}: server error {code}: {message}")]
     Rpc {
         /// The method called.
         method: &'static str,
-        /// JSON-RPC error code.
+        /// Error code.
         code: viz_protocol::rpc::ErrorCode,
         /// Error message.
         message: String,
         /// Machine-readable Git operation failure, when applicable.
         git_failure: Option<viz_protocol::GitFailure>,
     },
-    /// A request's params couldn't be encoded as JSON.
+    /// A request's params couldn't be encoded.
     #[error("{method}: encoding params")]
     Encode {
         /// The method called.
         method: &'static str,
         /// The underlying error.
-        source: serde_json::Error,
+        source: postcard::Error,
     },
     /// A response didn't match the expected shape.
     #[error("{method}: unexpected response")]
@@ -47,7 +50,7 @@ pub enum Error {
         /// The method called.
         method: &'static str,
         /// The underlying error.
-        source: serde_json::Error,
+        source: postcard::Error,
     },
     /// A local content destination could not be written.
     #[error("writing downloaded content")]
@@ -95,33 +98,32 @@ impl Error {
         }
     }
 
-    /// Maps a JSON-RPC error to a typed transport error.
+    /// Maps an RPC error to a typed transport error.
     ///
     /// Hello carries structured rejection details; mapping them here keeps a
     /// permanent SSH or protocol failure retryable-aware at the caller.
     pub(crate) fn from_rpc(method: &'static str, error: RpcError) -> Self {
-        if method == HELLO
-            && let Some(data) = &error.data
-            && let Ok(reason) = serde_json::from_value::<HelloError>(data.clone())
-        {
-            return match reason {
-                HelloError::Protocol { server } => Self::Protocol { server },
-                HelloError::UnknownEnvironment { expected, actual } => {
-                    Self::Environment { expected, actual }
-                }
-                HelloError::Ssh { message } => Self::Ssh {
-                    message,
-                    permanent: true,
-                },
-            };
-        }
+        let git_failure = match error.data {
+            Some(RpcErrorData::Hello(reason)) if method == HELLO => {
+                return match reason {
+                    HelloError::Protocol { server } => Self::Protocol { server },
+                    HelloError::UnknownEnvironment { expected, actual } => {
+                        Self::Environment { expected, actual }
+                    }
+                    HelloError::Ssh { message } => Self::Ssh {
+                        message,
+                        permanent: true,
+                    },
+                };
+            }
+            Some(RpcErrorData::Git(failure)) => Some(failure),
+            Some(RpcErrorData::Hello(_)) | None => None,
+        };
         Self::Rpc {
             method,
             code: error.code,
             message: error.message,
-            git_failure: error
-                .data
-                .and_then(|data| serde_json::from_value(data).ok()),
+            git_failure,
         }
     }
 }

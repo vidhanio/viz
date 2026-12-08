@@ -2,9 +2,9 @@
 
 use tokio::io::AsyncWriteExt as _;
 use viz_protocol::{
-    Base64Bytes, BlobContent, BlobDigest, BlobInfo, EntryContent, EntryId, FileBytes, FileRoot,
+    BlobContent, BlobDigest, BlobInfo, EntryContent, EntryData, EntryId, FileBytes, FileRoot,
     HarnessRequestId, PutBlob, ReadBlob, ReadEntry, ReadFileBytes, ReadRequestBody, RequestBody,
-    ThreadId,
+    ThreadId, WireBytes,
 };
 
 use crate::{Client, Error, Result};
@@ -36,7 +36,7 @@ fn bounded(
     what: &str,
     max_bytes: usize,
     mime: String,
-    data: Base64Bytes,
+    data: WireBytes,
 ) -> Result<DownloadedContent> {
     if data.0.len() > max_bytes {
         return Err(too_large(method, what, data.0.len() as u64, max_bytes));
@@ -127,19 +127,19 @@ pub async fn download_file(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Rpc`] when the value is too large.
+/// Returns [`Error::Rpc`] when the entry's encoding exceeds `max_bytes`.
 pub async fn entry(
     client: &Client,
     thread: ThreadId,
     entry: EntryId,
     max_bytes: usize,
-) -> Result<Vec<u8>> {
+) -> Result<EntryData> {
     entry_revisioned(client, thread, entry, max_bytes)
         .await
-        .map(|(_, bytes)| bytes)
+        .map(|(_, data)| data)
 }
 
-/// Reads entry bytes and the revision they were read at.
+/// Reads a whole entry and the revision it was read at.
 ///
 /// # Errors
 ///
@@ -149,8 +149,7 @@ pub async fn entry_revisioned(
     thread: ThreadId,
     entry: EntryId,
     max_bytes: usize,
-) -> Result<(u64, Vec<u8>)> {
-    const METHOD: &str = "entry.read";
+) -> Result<(u64, EntryData)> {
     let EntryContent { revision, data } = client
         .request(&ReadEntry {
             thread,
@@ -158,10 +157,7 @@ pub async fn entry_revisioned(
             max_bytes: max_bytes as u64,
         })
         .await?;
-    if data.0.len() > max_bytes {
-        return Err(too_large(METHOD, "entry", data.0.len() as u64, max_bytes));
-    }
-    Ok((revision, data.0))
+    Ok((revision, data))
 }
 
 /// Reads the whole body of a pending harness question.
@@ -199,7 +195,7 @@ pub async fn put_blob(client: &Client, name: &str, mime: &str, bytes: &[u8]) -> 
         .request(&PutBlob {
             name: name.to_owned(),
             mime: mime.to_owned(),
-            data: Base64Bytes(bytes.to_vec()),
+            data: WireBytes(bytes.to_vec()),
         })
         .await
 }

@@ -25,7 +25,7 @@ pub struct Unwatch {
 /// One incremental workspace entity mutation delivered inside
 /// [`Notification::WorkspaceDelta`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum WorkspaceChange {
     /// A thread was created or its summary fields changed.
     ThreadUpsert {
@@ -64,15 +64,18 @@ pub enum WorkspaceChange {
 }
 
 /// Notifications the server pushes on a session.
+///
+/// The change types are parameters only so the server can write changes it
+/// encoded once per commit ([`crate::Encoded`]); everyone else reads the
+/// defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "method", content = "params")]
-pub enum Notification {
+pub enum Notification<Thread = ThreadChange, Workspace = WorkspaceChange> {
     #[serde(rename = "thread.delta")]
-    ThreadDelta(Delta<ThreadChange>),
+    ThreadDelta(Delta<Thread>),
     #[serde(rename = "git.delta")]
     GitDelta(Delta<Option<GitStatus>>),
     #[serde(rename = "workspace.delta")]
-    WorkspaceDelta(Delta<Vec<WorkspaceChange>>),
+    WorkspaceDelta(Delta<Vec<Workspace>>),
     /// A harness's status or options changed; list harnesses again.
     #[serde(rename = "harnesses.changed")]
     HarnessesChanged(Empty),
@@ -81,7 +84,7 @@ pub enum Notification {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::empty_structs_with_brackets,
-    reason = "empty params serialize as a JSON object"
+    reason = "empty params read as an empty JSON object"
 )]
 pub struct ListEnvironments {}
 
@@ -111,9 +114,7 @@ pub enum EnvironmentStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitThread {
     pub thread: ThreadId,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
@@ -129,19 +130,16 @@ pub struct Run {
     pub thread: ThreadId,
     /// What started the run.
     pub kind: RunKind,
-    #[serde(flatten)]
     pub state: RunState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::TurnUsage>,
     /// The classified reason a settled run stopped, for presentation and
     /// admission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<RunFailure>,
 }
 
 /// The current state of a run and any result carried by that state.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum RunState {
     Queued,
     Running,
@@ -249,7 +247,7 @@ pub struct CancelDelivery {
 
 /// How [`CancelDelivery`] was decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum DeliveryCancelled {
     /// Nothing was accepted under the key, and nothing ever will be.
     Fenced,
@@ -263,7 +261,6 @@ pub enum DeliveryCancelled {
 pub struct CancelChild {
     pub thread: ThreadId,
     /// When given, the thread that must have delegated the task.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
 }
 
@@ -277,24 +274,18 @@ pub struct DelegateThread {
     pub text: String,
     /// A short name for the task and its thread. Defaults to the start of
     /// `text`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The environment to run in; this one when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
     /// Where a new child runs; where the parent does when omitted.
-    #[serde(default)]
     pub placement: crate::Placement,
     /// An existing child of `parent` to give the task to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
     /// Attachments of the parent's to hand the child, each as the parent's
     /// prompt references it: the stored blob with its own name and media
     /// type, which the child's prompt keeps.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::BlobRef>,
     /// Idempotency key: a retry with the same id returns the same task.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
 }
 
@@ -302,7 +293,6 @@ pub struct DelegateThread {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadChild {
     pub thread: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunId>,
 }
 
@@ -311,7 +301,6 @@ pub struct ReadChild {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadChildQuestion {
     pub thread: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunId>,
 }
 
@@ -337,7 +326,6 @@ pub struct AnswerChild {
 /// `threads.children`: the tasks `parent` delegated, or every task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListChildren {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
 }
 

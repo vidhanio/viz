@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use similar::{DiffOp, TextDiff};
 
-use crate::{ContentBlock, ContentKind};
+use crate::{ContentBlock, ContentKind, JsonObject, JsonValue};
 
 /// Characters kept of a tool's input when shown as text.
 const INPUT_LIMIT: usize = 4000;
@@ -32,8 +32,8 @@ pub struct ToolCall {
     pub arguments: Option<String>,
     /// Display text derived from raw output or a harness envelope.
     pub display_output: Option<String>,
-    pub raw_input: Option<Value>,
-    pub raw_output: Option<Value>,
+    pub raw_input: Option<JsonValue>,
+    pub raw_output: Option<JsonValue>,
     /// What the call produced, in the harness's order.
     pub content: Vec<ToolContent>,
     /// Output of the terminals [`ToolContent::Terminal`] refers to, and of
@@ -49,8 +49,7 @@ pub struct ToolCall {
     /// Set when the call is an automatic approval review of another call.
     pub review: Option<Review>,
     /// Harness metadata, without the terminal stream.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<serde_json::Map<String, Value>>,
+    pub meta: Option<JsonObject>,
 }
 
 /// Progress of a tool call.
@@ -79,7 +78,6 @@ impl ToolCallStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTarget {
     pub path: String,
-    #[serde(flatten)]
     pub location: Location,
 }
 
@@ -92,7 +90,7 @@ pub struct Location {
 
 /// Semantic tool input and structured search output as reported by the harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type")]
+#[serde(rename_all = "snake_case")]
 pub enum ToolPayload {
     Execute {
         command: Option<String>,
@@ -133,7 +131,7 @@ pub enum FileOperation {
 
 /// One reported match in a local file or on the web.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type")]
+#[serde(rename_all = "snake_case")]
 pub enum SearchMatch {
     File { target: FileTarget, snippet: String },
     Web { url: String, snippet: String },
@@ -157,21 +155,13 @@ impl ToolPayload {
 
 /// One block of a tool call's content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type", content = "data")]
+#[serde(rename_all = "snake_case")]
 pub enum ToolContent {
     /// Text, an image, audio, a resource link, or an embedded resource.
     Block(Box<ContentBlock>),
     Diff(ToolDiff),
     /// A terminal, described in [`ToolCall::terminals`].
     Terminal(String),
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if requires &T"
-)]
-const fn is_zero(value: &u32) -> bool {
-    *value == 0
 }
 
 /// A file's contents before and after an edit.
@@ -183,7 +173,6 @@ pub struct ToolDiff {
     pub new_text: String,
     /// Leading unchanged lines stripped from both `old_text` and `new_text`
     /// during wire projection; clients add `skip` to computed hunk start lines.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub skip: u32,
     /// Added lines in the full edit.
     pub added: u32,
@@ -295,7 +284,7 @@ impl ToolCall {
     /// The original input as short text for generic inspection.
     #[must_use]
     pub fn input_text(&self) -> Option<String> {
-        let text = match self.raw_input.as_ref()? {
+        let text = match &**self.raw_input.as_ref()? {
             Value::String(text) => truncate(text, INPUT_LIMIT),
             value @ (Value::Null
             | Value::Bool(_)

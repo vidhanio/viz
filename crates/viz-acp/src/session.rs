@@ -1638,7 +1638,7 @@ fn turn_usage(
         cost: update.and_then(|update| update.cost).and_then(|cost| {
             Some(UsageCost {
                 currency: cost.currency,
-                amount: serde_json::Number::from_f64(cost.amount)?,
+                amount: serde_json::Number::from_f64(cost.amount)?.into(),
             })
         }),
         tokens: tokens.map(|tokens| TurnTokens {

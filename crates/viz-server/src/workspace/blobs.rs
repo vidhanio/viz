@@ -507,7 +507,7 @@ pub(super) async fn validate_prompt(
     if seen.len() != prompt.attachments().count() {
         return Err(Error::invalid("each attachment needs an inline reference"));
     }
-    let bytes = super::json(prompt)?.len();
+    let bytes = viz_protocol::encoded_len(prompt).map_err(Error::Encode)?;
     if bytes > limits::PROMPT_WIRE_BYTES {
         return Err(Error::invalid(format!(
             "the prompt is {bytes} bytes; at most {} fit",

@@ -149,12 +149,11 @@ pub fn submission_id(
 ///
 /// # Panics
 ///
-/// Panics if the provided parameters cannot be serialized to JSON.
+/// Panics if the provided parameters cannot be encoded.
 #[must_use]
 pub fn fingerprint(environment: &str, params: &impl serde::Serialize) -> [u8; 32] {
     let mut hash = SubmissionHash(Sha256::new());
-    serde_json::to_writer(&mut hash, &(environment, params))
-        .expect("submission parameters serialize to JSON");
+    postcard::to_io(&(environment, params), &mut hash).expect("submission parameters encode");
     hash.0.finalize().into()
 }
 

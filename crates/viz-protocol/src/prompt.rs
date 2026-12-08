@@ -16,7 +16,7 @@ pub struct Prompt {
 
 /// A target addressed by a `ref:N` link.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum PromptRef {
     File {
         path: String,

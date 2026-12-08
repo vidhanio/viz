@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct BrowseFolders {
     /// A directory or a typed path to complete. Relative paths use the project
     /// or server directory.

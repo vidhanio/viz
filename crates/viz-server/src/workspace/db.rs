@@ -103,7 +103,10 @@ impl Tx<'_> {
             self.live_change = Some(Record {
                 seq: 0,
                 thread: Some(thread),
-                change: serde_json::value::to_raw_value(&viz_protocol::ThreadChange::Live(delta))?,
+                change: super::broadcast::RecordChange::Thread(
+                    viz_protocol::Encoded::new(&viz_protocol::ThreadChange::Live(delta))
+                        .map_err(Error::Encode)?,
+                ),
                 binding: super::broadcast::BindingChange::Unchanged,
             });
             self.after_views(move |views| views.install_preview(thread, preview));

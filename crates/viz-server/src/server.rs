@@ -13,7 +13,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
     HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello,
-    rpc::{ErrorCode, Id, IncomingRequest, RpcError},
+    rpc::{ErrorCode, RequestFrame, RpcError, RpcErrorData},
 };
 use viz_rpc::PeerIdentity;
 
@@ -22,9 +22,9 @@ use crate::{
     daemon::BoundListener,
     delegations::Delegations,
     environments::Peers,
-    error::{Error, RequestError},
+    error::Error,
     rpc::{self, CallCtx, Principal},
-    wire::{encode_reply, raw_params, rpc_error},
+    wire::{encode_value_reply, rpc_error},
     workspace::Workspace,
 };
 
@@ -40,8 +40,12 @@ const MAX_BULK_REQUESTS: usize = 2;
 pub(crate) enum SessionError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
+    /// A frame that is not a request: the client speaks another protocol,
+    /// and nothing it sends after can be read either.
+    #[error("unreadable request frame")]
+    Frame(#[source] postcard::Error),
+    #[error("encoding a frame")]
+    Encode(#[source] postcard::Error),
     #[error(transparent)]
     Workspace(#[from] Error),
     #[error("the session writer stopped")]
@@ -142,36 +146,23 @@ impl Server {
         }
     }
 
-    /// Reads one hello line, answers it, and hands the connection to either a
+    /// Reads one hello frame, answers it, and hands the connection to either a
     /// local session or a peer proxy.
     async fn connection(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
-        let mut lines = viz_rpc::Lines::new(stream);
-        let Some((id, hello)) = read_hello(&mut lines, &self.stop).await? else {
+        let mut frames = viz_rpc::Frames::new(stream);
+        let Some((id, hello)) = read_hello(&mut frames, &self.stop).await? else {
             return Ok(());
         };
-        if hello.protocol != PROTOCOL_VERSION {
-            refuse(
-                &mut lines,
-                id,
-                ErrorCode::INVALID_PARAMS,
-                format!("this server speaks protocol {PROTOCOL_VERSION}"),
-                Some(HelloError::Protocol {
-                    server: PROTOCOL_VERSION,
-                }),
-            )
-            .await?;
-            return Ok(());
-        }
         match hello
             .environment
             .as_deref()
             .filter(|environment| *environment != self.environment)
         {
-            None => self.local(lines, hello.peer, id).await,
+            None => self.local(frames, hello.peer, id).await,
             Some(target) => {
                 if hello.peer.is_some() {
                     refuse(
-                        &mut lines,
+                        &mut frames,
                         id,
                         ErrorCode::NOT_FOUND,
                         format!("this is environment {}, not {target}", self.environment),
@@ -183,16 +174,16 @@ impl Server {
                     .await?;
                     return Ok(());
                 }
-                self.proxy(lines, target.to_owned(), id).await
+                self.proxy(frames, target.to_owned(), id).await
             }
         }
     }
 
     async fn local(
         self: &Arc<Self>,
-        mut lines: viz_rpc::Lines<UnixStream>,
+        mut frames: viz_rpc::Frames<UnixStream>,
         peer: Option<PeerHello>,
-        id: Id<'static>,
+        id: u64,
     ) -> Result<()> {
         let ctx = match peer {
             None => CallCtx::operator(Principal::Local),
@@ -208,24 +199,24 @@ impl Server {
             }
             Some(_) => {
                 let error = Error::invalid("invalid peer identity");
-                reply::<Hello, _>(&mut lines, id, Err(error)).await?;
+                reply::<Hello, _>(&mut frames, id, Err(error)).await?;
                 return Ok(());
             }
         };
-        reply::<Hello, _>(&mut lines, id.clone(), Ok(self.hello())).await?;
-        let stream = lines.into_inner();
+        reply::<Hello, _>(&mut frames, id, Ok(self.hello())).await?;
+        let stream = frames.into_inner();
         socket::local_session(stream, Arc::clone(self), ctx).await
     }
 
     async fn proxy(
         self: &Arc<Self>,
-        mut lines: viz_rpc::Lines<UnixStream>,
+        mut frames: viz_rpc::Frames<UnixStream>,
         target: String,
-        id: Id<'static>,
+        id: u64,
     ) -> Result<()> {
         let Some(peer) = self.peers.get(&target) else {
             refuse(
-                &mut lines,
+                &mut frames,
                 id,
                 ErrorCode::NOT_FOUND,
                 format!("unknown environment {target}"),
@@ -246,7 +237,7 @@ impl Server {
         let (peer, hello) = match tokio::select! {
             () = self.stop.cancelled() => {
                 let error = Error::unavailable("the server is stopping");
-                reply::<Hello, _>(&mut lines, id, Err(error)).await?;
+                reply::<Hello, _>(&mut frames, id, Err(error)).await?;
                 return Ok(());
             }
             result = viz_rpc::dial_peer(&endpoint, &hello) => result,
@@ -254,21 +245,21 @@ impl Server {
             Ok(connected) => connected,
             Err(error) => {
                 let failure = DialFailure::from_error(&error, &target);
-                refuse(&mut lines, id, failure.code, failure.message, failure.data).await?;
+                refuse(&mut frames, id, failure.code, failure.message, failure.data).await?;
                 return Ok(());
             }
         };
         if !self
-            .check_proxy_target(&mut lines, &id, &target, &hello)
+            .check_proxy_target(&mut frames, id, &target, &hello)
             .await?
         {
             return Ok(());
         }
-        reply::<Hello, _>(&mut lines, id, Ok(hello)).await?;
+        reply::<Hello, _>(&mut frames, id, Ok(hello)).await?;
         if !self.peers.reachable(&target) {
             self.peers.wake(&target);
         }
-        let mut client = lines.into_inner();
+        let mut client = frames.into_inner();
         let mut peer = peer;
         tokio::select! {
             () = self.stop.cancelled() => {}
@@ -280,8 +271,8 @@ impl Server {
     /// Refuses a peer that answers for another environment.
     async fn check_proxy_target(
         &self,
-        lines: &mut viz_rpc::Lines<UnixStream>,
-        id: &Id<'static>,
+        frames: &mut viz_rpc::Frames<UnixStream>,
+        id: u64,
         target: &str,
         hello: &Hello,
     ) -> Result<bool> {
@@ -289,8 +280,8 @@ impl Server {
             return Ok(true);
         }
         refuse(
-            lines,
-            id.clone(),
+            frames,
+            id,
             ErrorCode::NOT_FOUND,
             format!("this is environment {}, not {target}", hello.environment),
             Some(HelloError::UnknownEnvironment {
@@ -362,94 +353,87 @@ impl DialFailure {
     }
 }
 
-/// Reads the first line as a hello, writing a refusal when it is not one.
+/// Reads the first frame as a hello, writing a refusal when it is not one or
+/// speaks another protocol version.
 ///
 /// A closed stream or a client that missed the hello deadline is not waiting
 /// for a reply, so both return `None` without writing.
 async fn read_hello(
-    lines: &mut viz_rpc::Lines<UnixStream>,
+    frames: &mut viz_rpc::Frames<UnixStream>,
     stop: &CancellationToken,
-) -> Result<Option<(Id<'static>, HelloRequest)>> {
-    let line = tokio::select! {
+) -> Result<Option<(u64, HelloRequest)>> {
+    let frame = tokio::select! {
         () = stop.cancelled() => return Ok(None),
-        result = tokio::time::timeout(HELLO_TIMEOUT, lines.next()) => match result {
-            Ok(Ok(Some(line))) => line,
+        result = tokio::time::timeout(HELLO_TIMEOUT, frames.next()) => match result {
+            Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) | Err(_) => return Ok(None),
             Ok(Err(error)) => return Err(error.into()),
         },
     };
-    let request = match parse_request(line.as_bytes()) {
-        Ok(request) => request,
-        Err(error) => {
-            let error = Error::from(error);
-            reply::<Hello, _>(lines, Id::Null, Err(error)).await?;
-            return Ok(None);
-        }
-    };
-    let id = request.id.clone().into_owned();
+    let request = viz_protocol::decode::<RequestFrame>(&frame).map_err(SessionError::Frame)?;
+    let id = request.id;
     if request.method != HELLO {
         let error = Error::invalid("expected a hello request");
-        reply::<Hello, _>(lines, id, Err(error)).await?;
+        reply::<Hello, _>(frames, id, Err(error)).await?;
         return Ok(None);
     }
-    match rpc::parse::<HelloRequest>(raw_params(&request)) {
+    // The version leads the hello in every protocol, so it reads even when
+    // the rest of another version's hello would not.
+    if viz_protocol::leading_protocol(&request.params.0).ok() != Some(PROTOCOL_VERSION) {
+        refuse(
+            frames,
+            id,
+            ErrorCode::INVALID_PARAMS,
+            format!("this server speaks protocol {PROTOCOL_VERSION}"),
+            Some(HelloError::Protocol {
+                server: PROTOCOL_VERSION,
+            }),
+        )
+        .await?;
+        return Ok(None);
+    }
+    match rpc::parse::<HelloRequest>(&request.params.0) {
         Ok(hello) => Ok(Some((id, hello))),
         Err(error) => {
-            reply::<Hello, _>(lines, id, Err(error)).await?;
+            reply::<Hello, _>(frames, id, Err(error)).await?;
             Ok(None)
         }
     }
 }
 
 async fn reply<T: Serialize, R: AsyncRead + AsyncWrite + Unpin>(
-    lines: &mut viz_rpc::Lines<R>,
-    id: Id<'_>,
+    frames: &mut viz_rpc::Frames<R>,
+    id: u64,
     result: std::result::Result<T, Error>,
 ) -> Result<()> {
-    let line = encode_reply(id, result.map_err(|error| rpc_error(&error)))?;
-    lines.write(&line).await?;
-    Ok(())
+    write_reply(frames, id, result.map_err(|error| rpc_error(&error))).await
 }
 
-async fn write_error<R: AsyncRead + AsyncWrite + Unpin>(
-    lines: &mut viz_rpc::Lines<R>,
-    id: Id<'_>,
-    error: RpcError,
+async fn write_reply<T: Serialize, R: AsyncRead + AsyncWrite + Unpin>(
+    frames: &mut viz_rpc::Frames<R>,
+    id: u64,
+    result: std::result::Result<T, RpcError>,
 ) -> Result<()> {
-    let line = encode_reply::<Hello>(id, Err(error))?;
-    lines.write(&line).await?;
+    let frame = encode_value_reply(id, result).map_err(SessionError::Encode)?;
+    frames.write(&frame).await?;
     Ok(())
 }
 
 async fn refuse<R: AsyncRead + AsyncWrite + Unpin>(
-    lines: &mut viz_rpc::Lines<R>,
-    id: Id<'_>,
+    frames: &mut viz_rpc::Frames<R>,
+    id: u64,
     code: ErrorCode,
     message: String,
     data: Option<HelloError>,
 ) -> Result<()> {
-    write_error(
-        lines,
+    write_reply::<Hello, _>(
+        frames,
         id,
-        RpcError {
+        Err(RpcError {
             code,
             message,
-            data: data.and_then(|reason| serde_json::to_value(reason).ok()),
-        },
+            data: data.map(RpcErrorData::Hello),
+        }),
     )
     .await
-}
-
-fn parse_request(data: &[u8]) -> std::result::Result<IncomingRequest<'_>, RequestError> {
-    let request: IncomingRequest<'_> = serde_json::from_slice(data).map_err(|error| {
-        if error.is_syntax() || error.is_eof() {
-            RequestError::Malformed(error)
-        } else {
-            RequestError::NotARequest(error)
-        }
-    })?;
-    if request.id == Id::Null {
-        return Err(RequestError::NoId);
-    }
-    Ok(request)
 }

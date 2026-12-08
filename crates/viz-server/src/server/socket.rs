@@ -6,10 +6,8 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
-use serde_json::value::RawValue;
 use tokio::{
-    io::{AsyncWriteExt as _, BufReader, ReadHalf, WriteHalf},
+    io::{BufReader, ReadHalf, WriteHalf},
     net::UnixStream,
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
@@ -17,19 +15,20 @@ use tokio::{
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, DirectoryPage, Empty, Method as _, PutBlob, ReadBlob, ReadEntry, ReadFileBytes,
-    ReadRequestBody, Snapshot, ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration,
-    WatchGit, WatchWorkspace, WorkspaceChange, limits, rpc::IncomingRequest,
+    Delta, DirectoryPage, Empty, Encoded, Method as _, Notification, PutBlob, ReadBlob, ReadEntry,
+    ReadFileBytes, ReadRequestBody, Snapshot, ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit,
+    Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange, limits,
+    rpc::{RequestFrame, ServerFrame},
 };
 
-use super::{Server, SessionError, parse_request};
+use super::{Server, SessionError};
 use crate::{
     error::Error,
     rpc::{CallCtx, Route, route, unknown},
-    wire::{Id, Notification, ThreadId, encode_reply, raw_params, rpc_error},
+    wire::{ThreadId, encode_reply, rpc_error},
     workspace::{
         Change, WatchLease,
-        broadcast::{BindingChange, PAGE_BYTES},
+        broadcast::{BindingChange, PAGE_BYTES, RecordChange},
     },
 };
 
@@ -47,67 +46,46 @@ const NOTIFICATION_QUEUE: usize = 1024;
 /// One deadline covers accepted work and the final reply drain after EOF.
 const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Serialize)]
-struct NotificationFrame<'a, T> {
-    jsonrpc: &'static str,
-    method: &'static str,
-    params: Delta<&'a T>,
+/// A notification whose thread and workspace changes were encoded once, at
+/// commit.
+type CommittedNotification = Notification<Encoded<ThreadChange>, Encoded<WorkspaceChange>>;
+
+/// Encodes a notification frame.
+fn notification_frame<N: serde::Serialize>(note: &N) -> Result<Vec<u8>> {
+    viz_protocol::encode(&ServerFrame::Notification(note)).map_err(SessionError::Encode)
 }
 
-fn json_line(value: &impl Serialize) -> serde_json::Result<String> {
-    serde_json::to_string(value)
-}
-
-fn delta_line<T: Serialize>(
-    method: &'static str,
-    stream: WatchGeneration,
-    base: u64,
-    seq: u64,
-    change: &T,
-) -> serde_json::Result<String> {
-    json_line(&NotificationFrame {
-        jsonrpc: "2.0",
-        method,
-        params: Delta {
-            stream,
-            base,
-            seq,
-            change,
-        },
-    })
-}
-
-/// The two bounded queues owned by one connection's writer.
+/// The bounded queue owned by one connection's writer.
 #[derive(Clone)]
 struct Wire {
-    lines: mpsc::Sender<String>,
+    frames: mpsc::Sender<Vec<u8>>,
     /// Wakes the session when a bounded queue overflows.
     closed: CancellationToken,
 }
 
 impl Wire {
     /// Queues a reply without waiting for a stalled writer.
-    fn reply(&self, line: String) -> Result<()> {
-        self.enqueue(&self.lines, line, "reply")
+    fn reply(&self, frame: Vec<u8>) -> Result<()> {
+        self.enqueue(frame, "reply")
     }
 
     /// Queues a notification without waiting for a stalled writer.
-    fn note(&self, line: String) -> Result<()> {
-        self.enqueue(&self.lines, line, "notification")
+    fn note(&self, frame: Vec<u8>) -> Result<()> {
+        self.enqueue(frame, "notification")
     }
 
     /// Reserves reply capacity before a call is accepted.
-    fn reserve_reply(&self) -> Result<mpsc::OwnedPermit<String>> {
-        self.lines.clone().try_reserve_owned().map_err(|error| {
+    fn reserve_reply(&self) -> Result<mpsc::OwnedPermit<Vec<u8>>> {
+        self.frames.clone().try_reserve_owned().map_err(|error| {
             tracing::debug!(%error, "the connection's reply queue closed");
             self.closed.cancel();
             SessionError::Closed
         })
     }
 
-    /// Tries one bounded queue, closing the connection when it is full.
-    fn enqueue(&self, queue: &mpsc::Sender<String>, line: String, kind: &str) -> Result<()> {
-        match queue.try_send(line) {
+    /// Tries the bounded queue, closing the connection when it is full.
+    fn enqueue(&self, frame: Vec<u8>, kind: &str) -> Result<()> {
+        match self.frames.try_send(frame) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::debug!(kind, "closing a connection whose writer queue is full");
@@ -121,25 +99,12 @@ impl Wire {
         }
     }
 
-    fn send_note(&self, value: Notification) -> Result<()> {
-        #[derive(Serialize)]
-        struct Note {
-            jsonrpc: &'static str,
-            #[serde(flatten)]
-            notification: Notification,
-        }
-        self.note(json_line(&Note {
-            jsonrpc: "2.0",
-            notification: value,
-        })?)
+    fn send_note(&self, note: &Notification) -> Result<()> {
+        self.note(notification_frame(note)?)
     }
 
-    fn send_response(
-        &self,
-        id: Id<'_>,
-        result: std::result::Result<Box<RawValue>, Error>,
-    ) -> Result<()> {
-        self.reply(response_line(id, result)?)
+    fn send_response(&self, id: u64, result: std::result::Result<Vec<u8>, Error>) -> Result<()> {
+        self.reply(response_frame(id, result)?)
     }
 }
 
@@ -185,24 +150,23 @@ pub(super) async fn local_session(
     ctx: CallCtx,
 ) -> Result<()> {
     let (read, write) = tokio::io::split(stream);
-    let (lines, outgoing) = mpsc::channel(REPLY_QUEUE + NOTIFICATION_QUEUE);
+    let (frames, outgoing) = mpsc::channel(REPLY_QUEUE + NOTIFICATION_QUEUE);
     let wire = Wire {
-        lines,
+        frames,
         closed: CancellationToken::new(),
     };
-    let writer = tokio::spawn(write_lines(write, outgoing));
+    let writer = tokio::spawn(write_frames(write, outgoing));
     session(read, &server, &ctx, wire, writer).await
 }
 
 /// One FIFO preserves the order of baseline replies and subsequent
 /// notifications.
-async fn write_lines(
+async fn write_frames(
     mut write: WriteHalf<BufReader<UnixStream>>,
-    mut outgoing: mpsc::Receiver<String>,
+    mut outgoing: mpsc::Receiver<Vec<u8>>,
 ) -> std::io::Result<()> {
-    while let Some(line) = outgoing.recv().await {
-        write.write_all(line.as_bytes()).await?;
-        write.write_all(b"\n").await?;
+    while let Some(frame) = outgoing.recv().await {
+        viz_rpc::write_frame(&mut write, &frame).await?;
     }
     Ok(())
 }
@@ -229,34 +193,27 @@ impl SessionState {
         }
     }
 
-    /// Handles one request line, including reporting a parse failure.
+    /// Handles one request frame. A frame that is not a request ends the
+    /// session: it carries no id to answer.
     async fn dispatch(
         &mut self,
-        line: &str,
+        frame: &[u8],
         server: &Arc<Server>,
         ctx: &CallCtx,
         wire: &Wire,
     ) -> Result<()> {
-        let request = match parse_request(line.as_bytes()) {
-            Ok(request) => request,
-            Err(error) => {
-                wire.send_response(Id::Null, Err(error.into()))?;
-                return Ok(());
-            }
-        };
-        let id = request.id.clone().into_owned();
-        match route(request.method_name()) {
+        let request = viz_protocol::decode::<RequestFrame>(frame).map_err(SessionError::Frame)?;
+        let id = request.id;
+        match route(&request.method) {
             Some(Route::Subscription(call)) => {
-                let raw = raw_params(&request).to_owned();
                 let result = server
-                    .unless_stopping(call(&mut self.subscriptions, ctx, &raw))
+                    .unless_stopping(call(&mut self.subscriptions, ctx, &request.params.0))
                     .await;
                 wire.send_response(id, result)?;
             }
             Some(Route::Checkout(call)) => {
-                let raw = raw_params(&request).to_owned();
                 let result = server
-                    .unless_stopping(call(&mut self.checkout, ctx, &raw))
+                    .unless_stopping(call(&mut self.checkout, ctx, &request.params.0))
                     .await;
                 wire.send_response(id, result)?;
                 self.start_git_watch(server, wire);
@@ -265,7 +222,7 @@ impl SessionState {
                 wire.send_response(id, Err(Error::unavailable("too many requests in flight")))?;
             }
             Some(Route::Service(call)) => {
-                let accepted = PendingCall::accept(server, wire, &request, id, call)?;
+                let accepted = PendingCall::accept(server, wire, request, call)?;
                 if let Some(pending) = accepted {
                     let server = Arc::clone(server);
                     let ctx = ctx.clone();
@@ -274,7 +231,7 @@ impl SessionState {
                 }
             }
             None => {
-                let error = unknown(request.method_name());
+                let error = unknown(&request.method);
                 wire.send_response(id, Err(error))?;
             }
         }
@@ -317,7 +274,7 @@ async fn session(
     let mut shutdown = Shutdown::ConnectionClosed;
     let mut state = SessionState::new(server);
     let result = async {
-        let mut lines = viz_rpc::Lines::new(read);
+        let mut frames = viz_rpc::Frames::new(read);
 
         loop {
             tokio::select! {
@@ -344,12 +301,12 @@ async fn session(
                     let change = event.map_err(|error| { tracing::debug!(%error, "subscription lagged"); SessionError::Closed })?;
                     state.subscriptions.publish(scope, change, &wire)?;
                 }
-                line = lines.next() => {
-                    let Some(line) = line? else {
+                frame = frames.next() => {
+                    let Some(frame) = frame? else {
                         shutdown = Shutdown::InputClosed;
                         break;
                     };
-                    state.dispatch(&line, server, ctx, &wire).await?;
+                    state.dispatch(&frame, server, ctx, &wire).await?;
                 }
             }
         }
@@ -454,27 +411,29 @@ fn reap(result: Option<std::result::Result<Result<()>, tokio::task::JoinError>>)
 }
 
 /// Encodes one reply, replacing an oversized body with a protocol error.
-fn response_line(id: Id<'_>, result: std::result::Result<Box<RawValue>, Error>) -> Result<String> {
-    let line = encode_reply(id.clone(), result.map_err(|error| rpc_error(&error)))?;
-    if line.len() > limits::MAX_LINE_BYTES {
-        Ok(encode_reply::<serde_json::Value>(
+fn response_frame(id: u64, result: std::result::Result<Vec<u8>, Error>) -> Result<Vec<u8>> {
+    let frame = encode_reply(id, result.map_err(|error| rpc_error(&error)))
+        .map_err(SessionError::Encode)?;
+    if frame.len() > limits::MAX_FRAME_BYTES {
+        encode_reply(
             id,
             Err(rpc_error(&Error::unavailable(
                 "response exceeds the wire budget",
             ))),
-        )?)
+        )
+        .map_err(SessionError::Encode)
     } else {
-        Ok(line)
+        Ok(frame)
     }
 }
 
 /// One parsed service request waiting for its reply.
 struct PendingCall {
-    id: Id<'static>,
-    raw: String,
+    id: u64,
+    params: Vec<u8>,
     call: crate::rpc::ServiceCall<Server>,
     /// Reply capacity reserved before the call was accepted.
-    permit: mpsc::OwnedPermit<String>,
+    permit: mpsc::OwnedPermit<Vec<u8>>,
     /// Held for the whole transfer so bulk requests stay bounded.
     _bulk: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -485,11 +444,11 @@ impl PendingCall {
     fn accept(
         server: &Server,
         wire: &Wire,
-        request: &IncomingRequest<'_>,
-        id: Id<'static>,
+        request: RequestFrame,
         call: crate::rpc::ServiceCall<Server>,
     ) -> Result<Option<Self>> {
-        let bulk = if is_bulk(request.method_name()) {
+        let id = request.id;
+        let bulk = if is_bulk(&request.method) {
             if let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() {
                 Some(permit)
             } else {
@@ -502,12 +461,12 @@ impl PendingCall {
         } else {
             None
         };
-        // Reserve before cloning parameters: an accepted call owns a reply
-        // slot even when the peer stops reading.
+        // An accepted call owns a reply slot even when the peer stops
+        // reading.
         let permit = wire.reserve_reply()?;
         Ok(Some(Self {
             id,
-            raw: raw_params(request).to_owned(),
+            params: request.params.0,
             call,
             permit,
             _bulk: bulk,
@@ -518,13 +477,13 @@ impl PendingCall {
 async fn client_call(server: &Server, ctx: &CallCtx, pending: PendingCall) -> Result<()> {
     let PendingCall {
         id,
-        raw,
+        params,
         call,
         permit,
         _bulk,
     } = pending;
-    let result = call(server, ctx, &raw).await;
-    permit.send(response_line(id, result)?);
+    let result = call(server, ctx, &params).await;
+    permit.send(response_frame(id, result)?);
     Ok(())
 }
 
@@ -551,7 +510,7 @@ impl Subscriptions {
         let records = match change {
             Change::Committed(records) => records,
             Change::Harnesses if scope.is_none() => {
-                return wire.send_note(Notification::HarnessesChanged(Empty {}));
+                return wire.send_note(&Notification::HarnessesChanged(Empty {}));
             }
             Change::Thread(_) | Change::Settled(_) | Change::Harnesses => return Ok(()),
         };
@@ -561,24 +520,21 @@ impl Subscriptions {
         };
         let Some(cursor) = cursor else { return Ok(()) };
         for record in records.iter().filter(|record| record.thread == scope) {
-            let line = if scope.is_some() {
-                delta_line(
-                    "thread.delta",
-                    cursor.stream,
-                    cursor.seq,
-                    record.seq,
-                    &record.change,
-                )?
-            } else {
-                delta_line(
-                    "workspace.delta",
-                    cursor.stream,
-                    cursor.seq,
-                    record.seq,
-                    &[record.change.as_ref()],
-                )?
+            let note: CommittedNotification = match &record.change {
+                RecordChange::Thread(change) => Notification::ThreadDelta(Delta {
+                    stream: cursor.stream,
+                    base: cursor.seq,
+                    seq: record.seq,
+                    change: change.clone(),
+                }),
+                RecordChange::Directory(change) => Notification::WorkspaceDelta(Delta {
+                    stream: cursor.stream,
+                    base: cursor.seq,
+                    seq: record.seq,
+                    change: vec![change.clone()],
+                }),
             };
-            wire.note(line)?;
+            wire.note(notification_frame(&note)?)?;
             cursor.seq = record.seq;
             if matches!(record.binding, BindingChange::Removed)
                 && let Some(thread) = scope
@@ -592,13 +548,13 @@ impl Subscriptions {
             && let Some(last) = records.last()
             && last.seq > cursor.seq
         {
-            wire.note(delta_line(
-                "workspace.delta",
-                cursor.stream,
-                cursor.seq,
-                last.seq,
-                &[] as &[WorkspaceChange; 0],
-            )?)?;
+            let note: CommittedNotification = Notification::WorkspaceDelta(Delta {
+                stream: cursor.stream,
+                base: cursor.seq,
+                seq: last.seq,
+                change: Vec::new(),
+            });
+            wire.note(notification_frame(&note)?)?;
             cursor.seq = last.seq;
         }
         Ok(())
@@ -646,7 +602,7 @@ impl Subscriptions {
             let baseline = self.server.workspace.snapshot().await?;
             let mut remaining = VecDeque::with_capacity(baseline.changes.len());
             for change in baseline.changes {
-                let bytes = serde_json::to_vec(&change)?.len();
+                let bytes = viz_protocol::encoded_len(&change).map_err(Error::Encode)?;
                 if bytes > PAGE_BYTES {
                     return Err(Error::unavailable("directory item exceeds the wire budget"));
                 }
@@ -745,7 +701,7 @@ impl CheckoutWatches {
 
 /// Sends the empty snapshot that ends a removed checkout watch.
 fn send_checkout_stopped(wire: &Wire, snapshot: &mut viz_protocol::GitSnapshot) {
-    if let Err(error) = wire.send_note(git_delta(snapshot, None)) {
+    if let Err(error) = wire.send_note(&git_delta(snapshot, None)) {
         tracing::debug!(
             error = &error as &dyn std::error::Error,
             "checkout watcher could not send a Git delta"
@@ -872,7 +828,7 @@ async fn push_git_status(
     if status == previous.state {
         return true;
     }
-    wire.send_note(git_delta(previous, status)).is_ok()
+    wire.send_note(&git_delta(previous, status)).is_ok()
 }
 
 fn git_delta(

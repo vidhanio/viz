@@ -10,9 +10,7 @@ use super::{
 /// `threads.list` params.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListThreads {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
 
@@ -67,17 +65,12 @@ pub struct ThreadSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Placement {
     /// Registered project directory, if specified.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     /// Checkout selection. Omit to run in the project's own checkout.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeTarget>,
     /// Configured runner. Omit to use the workspace default.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
 }
 
@@ -95,24 +88,17 @@ impl Placement {
 pub struct LaunchThread {
     /// Preallocated identity for a delegated child. A parent and an
     /// idempotency key are required when supplying it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<ThreadId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::Prompt>,
     /// Idempotency key scoped to the caller. Retrying with the same key
     /// returns the existing thread.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
-    #[serde(flatten)]
     pub placement: Placement,
     /// Initial configuration by option id.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub options: std::collections::BTreeMap<String, OptionValue>,
     /// The thread delegating this one, on the caller's environment: its
     /// agent may answer the new thread's questions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ThreadId>,
 }
 
@@ -138,7 +124,7 @@ pub enum ThreadStatus {
 
 /// Config option value, stored as a string choice or a boolean.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(rename_all = "snake_case")]
 pub enum OptionValue {
     /// A named choice.
     Select(String),
@@ -290,7 +276,6 @@ pub struct SlashCommand {
     pub description: String,
     /// Optional argument hint.
     pub hint: Option<String>,
-    #[serde(default)]
     pub source: CommandSource,
 }
 
@@ -367,16 +352,13 @@ pub struct ThreadState {
     /// `request.body` when the form is opened.
     pub requests: Vec<crate::RunRequest>,
     /// Cursor for the last request in this page; `None` when complete.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests_next: Option<crate::HarnessRequestId>,
     /// Why setup failed, until a session opens successfully or the thread moves
     /// to another checkout.
-    #[serde(default)]
     pub setup_failure: Option<SetupFailure>,
     /// Why queued work is not starting: its quota group has no free active
     /// slot or another run in the group is ahead of it. `None` once it is
     /// admitted or when no quota group applies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<CapacityWait>,
 }
 

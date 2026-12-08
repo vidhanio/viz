@@ -220,7 +220,7 @@ fn apply_fields(call: &mut ToolCall, fields: ToolFields, observed_at: i64) {
     }
     call.started_at.get_or_insert(observed_at);
     if let Some(input) = fields.raw_input {
-        call.raw_input = Some(input);
+        call.raw_input = Some(input.into());
     }
     if let Some(output) = fields.raw_output {
         apply_raw_output(call, output);
@@ -255,7 +255,7 @@ fn apply_raw_output(call: &mut ToolCall, output: Value) {
             signal: None,
         });
     }
-    call.raw_output = Some(bound_raw_output(output));
+    call.raw_output = Some(bound_raw_output(output).into());
 }
 
 #[expect(
@@ -327,7 +327,7 @@ fn read_meta(call: &mut ToolCall, mut meta: Meta) {
         read_exit(call, &status);
     }
     if !meta.is_empty() {
-        call.meta.get_or_insert_with(Meta::new).extend(meta);
+        call.meta.get_or_insert_default().extend(meta);
     }
 }
 
@@ -773,7 +773,7 @@ struct Arguments<'a> {
 
 impl<'a> Arguments<'a> {
     fn new(call: &'a ToolCall) -> Self {
-        let raw = call.raw_input.as_ref();
+        let raw = call.raw_input.as_deref();
         let plain = raw.and_then(Value::as_str);
         let parsed = plain.and_then(|text| serde_json::from_str::<Value>(text).ok());
         Self { plain, parsed, raw }
@@ -1137,5 +1137,8 @@ pub fn block(content: schema::ContentBlock) -> ContentBlock {
         _ => ContentKind::Other,
     };
     let payload = serde_json::to_value(content).expect("ACP content blocks contain JSON values");
-    ContentBlock { kind, payload }
+    ContentBlock {
+        kind,
+        payload: payload.into(),
+    }
 }

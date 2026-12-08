@@ -1,32 +1,26 @@
 //! Requests for updating threads, projects, and worktrees.
 
-use base64::Engine as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::{
     EntryId, Harness, HarnessRequestId, OptionValue, Project, RunId, RunRequest, RunState,
     ThreadId, ThreadWorktree, WorktreeTarget,
 };
 
-/// A tri-state field patch: omit to keep, `null` to clear, or a value to set.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// A tri-state field patch: keep, clear, or set the existing value.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Patch<T> {
-    /// Leave the existing value unchanged (omitted on the wire).
+    /// Leave the existing value unchanged.
     #[default]
     Keep,
-    /// Clear the existing value (`null` on the wire).
+    /// Clear the existing value.
     Clear,
     /// Replace the existing value.
     Set(T),
 }
 
 impl<T> Patch<T> {
-    /// Whether this patch leaves the field unchanged.
-    #[must_use]
-    pub const fn is_keep(&self) -> bool {
-        matches!(self, Self::Keep)
-    }
-
     /// Apply this patch to an optional field.
     #[must_use]
     pub fn apply(self, previous: Option<T>) -> Option<T> {
@@ -38,27 +32,11 @@ impl<T> Patch<T> {
     }
 }
 
-impl<T: Serialize> Serialize for Patch<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Keep => Err(serde::ser::Error::custom("Patch::Keep must be omitted")),
-            Self::Clear => serializer.serialize_none(),
-            Self::Set(value) => serializer.serialize_some(value),
-        }
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Patch<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Option::<T>::deserialize(deserializer).map(|value| value.map_or(Self::Clear, Self::Set))
-    }
-}
-
 /// Empty successful response or notification params.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[expect(
     clippy::empty_structs_with_brackets,
-    reason = "empty params serialize as a JSON object"
+    reason = "empty params read as an empty JSON object"
 )]
 pub struct Empty {}
 
@@ -69,10 +47,8 @@ pub struct UpdateThread {
     pub thread: ThreadId,
     /// Omit to keep the title, set it to name the thread, or `null` to let the
     /// harness or the latest prompt name it again.
-    #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub title: Patch<String>,
     /// Omit to leave the project alone; `null` clears it.
-    #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub project: Patch<String>,
 }
 
@@ -101,7 +77,6 @@ pub struct StopThread {
     /// The thread to stop.
     pub thread: ThreadId,
     /// What to stop; the running turn when omitted.
-    #[serde(default)]
     pub scope: StopScope,
 }
 
@@ -114,9 +89,7 @@ pub struct StopThread {
 pub struct Stopped {
     /// The run the stop addressed: the running attempt when there is one, or
     /// the thread's latest run when none is running.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<RunState>,
 }
 
@@ -129,7 +102,7 @@ pub struct RetrySetup {
 
 /// What [`StopThread`] stops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum StopScope {
     /// Interrupt the running turn and move any pending user input into the
     /// thread's draft.
@@ -149,14 +122,13 @@ pub struct DeleteThread {
     pub thread: ThreadId,
     /// Also remove the worktree viz created for the thread, when it is clean
     /// and no other thread uses it. Its branch is kept.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_worktree: bool,
 }
 
 /// `thread.delete` result. The thread is deleted in every case; only the
 /// worktree's fate differs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "worktree", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum ThreadDeleted {
     /// No worktree removal was asked for.
     Kept,
@@ -193,13 +165,10 @@ pub struct ListBranches {
     /// Project path.
     pub project: String,
     /// Case-insensitive substring to match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// Offset within the filtered branch list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
     /// Maximum number of branches to return.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u16>,
 }
 
@@ -260,7 +229,6 @@ pub struct RemoveWorktree {
     /// Absolute path of the worktree root.
     pub path: String,
     /// Discard uncommitted changes and untracked files in it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force: bool,
 }
 
@@ -268,7 +236,7 @@ pub struct RemoveWorktree {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::empty_structs_with_brackets,
-    reason = "empty params serialize as a JSON object"
+    reason = "empty params read as an empty JSON object"
 )]
 pub struct ListProjects {}
 
@@ -287,7 +255,6 @@ pub struct CreateProject {
     /// Existing directory; `~` expands to the server's home directory.
     pub path: String,
     /// Display name; omit to use the directory name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
@@ -318,7 +285,7 @@ pub struct RemoveProject {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::empty_structs_with_brackets,
-    reason = "empty params serialize as a JSON object"
+    reason = "empty params read as an empty JSON object"
 )]
 pub struct ListHarnesses {}
 
@@ -353,7 +320,6 @@ pub struct SearchFiles {
     /// Fuzzy path query.
     pub query: String,
     /// Limit from 1 to 200; omit to use the server default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u16>,
 }
 
@@ -383,7 +349,7 @@ pub enum FileSearchKind {
 
 /// Directory root used to search files or resolve relative file paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum FileRoot {
     /// Use the thread's working directory.
     Thread {
@@ -410,12 +376,10 @@ pub struct LineWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadFile {
     /// Optional workspace root used to resolve relative paths.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<FileRoot>,
     /// Absolute path, `~`-prefixed path, or path relative to `root`.
     pub path: String,
     /// Optional 1-based line window for text files.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<LineWindow>,
 }
 
@@ -434,7 +398,7 @@ pub struct FileContent {
 
 /// Typed content payload returned by `files.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum FileBody {
     /// UTF-8 text or source code (possibly windowed).
     Text {
@@ -445,13 +409,10 @@ pub enum FileBody {
         /// Number of lines in `text`.
         line_count: u32,
         /// Total line count when the window reaches EOF.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         total_lines: Option<u32>,
         /// Whether the returned content excludes part of the file.
-        #[serde(default)]
         truncated: bool,
         /// Whether additional lines follow this window.
-        #[serde(default)]
         has_more: bool,
     },
     /// Raster or vector image whose bytes are fetched via `file.read`.
@@ -459,7 +420,6 @@ pub enum FileBody {
     /// Non-text binary file or image exceeding the preview byte limit.
     Binary {
         /// Whether an image exceeded the inline preview size ceiling.
-        #[serde(default)]
         too_large: bool,
     },
 }
@@ -467,7 +427,6 @@ pub enum FileBody {
 /// Metadata for one content-addressed attachment visible to a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobInfo {
-    #[serde(flatten)]
     pub reference: crate::BlobRef,
     /// Decoded byte length on disk.
     pub size: u64,
@@ -485,11 +444,9 @@ pub struct BlobInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendInput {
     pub thread: ThreadId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<crate::Prompt>,
     /// Idempotency key scoped to the caller and thread. Retrying with the same
     /// key returns the existing run.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<crate::IdempotencyKey>,
 }
 
@@ -498,9 +455,7 @@ pub struct SendInput {
 pub struct ListRequests {
     pub thread: ThreadId,
     /// Return requests with an id greater than this one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<HarnessRequestId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u16>,
 }
 
@@ -508,7 +463,6 @@ pub struct ListRequests {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestPage {
     pub requests: Vec<RunRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<HarnessRequestId>,
 }
 
@@ -517,26 +471,6 @@ pub struct RequestPage {
 pub struct Sent {
     /// The run the input became.
     pub run: RunId,
-}
-
-/// Bytes carried as a base64 string inside an ordinary JSON-RPC value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Base64Bytes(pub Vec<u8>);
-
-impl Serialize for Base64Bytes {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&base64::prelude::BASE64_STANDARD.encode(&self.0))
-    }
-}
-
-impl<'de> Deserialize<'de> for Base64Bytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        base64::prelude::BASE64_STANDARD
-            .decode(encoded)
-            .map(Self)
-            .map_err(serde::de::Error::custom)
-    }
 }
 
 /// `blob.read` params: read one content-addressed blob by digest.
@@ -554,14 +488,13 @@ pub struct BlobContent {
     /// Media type of the returned bytes.
     pub mime: String,
     /// Whole blob bytes.
-    pub data: Base64Bytes,
+    pub data: crate::WireBytes,
 }
 
 /// `file.read` params: the whole file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadFileBytes {
     /// Optional workspace root used to resolve relative paths.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<FileRoot>,
     /// Absolute path, `~`-prefixed path, or path relative to `root`.
     pub path: String,
@@ -575,27 +508,27 @@ pub struct FileBytes {
     /// Media type of the returned bytes.
     pub mime: String,
     /// Whole file bytes.
-    pub data: Base64Bytes,
+    pub data: crate::WireBytes,
 }
 
-/// `entry.read` params: one stored transcript entry's serialized payload.
+/// `entry.read` params: one stored transcript entry, whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadEntry {
     /// Thread owning the entry (membership verified on every read).
     pub thread: ThreadId,
     /// Stored entry row id.
     pub entry: EntryId,
-    /// Most decoded bytes the caller will accept.
+    /// Most encoded bytes the caller will accept.
     pub max_bytes: u64,
 }
 
 /// `entry.read` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryContent {
-    /// Row revision the bytes were read at.
+    /// Row revision the entry was read at.
     pub revision: u64,
-    /// Serialized entry payload.
-    pub data: Base64Bytes,
+    /// The whole stored entry.
+    pub data: crate::EntryData,
 }
 
 /// `request.body` params: the whole body of a pending harness question.
@@ -617,5 +550,5 @@ pub struct PutBlob {
     /// Media type.
     pub mime: String,
     /// Whole blob bytes.
-    pub data: Base64Bytes,
+    pub data: crate::WireBytes,
 }

@@ -298,8 +298,9 @@ async fn answers(
                 row.value_number
                     .as_deref()
                     .ok_or_else(malformed)?
-                    .parse()
-                    .map_err(Error::corrupt)?,
+                    .parse::<serde_json::Number>()
+                    .map_err(Error::corrupt)?
+                    .into(),
             ),
             "text" => FormValue::Text(row.value_text.ok_or_else(malformed)?),
             "choices" => FormValue::Choices(

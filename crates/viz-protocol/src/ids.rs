@@ -7,7 +7,7 @@
 //! [`ContextV7`] counter keeps ids minted within the same millisecond strictly
 //! increasing.
 
-use std::{borrow::Cow, fmt, str::FromStr, sync::Mutex};
+use std::{fmt, str::FromStr, sync::Mutex};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use uuid::{ContextV7, Timestamp, Uuid};
@@ -131,16 +131,25 @@ macro_rules! ids {
             }
         }
 
+        /// The prefixed string in JSON; the UUID's 16 bytes in postcard.
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_str(self)
+                if serializer.is_human_readable() {
+                    serializer.collect_str(self)
+                } else {
+                    self.0.as_bytes().serialize(serializer)
+                }
             }
         }
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let text = Cow::<'de, str>::deserialize(deserializer)?;
-                text.parse().map_err(D::Error::custom)
+                if deserializer.is_human_readable() {
+                    let text = String::deserialize(deserializer)?;
+                    text.parse().map_err(D::Error::custom)
+                } else {
+                    <[u8; 16]>::deserialize(deserializer).map(|bytes| Self(Uuid::from_bytes(bytes)))
+                }
             }
         }
     )*};

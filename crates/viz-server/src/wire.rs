@@ -1,15 +1,16 @@
-//! Shared protocol types and the server's JSON-RPC envelope.
+//! Shared protocol types and the server's RPC envelope.
 
 use serde::Serialize;
-use serde_json::value::RawValue;
 pub(crate) use viz_acp::StoredAttachment;
-use viz_protocol::rpc::{ErrorCode, Response as JsonResponse, RpcError};
 pub(crate) use viz_protocol::{
     AttachmentCapabilities, ContextUsage as Usage, Entry, EntryData as NewEntry, EntryId,
-    EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn, Notification, Project,
-    PromptAttachment, Run, RunId, RunKind, RunStatus, SearchHit, SetupFailure,
-    SlashCommand as Command, ThreadId, ThreadState, WaitResult,
-    rpc::{Id, IncomingRequest as Request},
+    EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn, Project, PromptAttachment, Run,
+    RunId, RunKind, RunStatus, SearchHit, SetupFailure, SlashCommand as Command, ThreadId,
+    ThreadState, WaitResult,
+};
+use viz_protocol::{
+    Notification, WireBytes,
+    rpc::{ErrorCode, ResponseFrame, RpcError, RpcErrorData, ServerFrame},
 };
 
 use crate::error::{Error, Kind, RequestError};
@@ -34,8 +35,6 @@ pub(crate) const fn error_code(error: &Error) -> ErrorCode {
     }
     if let Error::Request(request) = error {
         return match request {
-            RequestError::Malformed(_) => ErrorCode::PARSE_ERROR,
-            RequestError::NotARequest(_) | RequestError::NoId => ErrorCode::INVALID_REQUEST,
             RequestError::UnknownMethod(_) => ErrorCode::METHOD_NOT_FOUND,
             RequestError::Forbidden(_) => ErrorCode::UNAUTHORIZED,
         };
@@ -67,35 +66,44 @@ const fn git_failure(error: &Error) -> Option<viz_protocol::GitFailure> {
     })
 }
 
-pub(crate) fn encode(value: impl Serialize) -> Result<Box<RawValue>, Error> {
-    Ok(serde_json::value::to_raw_value(&value)?)
-}
-
 /// Encodes a method's declared response type, so a route returning any other
 /// type fails to compile at the call site.
 pub(crate) fn encode_response<M: viz_protocol::Method>(
-    response: M::WireResponse,
-) -> Result<Box<RawValue>, Error> {
-    encode(response)
+    response: &M::WireResponse,
+) -> Result<Vec<u8>, Error> {
+    viz_protocol::encode(response).map_err(Error::Encode)
 }
 
-pub(crate) fn raw_params<'a>(request: &'a Request<'_>) -> &'a str {
-    request.params.as_deref().map_or("{}", RawValue::get)
-}
-
-/// Maps a server error to the JSON-RPC error carried on the wire.
+/// Maps a server error to the RPC error carried on the wire.
 pub(crate) fn rpc_error(error: &Error) -> RpcError {
     RpcError {
         code: error_code(error),
         message: viz_rpc::report(error),
-        data: git_failure(error).and_then(|failure| serde_json::to_value(failure).ok()),
+        data: git_failure(error).map(RpcErrorData::Git),
     }
 }
 
-/// Encodes one JSON-RPC reply, shared by the hello handshake and sessions.
-pub(crate) fn encode_reply<T: Serialize>(
-    id: Id<'_>,
+/// Encodes one response frame around an encoded result, shared by the hello
+/// handshake and sessions.
+pub(crate) fn encode_reply(
+    id: u64,
+    result: Result<Vec<u8>, RpcError>,
+) -> Result<Vec<u8>, postcard::Error> {
+    viz_protocol::encode(&ServerFrame::<Notification>::Response(ResponseFrame {
+        id,
+        result: result.map(WireBytes),
+    }))
+}
+
+/// Encodes one response frame around a value, shared by the hello handshake
+/// and sessions.
+pub(crate) fn encode_value_reply<T: Serialize>(
+    id: u64,
     result: Result<T, RpcError>,
-) -> serde_json::Result<String> {
-    serde_json::to_string(&JsonResponse::new(id, result))
+) -> Result<Vec<u8>, postcard::Error> {
+    let result = match result {
+        Ok(value) => Ok(viz_protocol::encode(&value)?),
+        Err(error) => Err(error),
+    };
+    encode_reply(id, result)
 }

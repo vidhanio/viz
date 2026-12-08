@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     process::{Child, Command},
     time,
 };
@@ -30,17 +30,48 @@ use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
         AnswerRequest, Body, CapacityWait, ConfigureThread, CreateProject, DelegateThread,
-        DeleteThread, Entry, EntryAnchor, EntryData, FormValue, Harness, HarnessOptions,
-        HarnessRequestId, IdempotencyKey, LaunchThread, Launched, ListChildren, ListEntries,
-        ListEnvironments, ListHarnesses, ListRequests, ListThreads, LiveTurn, OptionChange,
-        OptionRole, OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild,
-        ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
-        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
-        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadState,
-        ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitThread, WatchGeneration,
-        WorktreeTarget, limits, rpc::ErrorCode,
+        DeleteThread, Entry, EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness,
+        HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey,
+        LaunchThread, Launched, ListChildren, ListEntries, ListEnvironments, ListHarnesses,
+        ListRequests, ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
+        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild, ReadThreadState,
+        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
+        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
+        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitThread,
+        WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode, limits,
+        rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
+
+fn pack_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .expect("frame fits u32")
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(payload);
+    out
+}
+
+async fn write_raw_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
+    writer.write_all(&pack_frame(payload)).await?;
+    Ok(())
+}
+
+async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>> {
+    let mut header = [0_u8; 4];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let len = usize::try_from(u32::from_be_bytes(header))?;
+    let mut body = vec![0_u8; len];
+    reader.read_exact(&mut body).await?;
+    Ok(Some(body))
+}
 
 /// `viz` exit statuses the tests branch on, as `viz --help` lists them.
 const EXIT_CANCELLED: i32 = 4;
@@ -268,7 +299,7 @@ impl TestClient {
         })
     }
 
-    const fn hello(&self) -> &viz_client::protocol::Hello {
+    const fn hello(&self) -> &Hello {
         &self.connection.hello
     }
 
@@ -656,29 +687,29 @@ impl PageHold {
         mut hold: Option<Hold>,
     ) -> Result<()> {
         let server = tokio::net::UnixStream::connect(&upstream).await?;
-        let (client_read, mut client_write) = client.into_split();
+        let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = server.into_split();
         tokio::spawn(async move { tokio::io::copy(&mut server_read, &mut client_write).await });
-        let mut requests = BufReader::new(client_read);
-        let mut line = Vec::new();
-        while requests.read_until(b'\n', &mut line).await? > 0 {
-            if let Some((held, release)) = hold.take_if(|_| Self::requests_next_page(&line)) {
+        while let Some(frame) = read_raw_frame(&mut client_read).await? {
+            if let Some((held, release)) = hold.take_if(|_| Self::requests_next_page(&frame)) {
                 ensure!(
                     held.send(()).is_ok(),
                     "the test stopped waiting for the page"
                 );
                 release.await?;
             }
-            server_write.write_all(&line).await?;
-            line.clear();
+            write_raw_frame(&mut server_write, &frame).await?;
         }
         server_write.shutdown().await?;
         Ok(())
     }
 
-    fn requests_next_page(line: &[u8]) -> bool {
-        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|request| {
-            request["method"] == "workspace.watch" && request["params"]["next"] == true
+    fn requests_next_page(frame: &[u8]) -> bool {
+        decode::<RequestFrame>(frame).is_ok_and(|request| {
+            request.method == WatchWorkspace::NAME
+                && request
+                    .params::<WatchWorkspace>()
+                    .is_ok_and(|params| params.next)
         })
     }
 }
@@ -1084,40 +1115,69 @@ async fn the_hello_is_the_handshake() -> Result<()> {
         // The server keeps bytes read alongside the hello: the first call
         // arrives in the same write and must not be dropped with the buffer.
         let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
-        let pipelined = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
-             \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"environments.list\",\
-             \"params\":{{}}}}\n"
-        );
-        stream.write_all(pipelined.as_bytes()).await?;
-        let mut reader = BufReader::new(stream);
-        let mut hello_reply = String::new();
-        let mut list_reply = String::new();
-        reader.read_line(&mut hello_reply).await?;
-        reader.read_line(&mut list_reply).await?;
+        let hello_req = encode(&RequestFrame::new(
+            1,
+            HELLO,
+            &HelloRequest {
+                protocol: PROTOCOL_VERSION,
+                environment: None,
+                peer: None,
+            },
+        )?)?;
+        let list_req = encode(&RequestFrame::new(
+            2,
+            ListEnvironments::NAME,
+            &ListEnvironments {},
+        )?)?;
+        let mut pipelined = pack_frame(&hello_req);
+        pipelined.extend_from_slice(&pack_frame(&list_req));
+        stream.write_all(&pipelined).await?;
+        let hello_frame = read_raw_frame(&mut stream)
+            .await?
+            .context("missing hello reply")?;
+        let list_frame = read_raw_frame(&mut stream)
+            .await?
+            .context("missing list reply")?;
+        let ServerFrame::Response(hello_resp) = decode::<ServerFrame>(&hello_frame)? else {
+            bail!("expected hello response");
+        };
+        let hello: Hello = decode(&hello_resp.result.expect("hello ok").0)?;
+        let ServerFrame::Response(list_resp) = decode::<ServerFrame>(&list_frame)? else {
+            bail!("expected list response");
+        };
+        let env_list: EnvironmentList = decode(&list_resp.result.expect("list ok").0)?;
         ensure!(
-            hello_reply.contains(r#""environment":"smoke""#)
-                && list_reply.contains(r#""environments""#),
-            "pipelined bytes were lost: {hello_reply:?} {list_reply:?}"
+            hello.environment == "smoke" && !env_list.environments.is_empty(),
+            "pipelined bytes were lost: {hello:?} {env_list:?}"
         );
 
         // Reject both older and newer wire versions before any session.
         for version in [PROTOCOL_VERSION + 1, PROTOCOL_VERSION - 1] {
             let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
-            let request = format!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":"hello","params":{{"protocol":{version}}}}}"#
-            );
-            stream.write_all(request.as_bytes()).await?;
-            stream.write_all(b"\n").await?;
-            let mut reader = BufReader::new(stream);
-            let mut response = String::new();
-            reader.read_line(&mut response).await?;
+            let req = encode(&RequestFrame::new(
+                1,
+                HELLO,
+                &HelloRequest {
+                    protocol: version,
+                    environment: None,
+                    peer: None,
+                },
+            )?)?;
+            write_raw_frame(&mut stream, &req).await?;
+            let frame = read_raw_frame(&mut stream)
+                .await?
+                .context("missing protocol refusal")?;
+            let ServerFrame::Response(response) = decode::<ServerFrame>(&frame)? else {
+                bail!("expected response frame");
+            };
+            let error = response.result.expect_err("wrong version accepted");
             ensure!(
-                response.contains(r#""code":-32602"#)
-                    && response.contains(r#""reason":"protocol""#)
-                    && response.contains(&format!(r#""server":{PROTOCOL_VERSION}"#)),
-                "protocol {version} was not refused at the hello: {response}"
+                error.code == ErrorCode::INVALID_PARAMS
+                    && error.data
+                        == Some(RpcErrorData::Hello(HelloError::Protocol {
+                            server: PROTOCOL_VERSION,
+                        })),
+                "protocol {version} was not refused at the hello: {error:?}"
             );
         }
         Ok(())
@@ -1135,19 +1195,20 @@ async fn an_unreadable_reply_fails_the_call() -> Result<()> {
     let socket = root.path().join("malformed.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await?;
-        let mut lines = BufReader::new(stream);
-        let mut hello = String::new();
-        lines.read_line(&mut hello).await?;
-        let reply = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"protocol\":{PROTOCOL_VERSION},\
-             \"version\":\"test\",\"environment\":\"fake\",\
-             \"host\":\"00000000-0000-0000-0000-000000000000\"}}}}\n"
-        );
-        lines.write_all(reply.as_bytes()).await?;
-        let mut call = String::new();
-        lines.read_line(&mut call).await?;
-        lines.write_all(b"{\"id\":1\n").await?;
+        let (mut stream, _) = listener.accept().await?;
+        let _hello = read_raw_frame(&mut stream).await?;
+        let reply = encode(&ServerFrame::<()>::Response(ResponseFrame {
+            id: 0,
+            result: Ok(WireBytes(encode(&Hello {
+                protocol: PROTOCOL_VERSION,
+                version: "test".into(),
+                environment: "fake".into(),
+                host: HostId::try_from("00000000-0000-0000-0000-000000000000".to_owned())?,
+            })?)),
+        }))?;
+        write_raw_frame(&mut stream, &reply).await?;
+        let _call = read_raw_frame(&mut stream).await?;
+        write_raw_frame(&mut stream, &[0xff, 0xff, 0xff]).await?;
         Ok::<_, anyhow::Error>(())
     });
     let endpoint = Endpoint::Unix { path: socket };
@@ -1175,19 +1236,41 @@ async fn a_half_closed_connection_drains_its_replies() -> Result<()> {
     let result = time::timeout(Duration::from_secs(30), async {
         drop(connect(&mut server, &daemon.endpoint()).await?);
         let mut stream = tokio::net::UnixStream::connect(&daemon.socket).await?;
-        let requests = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
-             \"params\":{{\"protocol\":{PROTOCOL_VERSION}}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"environments.list\",\
-             \"params\":{{}}}}\n"
-        );
-        stream.write_all(requests.as_bytes()).await?;
+        let hello_req = encode(&RequestFrame::new(
+            1,
+            HELLO,
+            &HelloRequest {
+                protocol: PROTOCOL_VERSION,
+                environment: None,
+                peer: None,
+            },
+        )?)?;
+        let list_req = encode(&RequestFrame::new(
+            2,
+            ListEnvironments::NAME,
+            &ListEnvironments {},
+        )?)?;
+        let mut requests = pack_frame(&hello_req);
+        requests.extend_from_slice(&pack_frame(&list_req));
+        stream.write_all(&requests).await?;
         stream.shutdown().await?;
-        let mut replies = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut replies).await?;
+        let hello_frame = read_raw_frame(&mut stream)
+            .await?
+            .context("half-closed connection dropped hello reply")?;
+        let list_frame = read_raw_frame(&mut stream)
+            .await?
+            .context("half-closed connection dropped list reply")?;
+        let ServerFrame::Response(hello_resp) = decode::<ServerFrame>(&hello_frame)? else {
+            bail!("expected hello response");
+        };
+        let hello: Hello = decode(&hello_resp.result.expect("hello ok").0)?;
+        let ServerFrame::Response(list_resp) = decode::<ServerFrame>(&list_frame)? else {
+            bail!("expected list response");
+        };
+        let env_list: EnvironmentList = decode(&list_resp.result.expect("list ok").0)?;
         ensure!(
-            replies.contains(r#""environment":"smoke""#) && replies.contains(r#""environments""#),
-            "a half-closed connection dropped a reply: {replies:?}"
+            hello.environment == "smoke" && !env_list.environments.is_empty(),
+            "a half-closed connection dropped a reply: {hello:?} {env_list:?}"
         );
         Ok::<_, anyhow::Error>(())
     })
@@ -1215,7 +1298,7 @@ async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()
             mime: "text/plain".into(),
         },
     );
-    driver
+    let sent = driver
         .request(&SendInput {
             thread,
             prompt: Some(prompt),
@@ -1227,6 +1310,19 @@ async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()
         driver.request(&list),
     )?;
     ensure!(download.bytes == bytes, "the attachment changed in transit");
+    let settled = driver
+        .request(&WaitThread {
+            thread,
+            run: Some(sent.run),
+            timeout_ms: Some(10_000),
+        })
+        .await?;
+    ensure!(
+        settled
+            .run
+            .is_some_and(|run| run.state.status().is_settled()),
+        "the attachment prompt did not settle"
+    );
     Ok(())
 }
 
@@ -1695,21 +1791,40 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
         // The proxy must preserve bytes read alongside the gateway hello too:
         // write the handshake and a peer-served call in the same packet.
         let mut stream = tokio::net::UnixStream::connect(&origin.socket).await?;
-        let requests = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\
-             \"params\":{{\"protocol\":{PROTOCOL_VERSION},\"environment\":\"peer\"}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"threads.list\",\"params\":{{}}}}\n"
-        );
-        stream.write_all(requests.as_bytes()).await?;
-        let mut reader = BufReader::new(stream);
-        let mut hello_reply = String::new();
-        let mut list_reply = String::new();
-        reader.read_line(&mut hello_reply).await?;
-        reader.read_line(&mut list_reply).await?;
+        let hello_req = encode(&RequestFrame::new(
+            1,
+            HELLO,
+            &HelloRequest {
+                protocol: PROTOCOL_VERSION,
+                environment: Some("peer".to_owned()),
+                peer: None,
+            },
+        )?)?;
+        let list_req = encode(&RequestFrame::new(
+            2,
+            ListThreads::NAME,
+            &ListThreads::default(),
+        )?)?;
+        let mut requests = pack_frame(&hello_req);
+        requests.extend_from_slice(&pack_frame(&list_req));
+        stream.write_all(&requests).await?;
+        let hello_frame = read_raw_frame(&mut stream)
+            .await?
+            .context("proxy dropped hello reply")?;
+        let list_frame = read_raw_frame(&mut stream)
+            .await?
+            .context("proxy dropped list reply")?;
+        let ServerFrame::Response(hello_resp) = decode::<ServerFrame>(&hello_frame)? else {
+            bail!("expected hello response");
+        };
+        let hello: Hello = decode(&hello_resp.result.expect("hello ok").0)?;
+        let ServerFrame::Response(list_resp) = decode::<ServerFrame>(&list_frame)? else {
+            bail!("expected list response");
+        };
+        let threads: ThreadList = decode(&list_resp.result.expect("list ok").0)?;
         ensure!(
-            hello_reply.contains(r#""environment":"peer""#) && list_reply.contains(r#""threads""#),
-            "the proxy dropped bytes buffered after its hello: \
-             {hello_reply:?} {list_reply:?}"
+            hello.environment == "peer" && threads.threads.is_empty(),
+            "the proxy dropped bytes buffered after its hello: {hello:?} {threads:?}"
         );
         let error = Client::connect(&origin.endpoint(), Some("alias"))
             .await
@@ -1739,8 +1854,7 @@ async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
     // appears even though the proxied client has closed.
     let path = origin.fake_ssh(&format!(
         "#!/bin/sh\n\
-         {{ while IFS= read -r line; do printf '%s\\n' \"$line\"; done; \
-           : > \"$VIZ_TEST_EOF_MARKER\"; }} | \
+         {{ cat; : > \"$VIZ_TEST_EOF_MARKER\"; }} | \
          exec {}\n",
         ssh_forward()
     ))?;
@@ -2363,7 +2477,7 @@ async fn drafts_change_only_at_the_revision_read() -> Result<()> {
             daemon.cli_json(&args).await
         };
         let (_, saved) = draft("set", &["first"]).await?;
-        let first = saved["revision"]
+        let first = saved["saved"]["revision"]
             .as_u64()
             .context("no revision")?
             .to_string();
@@ -2373,7 +2487,7 @@ async fn drafts_change_only_at_the_revision_read() -> Result<()> {
             "a draft was overwritten: {conflict}"
         );
         let (_, saved) = draft("set", &["--revision", &first, "second"]).await?;
-        let second = saved["revision"].as_u64().context("no revision")?;
+        let second = saved["saved"]["revision"].as_u64().context("no revision")?;
         let (_, read) = draft("read", &[]).await?;
         ensure!(read["revision"].as_u64() == Some(second), "{read}");
         let (code, _) = draft("clear", &["--revision", &first]).await?;
@@ -2478,9 +2592,7 @@ async fn a_failed_worktree_removal_is_a_partial_deletion() -> Result<()> {
         fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
         let (code, deleted) = deleted?;
         ensure!(
-            code == Some(EXIT_PARTIAL)
-                && deleted["worktree"] == "removal_failed"
-                && deleted["path"] == worktree,
+            code == Some(EXIT_PARTIAL) && deleted["removal_failed"]["path"] == worktree,
             "the failed removal was not reported: {code:?} {deleted}"
         );
         let gone = daemon.cli_status(&["thread", "show", &thread]).await?;
@@ -5166,7 +5278,7 @@ async fn opaque_tool_metadata_keeps_the_tool_hydratable() -> Result<()> {
         );
 
         let requests = writer.requests();
-        let (rev, bytes) = viz_client::content::entry_revisioned(
+        let (rev, entry_data) = viz_client::content::entry_revisioned(
             &requests,
             thread,
             committed.id,
@@ -5178,7 +5290,7 @@ async fn opaque_tool_metadata_keeps_the_tool_hydratable() -> Result<()> {
             "hydrated revision {rev} did not match {}",
             committed.rev
         );
-        let EntryData::Transcript(transcript) = serde_json::from_slice::<EntryData>(&bytes)? else {
+        let EntryData::Transcript(transcript) = entry_data else {
             bail!("hydrated metadata tool had the wrong kind");
         };
         let Body::Tool(tool) = transcript.body else {
@@ -5266,7 +5378,7 @@ async fn oversized_tool_is_bounded_in_live_updates_and_history() -> Result<()> {
         assert_bounded_big_tool(entry)?;
 
         let requests = writer.requests();
-        let (rev, bytes) =
+        let (rev, entry_data) =
             viz_client::content::entry_revisioned(&requests, thread, entry.id, 16 * 1024 * 1024)
                 .await?;
         ensure!(
@@ -5274,7 +5386,7 @@ async fn oversized_tool_is_bounded_in_live_updates_and_history() -> Result<()> {
             "hydrated revision {rev} did not match {}",
             entry.rev
         );
-        let EntryData::Transcript(transcript) = serde_json::from_slice::<EntryData>(&bytes)? else {
+        let EntryData::Transcript(transcript) = entry_data else {
             bail!("hydrated big tool had the wrong kind");
         };
         let Body::Tool(tool) = transcript.body else {

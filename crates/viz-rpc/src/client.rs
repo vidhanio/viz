@@ -1,4 +1,4 @@
-//! Newline-delimited JSON-RPC connections.
+//! Connections that exchange length-prefixed postcard frames.
 
 use std::{
     collections::HashMap,
@@ -9,23 +9,21 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
-use serde_json::value::RawValue;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, ReadHalf},
+    io::{AsyncRead, AsyncWrite, BufReader, ReadHalf},
     net::UnixStream,
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 use viz_protocol::{
     HELLO, Hello, HelloRequest, ListEnvironments, Method, Notification, PROTOCOL_VERSION,
-    PeerHello,
-    rpc::{Id, Response},
+    PeerHello, decode, encode,
+    rpc::{RequestFrame, ResponseFrame, ServerFrame},
 };
 
 use crate::{
     Endpoint, Error, Result,
-    line::Lines,
+    frame::{Frames, write_frame},
     ssh::{SshProcess, SshStream},
 };
 
@@ -111,10 +109,10 @@ struct Call {
     id: u64,
     /// Attributes encode and decode failures to the method called.
     method: &'static str,
-    /// Encoded JSON-RPC request, written unchanged.
-    line: String,
-    /// Receives the raw result once the reply id matches.
-    reply: oneshot::Sender<Result<Box<RawValue>>>,
+    /// Encoded request frame, written unchanged.
+    frame: Vec<u8>,
+    /// Receives the encoded result once the reply id matches.
+    reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 
 /// Cancels a call if its caller drops before the reply arrives.
@@ -179,7 +177,7 @@ impl Transport {
         let _waited = status.wait_for(Option::is_some).await;
     }
 
-    async fn call(&self, method: &'static str, line: String, id: u64) -> Result<Box<RawValue>> {
+    async fn call(&self, method: &'static str, frame: Vec<u8>, id: u64) -> Result<Vec<u8>> {
         let (reply, result) = oneshot::channel();
         let mut cancel = Cancel {
             control: self.control.clone(),
@@ -189,7 +187,7 @@ impl Transport {
             .send(Call {
                 id,
                 method,
-                line,
+                frame,
                 reply,
             })
             .await
@@ -206,8 +204,9 @@ enum Failed {
     Io(std::io::Error),
     Eof,
     Timeout,
-    Encode(serde_json::Error),
-    Malformed(serde_json::Error),
+    Encode(postcard::Error),
+    /// The reply is not a handshake reply, with why.
+    Malformed(String),
     Error(Error),
 }
 
@@ -219,8 +218,8 @@ struct SshDial {
 
 /// A byte stream opened to an endpoint, before or during the handshake.
 struct Opened {
-    /// Buffered lines; bytes after the handshake stay buffered here.
-    lines: Lines<Box<dyn Io>>,
+    /// Buffered frames; bytes after the handshake stay buffered here.
+    frames: Frames<Box<dyn Io>>,
     /// Present for SSH endpoints, to explain handshake failures.
     ssh: Option<SshDial>,
 }
@@ -258,7 +257,7 @@ impl Opened {
             }
         };
         let mut opened = Self {
-            lines: Lines::new(io),
+            frames: Frames::new(io),
             ssh,
         };
         let result = timeout(HELLO_TIMEOUT, opened.exchange_hello(request)).await;
@@ -277,37 +276,42 @@ impl Opened {
         &mut self,
         request: &HelloRequest,
     ) -> std::result::Result<Hello, Failed> {
-        let line = serde_json::to_string(&viz_protocol::rpc::Request::new(
-            Id::Number(0),
-            HELLO,
-            request,
-        ))
-        .map_err(Failed::Encode)?;
-        self.lines.write(&line).await.map_err(Failed::Io)?;
-        let line = self
-            .lines
-            .next()
-            .await
-            .map_err(Failed::Io)?
-            .ok_or(Failed::Eof)?;
-        let ReplyHeader { id } =
-            serde_json::from_str::<ReplyHeader>(&line).map_err(Failed::Malformed)?;
-        if id.and_then(|id| id.as_u64()) != Some(0) {
+        let frame = RequestFrame::new(0, HELLO, request)
+            .and_then(|frame| encode(&frame))
+            .map_err(Failed::Encode)?;
+        self.frames.write(&frame).await.map_err(Failed::Io)?;
+        let frame = match self.frames.next().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Err(Failed::Eof),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(Failed::Malformed(error.to_string()));
+            }
+            Err(error) => return Err(Failed::Io(error)),
+        };
+        let ResponseFrame { id, result } = match decode::<ServerFrame>(&frame) {
+            Ok(ServerFrame::Response(response)) => response,
+            Ok(ServerFrame::Notification(_)) => {
+                return Err(Failed::Malformed(
+                    "a notification arrived before the handshake reply".to_owned(),
+                ));
+            }
+            Err(error) => return Err(Failed::Malformed(error.to_string())),
+        };
+        if id != 0 {
             return Err(Failed::Error(Error::Closed(
                 "the server answered another handshake id".into(),
             )));
         }
-        let response: Response<'_, Hello> =
-            serde_json::from_str(&line).map_err(Failed::Malformed)?;
-        let hello = response
-            .payload
-            .into_result()
-            .map_err(|error| Failed::Error(Error::from_rpc(HELLO, error)))?;
-        if hello.protocol != PROTOCOL_VERSION {
-            return Err(Failed::Error(Error::Protocol {
-                server: hello.protocol,
-            }));
+        let reply = result.map_err(|error| Failed::Error(Error::from_rpc(HELLO, error)))?;
+        // `protocol` leads the reply in every version, so another version
+        // reads as a mismatch even when the rest of its reply differs.
+        let protocol = viz_protocol::leading_protocol(&reply.0)
+            .map_err(|error| Failed::Malformed(error.to_string()))?;
+        if protocol != PROTOCOL_VERSION {
+            return Err(Failed::Error(Error::Protocol { server: protocol }));
         }
+        let hello: Hello =
+            decode(&reply.0).map_err(|error| Failed::Malformed(error.to_string()))?;
         if let Some(expected) = request.environment.as_deref()
             && expected != hello.environment
         {
@@ -334,20 +338,20 @@ impl Opened {
                 self.io_failure("the server did not answer the handshake")
                     .await
             }
-            Failed::Encode(source) => Error::Decode {
+            Failed::Encode(source) => Error::Encode {
                 method: HELLO,
                 source,
             },
-            Failed::Malformed(source) => match self.ssh {
+            Failed::Malformed(detail) => match self.ssh {
                 Some(SshDial {
                     destination,
                     process,
                 }) => {
                     let error = process
-                        .failure(&destination, &format!("invalid handshake: {source}"))
+                        .failure(&destination, &format!("invalid handshake: {detail}"))
                         .await;
                     match error {
-                        // A complete line that is not a handshake reply is a
+                        // A reply that is not a handshake reply is a
                         // remote configuration or command error: retrying the
                         // same SSH destination cannot repair it.
                         Error::Ssh { message, .. } => Error::Ssh {
@@ -364,10 +368,7 @@ impl Opened {
                         | Error::Protocol { .. }) => error,
                     }
                 }
-                None => Error::Decode {
-                    method: HELLO,
-                    source,
-                },
+                None => Error::Closed(format!("invalid handshake: {detail}").into()),
             },
         }
     }
@@ -394,7 +395,7 @@ pub async fn dial_peer(
     hello: &HelloRequest,
 ) -> Result<(BufReader<Box<dyn Io>>, Hello)> {
     let (opened, hello) = Opened::connect(endpoint, hello).await?;
-    Ok((opened.lines.into_inner(), hello))
+    Ok((opened.frames.into_inner(), hello))
 }
 
 impl Client {
@@ -474,19 +475,14 @@ impl Client {
         };
         // Split the buffered reader so already-read frames stay on the read
         // half while the writer drains its own queue independently.
-        let (read, mut write) = tokio::io::split(opened.lines.into_inner());
-        let (outgoing, mut lines) = mpsc::channel::<String>(WRITE_QUEUE);
+        let (read, mut write) = tokio::io::split(opened.frames.into_inner());
+        let (outgoing, mut frames) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
         // There is deliberately no write timeout: a blocked peer write must
         // not close a healthy connection, while the reader stays free to
         // notice EOF.
         let writer = tokio::spawn(async move {
-            while let Some(line) = lines.recv().await {
-                let result = async {
-                    write.write_all(line.as_bytes()).await?;
-                    write.write_all(b"\n").await
-                }
-                .await;
-                if let Err(error) = result {
+            while let Some(frame) = frames.recv().await {
+                if let Err(error) = write_frame(&mut write, &frame).await {
                     let _sent = control.send(Control::Close(
                         format!("writing to the server: {error}").into(),
                     ));
@@ -495,7 +491,7 @@ impl Client {
             }
         });
         let actor = Actor {
-            reader: Lines::new(read),
+            reader: Frames::new(read),
             calls: call_rx,
             control: control_rx,
             writer: outgoing,
@@ -576,25 +572,15 @@ impl Client {
         };
         let method = M::NAME;
         let id = transport.next_id.fetch_add(1, Ordering::Relaxed);
-        let line = serde_json::to_string(&viz_protocol::rpc::Request::new(
-            Id::Number(id),
-            method,
-            params,
-        ))
-        .map_err(|source| Error::Encode { method, source })?;
-        let value = transport.call(method, line, id).await?;
-        serde_json::from_str(value.get()).map_err(|source| Error::Decode { method, source })
+        let frame = RequestFrame::new(id, method, params)
+            .and_then(|frame| encode(&frame))
+            .map_err(|source| Error::Encode { method, source })?;
+        let result = transport.call(method, frame, id).await?;
+        decode(&result).map_err(|source| Error::Decode { method, source })
     }
 }
 
-/// The id of a reply, read before its body so a mismatched reply never reaches
-/// a caller's decoder.
-#[derive(Deserialize)]
-struct ReplyHeader {
-    id: Option<serde_json::Value>,
-}
-
-type Reader = Lines<ReadHalf<BufReader<Box<dyn Io>>>>;
+type Reader = Frames<ReadHalf<BufReader<Box<dyn Io>>>>;
 
 /// Owns the read side, pending calls, and notification queue for a connection.
 struct Actor {
@@ -603,10 +589,10 @@ struct Actor {
     calls: mpsc::Receiver<Call>,
     /// Close and cancellation instructions.
     control: mpsc::UnboundedReceiver<Control>,
-    /// Sends encoded lines to the independent writer task.
-    writer: mpsc::Sender<String>,
+    /// Sends encoded frames to the independent writer task.
+    writer: mpsc::Sender<Vec<u8>>,
     /// Capacity reserved for the next call, held while no call is ready.
-    permit: Option<mpsc::OwnedPermit<String>>,
+    permit: Option<mpsc::OwnedPermit<Vec<u8>>>,
     /// Publishes the close reason to all clones.
     status: watch::Sender<Option<Arc<str>>>,
     /// Bounded notification queue; overflow closes the connection.
@@ -620,7 +606,7 @@ struct Actor {
 /// A call already written, kept until its reply can be decoded.
 struct Pending {
     method: &'static str,
-    reply: oneshot::Sender<Result<Box<RawValue>>>,
+    reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 
 impl Actor {
@@ -671,11 +657,11 @@ impl Actor {
                     }
                     self.pending.insert(call.id, Pending { method: call.method, reply: call.reply });
                     let permit = self.permit.take().expect("a writer permit is reserved");
-                    permit.send(call.line);
+                    permit.send(call.frame);
                 },
-                line = self.reader.next() => match line {
-                    Ok(Some(line)) => {
-                        if let Some(reason) = self.receive(&line) {
+                frame = self.reader.next() => match frame {
+                    Ok(Some(frame)) => {
+                        if let Some(reason) = self.receive(&frame) {
                             return reason;
                         }
                     }
@@ -686,54 +672,43 @@ impl Actor {
         }
     }
 
-    /// Routes one line from the server by its id, before decoding its body.
+    /// Routes one frame from the server: a response to its caller by id, a
+    /// notification to the queue.
     ///
-    /// Decoding only after the id matches the pending method keeps a malformed
-    /// reply from hanging its caller. A line that cannot even be read as a
-    /// reply header closes the connection, so every pending caller fails.
-    /// Unknown ids are ignored: they belong to calls cancelled after they were
-    /// written.
-    fn receive(&mut self, line: &str) -> Option<Arc<str>> {
-        let ReplyHeader { id } = match serde_json::from_str::<ReplyHeader>(line) {
-            Ok(header) => header,
+    /// A response's result is decoded by its caller, so a malformed result
+    /// fails that call without hanging it. A frame that cannot be read at all
+    /// closes the connection, so every pending caller fails. Unknown ids are
+    /// ignored: they belong to calls cancelled after they were written.
+    fn receive(&mut self, frame: &[u8]) -> Option<Arc<str>> {
+        let frame = match decode::<ServerFrame>(frame) {
+            Ok(frame) => frame,
             Err(error) => {
-                return Some(format!("the server sent an unreadable reply: {error}").into());
+                return Some(format!("the server sent an unreadable frame: {error}").into());
             }
         };
-        let Some(id) = id else {
-            return self.notification(line);
-        };
-        let Some(id) = id.as_u64() else {
-            return Some("the server sent a response with a non-numeric id".into());
-        };
-        let pending = self.pending.remove(&id)?;
-        let reply = match serde_json::from_str::<Response<'_, Box<RawValue>>>(line) {
-            Ok(response) => response
-                .payload
-                .into_result()
-                .map_err(|error| Error::from_rpc(pending.method, error)),
-            Err(source) => Err(Error::Decode {
-                method: pending.method,
-                source,
-            }),
-        };
-        let _sent = pending.reply.send(reply);
-        None
+        match frame {
+            ServerFrame::Response(ResponseFrame { id, result }) => {
+                let pending = self.pending.remove(&id)?;
+                let reply = result
+                    .map(|bytes| bytes.0)
+                    .map_err(|error| Error::from_rpc(pending.method, error));
+                let _sent = pending.reply.send(reply);
+                None
+            }
+            ServerFrame::Notification(note) => self.notification(note),
+        }
     }
 
     /// Delivers one notification, or returns a close reason on overflow.
-    fn notification(&self, line: &str) -> Option<Arc<str>> {
+    fn notification(&self, note: Notification) -> Option<Arc<str>> {
         if !self.deliver {
             return None;
         }
-        match serde_json::from_str::<Notification>(line) {
-            Ok(note) => match self.notifications.try_send(note) {
-                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    Some("the notification queue overflowed".into())
-                }
-            },
-            Err(error) => Some(format!("the server sent an invalid notification: {error}").into()),
+        match self.notifications.try_send(note) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Some("the notification queue overflowed".into())
+            }
         }
     }
 }

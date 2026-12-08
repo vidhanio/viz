@@ -46,7 +46,7 @@ pub struct ThreadSnapshot {
 /// Changes to the thread view and runtime. Entries are committed before the
 /// live tail is updated, so a consumer can replace a preview with durable text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum ThreadChange {
     Upsert(Vec<Entry>),
     Reset,
@@ -59,7 +59,6 @@ pub enum ThreadChange {
 pub struct WatchWorkspace {
     pub stream: WatchGeneration,
     /// Continue reading a frozen directory baseline on this connection.
-    #[serde(default)]
     pub next: bool,
 }
 
