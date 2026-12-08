@@ -8,7 +8,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
@@ -45,6 +45,10 @@ pub(super) enum ThreadMsg {
         reply: oneshot::Sender<Result<(), Error>>,
     },
     Title(String),
+    CancelSubagent {
+        session_id: String,
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
     Housekeep(Box<threads::Binding>, Housekeeping),
     Close(oneshot::Sender<()>),
 }
@@ -99,6 +103,10 @@ impl Supervisor {
             if reply.send(()).is_err() {
                 tracing::debug!("thread close caller stopped waiting");
             }
+            return;
+        }
+        if let ThreadMsg::CancelSubagent { reply, .. } = message {
+            drop(reply.send(Err(Error::unavailable("thread has no active session"))));
             return;
         }
         let (send, inbox) = mpsc::unbounded_channel();
@@ -175,6 +183,7 @@ pub(super) struct ThreadInbox {
     inbox: Inbox,
     events: mpsc::Receiver<ClientRequest>,
     notices: mpsc::Receiver<SessionNotice>,
+    control: watch::Receiver<Option<viz_acp::SessionControl>>,
     deferred: VecDeque<ThreadMsg>,
     closed: Option<oneshot::Sender<()>>,
     lifetime: CancellationToken,
@@ -228,22 +237,7 @@ impl ThreadInbox {
             tokio::select! {
                 biased;
                 message = self.inbox.recv(), if !self.lifetime.is_cancelled() => {
-                    match message {
-                        Some(ThreadMsg::Wake) => wake = true,
-                        Some(ThreadMsg::Close(reply)) => self.close(reply),
-                        Some(mut message) => {
-                            // The claim may have won the race with an idle
-                            // configuration. Its intent is already durable.
-                            if turn.is_some()
-                                && let ThreadMsg::Configure { reply, .. } = &mut message
-                                && let Some(reply) = reply.take()
-                            {
-                                drop(reply.send(Ok(())));
-                            }
-                            self.deferred.push_back(message);
-                        }
-                        None => self.lifetime.cancel(),
-                    }
+                    self.handle_drive_message(ws, turn.is_some(), message, &mut wake);
                 }
                 result = &mut effect => {
                     return (result, replies.into_ids());
@@ -270,6 +264,38 @@ impl ThreadInbox {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_drive_message(
+        &mut self,
+        ws: &Workspace,
+        in_turn: bool,
+        message: Option<ThreadMsg>,
+        wake: &mut bool,
+    ) {
+        match message {
+            Some(ThreadMsg::Wake) => *wake = true,
+            Some(ThreadMsg::Close(reply)) => self.close(reply),
+            Some(ThreadMsg::CancelSubagent { session_id, reply }) => {
+                let control = self.control.borrow().clone();
+                ws.jobs.spawn(async move {
+                    let result = cancel_subagent_with_control(control, &session_id).await;
+                    drop(reply.send(result));
+                });
+            }
+            Some(mut message) => {
+                // The claim may have won the race with an idle
+                // configuration. Its intent is already durable.
+                if in_turn
+                    && let ThreadMsg::Configure { reply, .. } = &mut message
+                    && let Some(reply) = reply.take()
+                {
+                    drop(reply.send(Ok(())));
+                }
+                self.deferred.push_back(message);
+            }
+            None => self.lifetime.cancel(),
         }
     }
 
@@ -310,6 +336,34 @@ pub(super) fn wake(supervisor: &mpsc::UnboundedSender<SupervisorMsg>, thread: Th
 
 pub(super) fn supervisor_closed() -> Error {
     Error::unavailable("thread supervisor stopped")
+}
+
+async fn cancel_subagent_with_control(
+    control: Option<viz_acp::SessionControl>,
+    session_id: &str,
+) -> Result<(), Error> {
+    let Some(control) = control.filter(|ctrl| !ctrl.is_closed()) else {
+        return Err(Error::unavailable("thread has no active session"));
+    };
+    let Some(snapshot) = control.try_snapshot().await else {
+        return Err(Error::unavailable("thread has no active session"));
+    };
+    let Some(subagent) = snapshot
+        .subagents
+        .iter()
+        .find(|subagent| subagent.session_id == session_id)
+    else {
+        return Err(Error::invalid(format!(
+            "unknown subagent session {session_id}"
+        )));
+    };
+    if !subagent.can_cancel {
+        return Err(Error::invalid(format!(
+            "subagent session {session_id} cannot be cancelled"
+        )));
+    }
+    control.cancel_subagent(session_id).await?;
+    Ok(())
 }
 
 impl Workspace {
@@ -374,7 +428,7 @@ impl Workspace {
         self.jobs.spawn(async move {
             let (requests, events) = mpsc::channel(32);
             let (notices_tx, notices) = mpsc::channel(32);
-            let slot = SessionSlot::new(viz_acp::ClientEvents {
+            let (slot, control) = SessionSlot::new(viz_acp::ClientEvents {
                 requests: Some(requests),
                 notices: Some(notices_tx),
                 terminals: TerminalAccess::Local,
@@ -383,6 +437,7 @@ impl Workspace {
                 inbox,
                 events,
                 notices,
+                control,
                 deferred: VecDeque::new(),
                 closed: None,
                 lifetime: ws.closing.child_token(),
@@ -442,6 +497,27 @@ impl Workspace {
             .await?;
         result.await.map_err(|error| {
             tracing::debug!(%error, "the thread supervisor stopped before acknowledging configuration");
+            supervisor_closed()
+        })?
+    }
+
+    /// Cancels a cancellable harness-native subagent session on `thread`'s
+    /// live ACP connection.
+    pub(crate) async fn cancel_subagent(
+        &self,
+        thread: ThreadId,
+        session_id: String,
+    ) -> Result<(), Error> {
+        if session_id.trim().is_empty() {
+            return Err(Error::invalid("subagent session_id must not be empty"));
+        }
+        self.db
+            .read(async move |db| threads::require_thread(db, thread).await)
+            .await?;
+        let (reply, result) = oneshot::channel();
+        self.post(thread, ThreadMsg::CancelSubagent { session_id, reply });
+        result.await.map_err(|error| {
+            tracing::debug!(%error, "the thread supervisor stopped before cancelling subagent");
             supervisor_closed()
         })?
     }
@@ -574,6 +650,11 @@ impl Workspace {
                 mailbox
                     .drive(self, thread, None, self.title_session(thread, slot, &title))
                     .await;
+            }
+            ThreadMsg::CancelSubagent { session_id, reply } => {
+                let control = slot.current.as_ref().map(viz_acp::Session::control);
+                let result = cancel_subagent_with_control(control, &session_id).await;
+                drop(reply.send(result));
             }
             ThreadMsg::Housekeep(binding, command) => {
                 if let Some(session) = &slot.current

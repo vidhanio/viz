@@ -50,15 +50,15 @@ pub use options::{Capabilities, Catalog, Desired, HarnessConfig, Selection, cata
 pub use process::Harnesses;
 pub use prompt::StoredAttachment;
 pub use session::{
-    FinalOutput, Finished, Follow, Outcome, Prompt, Session, SessionLaunch, SessionSnapshot,
-    stop_reason_name,
+    FinalOutput, Finished, Follow, Outcome, Prompt, Session, SessionControl, SessionLaunch,
+    SessionSnapshot, stop_reason_name,
 };
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};
 pub use viz_protocol::{
     AgentInfo, Body, Compaction, CompactionStatus, LiveTurn, Media, NoticeSeverity, Plan,
-    PlanContent, PlanEntry, PlanPriority, PlanStatus, Segment, SessionNotice, TextKind, ToolCall,
-    TranscriptEntry as Entry,
+    PlanContent, PlanEntry, PlanPriority, PlanStatus, Segment, SessionMessageRecord, SessionNotice,
+    SubagentInfo, SubagentState, TextKind, ToolCall, TranscriptEntry as Entry,
 };
 
 /// One update and the wall-clock observation time supplied to the pure fold.

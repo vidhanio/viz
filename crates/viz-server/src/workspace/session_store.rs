@@ -6,7 +6,8 @@ use sqlx::SqliteConnection;
 use uuid::Uuid;
 use viz_protocol::{
     CommandSource, ConfigOption, ContextUsage, DependentChoice, DependentOption, OptionChange,
-    OptionChoice, OptionKind, SetupFailure, SetupFailureReason, SlashCommand, ThreadId,
+    OptionChoice, OptionKind, SetupFailure, SetupFailureReason, SlashCommand, StopReason,
+    SubagentInfo, SubagentState, ThreadId,
 };
 
 use super::{
@@ -68,6 +69,7 @@ pub(super) async fn load(
         handoff: columns.handoff()?,
         options: options(db, thread).await?,
         commands: commands(db, thread).await?,
+        subagents: subagents(db, thread).await?,
         desired: desired(db, thread).await?,
         configurations: configurations(db, thread).await?,
         attachments: viz_protocol::AttachmentCapabilities {
@@ -127,6 +129,7 @@ pub(super) async fn save(
     .await?;
     save_options(db, thread, &session.options).await?;
     save_commands(db, thread, &session.commands).await?;
+    save_subagents(db, thread, &session.subagents).await?;
     save_desired(db, thread, &session.desired).await?;
     save_configurations(db, thread, &session.configurations).await
 }
@@ -474,6 +477,105 @@ async fn save_commands(
             command.description,
             command.hint,
             source,
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
+fn subagent_state(
+    kind: Option<&str>,
+    stop_reason: Option<&str>,
+) -> Result<Option<SubagentState>, Error> {
+    let Some(kind) = kind else {
+        if stop_reason.is_some() {
+            return Err(Error::corrupt(
+                "a stored subagent stop_reason lacks its state_kind",
+            ));
+        }
+        return Ok(None);
+    };
+    let state = match kind {
+        "running" => SubagentState::Running,
+        "idle" => SubagentState::Idle {
+            stop_reason: stop_reason.map(StopReason::from_wire),
+        },
+        "requires_action" => SubagentState::RequiresAction,
+        "unknown" => SubagentState::Unknown,
+        other => {
+            return Err(Error::corrupt(format_args!(
+                "unknown subagent state kind {other}"
+            )));
+        }
+    };
+    Ok(Some(state))
+}
+
+fn subagent_state_columns(state: Option<&SubagentState>) -> (Option<&'static str>, Option<&str>) {
+    match state {
+        None => (None, None),
+        Some(SubagentState::Running) => (Some("running"), None),
+        Some(SubagentState::Idle { stop_reason }) => {
+            (Some("idle"), stop_reason.as_ref().map(StopReason::as_str))
+        }
+        Some(SubagentState::RequiresAction) => (Some("requires_action"), None),
+        Some(SubagentState::Unknown) => (Some("unknown"), None),
+    }
+}
+
+async fn subagents(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<Vec<SubagentInfo>, Error> {
+    let thread_key = thread.stored();
+    sqlx::query!(
+        "SELECT session_id, title, description, state_kind, stop_reason, can_cancel, cwd
+         FROM thread_subagents WHERE thread = ?1 ORDER BY ord",
+        thread_key,
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(SubagentInfo {
+            session_id: row.session_id,
+            title: row.title,
+            description: row.description,
+            state: subagent_state(row.state_kind.as_deref(), row.stop_reason.as_deref())?,
+            can_cancel: row.can_cancel != 0,
+            cwd: row.cwd,
+        })
+    })
+    .collect()
+}
+
+async fn save_subagents(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    subagents: &[SubagentInfo],
+) -> Result<(), Error> {
+    let thread_key = thread.stored();
+    sqlx::query!("DELETE FROM thread_subagents WHERE thread = ?1", thread_key)
+        .execute(&mut *db)
+        .await?;
+    for (index, subagent) in subagents.iter().enumerate() {
+        let ord = position(index)?;
+        let (state_kind, stop_reason) = subagent_state_columns(subagent.state.as_ref());
+        let can_cancel = i64::from(subagent.can_cancel);
+        sqlx::query!(
+            "INSERT INTO thread_subagents (thread, ord, session_id, title, description,
+                state_kind, stop_reason, can_cancel, cwd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            thread_key,
+            ord,
+            subagent.session_id,
+            subagent.title,
+            subagent.description,
+            state_kind,
+            stop_reason,
+            can_cancel,
+            subagent.cwd,
         )
         .execute(&mut *db)
         .await?;

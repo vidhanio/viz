@@ -3089,7 +3089,8 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
                     | Body::Media(_)
                     | Body::Tool(_)
                     | Body::Plan(_)
-                    | Body::Compaction(_) => None,
+                    | Body::Compaction(_)
+                    | Body::SessionMessage(_) => None,
                 },
                 EntryData::Prompt { .. }
                 | EntryData::ToolUpdate { .. }
@@ -6040,6 +6041,243 @@ async fn thread_fork_native_session_fork_and_handoff_fallback() -> Result<()> {
     })
     .await
     .context("fallback fork test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn harness_native_subagents_persist_and_fold() -> Result<()> {
+    use viz_client::protocol::{CancelSubagent, StopReason, SubagentState, ToolContent};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let thread = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("subagent-demo")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        let answer = wait_answer(&client, launched.thread, run).await?;
+        ensure!(answer == "echo: subagent-demo ok", "got {answer:?}");
+
+        let state = client
+            .request(&ReadThreadState {
+                thread: launched.thread,
+            })
+            .await?
+            .state;
+        ensure!(
+            state.subagents.len() == 2,
+            "expected 2 subagents in order, got {:?}",
+            state.subagents
+        );
+        let sub1 = &state.subagents[0];
+        ensure!(sub1.session_id == "sub-1");
+        ensure!(sub1.title.as_deref() == Some("Build Researcher"));
+        ensure!(
+            sub1.description.is_none(),
+            "expected null description patch to clear description, got {:?}",
+            sub1.description
+        );
+        ensure!(
+            sub1.cwd.as_deref() == Some("/tmp/sub-work"),
+            "expected omitted cwd to remain unchanged, got {:?}",
+            sub1.cwd
+        );
+        ensure!(sub1.can_cancel);
+        ensure!(
+            sub1.state
+                == Some(SubagentState::Idle {
+                    stop_reason: Some(StopReason::EndTurn),
+                })
+        );
+        let sub2 = &state.subagents[1];
+        ensure!(sub2.session_id == "sub-2");
+        ensure!(sub2.title.as_deref() == Some("Readonly Helper"));
+        ensure!(!sub2.can_cancel);
+        ensure!(sub2.state == Some(SubagentState::RequiresAction));
+
+        // Verify `viz thread show` prints subagents cleanly.
+        let show_text = daemon
+            .cli(&["thread", "show", &launched.thread.to_string()])
+            .await?;
+        ensure!(
+            show_text.contains("subagent: sub-1") && show_text.contains("Build Researcher"),
+            "expected subagent line in `viz thread show`: {show_text}"
+        );
+
+        // Verify ToolContent::Session and folded SessionMessageRecord.
+        let entries = all_entries(&client, launched.thread).await?;
+        let transcript = viz_transcript::Transcript::from_entries(&entries, None);
+        let has_session_tool = transcript.items.iter().any(|item| {
+            matches!(
+                item,
+                viz_transcript::TimelineItem::Tool(tool)
+                    if tool.record.content.iter().any(|block| {
+                        matches!(block, ToolContent::Session { session_id } if session_id == "sub-1")
+                    })
+            )
+        });
+        ensure!(
+            has_session_tool,
+            "expected tool call with ToolContent::Session(sub-1)"
+        );
+        let session_msgs: Vec<_> = transcript
+            .items
+            .iter()
+            .filter_map(|item| {
+                if let viz_transcript::TimelineItem::SessionMessage(msg) = item {
+                    Some(msg)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ensure!(
+            session_msgs.len() == 1,
+            "expected 1 folded session message, got {session_msgs:?}"
+        );
+        ensure!(session_msgs[0].id == "smsg-1");
+        ensure!(session_msgs[0].recipient_session_id.as_deref() == Some("sub-1"));
+        ensure!(session_msgs[0].text == "Check the build");
+
+        // Unknown and non-cancellable subagents must be rejected.
+        ensure!(
+            client
+                .request(&CancelSubagent {
+                    thread: launched.thread,
+                    session_id: "nonexistent".to_owned(),
+                })
+                .await
+                .is_err(),
+            "unknown subagent cancel should fail"
+        );
+        ensure!(
+            client
+                .request(&CancelSubagent {
+                    thread: launched.thread,
+                    session_id: "sub-2".to_owned(),
+                })
+                .await
+                .is_err(),
+            "non-cancellable subagent cancel should fail"
+        );
+
+        Ok::<_, anyhow::Error>(launched.thread)
+    })
+    .await
+    .context("harness_native_subagents_persist_and_fold timed out")??;
+    stop(&mut server).await?;
+
+    // Restart daemon and reconnect: persisted subagents must survive restart.
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            state.subagents.len() == 2
+                && state.subagents[0].session_id == "sub-1"
+                && state.subagents[0].title.as_deref() == Some("Build Researcher")
+                && state.subagents[0].description.is_none()
+                && state.subagents[0].cwd.as_deref() == Some("/tmp/sub-work")
+                && state.subagents[1].session_id == "sub-2",
+            "persisted subagents did not survive restart: {:?}",
+            state.subagents
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("subagents reconnect verification timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn cancel_subagent_reaches_active_turn_and_updates_state() -> Result<()> {
+    use viz_client::protocol::{StopReason, SubagentState};
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let gate = daemon.root.path().join("subagent-cancel-gate");
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new(format!("subagent-cancel {}", gate.display()))),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        wait_file(&PathBuf::from(format!("{}.started", gate.display()))).await?;
+
+        // Wait for live SubagentUpdate to persist and appear on ThreadState
+        // mid-turn.
+        let deadline = time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = client
+                .request(&ReadThreadState {
+                    thread: launched.thread,
+                })
+                .await?
+                .state;
+            if state.subagents.iter().any(|subagent| {
+                subagent.session_id == "sub-live"
+                    && subagent.state == Some(SubagentState::Running)
+                    && subagent.can_cancel
+            }) {
+                break;
+            }
+            ensure!(
+                time::Instant::now() < deadline,
+                "timed out waiting for live subagent state, got {:?}",
+                state.subagents
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Cancel the child subagent via CLI while the parent turn is still
+        // running.
+        let cancel_out = daemon
+            .cli(&[
+                "thread",
+                "cancel-subagent",
+                &launched.thread.to_string(),
+                "sub-live",
+            ])
+            .await?;
+        ensure!(
+            cancel_out.contains("cancelled subagent sub-live"),
+            "unexpected cancel-subagent output: {cancel_out:?}"
+        );
+
+        let answer = wait_answer(&client, launched.thread, run).await?;
+        ensure!(
+            answer == "echo: subagent-cancelled sub-live",
+            "expected harness to observe child session/cancel, got {answer:?}"
+        );
+
+        let final_state = client
+            .request(&ReadThreadState {
+                thread: launched.thread,
+            })
+            .await?
+            .state;
+        ensure!(
+            final_state.subagents.len() == 1
+                && final_state.subagents[0].session_id == "sub-live"
+                && !final_state.subagents[0].can_cancel
+                && final_state.subagents[0].state
+                    == Some(SubagentState::Idle {
+                        stop_reason: Some(StopReason::Cancelled),
+                    }),
+            "unexpected final subagent state: {:?}",
+            final_state.subagents
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("cancel_subagent_reaches_active_turn_and_updates_state timed out")??;
     stop(&mut server).await
 }
 

@@ -258,6 +258,10 @@ impl Client {
         self.stop.is_cancelled() || self.connection.closed().is_closed()
     }
 
+    pub(super) fn stop_token(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
     /// Resolves after stdout has been drained or the connection fails.
     pub fn closed(&self) -> impl Future<Output = String> + Send + 'static {
         self.connection.closed().clone().reason()
@@ -308,6 +312,15 @@ impl Client {
     /// Returns an error when the notification cannot be sent.
     pub async fn cancel(&self, session: &str) -> Result<()> {
         self.connection.cancel(session).await
+    }
+
+    /// Sends `session/cancel` for an arbitrary session ID (such as a
+    /// harness-native child subagent) on this active connection.
+    ///
+    /// # Errors
+    /// Returns an error when the notification cannot be sent.
+    pub async fn cancel_session_id(&self, session_id: &str) -> Result<()> {
+        self.connection.cancel(session_id).await
     }
 
     /// Best-effort synchronous cancellation for `Drop` guards.

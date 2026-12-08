@@ -9,16 +9,16 @@ use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use serde::de::DeserializeOwned;
 use viz_protocol::{
     AnswerChild, AnswerRequest, BlobContent, BranchList, BrowseFolders, CancelChild,
-    CancelDelivery, ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread,
-    DeleteDraft, DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot,
-    ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult, LaunchThread, ListBranches,
-    ListChildren, ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListRequests,
-    ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob, ReadChild,
-    ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus,
-    ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup,
-    SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
-    TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread, Watch, WatchGit, WatchWorkspace,
-    WireBytes, limits,
+    CancelDelivery, CancelSubagent, ChildQuestion, ChildThreads, ConfigureThread, CreateProject,
+    DelegateThread, DeleteDraft, DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes,
+    FileList, FileRoot, ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult,
+    LaunchThread, ListBranches, ListChildren, ListEntries, ListEnvironments, ListHarnesses,
+    ListProjects, ListRequests, ListThreads, ListWorktrees, Method, MoveThread, ProjectResult,
+    PutBlob, ReadBlob, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes,
+    ReadGitDiff, ReadGitStatus, ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree,
+    RenameProject, RetrySetup, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput,
+    StopThread, ThreadStateResult, TriageThread, Unwatch, UnwatchGit, UpdateThread, WaitThread,
+    Watch, WatchGit, WatchWorkspace, WireBytes, limits,
 };
 
 use crate::{
@@ -536,6 +536,16 @@ pub(crate) fn route(method: &str) -> Option<Route> {
             Box::pin(async move {
                 let input = ctx.params::<StopThread>(raw)?;
                 encode_response::<StopThread>(&server.workspace.stop(input).await?)
+            })
+        })),
+        CancelSubagent::NAME => Some(Route::Service(|server, ctx, raw| {
+            Box::pin(async move {
+                let input = ctx.params::<CancelSubagent>(raw)?;
+                server
+                    .workspace
+                    .cancel_subagent(input.thread, input.session_id)
+                    .await?;
+                encode_response::<CancelSubagent>(&Empty {})
             })
         })),
         CancelDelivery::NAME => Some(Route::Service(|server, ctx, raw| {

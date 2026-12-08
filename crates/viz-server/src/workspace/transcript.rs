@@ -11,8 +11,8 @@ use serde_json::Value;
 use sqlx::SqliteConnection;
 use viz_protocol::{
     Body, Compaction, ContentBlock, ContentKind, EntryAnchor, EntryData, EntryId, LiveTurn, Media,
-    Plan, PlanContent, Segment, ThreadId, ToolCall, ToolContent, ToolDiff, TranscriptEntry, limits,
-    starts_turn,
+    Plan, PlanContent, Segment, SessionMessageRecord, ThreadId, ToolCall, ToolContent, ToolDiff,
+    TranscriptEntry, limits, starts_turn,
 };
 
 use super::{Workspace, entry_store, threads::require_thread};
@@ -581,6 +581,7 @@ fn indexed_text(data: &NewEntry) -> Option<&str> {
             Body::Text(segment) | Body::Thought(segment) => &segment.text,
             Body::Tool(tool) => &tool.title,
             Body::Compaction(compaction) => &compaction.summary,
+            Body::SessionMessage(message) => &message.text,
             Body::Plan(_) | Body::Media(_) => return None,
         },
         NewEntry::ToolUpdate { .. }
@@ -1204,6 +1205,22 @@ fn minimal_body(body: &Body) -> Body {
             started_at: compaction.started_at,
             ended_at: compaction.ended_at,
         }),
+        Body::SessionMessage(message) => Body::SessionMessage(minimal_session_message(message)),
+    }
+}
+
+fn minimal_session_message(message: &SessionMessageRecord) -> SessionMessageRecord {
+    SessionMessageRecord {
+        id: truncate_owned(&message.id, 256),
+        sender_session_id: message
+            .sender_session_id
+            .as_deref()
+            .map(|id| truncate_owned(id, 256)),
+        recipient_session_id: message
+            .recipient_session_id
+            .as_deref()
+            .map(|id| truncate_owned(id, 256)),
+        text: String::new(),
     }
 }
 
@@ -1274,6 +1291,7 @@ fn project_transcript(entry: &mut TranscriptEntry, budget: usize) -> bool {
             Body::Plan(plan) => plan_preview(plan, body_budget),
             Body::Compaction(compaction) => compaction_preview(compaction, body_budget),
             Body::Media(media) => media_preview(media, body_budget),
+            Body::SessionMessage(message) => session_message_preview(message, body_budget),
         };
     if fits(entry, budget) {
         return changed;
@@ -1328,6 +1346,22 @@ fn compaction_preview(compaction: &mut Compaction, budget: usize) -> bool {
             .error
             .as_mut()
             .is_some_and(|error| truncate_head(error, TEXT_CAP))
+}
+
+fn session_message_preview(message: &mut SessionMessageRecord, budget: usize) -> bool {
+    if fits(message, budget) {
+        return false;
+    }
+    truncate_head(&mut message.id, 256)
+        | message
+            .sender_session_id
+            .as_mut()
+            .is_some_and(|id| truncate_head(id, 256))
+        | message
+            .recipient_session_id
+            .as_mut()
+            .is_some_and(|id| truncate_head(id, 256))
+        | truncate_head(&mut message.text, TEXT_CAP)
 }
 
 fn media_preview(media: &mut Media, budget: usize) -> bool {
@@ -1419,6 +1453,7 @@ fn tool_preview(tool: &mut ToolCall, budget: usize) -> bool {
                 }
             }
             ToolContent::Terminal(id) => truncate_head(id, 256),
+            ToolContent::Session { session_id } => truncate_head(session_id, 256),
         };
     }
     for terminal in &mut tool.terminals {

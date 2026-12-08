@@ -756,6 +756,7 @@ impl<'a> RowBuilder<'a> {
             }
             TurnSegment::Plan(index)
             | TurnSegment::Media(index)
+            | TurnSegment::SessionMessage(index)
             | TurnSegment::Compaction(index) => {
                 if let Some(item) = self.item(*index) {
                     self.push(
@@ -989,7 +990,10 @@ fn hydration_requests(
         } else {
             matches!(
                 item,
-                TimelineItem::Plan(_) | TimelineItem::Compaction(_) | TimelineItem::TaskResult(_)
+                TimelineItem::Plan(_)
+                    | TimelineItem::Compaction(_)
+                    | TimelineItem::SessionMessage(_)
+                    | TimelineItem::TaskResult(_)
             )
         };
         if open
@@ -1154,6 +1158,10 @@ fn render_item(desktop: &Desktop, item: &TimelineItem, stack: StackPos, theme: &
             return lane(user_row::user_row(desktop, user, stack, theme).pb(S4));
         }
         TimelineItem::Media(media) => return lane(dividers::media_card(desktop, media, theme)),
+        TimelineItem::SessionMessage(message) => (
+            dividers::session_message_card(desktop, message, theme),
+            "Session message",
+        ),
         TimelineItem::TaskResult(result) => (
             task_result::task_result(desktop, result, theme),
             "Subagent result",

@@ -5,12 +5,14 @@ use std::collections::{HashMap, HashSet};
 
 use viz_protocol::{
     Body, Compaction, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, Plan, PlanContent,
-    Prompt, RunEnd, Segment, StopReason, TaskOutcome, ThreadId, ToolCall, TranscriptEntry,
+    Prompt, RunEnd, Segment, SessionMessageRecord, StopReason, TaskOutcome, ThreadId, ToolCall,
+    TranscriptEntry,
 };
 
 use super::{
     CompactionRow, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow, RunSummaryRow,
-    TaskResultRow, TimelineItem, ToolBadge, ToolRow, Transcript, User, tool::project_tool,
+    SessionMessageRow, TaskResultRow, TimelineItem, ToolBadge, ToolRow, Transcript, User,
+    tool::project_tool,
 };
 use crate::present;
 
@@ -68,6 +70,7 @@ impl Transcript {
                 | TimelineItem::Plan(_)
                 | TimelineItem::Compaction(_)
                 | TimelineItem::Media(_)
+                | TimelineItem::SessionMessage(_)
                 | TimelineItem::Continued { .. }
                 | TimelineItem::TurnStatus { .. }
                 | TimelineItem::TaskResult(_)
@@ -90,6 +93,7 @@ impl Transcript {
             | TimelineItem::Plan(_)
             | TimelineItem::Compaction(_)
             | TimelineItem::Media(_)
+            | TimelineItem::SessionMessage(_)
             | TimelineItem::Continued { .. }
             | TimelineItem::TurnStatus { .. }
             | TimelineItem::TaskResult(_)
@@ -244,6 +248,14 @@ impl Transcript {
                         text_index(&self.live_meta[i].wire_key).is_none_or(|idx| idx <= committed)
                     }),
                 TimelineItem::Tool(tool) => committed_tools.contains(&tool.record.id),
+                TimelineItem::SessionMessage(message) => {
+                    self.items[self.acp_start..].iter().any(|item| {
+                        matches!(
+                            item,
+                            TimelineItem::SessionMessage(committed) if committed.id == message.id
+                        )
+                    })
+                }
                 TimelineItem::User(_)
                 | TimelineItem::Plan(_)
                 | TimelineItem::Compaction(_)
@@ -296,6 +308,7 @@ impl Transcript {
             | TimelineItem::Plan(_)
             | TimelineItem::Compaction(_)
             | TimelineItem::Media(_)
+            | TimelineItem::SessionMessage(_)
             | TimelineItem::Continued { .. }
             | TimelineItem::TurnStatus { .. }
             | TimelineItem::TaskResult(_)
@@ -430,7 +443,33 @@ impl Transcript {
                     TimelineItem::Media(MediaRow::from_wire(entry.key.clone(), None, None, media));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
+            Body::SessionMessage(message) => {
+                self.upsert_live_session_message(existing_idx, entry, message);
+            }
         }
+    }
+
+    fn upsert_live_session_message(
+        &mut self,
+        existing_idx: Option<usize>,
+        entry: &TranscriptEntry,
+        message: &SessionMessageRecord,
+    ) {
+        let item = TimelineItem::SessionMessage(SessionMessageRow::from_wire(
+            entry.key.clone(),
+            None,
+            None,
+            message,
+        ));
+        let existing = existing_idx.or_else(|| {
+            self.acp_partial.iter().position(|existing| {
+                matches!(
+                    existing,
+                    TimelineItem::SessionMessage(prev) if prev.id == message.id
+                )
+            })
+        });
+        self.replace_or_push_live(existing, entry, item);
     }
 
     fn upsert_live_plan(
@@ -993,6 +1032,7 @@ impl Transcript {
                 )));
                 false
             }
+            Body::SessionMessage(message) => self.fold_committed_session_message(id, full, message),
         }
     }
 
@@ -1122,6 +1162,43 @@ impl Transcript {
         }
     }
 
+    fn fold_committed_session_message(
+        &mut self,
+        id: EntryId,
+        full: Option<u64>,
+        message: &SessionMessageRecord,
+    ) -> bool {
+        let projected = SessionMessageRow::from_wire(format!("e{id}"), Some(id), full, message);
+        if let Some(offset) = self.items[self.acp_start..].iter().position(
+            |item| matches!(item, TimelineItem::SessionMessage(prev) if prev.id == message.id),
+        ) {
+            let index = self.acp_start + offset;
+            if let TimelineItem::SessionMessage(existing) = &mut self.items[index] {
+                existing.entry_id = Some(id);
+                existing.full = full;
+                existing.data.sender_session_id = projected
+                    .data
+                    .sender_session_id
+                    .or_else(|| existing.data.sender_session_id.clone());
+                existing.data.recipient_session_id = projected
+                    .data
+                    .recipient_session_id
+                    .or_else(|| existing.data.recipient_session_id.clone());
+                existing.data.text = projected.data.text;
+                self.message_rows.insert(id, existing.key.clone());
+                self.entry_indices.insert(id, index);
+                self.touch_item(index);
+            }
+            true
+        } else {
+            let key = projected.key.clone();
+            let index = self.push_item(TimelineItem::SessionMessage(projected));
+            self.message_rows.insert(id, key);
+            self.entry_indices.insert(id, index);
+            false
+        }
+    }
+
     fn finish_run(&mut self, id: EntryId, end: &RunEnd) {
         let RunAggregate {
             prose_parts,
@@ -1204,6 +1281,7 @@ impl Transcript {
                 | TimelineItem::Plan(_)
                 | TimelineItem::Compaction(_)
                 | TimelineItem::Media(_)
+                | TimelineItem::SessionMessage(_)
                 | TimelineItem::Continued { .. }
                 | TimelineItem::TurnStatus { .. }
                 | TimelineItem::TaskResult(_)
@@ -1389,6 +1467,14 @@ fn hydrate_transcript_item(item: &mut TimelineItem, id: EntryId, entry: &Transcr
             *existing = CompactionRow::from_wire(key, Some(id), None, compaction);
             true
         }
+        Body::SessionMessage(message) => {
+            let TimelineItem::SessionMessage(existing) = item else {
+                return false;
+            };
+            let key = existing.key.clone();
+            *existing = SessionMessageRow::from_wire(key, Some(id), None, message);
+            true
+        }
         Body::Text(_) | Body::Thought(_) | Body::Media(_) => false,
     }
 }
@@ -1440,6 +1526,7 @@ fn apply_live_text(
         | TimelineItem::Plan(_)
         | TimelineItem::Compaction(_)
         | TimelineItem::Media(_)
+        | TimelineItem::SessionMessage(_)
         | TimelineItem::Continued { .. }
         | TimelineItem::TurnStatus { .. }
         | TimelineItem::TaskResult(_)

@@ -1,6 +1,6 @@
 use ratatui::text::Line;
 use viz_client::protocol::{
-    Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, UsageCost, limits,
+    Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, SubagentInfo, UsageCost, limits,
 };
 use viz_transcript::Transcript as ClientTranscript;
 
@@ -44,7 +44,14 @@ struct CachedRows {
     width: u16,
     options: render::Options,
     cwd: Option<String>,
+    subagents: Option<Vec<SubagentInfo>>,
     rows: Vec<RenderedRow>,
+}
+
+#[derive(Clone, Copy)]
+pub struct RenderContext<'a> {
+    pub cwd: Option<&'a str>,
+    pub subagents: &'a [SubagentInfo],
 }
 
 #[derive(Clone, Copy)]
@@ -178,7 +185,7 @@ impl Transcript {
         &mut self,
         width: u16,
         options: render::Options,
-        cwd: Option<&str>,
+        context: RenderContext<'_>,
         view: Render<'_>,
     ) -> Vec<RenderedRow> {
         let include_live = matches!(view, Render::Live(_));
@@ -190,18 +197,21 @@ impl Transcript {
             self.core.items.len()
         };
         for index in 0..history_len {
-            let key = self.core.items[index].key().to_owned();
+            let item = &self.core.items[index];
+            let key = item.key().to_owned();
             let revision = self.core.item_rev(index);
+            let uses_subagents = item_uses_subagents(item);
             let cached = self.rendered.get(&key).is_some_and(|cached| {
                 cached.revision == revision
                     && cached.width == width
                     && cached.options == options
-                    && cached.cwd.as_deref() == cwd
+                    && cached.cwd.as_deref() == context.cwd
+                    && (!uses_subagents || cached.subagents.as_deref() == Some(context.subagents))
             });
             if cached {
                 push_rows(&mut out, &self.rendered[&key].rows);
             } else {
-                let lines = render::item(&self.core.items[index], options, cwd, width);
+                let lines = render::item(item, options, context.cwd, context.subagents, width);
                 let rows = encode_rows(&wrap::lines(&lines, width), width);
                 push_rows(&mut out, &rows);
                 self.rendered.insert(
@@ -210,7 +220,8 @@ impl Transcript {
                         revision,
                         width,
                         options,
-                        cwd: cwd.map(str::to_owned),
+                        cwd: context.cwd.map(str::to_owned),
+                        subagents: uses_subagents.then(|| context.subagents.to_vec()),
                         rows,
                     },
                 );
@@ -226,11 +237,29 @@ impl Transcript {
                 push_lines(&mut out, &render::prompt_lines(prompt), width);
             }
             for item in &self.core.acp_partial {
-                let lines = render::item(item, options, cwd, width);
+                let lines = render::item(item, options, context.cwd, context.subagents, width);
                 push_lines(&mut out, &lines, width);
             }
         }
         out
+    }
+}
+
+fn item_uses_subagents(item: &viz_transcript::TimelineItem) -> bool {
+    match item {
+        viz_transcript::TimelineItem::SessionMessage(_) => true,
+        viz_transcript::TimelineItem::Tool(tool) => tool.record.sessions().next().is_some(),
+        viz_transcript::TimelineItem::User(_)
+        | viz_transcript::TimelineItem::Text { .. }
+        | viz_transcript::TimelineItem::Thinking { .. }
+        | viz_transcript::TimelineItem::Plan(_)
+        | viz_transcript::TimelineItem::Compaction(_)
+        | viz_transcript::TimelineItem::Media(_)
+        | viz_transcript::TimelineItem::Continued { .. }
+        | viz_transcript::TimelineItem::TurnStatus { .. }
+        | viz_transcript::TimelineItem::TaskResult(_)
+        | viz_transcript::TimelineItem::Notice { .. }
+        | viz_transcript::TimelineItem::TurnEnd(_) => false,
     }
 }
 

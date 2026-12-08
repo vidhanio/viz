@@ -9,7 +9,7 @@ use viz_client::protocol::{CompactionStatus, ContentKind};
 use crate::{
     app::Desktop,
     motion,
-    state::{CompactionRow, FailureReason, MediaRow},
+    state::{CompactionRow, FailureReason, MediaRow, SessionMessageRow},
     theme::{
         CARD_INSET, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, RADIUS_SM, S2, S4, S6, S8, S12,
         Size, Theme,
@@ -282,6 +282,52 @@ pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
     }
 
     col().key(media.key.clone()).w_full().py(S4).child(card)
+}
+
+/// Compact surface card for an inter-session message (`SessionMessageRow`).
+pub fn session_message_card(desktop: &Desktop, message: &SessionMessageRow, theme: &Theme) -> El {
+    let subagents = desktop
+        .model
+        .thread_state()
+        .map_or(&[][..], |state| state.subagents.as_slice());
+    let heading = viz_transcript::present::format_session_message_heading(message, subagents);
+    let mut card = col()
+        .key("card")
+        .w_full()
+        .px(CARD_INSET)
+        .py(S8)
+        .gap(S6)
+        .radius(RADIUS_CARD)
+        .fill(theme.surface)
+        .border(HAIRLINE, theme.hairline)
+        .child(
+            row()
+                .w_full()
+                .gap(S6)
+                .center_y()
+                .child(icon(&ui::BOT, ICON_MD).color(theme.delegated).a11y_hidden())
+                .child(
+                    text(heading)
+                        .font(theme.small_medium)
+                        .color(theme.text)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    let body = message.text.trim();
+    if !body.is_empty() {
+        card = card.child(
+            text(body)
+                .font(theme.small)
+                .color(theme.muted)
+                .wrap()
+                .selectable(true)
+                .selection_color(theme.kit.selection()),
+        );
+    }
+    col().key(message.key.clone()).w_full().py(S4).child(card)
 }
 
 /// Inline turn error row: the failure's kind and message, a dismiss, and on

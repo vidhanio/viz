@@ -26,11 +26,17 @@ pub struct Document {
 }
 
 pub fn document(app: &mut App, width: u16) -> Document {
-    let cwd = app.state.as_ref().map(|state| state.cwd.clone());
+    let context = super::transcript::RenderContext {
+        cwd: app.state.as_ref().map(|state| state.cwd.as_str()),
+        subagents: app
+            .state
+            .as_ref()
+            .map_or(&[], |state| state.subagents.as_slice()),
+    };
     let mut rows = app.transcript.render_rows(
         width,
         app.options,
-        cwd.as_deref(),
+        context,
         super::transcript::Render::Live(app.pending_prompt.as_deref()),
     );
 
@@ -82,11 +88,17 @@ pub fn document(app: &mut App, width: u16) -> Document {
 }
 
 pub fn final_transcript(app: &mut App, width: u16) -> Vec<RenderedRow> {
-    let cwd = app.state.as_ref().map(|state| state.cwd.clone());
+    let context = super::transcript::RenderContext {
+        cwd: app.state.as_ref().map(|state| state.cwd.as_str()),
+        subagents: app
+            .state
+            .as_ref()
+            .map_or(&[], |state| state.subagents.as_slice()),
+    };
     app.transcript.render_rows(
         width,
         app.options,
-        cwd.as_deref(),
+        context,
         super::transcript::Render::Committed,
     )
 }

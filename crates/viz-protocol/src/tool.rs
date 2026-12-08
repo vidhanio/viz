@@ -162,6 +162,10 @@ pub enum ToolContent {
     Diff(ToolDiff),
     /// A terminal, described in [`ToolCall::terminals`].
     Terminal(String),
+    /// A reference to a child/subagent session.
+    Session {
+        session_id: String,
+    },
 }
 
 /// A file's contents before and after an edit.
@@ -327,7 +331,10 @@ impl ToolCall {
             ToolContent::Block(block) if block.kind == ContentKind::Text => {
                 block.payload.get("text").and_then(Value::as_str)
             }
-            ToolContent::Block(_) | ToolContent::Diff(_) | ToolContent::Terminal(_) => None,
+            ToolContent::Block(_)
+            | ToolContent::Diff(_)
+            | ToolContent::Terminal(_)
+            | ToolContent::Session { .. } => None,
         }));
         let text = if text.is_empty() {
             join(
@@ -360,7 +367,15 @@ impl ToolCall {
     pub fn diffs(&self) -> impl Iterator<Item = &ToolDiff> {
         self.content.iter().filter_map(|content| match content {
             ToolContent::Diff(diff) => Some(diff),
-            ToolContent::Block(_) | ToolContent::Terminal(_) => None,
+            ToolContent::Block(_) | ToolContent::Terminal(_) | ToolContent::Session { .. } => None,
+        })
+    }
+
+    /// The session IDs referenced by this call's content blocks.
+    pub fn sessions(&self) -> impl Iterator<Item = &str> {
+        self.content.iter().filter_map(|content| match content {
+            ToolContent::Session { session_id } => Some(session_id.as_str()),
+            ToolContent::Block(_) | ToolContent::Diff(_) | ToolContent::Terminal(_) => None,
         })
     }
 }

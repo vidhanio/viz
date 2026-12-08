@@ -258,10 +258,6 @@ fn apply_raw_output(call: &mut ToolCall, output: Value) {
     call.raw_output = Some(bound_raw_output(output).into());
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
-)]
 fn replace_content(call: &mut ToolCall, content: Vec<ToolCallContent>) {
     call.content.clear();
     for item in content {
@@ -278,8 +274,10 @@ fn replace_content(call: &mut ToolCall, content: Vec<ToolCallContent>) {
                 ensure_terminal(call, &terminal.terminal_id.0);
                 ToolContent::Terminal(terminal.terminal_id.0.to_string())
             }
-            // A session content block has no terminal or diff payload to
-            // show.
+            ToolCallContent::Session(session) => ToolContent::Session {
+                session_id: session.session_id.0.to_string(),
+            },
+            // Future ACP tool content kinds have no viz representation yet.
             _ => continue,
         };
         call.content.push(item);
@@ -630,7 +628,10 @@ fn output_head(call: &ToolCall) -> Option<&str> {
             .get("text")
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty()),
-        ToolContent::Block(_) | ToolContent::Diff(_) | ToolContent::Terminal(_) => None,
+        ToolContent::Block(_)
+        | ToolContent::Diff(_)
+        | ToolContent::Terminal(_)
+        | ToolContent::Session { .. } => None,
     });
     let terminal = call
         .terminals

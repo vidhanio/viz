@@ -3,9 +3,11 @@ use ratatui::{
     text::{Line, Span},
 };
 use similar::{ChangeTag, TextDiff};
-use viz_client::protocol::{PlanContent, PlanStatus, StopReason, ToolCall, ToolDiff, ToolPayload};
+use viz_client::protocol::{
+    PlanContent, PlanStatus, StopReason, SubagentInfo, ToolCall, ToolDiff, ToolPayload,
+};
 use viz_transcript::{
-    TimelineItem, ToolBadge,
+    SessionMessageRow, TimelineItem, ToolBadge,
     present::{self, describe_tool},
 };
 
@@ -24,9 +26,10 @@ pub fn item(
     item: &TimelineItem,
     options: Options,
     cwd: Option<&str>,
+    subagents: &[SubagentInfo],
     width: u16,
 ) -> Vec<Line<'static>> {
-    let mut lines = body(item, options, cwd, width);
+    let mut lines = body(item, options, cwd, subagents, width);
     if let Some((_, size)) = item.partial_entry()
         && !lines.is_empty()
     {
@@ -45,6 +48,7 @@ fn body(
     item: &TimelineItem,
     options: Options,
     cwd: Option<&str>,
+    subagents: &[SubagentInfo],
     width: u16,
 ) -> Vec<Line<'static>> {
     match item {
@@ -58,10 +62,17 @@ fn body(
         }
         TimelineItem::Text { text, .. } => markdown::render(text, Style::new(), width),
         TimelineItem::Thinking { text, .. } => thought(text, options.thinking, width),
-        TimelineItem::Tool(tool_row) => tool(&tool_row.record, tool_row.status, options.tools, cwd),
+        TimelineItem::Tool(tool_row) => tool(
+            &tool_row.record,
+            tool_row.status,
+            options.tools,
+            cwd,
+            subagents,
+        ),
         TimelineItem::Plan(plan) => plan_lines(&plan.content, width),
         TimelineItem::Compaction(compaction) => compaction_line(compaction),
         TimelineItem::Media(media) => media_line(media),
+        TimelineItem::SessionMessage(message) => session_message_lines(message, subagents, width),
         TimelineItem::Continued { resumed, .. } => vec![Line::styled(
             if *resumed {
                 "↻ resumed"
@@ -101,6 +112,26 @@ fn media_line(media: &viz_transcript::MediaRow) -> Vec<Line<'static>> {
         format!("[{}{detail}]", kind_label(media.block.kind)),
         theme::dim(),
     )]
+}
+
+fn session_message_lines(
+    message: &SessionMessageRow,
+    subagents: &[SubagentInfo],
+    width: u16,
+) -> Vec<Line<'static>> {
+    let heading = present::format_session_message_heading(message, subagents);
+    let mut lines = vec![Line::from(vec![
+        Span::styled("⇄ ", theme::accent()),
+        Span::styled(heading, theme::bold()),
+    ])];
+    if !message.text.trim().is_empty() {
+        lines.extend(indent(markdown::render(
+            message.text.trim(),
+            Style::new(),
+            width.saturating_sub(2).max(1),
+        )));
+    }
+    lines
 }
 
 fn task_lines(result: &viz_transcript::TaskResultRow, width: u16) -> Vec<Line<'static>> {
@@ -227,6 +258,7 @@ fn tool(
     status: ToolBadge,
     expanded: bool,
     cwd: Option<&str>,
+    subagents: &[SubagentInfo],
 ) -> Vec<Line<'static>> {
     let Some(blocks) = theme::tinted() else {
         let (bullet, style) = match status {
@@ -238,7 +270,7 @@ fn tool(
         let mut header = vec![Span::styled(bullet, style)];
         header.extend(tool_header(tool, cwd));
         let mut lines = vec![Line::from(header)];
-        lines.extend(tool_body(tool, status, expanded));
+        lines.extend(tool_body(tool, status, expanded, subagents));
         return lines;
     };
     let background = match status {
@@ -247,12 +279,26 @@ fn tool(
         ToolBadge::Failed => blocks.error,
     };
     let mut lines = vec![Line::from(tool_header(tool, cwd))];
-    lines.extend(tool_body(tool, status, expanded));
+    lines.extend(tool_body(tool, status, expanded, subagents));
     panel(lines, background)
 }
 
-fn tool_body(tool: &ToolCall, status: ToolBadge, expanded: bool) -> Vec<Line<'static>> {
+fn tool_body(
+    tool: &ToolCall,
+    status: ToolBadge,
+    expanded: bool,
+    subagents: &[SubagentInfo],
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    for session_id in tool.sessions() {
+        lines.push(Line::styled(
+            format!(
+                "  ↳ {}",
+                present::format_session_reference(session_id, subagents)
+            ),
+            theme::accent(),
+        ));
+    }
     let limit = if expanded {
         EXPANDED_LINES
     } else {

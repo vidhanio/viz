@@ -34,6 +34,21 @@ pub enum Body {
     Plan(Plan),
     /// The harness summarized the conversation to free its context.
     Compaction(Compaction),
+    /// An inter-session message sent to or received from another session.
+    SessionMessage(SessionMessageRecord),
+}
+
+/// An inter-session message observed in a thread's transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessageRecord {
+    /// Transcript-local message ID reported by the harness.
+    pub id: String,
+    /// Sending session ID, when reported.
+    pub sender_session_id: Option<String>,
+    /// Receiving session ID, when reported.
+    pub recipient_session_id: Option<String>,
+    /// Accumulated text content of the message.
+    pub text: String,
 }
 
 /// A context compaction, live while it runs.

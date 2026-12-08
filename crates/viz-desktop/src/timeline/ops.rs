@@ -686,6 +686,22 @@ impl Desktop {
         }
     }
 
+    pub fn timeline_cancel_subagent(&mut self, session_id: String, tx: &mut Tx) {
+        if self.model.connected()
+            && let Some(thread) = self.model.selection.selected()
+        {
+            self.spawn_rpc_toast(
+                "Couldn’t cancel subagent",
+                Some(tx),
+                move |live| async move {
+                    let cancel = viz_client::protocol::CancelSubagent { thread, session_id };
+                    live.client.request(&cancel).await
+                },
+            );
+            self.finish_mutation(Some(tx), true);
+        }
+    }
+
     pub fn timeline_tick_tool_clock(&mut self, now: i64, tx: &mut Tx) {
         self.model.disclosure.tool_clock = now;
         self.finish_mutation(Some(tx), true);
@@ -1294,6 +1310,9 @@ fn entry_preview_text(entry: &EntryData) -> Option<String> {
                 };
             }
             viz_client::protocol::Body::Compaction(notice) => return Some(notice.summary.clone()),
+            viz_client::protocol::Body::SessionMessage(message) => {
+                return Some(message.text.clone());
+            }
             viz_client::protocol::Body::Text(_)
             | viz_client::protocol::Body::Thought(_)
             | viz_client::protocol::Body::Media(_) => return None,

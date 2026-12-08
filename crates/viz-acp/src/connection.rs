@@ -172,6 +172,15 @@ impl Connection {
             .expect("session task replies while its handle lives")
     }
 
+    pub async fn try_session<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
+    ) -> Option<T> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(Command::Session(command(reply))).ok()?;
+        result.await.ok()
+    }
+
     pub async fn cancel(&self, session: &str) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.commands

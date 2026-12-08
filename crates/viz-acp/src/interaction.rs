@@ -28,7 +28,8 @@ use crate::{
         ElicitationMode, ElicitationScope, ElicitationUrlCapabilities, NoticeCapabilities,
         PermissionOptionId, PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome,
         RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-        SessionConfigOptionsCapabilities, SessionId, WaitForTerminalExitRequest,
+        SessionConfigOptionsCapabilities, SessionId, SubagentCapabilities,
+        WaitForTerminalExitRequest,
     },
 };
 
@@ -56,6 +57,7 @@ impl ClientEvents {
         let caps = ClientCapabilities::new()
             .terminal(self.terminals == TerminalAccess::Local)
             .plan(PlanCapabilities::new())
+            .subagents(SubagentCapabilities::new())
             .session(
                 ClientSessionCapabilities::new()
                     .compaction(CompactionCapabilities::new())

@@ -7,6 +7,7 @@ use std::{
     future::{Future, Ready},
     mem,
     pin::Pin,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -18,13 +19,15 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AgentInfo, CommandSource, ConfigOption, ContextUsage, NoticeSeverity, OptionChange,
-    OptionValue, SessionNotice, SlashCommand, TurnTokens, TurnUsage, UsageCost,
+    OptionValue, SessionNotice, SlashCommand, SubagentInfo, SubagentState, TurnTokens, TurnUsage,
+    UsageCost,
 };
 
 use crate::{
     Body, Client, ClientEvents, Error, HarnessConfig, Harnesses, LiveTurn, ObservedUpdate,
     OpenSession, Output, SessionSetup, StoredAttachment, Transcript, UpdateSink,
     client::{OpenedSession, SessionOrigin, Startup},
+    connection::Connection,
     error::Result,
     failure::PromptProgress,
     local_io::Host,
@@ -35,9 +38,9 @@ use crate::{
     prompt::build_prompt,
     schema::{
         AvailableCommand, AvailableCommandInput, ConfigOptionUpdate, ContentBlock,
-        CurrentModeUpdate, PromptRequest, PromptResponse, SessionConfigOption, SessionInfoUpdate,
-        SessionModeId, SessionModeState, SessionNotification, SessionUpdate, StopReason,
-        UsageUpdate,
+        CurrentModeUpdate, IdleStopReason, PromptRequest, PromptResponse, SessionConfigOption,
+        SessionInfoUpdate, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
+        StateUpdate, StopReason, SubagentUpdate, UsageUpdate,
     },
 };
 
@@ -298,6 +301,25 @@ impl Session {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         !self.broken && !self.agent.is_closed()
+    }
+
+    /// Sends `session/cancel` for a harness-native child subagent session on
+    /// this active connection.
+    ///
+    /// # Errors
+    /// Returns an error when the notification cannot be sent.
+    pub async fn cancel_subagent(&self, session_id: &str) -> Result<()> {
+        self.agent.cancel_session_id(session_id).await
+    }
+
+    /// Returns a cloneable control handle that can inspect the latest snapshot
+    /// or send child-session cancellations while a prompt turn is active.
+    #[must_use]
+    pub fn control(&self) -> SessionControl {
+        SessionControl {
+            connection: Arc::clone(&self.agent.connection),
+            stop: self.agent.stop_token(),
+        }
     }
 
     /// Applies the thread's saved settings after [`Session::open`]: `desired`
@@ -805,6 +827,7 @@ impl Session {
         R: Future<Output = Result<PromptResponse>> + ?Sized,
     {
         let mut ready = self.updates.clone();
+        let mut changes = self.watch();
         // Calls an earlier turn opened that this turn reported on and that are
         // still open.
         let mut reopened = HashSet::new();
@@ -826,6 +849,7 @@ impl Session {
                     }
                     None => continue,
                 },
+                Ok(()) = changes.changed() => Signal::Update,
                 _ = self.agent.closed(), if matches!(source, QueueKind::Idle) => Signal::Closed,
             };
             let (action, published) = match turn.advance(signal, Instant::now()) {
@@ -938,12 +962,17 @@ impl Session {
         let before = pending.len();
         pending.extend(self.drain(source).await);
         let saw_update = pending.len() > before;
-        if !pending.is_empty() {
-            let entries = transcript.apply(mem::take(pending));
-            let batch = self
-                .prepare(entries, Some(transcript.live()), mem::take(reopened))
-                .await;
-            *reopened = batch.reopened;
+        let had_pending = !pending.is_empty();
+        let entries = if had_pending {
+            transcript.apply(mem::take(pending))
+        } else {
+            Vec::new()
+        };
+        let batch = self
+            .prepare(entries, Some(transcript.live()), mem::take(reopened))
+            .await;
+        *reopened = batch.reopened;
+        if had_pending || batch.snapshot.is_some() {
             let publishing = updates(batch.entries, batch.live, batch.snapshot);
             self.publish_during_turn(publishing, cancel, turn, idle)
                 .await?;
@@ -1028,6 +1057,46 @@ impl fmt::Debug for Session {
     }
 }
 
+/// Cloneable control handle to an active ACP session's connection actor.
+///
+/// Allows reading the latest session snapshot and cancelling harness-native
+/// child subagent sessions concurrently while a parent turn is in flight.
+#[derive(Clone)]
+pub struct SessionControl {
+    connection: Arc<Connection>,
+    stop: CancellationToken,
+}
+
+impl SessionControl {
+    /// Whether the underlying harness transport has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.stop.is_cancelled() || self.connection.closed().is_closed()
+    }
+
+    /// Reads the latest session snapshot, returning `None` if the connection
+    /// actor has already stopped.
+    pub async fn try_snapshot(&self) -> Option<SessionSnapshot> {
+        self.connection.try_session(SessionCommand::Snapshot).await
+    }
+
+    /// Sends `session/cancel` for a harness-native child subagent session.
+    ///
+    /// # Errors
+    /// Returns an error when the notification cannot be sent.
+    pub async fn cancel_subagent(&self, session_id: &str) -> Result<()> {
+        self.connection.cancel(session_id).await
+    }
+}
+
+impl fmt::Debug for SessionControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionControl")
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
 fn send_reply<T>(reply: oneshot::Sender<T>, value: T) {
     if reply.send(value).is_err() {
         tracing::trace!("session caller dropped its reply");
@@ -1067,6 +1136,9 @@ pub struct SessionSnapshot {
     pub usage: Option<UsageUpdate>,
     /// The runner's own title for the session, unnormalized.
     pub title: Option<String>,
+    /// Harness-native subagent sessions reported on this session, in first-seen
+    /// order.
+    pub subagents: Vec<SubagentInfo>,
     /// The values the runner first reported in this process, the catalog's
     /// baseline for unseen options.
     pub opened: Desired,
@@ -1120,6 +1192,12 @@ fn try_coalesce(last: &mut ObservedUpdate, next: &mut ObservedUpdate) -> bool {
         ) if previous.compaction_id == incoming.compaction_id => {
             (&mut previous.content, &incoming.content)
         }
+        (
+            SessionUpdate::SessionMessageChunk(previous),
+            SessionUpdate::SessionMessageChunk(incoming),
+        ) if previous.message_id == incoming.message_id => {
+            (&mut previous.content, &incoming.content)
+        }
         (SessionUpdate::UsageUpdate(previous), SessionUpdate::UsageUpdate(incoming)) => {
             mem::swap(previous, incoming);
             last.observed_at = next.observed_at;
@@ -1165,12 +1243,15 @@ const fn classify(update: &SessionUpdate) -> (bool, TurnDelivery) {
         | SessionUpdate::PlanUpdate(_)
         | SessionUpdate::PlanRemoved(_)
         | SessionUpdate::CompactionUpdate(_)
-        | SessionUpdate::CompactionSummaryChunk(_) => (false, TurnDelivery::ActiveOrIdle),
+        | SessionUpdate::CompactionSummaryChunk(_)
+        | SessionUpdate::SessionMessage(_)
+        | SessionUpdate::SessionMessageChunk(_) => (false, TurnDelivery::ActiveOrIdle),
         SessionUpdate::UsageUpdate(_) => (true, TurnDelivery::ActiveTurnOnly),
         SessionUpdate::ConfigOptionUpdate(_)
         | SessionUpdate::AvailableCommandsUpdate(_)
         | SessionUpdate::SessionInfoUpdate(_)
-        | SessionUpdate::CurrentModeUpdate(_) => (true, TurnDelivery::None),
+        | SessionUpdate::CurrentModeUpdate(_)
+        | SessionUpdate::SubagentUpdate(_) => (true, TurnDelivery::None),
         // ACP may add notification kinds that are not turn output.
         _ => (false, TurnDelivery::None),
     }
@@ -1198,6 +1279,7 @@ pub struct State {
     usage: Option<UsageUpdate>,
     turn_usage: Option<UsageUpdate>,
     title: Option<String>,
+    subagents: Vec<SubagentInfo>,
     /// Session-level state changed since the running turn last published.
     dirty: bool,
     prompting: bool,
@@ -1507,6 +1589,7 @@ impl State {
             agent_info: meta.agent_info.clone(),
             usage: self.usage.clone(),
             title: self.title.clone(),
+            subagents: self.subagents.clone(),
             opened: self.opened.clone().unwrap_or_default(),
         }
     }
@@ -1539,10 +1622,54 @@ impl State {
                 }
                 self.usage = Some(update);
             }
+            SessionUpdate::SubagentUpdate(update) => {
+                return self.apply_subagent_update(update);
+            }
             // ACP may add notifications with no session-level state.
             _ => return false,
         }
         true
+    }
+
+    fn apply_subagent_update(&mut self, update: SubagentUpdate) -> bool {
+        let session_id = update.session_id.0.to_string();
+        let (index, inserted) = if let Some(index) = self
+            .subagents
+            .iter()
+            .position(|existing| existing.session_id == session_id)
+        {
+            (index, false)
+        } else {
+            self.subagents.push(SubagentInfo {
+                session_id,
+                title: None,
+                description: None,
+                state: None,
+                can_cancel: false,
+                cwd: None,
+            });
+            (self.subagents.len() - 1, true)
+        };
+        let entry = &mut self.subagents[index];
+        let before = (!inserted).then(|| entry.clone());
+        patch(&mut entry.title, update.title);
+        patch(&mut entry.description, update.description);
+        match update.capabilities {
+            MaybeUndefined::Value(capabilities) => entry.can_cancel = capabilities.cancel.is_some(),
+            MaybeUndefined::Null => entry.can_cancel = false,
+            MaybeUndefined::Undefined => {}
+        }
+        match update.state {
+            MaybeUndefined::Value(state) => entry.state = Some(map_subagent_state(state)),
+            MaybeUndefined::Null => entry.state = None,
+            MaybeUndefined::Undefined => {}
+        }
+        match update.cwd {
+            MaybeUndefined::Value(cwd) => entry.cwd = Some(cwd.to_string_lossy().into_owned()),
+            MaybeUndefined::Null => entry.cwd = None,
+            MaybeUndefined::Undefined => {}
+        }
+        before.is_none_or(|previous| previous != *entry)
     }
 
     fn set_options(&mut self, options: Vec<SessionConfigOption>) {
@@ -1554,6 +1681,30 @@ impl State {
                 .collect()
         });
         self.options = options;
+    }
+}
+
+fn map_subagent_state(state: StateUpdate) -> SubagentState {
+    match state {
+        StateUpdate::Running(_) => SubagentState::Running,
+        StateUpdate::Idle(idle) => SubagentState::Idle {
+            stop_reason: idle.stop_reason.map(map_idle_stop_reason),
+        },
+        StateUpdate::RequiresAction(_) => SubagentState::RequiresAction,
+        StateUpdate::Unknown(_) | StateUpdate::Other(_) | _ => SubagentState::Unknown,
+    }
+}
+
+fn map_idle_stop_reason(reason: IdleStopReason) -> viz_protocol::StopReason {
+    match reason {
+        IdleStopReason::EndTurn => viz_protocol::StopReason::EndTurn,
+        IdleStopReason::MaxTokens => viz_protocol::StopReason::MaxTokens,
+        IdleStopReason::MaxTurnRequests => viz_protocol::StopReason::MaxTurnRequests,
+        IdleStopReason::Refusal => viz_protocol::StopReason::Refusal,
+        IdleStopReason::Cancelled => viz_protocol::StopReason::Cancelled,
+        IdleStopReason::Error(_) => viz_protocol::StopReason::Error,
+        IdleStopReason::Other(other) => viz_protocol::StopReason::Other(other.stop_reason),
+        _ => viz_protocol::StopReason::Other("unknown".to_owned()),
     }
 }
 

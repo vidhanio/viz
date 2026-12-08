@@ -1030,6 +1030,7 @@ impl Workspace {
                     from: current.checkout.cwd,
                 });
                 session.session_id = None;
+                session.subagents.clear();
                 let thread_key = thread.stored();
                 let next_cwd = next_checkout.cwd;
                 let next_worktree = next_checkout.worktree;

@@ -203,6 +203,7 @@ fn diff_header(
                             | TimelineItem::Plan(_)
                             | TimelineItem::Compaction(_)
                             | TimelineItem::Media(_)
+                            | TimelineItem::SessionMessage(_)
                             | TimelineItem::Continued { .. }
                             | TimelineItem::TurnStatus { .. }
                             | TimelineItem::TaskResult(_)

@@ -7,12 +7,13 @@ use proptest::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use viz_protocol::{
-    AgentInfo, AnswerRequest, AnsweredBy, BlobDigest, CancelDelivery, DeliveryCancelled, Draft,
-    DraftId, DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind, FieldOption, ForkThread,
-    FormValue, HarnessRequestId, HostId, IdempotencyKey, Json, Launched, NoticeSeverity, Patch,
-    Placement, Plan, PlanContent, ProjectId, Prompt, PromptAttachment, QuestionField,
-    RequestAnswer, RequestBody, RequestBodyView, RequestState, RunId, RunState, RunStatus,
-    SaveDraft, SessionNotice, StopScope, StopThread, ThreadChange, ThreadId, VizUri, WireBytes,
+    AgentInfo, AnswerRequest, AnsweredBy, BlobDigest, Body, CancelDelivery, CancelSubagent,
+    DeliveryCancelled, Draft, DraftId, DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind,
+    FieldOption, ForkThread, FormValue, HarnessRequestId, HostId, IdempotencyKey, Json, Launched,
+    NoticeSeverity, Patch, Placement, Plan, PlanContent, ProjectId, Prompt, PromptAttachment,
+    QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestState, RunId, RunState,
+    RunStatus, SaveDraft, SessionMessageRecord, SessionNotice, StopReason, StopScope, StopThread,
+    SubagentInfo, SubagentState, ThreadChange, ThreadId, ToolContent, VizUri, WireBytes,
     Withdrawal, WorktreeTarget, decode, encode,
 };
 
@@ -376,6 +377,49 @@ proptest! {
             title: Some("Viz Echo".to_owned()),
         };
         assert_snake_case_keys(&assert_round_trip(&agent), &[]);
+
+        for state in [
+            None,
+            Some(SubagentState::Running),
+            Some(SubagentState::Idle { stop_reason: None }),
+            Some(SubagentState::Idle {
+                stop_reason: Some(StopReason::EndTurn),
+            }),
+            Some(SubagentState::Idle {
+                stop_reason: Some(StopReason::Cancelled),
+            }),
+            Some(SubagentState::RequiresAction),
+            Some(SubagentState::Unknown),
+        ] {
+            let info = SubagentInfo {
+                session_id: "child-1".to_owned(),
+                title: Some("Researcher".to_owned()),
+                description: Some("Reads docs".to_owned()),
+                state,
+                can_cancel: revision.is_some(),
+                cwd: Some("/repo".to_owned()),
+            };
+            assert_snake_case_keys(&assert_round_trip(&info), &[]);
+        }
+
+        let cancel_subagent = CancelSubagent {
+            thread,
+            session_id: "child-1".to_owned(),
+        };
+        assert_snake_case_keys(&assert_round_trip(&cancel_subagent), &[]);
+
+        let session_msg = Body::SessionMessage(SessionMessageRecord {
+            id: "msg-1".to_owned(),
+            sender_session_id: Some("parent".to_owned()),
+            recipient_session_id: Some("child-1".to_owned()),
+            text: "Please check the build".to_owned(),
+        });
+        assert_snake_case_keys(&assert_round_trip(&session_msg), &[]);
+
+        let tool_session = ToolContent::Session {
+            session_id: "child-1".to_owned(),
+        };
+        assert_snake_case_keys(&assert_round_trip(&tool_session), &[]);
     }
 
     #[test]

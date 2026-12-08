@@ -770,6 +770,7 @@ fn thread_prompt_history(model: &Model, thread: ThreadId) -> Vec<Prompt> {
             | TimelineItem::Plan(_)
             | TimelineItem::Compaction(_)
             | TimelineItem::Media(_)
+            | TimelineItem::SessionMessage(_)
             | TimelineItem::Continued { .. }
             | TimelineItem::TurnStatus { .. }
             | TimelineItem::TaskResult(_)

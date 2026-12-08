@@ -1,8 +1,9 @@
 //! Expanded tool detail inspectors (command ANSI terminal output, file diffs,
 //! search matches, MCP structured I/O, and reasoning traces).
 
-use rune::{Color, El, ScrollSpec, Tx, col, rich, row, text};
-use rune_kit::{IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
+use rune::{Color, El, ScrollSpec, Tx, col, icon, rich, row, text};
+use rune_kit::{ButtonVariant, IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
+use viz_transcript::present::subagent_state_label;
 
 use super::{ansi::parse_ansi, diff_card::file_diffs_inspector, search_card::search_inspector};
 use crate::{
@@ -23,6 +24,7 @@ pub fn has_inspector(tool: &ToolRow) -> bool {
     let action = tool.action;
     !tool.output.trim().is_empty()
         || tool.record.diffs().next().is_some()
+        || tool.record.sessions().next().is_some()
         || !tool.search_matches().is_empty()
         || (action == ToolAction::Other && tool.record.arguments.is_some())
         || tool.full.is_some()
@@ -35,6 +37,8 @@ pub fn tool_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
     let action = tool.action;
     let content = if tool.record.diffs().next().is_some() {
         file_diffs_inspector(desktop, tool, theme)
+    } else if tool.record.sessions().next().is_some() {
+        session_references_inspector(desktop, tool, theme)
     } else if action == ToolAction::Command {
         command_inspector(desktop, tool, theme)
     } else if !tool.search_matches().is_empty() {
@@ -282,6 +286,131 @@ fn dynamic_tool_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> E
     card
 }
 
+fn session_references_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
+    let subagents = desktop
+        .model
+        .thread_state()
+        .map_or(&[][..], |state| state.subagents.as_slice());
+    let mut card = inspector_frame("session-card", theme);
+    for (index, session_id) in tool.record.sessions().enumerate() {
+        if index > 0 {
+            card = card.child(ui::rule(theme));
+        }
+        let info = subagents
+            .iter()
+            .find(|subagent| subagent.session_id == session_id);
+        card = card.child(session_reference_head(desktop, session_id, info, theme));
+        card = append_session_reference_meta(card, info, theme);
+    }
+    let trimmed = tool.output.trim_end();
+    if !trimmed.is_empty() {
+        let streaming = tool.status == ToolBadge::Running;
+        card = card
+            .child(ui::rule(theme))
+            .child(section_head("Output", theme))
+            .child(ui::rule(theme))
+            .child(output_scroll(
+                "session-out",
+                tool_output(desktop, trimmed, tool.output_is_json, streaming, theme),
+                240.0,
+                streaming,
+                theme,
+            ));
+    }
+    card
+}
+
+fn session_reference_head(
+    desktop: &Desktop,
+    session_id: &str,
+    info: Option<&viz_client::protocol::SubagentInfo>,
+    theme: &Theme,
+) -> El {
+    let title = info
+        .and_then(|subagent| subagent.title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(session_id);
+    let mut head = row()
+        .w_full()
+        .px(S10)
+        .py(S6)
+        .gap(S6)
+        .center_y()
+        .fill(theme.surface_recessed)
+        .child(
+            icon(&ui::BOT, crate::theme::ICON_MD)
+                .color(theme.delegated)
+                .a11y_hidden(),
+        )
+        .child(
+            text(title)
+                .font(theme.small_medium)
+                .color(theme.text)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(state) = info.and_then(|subagent| subagent.state.as_ref()) {
+        head = head.child(
+            rune_kit::Badge::new(subagent_state_label(state))
+                .build(&theme.kit)
+                .key("state"),
+        );
+    }
+    if info.is_some_and(|subagent| subagent.can_cancel) && desktop.model.connected() {
+        let cancel_id = session_id.to_owned();
+        head = head.child(
+            rune_kit::Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(Size::Micro.kit())
+                .icon(&ui::CIRCLE_STOP)
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_cancel_subagent(cancel_id.clone(), tx);
+                })
+                .build(&theme.kit)
+                .key("cancel"),
+        );
+    }
+    head
+}
+
+fn append_session_reference_meta(
+    mut card: El,
+    info: Option<&viz_client::protocol::SubagentInfo>,
+    theme: &Theme,
+) -> El {
+    if let Some(desc) = info
+        .and_then(|subagent| subagent.description.as_deref())
+        .map(str::trim)
+        .filter(|desc| !desc.is_empty())
+    {
+        card = card.child(
+            text(desc)
+                .font(theme.small)
+                .color(theme.muted)
+                .px(S10)
+                .py(S6)
+                .wrap(),
+        );
+    }
+    if let Some(cwd) = info
+        .and_then(|subagent| subagent.cwd.as_deref())
+        .filter(|cwd| !cwd.is_empty())
+    {
+        card = card.child(
+            text(cwd)
+                .font(theme.mono_small)
+                .color(theme.faint)
+                .px(S10)
+                .pb(S6)
+                .truncate(),
+        );
+    }
+    card
+}
+
 fn inspector_frame(key: &str, theme: &Theme) -> El {
     col()
         .key(key)
@@ -412,7 +541,7 @@ fn full_output_status(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> Optio
             "View full output ({})",
             viz_transcript::present::format_bytes(full)
         ))
-        .variant(rune_kit::ButtonVariant::GhostMuted)
+        .variant(ButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
         .disabled(!desktop.model.connected())
         .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {

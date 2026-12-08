@@ -19,7 +19,7 @@ use viz_protocol::{
     CancelDelivery, ConfigOption, DeliveryCancelled, ForkThread, HarnessRequestId, LaunchThread,
     Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBodyView,
     RunId, RunRequest, RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped,
-    ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
+    SubagentInfo, ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
     ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
 
@@ -881,6 +881,7 @@ pub(in crate::workspace) struct SavedSession {
     pub(in crate::workspace) session_id: Option<String>,
     pub(in crate::workspace) options: Vec<ConfigOption>,
     pub(in crate::workspace) commands: Vec<Command>,
+    pub(in crate::workspace) subagents: Vec<SubagentInfo>,
     pub(in crate::workspace) desired: Desired,
     pub(in crate::workspace) configurations: Vec<Configuration>,
     pub(in crate::workspace) attachments: AttachmentCapabilities,
@@ -1497,6 +1498,7 @@ pub(in crate::workspace) async fn state_row(
         commands: session.commands,
         attachments: session.attachments,
         can_fork: session.can_fork,
+        subagents: session.subagents,
         usage: session.usage,
         live: None,
         requests,
@@ -2091,6 +2093,7 @@ mod tests {
             commands: Vec::new(),
             attachments: AttachmentCapabilities::default(),
             can_fork: false,
+            subagents: Vec::new(),
             live: None,
             usage: None,
             requests,

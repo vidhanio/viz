@@ -39,7 +39,8 @@ pub(super) fn blobs(data: &wire::EntryData) -> Vec<String> {
             | wire::Body::Thought(_)
             | wire::Body::Tool(_)
             | wire::Body::Plan(_)
-            | wire::Body::Compaction(_) => Vec::new(),
+            | wire::Body::Compaction(_)
+            | wire::Body::SessionMessage(_) => Vec::new(),
         },
         wire::EntryData::ToolUpdate { .. }
         | wire::EntryData::Run(_)
@@ -356,6 +357,7 @@ enum Body {
     Tool(Box<ToolCall>),
     Plan(Plan),
     Compaction(Compaction),
+    SessionMessage(SessionMessageRecord),
 }
 
 impl From<&wire::Body> for Body {
@@ -367,6 +369,7 @@ impl From<&wire::Body> for Body {
             wire::Body::Tool(call) => Self::Tool(Box::new(call.as_ref().into())),
             wire::Body::Plan(plan) => Self::Plan(plan.into()),
             wire::Body::Compaction(compaction) => Self::Compaction(compaction.into()),
+            wire::Body::SessionMessage(message) => Self::SessionMessage(message.into()),
         }
     }
 }
@@ -380,6 +383,37 @@ impl From<Body> for wire::Body {
             Body::Tool(call) => Self::Tool(Box::new((*call).into())),
             Body::Plan(plan) => Self::Plan(plan.into()),
             Body::Compaction(compaction) => Self::Compaction(compaction.into()),
+            Body::SessionMessage(message) => Self::SessionMessage(message.into()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionMessageRecord {
+    id: String,
+    sender_session_id: Option<String>,
+    recipient_session_id: Option<String>,
+    text: String,
+}
+
+impl From<&wire::SessionMessageRecord> for SessionMessageRecord {
+    fn from(message: &wire::SessionMessageRecord) -> Self {
+        Self {
+            id: message.id.clone(),
+            sender_session_id: message.sender_session_id.clone(),
+            recipient_session_id: message.recipient_session_id.clone(),
+            text: message.text.clone(),
+        }
+    }
+}
+
+impl From<SessionMessageRecord> for wire::SessionMessageRecord {
+    fn from(message: SessionMessageRecord) -> Self {
+        Self {
+            id: message.id,
+            sender_session_id: message.sender_session_id,
+            recipient_session_id: message.recipient_session_id,
+            text: message.text,
         }
     }
 }
@@ -758,6 +792,7 @@ enum ToolContent {
     Block(Box<ContentBlock>),
     Diff(ToolDiff),
     Terminal(String),
+    Session { session_id: String },
 }
 
 impl From<&wire::ToolContent> for ToolContent {
@@ -773,6 +808,9 @@ impl From<&wire::ToolContent> for ToolContent {
                 removed: diff.removed,
             }),
             wire::ToolContent::Terminal(id) => Self::Terminal(id.clone()),
+            wire::ToolContent::Session { session_id } => Self::Session {
+                session_id: session_id.clone(),
+            },
         }
     }
 }
@@ -790,6 +828,7 @@ impl From<ToolContent> for wire::ToolContent {
                 removed: diff.removed,
             }),
             ToolContent::Terminal(id) => Self::Terminal(id),
+            ToolContent::Session { session_id } => Self::Session { session_id },
         }
     }
 }
@@ -1238,10 +1277,15 @@ mod tests {
         tool.raw_input = Some(wire::Json(json!({"cmd": "cargo test"})));
         tool.raw_output = Some(wire::Json(json!({"ok": true})));
         tool.meta = Some(wire::Json(meta));
-        tool.content = vec![wire::ToolContent::Block(Box::new(wire::ContentBlock {
-            kind: wire::ContentKind::Text,
-            payload: wire::Json(json!({"type": "text", "text": "done"})),
-        }))];
+        tool.content = vec![
+            wire::ToolContent::Block(Box::new(wire::ContentBlock {
+                kind: wire::ContentKind::Text,
+                payload: wire::Json(json!({"type": "text", "text": "done"})),
+            })),
+            wire::ToolContent::Session {
+                session_id: "child-1".to_owned(),
+            },
+        ];
         tool
     }
 
@@ -1297,6 +1341,16 @@ mod tests {
                     id: Some("plan-1".to_owned()),
                     at: Some(42),
                     content: wire::PlanContent::Removed,
+                }),
+            }),
+            wire::EntryData::Transcript(wire::TranscriptEntry {
+                key: "k3".to_owned(),
+                order: 5,
+                body: wire::Body::SessionMessage(wire::SessionMessageRecord {
+                    id: "msg-1".to_owned(),
+                    sender_session_id: Some("parent".to_owned()),
+                    recipient_session_id: Some("child-1".to_owned()),
+                    text: "Check the logs".to_owned(),
                 }),
             }),
             wire::EntryData::Run(sample_run_end()),

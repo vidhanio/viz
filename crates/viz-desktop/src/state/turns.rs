@@ -83,6 +83,8 @@ pub enum TurnSegment {
     Plan(usize),
     /// Standalone media attachment card (item index).
     Media(usize),
+    /// Inter-session message card (item index).
+    SessionMessage(usize),
     /// Context compaction notice (item index).
     Compaction(usize),
 }
@@ -368,6 +370,12 @@ impl TurnBuilder {
                 self.close_work_group();
                 self.turn.segments.push(TurnSegment::Media(at.index));
             }
+            TimelineItem::SessionMessage(_) => {
+                self.close_work_group();
+                self.turn
+                    .segments
+                    .push(TurnSegment::SessionMessage(at.index));
+            }
             TimelineItem::Compaction(notice) => {
                 self.close_work_group();
                 let started = (notice.started_at > 0).then_some(notice.started_at);
@@ -484,6 +492,7 @@ pub fn turn_specs_from(transcript: &Transcript, start: usize) -> Vec<TurnSpec> {
             TimelineItem::Thinking { .. }
                 | TimelineItem::Text { .. }
                 | TimelineItem::Plan(_)
+                | TimelineItem::SessionMessage(_)
                 | TimelineItem::TurnEnd(_)
         ) || matches!(item, TimelineItem::Tool(tool) if is_work_tool(tool));
         if assistant_activity {
@@ -517,6 +526,7 @@ pub fn message_row(transcript: &Transcript, entry: EntryId) -> Option<MessageTar
                 TimelineItem::Text { .. }
                     | TimelineItem::Plan(_)
                     | TimelineItem::Media(_)
+                    | TimelineItem::SessionMessage(_)
                     | TimelineItem::Compaction(_)
             );
             if is_work {
@@ -531,7 +541,9 @@ pub fn message_row(transcript: &Transcript, entry: EntryId) -> Option<MessageTar
             let mut folds = [None, None, None];
             let selector = match item {
                 TimelineItem::User(user) => format!("{}-row", user.key),
-                TimelineItem::TaskResult(_) | TimelineItem::Text { .. } => key.to_owned(),
+                TimelineItem::TaskResult(_)
+                | TimelineItem::SessionMessage(_)
+                | TimelineItem::Text { .. } => key.to_owned(),
                 TimelineItem::Compaction(_) => {
                     folds[0] = Some(format!("{key}-summary"));
                     key.to_owned()

@@ -3,8 +3,10 @@
 //! driven by [`viz_transcript::present`].
 
 use rune::{El, Icon, Tx, col, el, icon, row, text};
-use rune_kit::ProgressCircle;
-use viz_transcript::present::{ToolAction, describe_tool, format_clock_hm, format_thought_label};
+use rune_kit::{ButtonVariant, ProgressCircle};
+use viz_transcript::present::{
+    ToolAction, describe_tool, format_clock_hm, format_session_reference, format_thought_label,
+};
 
 use super::{file_preview, inspector, lane, subagents};
 use crate::{
@@ -12,7 +14,7 @@ use crate::{
     motion,
     state::{TimeSpan, TimelineItem, ToolBadge, ToolRow, WorkGroup, subagent_call},
     theme::{
-        self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S12, S16, S24, S32, Theme,
+        self, HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_SM, S2, S4, S6, S12, S16, S24, S32, Size, Theme,
     },
     ui,
 };
@@ -451,14 +453,23 @@ fn tool_lead(
 }
 
 fn tool_header(desktop: &Desktop, tool: &ToolRow, expansion: Expansion, theme: &Theme) -> El {
-    let cwd = desktop.model.thread_state().map(|state| state.cwd.as_str());
+    let thread_state = desktop.model.thread_state();
+    let cwd = thread_state.map(|state| state.cwd.as_str());
+    let subagents = thread_state.map_or(&[][..], |state| state.subagents.as_slice());
     let pres = describe_tool(&tool.record, cwd);
     let full_label = pres.label();
     let header_key = format!("{}-row", tool.key);
-    let lead = tool_lead(tool, &pres, &full_label, expansion, theme);
+    let mut lead = tool_lead(tool, &pres, &full_label, expansion, theme);
+    for session_id in tool.record.sessions() {
+        lead = lead.child(
+            rune_kit::Badge::new(format_session_reference(session_id, subagents))
+                .build(&theme.kit)
+                .key(format!("session-{session_id}")),
+        );
+    }
 
     let mut head = row()
-        .key(header_key.clone())
+        .key(header_key)
         .w_full()
         .min_h(S24)
         .pl(S32)
@@ -487,31 +498,85 @@ fn tool_header(desktop: &Desktop, tool: &ToolRow, expansion: Expansion, theme: &
                 .group_opacity(0.0, 1.0),
         );
     }
+    head = attach_tool_header_action(head, tool, &full_label, expansion, theme);
+    wrap_subagent_cancel_actions(head, desktop, tool, subagents, theme)
+}
+
+fn attach_tool_header_action(
+    head: El,
+    tool: &ToolRow,
+    full_label: &str,
+    expansion: Expansion,
+    theme: &Theme,
+) -> El {
     if expansion != Expansion::Fixed {
-        head = ui::disclosure(head, expansion == Expansion::Expanded, theme)
+        return ui::disclosure(head, expansion == Expansion::Expanded, theme)
             .hover(rune::Color::TRANSPARENT)
             .label(full_label)
             .on_press_tx(super::toggle_fold(
                 tool.key.clone(),
                 false,
-                Some(header_key),
+                Some(format!("{}-row", tool.key)),
             ));
-    } else if let Some(target) = &tool.target {
-        let preview_path = target.path.clone();
-        let preview_lines = file_preview::line_range(target.location);
-        head = head
-            .role("button")
-            .label(format!("Preview {full_label}"))
-            .hover(theme.hover_wash)
-            .hover_group()
-            .focusable(true)
-            .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
-                desktop.timeline_open_file_preview(preview_path.clone(), preview_lines, tx);
-            })
-            .child(file_preview::row_preview_cue(theme));
     }
-    head
+    let Some(target) = &tool.target else {
+        return head;
+    };
+    let preview_path = target.path.clone();
+    let preview_lines = file_preview::line_range(target.location);
+    head.role("button")
+        .label(format!("Preview {full_label}"))
+        .hover(theme.hover_wash)
+        .hover_group()
+        .focusable(true)
+        .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
+        .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            desktop.timeline_open_file_preview(preview_path.clone(), preview_lines, tx);
+        })
+        .child(file_preview::row_preview_cue(theme))
+}
+
+fn wrap_subagent_cancel_actions(
+    head: El,
+    desktop: &Desktop,
+    tool: &ToolRow,
+    subagents: &[viz_client::protocol::SubagentInfo],
+    theme: &Theme,
+) -> El {
+    let cancellable: Vec<String> = tool
+        .record
+        .sessions()
+        .filter(|session_id| {
+            subagents
+                .iter()
+                .any(|info| info.session_id == *session_id && info.can_cancel)
+        })
+        .map(str::to_owned)
+        .collect();
+    if cancellable.is_empty() || !desktop.model.connected() {
+        return head;
+    }
+
+    let mut line = row()
+        .w_full()
+        .gap(S4)
+        .center_y()
+        .child(head.grow(1.0).shrink().min_w(0.0));
+    for session_id in cancellable {
+        let cancel_id = session_id.clone();
+        line = line.child(
+            rune_kit::Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(Size::Micro.kit())
+                .icon(&ui::CIRCLE_STOP)
+                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    desktop.timeline_cancel_subagent(cancel_id.clone(), tx);
+                })
+                .build(&theme.kit)
+                .key(format!("cancel-subagent-{session_id}")),
+        );
+    }
+    line
 }
 
 /// Fixed `24×24pt` centered leading icon slot for subagent rows.

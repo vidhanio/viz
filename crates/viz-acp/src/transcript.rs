@@ -1,16 +1,18 @@
 //! Folds one turn's observed ACP output into committed entries and a live tail.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use agent_client_protocol::schema::MaybeUndefined;
 
 use crate::{
     Body, Compaction, CompactionStatus, Entry, LiveTurn, Media, ObservedUpdate, Plan, PlanContent,
-    PlanEntry, PlanPriority, PlanStatus, Segment, TextKind, ToolCall, ToolPatch,
+    PlanEntry, PlanPriority, PlanStatus, Segment, SessionMessageRecord, TextKind, ToolCall,
+    ToolPatch,
     schema::{
         CompactionStatus as AcpCompaction, CompactionSummaryChunk, CompactionUpdate, ContentBlock,
-        PlanEntryPriority, PlanEntryStatus, PlanUpdate, PlanUpdateContent, SessionUpdate,
-        ToolCallStatus as AcpStatus, ToolCallUpdate,
+        PlanEntryPriority, PlanEntryStatus, PlanUpdate, PlanUpdateContent, SessionId,
+        SessionMessage, SessionMessageChunk, SessionUpdate, ToolCallStatus as AcpStatus,
+        ToolCallUpdate,
     },
     tool::{ToolFields, block},
 };
@@ -77,6 +79,12 @@ impl IntoBody for Compaction {
     }
 }
 
+impl IntoBody for SessionMessageRecord {
+    fn into_body(self) -> Body {
+        Body::SessionMessage(self)
+    }
+}
+
 /// A live text run and which kind of message it belongs to.
 #[derive(Debug, Clone)]
 struct TextSegment {
@@ -102,6 +110,11 @@ pub struct Transcript {
     compactions: Vec<Pending<Compaction>>,
     /// Compactions committed this turn; harnesses repeat terminal reports.
     finished_compactions: HashSet<String>,
+    /// In-flight inter-session messages awaiting the next boundary or turn end.
+    session_messages: Vec<Pending<SessionMessageRecord>>,
+    /// Latest committed state of inter-session messages emitted earlier in
+    /// this turn, so subsequent upserts or chunks keep prior fields.
+    committed_session_messages: HashMap<String, SessionMessageRecord>,
     /// Latest reported context window usage (`used` tokens) observed in this
     /// turn, used to populate compaction before/after token counts.
     latest_usage: Option<u64>,
@@ -122,6 +135,8 @@ impl Transcript {
             tools: Vec::new(),
             compactions: Vec::new(),
             finished_compactions: HashSet::new(),
+            session_messages: Vec::new(),
+            committed_session_messages: HashMap::new(),
             latest_usage: None,
             patched_tools: HashSet::new(),
             answer: String::new(),
@@ -219,6 +234,12 @@ impl Transcript {
             }
             SessionUpdate::CompactionSummaryChunk(chunk) => {
                 self.summary_chunk(chunk, observed_at);
+            }
+            SessionUpdate::SessionMessage(message) => {
+                self.session_message(message, output);
+            }
+            SessionUpdate::SessionMessageChunk(chunk) => {
+                self.session_message_chunk(chunk, output);
             }
             // ACP may add notification kinds this fold does not own.
             _ => {}
@@ -345,9 +366,63 @@ impl Transcript {
 
     fn commit_compaction(&mut self, index: usize, output: &mut Vec<Output>) {
         self.commit_text(output);
+        self.commit_session_messages(output);
         let pending = self.compactions.remove(index);
         self.finished_compactions.insert(pending.body.id.clone());
         output.push(Output::from(pending.into_entry()));
+    }
+
+    fn session_message(&mut self, message: SessionMessage, output: &mut Vec<Output>) {
+        self.commit_text(output);
+        let id = message.message_id.0.to_string();
+        let index = self.session_message_index(id);
+        let record = &mut self.session_messages[index].body;
+        patch_session_id(&mut record.sender_session_id, message.sender_session_id);
+        patch_session_id(
+            &mut record.recipient_session_id,
+            message.recipient_session_id,
+        );
+        match message.content {
+            MaybeUndefined::Value(blocks) if blocks.is_empty() => record.text.clear(),
+            MaybeUndefined::Value(blocks) => record.text = text_of(blocks),
+            MaybeUndefined::Null => record.text.clear(),
+            MaybeUndefined::Undefined => {}
+        }
+    }
+
+    fn session_message_chunk(&mut self, chunk: SessionMessageChunk, output: &mut Vec<Output>) {
+        self.commit_text(output);
+        let id = chunk.message_id.0.to_string();
+        let index = self.session_message_index(id);
+        let piece = text_of(vec![chunk.content]);
+        self.session_messages[index].body.text.push_str(&piece);
+    }
+
+    fn session_message_index(&mut self, id: String) -> usize {
+        self.session_messages
+            .iter()
+            .position(|pending| pending.body.id == id)
+            .unwrap_or_else(|| {
+                let record = self.committed_session_messages.get(&id).cloned().unwrap_or(
+                    SessionMessageRecord {
+                        id,
+                        sender_session_id: None,
+                        recipient_session_id: None,
+                        text: String::new(),
+                    },
+                );
+                let pending = self.next_pending(record);
+                self.session_messages.push(pending);
+                self.session_messages.len() - 1
+            })
+    }
+
+    fn commit_session_messages(&mut self, output: &mut Vec<Output>) {
+        for pending in self.session_messages.drain(..) {
+            self.committed_session_messages
+                .insert(pending.body.id.clone(), pending.body.clone());
+            output.push(Output::from(pending.into_entry()));
+        }
     }
 
     /// The uncommitted entries in start order.
@@ -358,6 +433,7 @@ impl Transcript {
             .iter()
             .map(Pending::entry)
             .chain(self.compactions.iter().map(Pending::entry))
+            .chain(self.session_messages.iter().map(Pending::entry))
             .chain(self.text.iter().map(Pending::entry))
             .collect();
         entries.sort_unstable_by_key(|entry| entry.order);
@@ -377,6 +453,7 @@ impl Transcript {
     pub fn finish(&mut self) -> Vec<Output> {
         self.patched_tools.clear();
         let mut output = Vec::new();
+        self.commit_session_messages(&mut output);
         self.commit_text(&mut output);
         output.extend(
             self.tools
@@ -418,6 +495,7 @@ impl Transcript {
         observed_at: i64,
         output: &mut Vec<Output>,
     ) {
+        self.commit_session_messages(output);
         let same_message = self
             .message
             .as_ref()
@@ -493,6 +571,7 @@ impl Transcript {
 
     fn tool_boundary(&mut self, output: &mut Vec<Output>) {
         self.commit_text(output);
+        self.commit_session_messages(output);
         self.message = None;
         if !self.answer.is_empty() {
             self.prior_prose = std::mem::take(&mut self.answer);
@@ -526,6 +605,7 @@ impl Transcript {
 
     fn plan(&mut self, plan: Plan, output: &mut Vec<Output>) {
         self.commit_text(output);
+        self.commit_session_messages(output);
         output.push(self.next_entry(Body::Plan(plan)).into());
     }
 
@@ -661,6 +741,14 @@ fn plan_items(entries: Vec<crate::schema::PlanEntry>) -> PlanContent {
         })
         .collect();
     PlanContent::Items { entries }
+}
+
+fn patch_session_id(target: &mut Option<String>, update: MaybeUndefined<SessionId>) {
+    match update {
+        MaybeUndefined::Value(session_id) => *target = Some(session_id.0.to_string()),
+        MaybeUndefined::Null => *target = None,
+        MaybeUndefined::Undefined => {}
+    }
 }
 
 fn meta_u64(meta: &crate::schema::Meta, keys: &[&str]) -> Option<u64> {

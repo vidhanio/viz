@@ -80,6 +80,15 @@ pub struct StopThread {
     pub scope: StopScope,
 }
 
+/// Cancel a harness-native subagent session on a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelSubagent {
+    /// The parent thread owning the live ACP session.
+    pub thread: ThreadId,
+    /// The child subagent's ACP session ID.
+    pub session_id: String,
+}
+
 /// `thread.stop` result: the run the stop addressed and its state afterwards.
 ///
 /// `Running` means the stop intent committed and the harness has not ended

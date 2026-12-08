@@ -94,8 +94,8 @@ pub use self::{
         split_path,
     },
     transcript::{
-        CompactionRow, FailureReason, MediaRow, PlanRow, RunSummaryRow, TaskResultRow,
-        TimelineItem, ToolBadge, ToolRow, Transcript, User,
+        CompactionRow, FailureReason, MediaRow, PlanRow, RunSummaryRow, SessionMessageRow,
+        TaskResultRow, TimelineItem, ToolBadge, ToolRow, Transcript, User,
     },
     turns::{
         MessageTarget, ProjectedTurn, StreamItem, TimeSpan, TurnProgress, TurnSegment, WorkGroup,

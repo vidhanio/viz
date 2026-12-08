@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttachmentCapabilities, ContextUsage, Lifecycle, LiveTurn, RunId, ThreadId, ThreadWorktree,
-    WorktreeTarget,
+    AttachmentCapabilities, ContextUsage, Lifecycle, LiveTurn, RunId, StopReason, ThreadId,
+    ThreadWorktree, WorktreeTarget,
 };
 
 /// `threads.list` params.
@@ -339,6 +339,38 @@ pub struct SetupFailure {
     pub detail: String,
 }
 
+/// Current foreground-work state of a harness-native subagent session.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentState {
+    /// Foreground work is in progress.
+    Running,
+    /// Foreground work is not in progress; the parent can message the child
+    /// again.
+    Idle { stop_reason: Option<StopReason> },
+    /// Foreground work is blocked on user action.
+    RequiresAction,
+    /// The harness cannot currently determine foreground activity.
+    Unknown,
+}
+
+/// A harness-native subagent session associated with a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SubagentInfo {
+    /// Opaque ACP session ID identifying the child session.
+    pub session_id: String,
+    /// Display title reported by the parent, when set.
+    pub title: Option<String>,
+    /// Description of the child's role or purpose, when set.
+    pub description: Option<String>,
+    /// Last reported foreground-work state, when known.
+    pub state: Option<SubagentState>,
+    /// Whether the client is permitted to cancel this child's current work.
+    pub can_cancel: bool,
+    /// Child's reported working directory, when distinct from the parent.
+    pub cwd: Option<String>,
+}
+
 /// The current application state of a watched thread.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ThreadState {
@@ -362,6 +394,9 @@ pub struct ThreadState {
     pub attachments: AttachmentCapabilities,
     /// Whether the harness advertises native `session/fork`.
     pub can_fork: bool,
+    /// Harness-native subagent sessions associated with this thread, in
+    /// first-seen order.
+    pub subagents: Vec<SubagentInfo>,
     /// An ACP turn's in-progress text and tools; `None` when none runs.
     pub live: Option<LiveTurn>,
     /// The ACP runner's last context usage report, if any.

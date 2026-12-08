@@ -135,6 +135,7 @@ pub(super) fn thread_state() -> ThreadState {
             audio: false,
         },
         can_fork: false,
+        subagents: Vec::new(),
         live: None,
         usage: None,
         requests: Vec::new(),

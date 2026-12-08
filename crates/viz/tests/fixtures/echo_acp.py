@@ -34,6 +34,8 @@ model = "echo"
 effort = "high"
 speed = "standard"
 additional_dirs = []
+subagents_advertised = False
+last_session_id = None
 # Run after the current response is sent, as output with no prompt running.
 after_response = []
 # Failed prompt invocations seen anywhere under this checkout, so a resend is
@@ -89,8 +91,10 @@ def config_options():
 
 
 def dispatch(method, params):
-    global system_prompt, model, effort, speed, additional_dirs
+    global system_prompt, model, effort, speed, additional_dirs, subagents_advertised, last_session_id
     if method == "initialize":
+        client_caps = params.get("clientCapabilities") or {}
+        subagents_advertised = client_caps.get("subagents") is not None
         session_caps = {"systemPrompt": {}, "additionalDirectories": {}}
         if not os.environ.get("ECHO_ACP_NO_FORK"):
             session_caps["fork"] = {}
@@ -132,6 +136,7 @@ def dispatch(method, params):
         response = {"configOptions": config_options()}
         if method == "session/new":
             response["sessionId"] = f"echo-{uuid.uuid4().hex}"
+            last_session_id = response["sessionId"]
             additional_dirs = list(params.get("additionalDirectories") or [])
             system_prompt = "".join(
                 block["text"]
@@ -140,6 +145,7 @@ def dispatch(method, params):
             )
         return response
     if method == "session/prompt":
+        last_session_id = params["sessionId"]
         prompt = "".join(
             block["text"] for block in params["prompt"] if block["type"] == "text"
         )
@@ -168,6 +174,12 @@ def dispatch(method, params):
             prompt = big_form(params["sessionId"])
         if prompt == "plan-remove":
             plan_remove(params["sessionId"])
+        if prompt == "subagent-demo":
+            prompt = subagent_demo(params["sessionId"])
+        if prompt.startswith("subagent-cancel "):
+            prompt = subagent_cancel(
+                params["sessionId"], prompt.removeprefix("subagent-cancel ")
+            )
         if prompt == "notice":
             emit_notice(params["sessionId"])
         if prompt.startswith("notice-hold "):
@@ -571,6 +583,146 @@ def plan_remove(session_id):
     )
 
 
+def subagent_demo(session_id):
+    """Exercises subagent_update upserts, ToolCallContent::Session, and session_message."""
+    if not subagents_advertised:
+        raise ValueError("client did not advertise subagents capability")
+    update(
+        session_id,
+        {
+            "sessionUpdate": "subagent_update",
+            "sessionId": "sub-1",
+            "title": "Initial Worker",
+            "description": "Inspecting code",
+            "capabilities": {"cancel": {}},
+            "state": {"state": "running"},
+            "cwd": "/tmp/sub-work",
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "subagent-tool-1",
+            "title": "Delegate build check",
+            "kind": "other",
+            "status": "completed",
+            "content": [{"type": "session", "sessionId": "sub-1"}],
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "session_message",
+            "messageId": "smsg-1",
+            "senderSessionId": session_id,
+            "recipientSessionId": "sub-1",
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "smsg-1",
+            "content": {"type": "text", "text": "Check "},
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "session_message_chunk",
+            "messageId": "smsg-1",
+            "content": {"type": "text", "text": "the build"},
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "subagent_update",
+            "sessionId": "sub-1",
+            "title": "Build Researcher",
+            "description": None,
+            "state": {"state": "idle", "stopReason": "end_turn"},
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "subagent_update",
+            "sessionId": "sub-2",
+            "title": "Readonly Helper",
+            "state": {"state": "requires_action"},
+        },
+    )
+    return "subagent-demo ok"
+
+
+def subagent_cancel(session_id, path):
+    """Starts a cancellable subagent and waits for session/cancel for that child."""
+    if not subagents_advertised:
+        raise ValueError("client did not advertise subagents capability")
+    update(
+        session_id,
+        {
+            "sessionUpdate": "subagent_update",
+            "sessionId": "sub-live",
+            "title": "Live Worker",
+            "capabilities": {"cancel": {}},
+            "state": {"state": "running"},
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "subagent-live-tool",
+            "title": "Run live worker",
+            "kind": "other",
+            "status": "in_progress",
+            "content": [{"type": "session", "sessionId": "sub-live"}],
+        },
+    )
+    open(f"{path}.started", "w").close()
+    deadline = time.monotonic() + 10.0
+    cancelled_child = None
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([sys.stdin], [], [], 0.02)
+        if not ready:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("method") == "session/cancel":
+            target = (message.get("params") or {}).get("sessionId")
+            if target == "sub-live":
+                cancelled_child = target
+                break
+    if cancelled_child:
+        update(
+            session_id,
+            {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "sub-live",
+                "capabilities": None,
+                "state": {"state": "idle", "stopReason": "cancelled"},
+            },
+        )
+        update(
+            session_id,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "subagent-live-tool",
+                "status": "completed",
+            },
+        )
+        return f"subagent-cancelled {cancelled_child}"
+    return "subagent-cancel timeout"
+
+
 def emit_notice(session_id):
     """Emits a live fire-and-forget session notice."""
     update(
@@ -698,6 +850,18 @@ def request_approval(session_id):
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
+        if request.get("method") == "session/cancel" and last_session_id:
+            target = (request.get("params") or {}).get("sessionId")
+            if target and target != last_session_id:
+                update(
+                    last_session_id,
+                    {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": target,
+                        "capabilities": None,
+                        "state": {"state": "idle", "stopReason": "cancelled"},
+                    },
+                )
         continue
     try:
         result = dispatch(request["method"], request.get("params", {}))

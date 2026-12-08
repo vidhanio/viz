@@ -63,6 +63,21 @@ CREATE TABLE thread_additional_directories (
     PRIMARY KEY (thread, ord)
 ) STRICT;
 
+-- Harness-native subagent sessions associated with a thread, in first-seen order.
+CREATE TABLE thread_subagents (
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL CHECK (ord >= 0),
+    session_id TEXT NOT NULL,
+    title TEXT,
+    description TEXT,
+    state_kind TEXT CHECK (state_kind IN ('running', 'idle', 'requires_action', 'unknown')),
+    stop_reason TEXT,
+    can_cancel INTEGER NOT NULL DEFAULT 0 CHECK (can_cancel IN (0, 1)),
+    cwd TEXT,
+    PRIMARY KEY (thread, session_id),
+    CHECK (stop_reason IS NULL OR state_kind = 'idle')
+) STRICT;
+
 -- The session's configuration options as the harness last reported them, in
 -- its order. An option value is a choice or a boolean, never both.
 CREATE TABLE thread_options (

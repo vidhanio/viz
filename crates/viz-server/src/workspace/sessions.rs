@@ -33,21 +33,30 @@ use crate::{
 pub(super) struct SessionSlot {
     pub(super) current: Option<Session>,
     updates: Option<watch::Receiver<()>>,
+    control: watch::Sender<Option<viz_acp::SessionControl>>,
     events: viz_acp::ClientEvents,
 }
 
 impl SessionSlot {
-    pub(super) const fn new(events: viz_acp::ClientEvents) -> Self {
-        Self {
-            current: None,
-            updates: None,
-            events,
-        }
+    pub(super) fn new(
+        events: viz_acp::ClientEvents,
+    ) -> (Self, watch::Receiver<Option<viz_acp::SessionControl>>) {
+        let (control, control_rx) = watch::channel(None);
+        (
+            Self {
+                current: None,
+                updates: None,
+                control,
+                events,
+            },
+            control_rx,
+        )
     }
 
     /// Releases the session, telling the harness it is closed here.
     pub(super) async fn close(&mut self) {
         self.updates.take();
+        self.control.send_replace(None);
         if let Some(session) = self.current.take() {
             session.close().await;
         }
@@ -228,6 +237,7 @@ impl Workspace {
             }
         };
         slot.updates = Some(updates);
+        slot.control.send_replace(Some(running.control()));
         let session_ref = slot.current.insert(running);
         Ok(Bound {
             session: session_ref,
@@ -577,6 +587,7 @@ async fn save_snapshot(
     );
     session.options = snapshot.options;
     session.commands = snapshot.commands;
+    session.subagents = snapshot.subagents;
     session.attachments = viz_protocol::AttachmentCapabilities {
         images: snapshot.images,
         audio: snapshot.audio,

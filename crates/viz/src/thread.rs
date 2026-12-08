@@ -9,17 +9,19 @@ use serde::Serialize;
 use viz_client::{
     HydrateThreadState as _, Submission,
     protocol::{
-        AnswerRequest, Body, ConfigureThread, DeleteDraft, DeleteThread, Draft, DraftId,
-        DraftTarget, DraftWritten, Entry, EntryAnchor, EntryData, ForkThread, HarnessRequestId,
-        ListEntries, ListThreads, MoveThread, OptionChange, OptionKind, OptionValue, Patch, Prompt,
-        ReadDraft, ReadThreadState, RetrySetup, RunId, SaveDraft, SearchThreads, SendInput,
-        StopScope, StopThread, ThreadDeleted, ThreadId, ThreadState, TriageAction, TriageThread,
-        UpdateThread, WorktreeTarget,
+        AnswerRequest, Body, CancelSubagent, ConfigureThread, DeleteDraft, DeleteThread, Draft,
+        DraftId, DraftTarget, DraftWritten, Entry, EntryAnchor, EntryData, ForkThread,
+        HarnessRequestId, ListEntries, ListThreads, MoveThread, OptionChange, OptionKind,
+        OptionValue, Patch, Prompt, ReadDraft, ReadThreadState, RetrySetup, RunId, SaveDraft,
+        SearchThreads, SendInput, StopScope, StopThread, ThreadDeleted, ThreadId, ThreadState,
+        TriageAction, TriageThread, UpdateThread, WorktreeTarget,
     },
     time::now_ms,
     triage::ThreadTriage as _,
 };
-use viz_transcript::present::setup_failure_heading;
+use viz_transcript::present::{
+    format_session_message_heading, setup_failure_heading, subagent_state_label,
+};
 
 use crate::{
     complete,
@@ -162,6 +164,13 @@ pub enum ThreadCommand {
         /// Optional title for the forked thread.
         #[arg(long)]
         title: Option<String>,
+    },
+    /// Cancel a harness-native subagent session on a thread.
+    CancelSubagent {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
+        /// The subagent's ACP session ID.
+        session_id: String,
     },
 }
 
@@ -355,14 +364,44 @@ impl ThreadCommand {
                 context.client.request(&RetrySetup { thread }).await?;
                 context.print(&thread, |out| writeln!(out, "retrying setup of {thread}"))
             }
-            Self::Fork { thread, title } => {
-                let launched = context
-                    .client
-                    .request(&ForkThread { thread, title })
-                    .await?;
-                context.print(&launched, |out| writeln!(out, "{}", launched.thread))
+            Self::Fork { thread, title } => Self::fork(context, thread, title).await,
+            Self::CancelSubagent { thread, session_id } => {
+                Self::cancel_subagent(context, thread, session_id).await
             }
         }
+    }
+
+    async fn fork(context: &Context, thread: ThreadId, title: Option<String>) -> Result<Exit> {
+        let launched = context
+            .client
+            .request(&ForkThread { thread, title })
+            .await?;
+        context.print(&launched, |out| writeln!(out, "{}", launched.thread))
+    }
+
+    async fn cancel_subagent(
+        context: &Context,
+        thread: ThreadId,
+        session_id: String,
+    ) -> Result<Exit> {
+        context
+            .client
+            .request(&CancelSubagent {
+                thread,
+                session_id: session_id.clone(),
+            })
+            .await?;
+        let result = Of {
+            thread,
+            result: CancelledSubagent { session_id },
+        };
+        context.print(&result, |out| {
+            writeln!(
+                out,
+                "cancelled subagent {} on {thread}",
+                result.result.session_id
+            )
+        })
     }
 
     async fn list(
@@ -608,6 +647,12 @@ struct Configured {
     changes: Vec<OptionChange>,
 }
 
+/// The subagent session `viz thread cancel-subagent` cancelled.
+#[derive(Debug, Serialize)]
+struct CancelledSubagent {
+    session_id: String,
+}
+
 impl NewArgs {
     async fn run(self, context: &Context) -> Result<Exit> {
         let project = self.launch.project(context).await?;
@@ -808,6 +853,24 @@ impl WriteText for Shown {
                 OptionKind::Boolean => writeln!(out, "  (true, false)")?,
             }
         }
+        for subagent in &state.subagents {
+            write!(out, "subagent: {}", subagent.session_id)?;
+            if let Some(title) = subagent
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                write!(out, "  {title}")?;
+            }
+            if let Some(state) = subagent.state.as_ref() {
+                write!(out, "  [{}]", subagent_state_label(state))?;
+            }
+            if subagent.can_cancel {
+                write!(out, "  (cancellable)")?;
+            }
+            writeln!(out)?;
+        }
         for question in &self.questions {
             question.write_text(out)?;
         }
@@ -851,6 +914,10 @@ impl Transcript {
         match body {
             Body::Text(segment) => write!(out, "{}", segment.text),
             Body::Compaction(_) => writeln!(out, "\n[context compacted]"),
+            Body::SessionMessage(message) => {
+                let heading = format_session_message_heading(message, &[]);
+                writeln!(out, "\n[{heading}] {}", message.text.trim())
+            }
             Body::Thought(segment) if self.verbose => {
                 writeln!(out, "[thinking] {}", segment.text.trim())
             }

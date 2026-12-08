@@ -184,6 +184,7 @@ fn plan(desktop: &Desktop, theme: &Theme) -> Option<El> {
             | TimelineItem::Tool(_)
             | TimelineItem::Compaction(_)
             | TimelineItem::Media(_)
+            | TimelineItem::SessionMessage(_)
             | TimelineItem::Continued { .. }
             | TimelineItem::TurnStatus { .. }
             | TimelineItem::TaskResult(_)

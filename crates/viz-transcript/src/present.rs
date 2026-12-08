@@ -6,7 +6,8 @@
 
 use viz_protocol::{
     CompactionStatus, FileOperation, Location, RunFailure, RunFailureCertainty, RunFailureReason,
-    SetupFailureReason, StopReason, ToolCall, ToolCallStatus, ToolPayload, UsageCost,
+    SessionMessageRecord, SetupFailureReason, StopReason, SubagentInfo, SubagentState, ToolCall,
+    ToolCallStatus, ToolPayload, UsageCost,
 };
 
 /// Maximum characters kept for a single-line tool detail summary.
@@ -1044,6 +1045,75 @@ fn capitalize_first(text: &mut String) {
     if let Some(first) = text.chars().next() {
         let upper: String = first.to_uppercase().collect();
         text.replace_range(..first.len_utf8(), &upper);
+    }
+}
+
+/// Human-readable label for a harness-native subagent's current state.
+#[must_use]
+pub fn subagent_state_label(state: &SubagentState) -> String {
+    match state {
+        SubagentState::Running => "running".to_owned(),
+        SubagentState::Idle {
+            stop_reason: Some(reason),
+        } if *reason != StopReason::EndTurn => format!("idle ({})", reason.as_str()),
+        SubagentState::Idle { .. } => "idle".to_owned(),
+        SubagentState::RequiresAction => "needs action".to_owned(),
+        SubagentState::Unknown => "unknown".to_owned(),
+    }
+}
+
+/// Display name for a harness-native subagent session, falling back to
+/// `session_id` when unset or unknown.
+#[must_use]
+pub fn subagent_display_name<'a>(session_id: &'a str, subagents: &'a [SubagentInfo]) -> &'a str {
+    subagents
+        .iter()
+        .find(|subagent| subagent.session_id == session_id)
+        .and_then(|subagent| subagent.title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(session_id)
+}
+
+/// Concise single-line label for a `ToolContent::Session` reference, resolving
+/// title and state against `subagents` and falling back to `session_id`.
+#[must_use]
+pub fn format_session_reference(session_id: &str, subagents: &[SubagentInfo]) -> String {
+    let info = subagents
+        .iter()
+        .find(|subagent| subagent.session_id == session_id);
+    let name = info
+        .and_then(|subagent| subagent.title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(session_id);
+    info.and_then(|subagent| subagent.state.as_ref())
+        .map_or_else(
+            || format!("Subagent: {name}"),
+            |state| format!("Subagent: {name} ({})", subagent_state_label(state)),
+        )
+}
+
+/// Compact heading describing the endpoints of an inter-session message,
+/// resolving known subagent session IDs to their display titles.
+#[must_use]
+pub fn format_session_message_heading(
+    message: &SessionMessageRecord,
+    subagents: &[SubagentInfo],
+) -> String {
+    let sender = message
+        .sender_session_id
+        .as_deref()
+        .map(|id| subagent_display_name(id, subagents));
+    let recipient = message
+        .recipient_session_id
+        .as_deref()
+        .map(|id| subagent_display_name(id, subagents));
+    match (sender, recipient) {
+        (Some(from), Some(to)) => format!("{from} → {to}"),
+        (Some(from), None) => format!("From {from}"),
+        (None, Some(to)) => format!("To {to}"),
+        (None, None) => "Session message".to_owned(),
     }
 }
 

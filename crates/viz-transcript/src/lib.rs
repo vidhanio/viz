@@ -13,7 +13,7 @@ use std::{
 
 use viz_protocol::{
     Compaction, Entry, EntryId, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch, Segment,
-    StopReason, ThreadId, ToolCall, ToolPayload,
+    SessionMessageRecord, StopReason, ThreadId, ToolCall, ToolPayload,
 };
 
 use crate::present::ToolAction;
@@ -208,6 +208,8 @@ pub enum TimelineItem {
     Compaction(CompactionRow),
     /// Non-text media or embedded resource emitted by the agent.
     Media(MediaRow),
+    /// An inter-session message sent to or received from another session.
+    SessionMessage(SessionMessageRow),
     /// The agent picked up work after its turn ended: on its own, or because
     /// the user asked it to continue.
     Continued {
@@ -251,6 +253,7 @@ impl TimelineItem {
             Self::Plan(plan) => &plan.key,
             Self::Compaction(notice) => &notice.key,
             Self::Media(media) => &media.key,
+            Self::SessionMessage(message) => &message.key,
             Self::TaskResult(result) => &result.key,
             Self::TurnEnd(end) => &end.key,
             Self::Text { key, .. }
@@ -279,6 +282,10 @@ impl TimelineItem {
                 _ => None,
             },
             Self::Compaction(notice) => match (notice.entry_id, notice.full) {
+                (Some(id), Some(full)) => Some((id, full)),
+                _ => None,
+            },
+            Self::SessionMessage(message) => match (message.entry_id, message.full) {
                 (Some(id), Some(full)) => Some((id, full)),
                 _ => None,
             },
@@ -352,6 +359,7 @@ impl<T> std::ops::Deref for EntryRow<T> {
 pub type PlanRow = EntryRow<Plan>;
 pub type CompactionRow = EntryRow<Compaction>;
 pub type MediaRow = EntryRow<Media>;
+pub type SessionMessageRow = EntryRow<SessionMessageRecord>;
 
 impl<T: Clone> EntryRow<T> {
     pub(crate) fn from_wire(

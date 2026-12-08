@@ -801,6 +801,7 @@ mod tests {
                 commands: Vec::new(),
                 attachments: AttachmentCapabilities::default(),
                 can_fork: false,
+                subagents: Vec::new(),
                 live: None,
                 usage: None,
                 requests: Vec::new(),

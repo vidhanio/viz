@@ -149,7 +149,9 @@ impl Effect {
                 |index| <String as Decode<Sqlite>>::decode(column(index)?).map_err(Error::corrupt);
             match row.table {
                 "projects" => effects.push(Self::Project(text(1)?)),
-                "threads" => effects.push(Self::Thread(ThreadId::from_stored(&blob(0)?)?)),
+                "threads" | "thread_subagents" => {
+                    effects.push(Self::Thread(ThreadId::from_stored(&blob(0)?)?));
+                }
                 "runs" | "run_requests" => {
                     effects.push(Self::Thread(ThreadId::from_stored(&blob(1)?)?));
                 }
@@ -327,6 +329,7 @@ impl Publication {
             threads::state_row(db, thread, &self.catalog, &self.waits, &checkouts).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
+        retain_budget(&mut state.subagents, 64 * limits::KIB);
         threads::project(&mut state);
         Ok(state)
     }
