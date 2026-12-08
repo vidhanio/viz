@@ -29,7 +29,9 @@ mod tool;
 mod transcript;
 mod uri;
 
-pub use catalog::{ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget};
+pub use catalog::{
+    AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
+};
 pub use connections::{
     AnswerChild, CancelChild, CancelDelivery, ChildQuestion, ChildThread, ChildThreads,
     DelegateThread, DeliveryCancelled, Environment, EnvironmentList, EnvironmentStatus,
@@ -80,14 +82,14 @@ pub use requests::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use stream::{
-    Delta, DirectoryPage, GitSnapshot, Snapshot, ThreadChange, ThreadSnapshot, WatchGeneration,
-    WatchWorkspace, WorkspaceSnapshot,
+    Delta, DirectoryPage, GitSnapshot, NoticeSeverity, SessionNotice, Snapshot, ThreadChange,
+    ThreadSnapshot, WatchGeneration, WatchWorkspace, WorkspaceSnapshot,
 };
 pub use threads::{
-    CapacityWait, CommandSource, ConfigOption, DependentChoice, DependentOption, LaunchThread,
-    Launched, ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement,
-    SetupFailure, SetupFailureReason, SlashCommand, ThreadList, ThreadState, ThreadStatus,
-    ThreadSummary,
+    CapacityWait, CommandSource, ConfigOption, DependentChoice, DependentOption, ForkThread,
+    LaunchThread, Launched, ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue,
+    Placement, SetupFailure, SetupFailureReason, SlashCommand, ThreadList, ThreadState,
+    ThreadStatus, ThreadSummary,
 };
 pub use tool::{
     Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
@@ -100,7 +102,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -229,6 +231,7 @@ macro_rules! with_methods {
             workspace $crate::SearchFiles => "files.search", FileList, OP;
             workspace $crate::ReadFile => "files.read", FileContent, OP;
             workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
+            workspace $crate::ForkThread => "thread.fork", Launched, OP_PEER;
             workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
             session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
             session $crate::WatchWorkspace => "workspace.watch", DirectoryPage, OP;

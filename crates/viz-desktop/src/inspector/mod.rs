@@ -174,7 +174,9 @@ fn plan(desktop: &Desktop, theme: &Theme) -> Option<El> {
         .find_map(|item| match item {
             TimelineItem::Plan(plan) => match &plan.content {
                 PlanContent::Items { entries } if !entries.is_empty() => Some(entries.as_slice()),
-                PlanContent::Items { .. } | PlanContent::Markdown { .. } => None,
+                PlanContent::Items { .. } | PlanContent::Markdown { .. } | PlanContent::Removed => {
+                    None
+                }
             },
             TimelineItem::User(_)
             | TimelineItem::Text { .. }

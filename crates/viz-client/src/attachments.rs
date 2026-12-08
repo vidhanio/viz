@@ -7,8 +7,25 @@ use std::{
 };
 
 use bytes::Bytes;
+use viz_protocol::AttachmentCapabilities;
 
 use crate::draft::{DraftAttachment, RefId};
+
+/// Explains why `mime` cannot be sent to a thread whose harness advertised
+/// `capabilities`, or `None` when the attachment is supported.
+#[must_use]
+pub fn unsupported_media_reason(
+    capabilities: AttachmentCapabilities,
+    mime: &str,
+) -> Option<&'static str> {
+    if mime.starts_with("image/") && !capabilities.images {
+        Some("this harness does not support image attachments")
+    } else if mime.starts_with("audio/") && !capabilities.audio {
+        Some("this harness does not support audio attachments")
+    } else {
+        None
+    }
+}
 
 /// Loads one local file as a [`DraftAttachment`] bounded by `max_bytes`.
 ///

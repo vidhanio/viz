@@ -457,6 +457,7 @@ impl App {
                 }
                 ThreadChange::State(state) => self.set_state(*state),
                 ThreadChange::Live(delta) => self.transcript.live(delta),
+                ThreadChange::Notice(notice) => self.on_notice(&notice),
                 ThreadChange::Reset => {}
             },
             Change::Git {
@@ -469,6 +470,21 @@ impl App {
             Change::Harnesses => self.reload_harnesses(),
             Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
         }
+    }
+
+    fn on_notice(&mut self, notice: &viz_client::protocol::SessionNotice) {
+        let prefix = match notice.severity {
+            viz_client::protocol::NoticeSeverity::Info => "",
+            viz_client::protocol::NoticeSeverity::Warning => "Warning: ",
+            viz_client::protocol::NoticeSeverity::Error => "Error: ",
+        };
+        let text = match &notice.description {
+            Some(description) if !description.is_empty() => {
+                format!("{prefix}{}: {description}", notice.title)
+            }
+            _ => format!("{prefix}{}", notice.title),
+        };
+        self.flash(text);
     }
 
     pub fn session_event(&mut self, event: SessionEvent) {
@@ -810,9 +826,7 @@ impl App {
         };
         self.loading_request = None;
         if self.answering.as_ref().map(|answering| answering.request) != Some(id) {
-            let message = match &body {
-                RequestBody::Question { message, .. } => message.clone(),
-            };
+            let message = body.message().to_owned();
             self.answering = Some(Answering {
                 request: id,
                 body,
@@ -1189,17 +1203,14 @@ impl App {
     }
 
     fn add_attachments(&mut self, loaded: Vec<DraftAttachment>, errors: Vec<String>) {
-        let images_unsupported = self
-            .state
-            .as_ref()
-            .is_some_and(|state| !state.attachments.images);
+        let caps = self.state.as_ref().map(|state| state.attachments);
         let mut added = Vec::new();
         for att in loaded {
-            if images_unsupported && att.mime.starts_with("image/") {
-                self.flash(format!(
-                    "{}: this harness does not accept image attachments",
-                    att.name
-                ));
+            if let Some(caps) = caps
+                && let Some(reason) =
+                    viz_client::attachments::unsupported_media_reason(caps, &att.mime)
+            {
+                self.flash(format!("{}: {reason}", att.name));
                 continue;
             }
             added.push(format!(

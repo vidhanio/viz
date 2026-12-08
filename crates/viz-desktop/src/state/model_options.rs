@@ -79,11 +79,11 @@ pub struct EffortColumn<'a> {
 
 /// Whether `option` picks a speed tier rather than a general setting.
 fn is_speed(option: &ConfigOption) -> bool {
+    if option.role() == OptionRole::Speed {
+        return true;
+    }
     let id = option.id.to_ascii_lowercase();
-    matches!(
-        option.category.as_deref(),
-        Some("speed" | "service_tier" | "tier")
-    ) || ["speed", "fast", "service_tier"]
+    ["speed", "fast", "service_tier"]
         .iter()
         .any(|needle| id.contains(needle))
 }

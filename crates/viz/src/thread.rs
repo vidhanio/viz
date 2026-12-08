@@ -10,11 +10,11 @@ use viz_client::{
     HydrateThreadState as _, Submission,
     protocol::{
         AnswerRequest, Body, ConfigureThread, DeleteDraft, DeleteThread, Draft, DraftId,
-        DraftTarget, DraftWritten, Entry, EntryAnchor, EntryData, HarnessRequestId, ListEntries,
-        ListThreads, MoveThread, OptionChange, OptionKind, OptionValue, Patch, Prompt, ReadDraft,
-        ReadThreadState, RetrySetup, RunId, SaveDraft, SearchThreads, SendInput, StopScope,
-        StopThread, ThreadDeleted, ThreadId, ThreadState, TriageAction, TriageThread, UpdateThread,
-        WorktreeTarget,
+        DraftTarget, DraftWritten, Entry, EntryAnchor, EntryData, ForkThread, HarnessRequestId,
+        ListEntries, ListThreads, MoveThread, OptionChange, OptionKind, OptionValue, Patch, Prompt,
+        ReadDraft, ReadThreadState, RetrySetup, RunId, SaveDraft, SearchThreads, SendInput,
+        StopScope, StopThread, ThreadDeleted, ThreadId, ThreadState, TriageAction, TriageThread,
+        UpdateThread, WorktreeTarget,
     },
     time::now_ms,
     triage::ThreadTriage as _,
@@ -155,6 +155,14 @@ pub enum ThreadCommand {
         #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
     },
+    /// Fork a thread into a new thread with a copy of its conversation history.
+    Fork {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
+        /// Optional title for the forked thread.
+        #[arg(long)]
+        title: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -164,6 +172,10 @@ pub struct NewArgs {
     /// A title; defaults to one from the first prompt.
     #[arg(long)]
     title: Option<String>,
+    /// Additional absolute workspace directory to expose to the harness.
+    /// Repeatable.
+    #[arg(long = "add-dir", value_name = "PATH")]
+    add_dir: Vec<String>,
     #[command(flatten)]
     launch: LaunchArgs,
     #[command(flatten)]
@@ -342,6 +354,13 @@ impl ThreadCommand {
             Self::RetrySetup { thread } => {
                 context.client.request(&RetrySetup { thread }).await?;
                 context.print(&thread, |out| writeln!(out, "retrying setup of {thread}"))
+            }
+            Self::Fork { thread, title } => {
+                let launched = context
+                    .client
+                    .request(&ForkThread { thread, title })
+                    .await?;
+                context.print(&launched, |out| writeln!(out, "{}", launched.thread))
             }
         }
     }
@@ -594,7 +613,10 @@ impl NewArgs {
         let project = self.launch.project(context).await?;
         let text = self.text.join(" ");
         let prompt = (!text.trim().is_empty()).then(|| Prompt::new(text));
-        let submission = self.launch.submission(project, prompt, self.title);
+        let mut submission = self.launch.submission(project, prompt, self.title);
+        if let Submission::Launch { launch, .. } = &mut submission {
+            launch.additional_directories = self.add_dir;
+        }
         let accepted = Accepted::submit(context, submission, self.key.key()).await?;
         accepted.print_or_wait(context, self.wait).await
     }
@@ -764,6 +786,9 @@ impl WriteText for Shown {
             writeln!(out, "worktree: {} ({branch})", worktree.path)?;
         }
         writeln!(out, "cwd:      {}", state.cwd)?;
+        for dir in &state.additional_directories {
+            writeln!(out, "add-dir:  {dir}")?;
+        }
         if let Some(failure) = &state.setup_failure {
             let heading = setup_failure_heading(failure.reason);
             writeln!(out, "setup:    {heading}: {}", failure.detail)?;

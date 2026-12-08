@@ -24,6 +24,8 @@ use crate::{
 pub(super) struct SessionColumns {
     pub(super) session_id: Option<String>,
     pub(super) images: i64,
+    pub(super) audio: i64,
+    pub(super) can_fork: i64,
     pub(super) title: Option<String>,
     pub(super) context_used: Option<i64>,
     pub(super) context_size: Option<i64>,
@@ -68,7 +70,11 @@ pub(super) async fn load(
         commands: commands(db, thread).await?,
         desired: desired(db, thread).await?,
         configurations: configurations(db, thread).await?,
-        images: columns.images != 0,
+        attachments: viz_protocol::AttachmentCapabilities {
+            images: columns.images != 0,
+            audio: columns.audio != 0,
+        },
+        can_fork: columns.can_fork != 0,
         selection: (columns.selection_model.is_some() || columns.selection_thinking.is_some())
             .then_some(Selection {
                 model: columns.selection_model,
@@ -101,11 +107,12 @@ pub(super) async fn save(
     sqlx::query!(
         "UPDATE threads SET session_id = ?2, session_images = ?3, session_title = ?4,
             context_used = ?5, context_size = ?6, selection_model = ?7,
-            selection_thinking = ?8, handoff = ?9, handoff_from = ?10
+            selection_thinking = ?8, handoff = ?9, handoff_from = ?10,
+            session_audio = ?11, session_can_fork = ?12
          WHERE id = ?1",
         thread_key,
         session.session_id,
-        session.images,
+        session.attachments.images,
         session.title,
         context_used,
         context_size,
@@ -113,6 +120,8 @@ pub(super) async fn save(
         selection_thinking,
         handoff,
         handoff_from,
+        session.attachments.audio,
+        session.can_fork,
     )
     .execute(&mut *db)
     .await?;
@@ -120,6 +129,47 @@ pub(super) async fn save(
     save_commands(db, thread, &session.commands).await?;
     save_desired(db, thread, &session.desired).await?;
     save_configurations(db, thread, &session.configurations).await
+}
+
+/// Additional workspace directories exposed to `thread`'s harness, in order.
+pub(super) async fn additional_directories(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<Vec<String>, Error> {
+    let thread_key = thread.stored();
+    Ok(sqlx::query_scalar!(
+        "SELECT path FROM thread_additional_directories WHERE thread = ?1 ORDER BY ord",
+        thread_key,
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+/// Replaces `thread`'s additional workspace directories.
+pub(super) async fn save_additional_directories(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    directories: &[String],
+) -> Result<(), Error> {
+    let thread_key = thread.stored();
+    sqlx::query!(
+        "DELETE FROM thread_additional_directories WHERE thread = ?1",
+        thread_key,
+    )
+    .execute(&mut *db)
+    .await?;
+    for (index, path) in directories.iter().enumerate() {
+        let ord = position(index)?;
+        sqlx::query!(
+            "INSERT INTO thread_additional_directories (thread, ord, path) VALUES (?1, ?2, ?3)",
+            thread_key,
+            ord,
+            path,
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Every accepted configuration batch still pending, in acceptance order.

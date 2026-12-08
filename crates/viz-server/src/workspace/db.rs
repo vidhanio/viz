@@ -318,6 +318,40 @@ impl Database {
         Arc::clone(&self.live.borrow())
     }
 
+    /// Broadcasts a transient session notice in commit sequence order without
+    /// writing any row to SQLite.
+    pub(super) fn publish_notice(
+        &self,
+        thread: viz_protocol::ThreadId,
+        notice: viz_protocol::SessionNotice,
+    ) {
+        let job: Job = Box::new(move |_connection, broadcast, views| {
+            Box::pin(async move {
+                let seq = views.revision() + 1;
+                match Record::encode(
+                    seq,
+                    Some(thread),
+                    super::broadcast::Payload::Thread(viz_protocol::ThreadChange::Notice(notice)),
+                ) {
+                    Ok(record) => {
+                        views.commit(seq);
+                        drop(
+                            broadcast
+                                .updates
+                                .send(Change::Committed(Arc::from([record]))),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%thread, %error, "encoding live ACP notice");
+                    }
+                }
+            })
+        });
+        if self.writer.send(WriterMessage::Job(job)).is_err() {
+            tracing::debug!(%thread, "the writer stopped before publishing a live notice");
+        }
+    }
+
     /// Releases one app's watch on `thread`.
     pub(super) fn close_watch(&self, thread: viz_protocol::ThreadId) {
         let job: Job = Box::new(move |_connection, _journal, views| {

@@ -140,7 +140,7 @@ impl LaunchSettings {
         let chosen = match option.role() {
             OptionRole::Model => self.model.as_ref(),
             OptionRole::Thinking => self.thinking.as_ref(),
-            OptionRole::Mode | OptionRole::Other => None,
+            OptionRole::Mode | OptionRole::Speed | OptionRole::Other => None,
         };
         chosen.map_or_else(
             || Cow::Borrowed(self.options.get(&option.id).unwrap_or(&option.value)),
@@ -407,6 +407,7 @@ mod tests {
             icon: viz_protocol::HarnessIcon::Claude,
             options: catalog,
             commands: Vec::new(),
+            agent_info: None,
         };
         assert_eq!(launch.unseen_levels(&harness), Some("haiku"));
     }

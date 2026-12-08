@@ -50,14 +50,11 @@ pub fn paste(desktop: &mut Desktop, clip: &ClipboardContent, tx: &mut Tx) -> boo
 
 /// Paperclip attach button inside the composer toolbar (`28×28` `icon-sm`).
 pub fn button(desktop: &Desktop, theme: &Theme) -> El {
-    let title = if desktop
-        .model
-        .thread_state()
-        .is_some_and(|state| state.attachments.images)
-    {
-        "Attach files or paste an image"
-    } else {
-        "Attach files"
+    let title = match desktop.model.thread_state().map(|state| state.attachments) {
+        Some(caps) if caps.images && caps.audio => "Attach files, audio, or paste an image",
+        Some(caps) if caps.images => "Attach files or paste an image",
+        Some(caps) if caps.audio => "Attach files or audio",
+        _ => "Attach files",
     };
     let can_attach = desktop.model.can_attach_here();
     rune_kit::IconButton::new(&ui::PAPERCLIP)

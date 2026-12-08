@@ -57,7 +57,11 @@ pub(crate) enum BindingChange {
 }
 
 impl Record {
-    fn encode(seq: u64, thread: Option<ThreadId>, payload: Payload) -> Result<Self, Error> {
+    pub(super) fn encode(
+        seq: u64,
+        thread: Option<ThreadId>,
+        payload: Payload,
+    ) -> Result<Self, Error> {
         let (change, binding) = match payload {
             Payload::Directory(change) => (
                 RecordChange::Directory(Encoded::new(&change).map_err(Error::Encode)?),
@@ -67,7 +71,9 @@ impl Record {
                 let binding = match &change {
                     ThreadChange::State(state) => BindingChange::Directory(state.cwd.clone()),
                     ThreadChange::Reset => BindingChange::Removed,
-                    ThreadChange::Upsert(_) | ThreadChange::Live(_) => BindingChange::Unchanged,
+                    ThreadChange::Upsert(_) | ThreadChange::Live(_) | ThreadChange::Notice(_) => {
+                        BindingChange::Unchanged
+                    }
                 };
                 (
                     RecordChange::Thread(Encoded::new(&change).map_err(Error::Encode)?),

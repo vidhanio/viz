@@ -127,9 +127,14 @@ pub(super) fn thread_state() -> ThreadState {
         project: Some(PROJECT.into()),
         worktree: None,
         cwd: PROJECT.into(),
+        additional_directories: Vec::new(),
         options: Vec::new(),
         commands: Vec::new(),
-        attachments: AttachmentCapabilities { images: true },
+        attachments: AttachmentCapabilities {
+            images: true,
+            audio: false,
+        },
+        can_fork: false,
         live: None,
         usage: None,
         requests: Vec::new(),
@@ -393,6 +398,7 @@ pub(super) fn harness(
         icon,
         options,
         commands: Vec::new(),
+        agent_info: None,
     }
 }
 

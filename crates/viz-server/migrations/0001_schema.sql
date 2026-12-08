@@ -43,6 +43,8 @@ CREATE TABLE threads (
         'spawn', 'timeout', 'unsupported', 'invalid_option', 'auth', 'unknown'
     )),
     setup_failure_detail TEXT,
+    session_audio INTEGER NOT NULL DEFAULT 0 CHECK (session_audio IN (0, 1)),
+    session_can_fork INTEGER NOT NULL DEFAULT 0 CHECK (session_can_fork IN (0, 1)),
     CHECK ((context_used IS NULL) = (context_size IS NULL)),
     CHECK ((handoff IS 'moved') = (handoff_from IS NOT NULL)),
     CHECK ((setup_failure_reason IS NULL) = (setup_failure_detail IS NULL))
@@ -52,6 +54,14 @@ CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
 -- One thread per harness session.
 CREATE UNIQUE INDEX threads_session ON threads(harness, session_id) WHERE session_id IS NOT NULL;
+
+-- Additional workspace directories the thread exposes to its harness.
+CREATE TABLE thread_additional_directories (
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL CHECK (ord >= 0),
+    path TEXT NOT NULL,
+    PRIMARY KEY (thread, ord)
+) STRICT;
 
 -- The session's configuration options as the harness last reported them, in
 -- its order. An option value is a choice or a boolean, never both.
@@ -292,7 +302,7 @@ CREATE TABLE run_requests (
     thread BLOB NOT NULL,
     run BLOB NOT NULL,
     created_at INTEGER NOT NULL,
-    body_kind TEXT NOT NULL CHECK (body_kind IN ('question')),
+    body_kind TEXT NOT NULL CHECK (body_kind IN ('question', 'url')),
     body_message TEXT NOT NULL,
     state_kind TEXT NOT NULL CHECK (state_kind IN ('pending', 'answered', 'withdrawn')),
     settled_at INTEGER,
@@ -302,12 +312,16 @@ CREATE TABLE run_requests (
     withdrawal_reason TEXT CHECK (withdrawal_reason IN (
         'cancelled', 'steered', 'harness', 'turn_ended', 'restarted'
     )),
+    body_url TEXT,
+    body_elicitation_id TEXT,
     FOREIGN KEY (run, thread) REFERENCES runs(id, thread) ON DELETE CASCADE,
     CHECK ((state_kind = 'pending') = (settled_at IS NULL)),
     CHECK ((state_kind = 'answered') = (answered_by IS NOT NULL)),
     CHECK ((state_kind = 'answered') = (answer_kind IS NOT NULL)),
     CHECK ((answered_by IS 'agent') = (answered_by_thread IS NOT NULL)),
-    CHECK ((state_kind = 'withdrawn') = (withdrawal_reason IS NOT NULL))
+    CHECK ((state_kind = 'withdrawn') = (withdrawal_reason IS NOT NULL)),
+    CHECK ((body_kind = 'url') = (body_url IS NOT NULL)),
+    CHECK ((body_kind = 'url') = (body_elicitation_id IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX run_requests_pending ON run_requests(thread, id) WHERE state_kind = 'pending';

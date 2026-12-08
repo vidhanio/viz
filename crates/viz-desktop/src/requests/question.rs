@@ -31,7 +31,9 @@ pub fn sync(app: &mut Desktop) {
     app.widgets.request_step = current;
     let value = current.and_then(|(id, step)| {
         let request = question(&app.model)?;
-        let RequestBody::Question { fields, .. } = request.body.inline()?;
+        let RequestBody::Question { fields, .. } = request.body.inline()? else {
+            return None;
+        };
         let name = fields.get(step)?.name.as_str();
         let form = app.model.requests.forms.get(&id)?;
         if let Some(raw) = form.raw_inputs.get(name) {
@@ -51,7 +53,9 @@ fn select(app: &mut Desktop, id: HarnessRequestId, kind: FieldKind, value: &str,
     if kind == FieldKind::Choices {
         let mut values = question(&app.model)
             .and_then(|request| {
-                let RequestBody::Question { fields, .. } = request.body.inline()?;
+                let RequestBody::Question { fields, .. } = request.body.inline()? else {
+                    return None;
+                };
                 let form = app.model.requests.forms.get(&id)?;
                 let name = fields.get(form.step)?.name.as_str();
                 match form.fields.get(name)? {
@@ -257,7 +261,11 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
             theme,
         ));
     }
-    let Some(RequestBody::Question { message, fields }) = request.body.inline() else {
+    let body = request.body.inline()?;
+    if let RequestBody::Url { message, url, .. } = body {
+        return Some(url_drawer(app, request.id, message, url, theme));
+    }
+    let RequestBody::Question { message, fields } = body else {
         return None;
     };
     let id = request.id;
@@ -345,6 +353,136 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
         )
         .transition(crate::motion::tucked_deck()),
     )
+}
+
+fn url_drawer(app: &Desktop, id: HarnessRequestId, message: &str, url: &str, theme: &Theme) -> El {
+    let collapsed = app
+        .model
+        .requests
+        .forms
+        .get(&id)
+        .is_some_and(|form| form.collapsed);
+    let sending = app.model.requests.sending.contains(&id);
+    let disabled = sending || !app.model.connected();
+    let header_title = if sending {
+        "Sending confirmation…"
+    } else {
+        "Action required in browser"
+    };
+    let header = url_header(id, header_title, collapsed, theme);
+    let content = url_body(id, message, url, theme);
+    let controls = url_controls(id, disabled, theme);
+    ui::tucked_drawer(
+        format!("question-{id}"),
+        10,
+        col().child(header).children(
+            (!collapsed).then(|| col().child(ui::rule(theme)).child(content).child(controls)),
+        ),
+        theme,
+    )
+    .transition(crate::motion::tucked_deck())
+}
+
+fn url_header(id: HarnessRequestId, title: &str, collapsed: bool, theme: &Theme) -> El {
+    row()
+        .key("url-request-header")
+        .gap(S8)
+        .px(S12)
+        .center_y()
+        .child(icon(&ui::INFO, ICON_SMALL).color(theme.accent))
+        .child(text(title).font(theme.small).color(theme.text))
+        .child(rune::el().grow(1.0))
+        .child(
+            rune_kit::IconButton::new(if collapsed {
+                &ui::CHEVRON_OPEN
+            } else {
+                &ui::CHEVRON_UP
+            })
+            .help(if collapsed {
+                "Expand request"
+            } else {
+                "Collapse request"
+            })
+            .variant(IconButtonVariant::Ghost)
+            .control_size(Size::Compact.kit())
+            .on_press_tx(move |app: &mut Desktop, tx| app.toggle_request_collapse(id, tx))
+            .build(&theme.kit),
+        )
+}
+
+fn url_body(id: HarnessRequestId, message: &str, url: &str, theme: &Theme) -> El {
+    let open_url = url.to_owned();
+    let copy_url = url.to_owned();
+    col()
+        .gap(S8)
+        .w_full()
+        .padding(S12)
+        .child(prose(message, theme))
+        .child(
+            row()
+                .gap(S8)
+                .center_y()
+                .child(
+                    text(url.to_owned())
+                        .font(theme.mono_small)
+                        .color(theme.accent)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(action(
+                    "Open URL",
+                    ButtonVariant::Ghost,
+                    false,
+                    theme,
+                    move |app, tx| app.timeline_open_url(&open_url, tx),
+                ))
+                .child(action(
+                    "Copy",
+                    ButtonVariant::Ghost,
+                    false,
+                    theme,
+                    move |app, tx| {
+                        app.timeline_copy_with_feedback(
+                            format!("url-request-{id}"),
+                            copy_url.clone(),
+                            tx,
+                        );
+                    },
+                )),
+        )
+}
+
+fn url_controls(id: HarnessRequestId, disabled: bool, theme: &Theme) -> El {
+    row()
+        .key("url-request-actions")
+        .gap(S4)
+        .px(S12)
+        .pb(S8)
+        .child(action(
+            "Decline",
+            ButtonVariant::Ghost,
+            disabled,
+            theme,
+            move |app, tx| app.answer_request(id, RequestAnswer::Decline, Some(tx)),
+        ))
+        .child(rune::el().grow(1.0))
+        .child(action(
+            "Confirm",
+            ButtonVariant::Submit,
+            disabled,
+            theme,
+            move |app, tx| {
+                app.answer_request(
+                    id,
+                    RequestAnswer::Accept {
+                        fields: std::collections::BTreeMap::new(),
+                    },
+                    Some(tx),
+                );
+            },
+        ))
 }
 
 fn deferred(

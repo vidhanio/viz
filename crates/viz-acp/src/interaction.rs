@@ -14,7 +14,9 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use viz_protocol::{FieldKind, FieldOption, FormValue, QuestionField, RequestAnswer, RequestBody};
+use viz_protocol::{
+    FieldKind, FieldOption, FormValue, QuestionField, RequestAnswer, RequestBody, SessionNotice,
+};
 
 use crate::{
     local_io::{Host, TerminalAccess},
@@ -23,10 +25,10 @@ use crate::{
         ClientSessionCapabilities, CompactionCapabilities, CreateElicitationRequest,
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
-        ElicitationMode, ElicitationScope, PermissionOptionId, PermissionOptionKind,
-        PlanCapabilities, RequestPermissionOutcome, RequestPermissionRequest,
-        RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOptionsCapabilities,
-        SessionId, WaitForTerminalExitRequest,
+        ElicitationMode, ElicitationScope, ElicitationUrlCapabilities, NoticeCapabilities,
+        PermissionOptionId, PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+        SessionConfigOptionsCapabilities, SessionId, WaitForTerminalExitRequest,
     },
 };
 
@@ -37,6 +39,7 @@ const MAX_INCOMING_REQUESTS: usize = 32;
 pub struct ClientEvents {
     pub terminals: TerminalAccess,
     pub requests: Option<mpsc::Sender<ClientRequest>>,
+    pub notices: Option<mpsc::Sender<SessionNotice>>,
 }
 
 /// A request from the harness with a typed, single-use response channel.
@@ -56,6 +59,7 @@ impl ClientEvents {
             .session(
                 ClientSessionCapabilities::new()
                     .compaction(CompactionCapabilities::new())
+                    .notices(NoticeCapabilities::new())
                     .config_options(
                         SessionConfigOptionsCapabilities::new()
                             .boolean(BooleanConfigOptionCapabilities::new()),
@@ -63,7 +67,9 @@ impl ClientEvents {
             );
         if self.requests.is_some() {
             caps.elicitation(
-                ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+                ElicitationCapabilities::new()
+                    .form(ElicitationFormCapabilities::new())
+                    .url(ElicitationUrlCapabilities::new()),
             )
         } else {
             caps
@@ -79,6 +85,7 @@ pub struct Incoming {
 
 struct Pending {
     session: Option<SessionId>,
+    elicitation_id: Option<String>,
     cancel: CancellationToken,
 }
 
@@ -175,6 +182,16 @@ impl Incoming {
         }
     }
 
+    /// Cancels any pending URL elicitation matching `elicitation_id`, closing
+    /// its caller reply channel so the server withdraws it cleanly.
+    pub fn complete_elicitation(&self, elicitation_id: &str) {
+        for pending in self.pending.values() {
+            if pending.elicitation_id.as_deref() == Some(elicitation_id) {
+                pending.cancel.cancel();
+            }
+        }
+    }
+
     pub fn close(&mut self) {
         self.replies.clear();
         self.pending.clear();
@@ -184,11 +201,10 @@ impl Incoming {
     fn defer(
         &mut self,
         id: RawJsonRpcId,
-        session: Option<SessionId>,
-        cancel: CancellationToken,
+        pending: Pending,
         reply: impl Future<Output = Result<Value, Error>> + Send + 'static,
     ) {
-        self.pending.insert(id.clone(), Pending { session, cancel });
+        self.pending.insert(id.clone(), pending);
         self.replies
             .push(Box::pin(async move { (id, reply.await) }));
     }
@@ -213,11 +229,19 @@ impl Incoming {
                 }
             }
         };
-        self.defer(id, Some(request.session_id), cancel, reply);
+        self.defer(
+            id,
+            Pending {
+                session: Some(request.session_id),
+                elicitation_id: None,
+                cancel,
+            },
+            reply,
+        );
         None
     }
 
-    /// Turns an elicitation into the caller's question request. Other
+    /// Turns a form or URL elicitation into the caller's request. Other
     /// elicitation modes are not advertised and report the missing method.
     #[expect(
         clippy::wildcard_enum_match_arm,
@@ -229,23 +253,32 @@ impl Incoming {
         method: String,
         request: CreateElicitationRequest,
     ) -> Option<RawJsonRpcResponse> {
-        let ElicitationMode::Form(form) = request.mode else {
-            return Some(response(id, Err(Error::method_not_found())));
-        };
-        let session = match form.scope {
-            ElicitationScope::Session(scope) => Some(scope.session_id),
-            // Request-scoped elicitation has no session to attach.
-            _ => None,
-        };
-        let schema = match serde_json::to_value(&form.requested_schema) {
-            Ok(schema) => schema,
-            Err(error) => {
-                return Some(response(id, Err(Error::into_internal_error(error))));
+        let (session, elicitation_id, body, is_url) = match request.mode {
+            ElicitationMode::Form(form) => {
+                let session = elicitation_session(form.scope);
+                let schema = match serde_json::to_value(&form.requested_schema) {
+                    Ok(schema) => schema,
+                    Err(error) => {
+                        return Some(response(id, Err(Error::into_internal_error(error))));
+                    }
+                };
+                let body = RequestBody::Question {
+                    message: request.message,
+                    fields: question_fields(&schema),
+                };
+                (session, None, body, false)
             }
-        };
-        let body = RequestBody::Question {
-            message: request.message,
-            fields: question_fields(&schema),
+            ElicitationMode::Url(url_mode) => {
+                let session = elicitation_session(url_mode.scope);
+                let elicitation_id = url_mode.elicitation_id.0.to_string();
+                let body = RequestBody::Url {
+                    message: request.message,
+                    url: url_mode.url,
+                    elicitation_id: elicitation_id.clone(),
+                };
+                (session, Some(elicitation_id), body, true)
+            }
+            _ => return Some(response(id, Err(Error::method_not_found()))),
         };
         let events = self.events.requests.clone();
         let cancel = CancellationToken::new();
@@ -256,14 +289,47 @@ impl Incoming {
                     biased;
                     () = cancel.cancelled() => ElicitationAction::Cancel,
                     answer = ask(events, body) => {
-                        answer.map_or(ElicitationAction::Cancel, elicitation_action)
+                        answer.map_or(ElicitationAction::Cancel, |answer| {
+                            if is_url {
+                                url_elicitation_action(&answer)
+                            } else {
+                                elicitation_action(answer)
+                            }
+                        })
                     }
                 };
                 CreateElicitationResponse::new(action).into_json(&method)
             }
         };
-        self.defer(id, session, cancel, reply);
+        self.defer(
+            id,
+            Pending {
+                session,
+                elicitation_id,
+                cancel,
+            },
+            reply,
+        );
         None
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+)]
+fn elicitation_session(scope: ElicitationScope) -> Option<SessionId> {
+    match scope {
+        ElicitationScope::Session(scope) => Some(scope.session_id),
+        // Request-scoped elicitation has no session to attach.
+        _ => None,
+    }
+}
+
+fn url_elicitation_action(answer: &RequestAnswer) -> ElicitationAction {
+    match answer {
+        RequestAnswer::Accept { .. } => ElicitationAction::Accept(ElicitationAcceptAction::new()),
+        RequestAnswer::Decline => ElicitationAction::Decline,
     }
 }
 

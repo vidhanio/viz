@@ -14,7 +14,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_acp::{ClientRequest, TerminalAccess};
-use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, ThreadId};
+use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, SessionNotice, ThreadId};
 
 use super::{
     Workspace,
@@ -174,6 +174,7 @@ impl Supervisor {
 pub(super) struct ThreadInbox {
     inbox: Inbox,
     events: mpsc::Receiver<ClientRequest>,
+    notices: mpsc::Receiver<SessionNotice>,
     deferred: VecDeque<ThreadMsg>,
     closed: Option<oneshot::Sender<()>>,
     lifetime: CancellationToken,
@@ -258,6 +259,9 @@ impl ThreadInbox {
                             Err(error) => tracing::error!(%thread, error = %viz_rpc::Report(&error), "recording a harness request"),
                         }
                     }
+                }
+                Some(notice) = self.notices.recv() => {
+                    ws.db.publish_notice(thread, notice);
                 }
                 id = replies.closed() => replies.withdraw(ws, thread, id).await,
                 () = sleep_until(retry.map_or_else(Instant::now, |(_, at)| at)), if retry.is_some() => {
@@ -369,13 +373,16 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.jobs.spawn(async move {
             let (requests, events) = mpsc::channel(32);
+            let (notices_tx, notices) = mpsc::channel(32);
             let slot = SessionSlot::new(viz_acp::ClientEvents {
                 requests: Some(requests),
+                notices: Some(notices_tx),
                 terminals: TerminalAccess::Local,
             });
             let mailbox = ThreadInbox {
                 inbox,
                 events,
+                notices,
                 deferred: VecDeque::new(),
                 closed: None,
                 lifetime: ws.closing.child_token(),
@@ -456,6 +463,10 @@ impl Workspace {
                     if !mailbox.deferred.is_empty() => message,
                 message = mailbox.inbox.recv() => message,
                 Some(_) = mailbox.events.recv() => continue,
+                Some(notice) = mailbox.notices.recv() => {
+                    self.db.publish_notice(thread, notice);
+                    continue;
+                }
                 changed = slot.changed() => {
                     if changed {
                         self.save_session_update(thread, &slot).await;
@@ -465,10 +476,7 @@ impl Workspace {
                 }
                 () = std::future::ready(()), if ready => {
                     let stepped = self.step(thread, &mut mailbox, &mut slot, prepare).await;
-                    match retry.after_step(thread, stepped) {
-                        Progress::MoreWork => ready = true,
-                        Progress::Idle | Progress::Retry => ready = false,
-                    }
+                    ready = matches!(retry.after_step(thread, stepped), Progress::MoreWork);
                     prepare = false;
                     continue;
                 }

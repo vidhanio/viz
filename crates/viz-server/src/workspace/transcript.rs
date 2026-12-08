@@ -117,6 +117,72 @@ impl PreparedEntry {
     }
 }
 
+/// Clones all visible entries of `source` into `dest`, preserving order, blob
+/// references, spilled payload references, and full-text search index entries.
+/// Returns a map from source `EntryId` to newly allocated destination
+/// `EntryId`.
+pub(in crate::workspace) async fn clone_entries(
+    db: &mut SqliteConnection,
+    source: ThreadId,
+    dest: ThreadId,
+    session_id: Option<&str>,
+) -> Result<HashMap<EntryId, EntryId>, Error> {
+    let source_key = source.stored();
+    let dest_key = dest.stored();
+    let rows = sqlx::query!(
+        "SELECT seq, id, tool_session, data, rev, kind, tool_call, payload_blob, payload_bytes
+         FROM entries
+         WHERE thread = ?1 AND kind <> 'tool_update'
+         ORDER BY id ASC",
+        source_key,
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let old_id = EntryId::from_stored(&row.id)?;
+        let new_id = EntryId::new();
+        let new_key = new_id.stored();
+        let tool_session = row.tool_session.as_ref().and(session_id);
+        let new_seq = sqlx::query_scalar!(
+            "INSERT INTO entries (id, thread, tool_session, data, rev, kind, tool_call,
+                payload_blob, payload_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             RETURNING seq AS \"seq!: i64\"",
+            new_key,
+            dest_key,
+            tool_session,
+            row.data,
+            row.rev,
+            row.kind,
+            row.tool_call,
+            row.payload_blob,
+            row.payload_bytes,
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        sqlx::query!(
+            "INSERT OR IGNORE INTO entry_blobs (entry, blob)
+             SELECT ?2, blob FROM entry_blobs WHERE entry = ?1",
+            row.id,
+            new_key,
+        )
+        .execute(&mut *db)
+        .await?;
+        if let Some(text) = sqlx::query_scalar!(
+            "SELECT text AS \"text!: String\" FROM search_entries WHERE rowid = ?1",
+            row.seq,
+        )
+        .fetch_optional(&mut *db)
+        .await?
+        {
+            index(db, new_seq, &text).await?;
+        }
+        map.insert(old_id, new_id);
+    }
+    Ok(map)
+}
+
 pub(in crate::workspace) async fn append_entry(
     db: &mut SqliteConnection,
     thread: ThreadId,
@@ -1125,6 +1191,7 @@ fn minimal_body(body: &Body) -> Body {
                     text: String::new(),
                     path: path.as_deref().map(|path| truncate_owned(path, 256)),
                 },
+                PlanContent::Removed => PlanContent::Removed,
             },
         }),
         Body::Compaction(compaction) => Body::Compaction(Compaction {
@@ -1228,9 +1295,10 @@ fn plan_preview(plan: &mut Plan, budget: usize) -> bool {
         PlanContent::Items { entries } => {
             serialized_len(&*plan).saturating_sub(serialized_len(entries))
         }
-        PlanContent::Markdown { .. } => 0,
+        PlanContent::Markdown { .. } | PlanContent::Removed => 0,
     };
     match &mut plan.content {
+        PlanContent::Removed => {}
         PlanContent::Markdown { text, path } => {
             changed |= truncate_head(text, TEXT_CAP);
             changed |= path.as_mut().is_some_and(|path| truncate_head(path, 256));

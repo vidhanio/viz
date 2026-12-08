@@ -54,6 +54,7 @@ pub fn plan_card(desktop: &Desktop, plan: &PlanRow, theme: &Theme) -> El {
         PlanContent::Markdown { text: source, .. } => {
             markdown_body(desktop, &plan.key, source, theme)
         }
+        PlanContent::Removed => el(),
     };
 
     let border = if theme.kit.dark {
@@ -170,6 +171,7 @@ fn plan_header_subtitle(desktop: &Desktop, plan: &PlanRow, theme: &Theme) -> El 
                 .shrink()
                 .min_w(0.0)
         }
+        PlanContent::Removed => text("Plan removed").font(theme.small).color(theme.muted),
     }
 }
 
@@ -313,5 +315,6 @@ fn serialize_plan(content: &PlanContent) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        PlanContent::Removed => String::new(),
     }
 }

@@ -8,8 +8,8 @@ use serde::Serialize;
 use viz_client::{
     Client, HydrateThreadState as _,
     protocol::{
-        HarnessRequestId, QuestionField, ReadThreadState, RequestAnswer, RequestBody,
-        RequestBodyView, RequestState, RunRequest, ThreadId,
+        HarnessRequestId, ReadThreadState, RequestAnswer, RequestBody, RequestBodyView,
+        RequestState, RunRequest, ThreadId,
     },
 };
 
@@ -25,9 +25,7 @@ use crate::{
 pub struct Question {
     request: RunRequest,
     #[serde(skip)]
-    message: String,
-    #[serde(skip)]
-    fields: Vec<QuestionField>,
+    body: RequestBody,
 }
 
 impl Question {
@@ -40,13 +38,8 @@ impl Question {
                 viz_client::content::request_body(client, request.thread, request.id).await?
             }
         };
-        let RequestBody::Question { message, fields } = body.clone();
-        request.body = RequestBodyView::Inline(body);
-        Ok(Self {
-            request,
-            message,
-            fields,
-        })
+        request.body = RequestBodyView::Inline(body.clone());
+        Ok(Self { request, body })
     }
 
     /// Every open question of `thread`, oldest first.
@@ -101,21 +94,30 @@ impl Question {
     }
 
     pub fn message(&self) -> &str {
-        &self.message
+        self.body.message()
     }
 }
 
 impl WriteText for Question {
     /// The question, and the fields an answer fills in.
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        writeln!(out, "\nquestion {}: {}", self.id(), self.message)?;
-        for field in &self.fields {
-            let required = if field.required { ", required" } else { "" };
-            writeln!(
-                out,
-                "  --field {}=…  ({}{required})",
-                field.name, field.title
-            )?;
+        match &self.body {
+            RequestBody::Question { message, fields } => {
+                writeln!(out, "\nquestion {}: {message}", self.id())?;
+                for field in fields {
+                    let required = if field.required { ", required" } else { "" };
+                    writeln!(
+                        out,
+                        "  --field {}=…  ({}{required})",
+                        field.name, field.title
+                    )?;
+                }
+            }
+            RequestBody::Url { message, url, .. } => {
+                writeln!(out, "\nurl request {}: {message}", self.id())?;
+                writeln!(out, "  url: {url}")?;
+                writeln!(out, "  answer with no fields to confirm, or `--decline`")?;
+            }
         }
         Ok(())
     }
@@ -140,11 +142,24 @@ impl AnswerArgs {
         if self.decline {
             return Ok(RequestAnswer::Decline);
         }
-        let fields = &question.fields;
+        let fields = match &question.body {
+            RequestBody::Question { fields, .. } => fields.as_slice(),
+            RequestBody::Url { .. } => {
+                if let Some(first) = self.fields.into_iter().next() {
+                    return Err(AnswerError::NoField(first.name));
+                }
+                if !self.text.join(" ").trim().is_empty() {
+                    return Err(AnswerError::NotOneField(0));
+                }
+                return Ok(RequestAnswer::Accept {
+                    fields: BTreeMap::new(),
+                });
+            }
+        };
         let mut given = self.fields;
         let text = self.text.join(" ");
         if !text.trim().is_empty() {
-            let [field] = fields.as_slice() else {
+            let [field] = fields else {
                 return Err(AnswerError::NotOneField(fields.len()));
             };
             given.push(Assignment {

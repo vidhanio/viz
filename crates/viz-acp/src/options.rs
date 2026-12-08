@@ -10,8 +10,8 @@ use agent_client_protocol::v1::schema::{
 use serde::{Deserialize, Serialize};
 use viz_config::Secret;
 use viz_protocol::{
-    ConfigOption, DependentChoice, DependentOption, OptionChoice, OptionKind, OptionRole,
-    OptionValue,
+    AgentInfo, ConfigOption, DependentChoice, DependentOption, OptionChoice, OptionKind,
+    OptionRole, OptionValue,
 };
 
 use crate::{
@@ -49,6 +49,7 @@ pub struct HarnessConfig {
 pub struct Capabilities {
     pub load: bool,
     pub resume: bool,
+    pub fork: bool,
     pub close: bool,
     pub delete: bool,
     pub options: bool,
@@ -60,6 +61,7 @@ pub struct Capabilities {
     pub system_prompt_override: bool,
     pub image: bool,
     pub audio: bool,
+    pub embedded_context: bool,
 }
 
 impl From<&InitializeResponse> for Capabilities {
@@ -70,6 +72,7 @@ impl From<&InitializeResponse> for Capabilities {
         Self {
             load: agent.load_session,
             resume: session.resume.is_some(),
+            fork: session.fork.is_some(),
             close: session.close.is_some(),
             delete: session.delete.is_some(),
             options: session.options.is_some(),
@@ -85,8 +88,20 @@ impl From<&InitializeResponse> for Capabilities {
                 .is_some_and(|modes| modes.override_.is_some()),
             image: prompt.image,
             audio: prompt.audio,
+            embedded_context: prompt.embedded_context,
         }
     }
+}
+
+/// Converts the harness identity reported during `initialize` into protocol
+/// [`AgentInfo`].
+#[must_use]
+pub fn agent_info(initialized: &InitializeResponse) -> Option<AgentInfo> {
+    initialized.agent_info.as_ref().map(|info| AgentInfo {
+        name: info.name.clone(),
+        version: info.version.clone(),
+        title: info.title.clone(),
+    })
 }
 
 impl Capabilities {
@@ -105,6 +120,7 @@ pub type Desired = BTreeMap<String, OptionValue>;
 
 const MODEL: &str = "model";
 const THOUGHT_LEVEL: &str = "thought_level";
+const SPEED: &str = "speed";
 
 /// The category of a runner's own mode selector, which viz shows but never sets
 /// from config.
@@ -135,9 +151,35 @@ struct ModelProfile {
 pub struct Catalog {
     options: Vec<ConfigOption>,
     profiles: Vec<ModelProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_info: Option<AgentInfo>,
 }
 
 impl Catalog {
+    /// The harness implementation identity captured during probing, if any.
+    #[must_use]
+    pub const fn agent_info(&self) -> Option<&AgentInfo> {
+        self.agent_info.as_ref()
+    }
+
+    /// Updates the catalog's recorded [`AgentInfo`], returning whether it
+    /// changed.
+    fn merge_agent_info(catalog: &mut Option<Self>, info: Option<&AgentInfo>) -> bool {
+        let Some(info) = info else {
+            return false;
+        };
+        let entry = catalog.get_or_insert_with(|| Self {
+            options: Vec::new(),
+            profiles: Vec::new(),
+            agent_info: None,
+        });
+        if entry.agent_info.as_ref() == Some(info) {
+            return false;
+        }
+        entry.agent_info = Some(info.clone());
+        true
+    }
+
     /// The catalog after a session reports `options`, or `None` when unchanged.
     /// `opened` holds the session's first-reported values, the baseline for
     /// options the catalog has not seen.
@@ -175,6 +217,7 @@ impl Catalog {
             return Some(Self {
                 options: template,
                 profiles: profile.into_iter().collect(),
+                agent_info: None,
             });
         };
         let mut next = previous.clone();
@@ -367,23 +410,30 @@ pub fn normalize(options: Vec<SessionConfigOption>) -> Vec<ConfigOption> {
         .collect()
 }
 
-fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
-    let id = option.id.0.to_string();
-    let category = option
-        .category
+fn option_category(
+    id: &str,
+    category: Option<crate::schema::SessionConfigOptionCategory>,
+) -> Option<String> {
+    category
         .and_then(|category| serde_json::to_value(category).ok())
         .and_then(|value| value.as_str().map(str::to_owned))
         .or_else(|| {
-            [MODEL, THOUGHT_LEVEL, "thinking", MODE]
-                .contains(&id.as_str())
-                .then(|| id.clone())
+            [MODEL, THOUGHT_LEVEL, "thinking", SPEED, MODE]
+                .contains(&id)
+                .then(|| id.to_owned())
         })
         .map(|category| match OptionRole::of(Some(&category)) {
             OptionRole::Model => MODEL.to_owned(),
             OptionRole::Thinking => THOUGHT_LEVEL.to_owned(),
+            OptionRole::Speed => SPEED.to_owned(),
             OptionRole::Mode => MODE.to_owned(),
             OptionRole::Other => category,
-        });
+        })
+}
+
+fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
+    let id = option.id.0.to_string();
+    let category = option_category(&id, option.category);
     let (kind, value, choices) = match option.kind {
         SessionConfigKind::Select(select) => {
             let display = |item: SessionConfigSelectOption, group: Option<&str>| {
@@ -683,16 +733,18 @@ impl Harnesses {
             updates: sink,
         }
         .run(async |agent| {
+            let mut changed = Catalog::merge_agent_info(catalog, agent.agent_info());
             if model.is_none()
                 && let Some(options) = agent.session_options(cwd).await?
             {
-                return Ok(Catalog::merge_options(
+                changed |= Catalog::merge_options(
                     catalog,
                     &with_legacy_modes(
                         normalize(options.config_options.unwrap_or_default()),
                         options.modes.as_ref(),
                     ),
-                ));
+                );
+                return Ok(changed);
             }
             let response = agent.new_session(&SessionSetup::new(cwd)).await?;
             let session = response.session_id.0.to_string();
@@ -708,7 +760,7 @@ impl Harnesses {
             {
                 tracing::warn!("ACP {} catalog cleanup: {error:#}", agent.label());
             }
-            result
+            result.map(|options_changed| changed || options_changed)
         })
         .await
     }

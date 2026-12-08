@@ -914,6 +914,7 @@ struct Plan {
 enum PlanContent {
     Items { entries: Vec<PlanEntry> },
     Markdown { text: String, path: Option<String> },
+    Removed,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -943,6 +944,7 @@ impl From<&wire::Plan> for Plan {
                     text: text.clone(),
                     path: path.clone(),
                 },
+                wire::PlanContent::Removed => PlanContent::Removed,
             },
         }
     }
@@ -965,6 +967,7 @@ impl From<Plan> for wire::Plan {
                         .collect(),
                 },
                 PlanContent::Markdown { text, path } => wire::PlanContent::Markdown { text, path },
+                PlanContent::Removed => wire::PlanContent::Removed,
             },
         }
     }
@@ -1286,6 +1289,15 @@ mod tests {
                 key: "k1".to_owned(),
                 order: 3,
                 body: wire::Body::Tool(Box::new(sample_tool())),
+            }),
+            wire::EntryData::Transcript(wire::TranscriptEntry {
+                key: "k2".to_owned(),
+                order: 4,
+                body: wire::Body::Plan(wire::Plan {
+                    id: Some("plan-1".to_owned()),
+                    at: Some(42),
+                    content: wire::PlanContent::Removed,
+                }),
             }),
             wire::EntryData::Run(sample_run_end()),
             wire::EntryData::Continued,

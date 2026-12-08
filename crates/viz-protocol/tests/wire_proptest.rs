@@ -7,11 +7,12 @@ use proptest::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use viz_protocol::{
-    AnswerRequest, AnsweredBy, BlobDigest, CancelDelivery, DeliveryCancelled, Draft, DraftId,
-    DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind, FieldOption, FormValue,
-    HarnessRequestId, HostId, IdempotencyKey, Json, Launched, Patch, Placement, ProjectId, Prompt,
-    PromptAttachment, QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestState,
-    RunId, RunState, RunStatus, SaveDraft, StopScope, StopThread, ThreadId, VizUri, WireBytes,
+    AgentInfo, AnswerRequest, AnsweredBy, BlobDigest, CancelDelivery, DeliveryCancelled, Draft,
+    DraftId, DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind, FieldOption, ForkThread,
+    FormValue, HarnessRequestId, HostId, IdempotencyKey, Json, Launched, NoticeSeverity, Patch,
+    Placement, Plan, PlanContent, ProjectId, Prompt, PromptAttachment, QuestionField,
+    RequestAnswer, RequestBody, RequestBodyView, RequestState, RunId, RunState, RunStatus,
+    SaveDraft, SessionNotice, StopScope, StopThread, ThreadChange, ThreadId, VizUri, WireBytes,
     Withdrawal, WorktreeTarget, decode, encode,
 };
 
@@ -341,6 +342,40 @@ proptest! {
             on_behalf_of: Some(thread),
         };
         assert_snake_case_keys(&assert_round_trip(&answer), &[]);
+
+        let fork = ForkThread {
+            thread,
+            title: Some("Forked".to_owned()),
+        };
+        assert_snake_case_keys(&assert_round_trip(&fork), &[]);
+
+        let notice = ThreadChange::Notice(SessionNotice {
+            severity: NoticeSeverity::Warning,
+            title: "Quota low".to_owned(),
+            description: Some("Switch models soon".to_owned()),
+        });
+        assert_snake_case_keys(&assert_round_trip(&notice), &[]);
+
+        let removed_plan = Plan {
+            id: Some("plan-1".to_owned()),
+            at: Some(42),
+            content: PlanContent::Removed,
+        };
+        assert_snake_case_keys(&assert_round_trip(&removed_plan), &[]);
+
+        let url_req = RequestBodyView::Inline(RequestBody::Url {
+            message: "Sign in".to_owned(),
+            url: "https://example.com/auth".to_owned(),
+            elicitation_id: "elic-1".to_owned(),
+        });
+        assert_snake_case_keys(&assert_round_trip(&url_req), &[]);
+
+        let agent = AgentInfo {
+            name: "viz-echo".to_owned(),
+            version: "1.0.0".to_owned(),
+            title: Some("Viz Echo".to_owned()),
+        };
+        assert_snake_case_keys(&assert_round_trip(&agent), &[]);
     }
 
     #[test]

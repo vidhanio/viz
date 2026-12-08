@@ -11,9 +11,9 @@ use viz_protocol::{
     AnswerChild, AnswerRequest, BlobContent, BranchList, BrowseFolders, CancelChild,
     CancelDelivery, ChildQuestion, ChildThreads, ConfigureThread, CreateProject, DelegateThread,
     DeleteDraft, DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes, FileList, FileRoot,
-    HarnessList, HarnessOptions, HarnessOptionsResult, LaunchThread, ListBranches, ListChildren,
-    ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListRequests, ListThreads,
-    ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob, ReadChild,
+    ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult, LaunchThread, ListBranches,
+    ListChildren, ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListRequests,
+    ListThreads, ListWorktrees, Method, MoveThread, ProjectResult, PutBlob, ReadBlob, ReadChild,
     ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus,
     ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RetrySetup,
     SaveDraft, SearchFiles, SearchHits, SearchThreads, SendInput, StopThread, ThreadStateResult,
@@ -503,6 +503,12 @@ pub(crate) fn route(method: &str) -> Option<Route> {
             Box::pin(async move {
                 let input = ctx.params::<LaunchThread>(raw)?;
                 encode_response::<LaunchThread>(&server.workspace.launch(ctx.clone(), input).await?)
+            })
+        })),
+        ForkThread::NAME => Some(Route::Service(|server, ctx, raw| {
+            Box::pin(async move {
+                let input = ctx.params::<ForkThread>(raw)?;
+                encode_response::<ForkThread>(&server.workspace.fork_thread(input).await?)
             })
         })),
         SendInput::NAME => Some(Route::Service(|server, ctx, raw| {

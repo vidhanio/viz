@@ -32,6 +32,8 @@ system_prompt = ""
 # The selected model; `deep` alone offers thinking levels.
 model = "echo"
 effort = "high"
+speed = "standard"
+additional_dirs = []
 # Run after the current response is sent, as output with no prompt running.
 after_response = []
 # Failed prompt invocations seen anywhere under this checkout, so a resend is
@@ -60,6 +62,17 @@ def config_options():
             "currentValue": model,
             "options": [{"value": "echo", "name": "Echo"}, {"value": "deep", "name": "Deep"}],
         },
+        {
+            "id": "speed",
+            "name": "Speed",
+            "category": "speed",
+            "type": "select",
+            "currentValue": speed,
+            "options": [
+                {"value": "standard", "name": "Standard"},
+                {"value": "fast", "name": "Fast"},
+            ],
+        },
     ]
     if model == "deep":
         options.append(
@@ -76,16 +89,35 @@ def config_options():
 
 
 def dispatch(method, params):
-    global system_prompt, model, effort
+    global system_prompt, model, effort, speed, additional_dirs
     if method == "initialize":
+        session_caps = {"systemPrompt": {}, "additionalDirectories": {}}
+        if not os.environ.get("ECHO_ACP_NO_FORK"):
+            session_caps["fork"] = {}
         return {
             "protocolVersion": params["protocolVersion"],
-            "agentInfo": {"name": "viz-echo", "version": "1"},
+            "agentInfo": {"name": "viz-echo", "version": "1", "title": "Viz Echo"},
             "agentCapabilities": {
                 "loadSession": True,
-                "sessionCapabilities": {"systemPrompt": {}},
+                "promptCapabilities": {
+                    "image": True,
+                    "audio": True,
+                    "embeddedContext": True,
+                },
+                "sessionCapabilities": session_caps,
             },
         }
+    if method == "session/fork":
+        if os.environ.get("ECHO_ACP_NO_FORK"):
+            raise ValueError("unsupported ACP method: session/fork")
+        additional_dirs = list(params.get("additionalDirectories") or [])
+        return {
+            "sessionId": f"fork-{params['sessionId']}-{uuid.uuid4().hex}",
+            "configOptions": config_options(),
+        }
+    if method == "session/load" and str(params.get("sessionId", "")).startswith("fork-"):
+        additional_dirs = list(params.get("additionalDirectories") or [])
+        return {"configOptions": config_options()}
     if method in ("session/new", "session/set_config_option"):
         if method == "session/set_config_option":
             if params["configId"] == "model":
@@ -95,9 +127,12 @@ def dispatch(method, params):
                 if model != "deep":
                     raise ValueError("effort requires deep")
                 effort = params["value"]
+            elif params["configId"] == "speed":
+                speed = params["value"]
         response = {"configOptions": config_options()}
         if method == "session/new":
             response["sessionId"] = f"echo-{uuid.uuid4().hex}"
+            additional_dirs = list(params.get("additionalDirectories") or [])
             system_prompt = "".join(
                 block["text"]
                 for block in (params.get("systemPrompt") or {}).get("content", [])
@@ -131,6 +166,23 @@ def dispatch(method, params):
             prompt = ask(params["sessionId"], prompt.removeprefix("ask-busy "))
         if prompt == "big-form":
             prompt = big_form(params["sessionId"])
+        if prompt == "plan-remove":
+            plan_remove(params["sessionId"])
+        if prompt == "notice":
+            emit_notice(params["sessionId"])
+        if prompt.startswith("notice-hold "):
+            hold(prompt.removeprefix("notice-hold "))
+            emit_notice(params["sessionId"])
+        if prompt == "url-elicit":
+            prompt = url_elicit(params["sessionId"])
+        if prompt.startswith("url-elicit-complete "):
+            prompt = url_elicit_complete(
+                params["sessionId"], prompt.removeprefix("url-elicit-complete ")
+            )
+        if prompt.startswith("inspect-prompt"):
+            prompt = inspect_prompt(params)
+        if prompt == "session-id":
+            prompt = f"session={params['sessionId']}"
         if prompt == "approve":
             prompt = request_approval(params["sessionId"])
         if prompt == "tool":
@@ -480,6 +532,147 @@ def big_form(session_id):
     if result.get("action") != "accept":
         return f"big-form declined {result.get('action')}"
     return f"big-form {result['content']['answer']}"
+
+
+def plan_remove(session_id):
+    """Emits two plans and removes the first one."""
+    update(
+        session_id,
+        {
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-1",
+                "entries": [
+                    {"content": "ephemeral step", "priority": "high", "status": "in_progress"},
+                ],
+            },
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-2",
+                "entries": [
+                    {"content": "kept step", "priority": "medium", "status": "pending"},
+                ],
+            },
+        },
+    )
+    update(
+        session_id,
+        {
+            "sessionUpdate": "plan_removed",
+            "planId": "plan-1",
+        },
+    )
+
+
+def emit_notice(session_id):
+    """Emits a live fire-and-forget session notice."""
+    update(
+        session_id,
+        {
+            "sessionUpdate": "notice",
+            "severity": "warning",
+            "title": "Rate headroom low",
+            "description": "Switching to slower tier soon",
+        },
+    )
+
+
+def url_elicit(session_id):
+    """Requests URL elicitation confirmation from the client."""
+    send(
+        {
+            "id": "fixture-url-elicit",
+            "method": "elicitation/create",
+            "params": {
+                "mode": "url",
+                "sessionId": session_id,
+                "elicitationId": "elic-url-1",
+                "message": "Complete sign-in in your browser",
+                "url": "https://example.com/auth",
+            },
+        }
+    )
+    reply = json.loads(next(sys.stdin))
+    result = reply.get("result", {})
+    return f"url-elicit {result.get('action')}"
+
+
+def url_elicit_complete(session_id, release):
+    """Sends a URL elicitation, waits for release, then sends elicitation/complete."""
+    send(
+        {
+            "id": "fixture-url-complete",
+            "method": "elicitation/create",
+            "params": {
+                "mode": "url",
+                "sessionId": session_id,
+                "elicitationId": "elic-complete-1",
+                "message": "Waiting for OAuth callback",
+                "url": "https://example.com/oauth",
+            },
+        }
+    )
+    hold(release)
+    send(
+        {
+            "method": "elicitation/complete",
+            "params": {"elicitationId": "elic-complete-1"},
+        }
+    )
+    reply = json.loads(next(sys.stdin))
+    result = reply.get("result", {})
+    return f"url-complete {result.get('action')}"
+
+
+def inspect_prompt(params):
+    """Summarizes the received prompt blocks and session setup as JSON."""
+    blocks = []
+    for block in params.get("prompt", []):
+        kind = block.get("type")
+        if kind == "resource":
+            res = block.get("resource", {})
+            blocks.append(
+                {
+                    "type": "resource",
+                    "uri": res.get("uri"),
+                    "mimeType": res.get("mimeType"),
+                    "text": res.get("text"),
+                    "hasBlob": "blob" in res,
+                }
+            )
+        elif kind == "resource_link":
+            blocks.append(
+                {
+                    "type": "resource_link",
+                    "name": block.get("name"),
+                    "uri": block.get("uri"),
+                    "mimeType": block.get("mimeType"),
+                }
+            )
+        elif kind in ("image", "audio"):
+            blocks.append(
+                {
+                    "type": kind,
+                    "mimeType": block.get("mimeType"),
+                    "hasData": bool(block.get("data")),
+                }
+            )
+        else:
+            blocks.append({"type": kind})
+    return json.dumps(
+        {
+            "sessionId": params["sessionId"],
+            "additionalDirectories": additional_dirs,
+            "blocks": blocks,
+        }
+    )
 
 
 def request_approval(session_id):

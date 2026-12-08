@@ -214,6 +214,8 @@ fn question_fields(
     id: HarnessRequestId,
 ) -> Option<Vec<QuestionField>> {
     let request = pending(model).find(|request| request.id == id)?;
-    let RequestBody::Question { fields, .. } = request.body.inline()?;
+    let RequestBody::Question { fields, .. } = request.body.inline()? else {
+        return None;
+    };
     Some(fields.clone())
 }

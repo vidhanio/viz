@@ -3,14 +3,22 @@
 use std::{collections::HashSet, path::Path};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+use tokio::io::AsyncReadExt as _;
 use url::Url;
 use viz_protocol::{Prompt, PromptAnchor, PromptRef, VizUri};
 
 use crate::{
     Capabilities, Error,
     error::Result,
-    schema::{AudioContent, ContentBlock, ImageContent, ResourceLink, TextContent},
+    schema::{
+        AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource,
+        EmbeddedResourceResource, ImageContent, ResourceLink, TextContent, TextResourceContents,
+    },
 };
+
+/// Maximum file or attachment size embedded inline when the harness supports
+/// `promptCapabilities.embeddedContext`.
+const MAX_EMBEDDED_CONTEXT_BYTES: usize = 256 * 1024;
 
 /// Builds text and resource blocks from the prompt's typed Markdown links.
 ///
@@ -27,17 +35,18 @@ pub async fn build_prompt(
     capabilities: &Capabilities,
 ) -> Result<Vec<ContentBlock>> {
     let bytes = load_attachments(attachments, capabilities).await?;
-    let (description, resources) = render_text(prompt, cwd, attachments)?;
+    let (description, resources) = render_text(prompt, cwd, attachments, capabilities).await?;
     let mut blocks = vec![ContentBlock::Text(TextContent::new(description))];
     blocks.extend(resources);
     push_media(&mut blocks, attachments, &bytes, capabilities);
     Ok(blocks)
 }
 
-fn render_text(
+async fn render_text(
     prompt: &Prompt,
     cwd: &Path,
     attachments: &[StoredAttachment],
+    capabilities: &Capabilities,
 ) -> Result<(String, Vec<ContentBlock>)> {
     let mut description = String::new();
     let mut resources = Vec::new();
@@ -54,7 +63,8 @@ fn render_text(
         if let Some(target) = resource_link(&anchor, cwd, attachments)? {
             push_link(&mut description, &label, &target.uri);
             if emitted.insert(anchor.index) {
-                resources.push(ContentBlock::ResourceLink(target));
+                let block = resource_block(&anchor, cwd, attachments, capabilities, target).await;
+                resources.push(block);
             }
         } else {
             description.push_str(&anchor.label);
@@ -62,6 +72,93 @@ fn render_text(
     }
     description.push_str(&prompt.text[end..]);
     Ok((description, resources))
+}
+
+async fn resource_block(
+    anchor: &PromptAnchor<'_>,
+    cwd: &Path,
+    attachments: &[StoredAttachment],
+    capabilities: &Capabilities,
+    fallback: ResourceLink,
+) -> ContentBlock {
+    if !capabilities.embedded_context {
+        return ContentBlock::ResourceLink(fallback);
+    }
+    let uri = fallback.uri.as_str();
+    let embedded = match anchor.target {
+        PromptRef::File {
+            path,
+            directory: false,
+        } => embed_text_file(&cwd.join(path), uri, None).await,
+        PromptRef::Attachment { id, name, .. } => {
+            if let Some(item) = attachments
+                .iter()
+                .find(|item| &item.id == id && &item.name == name)
+                && !item.mime.starts_with("image/")
+                && !item.mime.starts_with("audio/")
+            {
+                embed_attachment_file(&item.path, uri, &item.mime).await
+            } else {
+                None
+            }
+        }
+        PromptRef::File {
+            directory: true, ..
+        }
+        | PromptRef::Link { .. }
+        | PromptRef::Thread { .. }
+        | PromptRef::Model { .. }
+        | PromptRef::Environment { .. } => None,
+    };
+    embedded.map_or(ContentBlock::ResourceLink(fallback), |resource| {
+        ContentBlock::Resource(EmbeddedResource::new(resource))
+    })
+}
+
+async fn embed_text_file(
+    path: &Path,
+    uri: &str,
+    mime: Option<&str>,
+) -> Option<EmbeddedResourceResource> {
+    let bytes = read_bounded(path, MAX_EMBEDDED_CONTEXT_BYTES).await?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let contents = TextResourceContents::new(text, uri).mime_type(mime.map(str::to_owned));
+    Some(EmbeddedResourceResource::TextResourceContents(contents))
+}
+
+async fn embed_attachment_file(
+    path: &Path,
+    uri: &str,
+    mime: &str,
+) -> Option<EmbeddedResourceResource> {
+    let bytes = read_bounded(path, MAX_EMBEDDED_CONTEXT_BYTES).await?;
+    if !bytes.contains(&0)
+        && let Ok(text) = String::from_utf8(bytes.clone())
+    {
+        return Some(EmbeddedResourceResource::TextResourceContents(
+            TextResourceContents::new(text, uri).mime_type(mime.to_owned()),
+        ));
+    }
+    Some(EmbeddedResourceResource::BlobResourceContents(
+        BlobResourceContents::new(BASE64_STANDARD.encode(bytes), uri).mime_type(mime.to_owned()),
+    ))
+}
+
+async fn read_bounded(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    (bytes.len() <= limit).then_some(bytes)
 }
 
 fn push_link(description: &mut String, label: &str, uri: &str) {

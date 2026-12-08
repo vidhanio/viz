@@ -16,7 +16,7 @@ use std::{
 use agent_client_protocol::{JsonRpcRequest, schema::ProtocolVersion};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use viz_protocol::OptionValue;
+use viz_protocol::{AgentInfo, ConfigOption, OptionValue};
 
 use crate::{
     Error, HarnessConfig,
@@ -24,18 +24,18 @@ use crate::{
     error::Result,
     interaction::{ClientEvents, Incoming},
     local_io::Host,
-    options::Capabilities,
+    options::{Capabilities, agent_info, normalize, with_legacy_modes},
     process::{Harnesses, LaunchRequest},
     schema::{
         ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
-        ContentBlock, DeleteSessionRequest, DeleteSessionResponse, Implementation,
-        InitialSessionConfigOption, InitializeRequest, LoadSessionRequest, LoadSessionResponse,
-        NewSessionRequest, NewSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
-        SessionConfigOption, SessionConfigOptionValue, SessionId, SessionModeState,
-        SessionOptionsRequest, SessionOptionsResponse, SetSessionConfigOptionRequest,
-        SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
-        SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt, SystemPromptMode,
-        UnarchiveSessionRequest, UnarchiveSessionResponse,
+        ContentBlock, DeleteSessionRequest, DeleteSessionResponse, ForkSessionRequest,
+        Implementation, InitialSessionConfigOption, InitializeRequest, LoadSessionRequest,
+        LoadSessionResponse, NewSessionRequest, NewSessionResponse, ResumeSessionRequest,
+        ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue, SessionId,
+        SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
+        SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+        SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt,
+        SystemPromptMode, UnarchiveSessionRequest, UnarchiveSessionResponse,
     },
     session::SessionSink,
 };
@@ -155,6 +155,7 @@ pub enum SessionOrigin {
 pub struct Client {
     pub(super) connection: Arc<Connection>,
     capabilities: Capabilities,
+    agent_info: Option<AgentInfo>,
     label: String,
     stop: CancellationToken,
     dead: CancellationToken,
@@ -221,9 +222,11 @@ impl Client {
         }
         let hello = hello?;
         let capabilities = Capabilities::from(&hello);
+        let agent_info = agent_info(&hello);
         Ok(Self {
             connection,
             capabilities,
+            agent_info,
             label,
             stop,
             dead,
@@ -235,6 +238,12 @@ impl Client {
     #[must_use]
     pub const fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    /// Implementation identity reported during `initialize`, if any.
+    #[must_use]
+    pub const fn agent_info(&self) -> Option<&AgentInfo> {
+        self.agent_info.as_ref()
     }
 
     /// The harness command, for messages.
@@ -413,6 +422,30 @@ impl Client {
         self.request(request).await
     }
 
+    /// Forks an existing session into a new session with the same history.
+    ///
+    /// # Errors
+    /// Returns capability, path, or ACP request errors.
+    pub async fn fork_session(
+        &self,
+        session_id: &str,
+        setup: &SessionSetup,
+    ) -> Result<OpenedSession> {
+        require(self.capabilities().fork, "session/fork")?;
+        self.validate_setup(setup)?;
+        let request = ForkSessionRequest::new(session_id.to_owned(), &setup.cwd)
+            .additional_directories(setup.additional_directories.clone())
+            .system_prompt(setup.system_prompt.clone())
+            .config_options(setup.config_options.clone());
+        let response = self.request(request).await?;
+        Ok(OpenedSession {
+            id: response.session_id,
+            modes: response.modes,
+            options: response.config_options,
+            origin: SessionOrigin::Restored,
+        })
+    }
+
     /// Queries prompt-free session options, including legacy mode choices.
     ///
     /// # Errors
@@ -547,6 +580,72 @@ impl Client {
         self.request(UnarchiveSessionRequest::new(id.to_owned()))
             .await
     }
+}
+
+/// Result of a native `session/fork` call on a disposable harness process.
+#[derive(Debug, Clone)]
+pub struct ForkedSession {
+    pub session_id: String,
+    pub options: Vec<ConfigOption>,
+    pub attachments: viz_protocol::AttachmentCapabilities,
+    pub can_fork: bool,
+    pub agent_info: Option<AgentInfo>,
+}
+
+/// Attempts a native `session/fork` in a disposable harness process.
+///
+/// Returns `Ok(None)` when the harness does not advertise `session/fork`,
+/// rejects it with method-not-found, or no longer recognizes `session_id`.
+///
+/// # Errors
+/// Returns startup, timeout, or non-fallback ACP errors.
+pub async fn fork_session(
+    harnesses: &Harnesses,
+    config: &HarnessConfig,
+    session_id: &str,
+    mut setup: SessionSetup,
+    env: &[(String, String)],
+) -> Result<Option<ForkedSession>> {
+    let startup = Startup {
+        harnesses,
+        config,
+        cwd: &setup.cwd,
+        env,
+        updates: UpdateSink::Ignore,
+        session: None,
+        events: ClientEvents::default(),
+    };
+    let agent = Client::start(startup).await?;
+    let caps = agent.capabilities().clone();
+    let result = if caps.fork {
+        if !caps.additional_directories {
+            setup.additional_directories.clear();
+        }
+        if !caps.system_prompt {
+            setup.system_prompt = None;
+        }
+        match agent.fork_session(session_id, &setup).await {
+            Ok(opened) => Ok(Some(ForkedSession {
+                session_id: opened.id.0.to_string(),
+                options: with_legacy_modes(
+                    opened.options.map_or_else(Vec::new, normalize),
+                    opened.modes.as_ref(),
+                ),
+                attachments: viz_protocol::AttachmentCapabilities {
+                    images: caps.image,
+                    audio: caps.audio,
+                },
+                can_fork: caps.fork,
+                agent_info: agent.agent_info().cloned(),
+            })),
+            Err(error) if error.is_method_missing() || error.is_session_missing() => Ok(None),
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(None)
+    };
+    agent.close().await;
+    result
 }
 
 /// Inputs for one disposable harness operation.

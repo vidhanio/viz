@@ -43,6 +43,24 @@ pub struct ThreadSnapshot {
     pub state: ThreadState,
 }
 
+/// Presentation severity hint for a live session notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Fire-and-forget live information from a harness session, never persisted
+/// to transcript history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionNotice {
+    pub severity: NoticeSeverity,
+    pub title: String,
+    pub description: Option<String>,
+}
+
 /// Changes to the thread view and runtime. Entries are committed before the
 /// live tail is updated, so a consumer can replace a preview with durable text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +70,7 @@ pub enum ThreadChange {
     Reset,
     State(Box<ThreadState>),
     Live(LiveDelta),
+    Notice(SessionNotice),
 }
 
 /// Subscribe to the workspace directory.

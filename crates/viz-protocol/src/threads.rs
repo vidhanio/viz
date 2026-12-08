@@ -100,6 +100,18 @@ pub struct LaunchThread {
     /// The thread delegating this one, on the caller's environment: its
     /// agent may answer the new thread's questions.
     pub parent: Option<ThreadId>,
+    /// Additional absolute workspace directories to activate for the session.
+    pub additional_directories: Vec<String>,
+}
+
+/// `thread.fork` params: clone an existing thread and fork its ACP session
+/// when supported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkThread {
+    /// The thread to fork.
+    pub thread: ThreadId,
+    /// Optional explicit title for the forked thread.
+    pub title: Option<String>,
 }
 
 /// `thread.launch` result.
@@ -206,13 +218,15 @@ pub struct ConfigOption {
 }
 
 /// What an option controls, from its ACP category. viz-acp writes canonical
-/// categories (`model`, `thought_level`, `mode`); the alternatives accept
-/// harnesses that use other names for the same control.
+/// categories (`model`, `thought_level`, `speed`, `mode`); the alternatives
+/// accept harnesses that use other names for the same control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionRole {
     Model,
     /// Reasoning effort.
     Thinking,
+    /// Response speed tier, such as a fast mode toggle.
+    Speed,
     /// The runner's mode or permission policy, which viz shows but never sets
     /// from config.
     Mode,
@@ -226,6 +240,7 @@ impl OptionRole {
         match category {
             Some("model") => Self::Model,
             Some("thought_level" | "thinking" | "effort") => Self::Thinking,
+            Some("speed" | "service_tier" | "tier") => Self::Speed,
             Some("mode" | "permission" | "permissions") => Self::Mode,
             _ => Self::Other,
         }
@@ -337,12 +352,16 @@ pub struct ThreadState {
     pub worktree: Option<ThreadWorktree>,
     /// Working directory.
     pub cwd: String,
+    /// Additional workspace directories activated for the session.
+    pub additional_directories: Vec<String>,
     /// Configuration reported by the runner.
     pub options: Vec<ConfigOption>,
     /// Available slash commands.
     pub commands: Vec<SlashCommand>,
     /// What kind of attachment the current runner accepts directly.
     pub attachments: AttachmentCapabilities,
+    /// Whether the harness advertises native `session/fork`.
+    pub can_fork: bool,
     /// An ACP turn's in-progress text and tools; `None` when none runs.
     pub live: Option<LiveTurn>,
     /// The ACP runner's last context usage report, if any.

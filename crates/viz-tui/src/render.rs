@@ -426,6 +426,7 @@ fn plan_lines(content: &PlanContent, width: u16) -> Vec<Line<'static>> {
             )));
             lines
         }
+        PlanContent::Removed => Vec::new(),
     }
 }
 

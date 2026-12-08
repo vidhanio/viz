@@ -121,8 +121,15 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanContent {
-    Items { entries: Vec<PlanEntry> },
-    Markdown { text: String, path: Option<String> },
+    Items {
+        entries: Vec<PlanEntry>,
+    },
+    Markdown {
+        text: String,
+        path: Option<String>,
+    },
+    /// The harness removed the plan identified by [`Plan::id`].
+    Removed,
 }
 
 /// The running turn's uncommitted entries, in start order.

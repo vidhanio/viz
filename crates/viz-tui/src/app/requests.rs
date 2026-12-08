@@ -13,6 +13,13 @@ pub(super) fn request_key(app: &mut App, key: KeyEvent) -> bool {
         app.answering = None;
         return false;
     };
+    if app
+        .answering
+        .as_ref()
+        .is_some_and(|answering| matches!(answering.body, RequestBody::Url { .. }))
+    {
+        return url_request_key(app, thread, &request, key);
+    }
     let choices = app
         .answering
         .as_ref()
@@ -62,6 +69,22 @@ pub(super) fn request_key(app: &mut App, key: KeyEvent) -> bool {
     true
 }
 
+fn url_request_key(app: &mut App, thread: ThreadId, request: &RunRequest, key: KeyEvent) -> bool {
+    if key.code == KeyCode::Esc {
+        answer(app, thread, request, RequestAnswer::Decline);
+    } else if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+        answer(
+            app,
+            thread,
+            request,
+            RequestAnswer::Accept {
+                fields: std::collections::BTreeMap::new(),
+            },
+        );
+    }
+    true
+}
+
 pub(super) fn choose(app: &mut App, thread: ThreadId, request: &RunRequest) {
     let Some(answering) = &app.answering else {
         return;
@@ -92,7 +115,9 @@ pub(super) fn answer_field(
     let Some(answering) = &mut app.answering else {
         return;
     };
-    let RequestBody::Question { fields, .. } = &answering.body;
+    let RequestBody::Question { fields, .. } = &answering.body else {
+        return;
+    };
     let fields: Vec<_> = fields
         .iter()
         .filter(|field| field.kind != FieldKind::Unsupported)
@@ -146,7 +171,9 @@ pub struct Choices {
 }
 
 pub fn request_choices(body: &RequestBody, field: usize) -> Option<Choices> {
-    let RequestBody::Question { fields, .. } = body;
+    let RequestBody::Question { fields, .. } = body else {
+        return None;
+    };
     let fields: Vec<_> = fields
         .iter()
         .filter(|field| field.kind != FieldKind::Unsupported)

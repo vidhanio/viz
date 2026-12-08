@@ -1392,6 +1392,103 @@ impl Settlement {
     }
 }
 
+/// Clones settled runs (and their prompt references) from `source` into `dest`,
+/// remapping `prompt_entry` and `end_entry` through `entry_map`.
+pub(in crate::workspace) async fn clone_settled_runs(
+    db: &mut SqliteConnection,
+    source: ThreadId,
+    dest: ThreadId,
+    entry_map: &std::collections::HashMap<EntryId, EntryId>,
+) -> Result<(), Error> {
+    let source_key = source.stored();
+    let dest_key = dest.stored();
+    let rows = sqlx::query!(
+        "SELECT id, kind, status, prompt_text, prompt_entry, end_entry, answer, error,
+                usage_context_used, usage_context_size, usage_cost_currency, usage_cost_amount,
+                usage_total_tokens, usage_input_tokens, usage_output_tokens, usage_thought_tokens,
+                usage_cached_read_tokens, usage_cached_write_tokens, failure_reason,
+                failure_certainty, retry_at, stop_requested_at
+         FROM runs
+         WHERE thread = ?1 AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+         ORDER BY id ASC",
+        source_key,
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for row in rows {
+        let new_run_key = RunId::new().stored();
+        let prompt_entry = remap_entry(row.prompt_entry.as_deref(), entry_map)?;
+        let end_entry = remap_entry(row.end_entry.as_deref(), entry_map)?;
+        sqlx::query!(
+            "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry, end_entry,
+                answer, error, usage_context_used, usage_context_size, usage_cost_currency,
+                usage_cost_amount, usage_total_tokens, usage_input_tokens, usage_output_tokens,
+                usage_thought_tokens, usage_cached_read_tokens, usage_cached_write_tokens,
+                failure_reason, failure_certainty, retry_at, stop_requested_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23)",
+            new_run_key,
+            dest_key,
+            row.kind,
+            row.status,
+            row.prompt_text,
+            prompt_entry,
+            end_entry,
+            row.answer,
+            row.error,
+            row.usage_context_used,
+            row.usage_context_size,
+            row.usage_cost_currency,
+            row.usage_cost_amount,
+            row.usage_total_tokens,
+            row.usage_input_tokens,
+            row.usage_output_tokens,
+            row.usage_thought_tokens,
+            row.usage_cached_read_tokens,
+            row.usage_cached_write_tokens,
+            row.failure_reason,
+            row.failure_certainty,
+            row.retry_at,
+            row.stop_requested_at,
+        )
+        .execute(&mut *db)
+        .await?;
+        clone_run_prompt_refs(db, &row.id, &new_run_key).await?;
+    }
+    Ok(())
+}
+
+fn remap_entry(
+    stored: Option<&[u8]>,
+    entry_map: &std::collections::HashMap<EntryId, EntryId>,
+) -> Result<Option<Vec<u8>>, Error> {
+    Ok(stored
+        .map(EntryId::from_stored)
+        .transpose()?
+        .and_then(|old| entry_map.get(&old).copied())
+        .map(StoredId::stored))
+}
+
+async fn clone_run_prompt_refs(
+    db: &mut SqliteConnection,
+    source_run: &[u8],
+    dest_run: &[u8],
+) -> Result<(), Error> {
+    sqlx::query!(
+        "INSERT INTO run_prompt_refs (run, position, kind, path, directory, blob_id, name,
+            mime, uri, title, thread, harness, model, thinking)
+         SELECT ?2, position, kind, path, directory, blob_id, name, mime, uri, title, thread,
+            harness, model, thinking
+         FROM run_prompt_refs
+         WHERE run = ?1",
+        source_run,
+        dest_run,
+    )
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

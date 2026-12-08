@@ -39,7 +39,7 @@ mod transcript;
 
 pub use agent_client_protocol::v1::schema::{self, StopReason};
 use client::Client;
-pub use client::{OpenSession, SessionSetup};
+pub use client::{ForkedSession, OpenSession, SessionSetup, fork_session};
 use connection::UpdateSink;
 pub use error::Error;
 pub use failure::{TurnFailure, run_failure};
@@ -56,8 +56,9 @@ pub use session::{
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};
 pub use viz_protocol::{
-    Body, Compaction, CompactionStatus, LiveTurn, Media, Plan, PlanContent, PlanEntry,
-    PlanPriority, PlanStatus, Segment, TextKind, ToolCall, TranscriptEntry as Entry,
+    AgentInfo, Body, Compaction, CompactionStatus, LiveTurn, Media, NoticeSeverity, Plan,
+    PlanContent, PlanEntry, PlanPriority, PlanStatus, Segment, SessionNotice, TextKind, ToolCall,
+    TranscriptEntry as Entry,
 };
 
 /// One update and the wall-clock observation time supplied to the pure fold.

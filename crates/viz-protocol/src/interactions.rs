@@ -54,6 +54,23 @@ pub enum RequestBody {
         /// The form's fields, in the order the harness listed them.
         fields: Vec<crate::QuestionField>,
     },
+    /// Open an external URL (such as OAuth or browser authorization), or
+    /// decline.
+    Url {
+        message: String,
+        url: String,
+        elicitation_id: String,
+    },
+}
+
+impl RequestBody {
+    /// The prompt message presented to the user.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Question { message, .. } | Self::Url { message, .. } => message,
+        }
+    }
 }
 
 /// A reply to a pending request.

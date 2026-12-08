@@ -72,6 +72,17 @@ pub enum HarnessIcon {
     Acp,
 }
 
+/// Implementation identity reported by an ACP harness during initialization.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AgentInfo {
+    /// Programmatic harness name.
+    pub name: String,
+    /// Harness version string.
+    pub version: String,
+    /// Optional human-readable display title.
+    pub title: Option<String>,
+}
+
 /// A configured ACP runner.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Harness {
@@ -83,6 +94,8 @@ pub struct Harness {
     pub default: bool,
     /// Which mark to show for this harness.
     pub icon: HarnessIcon,
+    /// Implementation identity reported during ACP initialization, when known.
+    pub agent_info: Option<AgentInfo>,
     /// Session options advertised the last time the runner reported them:
     /// models with their groups and each model's thinking levels, then other
     /// options such as speed.

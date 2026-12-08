@@ -197,6 +197,13 @@ impl Desktop {
                         self.apply_thread_live(thread, delta);
                         true
                     }
+                    ThreadChange::Notice(notice) => {
+                        if let Some(tx) = tx.as_deref_mut() {
+                            let tone = notice_tone(notice.severity);
+                            self.show_toast(tx, notice.title, notice.description, tone);
+                        }
+                        false
+                    }
                     ThreadChange::Upsert(entries) => {
                         if self.model.selection.selected() == Some(thread)
                             && self.model.timeline.far_from_bottom
@@ -718,6 +725,14 @@ fn ancestor_fallback(model: &Model, removed: ThreadId) -> Option<ThreadId> {
     None
 }
 
+const fn notice_tone(severity: viz_client::protocol::NoticeSeverity) -> crate::ui::Tone {
+    match severity {
+        viz_client::protocol::NoticeSeverity::Info => crate::ui::Tone::Neutral,
+        viz_client::protocol::NoticeSeverity::Warning => crate::ui::Tone::Warning,
+        viz_client::protocol::NoticeSeverity::Error => crate::ui::Tone::Danger,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! What a reconnect, including one after a server restart, does to the
@@ -781,9 +796,11 @@ mod tests {
                 project: None,
                 worktree: None,
                 cwd: String::new(),
+                additional_directories: Vec::new(),
                 options: Vec::new(),
                 commands: Vec::new(),
                 attachments: AttachmentCapabilities::default(),
+                can_fork: false,
                 live: None,
                 usage: None,
                 requests: Vec::new(),

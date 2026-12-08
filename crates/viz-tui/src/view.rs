@@ -207,23 +207,35 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(answering) = app.answering.as_ref() else {
         return Vec::new();
     };
-    let choices = request_choices(&answering.body, answering.field);
-    let RequestBody::Question { message, fields } = &answering.body;
-    let mut lines = vec![Line::from(vec![
-        Span::styled("◆ ", theme::warning()),
-        Span::styled(message.clone(), theme::bold()),
-    ])];
-    lines.extend(request_fields(answering, fields));
-    if let Some(choices) = &choices {
-        lines.extend(choice_lines(choices, answering));
-    }
-    if let Some(error) = &answering.error {
-        lines.push(Line::styled(format!("  {error}"), theme::error()));
-    }
-    lines.push(Line::styled(
-        format!("  {}", choice_hint(choices.as_ref())),
-        theme::dim(),
-    ));
+    let lines = match &answering.body {
+        RequestBody::Question { message, fields } => {
+            let choices = request_choices(&answering.body, answering.field);
+            let mut lines = vec![Line::from(vec![
+                Span::styled("◆ ", theme::warning()),
+                Span::styled(message.clone(), theme::bold()),
+            ])];
+            lines.extend(request_fields(answering, fields));
+            if let Some(choices) = &choices {
+                lines.extend(choice_lines(choices, answering));
+            }
+            if let Some(error) = &answering.error {
+                lines.push(Line::styled(format!("  {error}"), theme::error()));
+            }
+            lines.push(Line::styled(
+                format!("  {}", choice_hint(choices.as_ref())),
+                theme::dim(),
+            ));
+            lines
+        }
+        RequestBody::Url { message, url, .. } => vec![
+            Line::from(vec![
+                Span::styled("◆ ", theme::warning()),
+                Span::styled(message.clone(), theme::bold()),
+            ]),
+            Line::styled(format!("  {url}"), theme::accent()),
+            Line::styled("  Enter confirm · Esc decline", theme::dim()),
+        ],
+    };
     wrap::lines(&lines, width)
 }
 

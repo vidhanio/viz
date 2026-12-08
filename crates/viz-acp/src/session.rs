@@ -12,13 +12,13 @@ use std::{
 
 use agent_client_protocol::schema::MaybeUndefined;
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::sleep_until,
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    CommandSource, ConfigOption, ContextUsage, OptionChange, OptionValue, SlashCommand, TurnTokens,
-    TurnUsage, UsageCost,
+    AgentInfo, CommandSource, ConfigOption, ContextUsage, NoticeSeverity, OptionChange,
+    OptionValue, SessionNotice, SlashCommand, TurnTokens, TurnUsage, UsageCost,
 };
 
 use crate::{
@@ -174,13 +174,14 @@ impl Session {
         } = launch;
         let (changes, subscriptions) = watch::channel(());
         let (updates, ready) = watch::channel(());
+        let notices = events.notices.clone();
         let agent = Client::start(Startup {
             harnesses,
             config,
             cwd: &setup.cwd,
             env,
             updates: UpdateSink::Ignore,
-            session: Some(Box::new(SessionSink::new(changes, updates))),
+            session: Some(Box::new(SessionSink::new(changes, updates, notices))),
             events,
         })
         .await?;
@@ -204,11 +205,10 @@ impl Session {
         };
         let session_id = opened.id.0.to_string();
         let origin = opened.origin;
+        let meta = BoundMeta::from_client(&agent);
         agent
             .connection
-            .session(|reply| {
-                SessionCommand::Bind(Box::new(opened), agent.capabilities().image, reply)
-            })
+            .session(|reply| SessionCommand::Bind(Box::new(opened), Box::new(meta), reply))
             .await;
         // A restored session already saw them in its history.
         let instructions = instructions.filter(|_| !matches!(origin, SessionOrigin::Restored));
@@ -1046,6 +1046,10 @@ fn prompt_error(error: Error, prose: &str, queued: &mut oneshot::Receiver<()>) -
 
 /// The session state viz persists and shows, as last reported by the runner.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent ACP session capabilities reported on the snapshot"
+)]
 pub struct SessionSnapshot {
     pub session_id: String,
     pub options: Vec<ConfigOption>,
@@ -1054,6 +1058,12 @@ pub struct SessionSnapshot {
     pub commands: Vec<SlashCommand>,
     /// Whether the runner takes image prompts.
     pub images: bool,
+    /// Whether the runner takes audio prompts.
+    pub audio: bool,
+    /// Whether the runner advertises native `session/fork`.
+    pub can_fork: bool,
+    /// Harness identity reported during initialization.
+    pub agent_info: Option<AgentInfo>,
     pub usage: Option<UsageUpdate>,
     /// The runner's own title for the session, unnormalized.
     pub title: Option<String>,
@@ -1153,6 +1163,7 @@ const fn classify(update: &SessionUpdate) -> (bool, TurnDelivery) {
         | SessionUpdate::ToolCallUpdate(_)
         | SessionUpdate::Plan(_)
         | SessionUpdate::PlanUpdate(_)
+        | SessionUpdate::PlanRemoved(_)
         | SessionUpdate::CompactionUpdate(_)
         | SessionUpdate::CompactionSummaryChunk(_) => (false, TurnDelivery::ActiveOrIdle),
         SessionUpdate::UsageUpdate(_) => (true, TurnDelivery::ActiveTurnOnly),
@@ -1203,8 +1214,29 @@ pub struct BeginTurn {
     pub usage: Option<u64>,
 }
 
+/// Capability and identity metadata captured at session bind time.
+#[derive(Default, Clone)]
+pub struct BoundMeta {
+    pub attachments: viz_protocol::AttachmentCapabilities,
+    pub can_fork: bool,
+    pub agent_info: Option<AgentInfo>,
+}
+
+impl BoundMeta {
+    fn from_client(agent: &Client) -> Self {
+        Self {
+            attachments: viz_protocol::AttachmentCapabilities {
+                images: agent.capabilities().image,
+                audio: agent.capabilities().audio,
+            },
+            can_fork: agent.capabilities().fork,
+            agent_info: agent.agent_info().cloned(),
+        }
+    }
+}
+
 pub enum SessionCommand {
-    Bind(Box<OpenedSession>, bool, oneshot::Sender<()>),
+    Bind(Box<OpenedSession>, Box<BoundMeta>, oneshot::Sender<()>),
     Snapshot(oneshot::Sender<SessionSnapshot>),
     Options(oneshot::Sender<Vec<ConfigOption>>),
     HasIdle(oneshot::Sender<bool>),
@@ -1223,31 +1255,37 @@ pub enum QueueKind {
 
 pub struct SessionSink {
     state: State,
-    images: bool,
+    meta: BoundMeta,
     changes: watch::Sender<()>,
     updates: watch::Sender<()>,
+    notices: Option<mpsc::Sender<SessionNotice>>,
 }
 
 impl SessionSink {
-    pub fn new(changes: watch::Sender<()>, updates: watch::Sender<()>) -> Self {
+    pub fn new(
+        changes: watch::Sender<()>,
+        updates: watch::Sender<()>,
+        notices: Option<mpsc::Sender<SessionNotice>>,
+    ) -> Self {
         Self {
             state: State::default(),
-            images: false,
+            meta: BoundMeta::default(),
             changes,
             updates,
+            notices,
         }
     }
 
     pub fn command(&mut self, command: SessionCommand, host: &Host) {
         let state = &mut self.state;
         match command {
-            SessionCommand::Bind(opened, images, reply) => {
+            SessionCommand::Bind(opened, meta, reply) => {
                 state.bind(*opened);
-                self.images = images;
+                self.meta = *meta;
                 send_reply(reply, ());
             }
             SessionCommand::Snapshot(reply) => {
-                send_reply(reply, state.snapshot(self.images));
+                send_reply(reply, state.snapshot(&self.meta));
             }
             SessionCommand::Options(reply) => {
                 send_reply(reply, state.options());
@@ -1280,7 +1318,7 @@ impl SessionSink {
             SessionCommand::Prepare(batch, reply) => {
                 let mut batch = *batch;
                 state.prepare(&mut batch, host);
-                batch.snapshot = mem::take(&mut state.dirty).then(|| state.snapshot(self.images));
+                batch.snapshot = mem::take(&mut state.dirty).then(|| state.snapshot(&self.meta));
                 send_reply(reply, batch);
             }
         }
@@ -1319,6 +1357,14 @@ impl SessionSink {
                 return true;
             }
             Some(_) => {}
+        }
+        if let SessionUpdate::Notice(notice) = notification.update {
+            if let Some(notices) = &self.notices
+                && notices.try_send(map_notice(notice)).is_err()
+            {
+                tracing::debug!("dropping live ACP notice; receiver full or closed");
+            }
+            return true;
         }
         if report {
             state.dirty |= state.apply_report(notification.update.clone());
@@ -1449,13 +1495,16 @@ impl State {
         with_legacy_modes(self.options.clone(), self.modes.as_ref())
     }
 
-    fn snapshot(&self, images: bool) -> SessionSnapshot {
+    fn snapshot(&self, meta: &BoundMeta) -> SessionSnapshot {
         SessionSnapshot {
             session_id: self.session_id().to_owned(),
             options: self.options(),
             commands: self.commands.clone(),
             modes: self.modes.clone(),
-            images,
+            images: meta.attachments.images,
+            audio: meta.attachments.audio,
+            can_fork: meta.can_fork,
+            agent_info: meta.agent_info.clone(),
             usage: self.usage.clone(),
             title: self.title.clone(),
             opened: self.opened.clone().unwrap_or_default(),
@@ -1505,6 +1554,24 @@ impl State {
                 .collect()
         });
         self.options = options;
+    }
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP NoticeSeverity is non-exhaustive; unknown or custom severities map to Info"
+)]
+fn map_notice(notice: crate::schema::Notice) -> SessionNotice {
+    let severity = match notice.severity {
+        crate::schema::NoticeSeverity::Warning => NoticeSeverity::Warning,
+        crate::schema::NoticeSeverity::Error => NoticeSeverity::Error,
+        // `Info` and future/custom ACP severities map to `Info`.
+        _ => NoticeSeverity::Info,
+    };
+    SessionNotice {
+        severity,
+        title: notice.title,
+        description: notice.description,
     }
 }
 

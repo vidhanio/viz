@@ -957,6 +957,18 @@ impl Session {
                     },
                 });
             }
+            ThreadChange::Notice(notice) => {
+                watched.advance(delta.stream, delta.base, delta.seq)?;
+                state.thread = Some(watched);
+                self.emit(SessionEvent::Change {
+                    session: state.session,
+                    change: Change::Thread {
+                        request: watched.request.id,
+                        thread: watched.request.thread,
+                        change: ThreadChange::Notice(notice),
+                    },
+                });
+            }
         }
         Ok(())
     }

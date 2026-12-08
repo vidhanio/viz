@@ -139,6 +139,7 @@ impl Workspace {
             Binding {
                 harness,
                 checkout,
+                additional_directories,
                 session,
                 ..
             },
@@ -169,6 +170,10 @@ impl Workspace {
         let (_, config) = self.harness(Some(&harness))?;
         let mut setup = viz_acp::SessionSetup::new(&checkout.cwd);
         setup.system_prompt = Some(self.agent.system_prompt(thread));
+        setup.additional_directories = additional_directories
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
         let env = self.agent.env();
         let operation = session
             .session_id
@@ -572,7 +577,11 @@ async fn save_snapshot(
     );
     session.options = snapshot.options;
     session.commands = snapshot.commands;
-    session.images = snapshot.images;
+    session.attachments = viz_protocol::AttachmentCapabilities {
+        images: snapshot.images,
+        audio: snapshot.audio,
+    };
+    session.can_fork = snapshot.can_fork;
     session.usage = snapshot.usage.map(|usage| viz_protocol::ContextUsage {
         used: usage.used,
         size: usage.size,

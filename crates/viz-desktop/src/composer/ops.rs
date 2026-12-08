@@ -673,6 +673,21 @@ impl Desktop {
         }
     }
 
+    fn target_attachment_caps(
+        &self,
+        target: AttachmentTarget,
+    ) -> Option<viz_client::protocol::AttachmentCapabilities> {
+        match target {
+            AttachmentTarget::Thread(id) => self
+                .model
+                .cache
+                .open_thread(id)
+                .and_then(|open| open.state.as_ref())
+                .map(|state| state.attachments),
+            AttachmentTarget::Draft(_) => None,
+        }
+    }
+
     fn apply_attachments_loaded(
         &mut self,
         scope: u64,
@@ -688,12 +703,19 @@ impl Desktop {
         let mut errors = loaded.errors;
         let mut inserted_active = None;
         if !loaded.attachments.is_empty() {
+            let caps = self.target_attachment_caps(target);
             let (is_active, draft) = self.resolve_attachment_target_draft(target);
             let existing = &mut draft.attachments;
             let prior_len = existing.len();
             let mut size: usize = existing.iter().map(|file| file.bytes.len()).sum();
             for file in loaded.attachments {
-                if size + file.bytes.len() > viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES {
+                if let Some(reason) = caps.and_then(|caps| {
+                    viz_client::attachments::unsupported_media_reason(caps, &file.mime)
+                }) {
+                    errors.push(format!("{}: {reason}", file.name));
+                } else if size + file.bytes.len()
+                    > viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES
+                {
                     errors.push(format!(
                         "{}: attachments exceed the message limit",
                         file.name

@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use viz_protocol::{
-    Body, Compaction, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, Plan, Prompt,
-    RunEnd, Segment, StopReason, TaskOutcome, ThreadId, ToolCall, TranscriptEntry,
+    Body, Compaction, Entry, EntryData, EntryId, EntryPage, LiveDelta, LiveTurn, Plan, PlanContent,
+    Prompt, RunEnd, Segment, StopReason, TaskOutcome, ThreadId, ToolCall, TranscriptEntry,
 };
 
 use super::{
@@ -415,11 +415,7 @@ impl Transcript {
                     });
                 }
             }
-            Body::Plan(plan) => {
-                let item =
-                    TimelineItem::Plan(PlanRow::from_wire(entry.key.clone(), None, None, plan));
-                self.replace_or_push_live(existing_idx, entry, item);
-            }
+            Body::Plan(plan) => self.upsert_live_plan(existing_idx, entry, plan),
             Body::Compaction(compaction) => {
                 let item = TimelineItem::Compaction(CompactionRow::from_wire(
                     entry.key.clone(),
@@ -435,6 +431,23 @@ impl Transcript {
                 self.replace_or_push_live(existing_idx, entry, item);
             }
         }
+    }
+
+    fn upsert_live_plan(
+        &mut self,
+        existing_idx: Option<usize>,
+        entry: &TranscriptEntry,
+        plan: &Plan,
+    ) {
+        if matches!(plan.content, PlanContent::Removed) {
+            let Some(target) = plan.id.as_deref() else {
+                return;
+            };
+            self.retain_live(|_, item| !is_plan_with_id(item, target));
+            return;
+        }
+        let item = TimelineItem::Plan(PlanRow::from_wire(entry.key.clone(), None, None, plan));
+        self.replace_or_push_live(existing_idx, entry, item);
     }
 
     fn replace_or_push_live(
@@ -994,16 +1007,34 @@ impl Transcript {
     }
 
     fn fold_committed_plan(&mut self, id: EntryId, full: Option<u64>, plan: &Plan) -> bool {
+        if matches!(plan.content, PlanContent::Removed) {
+            return self.remove_committed_plan(plan.id.as_deref());
+        }
         let projected = PlanRow::from_wire(format!("e{id}"), Some(id), full, plan);
-        if let Some((prev_id, index)) = &self.plan
-            && *prev_id == plan.id
-            && let Some(TimelineItem::Plan(existing)) = self.items.get_mut(*index)
+        let existing_index = self
+            .plan
+            .as_ref()
+            .filter(|(prev_id, _)| *prev_id == plan.id)
+            .map(|(_, index)| *index)
+            .or_else(|| {
+                plan.id.as_deref().and_then(|target| {
+                    self.items.iter().rposition(|item| {
+                        matches!(
+                            item,
+                            TimelineItem::Plan(existing)
+                                if existing.id.as_deref() == Some(target)
+                        )
+                    })
+                })
+            });
+        if let Some(index) = existing_index
+            && let Some(TimelineItem::Plan(existing)) = self.items.get_mut(index)
         {
-            let index = *index;
             existing.entry_id = Some(id);
             existing.full = full;
             existing.data.at = projected.at.or(existing.at);
             existing.data.content = projected.data.content;
+            self.plan = Some((plan.id.clone(), index));
             self.entry_indices.insert(id, index);
             self.touch_item(index);
             true
@@ -1013,6 +1044,47 @@ impl Transcript {
             self.entry_indices.insert(id, index);
             false
         }
+    }
+
+    fn remove_committed_plan(&mut self, plan_id: Option<&str>) -> bool {
+        let Some(target) = plan_id else {
+            return false;
+        };
+        let Some(index) = self.items.iter().rposition(|item| {
+            matches!(
+                item,
+                TimelineItem::Plan(existing) if existing.id.as_deref() == Some(target)
+            )
+        }) else {
+            return false;
+        };
+        self.items.remove(index);
+        self.item_revs.remove(index);
+        if self.run_start > index {
+            self.run_start -= 1;
+        }
+        if self.acp_start > index {
+            self.acp_start -= 1;
+        }
+        if self.leading_item_count > index {
+            self.leading_item_count -= 1;
+        }
+        self.entry_indices.retain(|_, idx| {
+            if *idx == index {
+                false
+            } else {
+                if *idx > index {
+                    *idx -= 1;
+                }
+                true
+            }
+        });
+        match &mut self.plan {
+            Some((_, plan_idx)) if *plan_idx == index => self.plan = None,
+            Some((_, plan_idx)) if *plan_idx > index => *plan_idx -= 1,
+            _ => {}
+        }
+        true
     }
 
     fn fold_committed_compaction(
@@ -1299,6 +1371,9 @@ fn hydrate_transcript_item(item: &mut TimelineItem, id: EntryId, entry: &Transcr
     match &entry.body {
         Body::Tool(record) => hydrate_tool(item, id, record),
         Body::Plan(plan) => {
+            if matches!(plan.content, PlanContent::Removed) {
+                return false;
+            }
             let TimelineItem::Plan(existing) = item else {
                 return false;
             };
@@ -1482,6 +1557,10 @@ fn max_opt(first: Option<i64>, second: Option<i64>) -> Option<i64> {
         (Some(first), Some(second)) => Some(first.max(second)),
         (first, second) => first.or(second),
     }
+}
+
+fn is_plan_with_id(item: &TimelineItem, target: &str) -> bool {
+    matches!(item, TimelineItem::Plan(existing) if existing.id.as_deref() == Some(target))
 }
 
 fn text_index(key: &str) -> Option<usize> {
@@ -2085,5 +2164,59 @@ mod tests {
         };
         assert_eq!(tool_row.output, "full output");
         assert_eq!(tool_row.full, None);
+    }
+
+    #[test]
+    fn plan_removed_clears_matching_plan_and_preserves_other_indices() {
+        let make_plan = |n: u128, plan_id: &str, content: PlanContent| {
+            entry(
+                n,
+                EntryData::Transcript(TranscriptEntry {
+                    key: format!("t:{n}"),
+                    order: u64::try_from(n).expect("small test id"),
+                    body: Body::Plan(Plan {
+                        id: Some(plan_id.into()),
+                        at: None,
+                        content,
+                    }),
+                }),
+            )
+        };
+        let mut transcript = Transcript::default();
+        let plan_a = make_plan(
+            1,
+            "plan-a",
+            PlanContent::Items {
+                entries: vec![PlanEntry {
+                    content: "first".into(),
+                    priority: PlanPriority::High,
+                    status: PlanStatus::InProgress,
+                }],
+            },
+        );
+        let tool_entry = entry(
+            2,
+            EntryData::Transcript(tool("t:1", 1, "c1", ToolCallStatus::InProgress, None)),
+        );
+        let remove_unknown = make_plan(3, "missing", PlanContent::Removed);
+        let remove_a = make_plan(4, "plan-a", PlanContent::Removed);
+        let update_tool = entry(
+            5,
+            EntryData::ToolUpdate {
+                entry: id(2),
+                record: Box::new(tool_call("c1", ToolCallStatus::Completed, Some("ok"))),
+            },
+        );
+
+        transcript.append([&plan_a, &tool_entry, &remove_unknown]);
+        assert_eq!(transcript.items.len(), 2);
+
+        transcript.append([&remove_a, &update_tool]);
+        assert_eq!(transcript.items.len(), 1);
+        let TimelineItem::Tool(tool_row) = &transcript.items[0] else {
+            panic!("expected remaining tool after plan removal");
+        };
+        assert_eq!(tool_row.status, ToolBadge::Done);
+        assert_eq!(tool_row.output, "ok");
     }
 }

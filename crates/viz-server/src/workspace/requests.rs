@@ -40,6 +40,8 @@ struct RequestRow {
     answered_by_thread: Option<Vec<u8>>,
     answer_kind: Option<String>,
     withdrawal_reason: Option<String>,
+    body_url: Option<String>,
+    body_elicitation_id: Option<String>,
 }
 
 impl RequestRow {
@@ -49,6 +51,15 @@ impl RequestRow {
             "question" => RequestBody::Question {
                 message: self.body_message,
                 fields: fields(db, id).await?,
+            },
+            "url" => RequestBody::Url {
+                message: self.body_message,
+                url: self
+                    .body_url
+                    .ok_or_else(|| Error::corrupt("a url request lacks its url"))?,
+                elicitation_id: self
+                    .body_elicitation_id
+                    .ok_or_else(|| Error::corrupt("a url request lacks its elicitation_id"))?,
             },
             other => return Err(Error::corrupt(format_args!("unknown request body {other}"))),
         };
@@ -383,7 +394,8 @@ pub(in crate::workspace) async fn read_request(
     let row = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
-                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason, body_url,
+                body_elicitation_id
          FROM run_requests WHERE id = ?1 AND thread = ?2",
         id_key,
         thread_key,
@@ -462,7 +474,8 @@ pub(in crate::workspace) async fn pending_requests(
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
-                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason, body_url,
+                body_elicitation_id
          FROM run_requests
          WHERE thread = ?1 AND state_kind = 'pending' ORDER BY id",
         thread_key,
@@ -489,7 +502,8 @@ pub(in crate::workspace) async fn pending_requests_after(
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
-                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason, body_url,
+                body_elicitation_id
          FROM run_requests
          WHERE thread = ?1 AND state_kind = 'pending' AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3",
@@ -571,24 +585,48 @@ pub(in crate::workspace) async fn insert_request(
         body: RequestBodyView::Inline(body),
         state: RequestState::Pending,
     };
-    let RequestBody::Question { message, fields } = inline_body(&request)?;
+    let (body_kind, message, url, elicitation_id, fields) = match inline_body(&request)? {
+        RequestBody::Question { message, fields } => (
+            "question",
+            message.as_str(),
+            None,
+            None,
+            Some(fields.as_slice()),
+        ),
+        RequestBody::Url {
+            message,
+            url,
+            elicitation_id,
+        } => (
+            "url",
+            message.as_str(),
+            Some(url.as_str()),
+            Some(elicitation_id.as_str()),
+            None,
+        ),
+    };
     let request_key = request.id.stored();
     let thread_key = thread.stored();
     let run_key = run.stored();
     let request_created_at = request.created_at;
     sqlx::query!(
         "INSERT INTO run_requests (id, thread, run, created_at, body_kind, body_message,
-            state_kind)
-         VALUES (?1, ?2, ?3, ?4, 'question', ?5, 'pending')",
+            state_kind, body_url, body_elicitation_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
         request_key,
         thread_key,
         run_key,
         request_created_at,
+        body_kind,
         message,
+        url,
+        elicitation_id,
     )
     .execute(&mut *db)
     .await?;
-    save_fields(db, request.id, fields).await?;
+    if let Some(fields) = fields {
+        save_fields(db, request.id, fields).await?;
+    }
     Ok(request)
 }
 
@@ -603,7 +641,8 @@ pub(in crate::workspace) async fn withdraw_pending(
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
-                answered_by, answered_by_thread, answer_kind, withdrawal_reason
+                answered_by, answered_by_thread, answer_kind, withdrawal_reason, body_url,
+                body_elicitation_id
          FROM run_requests
          WHERE state_kind = 'pending' AND (?1 IS NULL OR run = ?1)",
         run_key,
@@ -683,7 +722,14 @@ pub(crate) fn decide(
         return Err(Rejection::NotAllowed);
     }
     match (body, &answer) {
-        (RequestBody::Question { .. }, RequestAnswer::Decline) => {}
+        (RequestBody::Question { .. } | RequestBody::Url { .. }, RequestAnswer::Decline) => {}
+        (RequestBody::Url { .. }, RequestAnswer::Accept { fields }) => {
+            if !fields.is_empty() {
+                return Err(Rejection::InvalidAnswer(
+                    "a url confirmation accepts no fields",
+                ));
+            }
+        }
         (RequestBody::Question { fields: form, .. }, RequestAnswer::Accept { fields }) => {
             for (name, value) in fields {
                 let field = form

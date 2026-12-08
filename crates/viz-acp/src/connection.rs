@@ -561,6 +561,10 @@ impl Actor {
                         ));
                     }
                 }
+                Ok(AgentNotification::CompleteElicitationNotification(complete)) => {
+                    self.incoming
+                        .complete_elicitation(complete.elicitation_id.0.as_ref());
+                }
                 Ok(_) => {}
                 Err(error) => tracing::warn!(
                     error = &error as &dyn std::error::Error,

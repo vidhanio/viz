@@ -22,6 +22,8 @@ pub struct BlobRef {
 pub struct AttachmentCapabilities {
     /// The runner accepts image prompts. Files can always be sent as paths.
     pub images: bool,
+    /// The runner accepts audio prompts.
+    pub audio: bool,
 }
 
 /// Search across transcripts.

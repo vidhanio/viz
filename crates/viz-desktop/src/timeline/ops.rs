@@ -1281,14 +1281,17 @@ fn entry_preview_text(entry: &EntryData) -> Option<String> {
         EntryData::Transcript(entry) => match &entry.body {
             viz_client::protocol::Body::Tool(tool) => tool,
             viz_client::protocol::Body::Plan(plan) => {
-                return Some(match &plan.content {
-                    viz_client::protocol::PlanContent::Markdown { text, .. } => text.clone(),
-                    viz_client::protocol::PlanContent::Items { entries } => entries
-                        .iter()
-                        .map(|entry| entry.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                });
+                return match &plan.content {
+                    viz_client::protocol::PlanContent::Markdown { text, .. } => Some(text.clone()),
+                    viz_client::protocol::PlanContent::Items { entries } => Some(
+                        entries
+                            .iter()
+                            .map(|entry| entry.content.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    viz_client::protocol::PlanContent::Removed => None,
+                };
             }
             viz_client::protocol::Body::Compaction(notice) => return Some(notice.summary.clone()),
             viz_client::protocol::Body::Text(_)

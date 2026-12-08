@@ -127,7 +127,7 @@ pub fn set_option(app: &mut App, id: String, category: Option<&str>, value: Opti
             app.draft.inherited.placement.thinking = None;
         }
         OptionRole::Thinking => app.draft.inherited.placement.thinking = None,
-        OptionRole::Mode | OptionRole::Other => {
+        OptionRole::Mode | OptionRole::Speed | OptionRole::Other => {
             app.draft.inherited.options.remove(&id);
         }
     }
@@ -342,7 +342,7 @@ pub fn open_thinking(app: &mut App) {
 pub fn open_settings(app: &mut App) {
     let items: Vec<Item<Choice>> = options(app)
         .into_iter()
-        .filter(|option| option.role() == OptionRole::Other)
+        .filter(|option| matches!(option.role(), OptionRole::Speed | OptionRole::Other))
         .map(|option| Item {
             detail: [Some(value_name(&option)), option.description.clone()]
                 .into_iter()

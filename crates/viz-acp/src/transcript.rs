@@ -201,6 +201,16 @@ impl Transcript {
             SessionUpdate::PlanUpdate(update) => {
                 self.plan_update(update, observed_at, output);
             }
+            SessionUpdate::PlanRemoved(removed) => {
+                self.plan(
+                    Plan {
+                        id: Some(removed.plan_id.0.to_string()),
+                        at: Some(observed_at),
+                        content: PlanContent::Removed,
+                    },
+                    output,
+                );
+            }
             SessionUpdate::UsageUpdate(usage) => {
                 self.latest_usage = Some(usage.used);
             }

@@ -503,8 +503,8 @@ impl Delegations {
             prompt: Some(prompt),
             request_id: Some(key),
             placement: input.placement,
-            options: std::collections::BTreeMap::new(),
             parent: Some(task.parent),
+            ..LaunchThread::default()
         };
         if local {
             if !prepare().await? {

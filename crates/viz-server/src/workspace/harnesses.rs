@@ -18,7 +18,7 @@ use std::{
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::sync::{mpsc, oneshot, watch};
 use viz_acp::{Catalog, SessionSnapshot};
-use viz_protocol::{HarnessIcon, SlashCommand};
+use viz_protocol::{AgentInfo, HarnessIcon, SlashCommand};
 
 use super::Workspace;
 use crate::{acp, config::HarnessConfig, error::Error, wire::Harness};
@@ -33,6 +33,7 @@ const RETRY_AFTER: i64 = 5 * 60 * 1000;
 struct Reported {
     catalog: Option<Catalog>,
     commands: Vec<SlashCommand>,
+    agent_info: Option<AgentInfo>,
     checked_at: Option<i64>,
     failed_at: Option<i64>,
     /// Bumped whenever live learning changes what this report offers. A probe
@@ -51,6 +52,7 @@ impl Reported {
     fn learn(&mut self, snapshot: &SessionSnapshot) -> bool {
         let previous_catalog = self.catalog.clone();
         let previous_commands = self.commands.clone();
+        let previous_agent_info = self.agent_info.clone();
         if let Some(merged) =
             Catalog::merge(self.catalog.as_ref(), &snapshot.options, &snapshot.opened)
         {
@@ -59,7 +61,12 @@ impl Reported {
         if !snapshot.commands.is_empty() {
             self.commands.clone_from(&snapshot.commands);
         }
-        self.catalog != previous_catalog || self.commands != previous_commands
+        if let Some(info) = &snapshot.agent_info {
+            self.agent_info = Some(info.clone());
+        }
+        self.catalog != previous_catalog
+            || self.commands != previous_commands
+            || self.agent_info != previous_agent_info
     }
 
     /// Applies a completed refresh only when no live session reported anything
@@ -67,8 +74,18 @@ impl Reported {
     fn refreshed(&mut self, catalog: Catalog, revision: u64, at: i64) -> bool {
         self.checked_at = Some(at);
         self.failed_at = None;
-        if self.revision != revision || self.catalog.as_ref() == Some(&catalog) {
+        if self.revision != revision {
             return false;
+        }
+        let info_changed = catalog
+            .agent_info()
+            .is_some_and(|info| self.agent_info.as_ref() != Some(info));
+        let catalog_changed = self.catalog.as_ref() != Some(&catalog);
+        if !catalog_changed && !info_changed {
+            return false;
+        }
+        if let Some(info) = catalog.agent_info() {
+            self.agent_info = Some(info.clone());
         }
         self.catalog = Some(catalog);
         self.revision += 1;
@@ -90,6 +107,7 @@ impl Reported {
                 .as_ref()
                 .map_or_else(Vec::new, |catalog| catalog.options(config, None)),
             commands: self.commands.clone(),
+            agent_info: self.agent_info.clone(),
         }
     }
 }
@@ -259,11 +277,21 @@ impl CatalogsOwner {
         let reported = self.reports.entry(harness.to_owned()).or_default();
         let changed = if reported.revision == revision
             && let Some(catalog) = catalog
-            && reported.catalog.as_ref() != Some(&catalog)
         {
-            reported.catalog = Some(catalog);
-            reported.revision += 1;
-            true
+            let info_changed = catalog
+                .agent_info()
+                .is_some_and(|info| reported.agent_info.as_ref() != Some(info));
+            let catalog_changed = reported.catalog.as_ref() != Some(&catalog);
+            if catalog_changed || info_changed {
+                if let Some(info) = catalog.agent_info() {
+                    reported.agent_info = Some(info.clone());
+                }
+                reported.catalog = Some(catalog);
+                reported.revision += 1;
+                true
+            } else {
+                false
+            }
         } else {
             false
         };

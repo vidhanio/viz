@@ -2936,7 +2936,9 @@ async fn an_oversized_pending_form_is_reachable_and_answerable() -> Result<()> {
             serde_json::to_vec(&body)?.len() > limits::MAX_MESSAGE_BYTES,
             "the fixture form fits a control frame and does not test the boundary"
         );
-        let RequestBody::Question { fields, .. } = &body;
+        let RequestBody::Question { fields, .. } = &body else {
+            bail!("expected a form question");
+        };
         ensure!(
             fields
                 .iter()
@@ -5402,4 +5404,672 @@ async fn oversized_tool_is_bounded_in_live_updates_and_history() -> Result<()> {
     .await
     .context("oversized tool test timed out")??;
     stop(&mut server).await
+}
+
+#[tokio::test]
+async fn plan_removed_clears_plan_in_transcript() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("plan-remove")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        ensure!(
+            wait_answer(&client, launched.thread, run).await? == "echo: plan-remove",
+            "plan-remove turn did not settle"
+        );
+        let entries = all_entries(&client, launched.thread).await?;
+        let transcript = viz_transcript::Transcript::from_entries(&entries, None);
+        let plans: Vec<_> = transcript
+            .items
+            .iter()
+            .filter_map(|item| {
+                if let viz_transcript::TimelineItem::Plan(plan) = item {
+                    Some(plan)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ensure!(
+            plans.len() == 1 && plans[0].id.as_deref() == Some("plan-2"),
+            "expected plan-1 to be removed and plan-2 to remain, got {plans:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("plan_removed test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn additional_directories_persisted_and_passed_to_harness() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let relative_err = client
+            .request(&LaunchThread {
+                additional_directories: vec!["relative/dir".into()],
+                ..LaunchThread::default()
+            })
+            .await;
+        ensure!(
+            relative_err.is_err(),
+            "relative additional_directories should be rejected"
+        );
+
+        let dir_a = daemon.root.path().join("extra-a");
+        let dir_b = daemon.root.path().join("extra-b");
+        fs::create_dir(&dir_a)?;
+        fs::create_dir(&dir_b)?;
+        let expected = vec![
+            dir_a.to_str().context("utf8 dir_a")?.to_owned(),
+            dir_b.to_str().context("utf8 dir_b")?.to_owned(),
+        ];
+
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("inspect-prompt")),
+                additional_directories: expected.clone(),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        let answer = wait_answer(&client, launched.thread, run).await?;
+        let payload: serde_json::Value =
+            serde_json::from_str(answer.strip_prefix("echo: ").context("echo prefix")?)?;
+        let seen: Vec<String> = serde_json::from_value(payload["additionalDirectories"].clone())?;
+        ensure!(
+            seen == expected,
+            "harness received {seen:?}, expected {expected:?}"
+        );
+
+        let state = client
+            .request(&ReadThreadState {
+                thread: launched.thread,
+            })
+            .await?
+            .state;
+        ensure!(
+            state.additional_directories == expected,
+            "state additional_directories was {:?}",
+            state.additional_directories
+        );
+
+        // Also verify `viz thread new --add-dir` via the CLI.
+        let cli_out = daemon
+            .cli(&[
+                "thread",
+                "new",
+                "--add-dir",
+                &expected[0],
+                "--add-dir",
+                &expected[1],
+                "--json",
+            ])
+            .await?;
+        let created: serde_json::Value = serde_json::from_str(&cli_out)?;
+        let cli_thread: ThreadId = serde_json::from_value(created["thread"].clone())?;
+        let cli_state = client
+            .request(&ReadThreadState { thread: cli_thread })
+            .await?
+            .state;
+        ensure!(cli_state.additional_directories == expected);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("additional_directories test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn audio_capability_speed_option_and_agent_info_exposed() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("hello")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        wait_answer(&client, launched.thread, run).await?;
+
+        let state = client
+            .request(&ReadThreadState {
+                thread: launched.thread,
+            })
+            .await?
+            .state;
+        ensure!(
+            state.attachments.images && state.attachments.audio,
+            "expected images and audio capabilities, got {:?}",
+            state.attachments
+        );
+        ensure!(state.can_fork, "expected can_fork to be true");
+        let speed_option = state
+            .options
+            .iter()
+            .find(|option| option.role() == OptionRole::Speed)
+            .context("missing Speed config option")?;
+        ensure!(
+            speed_option.id == "speed"
+                && speed_option.value == OptionValue::Select("standard".into()),
+            "unexpected speed option: {speed_option:?}"
+        );
+
+        client
+            .request(&ConfigureThread {
+                thread: launched.thread,
+                changes: vec![OptionChange {
+                    option: "speed".into(),
+                    value: OptionValue::Select("fast".into()),
+                }],
+            })
+            .await?;
+        let updated = client
+            .request(&ReadThreadState {
+                thread: launched.thread,
+            })
+            .await?
+            .state;
+        ensure!(
+            updated
+                .options
+                .iter()
+                .find(|option| option.role() == OptionRole::Speed)
+                .is_some_and(|option| option.value == OptionValue::Select("fast".into())),
+            "speed option did not update to fast"
+        );
+
+        let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
+        let echo = harnesses
+            .iter()
+            .find(|harness| harness.id == "echo")
+            .context("missing echo harness")?;
+        let info = echo
+            .agent_info
+            .as_ref()
+            .context("expected agent_info on harness")?;
+        ensure!(
+            info.name == "viz-echo"
+                && info.version == "1"
+                && info.title.as_deref() == Some("Viz Echo"),
+            "unexpected agent_info: {info:?}"
+        );
+
+        let cli_text = daemon.cli(&["harness", "list"]).await?;
+        ensure!(
+            cli_text.contains("[Viz Echo 1]"),
+            "viz harness list did not display agent_info: {cli_text}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("audio/speed/agent_info test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn session_notice_broadcast_live_and_never_persisted_to_entries() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let release = daemon.root.path().join("notice-release");
+        let writer = connect(&mut server, &daemon.endpoint()).await?;
+        let launched = writer
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new(format!("notice-hold {}", release.display()))),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+
+        let mut viewer = connect(&mut server, &daemon.endpoint()).await?;
+        let _ = viewer.watch_thread(thread).await?;
+
+        let started = PathBuf::from(format!("{}.started", release.display()));
+        wait_file(&started).await?;
+        fs::write(&release, "")?;
+
+        let notice = loop {
+            let change = time::timeout(Duration::from_secs(10), viewer.recv())
+                .await
+                .context("timed out waiting for live notice")?
+                .context("viewer closed before live notice")?;
+            if let Change::Thread {
+                change: ThreadChange::Notice(notice),
+                ..
+            } = change
+            {
+                break notice;
+            }
+        };
+        ensure!(
+            notice.severity == viz_client::protocol::NoticeSeverity::Warning
+                && notice.title == "Rate headroom low"
+                && notice.description.as_deref() == Some("Switching to slower tier soon"),
+            "unexpected live notice: {notice:?}"
+        );
+
+        let run = launched.run.context("expected run")?;
+        wait_answer(&writer, thread, run).await?;
+        let entries = all_entries(&writer, thread).await?;
+        let raw_entries = serde_json::to_string(&entries)?;
+        ensure!(
+            !raw_entries.contains("Rate headroom low"),
+            "notice must never be persisted to entries"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("session notice test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn url_elicitation_accept_decline_and_complete_withdrawal() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+
+        // 1. Accept URL elicitation.
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("url-elicit")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+        let request = wait_pending_request(&client, thread).await?;
+        let RequestBodyView::Inline(RequestBody::Url {
+            message,
+            url,
+            elicitation_id,
+        }) = &request.body
+        else {
+            bail!("expected inline RequestBody::Url, got {:?}", request.body);
+        };
+        ensure!(
+            message == "Complete sign-in in your browser"
+                && url == "https://example.com/auth"
+                && elicitation_id == "elic-url-1"
+        );
+        client
+            .request(&AnswerRequest {
+                thread,
+                request: request.id,
+                answer: RequestAnswer::Accept {
+                    fields: BTreeMap::new(),
+                },
+                on_behalf_of: None,
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        ensure!(
+            wait_answer(&client, thread, run).await? == "echo: url-elicit accept",
+            "URL elicitation accept did not reach harness"
+        );
+
+        // 2. Decline URL elicitation.
+        let sent = client
+            .request(&SendInput {
+                thread,
+                prompt: Some(Prompt::new("url-elicit")),
+                request_id: None,
+            })
+            .await?;
+        let request = wait_pending_request(&client, thread).await?;
+        client
+            .request(&AnswerRequest {
+                thread,
+                request: request.id,
+                answer: RequestAnswer::Decline,
+                on_behalf_of: None,
+            })
+            .await?;
+        ensure!(
+            wait_answer(&client, thread, sent.run).await? == "echo: url-elicit decline",
+            "URL elicitation decline did not reach harness"
+        );
+
+        // 3. Out-of-band `elicitation/complete` withdraws pending URL
+        //    elicitation.
+        let release = daemon.root.path().join("url-complete-release");
+        let sent = client
+            .request(&SendInput {
+                thread,
+                prompt: Some(Prompt::new(format!(
+                    "url-elicit-complete {}",
+                    release.display()
+                ))),
+                request_id: None,
+            })
+            .await?;
+        let _pending = wait_pending_request(&client, thread).await?;
+        let started = PathBuf::from(format!("{}.started", release.display()));
+        wait_file(&started).await?;
+        fs::write(&release, "")?;
+        ensure!(
+            wait_answer(&client, thread, sent.run).await? == "echo: url-complete cancel",
+            "elicitation/complete did not cancel the pending URL elicitation"
+        );
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        ensure!(
+            state.requests.is_empty(),
+            "completed URL elicitation was not withdrawn from pending requests"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("url elicitation test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn embedded_context_embeds_small_files_and_attachments_and_falls_back_when_oversized()
+-> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let project = daemon.root.path().join("embed-proj");
+        fs::create_dir(&project)?;
+        fs::write(project.join("small.txt"), "hello embedded world")?;
+        fs::write(project.join("large.txt"), "L".repeat(300 * 1024))?;
+        let project_path = project.to_str().context("utf8 project")?.to_owned();
+        client
+            .request(&CreateProject {
+                path: project_path.clone(),
+                name: Some("embed-proj".into()),
+            })
+            .await?;
+
+        let small_txt_blob = client
+            .request(&viz_client::protocol::PutBlob {
+                name: "note.txt".into(),
+                mime: "text/plain".into(),
+                data: WireBytes(b"attached text".to_vec()),
+            })
+            .await?;
+        let small_bin_blob = client
+            .request(&viz_client::protocol::PutBlob {
+                name: "data.bin".into(),
+                mime: "application/octet-stream".into(),
+                data: WireBytes(vec![0, 1, 2, 255]),
+            })
+            .await?;
+        let large_txt_blob = client
+            .request(&viz_client::protocol::PutBlob {
+                name: "huge.txt".into(),
+                mime: "text/plain".into(),
+                data: WireBytes(vec![b'x'; 300 * 1024]),
+            })
+            .await?;
+        let audio_blob = client
+            .request(&viz_client::protocol::PutBlob {
+                name: "clip.wav".into(),
+                mime: "audio/wav".into(),
+                data: WireBytes(b"RIFF\x00\x00\x00\x00WAVE".to_vec()),
+            })
+            .await?;
+
+        let mut prompt = Prompt::new("inspect-prompt ");
+        prompt.append_reference(
+            "small.txt",
+            PromptRef::File {
+                path: "small.txt".into(),
+                directory: false,
+            },
+        );
+        prompt.append_reference(
+            "large.txt",
+            PromptRef::File {
+                path: "large.txt".into(),
+                directory: false,
+            },
+        );
+        prompt.append_reference(
+            "note.txt",
+            PromptRef::Attachment {
+                id: small_txt_blob.reference.blob.as_str().to_owned(),
+                name: "note.txt".into(),
+                mime: "text/plain".into(),
+            },
+        );
+        prompt.append_reference(
+            "data.bin",
+            PromptRef::Attachment {
+                id: small_bin_blob.reference.blob.as_str().to_owned(),
+                name: "data.bin".into(),
+                mime: "application/octet-stream".into(),
+            },
+        );
+        prompt.append_reference(
+            "huge.txt",
+            PromptRef::Attachment {
+                id: large_txt_blob.reference.blob.as_str().to_owned(),
+                name: "huge.txt".into(),
+                mime: "text/plain".into(),
+            },
+        );
+        prompt.append_reference(
+            "clip.wav",
+            PromptRef::Attachment {
+                id: audio_blob.reference.blob.as_str().to_owned(),
+                name: "clip.wav".into(),
+                mime: "audio/wav".into(),
+            },
+        );
+
+        let launched = client
+            .request(&LaunchThread {
+                placement: Placement {
+                    project: Some(project_path),
+                    ..Placement::default()
+                },
+                prompt: Some(prompt),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        let answer = wait_answer(&client, launched.thread, run).await?;
+        let payload: serde_json::Value =
+            serde_json::from_str(answer.strip_prefix("echo: ").context("echo prefix")?)?;
+        let blocks = payload["blocks"]
+            .as_array()
+            .context("expected blocks array")?;
+
+        ensure!(
+            blocks.iter().any(|block| block["type"] == "resource"
+                && block["text"] == "hello embedded world"),
+            "small.txt was not embedded as text resource: {blocks:?}"
+        );
+        ensure!(
+            blocks
+                .iter()
+                .any(|block| block["type"] == "resource_link" && block["name"] == "large.txt"),
+            "large.txt did not fall back to resource_link: {blocks:?}"
+        );
+        ensure!(
+            blocks
+                .iter()
+                .any(|block| block["type"] == "resource" && block["text"] == "attached text"),
+            "note.txt attachment was not embedded as text resource: {blocks:?}"
+        );
+        ensure!(
+            blocks.iter().any(|block| block["type"] == "resource"
+                && block["hasBlob"] == true
+                && block["mimeType"] == "application/octet-stream"),
+            "data.bin attachment was not embedded as blob resource: {blocks:?}"
+        );
+        ensure!(
+            blocks
+                .iter()
+                .any(|block| block["type"] == "resource_link" && block["name"] == "huge.txt"),
+            "huge.txt attachment did not fall back to resource_link: {blocks:?}"
+        );
+        ensure!(
+            blocks.iter().any(|block| block["type"] == "audio"
+                && block["mimeType"] == "audio/wav"
+                && block["hasData"] == true),
+            "clip.wav was not sent as inline audio content block: {blocks:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("embedded_context test timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn thread_fork_native_session_fork_and_handoff_fallback() -> Result<()> {
+    // Part A: Native `session/fork` when advertised.
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let extra = daemon.root.path().join("fork-extra");
+        fs::create_dir(&extra)?;
+        let extra_str = extra.to_str().context("utf8 extra")?.to_owned();
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("remember alpha")),
+                additional_directories: vec![extra_str.clone()],
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        ensure!(wait_answer(&client, launched.thread, run).await? == "echo: remember alpha");
+
+        // Fork via `viz thread fork` CLI to verify both CLI and RPC end-to-end.
+        let cli_out = daemon
+            .cli(&[
+                "thread",
+                "fork",
+                &launched.thread.to_string(),
+                "--title",
+                "Forked branch",
+                "--json",
+            ])
+            .await?;
+        let forked_json: serde_json::Value = serde_json::from_str(&cli_out)?;
+        let forked_thread: ThreadId = serde_json::from_value(forked_json["thread"].clone())?;
+        ensure!(forked_thread != launched.thread);
+
+        let forked_entries = all_entries(&client, forked_thread).await?;
+        ensure!(
+            serde_json::to_string(&forked_entries)?.contains("remember alpha"),
+            "forked thread did not clone source transcript history"
+        );
+        let forked_state = client
+            .request(&ReadThreadState {
+                thread: forked_thread,
+            })
+            .await?
+            .state;
+        ensure!(forked_state.additional_directories == vec![extra_str]);
+
+        let sent = client
+            .request(&SendInput {
+                thread: forked_thread,
+                prompt: Some(Prompt::new("session-id")),
+                request_id: None,
+            })
+            .await?;
+        let answer = wait_answer(&client, forked_thread, sent.run).await?;
+        ensure!(
+            answer.starts_with("echo: session=fork-"),
+            "expected forked thread to restore native forked session, got {answer:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("native session/fork test timed out")??;
+    stop(&mut server).await?;
+
+    // Part B: Handoff fallback when `session/fork` is not supported.
+    let no_fork = Daemon::configured("no-fork", "", "env.ECHO_ACP_NO_FORK = \"1\"\n")?;
+    let mut server = no_fork.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &no_fork.endpoint()).await?;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("remember beta")),
+                ..LaunchThread::default()
+            })
+            .await?;
+        let run = launched.run.context("expected run")?;
+        ensure!(wait_answer(&client, launched.thread, run).await? == "echo: remember beta");
+        let state = client
+            .request(&ReadThreadState {
+                thread: launched.thread,
+            })
+            .await?
+            .state;
+        ensure!(!state.can_fork, "can_fork should be false when disabled");
+
+        let forked = client
+            .request(&viz_client::protocol::ForkThread {
+                thread: launched.thread,
+                title: Some("Fallback fork".into()),
+            })
+            .await?;
+        let sent = client
+            .request(&SendInput {
+                thread: forked.thread,
+                prompt: Some(Prompt::new("after fork")),
+                request_id: None,
+            })
+            .await?;
+        let answer = wait_answer(&client, forked.thread, sent.run).await?;
+        ensure!(
+            answer.contains("remember beta") && answer.contains("after fork"),
+            "expected handoff context on fallback fork, got {answer:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("fallback fork test timed out")??;
+    stop(&mut server).await
+}
+
+async fn wait_file(path: &Path) -> Result<()> {
+    let deadline = time::Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        ensure!(
+            time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+async fn wait_pending_request(
+    client: &TestClient,
+    thread: ThreadId,
+) -> Result<viz_client::protocol::RunRequest> {
+    let deadline = time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        if let Some(request) = state.requests.into_iter().next() {
+            return Ok(request);
+        }
+        ensure!(
+            time::Instant::now() < deadline,
+            "timed out waiting for a pending request on {thread}"
+        );
+        time::sleep(Duration::from_millis(20)).await;
+    }
 }

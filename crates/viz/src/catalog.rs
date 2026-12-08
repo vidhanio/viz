@@ -88,7 +88,12 @@ impl WriteText for Harness {
     /// The harness, then each option with choices.
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let default = if self.default { "  (default)" } else { "" };
-        writeln!(out, "{:<16} {}{default}", self.id, self.name)?;
+        write!(out, "{:<16} {}", self.id, self.name)?;
+        if let Some(info) = &self.agent_info {
+            let label = info.title.as_deref().unwrap_or(&info.name);
+            write!(out, "  [{label} {}]", info.version)?;
+        }
+        writeln!(out, "{default}")?;
         for option in &self.options {
             let choices: Vec<_> = option
                 .choices

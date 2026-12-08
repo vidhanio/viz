@@ -16,8 +16,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
-    CancelDelivery, ConfigOption, DeliveryCancelled, HarnessRequestId, LaunchThread, Launched,
-    Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBody, RequestBodyView,
+    CancelDelivery, ConfigOption, DeliveryCancelled, ForkThread, HarnessRequestId, LaunchThread,
+    Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBodyView,
     RunId, RunRequest, RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped,
     ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
     ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
@@ -33,10 +33,10 @@ use super::{
     runs::{self, NewRun, Origin},
     session_store::{self, SessionColumns},
     supervisor::{ThreadMsg, supervisor_closed},
-    transcript::{serialized_len, truncate_owned},
+    transcript::{self, serialized_len, truncate_owned},
 };
 use crate::{
-    acp::{Desired, Housekeeping, Selection},
+    acp::{self, Desired, Housekeeping, Selection},
     error::Error,
     rpc::CallCtx,
     wire::{AttachmentCapabilities, Command, SetupFailure, Usage},
@@ -48,6 +48,143 @@ fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selectio
 }
 
 impl Workspace {
+    /// Forks an existing thread into a new thread with a copy of its
+    /// conversation history. Attempts native ACP `session/fork` when advertised
+    /// and the source thread holds a saved session ID, falling back cleanly to
+    /// a fresh session with handoff context when unsupported.
+    pub(crate) async fn fork_thread(self: &Arc<Self>, args: ForkThread) -> Result<Launched, Error> {
+        validate_title(args.title.as_deref())?;
+        let source_id = args.thread;
+        let (source, has_history) = self
+            .db
+            .read(async move |db| {
+                let source = StoredThread::require(db, source_id).await?;
+                let has_history = runs::has_history(db, source_id).await?;
+                Ok((source, has_history))
+            })
+            .await?;
+        let new_thread = ThreadId::new();
+        let session = self
+            .prepare_forked_session(&source, new_thread, has_history)
+            .await?;
+        self.commit_forked_thread(source, new_thread, args.title, session)
+            .await
+    }
+
+    async fn prepare_forked_session(
+        &self,
+        source: &StoredThread,
+        new_thread: ThreadId,
+        has_history: bool,
+    ) -> Result<SavedSession, Error> {
+        let forked = if source.session.can_fork
+            && let Some(source_session_id) = source.session.session_id.as_deref()
+        {
+            let (_, config) = self.harness(Some(&source.harness))?;
+            let mut setup = viz_acp::SessionSetup::new(&source.cwd);
+            setup.system_prompt = Some(self.agent.system_prompt(new_thread));
+            setup.additional_directories = source
+                .additional_directories
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            let env = self.agent.env();
+            acp::fork_session(
+                &self.harness_processes,
+                config,
+                source_session_id,
+                setup,
+                &env,
+            )
+            .await?
+        } else {
+            None
+        };
+        let mut session = SavedSession {
+            options: source.session.options.clone(),
+            commands: source.session.commands.clone(),
+            desired: source.session.desired.clone(),
+            attachments: source.session.attachments,
+            can_fork: source.session.can_fork,
+            selection: source.session.selection.clone(),
+            ..SavedSession::default()
+        };
+        if let Some(forked) = forked {
+            session.session_id = Some(forked.session_id);
+            if !forked.options.is_empty() {
+                session.options = forked.options;
+            }
+            session.attachments = forked.attachments;
+            session.can_fork = forked.can_fork;
+        } else if has_history {
+            session.handoff = Some(Handoff::Reopened);
+        }
+        Ok(session)
+    }
+
+    async fn commit_forked_thread(
+        self: &Arc<Self>,
+        source: StoredThread,
+        new_thread: ThreadId,
+        explicit_title: Option<String>,
+        session: SavedSession,
+    ) -> Result<Launched, Error> {
+        let source_id = source.id;
+        let session_id_for_clone = session.session_id.clone();
+        let (title, user_title) = match explicit_title {
+            Some(title) => (title, true),
+            None => (source.title, false),
+        };
+        let ws = Arc::clone(self);
+        self.db
+            .write(async move |tx| {
+                require_thread(tx, source_id).await?;
+                let id_key = new_thread.stored();
+                let now_value = now();
+                let parent_key = source.parent.map(StoredId::stored);
+                sqlx::query!(
+                    "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree,
+                        parent, parent_environment, updated_at, model, thinking)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    id_key,
+                    title,
+                    user_title,
+                    source.harness,
+                    source.cwd,
+                    source.project,
+                    source.worktree,
+                    parent_key,
+                    source.parent_environment,
+                    now_value,
+                    source.model,
+                    source.thinking,
+                )
+                .execute(&mut **tx)
+                .await?;
+                session_store::save(tx, new_thread, &session).await?;
+                session_store::save_additional_directories(
+                    tx,
+                    new_thread,
+                    &source.additional_directories,
+                )
+                .await?;
+                let entry_map = transcript::clone_entries(
+                    tx,
+                    source_id,
+                    new_thread,
+                    session_id_for_clone.as_deref(),
+                )
+                .await?;
+                runs::clone_settled_runs(tx, source_id, new_thread, &entry_map).await?;
+                tx.after(move || ws.relist(new_thread));
+                Ok(Launched {
+                    thread: new_thread,
+                    run: None,
+                })
+            })
+            .await
+    }
+
     /// Launches a thread; a worktree target is resolved, and a new worktree
     /// created, before the thread is recorded, and removed again if the
     /// launch fails or repeats an earlier request. That work runs as a tracked
@@ -663,6 +800,7 @@ impl LaunchRequest {
     ) -> Result<(), Error> {
         let args = &self.args;
         validate_title(args.title.as_deref())?;
+        validate_additional_directories(&args.additional_directories)?;
         let (harness, _) = ws.harness(args.placement.harness.as_deref())?;
         if let Some(project) = args.placement.project.as_deref() {
             projects::StoredProject::require(db, project).await?;
@@ -689,6 +827,7 @@ impl LaunchRequest {
                 parent: args.parent,
                 parent_environment: self.ctx.delegator(),
                 title: args.title.as_deref(),
+                additional_directories: &args.additional_directories,
                 session,
             },
         )
@@ -744,7 +883,8 @@ pub(in crate::workspace) struct SavedSession {
     pub(in crate::workspace) commands: Vec<Command>,
     pub(in crate::workspace) desired: Desired,
     pub(in crate::workspace) configurations: Vec<Configuration>,
-    pub(in crate::workspace) images: bool,
+    pub(in crate::workspace) attachments: AttachmentCapabilities,
+    pub(in crate::workspace) can_fork: bool,
     pub(in crate::workspace) usage: Option<Usage>,
     /// The harness's latest title for the session.
     pub(in crate::workspace) title: Option<String>,
@@ -789,6 +929,7 @@ impl SavedSession {
 pub(in crate::workspace) struct Binding {
     pub(in crate::workspace) harness: String,
     pub(in crate::workspace) checkout: Checkout,
+    pub(in crate::workspace) additional_directories: Vec<String>,
     pub(in crate::workspace) project: Option<String>,
     pub(in crate::workspace) parent: Option<ThreadId>,
     pub(in crate::workspace) parent_environment: Option<String>,
@@ -838,6 +979,7 @@ pub(in crate::workspace) struct StoredThread {
     pub(in crate::workspace) user_title: bool,
     pub(in crate::workspace) harness: String,
     pub(in crate::workspace) cwd: String,
+    pub(in crate::workspace) additional_directories: Vec<String>,
     pub(in crate::workspace) project: Option<String>,
     pub(in crate::workspace) worktree: Option<String>,
     parent: Option<ThreadId>,
@@ -878,6 +1020,8 @@ struct ThreadRow {
     handoff_from: Option<String>,
     setup_failure_reason: Option<String>,
     setup_failure_detail: Option<String>,
+    session_audio: i64,
+    session_can_fork: i64,
 }
 
 impl ThreadRow {
@@ -889,6 +1033,8 @@ impl ThreadRow {
             SessionColumns {
                 session_id: self.session_id,
                 images: self.session_images,
+                audio: self.session_audio,
+                can_fork: self.session_can_fork,
                 title: self.session_title,
                 context_used: self.context_used,
                 context_size: self.context_size,
@@ -899,12 +1045,14 @@ impl ThreadRow {
             },
         )
         .await?;
+        let additional_directories = session_store::additional_directories(db, id).await?;
         Ok(StoredThread {
             id,
             title: self.title,
             user_title: self.user_title != 0,
             harness: self.harness,
             cwd: self.cwd,
+            additional_directories,
             project: self.project,
             worktree: self.worktree,
             parent: self
@@ -1001,7 +1149,8 @@ impl StoredThread {
                     parent_environment, archived, unread, model, thinking, settled_at,
                     session_id, session_images, session_title,
                     context_used, context_size, selection_model, selection_thinking, handoff,
-                    handoff_from, setup_failure_reason, setup_failure_detail
+                    handoff_from, setup_failure_reason, setup_failure_detail, session_audio,
+                    session_can_fork
              FROM threads WHERE id = ?1",
             id_key,
         )
@@ -1066,6 +1215,7 @@ impl StoredThread {
                 cwd: self.cwd,
                 worktree: self.worktree,
             },
+            additional_directories: self.additional_directories,
             project: self.project,
             parent: self.parent,
             parent_environment: self.parent_environment,
@@ -1227,6 +1377,7 @@ pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) parent: Option<ThreadId>,
     pub(in crate::workspace) parent_environment: Option<&'a str>,
     pub(in crate::workspace) title: Option<&'a str>,
+    pub(in crate::workspace) additional_directories: &'a [String],
     pub(in crate::workspace) session: SavedSession,
 }
 
@@ -1263,6 +1414,7 @@ pub(in crate::workspace) async fn create_thread_record(
     .execute(&mut *db)
     .await?;
     session_store::save(db, id, &new.session).await?;
+    session_store::save_additional_directories(db, id, new.additional_directories).await?;
     Ok(id)
 }
 
@@ -1339,12 +1491,12 @@ pub(in crate::workspace) async fn state_row(
         project: record.project,
         worktree,
         cwd: record.cwd,
+        additional_directories: record.additional_directories,
         status,
         options: projected.unwrap_or(session.options),
         commands: session.commands,
-        attachments: AttachmentCapabilities {
-            images: session.images,
-        },
+        attachments: session.attachments,
+        can_fork: session.can_fork,
         usage: session.usage,
         live: None,
         requests,
@@ -1478,6 +1630,18 @@ pub(crate) fn validate_title(title: Option<&str>) -> Result<(), TitleRejection> 
     } else {
         Ok(())
     }
+}
+
+/// Validates additional workspace directories supplied at thread launch.
+fn validate_additional_directories(directories: &[String]) -> Result<(), Error> {
+    for dir in directories {
+        if dir.is_empty() || !Path::new(dir).is_absolute() {
+            return Err(Error::invalid(format!(
+                "additional directory must be an absolute path: {dir:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A thread's title, and whose it is.
@@ -1848,13 +2012,13 @@ pub(in crate::workspace) fn request(mut request: RunRequest) -> RunRequest {
     if serialized_len(&request) <= REQUEST_BYTES {
         return request;
     }
-    let RequestBodyView::Inline(RequestBody::Question { message, .. }) = &request.body else {
+    let RequestBodyView::Inline(body) = &request.body else {
         // Requests are stored inline and projected once. A deferred body is
         // already bounded and never re-enters this projection.
         return request;
     };
     request.body = RequestBodyView::Deferred {
-        message_preview: truncate_owned(message, limits::KIB),
+        message_preview: truncate_owned(body.message(), limits::KIB),
     };
     debug_assert!(
         serialized_len(&request) <= REQUEST_BYTES,
@@ -1888,7 +2052,7 @@ pub(in crate::workspace) fn request_page(
 
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{HarnessRequestId, RunId, ThreadId, ThreadStatus};
+    use viz_protocol::{HarnessRequestId, RequestBody, RunId, ThreadId, ThreadStatus};
 
     use super::*;
 
@@ -1922,9 +2086,11 @@ mod tests {
             project: None,
             worktree: None,
             cwd: "/tmp".into(),
+            additional_directories: Vec::new(),
             options: Vec::new(),
             commands: Vec::new(),
             attachments: AttachmentCapabilities::default(),
+            can_fork: false,
             live: None,
             usage: None,
             requests,
