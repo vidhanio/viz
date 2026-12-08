@@ -1,6 +1,5 @@
 //! Flat base16 completion surface anchored above the composer card for `@`
-//! files, `^` models & thinking levels, `&` threads, `/` commands,
-//! and `$` skills.
+//! files, `^` models & thinking levels, `&` threads, and `/` commands.
 
 use rune::{Color, El, col, icon, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Placement, PopupItem, PopupList};
@@ -13,9 +12,8 @@ use super::COMPLETION_LIST;
 use crate::{
     app::Desktop,
     state::{
-        CompletionKind, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry, ThreadMentionKind,
-        matching_commands, matching_files, matching_models_counted, matching_skills,
-        matching_threads,
+        CompletionKind, ModelEntry, SlashEntry, ThreadMentionEntry, ThreadMentionKind,
+        matching_commands, matching_files, matching_models_counted, matching_threads,
     },
     theme::{ICON_MD, ICON_SMALL, RADIUS_XS, S2, S4, S6, S8, S10, S24, S32, Theme},
     ui,
@@ -150,22 +148,6 @@ pub(super) fn popup(desktop: &Desktop, window_width: f32, theme: &Theme, layer: 
                     "No matching commands.",
                 )
             }
-            CompletionKind::Skill => {
-                let skills = matching_skills(model, &token.query);
-                active = completion.highlighted.min(skills.len().saturating_sub(1));
-                let rows = skills
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, entry)| skill_row(idx, entry, theme))
-                    .collect();
-                (
-                    "$",
-                    theme.steer,
-                    "Skills",
-                    rows,
-                    "No skills found. Try / to browse commands.",
-                )
-            }
         };
 
     let width = WIDTH.min((window_width - S24).max(280.0));
@@ -290,11 +272,11 @@ fn list(
 }
 
 /// Every row of a kind shares one height, since the list is virtual: two
-/// lines for commands, skills, threads, one for files and models.
+/// lines for commands and threads, one for files and models.
 const fn row_height(kind: CompletionKind) -> f32 {
     match kind {
         CompletionKind::File | CompletionKind::Model => S32,
-        CompletionKind::Thread | CompletionKind::Slash | CompletionKind::Skill => 49.0,
+        CompletionKind::Thread | CompletionKind::Slash => 49.0,
     }
 }
 
@@ -717,38 +699,4 @@ fn slash_row(index: usize, entry: &SlashEntry, active: bool, theme: &Theme) -> P
         );
     }
     item(index, format!("/{}", entry.name), body)
-}
-
-fn skill_row(index: usize, entry: &SkillEntry, theme: &Theme) -> PopupItem {
-    let body = row()
-        .w_full()
-        .min_w(0.0)
-        .grow(1.0)
-        .gap(S8)
-        .center_y()
-        .child(
-            icon(&ui::SPARKLES, ICON_MD)
-                .color(theme.steer)
-                .a11y_hidden(),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(format!("${}", entry.name))
-                        .font(theme.ui_medium)
-                        .color(theme.text_strong)
-                        .truncate(),
-                )
-                .child(
-                    text(&entry.description)
-                        .font(theme.small)
-                        .color(theme.muted)
-                        .truncate(),
-                ),
-        );
-    item(index, format!("${}", entry.name), body)
 }

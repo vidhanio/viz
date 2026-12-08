@@ -156,10 +156,9 @@ fn arb_viz_uri() -> impl Strategy<Value = VizUri> {
             model,
             thinking,
         });
-    let skill = arb_segment().prop_map(|name| VizUri::Skill { name });
 
     prop_oneof![
-        thread, entry, run, request, project, file, attachment, model, skill,
+        thread, entry, run, request, project, file, attachment, model,
     ]
 }
 
@@ -386,10 +385,9 @@ proptest! {
         prop_assert_eq!(VizUri::parse(&format!("{scheme}://{host}/{path}")), None);
         prop_assert_eq!(VizUri::parse(&format!("viz://unknown/{path}")), None);
         prop_assert_eq!(VizUri::parse("viz://thread/not-a-uuid"), None);
-        prop_assert_eq!(VizUri::parse("viz://skill/"), None);
         prop_assert_eq!(VizUri::parse("viz://file/a/."), None);
         prop_assert_eq!(VizUri::parse("viz://file/a/.."), None);
-        prop_assert_eq!(VizUri::parse(" viz://skill/ok"), None);
+        prop_assert_eq!(VizUri::parse(" viz://file/ok"), None);
     }
 }
 

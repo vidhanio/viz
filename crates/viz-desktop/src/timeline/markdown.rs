@@ -396,7 +396,6 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
         }
         VizUri::Attachment { id, .. } => truncate_label(id, MAX_PILL_LABEL_CHARS),
         VizUri::Run { run } => run.short(),
-        VizUri::Skill { name } => name.clone(),
         VizUri::Request { request } => request.short(),
     }
 }
@@ -483,7 +482,6 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
         VizUri::Attachment { .. } => "Preview attachment".into(),
         VizUri::Run { run } => format!("Run {}", run.short()),
         VizUri::Request { request } => format!("Request {}", request.short()),
-        VizUri::Skill { name } => format!("Skill {name}"),
     }
 }
 
@@ -501,7 +499,6 @@ fn fallback_viz_tooltip(uri: &VizUri) -> String {
         VizUri::Model { .. } => "Model reference".into(),
         VizUri::Run { .. } => "Run reference".into(),
         VizUri::Request { .. } => "Request reference".into(),
-        VizUri::Skill { .. } => "Skill".into(),
     }
 }
 

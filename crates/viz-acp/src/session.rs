@@ -1521,9 +1521,7 @@ fn command(command: AvailableCommand) -> SlashCommand {
         Some(AvailableCommandInput::Unstructured(input)) => Some(input.hint),
         _ => None,
     };
-    let source = if is_skill(command.meta.as_ref()) {
-        CommandSource::Skill
-    } else if command.name.starts_with("mcp:") {
+    let source = if command.name.starts_with("mcp:") {
         CommandSource::Mcp
     } else {
         CommandSource::Command
@@ -1534,14 +1532,6 @@ fn command(command: AvailableCommand) -> SlashCommand {
         hint,
         source,
     }
-}
-
-fn is_skill(meta: Option<&crate::schema::Meta>) -> bool {
-    meta.and_then(|meta| meta.get("jetbrains"))
-        .and_then(|jetbrains| jetbrains.get("air"))
-        .and_then(|air| air.get("kind"))
-        .and_then(serde_json::Value::as_str)
-        == Some("skill")
 }
 
 pub struct Batch {

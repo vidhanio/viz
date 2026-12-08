@@ -16,7 +16,7 @@ use crate::{
 ///
 /// Threads and models stay inline links to their canonical `viz://` URIs,
 /// which the harness can pass back to viz tools, without a resource block the
-/// harness could not fetch. Skills become `$name`.
+/// harness could not fetch.
 ///
 /// # Errors
 /// Returns an error for an invalid attachment path or unreadable attachment.
@@ -56,10 +56,6 @@ fn render_text(
             if emitted.insert(anchor.index) {
                 resources.push(ContentBlock::ResourceLink(target));
             }
-        } else if let PromptRef::Skill { name } = anchor.target {
-            // Harnesses invoke a skill by `$name` in the prompt text.
-            description.push('$');
-            description.push_str(name);
         } else {
             description.push_str(&anchor.label);
         }
@@ -95,7 +91,6 @@ fn inline_uri(target: &PromptRef) -> Option<VizUri> {
         PromptRef::File { .. }
         | PromptRef::Attachment { .. }
         | PromptRef::Link { .. }
-        | PromptRef::Skill { .. }
         | PromptRef::Environment { .. } => None,
     }
 }
@@ -122,10 +117,9 @@ fn resource_link(
                 })
             })
             .transpose(),
-        PromptRef::Thread { .. }
-        | PromptRef::Model { .. }
-        | PromptRef::Skill { .. }
-        | PromptRef::Environment { .. } => Ok(None),
+        PromptRef::Thread { .. } | PromptRef::Model { .. } | PromptRef::Environment { .. } => {
+            Ok(None)
+        }
     }
 }
 

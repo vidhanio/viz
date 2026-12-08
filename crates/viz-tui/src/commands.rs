@@ -1,6 +1,6 @@
 use viz_client::{
     commands::{self, Surface},
-    protocol::{CommandSource, SlashCommand},
+    protocol::SlashCommand,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +37,7 @@ pub fn complete(query: &str, harness: &[SlashCommand]) -> Vec<Candidate> {
     let harness = harness
         .iter()
         .filter(|command| {
-            command.source != CommandSource::Skill
-                && command.name.to_ascii_lowercase().starts_with(&query)
+            command.name.to_ascii_lowercase().starts_with(&query)
                 && !commands::shadows(command, Surface::TuiSlash)
         })
         .map(|command| Candidate {
@@ -48,18 +47,6 @@ pub fn complete(query: &str, harness: &[SlashCommand]) -> Vec<Candidate> {
             harness: true,
         });
     builtins.chain(harness).collect()
-}
-
-pub fn skills<'a>(query: &str, commands: &'a [SlashCommand]) -> Vec<&'a SlashCommand> {
-    let query = query.to_lowercase();
-    let mut skills: Vec<&SlashCommand> = commands
-        .iter()
-        .filter(|command| {
-            command.source == CommandSource::Skill && command.name.to_lowercase().contains(&query)
-        })
-        .collect();
-    skills.sort_by_key(|command| !command.name.to_lowercase().starts_with(&query));
-    skills
 }
 
 pub const HOTKEYS: &[(&str, &str)] = &[
@@ -80,10 +67,7 @@ pub const HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+t", "Show or hide thinking"),
     ("ctrl+o", "Expand or collapse tool output"),
     ("up, down", "Move, or browse prompt history at the edges"),
-    (
-        "tab",
-        "Complete /command, @file, $skill, ^model, or &thread",
-    ),
+    ("tab", "Complete /command, @file, ^model, or &thread"),
     ("ctrl+w, alt+backspace", "Delete the previous word"),
     ("ctrl+u, ctrl+k", "Delete to line start or end"),
     ("ctrl+a, ctrl+e", "Go to line start or end"),

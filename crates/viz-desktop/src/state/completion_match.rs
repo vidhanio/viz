@@ -1,15 +1,15 @@
 //! Thin desktop adapters binding [`Model`] state onto
-//! [`viz_client::completion`] ranking for `/`, `@`, `^`, `&`, and `$`
+//! [`viz_client::completion`] ranking for `/`, `@`, `^`, and `&`
 //! completion drawers.
 
 use viz_client::{
     commands::{self, Surface},
     completion::{
-        HarnessModels, ModelEntry, SkillEntry, ThreadMentionEntry, rank_files, rank_models,
-        rank_skills, rank_threads, score_named_item,
+        HarnessModels, ModelEntry, ThreadMentionEntry, rank_files, rank_models, rank_threads,
+        score_named_item,
     },
     filter::FuzzyRanker,
-    protocol::{CommandSource, FileSearchMatch},
+    protocol::FileSearchMatch,
 };
 
 use super::{
@@ -25,7 +25,7 @@ const MAX_THREAD_MENTIONS: usize = 32;
 const MAX_MODEL_RESULTS: usize = 40;
 
 /// Ranked `/` slash commands (built-in commands at prompt start + ACP harness
-/// commands + skills exposed as `/skill:<name>`).
+/// commands).
 #[must_use]
 pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<SlashEntry> {
     let ranker = FuzzyRanker::new(query, false);
@@ -50,26 +50,15 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
         }
     }
     for command in harness_commands {
-        let (display_name, desc) = match command.source {
-            CommandSource::Skill => (
-                format!("skill:{}", command.name),
-                command.description.as_str(),
-            ),
-            CommandSource::Command | CommandSource::Mcp => {
-                (command.name.clone(), command.description.as_str())
-            }
-        };
-        if command.source != CommandSource::Skill
-            && context.as_ref().is_some_and(|cx| {
-                commands::lookup(&command.name, Surface::DesktopSlash)
-                    .is_some_and(|spec| spec.id.available(cx))
-            })
-        {
+        if context.as_ref().is_some_and(|cx| {
+            commands::lookup(&command.name, Surface::DesktopSlash)
+                .is_some_and(|spec| spec.id.available(cx))
+        }) {
             continue;
         }
-        if let Some(score) = score_named_item(&ranker, &display_name, desc) {
+        if let Some(score) = score_named_item(&ranker, &command.name, &command.description) {
             out.push(SlashEntry {
-                name: display_name,
+                name: command.name.clone(),
                 description: command.description.clone(),
                 hint: command.hint.clone(),
                 command: None,
@@ -84,12 +73,6 @@ pub fn matching_commands(model: &Model, query: &str, at_start: bool) -> Vec<Slas
             .then_with(|| left.name.cmp(&right.name))
     });
     out
-}
-
-/// Ranked `$` skills advertised by the active thread or harness.
-#[must_use]
-pub fn matching_skills(model: &Model, query: &str) -> Vec<SkillEntry> {
-    rank_skills(available_commands(model), query)
 }
 
 /// Ranked `@` workspace files and directories only.

@@ -408,7 +408,6 @@ fn prepare_user_markdown(
                     .to_string(),
                 )
             }
-            PromptRef::Skill { name } => Some(VizUri::Skill { name: name.clone() }.to_string()),
             PromptRef::Environment { .. } => None,
         };
         if let Some(url) = target {

@@ -301,8 +301,6 @@ pub enum CommandSource {
     /// One of the harness's own commands, or one it does not say more about.
     #[default]
     Command,
-    /// A skill, for `$`.
-    Skill,
     /// A prompt from an MCP server.
     Mcp,
 }

@@ -137,8 +137,6 @@ lucide! {
     ROTATE_CCW = RotateCcw;
     /// Compact / minimize view.
     MINIMIZE2 = Minimize2;
-    /// Skill / model highlight sparkles.
-    SPARKLES = Sparkles;
     /// Favorite model star.
     STAR = Star;
     /// Subagent / assistant bot.

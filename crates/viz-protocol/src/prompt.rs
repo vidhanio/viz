@@ -35,9 +35,6 @@ pub enum PromptRef {
     Thread {
         thread: ThreadId,
     },
-    Skill {
-        name: String,
-    },
     Environment {
         name: String,
     },
@@ -78,7 +75,6 @@ impl Prompt {
             PromptRef::File { .. }
             | PromptRef::Link { .. }
             | PromptRef::Thread { .. }
-            | PromptRef::Skill { .. }
             | PromptRef::Environment { .. }
             | PromptRef::Model { .. } => None,
         })

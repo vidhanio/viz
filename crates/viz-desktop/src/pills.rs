@@ -21,7 +21,6 @@ pub fn look(pill: &Pill) -> (EntityKind, &'static Icon) {
             EntityKind::Delegated,
             harness.as_deref().map_or(&ui::CPU, ui::harness_icon),
         ),
-        Pill::Skill => (EntityKind::Skill, &ui::SPARKLES),
         Pill::Environment => (EntityKind::Neutral, &ui::SERVER),
         Pill::Project => (EntityKind::Project, &ui::FOLDER_GIT2),
         Pill::Link => (EntityKind::Neutral, &ui::GLOBE),

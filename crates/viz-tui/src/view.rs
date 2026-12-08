@@ -315,11 +315,11 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
         let placeholder = if !app.attachments.is_empty() {
             "Add a message or press enter to send attachments"
         } else if app.thread.is_none() {
-            "Ask anything · / commands · @ files · $ skills · ^ models · & threads"
+            "Ask anything · / commands · @ files · ^ models · & threads"
         } else if app.working() {
             "Steer · enter interrupts the turn to send"
         } else {
-            "Reply · / commands · @ files · $ skills · ^ models · & threads"
+            "Reply · / commands · @ files · ^ models · & threads"
         };
         return (
             vec![Line::from(vec![

@@ -1,5 +1,5 @@
 //! Inline entity pill inks shared by composer pills and timeline links, so a
-//! thread, model, skill, project, or file reads the same in both.
+//! thread, model, project, or file reads the same in both.
 
 use rune::Color;
 
@@ -14,8 +14,6 @@ pub enum EntityKind {
     Delegated,
     /// A registered project.
     Project,
-    /// A skill (`$` skill).
-    Skill,
     /// Files, attachments, entries, and everything else.
     Neutral,
 }
@@ -54,7 +52,6 @@ pub struct EntityPalette {
     thread: EntityInk,
     delegated: EntityInk,
     project: EntityInk,
-    skill: EntityInk,
     neutral: EntityInk,
 }
 
@@ -73,7 +70,6 @@ impl EntityPalette {
             thread: tinted(theme.accent_text, theme.accent),
             delegated: tinted(theme.delegated, theme.delegated),
             project: tinted(theme.info, theme.info),
-            skill: tinted(theme.steer, theme.steer),
             neutral: EntityInk::neutral(theme),
         }
     }
@@ -85,7 +81,6 @@ impl EntityPalette {
             EntityKind::Thread => self.thread,
             EntityKind::Delegated => self.delegated,
             EntityKind::Project => self.project,
-            EntityKind::Skill => self.skill,
             EntityKind::Neutral => self.neutral,
         }
     }

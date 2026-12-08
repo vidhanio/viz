@@ -1,9 +1,9 @@
-//! Pure fuzzy ranking and metadata types for inline `@` files, `$` skills,
+//! Pure fuzzy ranking and metadata types for inline `@` files,
 //! `^` models & thinking levels, and `&` threads shared across viz clients.
 
 use viz_protocol::{
-    CommandSource, ConfigOption, FileSearchMatch, OptionChoice, OptionKind, OptionValue, PromptRef,
-    RunStatus, SlashCommand, ThreadId, ThreadStatus, ThreadSummary,
+    ConfigOption, FileSearchMatch, OptionChoice, OptionKind, OptionValue, PromptRef, RunStatus,
+    ThreadId, ThreadStatus, ThreadSummary,
 };
 
 use crate::{
@@ -20,8 +20,6 @@ pub enum CompletionKind {
     Slash,
     /// `@file` mention.
     File,
-    /// `$skill` mention.
-    Skill,
     /// `^model[:thinking]` mention.
     Model,
     /// `&thread` mention.
@@ -34,7 +32,6 @@ impl CompletionKind {
         match self {
             Self::Slash => '/',
             Self::File => '@',
-            Self::Skill => '$',
             Self::Model => '^',
             Self::Thread => '&',
         }
@@ -64,9 +61,6 @@ pub fn token_at(text: &str, caret: usize) -> Option<CompletionToken<'_>> {
     let trigger = match sigil {
         '/' if !word[1..].contains('/') => CompletionKind::Slash,
         '@' if !word.starts_with("@\"") => CompletionKind::File,
-        '$' if !word[1..].starts_with(|ch: char| ch.is_numeric() || is_currency_symbol(ch)) => {
-            CompletionKind::Skill
-        }
         '^' => CompletionKind::Model,
         '&' => CompletionKind::Thread,
         _ => return None,
@@ -76,32 +70,6 @@ pub fn token_at(text: &str, caret: usize) -> Option<CompletionToken<'_>> {
         range: start..end,
         query: chars.as_str(),
     })
-}
-
-const fn is_currency_symbol(ch: char) -> bool {
-    matches!(
-        ch,
-        '$' | '\u{a2}'..='\u{a5}'
-            | '\u{58f}'
-            | '\u{60b}'
-            | '\u{7fe}'..='\u{7ff}'
-            | '\u{9f2}'..='\u{9f3}'
-            | '\u{9fb}'
-            | '\u{af1}'
-            | '\u{bf9}'
-            | '\u{e3f}'
-            | '\u{17db}'
-            | '\u{20a0}'..='\u{20c0}'
-            | '\u{a838}'
-            | '\u{fdfc}'
-            | '\u{fe69}'
-            | '\u{ff04}'
-            | '\u{ffe0}'..='\u{ffe1}'
-            | '\u{ffe5}'..='\u{ffe6}'
-            | '\u{11fdd}'..='\u{11fe0}'
-            | '\u{1e2ff}'
-            | '\u{1ecb0}'
-    )
 }
 
 /// One selectable reasoning / thinking level offered by a model in `^`
@@ -233,17 +201,6 @@ impl ThreadMentionEntry {
     }
 }
 
-/// One selectable item in `$` skill completion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillEntry {
-    /// Skill name without `$`.
-    pub name: String,
-    /// Single-line description.
-    pub description: String,
-    /// Ranking score (higher is better).
-    pub score: u32,
-}
-
 /// Borrowed harness catalog input for [`rank_models`].
 #[derive(Debug, Clone, Copy)]
 pub struct HarnessModels<'a> {
@@ -326,32 +283,6 @@ pub fn rank_files(files: &[FileSearchMatch], query: &str) -> Vec<FileSearchMatch
             .then_with(|| left.1.path.cmp(&right.1.path))
     });
     scored.into_iter().map(|(_, file)| file.clone()).collect()
-}
-
-/// Ranks `$` skills advertised in `commands` against `query`.
-#[must_use]
-pub fn rank_skills(commands: &[SlashCommand], query: &str) -> Vec<SkillEntry> {
-    let ranker = FuzzyRanker::new(query, false);
-    let mut out = Vec::new();
-    for command in commands {
-        if command.source != CommandSource::Skill {
-            continue;
-        }
-        if let Some(score) = score_named_item(&ranker, &command.name, &command.description) {
-            out.push(SkillEntry {
-                name: command.name.clone(),
-                description: command.description.clone(),
-                score,
-            });
-        }
-    }
-    out.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    out
 }
 
 /// Ranks `^` harness + model + optional thinking-level entries across

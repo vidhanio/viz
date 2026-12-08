@@ -741,7 +741,6 @@ impl Desktop {
                 let detail = Some(request.short());
                 self.show_toast(tx, "Request reference", detail, Tone::Neutral);
             }
-            VizUri::Skill { name } => self.show_toast(tx, "Skill", Some(name), Tone::Neutral),
         }
     }
 

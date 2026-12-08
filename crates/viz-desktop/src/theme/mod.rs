@@ -116,7 +116,7 @@ pub struct Theme {
     pub accent_text: Color,
     /// High-contrast ink over filled `accent` controls.
     pub on_accent: Color,
-    /// Steer mode, `$skill` chips, and extra-high effort accent (`base09`).
+    /// Steer mode and extra-high effort accent (`base09`).
     pub steer: Color,
     /// High-contrast ink over filled `steer` controls.
     ///

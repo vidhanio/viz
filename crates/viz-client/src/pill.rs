@@ -1,4 +1,4 @@
-//! Inline pills: the files, threads, models, and skills a prompt or a reply
+//! Inline pills: the files, threads, and models a prompt or a reply
 //! names, drawn the same way in every client.
 //!
 //! A pill's label is the name of what it points at (`main.rs`, a thread's
@@ -28,7 +28,6 @@ pub enum Pill {
     Model {
         harness: Option<String>,
     },
-    Skill,
     Environment,
     Project,
     /// A web page or other external resource.
@@ -51,7 +50,6 @@ impl Pill {
             },
             PromptRef::Link { .. } => Self::Link,
             PromptRef::Thread { .. } => Self::Thread,
-            PromptRef::Skill { .. } => Self::Skill,
             PromptRef::Environment { .. } => Self::Environment,
             PromptRef::Model { harness, .. } => Self::Model {
                 harness: harness.clone(),
@@ -71,7 +69,6 @@ impl Pill {
             VizUri::Model { harness, .. } => Self::Model {
                 harness: harness.clone(),
             },
-            VizUri::Skill { .. } => Self::Skill,
         }
     }
 
@@ -92,7 +89,6 @@ impl Pill {
             Self::File { .. } | Self::Directory => Some('@'),
             Self::Thread => Some('&'),
             Self::Model { .. } => Some('^'),
-            Self::Skill => Some('$'),
             Self::Attachment { .. }
             | Self::Environment
             | Self::Project

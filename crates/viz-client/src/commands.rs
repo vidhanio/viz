@@ -7,7 +7,7 @@
 //! viz command shadows a harness command of the same name or alias on a
 //! surface that types it.
 
-use viz_protocol::{CommandSource, SlashCommand, ThreadSummary};
+use viz_protocol::{SlashCommand, ThreadSummary};
 
 use crate::triage::{Shelf, ThreadTriage as _};
 
@@ -506,10 +506,9 @@ pub fn lookup(name: &str, surface: Surface) -> Option<&'static CommandSpec> {
 }
 
 /// Whether a viz command on `surface` shadows the harness command `command`.
-/// Skills are referenced with `$`, so they are never shadowed.
 #[must_use]
 pub fn shadows(command: &SlashCommand, surface: Surface) -> bool {
-    command.source != CommandSource::Skill && lookup(&command.name, surface).is_some()
+    lookup(&command.name, surface).is_some()
 }
 
 #[cfg(test)]

@@ -1624,10 +1624,6 @@ impl App {
         }
         match trigger {
             Trigger::Slash => self.refresh_slash_completion(&query, range),
-            Trigger::Skill => {
-                let items = completion::match_skills(&query, self.commands());
-                self.completion = Completion::new(Trigger::Skill, range, items);
-            }
             Trigger::Model => {
                 let active_harness = self.harness().map(|harness| harness.id.as_str());
                 let active_options = options::options(self);

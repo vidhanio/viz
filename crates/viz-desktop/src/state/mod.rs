@@ -48,10 +48,10 @@ pub use self::{
         PendingHistory,
     },
     completion::{
-        CompletionChoice, ModelEntry, SkillEntry, SlashEntry, ThreadMentionEntry,
-        ThreadMentionKind, completion_choice_at, completion_count, completion_model_choice,
-        completion_token_at, matching_commands, matching_files, matching_models,
-        matching_models_counted, matching_skills, matching_threads,
+        CompletionChoice, ModelEntry, SlashEntry, ThreadMentionEntry, ThreadMentionKind,
+        completion_choice_at, completion_count, completion_model_choice, completion_token_at,
+        matching_commands, matching_files, matching_models, matching_models_counted,
+        matching_threads,
     },
     composer_state::{
         AttachmentTarget, CompletionKind, CompletionToken, ComposerState, DraftAttachment,

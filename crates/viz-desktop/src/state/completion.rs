@@ -1,16 +1,14 @@
 //! Pure inline composer completion types, token parsing, and choice mapping
-//! for `@` files, `^` models & thinking levels, `&` threads, `/` commands and
-//! `$` skills.
+//! for `@` files, `^` models & thinking levels, `&` threads, and `/` commands.
 
-pub use viz_client::completion::{ModelEntry, SkillEntry, ThreadMentionEntry, ThreadMentionKind};
+pub use viz_client::completion::{ModelEntry, ThreadMentionEntry, ThreadMentionKind};
 use viz_client::{
     commands::CommandId,
     protocol::{FileSearchKind, FileSearchMatch, PromptRef, SlashCommand},
 };
 
 pub use super::completion_match::{
-    matching_commands, matching_files, matching_models, matching_models_counted, matching_skills,
-    matching_threads,
+    matching_commands, matching_files, matching_models, matching_models_counted, matching_threads,
 };
 use super::{CompletionKind, CompletionToken, DraftCursor, DraftPill, Model};
 
@@ -111,7 +109,6 @@ pub fn completion_count(model: &Model, token: &CompletionToken) -> usize {
         CompletionKind::File => matching_files(model, &token.query).len(),
         CompletionKind::Model => matching_models(model, &token.query).len(),
         CompletionKind::Thread => matching_threads(model, &token.query).len(),
-        CompletionKind::Skill => matching_skills(model, &token.query).len(),
     }
 }
 
@@ -154,16 +151,6 @@ pub fn completion_choice_at(
             let entry = list.get(index)?;
             let (target, label) = entry.prompt_ref();
             Some(CompletionChoice::Pill { target, label })
-        }
-        CompletionKind::Skill => {
-            let list = matching_skills(model, &token.query);
-            let entry = list.get(index)?;
-            Some(CompletionChoice::Pill {
-                target: PromptRef::Skill {
-                    name: entry.name.clone(),
-                },
-                label: entry.name.clone(),
-            })
         }
     }
 }

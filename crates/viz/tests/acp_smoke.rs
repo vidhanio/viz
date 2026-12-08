@@ -1429,11 +1429,12 @@ async fn reconcile_gc_sweeps_old_unreferenced_blobs_and_keeps_referenced_ones() 
 }
 
 /// Editors show a pill's sigil; the wire and the harness see only its name.
-/// A file arrives as a link labeled by its name and a skill as `$name`.
+/// A file arrives as a link labeled by its name and a model as a `viz://model`
+/// URI.
 async fn pills_reach_the_harness_by_name(client: &TestClient, thread: ThreadId) -> Result<()> {
     use viz_client::draft::{DraftData, DraftPill, PillRef, encode};
 
-    let text = "check @main.rs with $review";
+    let text = "check @main.rs with ^opus";
     let pill = |label: &str, target| {
         let start = text.find(label).expect("label in text");
         DraftPill {
@@ -1452,16 +1453,18 @@ async fn pills_reach_the_harness_by_name(client: &TestClient, thread: ThreadId) 
                 },
             ),
             pill(
-                "$review",
-                PromptRef::Skill {
-                    name: "review".into(),
+                "^opus",
+                PromptRef::Model {
+                    harness: Some("echo".into()),
+                    model: "opus".into(),
+                    thinking: None,
                 },
             ),
         ],
         ..DraftData::default()
     });
     ensure!(
-        prompt.display_text() == "check main.rs with review",
+        prompt.display_text() == "check main.rs with opus",
         "a stored label kept its sigil: {:?}",
         prompt.text
     );
@@ -1486,7 +1489,8 @@ async fn pills_reach_the_harness_by_name(client: &TestClient, thread: ThreadId) 
         bail!("the pill prompt did not complete");
     };
     ensure!(
-        answer.starts_with("echo: check [main.rs](<file://") && answer.ends_with(" with $review"),
+        answer.starts_with("echo: check [main.rs](<file://")
+            && answer.ends_with(" with [opus](<viz://model/echo/opus>)"),
         "the harness saw {answer:?}"
     );
     Ok(())

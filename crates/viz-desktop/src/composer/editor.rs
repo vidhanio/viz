@@ -35,7 +35,7 @@ pub fn card(
 ) -> El {
     let model = &desktop.model;
     let placeholder = if model.connected() {
-        "Ask anything. @ files, ^ models, & threads, $ skills, / commands"
+        "Ask anything. @ files, ^ models, & threads, / commands"
     } else {
         "Offline"
     };

@@ -156,25 +156,6 @@ pub fn match_files(files: Vec<FileSearchMatch>) -> Vec<Suggestion> {
         .collect()
 }
 
-pub fn match_skills(query: &str, commands: &[SlashCommand]) -> Vec<Suggestion> {
-    commands::skills(query, commands)
-        .into_iter()
-        .map(|skill| Suggestion {
-            label: skill.name.clone(),
-            detail: skill.description.clone(),
-            action: Action::Mention {
-                target: PromptRef::Skill {
-                    name: skill.name.clone(),
-                },
-                label: skill.name.clone(),
-                directory: false,
-            },
-            thinking_levels: Vec::new(),
-            matched_thinking: None,
-        })
-        .collect()
-}
-
 pub fn match_models(
     query: &str,
     harnesses: &[Harness],

@@ -20,10 +20,6 @@
 //! The caller controls the replay text and its context budget. A handoff is
 //! included as historical context alongside the first new user prompt.
 //! Interrupted prompts have no idempotency key and aren't retried.
-//!
-//! Standard skill blocks and skill command metadata belong to the
-//! [ACP v2 draft](https://github.com/agentclientprotocol/agent-client-protocol/commit/281608f).
-//! This v1 client accepts skills presented as slash commands.
 //! Rich reports remain on the library boundary until a caller maps them into
 //! its own storage or UI.
 
