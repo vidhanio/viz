@@ -55,7 +55,7 @@ expression: summaries
     "draft_pills": 0,
     "palette_open": false,
     "open_picker": null,
-    "inspector_open": false,
+    "inspector_open": true,
     "pending_requests": 0
   },
   {

@@ -4,7 +4,7 @@
 use viz_client::protocol::{
     ContextUsage, EntryId, FieldKind, FieldOption, FileSearchKind, FileSearchMatch, Harness,
     HarnessIcon, HarnessRequestId, PlanStatus, QuestionField, RequestBody, RequestBodyView,
-    RequestState, RunId, RunRequest, SearchHit, ThreadId, ThreadStatus,
+    RequestState, RunId, RunRequest, SearchHit, ThreadId, ThreadStatus, WorkItem,
 };
 
 use super::{
@@ -115,7 +115,8 @@ pub(super) fn timeline(desktop: &mut Desktop) {
     desktop.widgets.inspector_pane.set_open(true);
 }
 
-/// A live turn with a running command and streamed prose.
+/// A live turn with a running command and streamed prose, and live work in
+/// the inspector.
 pub(super) fn timeline_working(desktop: &mut Desktop) {
     seed_workspace(desktop);
     let live = live_turn(NOW - 14_000);
@@ -129,11 +130,18 @@ pub(super) fn timeline_working(desktop: &mut Desktop) {
     if let Some(state) = &mut open.state {
         state.status = ThreadStatus::Working;
         state.live = Some(live);
+        // The running build can be cancelled on its own; a watcher keeps
+        // running in the background.
+        state.cancellable = vec![WorkItem::ToolCall {
+            id: "run-live".into(),
+        }];
+        state.background = vec![WorkItem::Terminal { id: "watch".into() }];
     }
     if let Some(summary) = desktop.model.cache.workspace.summary_mut(THREAD) {
         summary.status = ThreadStatus::Working;
     }
     finish_scene(desktop);
+    desktop.widgets.inspector_pane.set_open(true);
 }
 
 /// Composer with Markdown styling and the `@` completion drawer open.
