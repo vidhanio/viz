@@ -1,4 +1,8 @@
-//! ACP client handle, initialization handshake, and session lifecycle.
+//! ACP client handle, version negotiation, and session lifecycle.
+//!
+//! A client offers v2 at `initialize` and runs the connection in whichever
+//! version the harness answers with. Session requests take the core's v2
+//! shapes; a v1 connection goes through [`crate::v1`].
 
 #![expect(
     clippy::multiple_inherent_impl,
@@ -14,30 +18,29 @@ use std::{
 };
 
 use agent_client_protocol::{JsonRpcRequest, schema::ProtocolVersion};
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use viz_protocol::{AgentInfo, ConfigOption, OptionValue};
 
 use crate::{
     Error, HarnessConfig,
-    connection::{Connection, OUTGOING_CAPACITY, UpdateSink},
+    connection::{Connection, OUTGOING_CAPACITY, Protocol, UpdateSink},
     error::Result,
     interaction::{ClientEvents, Incoming},
     local_io::Host,
-    options::{Capabilities, agent_info, normalize, with_legacy_modes},
+    options::{Capabilities, normalize},
     process::{Harnesses, LaunchRequest},
     schema::{
-        ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
-        ContentBlock, DeleteSessionRequest, DeleteSessionResponse, ForkSessionRequest,
-        Implementation, InitialSessionConfigOption, InitializeRequest, LoadSessionRequest,
-        LoadSessionResponse, NewSessionRequest, NewSessionResponse, ResumeSessionRequest,
-        ResumeSessionResponse, SessionConfigOption, SessionConfigOptionValue, SessionId,
-        SessionModeState, SessionOptionsRequest, SessionOptionsResponse,
-        SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-        SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, SystemPrompt,
-        SystemPromptMode, UnarchiveSessionRequest, UnarchiveSessionResponse,
+        ArchiveSessionRequest, AvailableCommand, CloseSessionRequest, ContentBlock,
+        DeleteSessionRequest, ForkSessionRequest, Implementation, InitializeRequest,
+        InitializeResponse, NewSessionRequest, PromptRequest, PromptResponse, ResumeSessionRequest,
+        SessionConfigOption, SessionConfigOptionValue, SessionOptionsRequest,
+        SetSessionConfigOptionRequest, SetSessionTitleRequest, SystemPrompt,
+        UnarchiveSessionRequest,
     },
     session::SessionSink,
+    v1,
 };
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -55,13 +58,13 @@ pub struct Startup<'a> {
     pub events: ClientEvents,
 }
 
-/// Inputs shared by new, load, and resume.
+/// Inputs shared by new, restored, and forked sessions.
 #[derive(Clone)]
 pub struct SessionSetup {
     pub cwd: PathBuf,
     pub additional_directories: Vec<PathBuf>,
-    pub system_prompt: Option<SystemPrompt>,
-    pub config_options: Vec<InitialSessionConfigOption>,
+    /// Text appended to the harness's own system instructions.
+    pub instructions: Option<String>,
 }
 
 impl SessionSetup {
@@ -71,30 +74,15 @@ impl SessionSetup {
         Self {
             cwd: cwd.into(),
             additional_directories: Vec::new(),
-            system_prompt: None,
-            config_options: Vec::new(),
+            instructions: None,
         }
     }
 
-    /// Joins a system prompt's text for harnesses that only accept
-    /// instructions as prompt text, consuming the prompt.
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
-    )]
-    pub(crate) fn take_instruction_text(&mut self) -> Option<String> {
-        self.system_prompt.take().map(|prompt| {
-            prompt
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text(text) => Some(text.text.as_str()),
-                    // System instructions only take text blocks.
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        })
+    /// The instructions as a v2 system prompt.
+    fn system_prompt(&self) -> Option<SystemPrompt> {
+        self.instructions
+            .as_ref()
+            .map(|text| SystemPrompt::new(vec![ContentBlock::from(text.clone())]))
     }
 }
 
@@ -121,27 +109,12 @@ pub enum OpenSession<'a> {
 /// A session's initial state.
 #[derive(Debug, Clone)]
 pub struct OpenedSession {
-    pub id: SessionId,
-    pub modes: Option<SessionModeState>,
+    pub id: String,
+    /// The options the harness reported on opening, if it reported any.
     pub options: Option<Vec<SessionConfigOption>>,
+    pub commands: Vec<AvailableCommand>,
     /// Whether the harness resumed or loaded it, or `New`/`Fallback`.
     pub origin: SessionOrigin,
-}
-
-impl OpenedSession {
-    /// A session the harness reopened with its own retained history.
-    fn restored(
-        id: &str,
-        modes: Option<SessionModeState>,
-        options: Option<Vec<SessionConfigOption>>,
-    ) -> Self {
-        Self {
-            id: SessionId::new(id.to_owned()),
-            modes,
-            options,
-            origin: SessionOrigin::Restored,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,6 +127,7 @@ pub enum SessionOrigin {
 /// A running, initialized ACP harness. Dropping it shuts the process down.
 pub struct Client {
     pub(super) connection: Arc<Connection>,
+    protocol: Protocol,
     capabilities: Capabilities,
     agent_info: Option<AgentInfo>,
     label: String,
@@ -166,12 +140,20 @@ impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
             .field("label", &self.label)
+            .field("protocol", &self.protocol)
             .finish_non_exhaustive()
     }
 }
 
+/// What `initialize` settled.
+struct Initialized {
+    protocol: Protocol,
+    capabilities: Capabilities,
+    agent_info: Option<AgentInfo>,
+}
+
 impl Client {
-    /// Launches the harness in `cwd` and negotiates ACP v1.
+    /// Launches the harness in `cwd` and negotiates the ACP version.
     ///
     /// # Errors
     /// Returns an error when the process cannot start or initialization fails.
@@ -188,7 +170,12 @@ impl Client {
         let label = config.command.clone();
         let host = Host::new(events.terminals, cwd, harnesses.exits()).await?;
         let (outgoing, lines) = mpsc::channel(OUTGOING_CAPACITY);
-        let capabilities = events.capabilities();
+        let v2 = InitializeRequest::new(
+            ProtocolVersion::V2,
+            Implementation::new("viz", env!("CARGO_PKG_VERSION")).title("viz".to_owned()),
+        )
+        .capabilities(events.capabilities());
+        let v1 = v1::initialize(&events);
         let (connection, actor) =
             Connection::new(outgoing, Incoming::new(events), host, updates, session);
         let connection = Arc::new(connection);
@@ -204,34 +191,33 @@ impl Client {
                 stop: stop.clone(),
             })
             .await?;
-
-        let hello = connection.request(
-            InitializeRequest::new(ProtocolVersion::V1)
-                .client_capabilities(capabilities)
-                .client_info(Implementation::new("viz", env!("CARGO_PKG_VERSION")).title("viz")),
-        );
-        let hello = match tokio::time::timeout(INITIALIZE_TIMEOUT, hello).await {
-            Ok(Ok(hello)) if hello.protocol_version == ProtocolVersion::V1 => Ok(hello),
-            Ok(Ok(hello)) => Err(Error::Version(hello.protocol_version.as_u16())),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(Error::Timeout("initialize".to_owned())),
+        let initialized = tokio::time::timeout(INITIALIZE_TIMEOUT, negotiate(&connection, &v2, v1))
+            .await
+            .unwrap_or_else(|_| Err(Error::Timeout("initialize".to_owned())));
+        let initialized = match initialized {
+            Ok(initialized) => initialized,
+            Err(error) => {
+                stop.cancel();
+                dead.cancelled().await;
+                return Err(error);
+            }
         };
-        if hello.is_err() {
-            stop.cancel();
-            dead.cancelled().await;
-        }
-        let hello = hello?;
-        let capabilities = Capabilities::from(&hello);
-        let agent_info = agent_info(&hello);
         Ok(Self {
             connection,
-            capabilities,
-            agent_info,
+            protocol: initialized.protocol,
+            capabilities: initialized.capabilities,
+            agent_info: initialized.agent_info,
             label,
             stop,
             dead,
             _shutdown: shutdown,
         })
+    }
+
+    /// The ACP version this connection runs.
+    #[must_use]
+    pub const fn protocol(&self) -> Protocol {
+        self.protocol
     }
 
     /// Capability decisions for optional methods and content.
@@ -296,13 +282,29 @@ impl Client {
         self.dead.cancelled().await;
     }
 
+    /// Sends a prompt, resolving once the harness accepts it: v2 answers
+    /// with the inserted message, and a v1 prompt counts once written, since
+    /// its answer ends the turn. `queued` fires once the prompt is written.
     pub(super) fn prompt_request(
         &self,
-        request: crate::schema::PromptRequest,
+        request: PromptRequest,
         queued: oneshot::Sender<()>,
-    ) -> impl Future<Output = Result<crate::schema::PromptResponse>> + Send + 'static {
+    ) -> impl Future<Output = Result<Option<PromptResponse>>> + Send + 'static {
         let connection = Arc::clone(&self.connection);
-        async move { connection.prompt(request, queued).await }
+        let protocol = self.protocol;
+        async move {
+            match protocol {
+                Protocol::V2 => connection.prompt(request, queued).await.map(Some),
+                Protocol::V1 => {
+                    let request = v1::prompt(&request)?;
+                    let written = connection.v1_prompt(request).await;
+                    if written.is_ok() && queued.send(()).is_err() {
+                        tracing::trace!("prompt caller stopped waiting");
+                    }
+                    written.map(|()| None)
+                }
+            }
+        }
     }
 
     /// Cancels the active turn and pending permission requests for that
@@ -312,15 +314,6 @@ impl Client {
     /// Returns an error when the notification cannot be sent.
     pub async fn cancel(&self, session: &str) -> Result<()> {
         self.connection.cancel(session).await
-    }
-
-    /// Sends `session/cancel` for an arbitrary session ID (such as a
-    /// harness-native child subagent) on this active connection.
-    ///
-    /// # Errors
-    /// Returns an error when the notification cannot be sent.
-    pub async fn cancel_session_id(&self, session_id: &str) -> Result<()> {
-        self.connection.cancel(session_id).await
     }
 
     /// Best-effort synchronous cancellation for `Drop` guards.
@@ -337,102 +330,42 @@ impl Client {
         setup: &SessionSetup,
         operation: OpenSession<'_>,
     ) -> Result<OpenedSession> {
-        let origin = match operation {
-            OpenSession::New => SessionOrigin::New,
-            OpenSession::Restore { id } => match self.reopen(id, setup).await? {
-                Some(opened) => return Ok(opened),
-                None => SessionOrigin::Fallback,
-            },
-        };
-        let response = self.new_session(setup).await?;
-        Ok(OpenedSession {
-            id: response.session_id,
-            modes: response.modes,
-            options: response.config_options,
-            origin,
-        })
-    }
-
-    /// Resumes or loads an existing session, or returns `None` when the harness
-    /// supports neither or no longer has it.
-    async fn reopen(&self, id: &str, setup: &SessionSetup) -> Result<Option<OpenedSession>> {
-        if self.capabilities().resume {
-            match self.resume_session(id, setup).await {
-                Ok(response) => {
-                    return Ok(Some(OpenedSession::restored(
-                        id,
-                        response.modes,
-                        response.config_options,
-                    )));
-                }
-                Err(error) if error.is_method_missing() || error.is_session_missing() => {}
-                Err(error) => return Err(error),
+        self.validate_setup(setup)?;
+        match self.protocol {
+            Protocol::V1 => v1::open(self, setup, operation).await,
+            Protocol::V2 => {
+                let origin = match operation {
+                    OpenSession::New => SessionOrigin::New,
+                    OpenSession::Restore { id } => {
+                        let request = ResumeSessionRequest::new(id.to_owned(), &setup.cwd)
+                            .additional_directories(setup.additional_directories.clone())
+                            .system_prompt(setup.system_prompt());
+                        match self.request(request).await {
+                            Ok(response) => {
+                                return Ok(OpenedSession {
+                                    id: id.to_owned(),
+                                    options: Some(response.config_options),
+                                    commands: response.available_commands,
+                                    origin: SessionOrigin::Restored,
+                                });
+                            }
+                            Err(error) if error.is_session_missing() => SessionOrigin::Fallback,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                let request = NewSessionRequest::new(&setup.cwd)
+                    .additional_directories(setup.additional_directories.clone())
+                    .system_prompt(setup.system_prompt());
+                let response = self.request(request).await?;
+                Ok(OpenedSession {
+                    id: response.session_id.0.to_string(),
+                    options: Some(response.config_options),
+                    commands: response.available_commands,
+                    origin,
+                })
             }
         }
-        if self.capabilities().load {
-            match self.load_session(id, setup).await {
-                Ok(response) => {
-                    return Ok(Some(OpenedSession::restored(
-                        id,
-                        response.modes,
-                        response.config_options,
-                    )));
-                }
-                Err(error) if error.is_method_missing() || error.is_session_missing() => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(None)
-    }
-
-    /// Creates a session with the requested workspace and negotiated options.
-    ///
-    /// # Errors
-    /// Returns capability, path, or ACP request errors.
-    pub async fn new_session(&self, setup: &SessionSetup) -> Result<NewSessionResponse> {
-        self.validate_setup(setup)?;
-        let request = NewSessionRequest::new(&setup.cwd)
-            .additional_directories(setup.additional_directories.clone())
-            .system_prompt(setup.system_prompt.clone())
-            .config_options(setup.config_options.clone());
-        self.request(request).await
-    }
-
-    /// Loads the session and streams its history through the update sink.
-    ///
-    /// # Errors
-    /// Returns capability, path, or ACP request errors.
-    pub async fn load_session(
-        &self,
-        id: &str,
-        setup: &SessionSetup,
-    ) -> Result<LoadSessionResponse> {
-        require(self.capabilities().load, "session/load")?;
-        self.validate_setup(setup)?;
-        let request = LoadSessionRequest::new(id.to_owned(), &setup.cwd)
-            .additional_directories(setup.additional_directories.clone())
-            .system_prompt(setup.system_prompt.clone())
-            .config_options(setup.config_options.clone());
-        self.with_deadline("session/load".to_owned(), self.connection.load(request, id))
-            .await
-    }
-
-    /// Reopens the session without replaying history.
-    ///
-    /// # Errors
-    /// Returns capability, path, or ACP request errors.
-    pub async fn resume_session(
-        &self,
-        id: &str,
-        setup: &SessionSetup,
-    ) -> Result<ResumeSessionResponse> {
-        require(self.capabilities().resume, "session/resume")?;
-        self.validate_setup(setup)?;
-        let request = ResumeSessionRequest::new(id.to_owned(), &setup.cwd)
-            .additional_directories(setup.additional_directories.clone())
-            .system_prompt(setup.system_prompt.clone())
-            .config_options(setup.config_options.clone());
-        self.request(request).await
     }
 
     /// Forks an existing session into a new session with the same history.
@@ -446,48 +379,47 @@ impl Client {
     ) -> Result<OpenedSession> {
         require(self.capabilities().fork, "session/fork")?;
         self.validate_setup(setup)?;
-        let request = ForkSessionRequest::new(session_id.to_owned(), &setup.cwd)
-            .additional_directories(setup.additional_directories.clone())
-            .system_prompt(setup.system_prompt.clone())
-            .config_options(setup.config_options.clone());
-        let response = self.request(request).await?;
-        Ok(OpenedSession {
-            id: response.session_id,
-            modes: response.modes,
-            options: response.config_options,
-            origin: SessionOrigin::Restored,
-        })
+        match self.protocol {
+            Protocol::V1 => v1::fork(self, session_id, setup).await,
+            Protocol::V2 => {
+                let request = ForkSessionRequest::new(session_id.to_owned(), &setup.cwd)
+                    .additional_directories(setup.additional_directories.clone())
+                    .system_prompt(setup.system_prompt());
+                let response = self.request(request).await?;
+                Ok(OpenedSession {
+                    id: response.session_id.0.to_string(),
+                    options: Some(response.config_options),
+                    commands: response.available_commands,
+                    origin: SessionOrigin::Restored,
+                })
+            }
+        }
     }
 
-    /// Queries prompt-free session options, including legacy mode choices.
+    /// Queries prompt-free session options.
     ///
     /// # Errors
     /// Returns capability, path, or ACP request errors.
-    pub async fn session_options(&self, cwd: &Path) -> Result<Option<SessionOptionsResponse>> {
+    pub async fn session_options(&self, cwd: &Path) -> Result<Option<Vec<SessionConfigOption>>> {
         if !self.capabilities().options {
             return Ok(None);
         }
         validate_path(cwd)?;
-        match self.request(SessionOptionsRequest::new(cwd)).await {
-            Ok(response) => Ok(Some(response)),
+        let options = match self.protocol {
+            Protocol::V1 => v1::session_options(self, cwd).await,
+            Protocol::V2 => self
+                .request(SessionOptionsRequest::new(cwd))
+                .await
+                .map(|response| Some(response.config_options)),
+        };
+        match options {
             Err(error) if error.is_method_missing() => Ok(None),
-            Err(error) => Err(error),
+            options => options,
         }
     }
 
-    /// Changes the session's advertised mode.
-    ///
-    /// # Errors
-    /// Returns ACP request errors.
-    pub async fn set_mode(&self, session: &str, mode: &str) -> Result<SetSessionModeResponse> {
-        self.request(SetSessionModeRequest::new(
-            session.to_owned(),
-            mode.to_owned(),
-        ))
-        .await
-    }
-
-    /// Sets one typed session config option.
+    /// Sets one typed session config option, returning the option list it
+    /// leaves.
     ///
     /// # Errors
     /// Returns ACP request errors.
@@ -496,17 +428,23 @@ impl Client {
         session: &str,
         id: &str,
         value: &OptionValue,
-    ) -> Result<SetSessionConfigOptionResponse> {
-        let value = match value {
-            OptionValue::Boolean(value) => SessionConfigOptionValue::boolean(*value),
-            OptionValue::Select(value) => SessionConfigOptionValue::value_id(value.clone()),
-        };
-        self.request(SetSessionConfigOptionRequest::new(
-            session.to_owned(),
-            id.to_owned(),
-            value,
-        ))
-        .await
+    ) -> Result<Vec<SessionConfigOption>> {
+        match self.protocol {
+            Protocol::V1 => v1::set_option(self, session, id, value).await,
+            Protocol::V2 => {
+                let value = match value {
+                    OptionValue::Boolean(value) => SessionConfigOptionValue::boolean(*value),
+                    OptionValue::Select(value) => SessionConfigOptionValue::id(value.clone()),
+                };
+                self.request(SetSessionConfigOptionRequest::new(
+                    session.to_owned(),
+                    id.to_owned(),
+                    value,
+                ))
+                .await
+                .map(|response| response.config_options)
+            }
+        }
     }
 
     /// Sets a native title, or returns `None` so the caller can persist it
@@ -514,19 +452,25 @@ impl Client {
     ///
     /// # Errors
     /// Returns ACP request errors other than method-not-found.
-    pub async fn set_title(
-        &self,
-        session: &str,
-        title: &str,
-    ) -> Result<Option<SetSessionTitleResponse>> {
+    pub async fn set_title(&self, session: &str, title: &str) -> Result<Option<String>> {
         if !self.capabilities().title {
             return Ok(None);
         }
-        match self
-            .request(SetSessionTitleRequest::new(session.to_owned(), title))
-            .await
-        {
-            Ok(response) => Ok(Some(response)),
+        let titled = match self.protocol {
+            Protocol::V1 => self
+                .request(v1::wire::SetSessionTitleRequest::new(
+                    session.to_owned(),
+                    title,
+                ))
+                .await
+                .map(|response| response.title),
+            Protocol::V2 => self
+                .request(SetSessionTitleRequest::new(session.to_owned(), title))
+                .await
+                .map(|response| response.title),
+        };
+        match titled {
+            Ok(title) => Ok(Some(title)),
             Err(error) if error.is_method_missing() => Ok(None),
             Err(error) => Err(error),
         }
@@ -542,16 +486,9 @@ impl Client {
         for path in &setup.additional_directories {
             validate_path(path)?;
         }
-        if let Some(prompt) = &setup.system_prompt {
-            require(caps.system_prompt, "systemPrompt")?;
-            require(
-                prompt.mode != SystemPromptMode::Override || caps.system_prompt_override,
-                "systemPrompt override",
-            )?;
-        }
         require(
-            setup.config_options.is_empty() || caps.options,
-            "initial configOptions",
+            setup.instructions.is_none() || caps.system_prompt,
+            "systemPrompt",
         )?;
         Ok(())
     }
@@ -560,38 +497,122 @@ impl Client {
     ///
     /// # Errors
     /// Returns capability or ACP request errors.
-    pub async fn close_session(&self, id: &str) -> Result<CloseSessionResponse> {
+    pub async fn close_session(&self, id: &str) -> Result<()> {
         require(self.capabilities().close, "session/close")?;
-        self.request(CloseSessionRequest::new(id.to_owned())).await
+        match self.protocol {
+            Protocol::V1 => self
+                .request(v1::wire::CloseSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+            Protocol::V2 => self
+                .request(CloseSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+        }
     }
 
     /// Sends `session/delete` to the bound harness.
     ///
     /// # Errors
     /// Returns capability or ACP request errors.
-    pub async fn delete_session(&self, id: &str) -> Result<DeleteSessionResponse> {
+    pub async fn delete_session(&self, id: &str) -> Result<()> {
         require(self.capabilities().delete, "session/delete")?;
-        self.request(DeleteSessionRequest::new(id.to_owned())).await
+        match self.protocol {
+            Protocol::V1 => self
+                .request(v1::wire::DeleteSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+            Protocol::V2 => self
+                .request(DeleteSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+        }
     }
 
     /// Sends `session/archive` to the bound harness.
     ///
     /// # Errors
     /// Returns capability or ACP request errors.
-    pub async fn archive_session(&self, id: &str) -> Result<ArchiveSessionResponse> {
+    pub async fn archive_session(&self, id: &str) -> Result<()> {
         require(self.capabilities().archive, "session/archive")?;
-        self.request(ArchiveSessionRequest::new(id.to_owned()))
-            .await
+        match self.protocol {
+            Protocol::V1 => self
+                .request(v1::wire::ArchiveSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+            Protocol::V2 => self
+                .request(ArchiveSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+        }
     }
 
     /// Sends `session/unarchive` to the bound harness.
     ///
     /// # Errors
     /// Returns capability or ACP request errors.
-    pub async fn unarchive_session(&self, id: &str) -> Result<UnarchiveSessionResponse> {
+    pub async fn unarchive_session(&self, id: &str) -> Result<()> {
         require(self.capabilities().archive, "session/unarchive")?;
-        self.request(UnarchiveSessionRequest::new(id.to_owned()))
-            .await
+        match self.protocol {
+            Protocol::V1 => self
+                .request(v1::wire::UnarchiveSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+            Protocol::V2 => self
+                .request(UnarchiveSessionRequest::new(id.to_owned()))
+                .await
+                .map(drop),
+        }
+    }
+}
+
+/// Offers v2, falling back to v1 when the harness answers with v1 or
+/// rejects the v2 request. v1 reads its capabilities from fields v2 renamed,
+/// so a v1 harness gets a second, v1-shaped `initialize`.
+async fn negotiate(
+    connection: &Connection,
+    v2: &InitializeRequest,
+    v1: v1::wire::InitializeRequest,
+) -> Result<Initialized> {
+    let answered = connection.initialize(serde_json::to_value(v2)?).await;
+    let version = match &answered {
+        Ok(value) => value.get("protocolVersion").and_then(Value::as_u64),
+        Err(Error::Protocol { .. }) => Some(1),
+        Err(_) => None,
+    };
+    match version {
+        Some(2) => {
+            let response: InitializeResponse = serde_json::from_value(answered?)?;
+            connection.negotiated(Protocol::V2);
+            Ok(Initialized {
+                protocol: Protocol::V2,
+                capabilities: Capabilities::v2(&response),
+                agent_info: Some(AgentInfo {
+                    name: response.info.name.clone(),
+                    version: response.info.version.clone(),
+                    title: response.info.title.clone(),
+                }),
+            })
+        }
+        Some(1) => {
+            connection.negotiated(Protocol::V1);
+            let response = connection.request(v1).await?;
+            if response.protocol_version != ProtocolVersion::V1 {
+                return Err(Error::Version(response.protocol_version.as_u16()));
+            }
+            Ok(Initialized {
+                protocol: Protocol::V1,
+                capabilities: v1::capabilities(&response),
+                agent_info: v1::agent_info(&response),
+            })
+        }
+        Some(other) => Err(Error::Version(u16::try_from(other).unwrap_or(u16::MAX))),
+        None => Err(answered.err().unwrap_or_else(|| {
+            Error::protocol(
+                "initialize",
+                agent_client_protocol::Error::invalid_params().data("missing protocolVersion"),
+            )
+        })),
     }
 }
 
@@ -635,15 +656,12 @@ pub async fn fork_session(
             setup.additional_directories.clear();
         }
         if !caps.system_prompt {
-            setup.system_prompt = None;
+            setup.instructions = None;
         }
         match agent.fork_session(session_id, &setup).await {
             Ok(opened) => Ok(Some(ForkedSession {
-                session_id: opened.id.0.to_string(),
-                options: with_legacy_modes(
-                    opened.options.map_or_else(Vec::new, normalize),
-                    opened.modes.as_ref(),
-                ),
+                session_id: opened.id,
+                options: opened.options.map_or_else(Vec::new, normalize),
                 attachments: viz_protocol::AttachmentCapabilities {
                     images: caps.image,
                     audio: caps.audio,

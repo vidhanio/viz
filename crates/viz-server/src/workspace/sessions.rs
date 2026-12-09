@@ -10,7 +10,6 @@ use sqlx::SqliteConnection;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use viz_acp::schema::{ContentBlock, SystemPrompt};
 use viz_protocol::{
     ConfigOption, OptionChange, OptionRole, OptionValue, SetupFailure, SetupFailureReason, ThreadId,
 };
@@ -178,7 +177,7 @@ impl Workspace {
         slot.close().await;
         let (_, config) = self.harness(Some(&harness))?;
         let mut setup = viz_acp::SessionSetup::new(&checkout.cwd);
-        setup.system_prompt = Some(self.agent.system_prompt(thread));
+        setup.instructions = Some(self.agent.instructions(thread));
         setup.additional_directories = additional_directories
             .into_iter()
             .map(PathBuf::from)
@@ -741,9 +740,8 @@ impl AgentContext {
     }
 
     /// System instructions for `thread`, appended to the harness's own.
-    pub(super) fn system_prompt(&self, thread: ThreadId) -> SystemPrompt {
-        let text = instructions(thread, &self.environment);
-        SystemPrompt::new(vec![ContentBlock::from(text)])
+    pub(super) fn instructions(&self, thread: ThreadId) -> String {
+        instructions(thread, &self.environment)
     }
 }
 

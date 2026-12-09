@@ -1,14 +1,13 @@
 //! Caller-mediated ACP requests. Waiting for a user never blocks the reader.
+//!
+//! Questions arrive in v2's shape; the v1 adapter converts its own requests
+//! and answers.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    future::Future,
-    pin::Pin,
-};
+use std::{collections::HashMap, future::Future, pin::Pin};
 
 use agent_client_protocol::{
     Error, JsonRpcMessage, JsonRpcResponse, RawJsonRpcId, RawJsonRpcParams, RawJsonRpcRequest,
-    RawJsonRpcResponse,
+    RawJsonRpcResponse, schema::IndexMap,
 };
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde_json::Value;
@@ -19,21 +18,21 @@ use viz_protocol::{
 };
 
 use crate::{
-    local_io::{Host, TerminalAccess},
+    local_io::TerminalAccess,
     schema::{
-        AgentRequest, BooleanConfigOptionCapabilities, ClientCapabilities,
-        ClientSessionCapabilities, CompactionCapabilities, CreateElicitationRequest,
+        AgentRequest, CancelledPermissionOutcome, ClientCapabilities, CreateElicitationRequest,
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
-        ElicitationMode, ElicitationScope, ElicitationUrlCapabilities, NoticeCapabilities,
-        PermissionOptionId, PermissionOptionKind, PlanCapabilities, RequestPermissionOutcome,
-        RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-        SessionConfigOptionsCapabilities, SessionId, SubagentCapabilities,
-        WaitForTerminalExitRequest,
+        ElicitationMode, ElicitationScope, ElicitationUrlCapabilities, PermissionOptionId,
+        PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SelectedPermissionOutcome,
     },
 };
 
 const MAX_INCOMING_REQUESTS: usize = 32;
+
+/// The JSON a harness request is answered with.
+pub type Answer = Result<Value, Error>;
 
 /// Optional client-side services and the channel that receives their requests.
 #[derive(Debug, Default, Clone)]
@@ -52,21 +51,10 @@ pub struct ClientRequest {
 }
 
 impl ClientEvents {
+    /// What a v2 harness may ask of this client.
     #[must_use]
     pub fn capabilities(&self) -> ClientCapabilities {
-        let caps = ClientCapabilities::new()
-            .terminal(self.terminals == TerminalAccess::Local)
-            .plan(PlanCapabilities::new())
-            .subagents(SubagentCapabilities::new())
-            .session(
-                ClientSessionCapabilities::new()
-                    .compaction(CompactionCapabilities::new())
-                    .notices(NoticeCapabilities::new())
-                    .config_options(
-                        SessionConfigOptionsCapabilities::new()
-                            .boolean(BooleanConfigOptionCapabilities::new()),
-                    ),
-            );
+        let caps = ClientCapabilities::new();
         if self.requests.is_some() {
             caps.elicitation(
                 ElicitationCapabilities::new()
@@ -86,12 +74,12 @@ pub struct Incoming {
 }
 
 struct Pending {
-    session: Option<SessionId>,
+    session: Option<String>,
     elicitation_id: Option<String>,
     cancel: CancellationToken,
 }
 
-type Reply = Pin<Box<dyn Future<Output = (RawJsonRpcId, Result<Value, Error>)> + Send>>;
+type Reply = Pin<Box<dyn Future<Output = (RawJsonRpcId, Answer)> + Send>>;
 
 impl Incoming {
     pub fn new(events: ClientEvents) -> Self {
@@ -102,27 +90,32 @@ impl Incoming {
         }
     }
 
-    /// Dispatches one harness request, returning a response when it can be
-    /// answered immediately. Waiting requests are answered by [`Self::answer`].
+    /// Refuses a request over the concurrency limit or reusing a pending id.
+    pub fn refuse(&self, id: &RawJsonRpcId, method: &str) -> Option<RawJsonRpcResponse> {
+        if self.pending.len() == MAX_INCOMING_REQUESTS {
+            tracing::warn!(%method, "ACP incoming request concurrency limit reached");
+            return Some(response(
+                id.clone(),
+                Err(Error::internal_error().data("too many concurrent ACP requests")),
+            ));
+        }
+        if self.pending.contains_key(id) {
+            return Some(response(id.clone(), Err(Error::invalid_request())));
+        }
+        None
+    }
+
+    /// Dispatches one v2 harness request, returning a response when it can
+    /// be answered immediately. Waiting requests are answered by
+    /// [`Self::answer`].
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
     )]
-    pub async fn dispatch(
-        &mut self,
-        host: &mut Host,
-        request: RawJsonRpcRequest,
-    ) -> Option<RawJsonRpcResponse> {
+    pub fn dispatch(&mut self, request: RawJsonRpcRequest) -> Option<RawJsonRpcResponse> {
         let RawJsonRpcRequest { id, method, params } = request;
-        if self.pending.len() == MAX_INCOMING_REQUESTS {
-            tracing::warn!(%method, "ACP incoming request concurrency limit reached");
-            return Some(response(
-                id,
-                Err(Error::internal_error().data("too many concurrent ACP requests")),
-            ));
-        }
-        if self.pending.contains_key(&id) {
-            return Some(response(id, Err(Error::invalid_request())));
+        if let Some(refused) = self.refuse(&id, &method) {
+            return Some(refused);
         }
         let params = params.map_or(Value::Null, RawJsonRpcParams::into_value);
         let request = match AgentRequest::parse_message(&method, &params) {
@@ -131,30 +124,31 @@ impl Incoming {
         };
         match request {
             AgentRequest::RequestPermissionRequest(request) => {
-                let result = permission_response(auto_approve_option(&request)).into_json(&method);
-                Some(response(id, result))
+                Some(Self::permission(id, &request, |answer| {
+                    answer.clone().into_json(&method)
+                }))
             }
             AgentRequest::CreateElicitationRequest(request) => {
-                self.elicit(id, method.to_string(), request)
-            }
-            AgentRequest::WaitForTerminalExitRequest(request) => {
-                self.wait_for_terminal(host, id, method.to_string(), request)
-            }
-            AgentRequest::CreateTerminalRequest(request) => {
-                Some(response(id, host.create_terminal(request, &method).await))
-            }
-            AgentRequest::TerminalOutputRequest(request) => {
-                Some(response(id, host.terminal_output(&request, &method)))
-            }
-            AgentRequest::KillTerminalRequest(request) => {
-                Some(response(id, host.kill_terminal(&request, &method)))
-            }
-            AgentRequest::ReleaseTerminalRequest(request) => {
-                Some(response(id, host.release_terminal(&request, &method)))
+                self.elicit(id, *request, move |answer| {
+                    answer.clone().into_json(&method)
+                })
             }
             // ACP requests this client does not serve, including future kinds.
             _ => Some(response(id, Err(Error::method_not_found()))),
         }
+    }
+
+    /// Answers a permission request at once, encoding the answer in the
+    /// harness's version.
+    pub fn permission(
+        id: RawJsonRpcId,
+        request: &RequestPermissionRequest,
+        encode: impl FnOnce(&RequestPermissionResponse) -> Answer,
+    ) -> RawJsonRpcResponse {
+        response(
+            id,
+            encode(&permission_response(auto_approve_option(request))),
+        )
     }
 
     pub async fn answer(&mut self) -> RawJsonRpcResponse {
@@ -168,11 +162,7 @@ impl Incoming {
 
     pub fn cancel_session(&self, session: &str) {
         for pending in self.pending.values() {
-            if pending
-                .session
-                .as_ref()
-                .is_some_and(|id| id.0.as_ref() == session)
-            {
+            if pending.session.as_deref() == Some(session) {
                 pending.cancel.cancel();
             }
         }
@@ -199,27 +189,14 @@ impl Incoming {
         self.pending.clear();
     }
 
-    /// Defers `reply` until the client answers or the request is cancelled.
-    fn defer(
+    /// Answers with `reply` once it resolves, or with a cancellation once the
+    /// request or `session`'s turn is cancelled.
+    pub fn defer(
         &mut self,
         id: RawJsonRpcId,
-        pending: Pending,
-        reply: impl Future<Output = Result<Value, Error>> + Send + 'static,
+        session: Option<String>,
+        reply: impl Future<Output = Answer> + Send + 'static,
     ) {
-        self.pending.insert(id.clone(), pending);
-        self.replies
-            .push(Box::pin(async move { (id, reply.await) }));
-    }
-
-    fn wait_for_terminal(
-        &mut self,
-        host: &mut Host,
-        id: RawJsonRpcId,
-        method: String,
-        request: WaitForTerminalExitRequest,
-    ) -> Option<RawJsonRpcResponse> {
-        host.flush();
-        let wait = host.wait_for_exit(&request.session_id, &request.terminal_id);
         let cancel = CancellationToken::new();
         let reply = {
             let cancel = cancel.clone();
@@ -227,33 +204,44 @@ impl Incoming {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => Err(Error::request_cancelled()),
-                    result = wait => result.and_then(|reply| reply.into_json(&method)),
+                    result = reply => result,
                 }
             }
         };
-        self.defer(
+        self.insert(
             id,
             Pending {
-                session: Some(request.session_id),
+                session,
                 elicitation_id: None,
                 cancel,
             },
             reply,
         );
-        None
     }
 
-    /// Turns a form or URL elicitation into the caller's request. Other
-    /// elicitation modes are not advertised and report the missing method.
+    fn insert(
+        &mut self,
+        id: RawJsonRpcId,
+        pending: Pending,
+        reply: impl Future<Output = Answer> + Send + 'static,
+    ) {
+        self.pending.insert(id.clone(), pending);
+        self.replies
+            .push(Box::pin(async move { (id, reply.await) }));
+    }
+
+    /// Turns a form or URL elicitation into the caller's request, encoding
+    /// the answer in the harness's version. Other elicitation modes are not
+    /// advertised and report the missing method.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
     )]
-    fn elicit(
+    pub fn elicit(
         &mut self,
         id: RawJsonRpcId,
-        method: String,
         request: CreateElicitationRequest,
+        encode: impl FnOnce(&CreateElicitationResponse) -> Answer + Send + 'static,
     ) -> Option<RawJsonRpcResponse> {
         let (session, elicitation_id, body, is_url) = match request.mode {
             ElicitationMode::Form(form) => {
@@ -300,10 +288,10 @@ impl Incoming {
                         })
                     }
                 };
-                CreateElicitationResponse::new(action).into_json(&method)
+                encode(&CreateElicitationResponse::new(action))
             }
         };
-        self.defer(
+        self.insert(
             id,
             Pending {
                 session,
@@ -320,9 +308,9 @@ impl Incoming {
     clippy::wildcard_enum_match_arm,
     reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
 )]
-fn elicitation_session(scope: ElicitationScope) -> Option<SessionId> {
+fn elicitation_session(scope: ElicitationScope) -> Option<String> {
     match scope {
-        ElicitationScope::Session(scope) => Some(scope.session_id),
+        ElicitationScope::Session(scope) => Some(scope.session_id.0.to_string()),
         // Request-scoped elicitation has no session to attach.
         _ => None,
     }
@@ -373,7 +361,7 @@ fn auto_approve_option(request: &RequestPermissionRequest) -> Option<PermissionO
 fn elicitation_action(answer: RequestAnswer) -> ElicitationAction {
     match answer {
         RequestAnswer::Accept { fields } => {
-            let content: BTreeMap<_, _> = fields
+            let content: IndexMap<_, _> = fields
                 .into_iter()
                 .map(|(key, value)| {
                     let value = match value {
@@ -397,13 +385,14 @@ fn elicitation_action(answer: RequestAnswer) -> ElicitationAction {
 }
 
 fn permission_response(choice: Option<PermissionOptionId>) -> RequestPermissionResponse {
-    RequestPermissionResponse::new(choice.map_or(RequestPermissionOutcome::Cancelled, |id| {
-        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id))
-    }))
+    RequestPermissionResponse::new(choice.map_or_else(
+        || RequestPermissionOutcome::Cancelled(CancelledPermissionOutcome::new()),
+        |id| RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)),
+    ))
 }
 
 /// Builds a raw JSON-RPC response from an ACP result.
-fn response(id: impl Into<RawJsonRpcId>, result: Result<Value, Error>) -> RawJsonRpcResponse {
+pub fn response(id: impl Into<RawJsonRpcId>, result: Result<Value, Error>) -> RawJsonRpcResponse {
     RawJsonRpcResponse::new(id, result.map_err(|error| Box::new(error.into())))
 }
 

@@ -99,7 +99,8 @@ def dispatch(method, params):
         if not os.environ.get("ECHO_ACP_NO_FORK"):
             session_caps["fork"] = {}
         return {
-            "protocolVersion": params["protocolVersion"],
+            # A v1 agent answers any offered version with the one it speaks.
+            "protocolVersion": 1,
             "agentInfo": {"name": "viz-echo", "version": "1", "title": "Viz Echo"},
             "agentCapabilities": {
                 "loadSession": True,

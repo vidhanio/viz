@@ -82,7 +82,7 @@ impl Workspace {
         {
             let (_, config) = self.harness(Some(&source.harness))?;
             let mut setup = viz_acp::SessionSetup::new(&source.cwd);
-            setup.system_prompt = Some(self.agent.system_prompt(new_thread));
+            setup.instructions = Some(self.agent.instructions(new_thread));
             setup.additional_directories = source
                 .additional_directories
                 .iter()

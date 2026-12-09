@@ -3,10 +3,11 @@
 
 use std::{borrow::Cow, path::Path};
 
+use agent_client_protocol::schema::MaybeUndefined;
 use serde_json::Value;
 use viz_protocol::{
     ContentBlock, ContentKind, Exit, FileOperation, FileTarget, Location, Review, SearchMatch,
-    Terminal, ToolCall, ToolCallStatus, ToolContent, ToolDiff, ToolPayload,
+    Terminal, ToolCall, ToolCallStatus, ToolContent, ToolPayload,
 };
 
 use crate::schema::{
@@ -17,14 +18,6 @@ use crate::schema::{
 /// 20 MiB of media expands to about 27 MiB in base64.
 const TOOL_CONTENT_BYTES: usize = 28 * 1024 * 1024;
 const TOOL_OUTPUT_BYTES: usize = 1024 * 1024;
-
-/// Metadata that streams a terminal and is not kept as metadata.
-const TERMINAL_META: [&str; 4] = [
-    "terminal_info",
-    "terminal_output",
-    "terminal_output_delta",
-    "terminal_exit",
-];
 
 const MAX_SEARCH_MATCHES: usize = 60;
 const SEARCH_OUTPUT_BYTES: usize = 32_768;
@@ -85,57 +78,73 @@ const SUMMARY_KEYS: [&str; 10] = [
 const REVIEW_PREFIX: &str = "guardian_assessment:";
 const REVIEW_TITLE_LIMIT: usize = 200;
 
-/// One report's fields, from a `tool_call` or a `tool_call_update`.
+/// One report's fields: a `tool_call_update`, streamed content, or the
+/// latest state of the call's terminals.
 #[derive(Debug, Default)]
 pub struct ToolFields {
     title: Option<String>,
     name: Option<String>,
     kind: Option<ToolKind>,
     status: Option<AcpStatus>,
+    /// Replaces the call's content.
     content: Option<Vec<ToolCallContent>>,
+    /// Appends to the call's content.
+    appended: Vec<ToolCallContent>,
     locations: Option<Vec<ToolCallLocation>>,
     raw_input: Option<Value>,
     raw_output: Option<Value>,
     meta: Option<Meta>,
+    /// Snapshots of the call's terminals.
+    terminals: Vec<Terminal>,
 }
 
 impl ToolFields {
     /// The status this report sets, if it sets one.
-    pub(crate) const fn status(&self) -> Option<AcpStatus> {
-        self.status
+    pub const fn status(&self) -> Option<&AcpStatus> {
+        self.status.as_ref()
     }
-}
 
-impl From<schema::ToolCall> for ToolFields {
-    fn from(call: schema::ToolCall) -> Self {
+    /// Replaces the call's terminals with these snapshots.
+    pub fn set_terminals(&mut self, terminals: Vec<Terminal>) {
+        self.terminals = terminals;
+    }
+
+    /// A report that appends one content item.
+    pub fn appended(content: ToolCallContent) -> Self {
         Self {
-            title: Some(call.title),
-            name: call.name,
-            kind: Some(call.kind),
-            status: Some(call.status),
-            content: Some(call.content),
-            locations: Some(call.locations),
-            raw_input: call.raw_input,
-            raw_output: call.raw_output,
-            meta: call.meta,
+            appended: vec![content],
+            ..Self::default()
         }
     }
 }
 
 impl From<ToolCallUpdate> for ToolFields {
     fn from(update: ToolCallUpdate) -> Self {
-        let fields = update.fields;
         Self {
-            title: fields.title,
-            name: fields.name,
-            kind: fields.kind,
-            status: fields.status,
-            content: fields.content,
-            locations: fields.locations,
-            raw_input: fields.raw_input,
-            raw_output: fields.raw_output,
-            meta: update.meta,
+            title: defined(update.title),
+            name: defined(update.name),
+            kind: defined(update.kind),
+            status: defined(update.status),
+            // An explicit null clears the content.
+            content: match update.content {
+                MaybeUndefined::Value(content) => Some(content),
+                MaybeUndefined::Null => Some(Vec::new()),
+                MaybeUndefined::Undefined => None,
+            },
+            appended: Vec::new(),
+            locations: defined(update.locations),
+            raw_input: defined(update.raw_input),
+            raw_output: defined(update.raw_output),
+            meta: defined(update.meta),
+            terminals: Vec::new(),
         }
+    }
+}
+
+fn defined<T>(value: MaybeUndefined<T>) -> Option<T> {
+    match value {
+        MaybeUndefined::Value(value) => Some(value),
+        MaybeUndefined::Null | MaybeUndefined::Undefined => None,
     }
 }
 
@@ -192,16 +201,18 @@ fn input_changed(call: &ToolCall, fields: &ToolFields) -> bool {
                     .iter()
                     .any(|item| matches!(item, ToolCallContent::Diff(_)))
         })
+        || fields
+            .appended
+            .iter()
+            .any(|item| matches!(item, ToolCallContent::Diff(_)))
 }
 
-fn output_changed(call: &ToolCall, fields: &ToolFields, input_changed: bool) -> bool {
+const fn output_changed(call: &ToolCall, fields: &ToolFields, input_changed: bool) -> bool {
     input_changed
         || fields.content.is_some()
+        || !fields.appended.is_empty()
+        || !fields.terminals.is_empty()
         || fields.raw_output.is_some()
-        || fields
-            .meta
-            .as_ref()
-            .is_some_and(|meta| TERMINAL_META.iter().any(|key| meta.contains_key(*key)))
         || (fields.status.is_some() && call.display_output.is_some())
 }
 
@@ -216,7 +227,7 @@ fn apply_fields(call: &mut ToolCall, fields: ToolFields, observed_at: i64) {
         call.kind = kind_name(kind);
     }
     if let Some(status) = fields.status {
-        set_status(call, tool_status(status), observed_at);
+        set_status(call, tool_status(&status), observed_at);
     }
     call.started_at.get_or_insert(observed_at);
     if let Some(input) = fields.raw_input {
@@ -226,10 +237,15 @@ fn apply_fields(call: &mut ToolCall, fields: ToolFields, observed_at: i64) {
         apply_raw_output(call, output);
     }
     if let Some(content) = fields.content {
-        replace_content(call, content);
+        call.content.clear();
+        append_content(call, content);
+    }
+    append_content(call, fields.appended);
+    for terminal in fields.terminals {
+        fill_terminal(call, terminal);
     }
     if let Some(meta) = fields.meta {
-        read_meta(call, meta);
+        call.meta.get_or_insert_default().extend(meta);
     }
     if let Some(locations) = fields.locations {
         apply_locations(call, locations);
@@ -258,39 +274,72 @@ fn apply_raw_output(call: &mut ToolCall, output: Value) {
     call.raw_output = Some(bound_raw_output(output).into());
 }
 
-fn replace_content(call: &mut ToolCall, content: Vec<ToolCallContent>) {
-    call.content.clear();
+fn append_content(call: &mut ToolCall, content: Vec<ToolCallContent>) {
+    if content.is_empty() {
+        return;
+    }
     for item in content {
-        let item = match item {
-            ToolCallContent::Diff(diff) => ToolContent::Diff(ToolDiff::new(
-                diff.path.to_string_lossy().into_owned(),
-                diff.old_text,
-                diff.new_text,
-            )),
-            ToolCallContent::Content(content) => {
-                ToolContent::Block(Box::new(block(content.content)))
+        match item {
+            ToolCallContent::Diff(diff) => {
+                call.content.extend(
+                    crate::diff::tool_diffs(&diff)
+                        .into_iter()
+                        .map(ToolContent::Diff),
+                );
             }
+            ToolCallContent::Content(content) => call
+                .content
+                .push(ToolContent::Block(Box::new(block(content.content)))),
             ToolCallContent::Terminal(terminal) => {
-                ensure_terminal(call, &terminal.terminal_id.0);
-                ToolContent::Terminal(terminal.terminal_id.0.to_string())
+                let id = terminal.terminal_id.0.to_string();
+                ensure_terminal(call, &id);
+                if !call.content.contains(&ToolContent::Terminal(id.clone())) {
+                    call.content.push(ToolContent::Terminal(id));
+                }
             }
-            ToolCallContent::Session(session) => ToolContent::Session {
+            ToolCallContent::Session(session) => call.content.push(ToolContent::Session {
                 session_id: session.session_id.0.to_string(),
-            },
+            }),
             // Future ACP tool content kinds have no viz representation yet.
-            _ => continue,
-        };
-        call.content.push(item);
+            ToolCallContent::Other(_) | _ => {}
+        }
     }
     bound_content(&mut call.content);
+}
+
+/// Replaces a terminal's output and exit with its latest snapshot.
+fn fill_terminal(call: &mut ToolCall, snapshot: Terminal) {
+    if snapshot.exit.is_some() {
+        call.exit.clone_from(&snapshot.exit);
+    }
+    let id = snapshot.id.clone();
+    *ensure_terminal(call, &id) = snapshot;
+}
+
+/// Fills a call's terminals from `lookup` and renormalizes the call when any
+/// changed.
+pub fn fill_terminals(call: &mut ToolCall, lookup: impl Fn(&str) -> Option<Terminal>) {
+    let snapshots: Vec<Terminal> = call
+        .terminals
+        .iter()
+        .filter_map(|terminal| lookup(&terminal.id))
+        .filter(|snapshot| !call.terminals.contains(snapshot))
+        .collect();
+    if snapshots.is_empty() {
+        return;
+    }
+    for snapshot in snapshots {
+        fill_terminal(call, snapshot);
+    }
+    normalize_output(call);
 }
 
 fn apply_locations(call: &mut ToolCall, locations: Vec<ToolCallLocation>) {
     call.locations = locations
         .into_iter()
         .map(|location| FileTarget {
-            path: location.path.to_string_lossy().into_owned(),
-            location: line_range(location.line, None),
+            path: location.path.into_inner().to_string_lossy().into_owned(),
+            location: line_range(location.line.map(std::num::NonZero::get), None),
         })
         .collect();
 }
@@ -310,51 +359,6 @@ fn ensure_terminal<'a>(call: &'a mut ToolCall, id: &str) -> &'a mut Terminal {
             call.terminals.len() - 1
         });
     &mut call.terminals[index]
-}
-
-/// Keeps `meta`, reading the terminal stream that harnesses send there
-/// (`terminal_output` for a shown terminal, `terminal_output_delta` for
-/// other commands).
-fn read_meta(call: &mut ToolCall, mut meta: Meta) {
-    let [info, output, delta, exit] = TERMINAL_META.map(|key| meta.remove(key));
-    if let Some(id) = info.as_ref().and_then(terminal_id) {
-        ensure_terminal(call, id);
-    }
-    read_streams(call, [output, delta]);
-    if let Some(status) = exit {
-        read_exit(call, &status);
-    }
-    if !meta.is_empty() {
-        call.meta.get_or_insert_default().extend(meta);
-    }
-}
-
-fn read_streams(call: &mut ToolCall, chunks: [Option<Value>; 2]) {
-    for chunk in chunks.into_iter().flatten() {
-        let Some(data) = chunk.get("data").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(id) = terminal_id(&chunk) {
-            let terminal = ensure_terminal(call, id);
-            terminal.output.push_str(data);
-            terminal.truncated |= retain_tail(&mut terminal.output, TOOL_OUTPUT_BYTES);
-        }
-    }
-}
-
-fn read_exit(call: &mut ToolCall, status: &Value) {
-    let Some(id) = terminal_id(status) else {
-        return;
-    };
-    let exit = Exit {
-        code: status.get("exit_code").and_then(Value::as_i64),
-        signal: status
-            .get("signal")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    };
-    ensure_terminal(call, id).exit = Some(exit.clone());
-    call.exit = Some(exit);
 }
 
 /// Reads the review out of the raw event codex-acp attaches.
@@ -656,15 +660,6 @@ fn kind_name(kind: ToolKind) -> Option<String> {
         .and_then(|value| value.as_str().map(str::to_owned))
 }
 
-fn retain_tail(text: &mut String, limit: usize) -> bool {
-    let excess = text.len().saturating_sub(limit);
-    if excess == 0 {
-        return false;
-    }
-    text.drain(..text.ceil_char_boundary(excess));
-    true
-}
-
 fn bound_raw_output(output: Value) -> Value {
     if let Value::String(mut text) = output {
         bound_json_string(&mut text, TOOL_OUTPUT_BYTES - 2);
@@ -732,10 +727,6 @@ fn bound_content(content: &mut Vec<ToolContent>) {
     content.extend(kept.into_iter().rev());
 }
 
-fn terminal_id(value: &Value) -> Option<&str> {
-    value.get("terminal_id").and_then(Value::as_str)
-}
-
 /// The exit code in a command's raw output: `exit_code` or `exitCode`, at the
 /// top or under `details` or `metadata`.
 fn exit_code(output: &Value) -> Option<i64> {
@@ -755,7 +746,7 @@ fn exit_code(output: &Value) -> Option<i64> {
     clippy::wildcard_enum_match_arm,
     reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
 )]
-const fn tool_status(status: AcpStatus) -> ToolCallStatus {
+const fn tool_status(status: &AcpStatus) -> ToolCallStatus {
     match status {
         AcpStatus::InProgress => ToolCallStatus::InProgress,
         AcpStatus::Completed => ToolCallStatus::Completed,
@@ -1135,7 +1126,7 @@ pub fn block(content: schema::ContentBlock) -> ContentBlock {
         schema::ContentBlock::Audio(_) => ContentKind::Audio,
         schema::ContentBlock::ResourceLink(_) => ContentKind::ResourceLink,
         schema::ContentBlock::Resource(_) => ContentKind::Resource,
-        _ => ContentKind::Other,
+        schema::ContentBlock::Skill(_) | schema::ContentBlock::Other(_) | _ => ContentKind::Other,
     };
     let payload = serde_json::to_value(content).expect("ACP content blocks contain JSON values");
     ContentBlock {

@@ -1,18 +1,22 @@
-//! Opt-in ACP terminal operations on the client's host.
+//! Opt-in v1 terminal operations on the client's host.
 //!
-//! [`Host`] routes terminal requests and bounds retained output;
+//! v1 harnesses run commands through the client; v2 harnesses own their
+//! terminals and report them as session updates. [`Host`] serves the v1
+//! terminal requests, bounds retained output, and reports each change as the
+//! v2 terminal update the core folds.
 //! [`run_terminal`] owns each terminal child, captures its pipes, and reports
 //! its one exit event.
 
 use std::{
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
-use agent_client_protocol::{Error, JsonRpcResponse as _};
+use agent_client_protocol::{Error, JsonRpcResponse as _, schema::MaybeUndefined};
+use base64::Engine as _;
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
@@ -21,19 +25,17 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
-use viz_protocol::{Exit, ToolCall};
 
 use crate::{
     process::{ExitWatcher, ProcessGroup, runtime_env},
-    schema::{
+    schema,
+    v1::wire::{
         CreateTerminalRequest, CreateTerminalResponse, KillTerminalRequest, KillTerminalResponse,
         ReleaseTerminalRequest, ReleaseTerminalResponse, SessionId, TerminalExitStatus, TerminalId,
         TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitResponse,
     },
-    tool::normalize_output,
 };
 
-const TERMINAL_HISTORY: usize = 16;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const OUTPUT_DEFAULT: u64 = 64 * 1024;
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
@@ -54,7 +56,9 @@ pub struct Host {
     root: Option<PathBuf>,
     exits: ExitWatcher,
     terminals: HashMap<TerminalId, Terminal>,
-    recent: VecDeque<(SessionId, TerminalId, TerminalOutputResponse)>,
+    /// Terminals whose output or exit changed since [`Self::changed`] last
+    /// reported them, with the last snapshot of one that is gone.
+    changed: HashMap<TerminalId, Option<Snapshot>>,
     events: mpsc::Sender<(TerminalId, Event)>,
     receiver: mpsc::Receiver<(TerminalId, Event)>,
     shutdown: CancellationToken,
@@ -122,7 +126,7 @@ impl Host {
             terminals: HashMap::new(),
             shutdown: CancellationToken::new(),
             processes: TaskTracker::new(),
-            recent: VecDeque::new(),
+            changed: HashMap::new(),
             events,
             receiver,
         })
@@ -266,6 +270,7 @@ impl Host {
             },
         };
         self.terminals.insert(id.clone(), terminal);
+        self.changed.insert(id.clone(), None);
         self.processes.spawn(run_terminal(
             child,
             group,
@@ -290,19 +295,6 @@ impl Host {
             TerminalState::Exited(exit) => exit.clone(),
         };
         Some(terminal.output.snapshot(exit))
-    }
-
-    pub fn tool_output(
-        &self,
-        session: &SessionId,
-        id: &TerminalId,
-    ) -> Option<TerminalOutputResponse> {
-        self.output(session, id).or_else(|| {
-            self.recent
-                .iter()
-                .find(|(owner, terminal, _)| owner == session && terminal == id)
-                .map(|(_, _, output)| output.clone())
-        })
     }
 
     pub async fn update(&mut self) {
@@ -335,6 +327,7 @@ impl Host {
             .terminals
             .get_mut(id)
             .expect("terminal retained through exit");
+        self.changed.entry(id.clone()).or_insert(None);
         match event {
             Event::Output(bytes) => terminal.output.push(&bytes),
             Event::Exit(exit) => {
@@ -349,17 +342,16 @@ impl Host {
                 let released = *released;
                 let status = status.clone();
                 terminal.state = TerminalState::Exited(exit.clone());
-                if let Some(exit) = exit {
-                    let output = terminal.output.snapshot(Some(exit.clone()));
-                    self.recent
-                        .push_back((terminal.session.clone(), id.clone(), output));
-                    if self.recent.len() > TERMINAL_HISTORY {
-                        self.recent.pop_front();
-                    }
-                    status.send_replace(Some(exit));
+                if let Some(exit) = &exit {
+                    status.send_replace(Some(exit.clone()));
                 }
-                if released {
-                    self.terminals.remove(id);
+                if released && let Some(terminal) = self.terminals.remove(id) {
+                    let output = terminal.output.snapshot(exit);
+                    let snapshot = Snapshot {
+                        session: terminal.session,
+                        output,
+                    };
+                    self.changed.insert(id.clone(), Some(snapshot));
                 }
             }
         }
@@ -380,27 +372,27 @@ impl Host {
         }
     }
 
-    /// Fills a call's terminals with the output this host retained for the
-    /// session and renormalizes the call when anything changed.
-    pub(crate) fn fill_tool_terminals(&self, session: &SessionId, tool: &mut ToolCall) {
-        let mut updated = false;
-        for terminal in &mut tool.terminals {
-            if let Some(output) = self.tool_output(session, &TerminalId::new(terminal.id.clone())) {
-                updated = true;
-                terminal.output = output.output;
-                terminal.truncated = output.truncated;
-                terminal.exit = output.exit_status.map(|status| Exit {
-                    code: status.exit_code.map(i64::from),
-                    signal: status.signal,
-                });
-                if terminal.exit.is_some() {
-                    tool.exit.clone_from(&terminal.exit);
-                }
-            }
-        }
-        if updated {
-            normalize_output(tool);
-        }
+    /// A replacement snapshot of each terminal that changed since the last
+    /// call, as the v2 updates the core folds.
+    pub(crate) fn changed(&mut self) -> Vec<schema::UpdateSessionNotification> {
+        let terminals = &self.terminals;
+        self.changed
+            .drain()
+            .filter_map(|(id, gone)| {
+                let Snapshot { session, output } = gone.or_else(|| {
+                    let terminal = terminals.get(&id)?;
+                    let exit = match &terminal.state {
+                        TerminalState::Running { .. } => None,
+                        TerminalState::Exited(exit) => exit.clone(),
+                    };
+                    Some(Snapshot {
+                        session: terminal.session.clone(),
+                        output: terminal.output.snapshot(exit),
+                    })
+                })?;
+                Some(snapshot_update(&session, &id, output))
+            })
+            .collect()
     }
 
     pub fn cancel_session(&self, session: &str) {
@@ -410,6 +402,33 @@ impl Host {
             }
         }
     }
+}
+
+/// A terminal's output and exit at one point, for the session it belongs to.
+struct Snapshot {
+    session: SessionId,
+    output: TerminalOutputResponse,
+}
+
+/// A terminal snapshot as a v2 terminal update.
+fn snapshot_update(
+    session: &SessionId,
+    id: &TerminalId,
+    output: TerminalOutputResponse,
+) -> schema::UpdateSessionNotification {
+    let mut update = schema::TerminalUpdate::new(id.0.to_string());
+    let data = base64::engine::general_purpose::STANDARD.encode(output.output.as_bytes());
+    update.output = MaybeUndefined::Value(schema::TerminalOutput::new(data));
+    if let Some(exit) = output.exit_status {
+        let mut status = schema::TerminalExitStatus::new();
+        status.exit_code = exit.exit_code.map(i64::from);
+        status.signal = exit.signal;
+        update.exit_status = MaybeUndefined::Value(status);
+    }
+    schema::UpdateSessionNotification::new(
+        session.0.to_string(),
+        schema::SessionUpdate::TerminalUpdate(update),
+    )
 }
 
 enum Event {

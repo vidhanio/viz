@@ -16,17 +16,23 @@ use crate::Error;
 /// How far a prompt got before its failure was observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptProgress {
-    /// The prompt frame was never queued for the harness.
-    Unqueued,
-    /// The prompt frame was queued, but no update proves it executed.
-    Queued,
+    /// The prompt was never written to the harness.
+    Unsent,
+    /// The prompt was written, but the harness never answered it.
+    Sent,
+    /// A v2 harness refused the prompt before inserting it.
+    Rejected,
+    /// The harness accepted the prompt: a v2 harness inserted it, or a v1
+    /// harness, which cannot refuse a prompt apart from failing it, got it.
+    Accepted,
 }
 
 impl PromptProgress {
     const fn certainty(self) -> RunFailureCertainty {
         match self {
-            Self::Unqueued => RunFailureCertainty::NotDelivered,
-            Self::Queued => RunFailureCertainty::PossiblyExecuted,
+            Self::Unsent => RunFailureCertainty::NotDelivered,
+            Self::Rejected => RunFailureCertainty::RejectedBeforeExecution,
+            Self::Sent | Self::Accepted => RunFailureCertainty::PossiblyExecuted,
         }
     }
 }
@@ -235,11 +241,10 @@ impl std::error::Error for TurnFailure {}
 impl Error {
     /// Classifies a failed prompt.
     ///
-    /// `progress` comes from the turn loop: only a prompt that was never queued
-    /// proves `not_delivered`. Once queued, the harness may have received and
-    /// run it. The current adapters provide no signal that a queued prompt was
-    /// rejected before execution, so this never returns
-    /// [`RunFailureCertainty::RejectedBeforeExecution`].
+    /// `progress` comes from the turn loop: only a prompt that was never
+    /// written proves `not_delivered`, and only a v2 harness's error answer
+    /// proves `rejected_before_execution`. Once written, the harness may have
+    /// received and run it.
     #[must_use]
     pub fn classify(self, prose: &str, progress: PromptProgress) -> Self {
         let certainty = progress.certainty();
@@ -568,7 +573,7 @@ mod tests {
             "session/prompt",
             source(-32603, "Internal error", Value::Null),
         );
-        let Error::Turn(failure) = error.classify("", PromptProgress::Queued) else {
+        let Error::Turn(failure) = error.classify("", PromptProgress::Sent) else {
             panic!("a protocol failure must become a turn failure");
         };
         assert_eq!(failure.reason, RunFailureReason::Transient);
@@ -582,7 +587,7 @@ mod tests {
             "session/prompt",
             source(-32603, "Internal error", Value::Null),
         );
-        let Error::Turn(failure) = error.classify("", PromptProgress::Unqueued) else {
+        let Error::Turn(failure) = error.classify("", PromptProgress::Unsent) else {
             panic!("a protocol failure must become a turn failure");
         };
         assert_eq!(failure.reason, RunFailureReason::Transient);

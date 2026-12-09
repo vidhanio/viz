@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use viz_protocol::ThreadId;
+use viz_protocol::{StopReason, ThreadId};
 
 use super::{
     Workspace,
@@ -18,10 +18,7 @@ use super::{
     transcript::{PreparedEntry, Publisher},
 };
 use crate::{
-    acp::{
-        Finished, Follow, Outcome, Output, Prompt, Session, SessionSnapshot, StopReason,
-        stop_reason_name,
-    },
+    acp::{Finished, Follow, Outcome, Output, Prompt, Session, SessionSnapshot},
     error::Error,
     wire::{NewEntry, RunId, RunStatus},
     workspace::threads::Reason,
@@ -385,14 +382,18 @@ fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, Error> {
     } = outcome?;
     Ok(TurnEnd {
         answer,
-        stop: match stop_reason {
+        stop: match &stop_reason {
             StopReason::Cancelled => Stop::Cancelled,
             StopReason::Refusal => Stop::Refused,
-            StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests | _ => {
-                Stop::Finished
-            }
+            StopReason::EndTurn
+            | StopReason::MaxTokens
+            | StopReason::MaxTurnRequests
+            | StopReason::Steered
+            | StopReason::Error
+            | StopReason::Interrupted
+            | StopReason::Other(_) => Stop::Finished,
         },
-        reason: Some(stop_reason_name(stop_reason)),
+        reason: Some(stop_reason),
         usage,
     })
 }
@@ -531,7 +532,7 @@ mod tests {
             let finished = Finished {
                 outcome: Ok(Outcome {
                     answer: "the answer".to_owned(),
-                    stop_reason: viz_acp::StopReason::EndTurn,
+                    stop_reason: StopReason::EndTurn,
                     usage: None,
                 }),
                 output: viz_acp::FinalOutput {

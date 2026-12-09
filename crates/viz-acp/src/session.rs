@@ -12,36 +12,34 @@ use std::{
 };
 
 use agent_client_protocol::schema::MaybeUndefined;
+use base64::Engine as _;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::sleep_until,
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AgentInfo, CommandSource, ConfigOption, ContextUsage, NoticeSeverity, OptionChange,
-    OptionValue, SessionNotice, SlashCommand, SubagentInfo, SubagentState, TurnTokens, TurnUsage,
-    UsageCost,
+    AgentInfo, CommandSource, ConfigOption, ContextUsage, Exit, NoticeSeverity, OptionChange,
+    OptionValue, SessionNotice, SlashCommand, StopReason, SubagentInfo, SubagentState, Terminal,
+    TurnTokens, TurnUsage, UsageCost,
 };
 
 use crate::{
     Body, Client, ClientEvents, Error, HarnessConfig, Harnesses, LiveTurn, ObservedUpdate,
-    OpenSession, Output, SessionSetup, StoredAttachment, Transcript, UpdateSink,
+    OpenSession, Output, SessionSetup, Sighting, StoredAttachment, Transcript, UpdateSink,
     client::{OpenedSession, SessionOrigin, Startup},
-    connection::Connection,
+    connection::{Connection, Protocol},
     error::Result,
     failure::PromptProgress,
-    local_io::Host,
-    options::{
-        Desired, LEGACY_MODE, Selection, model_option, normalize, reconcile, thinking_option,
-        with_legacy_modes,
-    },
+    options::{Desired, Selection, model_option, normalize, reconcile, thinking_option},
     prompt::build_prompt,
     schema::{
-        AvailableCommand, AvailableCommandInput, ConfigOptionUpdate, ContentBlock,
-        CurrentModeUpdate, IdleStopReason, PromptRequest, PromptResponse, SessionConfigOption,
-        SessionInfoUpdate, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
-        StateUpdate, StopReason, SubagentUpdate, UsageUpdate,
+        self, AvailableCommand, AvailableCommandInput, ConfigOptionUpdate, ContentBlock,
+        IdempotencyKey, IdleStateUpdate, PromptRequest, SessionConfigOption, SessionInfoUpdate,
+        SessionUpdate, StateUpdate, SubagentUpdate, TerminalOutputChunk, TerminalUpdate,
+        UpdateSessionNotification, UsageUpdate,
     },
+    v1::quiet::{Expired, Quiet},
 };
 
 /// Inputs for opening a session on a freshly started harness.
@@ -80,7 +78,7 @@ pub struct Prompt<'a> {
 pub struct Outcome {
     /// The agent's message text.
     pub answer: String,
-    /// The ACP stop reason, such as `end_turn` or `cancelled`.
+    /// Why the turn stopped, such as `end_turn` or `cancelled`.
     pub stop_reason: StopReason,
     /// Per-turn token usage, when reported with the response.
     pub usage: Option<TurnUsage>,
@@ -132,9 +130,9 @@ struct Ran {
 }
 
 enum Ended {
-    /// The harness answered the prompt, or failed to.
-    Answer(Result<PromptResponse>),
-    Idle(IdleEnd),
+    /// The prompt's turn went idle, or failed to.
+    Prompt(PromptEnd),
+    Follow(FollowEnd),
     /// A publish failed, or a cancelled prompt did not settle in time.
     Failed(Error),
 }
@@ -191,7 +189,7 @@ impl Session {
         let instructions = if agent.capabilities().system_prompt {
             None
         } else {
-            setup.take_instruction_text()
+            setup.instructions.take()
         };
         if !agent.capabilities().additional_directories {
             setup.additional_directories.clear();
@@ -206,7 +204,7 @@ impl Session {
                 return Err(error);
             }
         };
-        let session_id = opened.id.0.to_string();
+        let session_id = opened.id.clone();
         let origin = opened.origin;
         let meta = BoundMeta::from_client(&agent);
         agent
@@ -309,7 +307,7 @@ impl Session {
     /// # Errors
     /// Returns an error when the notification cannot be sent.
     pub async fn cancel_subagent(&self, session_id: &str) -> Result<()> {
-        self.agent.cancel_session_id(session_id).await
+        self.agent.cancel(session_id).await
     }
 
     /// Returns a cloneable control handle that can inspect the latest snapshot
@@ -428,28 +426,6 @@ impl Session {
         Ok(reconcile(&self.options().await, &desired))
     }
 
-    /// Sets a mode from the latest mode catalog.
-    ///
-    /// # Errors
-    /// Returns an error for an unavailable mode or a failed ACP request.
-    pub async fn set_mode(&self, mode: &str) -> Result<()> {
-        let offered = self.snapshot().await.modes.as_ref().is_some_and(|modes| {
-            modes
-                .available_modes
-                .iter()
-                .any(|offered| offered.id.0.as_ref() == mode)
-        });
-        if !offered {
-            return Err(Error::Unavailable(format!("mode {mode:?}")));
-        }
-        self.agent.set_mode(&self.id, mode).await?;
-        self.report(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
-            mode.to_owned(),
-        )))
-        .await;
-        Ok(())
-    }
-
     /// Sets the title and returns the value to persist, using a local title
     /// when needed.
     ///
@@ -460,7 +436,7 @@ impl Session {
             .agent
             .set_title(&self.id, title)
             .await?
-            .map_or_else(|| title.to_owned(), |response| response.title);
+            .unwrap_or_else(|| title.to_owned());
         self.report(SessionUpdate::SessionInfoUpdate(
             SessionInfoUpdate::new().title(title.clone()),
         ))
@@ -480,20 +456,6 @@ impl Session {
     }
 
     async fn set_option(&self, id: &str, value: &OptionValue) -> Result<()> {
-        if id == LEGACY_MODE {
-            if let OptionValue::Select(mode) = value {
-                let active = self
-                    .snapshot()
-                    .await
-                    .modes
-                    .as_ref()
-                    .is_some_and(|modes| modes.current_mode_id.0.as_ref() == mode.as_str());
-                if !active {
-                    self.set_mode(mode).await?;
-                }
-            }
-            return Ok(());
-        }
         let unchanged = self
             .options()
             .await
@@ -503,9 +465,9 @@ impl Session {
         if unchanged {
             return Ok(());
         }
-        let response = self.agent.set_option(&self.id, id, value).await?;
+        let options = self.agent.set_option(&self.id, id, value).await?;
         self.report(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
-            response.config_options,
+            options,
         )))
         .await;
         Ok(())
@@ -534,8 +496,8 @@ impl Session {
     /// when session state changed since its previous call; calls are serial,
     /// batched about every 75 ms. The final entries are returned in
     /// [`Finished::output`] instead, so the caller can commit them with the
-    /// settlement. ACP prompts have no idempotency key, so a turn is never
-    /// retried.
+    /// settlement. A v2 prompt carries the turn's identity as its idempotency
+    /// key.
     ///
     /// # Errors
     ///
@@ -604,9 +566,13 @@ impl Session {
         } = self
             .agent
             .connection
-            .session(|reply| SessionCommand::Begin(QueueKind::Idle, reply))
+            .session(|reply| SessionCommand::Begin(Begin::Follow, reply))
             .await;
-        let turn = Turn::idle(Instant::now(), !pending.is_empty());
+        let end = match self.agent.protocol() {
+            Protocol::V1 => Close::Quiet(Quiet::new(Instant::now())),
+            Protocol::V2 => Close::Signalled,
+        };
+        let turn = Turn::follow(Instant::now(), !pending.is_empty(), end);
         let mut transcript = Transcript::new(input.turn).with_usage(usage);
         let ran = self
             .run_turn(
@@ -614,24 +580,24 @@ impl Session {
                 &mut transcript,
                 QueueKind::Idle,
                 pending,
-                None::<Pin<&mut Ready<Result<PromptResponse>>>>,
+                None::<Pin<&mut Ready<PromptEnd>>>,
                 (&input.cancel, &input.steer),
                 &mut updates,
             )
             .await;
         let stop_reason = match ran.ended {
-            Ended::Idle(IdleEnd::Quiet) => Ok(StopReason::EndTurn),
-            Ended::Idle(IdleEnd::Cancelled) => Ok(StopReason::Cancelled),
-            Ended::Idle(IdleEnd::ToolDeadline) => {
+            Ended::Follow(FollowEnd::Settled) => Ok(StopReason::EndTurn),
+            Ended::Follow(FollowEnd::Cancelled) => Ok(StopReason::Cancelled),
+            Ended::Follow(FollowEnd::ToolDeadline) => {
                 Err(Error::Timeout("autonomous turn tools".to_owned()))
             }
-            Ended::Idle(IdleEnd::TransportLost) => Err(Error::Closed(
+            Ended::Follow(FollowEnd::TransportLost) => Err(Error::Closed(
                 "the harness closed during an autonomous turn".to_owned(),
             )),
             Ended::Failed(error) => Err(error),
-            // An idle turn has no prompt, so the harness cannot answer one.
-            Ended::Answer(_) => Err(Error::Closed(
-                "the harness answered an idle turn".to_owned(),
+            // A followed turn has no prompt to end.
+            Ended::Prompt(_) => Err(Error::Closed(
+                "the harness ended a prompt during an autonomous turn".to_owned(),
             )),
         };
         if !matches!(stop_reason, Ok(StopReason::EndTurn)) {
@@ -655,20 +621,21 @@ impl Session {
     /// Starts a prompted turn: drains pending output into a transcript and
     /// sends the request that resolves when the harness answers.
     async fn start_prompt(&self, turn: String, blocks: Vec<ContentBlock>) -> StartedPrompt {
+        let (ended, idle) = oneshot::channel();
         let BeginTurn {
             updates: pending,
             usage,
         } = self
             .agent
             .connection
-            .session(|reply| SessionCommand::Begin(QueueKind::Prompt, reply))
+            .session(|reply| SessionCommand::Begin(Begin::Prompt(ended), reply))
             .await;
+        let key = IdempotencyKey::new(turn.clone()).ok();
         let transcript = Transcript::new(turn).with_usage(usage);
-        let (accepted, queued) = oneshot::channel();
-        let response = Box::pin(
-            self.agent
-                .prompt_request(PromptRequest::new(self.id.clone(), blocks), accepted),
-        );
+        let (written, queued) = oneshot::channel();
+        let request = PromptRequest::new(self.id.clone(), blocks).idempotency_key(key);
+        let accepted = self.agent.prompt_request(request, written);
+        let response = Box::pin(prompt_end(accepted, idle));
         StartedPrompt {
             transcript,
             queued,
@@ -720,21 +687,22 @@ impl Session {
             snapshot,
         } = ran;
         let (result, settled) = match ended {
-            Ended::Answer(result) => {
+            Ended::Prompt(end @ (PromptEnd::Idle(_) | PromptEnd::Rejected(_))) => {
                 guard.settled = true;
-                (result, true)
+                (end, true)
             }
-            Ended::Failed(error) => (Err(error), false),
-            // A prompt turn always ends with its answer.
-            Ended::Idle(_) => (
-                Err(Error::Closed(
-                    "the prompt turn ended without an answer".to_owned(),
+            Ended::Prompt(end @ (PromptEnd::Unaccepted(_) | PromptEnd::Lost(_))) => (end, false),
+            Ended::Failed(error) => (PromptEnd::Unaccepted(error), false),
+            // A prompt turn ends with its prompt.
+            Ended::Follow(_) => (
+                PromptEnd::Lost(Error::Closed(
+                    "the prompt turn ended without its prompt".to_owned(),
                 )),
                 false,
             ),
         };
         drop(guard);
-        self.prompted |= saw_update || result.is_ok();
+        self.prompted |= saw_update || matches!(result, PromptEnd::Idle(_));
         self.finish_prompt(PromptFinish {
             result,
             settled,
@@ -769,37 +737,33 @@ impl Session {
             entries,
             snapshot,
         };
-        match result {
-            Ok(response) => (
-                Finished {
-                    outcome: Ok(Outcome {
-                        answer,
-                        stop_reason: response.stop_reason,
-                        usage: turn_usage(usage, response.usage),
-                    }),
-                    output,
-                },
-                settled,
-            ),
-            Err(Error::CancelTimeout | Error::Closed(_)) if cancelling => (
-                Finished {
-                    outcome: Ok(Outcome {
-                        answer,
-                        stop_reason: StopReason::Cancelled,
-                        usage: turn_usage(usage, None),
-                    }),
-                    output,
-                },
-                settled,
-            ),
-            Err(error) => (
-                Finished {
-                    outcome: Err(prompt_error(error, &prose, &mut queued)),
-                    output,
-                },
-                settled,
-            ),
-        }
+        let (error, progress) = match result {
+            PromptEnd::Idle(idle) => {
+                let outcome = idle_outcome(idle, answer, &prose, usage);
+                return (Finished { outcome, output }, settled);
+            }
+            PromptEnd::Rejected(error) => (error, PromptProgress::Rejected),
+            PromptEnd::Lost(error) => (error, PromptProgress::Accepted),
+            PromptEnd::Unaccepted(error) => {
+                let progress = if queued.try_recv().is_ok() {
+                    PromptProgress::Sent
+                } else {
+                    PromptProgress::Unsent
+                };
+                (error, progress)
+            }
+        };
+        let cancelled = cancelling && matches!(error, Error::CancelTimeout | Error::Closed(_));
+        let outcome = if cancelled {
+            Ok(Outcome {
+                answer,
+                stop_reason: StopReason::Cancelled,
+                usage: turn_usage(usage, None),
+            })
+        } else {
+            Err(error.classify(&prose, progress))
+        };
+        (Finished { outcome, output }, settled)
     }
 
     /// The one turn loop. Folds `source`'s updates into `transcript` and
@@ -824,7 +788,7 @@ impl Session {
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
         Fut: Future<Output = std::result::Result<(), E>> + Send,
         E: std::error::Error + Send + Sync + 'static,
-        R: Future<Output = Result<PromptResponse>> + ?Sized,
+        R: Future<Output = PromptEnd> + ?Sized,
     {
         let mut ready = self.updates.clone();
         let mut changes = self.watch();
@@ -835,13 +799,13 @@ impl Session {
         let ended = loop {
             let signal = tokio::select! {
                 biased;
-                result = answer(&mut response) => break Ended::Answer(result),
+                end = answer(&mut response) => break Ended::Prompt(end),
                 () = cancel.cancelled(), if !turn.cancelling() => Signal::Cancel,
                 () = wait_until(turn.cancel_deadline()) => Signal::CancelExpired,
                 () = wait_until(turn.cancel_retry_deadline()) => Signal::CancelRetry,
                 () = steer.cancelled(), if turn.accepts_steer() => Signal::Steer,
                 () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
-                () = wait_until(turn.idle_deadline()) => Signal::IdleExpired,
+                () = wait_until(turn.quiet_deadline()) => Signal::QuietExpired,
                 Ok(()) = ready.changed() => match self.update_signal(source, &mut pending).await {
                     Some(signal) => {
                         saw_update = true;
@@ -859,7 +823,7 @@ impl Session {
                         pending: &mut pending,
                         reopened: &mut reopened,
                         source,
-                        idle: matches!(source, QueueKind::Idle),
+                        follow: matches!(source, QueueKind::Idle),
                         cancel,
                     };
                     match self.publish(publish, &mut turn, updates).await {
@@ -897,7 +861,7 @@ impl Session {
                 None
             }
             Action::Timeout => Some(Ended::Failed(Error::CancelTimeout)),
-            Action::End(end) => Some(Ended::Idle(end)),
+            Action::End(end) => Some(Ended::Follow(end)),
         }
     }
 
@@ -956,7 +920,7 @@ impl Session {
             pending,
             reopened,
             source,
-            idle,
+            follow,
             cancel,
         } = publish;
         let before = pending.len();
@@ -974,11 +938,12 @@ impl Session {
         *reopened = batch.reopened;
         if had_pending || batch.snapshot.is_some() {
             let publishing = updates(batch.entries, batch.live, batch.snapshot);
-            self.publish_during_turn(publishing, cancel, turn, idle)
+            self.publish_during_turn(publishing, cancel, turn, follow)
                 .await?;
         }
         let action = turn.after_publish(
             transcript.has_open_tools() || !reopened.is_empty(),
+            batch.foreground,
             Instant::now(),
         );
         Ok((action, saw_update))
@@ -1002,6 +967,7 @@ impl Session {
             live,
             reopened,
             snapshot: None,
+            foreground: Foreground::Unknown,
         };
         self.agent
             .connection
@@ -1010,14 +976,14 @@ impl Session {
     }
 
     /// Keeps the publication ordered while delivering a prompt's cancellation
-    /// to the harness. An idle turn has no prompt to cancel; its loop ends on
-    /// the cancellation instead.
+    /// to the harness. A followed turn has no prompt to cancel; its loop ends
+    /// on the cancellation instead.
     async fn publish_during_turn<E>(
         &self,
         publishing: impl Future<Output = std::result::Result<(), E>>,
         cancel: &CancellationToken,
         turn: &mut Turn,
-        idle: bool,
+        follow: bool,
     ) -> Result<()>
     where
         E: std::error::Error + Send + Sync + 'static,
@@ -1025,7 +991,7 @@ impl Session {
         tokio::pin!(publishing);
         let result = tokio::select! {
             biased;
-            () = cancel.cancelled(), if !idle && !turn.cancelling() => {
+            () = cancel.cancelled(), if !follow && !turn.cancelling() => {
                 turn.advance(Signal::Cancel, Instant::now());
                 self.cancel_prompt().await;
                 publishing.await
@@ -1103,16 +1069,6 @@ fn send_reply<T>(reply: oneshot::Sender<T>, value: T) {
     }
 }
 
-/// Classifies a prompt failure with whether more input was already queued.
-fn prompt_error(error: Error, prose: &str, queued: &mut oneshot::Receiver<()>) -> Error {
-    let progress = if queued.try_recv().is_ok() {
-        PromptProgress::Queued
-    } else {
-        PromptProgress::Unqueued
-    };
-    error.classify(prose, progress)
-}
-
 /// The session state viz persists and shows, as last reported by the runner.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
@@ -1122,8 +1078,6 @@ fn prompt_error(error: Error, prose: &str, queued: &mut oneshot::Receiver<()>) -
 pub struct SessionSnapshot {
     pub session_id: String,
     pub options: Vec<ConfigOption>,
-    /// Legacy modes reported separately from config options.
-    pub modes: Option<SessionModeState>,
     pub commands: Vec<SlashCommand>,
     /// Whether the runner takes image prompts.
     pub images: bool,
@@ -1185,7 +1139,9 @@ fn try_coalesce(last: &mut ObservedUpdate, next: &mut ObservedUpdate) -> bool {
         | (
             SessionUpdate::AgentThoughtChunk(previous),
             SessionUpdate::AgentThoughtChunk(incoming),
-        ) => (&mut previous.content, &incoming.content),
+        ) if previous.message_id == incoming.message_id => {
+            (&mut previous.content, &incoming.content)
+        }
         (
             SessionUpdate::CompactionSummaryChunk(previous),
             SessionUpdate::CompactionSummaryChunk(incoming),
@@ -1220,9 +1176,9 @@ fn try_coalesce(last: &mut ObservedUpdate, next: &mut ObservedUpdate) -> bool {
 enum TurnDelivery {
     /// Session metadata only; never enters a turn or idle queue.
     None,
-    /// Telemetry (`UsageUpdate`) needed by an active turn's compaction math;
-    /// never queued while idle so trailing usage updates cannot open an
-    /// unprompted continuation run.
+    /// Telemetry, terminal output, and state reports that wake a running
+    /// turn; never queued while idle, so they cannot open an unprompted
+    /// continuation run on their own.
     ActiveTurnOnly,
     /// Agent transcript output routed to the active turn or buffered as idle
     /// autonomous continuation activity.
@@ -1237,30 +1193,109 @@ const fn classify(update: &SessionUpdate) -> (bool, TurnDelivery) {
     match update {
         SessionUpdate::AgentMessageChunk(_)
         | SessionUpdate::AgentThoughtChunk(_)
-        | SessionUpdate::ToolCall(_)
+        | SessionUpdate::AgentMessage(_)
+        | SessionUpdate::AgentThought(_)
         | SessionUpdate::ToolCallUpdate(_)
-        | SessionUpdate::Plan(_)
+        | SessionUpdate::ToolCallContentChunk(_)
         | SessionUpdate::PlanUpdate(_)
         | SessionUpdate::PlanRemoved(_)
         | SessionUpdate::CompactionUpdate(_)
         | SessionUpdate::CompactionSummaryChunk(_)
         | SessionUpdate::SessionMessage(_)
         | SessionUpdate::SessionMessageChunk(_) => (false, TurnDelivery::ActiveOrIdle),
-        SessionUpdate::UsageUpdate(_) => (true, TurnDelivery::ActiveTurnOnly),
+        SessionUpdate::UsageUpdate(_)
+        | SessionUpdate::StateUpdate(_)
+        | SessionUpdate::TerminalUpdate(_)
+        | SessionUpdate::TerminalOutputChunk(_) => (true, TurnDelivery::ActiveTurnOnly),
         SessionUpdate::ConfigOptionUpdate(_)
         | SessionUpdate::AvailableCommandsUpdate(_)
         | SessionUpdate::SessionInfoUpdate(_)
-        | SessionUpdate::CurrentModeUpdate(_)
         | SessionUpdate::SubagentUpdate(_) => (true, TurnDelivery::None),
-        // ACP may add notification kinds that are not turn output.
+        // User messages echo what viz sent; ACP may add other kinds.
         _ => (false, TurnDelivery::None),
     }
 }
 
-/// Whether a replayed update represents agent turn output rather than session
-/// metadata or user input.
-pub const fn is_replay_agent_update(update: &SessionUpdate) -> bool {
-    matches!(classify(update).1, TurnDelivery::ActiveOrIdle)
+/// What the harness last said it is doing in the foreground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Foreground {
+    /// No state reported, or a state this client does not know.
+    #[default]
+    Unknown,
+    Running,
+    RequiresAction,
+    Idle,
+}
+
+impl Foreground {
+    const fn busy(self) -> bool {
+        matches!(self, Self::Running | Self::RequiresAction)
+    }
+}
+
+/// Where a prompt's turn is in the harness's state reports. A turn ends at
+/// the first idle report after the harness accepted the prompt and ran it.
+#[derive(Debug)]
+enum PromptPhase {
+    /// No running report since the prompt began; an idle report now is left
+    /// over from before it, unless the prompt was already accepted.
+    Unobserved,
+    Active,
+    /// Went idle before the acceptance arrived.
+    Idle(IdleStateUpdate),
+}
+
+/// The prompt whose turn the session is routing updates to.
+struct PromptTurn {
+    accepted: bool,
+    phase: PromptPhase,
+    ended: oneshot::Sender<IdleStateUpdate>,
+}
+
+/// The latest state of one terminal, as the harness reported it.
+#[derive(Debug, Default)]
+struct TerminalRecord {
+    output: Vec<u8>,
+    truncated: bool,
+    exit: Option<Exit>,
+}
+
+impl TerminalRecord {
+    fn append(&mut self, bytes: &[u8]) {
+        self.output.extend_from_slice(bytes);
+        let excess = self.output.len().saturating_sub(TERMINAL_OUTPUT_BYTES);
+        if excess > 0 {
+            self.output.drain(..excess);
+            self.truncated = true;
+        }
+    }
+
+    fn snapshot(&self, id: &str) -> Terminal {
+        Terminal {
+            id: id.to_owned(),
+            output: String::from_utf8_lossy(&self.output).into_owned(),
+            truncated: self.truncated,
+            exit: self.exit.clone(),
+        }
+    }
+}
+
+/// Retained output per terminal, like a host terminal's tail.
+const TERMINAL_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Exited terminals kept for calls that report them later.
+const EXITED_TERMINALS: usize = 16;
+
+/// Decodes a terminal update's base64 bytes.
+fn terminal_bytes(data: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .inspect_err(|error| {
+            tracing::debug!(
+                error = error as &dyn std::error::Error,
+                "dropping terminal output that is not base64"
+            );
+        })
+        .ok()
 }
 
 /// Session state the reader task updates as notifications arrive.
@@ -1273,8 +1308,6 @@ pub struct State {
     opening_bytes: usize,
     options: Vec<ConfigOption>,
     opened: Option<Desired>,
-    modes: Option<SessionModeState>,
-    mode_update: Option<SessionModeId>,
     commands: Vec<SlashCommand>,
     usage: Option<UsageUpdate>,
     turn_usage: Option<UsageUpdate>,
@@ -1282,12 +1315,21 @@ pub struct State {
     subagents: Vec<SubagentInfo>,
     /// Session-level state changed since the running turn last published.
     dirty: bool,
-    prompting: bool,
+    foreground: Foreground,
+    /// The prompt whose turn is running, which takes the session's output.
+    turn: Option<PromptTurn>,
     prompt: Queue,
     idle: Queue,
     /// Tool calls whose last report left them pending or in progress. A turn
     /// can report on a call an earlier turn opened.
     open_tools: HashSet<String>,
+    /// Every tool call the session reported.
+    seen_tools: HashSet<String>,
+    terminals: HashMap<String, TerminalRecord>,
+    /// Exited terminals, oldest first.
+    exited: VecDeque<String>,
+    /// The terminals each tool call's content links.
+    tool_terminals: HashMap<String, Vec<String>>,
 }
 
 /// Pending output and current context usage when a turn starts.
@@ -1322,7 +1364,7 @@ pub enum SessionCommand {
     Snapshot(oneshot::Sender<SessionSnapshot>),
     Options(oneshot::Sender<Vec<ConfigOption>>),
     HasIdle(oneshot::Sender<bool>),
-    Begin(QueueKind, oneshot::Sender<BeginTurn>),
+    Begin(Begin, oneshot::Sender<BeginTurn>),
     Drain(QueueKind, oneshot::Sender<Vec<ObservedUpdate>>),
     EndPrompt(oneshot::Sender<Option<UsageUpdate>>),
     Report(Box<SessionUpdate>, oneshot::Sender<()>),
@@ -1333,6 +1375,13 @@ pub enum SessionCommand {
 pub enum QueueKind {
     Idle,
     Prompt,
+}
+
+/// A turn starting: a followed turn, or a prompt's, which hears of its idle
+/// report through the sender.
+pub enum Begin {
+    Follow,
+    Prompt(oneshot::Sender<IdleStateUpdate>),
 }
 
 pub struct SessionSink {
@@ -1358,7 +1407,7 @@ impl SessionSink {
         }
     }
 
-    pub fn command(&mut self, command: SessionCommand, host: &Host) {
+    pub fn command(&mut self, command: SessionCommand) {
         let state = &mut self.state;
         match command {
             SessionCommand::Bind(opened, meta, reply) => {
@@ -1388,7 +1437,7 @@ impl SessionSink {
                 );
             }
             SessionCommand::EndPrompt(reply) => {
-                state.prompting = false;
+                state.turn = None;
                 send_reply(reply, state.turn_usage.take());
             }
             SessionCommand::Report(report, reply) => {
@@ -1399,24 +1448,46 @@ impl SessionSink {
             }
             SessionCommand::Prepare(batch, reply) => {
                 let mut batch = *batch;
-                state.prepare(&mut batch, host);
+                state.prepare(&mut batch);
                 batch.snapshot = mem::take(&mut state.dirty).then(|| state.snapshot(&self.meta));
                 send_reply(reply, batch);
             }
         }
     }
 
-    pub const fn prompt_boundary(&mut self) {
-        self.state.prompting = false;
+    /// Stops routing output to the prompt's turn, which is over.
+    pub fn prompt_boundary(&mut self) {
+        self.state.turn = None;
+    }
+
+    /// The harness accepted the running prompt.
+    pub fn prompt_accepted(&mut self) {
+        let Some(turn) = &mut self.state.turn else {
+            return;
+        };
+        turn.accepted = true;
+        if matches!(turn.phase, PromptPhase::Idle(_))
+            && let Some(turn) = self.state.turn.take()
+            && let PromptPhase::Idle(idle) = turn.phase
+        {
+            send_reply(turn.ended, idle);
+        }
     }
 
     pub fn can_read(&self) -> bool {
-        !self.state.prompting || !self.state.prompt.full()
+        self.state.turn.is_none() || !self.state.prompt.full()
+    }
+
+    /// Applies a session-level report without routing it to a turn.
+    pub fn observe(&mut self, notification: UpdateSessionNotification) {
+        if self.state.session_id.as_deref() == Some(notification.session_id.0.as_ref()) {
+            self.state.apply_report(notification.update);
+        }
     }
 
     pub fn deliver(
         &mut self,
-        notification: SessionNotification,
+        notification: UpdateSessionNotification,
         observed_at: i64,
         frame_bytes: usize,
     ) -> bool {
@@ -1424,20 +1495,8 @@ impl SessionSink {
         let (report, delivery) = classify(&notification.update);
         match &state.session_id {
             Some(id) if id.as_str() != notification.session_id.0.as_ref() => return true,
-            None => {
-                if report {
-                    state.opening_bytes += frame_bytes;
-                    if state.opening_bytes > OPENING_BYTES {
-                        return false;
-                    }
-                    state
-                        .opening
-                        .entry(notification.session_id.0.to_string())
-                        .or_default()
-                        .push(notification.update);
-                }
-                return true;
-            }
+            None if report => return state.buffer_opening(notification, frame_bytes),
+            None => return true,
             Some(_) => {}
         }
         if let SessionUpdate::Notice(notice) = notification.update {
@@ -1451,8 +1510,13 @@ impl SessionSink {
         if report {
             state.dirty |= state.apply_report(notification.update.clone());
         }
-        let mut signal = state.dirty && report;
-        let queue = match (delivery, state.prompting) {
+        let sighting = state.sight(&notification.update);
+        let mut signal =
+            (state.dirty && report) || matches!(notification.update, SessionUpdate::StateUpdate(_));
+        if let SessionUpdate::StateUpdate(update) = &notification.update {
+            state.track_prompt(update);
+        }
+        let queue = match (delivery, state.turn.is_some()) {
             (TurnDelivery::ActiveOrIdle | TurnDelivery::ActiveTurnOnly, true) => {
                 Some(&mut state.prompt)
             }
@@ -1467,6 +1531,7 @@ impl SessionSink {
             queue.push(ObservedUpdate {
                 update: notification.update,
                 observed_at,
+                sighting,
             });
             if was_empty {
                 self.updates.send_replace(());
@@ -1482,9 +1547,13 @@ impl SessionSink {
 impl State {
     /// Starts filling a turn from updates buffered while no turn ran. The
     /// caller owns the returned batch and must apply all of it to that turn.
-    fn begin(&mut self, kind: QueueKind) -> BeginTurn {
-        if matches!(kind, QueueKind::Prompt) {
-            self.prompting = true;
+    fn begin(&mut self, begin: Begin) -> BeginTurn {
+        if let Begin::Prompt(ended) = begin {
+            self.turn = Some(PromptTurn {
+                accepted: false,
+                phase: PromptPhase::Unobserved,
+                ended,
+            });
             self.turn_usage = None;
         }
         BeginTurn {
@@ -1493,22 +1562,148 @@ impl State {
         }
     }
 
-    pub(super) fn prepare(&mut self, batch: &mut Batch, host: &Host) {
+    /// Keeps a report that arrived before the session was bound, returning
+    /// `false` once the buffer overflows.
+    fn buffer_opening(&mut self, notification: UpdateSessionNotification, bytes: usize) -> bool {
+        self.opening_bytes += bytes;
+        if self.opening_bytes > OPENING_BYTES {
+            return false;
+        }
+        self.opening
+            .entry(notification.session_id.0.to_string())
+            .or_default()
+            .push(notification.update);
+        true
+    }
+
+    /// Readies a batch for publishing: terminal output filled into its
+    /// calls, and the harness's foreground state.
+    pub(super) fn prepare(&mut self, batch: &mut Batch) {
         self.track_tools(&batch.entries, &mut batch.reopened);
-        let session = crate::schema::SessionId::new(self.session_id().to_owned());
-        for entry in &mut batch.entries {
-            if let Output::Entry(entry) = entry
-                && let Body::Tool(tool) = &mut entry.body
-            {
-                host.fill_tool_terminals(&session, tool);
+        let lookup = |id: &str| self.terminals.get(id).map(|record| record.snapshot(id));
+        for output in &mut batch.entries {
+            match output {
+                Output::Entry(entry) => {
+                    if let Body::Tool(tool) = &mut entry.body {
+                        crate::tool::fill_terminals(tool, lookup);
+                    }
+                }
+                Output::ToolPatch(patch) => {
+                    let terminals = self
+                        .tool_terminals
+                        .get(&patch.id)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| lookup(id))
+                        .collect();
+                    patch.fields.set_terminals(terminals);
+                }
             }
         }
         if let Some(live) = &mut batch.live {
             for entry in &mut live.entries {
                 if let Body::Tool(tool) = &mut entry.body {
-                    host.fill_tool_terminals(&session, tool);
+                    crate::tool::fill_terminals(tool, lookup);
                 }
             }
+        }
+        batch.foreground = self.foreground;
+    }
+
+    /// Whether a tool report is the session's first for its call, recording
+    /// the terminals its content links.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only tool reports name tool calls; other and future kinds are not sightings"
+    )]
+    fn sight(&mut self, update: &SessionUpdate) -> Sighting {
+        let (id, content) = match update {
+            SessionUpdate::ToolCallUpdate(update) => (
+                &update.tool_call_id,
+                match &update.content {
+                    MaybeUndefined::Value(content) => content.iter().collect(),
+                    MaybeUndefined::Null | MaybeUndefined::Undefined => Vec::new(),
+                },
+            ),
+            SessionUpdate::ToolCallContentChunk(chunk) => {
+                (&chunk.tool_call_id, vec![&chunk.content])
+            }
+            _ => return Sighting::Known,
+        };
+        let id = id.0.to_string();
+        for item in content {
+            if let schema::ToolCallContent::Terminal(terminal) = item {
+                let linked = self.tool_terminals.entry(id.clone()).or_default();
+                let terminal = terminal.terminal_id.0.to_string();
+                if !linked.contains(&terminal) {
+                    linked.push(terminal);
+                }
+            }
+        }
+        if self.seen_tools.insert(id) {
+            Sighting::New
+        } else {
+            Sighting::Known
+        }
+    }
+
+    /// Ends the prompt's turn at its idle report.
+    fn track_prompt(&mut self, update: &StateUpdate) {
+        let Some(turn) = &mut self.turn else {
+            return;
+        };
+        match update {
+            StateUpdate::Running(_) | StateUpdate::RequiresAction(_) => {
+                turn.phase = PromptPhase::Active;
+            }
+            StateUpdate::Idle(idle) => match (&turn.phase, turn.accepted) {
+                (PromptPhase::Active | PromptPhase::Unobserved, true) => {
+                    if let Some(turn) = self.turn.take() {
+                        send_reply(turn.ended, idle.clone());
+                    }
+                }
+                (PromptPhase::Active | PromptPhase::Idle(_), false) => {
+                    turn.phase = PromptPhase::Idle(idle.clone());
+                }
+                (PromptPhase::Unobserved, false) | (PromptPhase::Idle(_), true) => {}
+            },
+            StateUpdate::Unknown(_) | StateUpdate::Other(_) | _ => {}
+        }
+    }
+
+    fn apply_terminal(&mut self, update: TerminalUpdate) {
+        let id = update.terminal_id.0.to_string();
+        let record = self.terminals.entry(id.clone()).or_default();
+        if let MaybeUndefined::Value(output) = update.output
+            && let Some(bytes) = terminal_bytes(&output.data)
+        {
+            record.output.clear();
+            record.truncated = false;
+            record.append(&bytes);
+        }
+        if let MaybeUndefined::Value(status) = update.exit_status {
+            let exited = record.exit.is_none();
+            record.exit = Some(Exit {
+                code: status.exit_code,
+                signal: status.signal,
+            });
+            if exited {
+                self.exited.push_back(id);
+                if self.exited.len() > EXITED_TERMINALS
+                    && let Some(oldest) = self.exited.pop_front()
+                {
+                    self.terminals.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn append_terminal(&mut self, chunk: &TerminalOutputChunk) {
+        if let Some(bytes) = terminal_bytes(&chunk.data) {
+            self.terminals
+                .entry(chunk.terminal_id.0.to_string())
+                .or_default()
+                .append(&bytes);
         }
     }
 
@@ -1555,26 +1750,23 @@ impl State {
     }
 
     fn bind(&mut self, opened: OpenedSession) {
-        let session_id = opened.id.0.to_string();
+        let session_id = opened.id.clone();
         if let Some(updates) = mem::take(&mut self.opening).remove(&session_id) {
             for update in updates {
                 self.apply_report(update);
             }
         }
         self.session_id = Some(session_id);
-        if let Some(mut modes) = opened.modes {
-            if let Some(current_id) = self.mode_update.take() {
-                modes.current_mode_id = current_id;
-            }
-            self.modes = Some(modes);
-        }
         if let Some(options) = opened.options {
             self.set_options(options);
+        }
+        if !opened.commands.is_empty() {
+            self.commands = opened.commands.iter().map(command).collect();
         }
     }
 
     fn options(&self) -> Vec<ConfigOption> {
-        with_legacy_modes(self.options.clone(), self.modes.as_ref())
+        self.options.clone()
     }
 
     fn snapshot(&self, meta: &BoundMeta) -> SessionSnapshot {
@@ -1582,7 +1774,6 @@ impl State {
             session_id: self.session_id().to_owned(),
             options: self.options(),
             commands: self.commands.clone(),
-            modes: self.modes.clone(),
             images: meta.attachments.images,
             audio: meta.attachments.audio,
             can_fork: meta.can_fork,
@@ -1602,22 +1793,32 @@ impl State {
         match update {
             SessionUpdate::ConfigOptionUpdate(update) => self.set_options(update.config_options),
             SessionUpdate::AvailableCommandsUpdate(update) => {
-                self.commands = update.available_commands.into_iter().map(command).collect();
+                self.commands = update.available_commands.iter().map(command).collect();
             }
             SessionUpdate::SessionInfoUpdate(update) => {
                 let before = self.title.clone();
                 patch(&mut self.title, update.title);
                 return self.title != before;
             }
-            SessionUpdate::CurrentModeUpdate(update) => {
-                if let Some(modes) = &mut self.modes {
-                    modes.current_mode_id = update.current_mode_id;
-                } else {
-                    self.mode_update = Some(update.current_mode_id);
-                }
+            SessionUpdate::StateUpdate(update) => {
+                self.foreground = match update {
+                    StateUpdate::Running(_) => Foreground::Running,
+                    StateUpdate::RequiresAction(_) => Foreground::RequiresAction,
+                    StateUpdate::Idle(_) => Foreground::Idle,
+                    StateUpdate::Unknown(_) | StateUpdate::Other(_) | _ => Foreground::Unknown,
+                };
+                return false;
+            }
+            SessionUpdate::TerminalUpdate(update) => {
+                self.apply_terminal(update);
+                return false;
+            }
+            SessionUpdate::TerminalOutputChunk(chunk) => {
+                self.append_terminal(&chunk);
+                return false;
             }
             SessionUpdate::UsageUpdate(update) => {
-                if self.prompting {
+                if self.turn.is_some() {
                     self.turn_usage = Some(update.clone());
                 }
                 self.usage = Some(update);
@@ -1665,7 +1866,9 @@ impl State {
             MaybeUndefined::Undefined => {}
         }
         match update.cwd {
-            MaybeUndefined::Value(cwd) => entry.cwd = Some(cwd.to_string_lossy().into_owned()),
+            MaybeUndefined::Value(cwd) => {
+                entry.cwd = Some(cwd.into_inner().to_string_lossy().into_owned());
+            }
             MaybeUndefined::Null => entry.cwd = None,
             MaybeUndefined::Undefined => {}
         }
@@ -1688,23 +1891,52 @@ fn map_subagent_state(state: StateUpdate) -> SubagentState {
     match state {
         StateUpdate::Running(_) => SubagentState::Running,
         StateUpdate::Idle(idle) => SubagentState::Idle {
-            stop_reason: idle.stop_reason.map(map_idle_stop_reason),
+            stop_reason: idle.stop_reason.map(stop_reason),
         },
         StateUpdate::RequiresAction(_) => SubagentState::RequiresAction,
         StateUpdate::Unknown(_) | StateUpdate::Other(_) | _ => SubagentState::Unknown,
     }
 }
 
-fn map_idle_stop_reason(reason: IdleStopReason) -> viz_protocol::StopReason {
+/// How a prompt's turn ended once the harness went idle: a stop on an error
+/// is a failure of the accepted prompt.
+fn idle_outcome(
+    idle: IdleStateUpdate,
+    answer: String,
+    prose: &str,
+    usage: Option<UsageUpdate>,
+) -> Result<Outcome> {
+    let tokens = idle.usage.map(|usage| *usage);
+    match idle.stop_reason {
+        Some(schema::StopReason::Error(error)) => {
+            let source = error.error.map_or_else(
+                || {
+                    agent_client_protocol::Error::internal_error()
+                        .data("the harness stopped the turn on an error")
+                },
+                |error| agent_client_protocol::Error::from(*error),
+            );
+            Err(Error::protocol("session/prompt", source).classify(prose, PromptProgress::Accepted))
+        }
+        reason => Ok(Outcome {
+            answer,
+            stop_reason: reason.map_or(StopReason::EndTurn, stop_reason),
+            usage: turn_usage(usage, tokens),
+        }),
+    }
+}
+
+/// The stop reason viz records for one the harness reported.
+fn stop_reason(reason: schema::StopReason) -> StopReason {
     match reason {
-        IdleStopReason::EndTurn => viz_protocol::StopReason::EndTurn,
-        IdleStopReason::MaxTokens => viz_protocol::StopReason::MaxTokens,
-        IdleStopReason::MaxTurnRequests => viz_protocol::StopReason::MaxTurnRequests,
-        IdleStopReason::Refusal => viz_protocol::StopReason::Refusal,
-        IdleStopReason::Cancelled => viz_protocol::StopReason::Cancelled,
-        IdleStopReason::Error(_) => viz_protocol::StopReason::Error,
-        IdleStopReason::Other(other) => viz_protocol::StopReason::Other(other.stop_reason),
-        _ => viz_protocol::StopReason::Other("unknown".to_owned()),
+        schema::StopReason::EndTurn => StopReason::EndTurn,
+        schema::StopReason::MaxTokens => StopReason::MaxTokens,
+        schema::StopReason::MaxTurnRequests => StopReason::MaxTurnRequests,
+        schema::StopReason::Refusal => StopReason::Refusal,
+        schema::StopReason::Cancelled => StopReason::Cancelled,
+        schema::StopReason::Error(_) => StopReason::Error,
+        schema::StopReason::Other(other) => StopReason::Other(other.stop_reason),
+        _ => StopReason::Other("unknown".to_owned()),
     }
 }
 
@@ -1712,10 +1944,10 @@ fn map_idle_stop_reason(reason: IdleStopReason) -> viz_protocol::StopReason {
     clippy::wildcard_enum_match_arm,
     reason = "ACP NoticeSeverity is non-exhaustive; unknown or custom severities map to Info"
 )]
-fn map_notice(notice: crate::schema::Notice) -> SessionNotice {
+fn map_notice(notice: schema::Notice) -> SessionNotice {
     let severity = match notice.severity {
-        crate::schema::NoticeSeverity::Warning => NoticeSeverity::Warning,
-        crate::schema::NoticeSeverity::Error => NoticeSeverity::Error,
+        schema::NoticeSeverity::Warning => NoticeSeverity::Warning,
+        schema::NoticeSeverity::Error => NoticeSeverity::Error,
         // `Info` and future/custom ACP severities map to `Info`.
         _ => NoticeSeverity::Info,
     };
@@ -1734,19 +1966,26 @@ fn patch<T>(value: &mut Option<T>, update: MaybeUndefined<T>) {
     }
 }
 
-fn command(command: AvailableCommand) -> SlashCommand {
-    let hint = match command.input {
-        Some(AvailableCommandInput::Unstructured(input)) => Some(input.hint),
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "ACP enums are non-exhaustive; other commands and inputs carry no hint"
+)]
+fn command(command: &AvailableCommand) -> SlashCommand {
+    let hint = match &command {
+        AvailableCommand::Command(command) => match &command.input {
+            Some(AvailableCommandInput::Text(input)) => Some(input.hint.clone()),
+            _ => None,
+        },
         _ => None,
     };
-    let source = if command.name.starts_with("mcp:") {
+    let source = if command.name().starts_with("mcp:") {
         CommandSource::Mcp
     } else {
         CommandSource::Command
     };
     SlashCommand {
-        name: command.name,
-        description: command.description,
+        name: command.name().to_owned(),
+        description: command.description().to_owned(),
         hint,
         source,
     }
@@ -1757,6 +1996,7 @@ pub struct Batch {
     live: Option<LiveTurn>,
     reopened: HashSet<String>,
     pub(super) snapshot: Option<SessionSnapshot>,
+    foreground: Foreground,
 }
 
 struct ActivePrompt<'a> {
@@ -1767,7 +2007,7 @@ struct ActivePrompt<'a> {
 
 /// The inputs for finishing a prompted turn.
 struct PromptFinish<'a> {
-    result: Result<PromptResponse>,
+    result: PromptEnd,
     settled: bool,
     cancelling: bool,
     entries: Vec<Output>,
@@ -1776,8 +2016,20 @@ struct PromptFinish<'a> {
     queued: oneshot::Receiver<()>,
 }
 
+/// How a prompt's turn ended.
+enum PromptEnd {
+    /// The harness accepted the prompt and went idle.
+    Idle(IdleStateUpdate),
+    /// The harness refused the prompt before inserting it.
+    Rejected(Error),
+    /// The prompt failed before the harness accepted it.
+    Unaccepted(Error),
+    /// The harness accepted the prompt, then the session failed.
+    Lost(Error),
+}
+
 /// The request a prompted turn resolves with.
-type PromptResponseFuture = Pin<Box<dyn Future<Output = Result<PromptResponse>> + Send>>;
+type PromptResponseFuture = Pin<Box<dyn Future<Output = PromptEnd> + Send>>;
 
 /// A prompted turn's transcript and the request that resolves with its answer.
 struct StartedPrompt {
@@ -1803,7 +2055,7 @@ struct TurnPublish<'a> {
     pending: &'a mut Vec<ObservedUpdate>,
     reopened: &'a mut HashSet<String>,
     source: QueueKind,
-    idle: bool,
+    follow: bool,
     cancel: &'a CancellationToken,
 }
 
@@ -1815,7 +2067,46 @@ impl Drop for ActivePrompt<'_> {
     }
 }
 
-/// The prompt's answer, or never for an idle turn.
+/// How a prompt ends: refused or lost on the way in, or at the idle report
+/// once the harness accepted it.
+async fn prompt_end<T>(
+    accepted: impl Future<Output = Result<T>>,
+    idle: oneshot::Receiver<IdleStateUpdate>,
+) -> PromptEnd {
+    match accepted.await {
+        Ok(_) => idle.await.map_or_else(
+            |_| {
+                PromptEnd::Lost(Error::Closed(
+                    "the harness stopped reporting the prompt's turn".to_owned(),
+                ))
+            },
+            PromptEnd::Idle,
+        ),
+        Err(error @ Error::Protocol { .. }) => PromptEnd::Rejected(error),
+        Err(
+            error @ (Error::Spawn { .. }
+            | Error::MissingPipe(_)
+            | Error::Closed(_)
+            | Error::FrameTooLarge
+            | Error::Json(_)
+            | Error::Version(_)
+            | Error::Unsupported(_)
+            | Error::Path(_)
+            | Error::Io { .. }
+            | Error::Environment(_)
+            | Error::Unavailable(_)
+            | Error::Selection(_)
+            | Error::InvalidOption(_)
+            | Error::Timeout(_)
+            | Error::Cancelled
+            | Error::Turn(_)
+            | Error::CancelTimeout
+            | Error::Publish(_)),
+        ) => PromptEnd::Unaccepted(error),
+    }
+}
+
+/// The prompt's end, or never for a followed turn.
 async fn answer<R: Future + Unpin>(response: &mut Option<R>) -> R::Output {
     match response {
         Some(response) => response.await,
@@ -1830,21 +2121,7 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-/// Converts an ACP stop reason into the protocol's typed
-/// [`viz_protocol::StopReason`].
-#[must_use]
-pub fn stop_reason_name(reason: StopReason) -> viz_protocol::StopReason {
-    let raw = serde_json::to_value(reason)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{reason:?}"));
-    viz_protocol::StopReason::from_wire(&raw)
-}
-
-fn turn_usage(
-    update: Option<UsageUpdate>,
-    tokens: Option<crate::schema::Usage>,
-) -> Option<TurnUsage> {
+fn turn_usage(update: Option<UsageUpdate>, tokens: Option<schema::Usage>) -> Option<TurnUsage> {
     if update.is_none() && tokens.is_none() {
         return None;
     }
@@ -1853,12 +2130,17 @@ fn turn_usage(
             used: update.used,
             size: update.size,
         }),
-        cost: update.and_then(|update| update.cost).and_then(|cost| {
-            Some(UsageCost {
-                currency: cost.currency,
-                amount: serde_json::Number::from_f64(cost.amount)?.into(),
+        cost: update
+            .and_then(|update| match update.cost {
+                MaybeUndefined::Value(cost) => Some(cost),
+                MaybeUndefined::Null | MaybeUndefined::Undefined => None,
             })
-        }),
+            .and_then(|cost| {
+                Some(UsageCost {
+                    currency: cost.currency,
+                    amount: serde_json::Number::from_f64(cost.amount)?.into(),
+                })
+            }),
         tokens: tokens.map(|tokens| TurnTokens {
             total_tokens: tokens.total_tokens,
             input_tokens: tokens.input_tokens,
@@ -1878,11 +2160,6 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// cancel is a notification with no acknowledgment, so one write can be lost
 /// or ignored before the harness ends.
 const CANCEL_RETRY: Duration = Duration::from_millis(250);
-/// An idle turn with no open tools ends after this long without updates.
-const QUIET: Duration = Duration::from_secs(4);
-/// An idle turn must return control even if its tools never finish.
-const TOOLS: Duration = Duration::from_secs(120);
-
 #[derive(Debug, Clone, Copy)]
 pub enum Phase {
     Running,
@@ -1903,9 +2180,9 @@ pub enum Signal {
     /// Re-deliver the cancellation; the harness has not ended yet.
     CancelRetry,
     CancelExpired,
-    /// The idle turn's deadline passed.
-    IdleExpired,
-    /// The harness's transport closed during an idle turn.
+    /// A v1 followed turn's quiet deadline passed.
+    QuietExpired,
+    /// The harness's transport closed during a followed turn.
     Closed,
 }
 
@@ -1916,52 +2193,53 @@ pub enum Action {
     /// Send `session/cancel` to the harness.
     Cancel,
     Timeout,
-    /// End an idle turn.
-    End(IdleEnd),
+    /// End a followed turn.
+    End(FollowEnd),
 }
 
-/// How an idle turn ended.
+/// How a followed turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdleEnd {
-    /// The harness went quiet, or input is waiting and no tools are open.
-    Quiet,
+pub enum FollowEnd {
+    /// The harness is no longer busy, or input is waiting and no tools are
+    /// open.
+    Settled,
     Cancelled,
-    /// Tools stayed open past [`TOOLS`].
+    /// A v1 harness kept tools open past the quiet inference's limit.
     ToolDeadline,
     TransportLost,
 }
 
+/// How a followed turn learns the harness is done.
 #[derive(Debug, Clone, Copy)]
-struct Idle {
-    tools_open: bool,
-    deadline: Instant,
+pub enum Close {
+    /// The harness reports its state: the turn ends once it is not busy.
+    Signalled,
+    /// A v1 harness reports no state outside a prompt.
+    Quiet(Quiet),
 }
 
 #[derive(Debug)]
 pub struct Turn {
     phase: Phase,
     batch: Option<Instant>,
-    /// Present for an idle turn.
-    idle: Option<Idle>,
+    /// Present for a followed turn.
+    follow: Option<Close>,
 }
 
 impl Turn {
-    /// A prompt turn, which ends when the harness answers.
+    /// A prompt turn, which ends when the harness reports its prompt idle.
     pub fn prompt(now: Instant, has_updates: bool) -> Self {
         Self {
             phase: Phase::Running,
             batch: has_updates.then(|| now + BATCH),
-            idle: None,
+            follow: None,
         }
     }
 
-    /// An idle turn over output the harness sent on its own.
-    pub fn idle(now: Instant, has_updates: bool) -> Self {
+    /// A turn over output the harness sent on its own.
+    pub fn follow(now: Instant, has_updates: bool, close: Close) -> Self {
         Self {
-            idle: Some(Idle {
-                tools_open: false,
-                deadline: now + QUIET,
-            }),
+            follow: Some(close),
             ..Self::prompt(now, has_updates)
         }
     }
@@ -1984,8 +2262,11 @@ impl Turn {
         }
     }
 
-    pub fn idle_deadline(&self) -> Option<Instant> {
-        self.idle.map(|idle| idle.deadline)
+    pub const fn quiet_deadline(&self) -> Option<Instant> {
+        match &self.follow {
+            Some(Close::Quiet(quiet)) => Some(quiet.deadline()),
+            Some(Close::Signalled) | None => None,
+        }
     }
 
     pub const fn accepts_steer(&self) -> bool {
@@ -2012,7 +2293,7 @@ impl Turn {
                 Action::Publish
             }
             // No prompt is running for the harness to cancel.
-            Signal::Cancel if self.idle.is_some() => Action::End(IdleEnd::Cancelled),
+            Signal::Cancel if self.follow.is_some() => Action::End(FollowEnd::Cancelled),
             Signal::Cancel => {
                 self.cancel(now);
                 Action::Cancel
@@ -2023,37 +2304,45 @@ impl Turn {
             }
             Signal::CancelRetry => Action::Wait,
             Signal::CancelExpired => Action::Timeout,
-            Signal::IdleExpired => match self.idle {
-                Some(Idle {
-                    tools_open: true, ..
-                }) => Action::End(IdleEnd::ToolDeadline),
-                Some(_) => Action::End(IdleEnd::Quiet),
-                None => Action::Wait,
+            Signal::QuietExpired => match &self.follow {
+                Some(Close::Quiet(quiet)) => match quiet.expired() {
+                    Expired::Tools => Action::End(FollowEnd::ToolDeadline),
+                    Expired::Quiet => Action::End(FollowEnd::Settled),
+                },
+                Some(Close::Signalled) | None => Action::Wait,
             },
-            Signal::Closed => Action::End(IdleEnd::TransportLost),
+            Signal::Closed => Action::End(FollowEnd::TransportLost),
         }
     }
 
     /// Called after every publish with whether any tool call is still open,
-    /// including ones from earlier turns that this turn reported on.
-    pub fn after_publish(&mut self, has_open_tools: bool, now: Instant) -> Action {
-        if let Some(idle) = &mut self.idle {
-            idle.deadline = match (has_open_tools, idle.tools_open) {
-                (true, true) => idle.deadline,
-                (true, false) => now + TOOLS,
-                (false, _) => now + QUIET,
-            };
-            idle.tools_open = has_open_tools;
-        }
-        match self.phase {
-            Phase::Steering if !has_open_tools && self.idle.is_some() => {
-                Action::End(IdleEnd::Quiet)
+    /// including ones from earlier turns that this turn reported on, and
+    /// what the harness last said it is doing.
+    pub fn after_publish(
+        &mut self,
+        has_open_tools: bool,
+        foreground: Foreground,
+        now: Instant,
+    ) -> Action {
+        let steering = matches!(self.phase, Phase::Steering);
+        match &mut self.follow {
+            Some(Close::Quiet(quiet)) => {
+                quiet.published(has_open_tools, now);
+                if steering && !has_open_tools {
+                    return Action::End(FollowEnd::Settled);
+                }
+                Action::Wait
             }
-            Phase::Steering if !has_open_tools => {
+            // Waiting input goes in as a new prompt, which the harness takes
+            // while it works.
+            Some(Close::Signalled) if steering || !foreground.busy() => {
+                Action::End(FollowEnd::Settled)
+            }
+            None if steering && !has_open_tools => {
                 self.cancel(now);
                 Action::Cancel
             }
-            Phase::Running | Phase::Steering | Phase::Cancelling { .. } => Action::Wait,
+            Some(Close::Signalled) | None => Action::Wait,
         }
     }
 
@@ -2081,17 +2370,20 @@ mod tests {
     fn idle_updates_drained_at_prompt_start_join_the_prompt_turn() {
         let mut state = State::default();
         state.idle.push(ObservedUpdate {
-            update: SessionUpdate::AgentMessageChunk(crate::schema::ContentChunk::new(
+            update: SessionUpdate::AgentMessageChunk(schema::ContentChunk::new(
                 ContentBlock::from("buffered"),
+                "message",
             )),
             observed_at: 1,
+            sighting: Sighting::Known,
         });
         let (_accepted, queued) = oneshot::channel();
+        let (ended, _idle) = oneshot::channel();
         let mut started = StartedPrompt {
             transcript: Transcript::new("turn".to_owned()),
             queued,
-            response: Box::pin(async { Err(Error::Closed("test".to_owned())) }),
-            pending: state.begin(QueueKind::Prompt).updates,
+            response: Box::pin(async { PromptEnd::Lost(Error::Closed("test".to_owned())) }),
+            pending: state.begin(Begin::Prompt(ended)).updates,
         };
 
         let now = Instant::now();
@@ -2100,50 +2392,44 @@ mod tests {
         assert_eq!(turn.batch_deadline(), Some(now + BATCH));
     }
 
-    /// An idle turn waits out its tools, longer than its quiet period, and
-    /// times out only if they stay open.
-    #[test]
-    fn an_idle_turn_waits_for_open_tools_then_gives_up() {
-        let start = Instant::now();
-        let mut turn = Turn::idle(start, true);
-        assert_eq!(turn.idle_deadline(), Some(start + QUIET));
-
-        let later = start + Duration::from_secs(1);
-        turn.after_publish(true, later);
-        assert_eq!(turn.idle_deadline(), Some(later + TOOLS));
-        // Reports from tools still open do not push the deadline back.
-        turn.after_publish(true, later + Duration::from_secs(60));
-        assert_eq!(turn.idle_deadline(), Some(later + TOOLS));
-        assert_eq!(
-            turn.advance(Signal::IdleExpired, later + TOOLS),
-            Action::End(IdleEnd::ToolDeadline)
-        );
-
-        let done = later + Duration::from_secs(90);
-        turn.after_publish(false, done);
-        assert_eq!(turn.idle_deadline(), Some(done + QUIET));
-        assert_eq!(
-            turn.advance(Signal::IdleExpired, done + QUIET),
-            Action::End(IdleEnd::Quiet)
-        );
-    }
-
-    /// Pending steering input ends an idle turn only once its tools close,
-    /// where a prompt turn would cancel the harness instead.
+    /// Pending steering input ends a followed turn only once its tools
+    /// close, where a prompt turn would cancel the harness instead; a v2
+    /// followed turn yields at once, since the harness takes the input as a
+    /// new prompt.
     #[test]
     fn pending_input_yields_after_tools_close() {
         let now = Instant::now();
-        let mut idle = Turn::idle(now, false);
-        assert_eq!(idle.advance(Signal::Steer, now), Action::Publish);
-        assert_eq!(idle.after_publish(true, now), Action::Wait);
-        assert_eq!(idle.after_publish(false, now), Action::End(IdleEnd::Quiet));
+        let mut quiet = Turn::follow(now, false, Close::Quiet(Quiet::new(now)));
+        assert_eq!(quiet.advance(Signal::Steer, now), Action::Publish);
+        assert_eq!(
+            quiet.after_publish(true, Foreground::Unknown, now),
+            Action::Wait
+        );
+        assert_eq!(
+            quiet.after_publish(false, Foreground::Unknown, now),
+            Action::End(FollowEnd::Settled)
+        );
+
+        let mut signalled = Turn::follow(now, false, Close::Signalled);
+        assert_eq!(
+            signalled.after_publish(true, Foreground::Running, now),
+            Action::Wait
+        );
+        assert_eq!(signalled.advance(Signal::Steer, now), Action::Publish);
+        assert_eq!(
+            signalled.after_publish(true, Foreground::Running, now),
+            Action::End(FollowEnd::Settled)
+        );
 
         let mut prompt = Turn::prompt(now, false);
         assert_eq!(prompt.advance(Signal::Steer, now), Action::Publish);
-        assert_eq!(prompt.after_publish(false, now), Action::Cancel);
         assert_eq!(
-            Turn::idle(now, false).advance(Signal::Cancel, now),
-            Action::End(IdleEnd::Cancelled)
+            prompt.after_publish(false, Foreground::Running, now),
+            Action::Cancel
+        );
+        assert_eq!(
+            Turn::follow(now, false, Close::Signalled).advance(Signal::Cancel, now),
+            Action::End(FollowEnd::Cancelled)
         );
     }
 

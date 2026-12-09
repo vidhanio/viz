@@ -1,6 +1,11 @@
-//! Supervised ACP v1 over newline-delimited JSON-RPC. The session task owns
-//! stdout framing, request correlation and update routing, so a prompt reply
-//! closes its update queue before the following frame is dispatched.
+//! Supervised ACP over newline-delimited JSON-RPC. The session task owns
+//! stdout framing, request correlation and update routing, so the end of a
+//! turn closes its update queue before the following frame is dispatched.
+//!
+//! The connection starts before the protocol version is known: until
+//! `initialize` settles it, frames are only correlated. [`Dialect`] then
+//! decides how harness frames read, and every v1 frame goes through the v1
+//! adapter.
 
 use std::{
     collections::HashMap,
@@ -10,7 +15,8 @@ use std::{
 
 use agent_client_protocol::{
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, RawJsonRpcId,
-    RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcResponse,
+    RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcRequest,
+    RawJsonRpcResponse,
 };
 use serde_json::Value;
 use tokio::{
@@ -25,10 +31,11 @@ use crate::{
     interaction::Incoming,
     local_io::Host,
     schema::{
-        AgentNotification, CancelNotification, CancelRequestNotification, RequestId,
-        SessionConfigOption, SessionNotification, SessionUpdate,
+        AgentNotification, CancelRequestNotification, CancelSessionNotification, PromptRequest,
+        PromptResponse, RequestId, SessionConfigOption, SessionUpdate, UpdateSessionNotification,
     },
     session::{SessionCommand, SessionSink},
+    v1,
 };
 
 const MAX_ACP_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -36,13 +43,20 @@ pub const OUTGOING_CAPACITY: usize = 128;
 const OUTGOING_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The ACP version a connection negotiated at `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    V1,
+    V2,
+}
+
 pub enum UpdateSink {
     Ignore,
     Options(watch::Sender<Option<Vec<SessionConfigOption>>>),
 }
 
 impl UpdateSink {
-    fn deliver(&mut self, notification: SessionNotification) {
+    fn deliver(&mut self, notification: UpdateSessionNotification) {
         match self {
             Self::Ignore => {}
             Self::Options(send) => {
@@ -68,16 +82,31 @@ enum Command {
         session: String,
         reply: Option<oneshot::Sender<Result<()>>>,
     },
+    /// `initialize` settled the version; sent before any session request.
+    Negotiated(Protocol),
+    V1(V1Command),
     Session(SessionCommand),
+}
+
+/// Requests to the actor-side v1 adapter.
+enum V1Command {
+    /// The option list after the latest options response.
+    Options(oneshot::Sender<Vec<SessionConfigOption>>),
+    /// Records a mode set through `session/set_mode`, replying with the
+    /// option list it leaves.
+    ModeSet(String, oneshot::Sender<Vec<SessionConfigOption>>),
 }
 
 enum RequestKind {
     Control,
-    Load {
-        session: String,
-        activity: watch::Sender<Option<tokio::time::Instant>>,
-    },
+    /// A prompt, which v2 answers once the harness inserts it.
     Prompt,
+    /// A v1 prompt, whose answer ends the turn.
+    V1Prompt {
+        session: String,
+    },
+    /// A v1 `session/load`, whose history replay is watched.
+    V1Load(v1::ReplayWatch),
 }
 
 struct Waiter {
@@ -85,6 +114,21 @@ struct Waiter {
     response: oneshot::Sender<Result<Value>>,
     kind: RequestKind,
     queued: Option<oneshot::Sender<()>>,
+}
+
+/// What a harness notification means to the core.
+pub enum Event {
+    Update(Box<UpdateSessionNotification>),
+    ElicitationComplete(String),
+}
+
+/// How harness frames read on this connection.
+enum Dialect {
+    /// Before `initialize` settles the version, keeping the host that a v1
+    /// connection would run terminals on.
+    Pending(Box<Host>),
+    V1(Box<v1::Inbound>),
+    V2,
 }
 
 /// Why the transport closed, published once by the session task. A dropped
@@ -143,7 +187,7 @@ impl Connection {
                 status,
                 outgoing,
                 incoming,
-                host,
+                dialect: Dialect::Pending(Box::new(host)),
                 updates,
                 session,
                 pending: HashMap::new(),
@@ -155,18 +199,18 @@ impl Connection {
         &self.closed
     }
 
+    fn send(&self, command: Command) {
+        if self.commands.send(command).is_err() {
+            tracing::trace!("connection actor stopped before a command");
+        }
+    }
+
     pub async fn session<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
     ) -> T {
         let (reply, result) = oneshot::channel();
-        if self
-            .commands
-            .send(Command::Session(command(reply)))
-            .is_err()
-        {
-            tracing::trace!("connection actor stopped before a session command");
-        }
+        self.send(Command::Session(command(reply)));
         result
             .await
             .expect("session task replies while its handle lives")
@@ -181,6 +225,11 @@ impl Connection {
         result.await.ok()
     }
 
+    /// Switches the actor to the negotiated version's framing.
+    pub fn negotiated(&self, protocol: Protocol) {
+        self.send(Command::Negotiated(protocol));
+    }
+
     pub async fn cancel(&self, session: &str) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.commands
@@ -193,65 +242,135 @@ impl Connection {
     }
 
     pub fn try_cancel(&self, session: &str) {
-        if self
-            .commands
-            .send(Command::CancelTurn {
-                session: session.to_owned(),
-                reply: None,
-            })
-            .is_err()
-        {
-            tracing::trace!("connection actor stopped before a cancel");
-        }
+        self.send(Command::CancelTurn {
+            session: session.to_owned(),
+            reply: None,
+        });
     }
 
     pub async fn request<R: JsonRpcRequest>(&self, request: R) -> Result<R::Response> {
-        self.request_inner(request, RequestKind::Control, None, None)
+        let method = request.method().to_owned();
+        let value = self
+            .request_value(request, RequestKind::Control, None)
+            .await?;
+        R::Response::from_json(&method, value).map_err(|error| Error::protocol(&method, error))
+    }
+
+    /// Sends `initialize` with untyped params and returns the raw response,
+    /// whose version decides how to read it.
+    pub async fn initialize(&self, params: Value) -> Result<Value> {
+        let frame = self.frame("initialize", params)?;
+        self.wait(frame, "initialize", RequestKind::Control, None)
             .await
     }
 
+    /// Sends a v2 prompt, which resolves once the harness inserts it.
     pub async fn prompt(
         &self,
-        request: crate::schema::PromptRequest,
+        request: PromptRequest,
         queued: oneshot::Sender<()>,
-    ) -> Result<crate::schema::PromptResponse> {
-        self.request_inner(request, RequestKind::Prompt, None, Some(queued))
-            .await
+    ) -> Result<PromptResponse> {
+        let method = request.method().to_owned();
+        let value = self
+            .request_value(request, RequestKind::Prompt, Some(queued))
+            .await?;
+        PromptResponse::from_json(&method, value).map_err(|error| Error::protocol(&method, error))
     }
 
-    pub async fn load(
+    /// Writes a v1 prompt, resolving once it is written: its answer reaches
+    /// the session as the turn's state update.
+    pub async fn v1_prompt(&self, request: v1::wire::PromptRequest) -> Result<()> {
+        let session = request.session_id.0.to_string();
+        let method = request.method();
+        let message = request
+            .to_untyped_message()
+            .map_err(|error| Error::protocol(method, error))?;
+        let Frame { id, line } = self.frame(&message.method, message.params)?;
+        let (queued, written) = oneshot::channel();
+        // Held until the prompt is written, so the actor writes it.
+        let (response, _answer) = oneshot::channel();
+        self.commands
+            .send(Command::Request {
+                id,
+                line,
+                waiter: Waiter {
+                    method: method.to_owned(),
+                    response,
+                    kind: RequestKind::V1Prompt { session },
+                    queued: Some(queued),
+                },
+            })
+            .map_err(|_error| self.closed.error())?;
+        written.await.map_err(|_error| self.closed.error())
+    }
+
+    /// Sends a v1 `session/load`, abandoning it once its replay goes quiet
+    /// without an answer, which some harnesses never send.
+    pub async fn v1_load(
         &self,
-        request: crate::schema::LoadSessionRequest,
-        session: &str,
-    ) -> Result<crate::schema::LoadSessionResponse> {
-        let (activity, observed) = watch::channel(None);
-        self.request_inner(
-            request,
-            RequestKind::Load {
-                session: session.to_owned(),
-                activity,
-            },
-            Some(observed),
-            None,
-        )
-        .await
+        request: v1::wire::LoadSessionRequest,
+    ) -> Result<Option<v1::wire::LoadSessionResponse>> {
+        let method = request.method().to_owned();
+        let (watch, activity) = v1::ReplayWatch::new(&request.session_id.0);
+        let value = self.request_value(request, RequestKind::V1Load(watch), None);
+        tokio::select! {
+            biased;
+            value = value => {
+                let value = value?;
+                v1::wire::LoadSessionResponse::from_json(&method, value)
+                    .map(Some)
+                    .map_err(|error| Error::protocol(&method, error))
+            }
+            () = v1::replay_quiet(activity) => Ok(None),
+        }
     }
 
-    async fn request_inner<R: JsonRpcRequest>(
+    /// The v1 option list, with legacy modes folded in, after the latest
+    /// options response.
+    pub async fn v1_options(&self) -> Vec<SessionConfigOption> {
+        let (reply, result) = oneshot::channel();
+        self.send(Command::V1(V1Command::Options(reply)));
+        result.await.unwrap_or_default()
+    }
+
+    /// Records a mode set through v1's `session/set_mode` and returns the
+    /// option list it leaves.
+    pub async fn v1_mode_set(&self, mode: String) -> Vec<SessionConfigOption> {
+        let (reply, result) = oneshot::channel();
+        self.send(Command::V1(V1Command::ModeSet(mode, reply)));
+        result.await.unwrap_or_default()
+    }
+
+    fn frame(&self, method: &str, params: Value) -> Result<Frame> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let message = RawJsonRpcMessage::request(method.to_owned(), params, id)
+            .map_err(|error| Error::protocol(method, error))?;
+        Ok(Frame {
+            id,
+            line: encode(&message)?,
+        })
+    }
+
+    async fn request_value<R: JsonRpcRequest>(
         &self,
         request: R,
         kind: RequestKind,
-        activity: Option<watch::Receiver<Option<tokio::time::Instant>>>,
         queued: Option<oneshot::Sender<()>>,
-    ) -> Result<R::Response> {
-        let method = request.method();
-        let msg = request
+    ) -> Result<Value> {
+        let message = request
             .to_untyped_message()
-            .map_err(|error| Error::protocol(method, error))?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let message = RawJsonRpcMessage::request(msg.method, msg.params, id)
-            .map_err(|error| Error::protocol(method, error))?;
-        let line = encode(&message)?;
+            .map_err(|error| Error::protocol(request.method(), error))?;
+        let frame = self.frame(&message.method, message.params)?;
+        self.wait(frame, &message.method, kind, queued).await
+    }
+
+    async fn wait(
+        &self,
+        Frame { id, line }: Frame,
+        method: &str,
+        kind: RequestKind,
+        queued: Option<oneshot::Sender<()>>,
+    ) -> Result<Value> {
         let (response, result) = oneshot::channel();
         self.commands
             .send(Command::Request {
@@ -269,28 +388,20 @@ impl Connection {
             connection: self,
             request: Some(id),
         };
-        let value = tokio::select! {
-            biased;
-            value = result => {
-                pending.request = None;
-                value.map_err(|_error| self.closed.error())??
-            }
-            () = replay_idle(activity) => {
-                pending.request = None;
-                if self
-                    .commands
-                    .send(Command::Abandon { id, cancel: false })
-                    .is_err()
-                {
-                    tracing::trace!("connection actor stopped before abandoning a request");
-                }
-                Value::Object(serde_json::Map::new())
-            }
-        };
-        R::Response::from_json(method, value).map_err(|error| Error::protocol(method, error))
+        let value = result.await;
+        pending.request = None;
+        value.map_err(|_error| self.closed.error())?
     }
 }
 
+/// One encoded request and its id.
+struct Frame {
+    id: i64,
+    line: String,
+}
+
+/// Abandons a request whose caller stopped waiting, asking the harness to
+/// cancel it.
 struct Pending<'a> {
     connection: &'a Connection,
     request: Option<i64>,
@@ -298,36 +409,8 @@ struct Pending<'a> {
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        if let Some(id) = self.request
-            && self
-                .connection
-                .commands
-                .send(Command::Abandon { id, cancel: true })
-                .is_err()
-        {
-            tracing::trace!("connection actor stopped before abandoning a request");
-        }
-    }
-}
-
-async fn replay_idle(activity: Option<watch::Receiver<Option<tokio::time::Instant>>>) {
-    let Some(mut activity) = activity else {
-        return std::future::pending().await;
-    };
-    loop {
-        let last = *activity.borrow_and_update();
-        if let Some(last) = last {
-            tokio::select! {
-                biased;
-                change = activity.changed() => {
-                    if change.is_err() {
-                        return std::future::pending().await;
-                    }
-                }
-                () = tokio::time::sleep_until(last + Duration::from_secs(2)) => return,
-            }
-        } else if activity.changed().await.is_err() {
-            return std::future::pending().await;
+        if let Some(id) = self.request {
+            self.connection.send(Command::Abandon { id, cancel: true });
         }
     }
 }
@@ -337,7 +420,7 @@ pub struct Actor {
     status: watch::Sender<Option<String>>,
     outgoing: mpsc::Sender<String>,
     incoming: Incoming,
-    host: Host,
+    dialect: Dialect,
     updates: UpdateSink,
     session: Option<Box<SessionSink>>,
     pending: HashMap<i64, Waiter>,
@@ -353,7 +436,7 @@ impl Actor {
                     let Some(command) = command else { break Ok("the client closed the harness".to_owned()) };
                     self.command(command).await
                 }
-                () = self.host.update() => Ok(()),
+                () = terminal_activity(&mut self.dialect) => Ok(()),
                 reply = self.incoming.answer() => Self::reply(&self.outgoing, reply).await,
                 line = read_bounded_line(&mut reader, &mut buf, MAX_ACP_LINE_BYTES), if self.can_read() => {
                     match line {
@@ -407,11 +490,19 @@ impl Actor {
     }
 
     pub async fn stop_terminals(&mut self) {
-        self.host.shutdown().await;
+        match &mut self.dialect {
+            Dialect::Pending(host) => host.shutdown().await,
+            Dialect::V1(inbound) => inbound.shutdown().await,
+            Dialect::V2 => {}
+        }
     }
 
     pub fn abandon_terminal_events(&mut self) {
-        self.host.close_events();
+        match &mut self.dialect {
+            Dialect::Pending(host) => host.close_events(),
+            Dialect::V1(inbound) => inbound.close_events(),
+            Dialect::V2 => {}
+        }
     }
 
     /// The caller may still settle buffered output after the process is gone.
@@ -427,7 +518,10 @@ impl Actor {
                 } => {
                     reply_to(reply, Err(self.error()));
                 }
-                Command::Abandon { .. } | Command::CancelTurn { reply: None, .. } => {}
+                Command::V1(command) => self.v1_command(command),
+                Command::Abandon { .. }
+                | Command::CancelTurn { reply: None, .. }
+                | Command::Negotiated(_) => {}
             }
         }
     }
@@ -446,6 +540,7 @@ impl Actor {
                         reply_to(waiter.response, Err(Error::Closed(reason.to_owned())));
                         return Err(Error::Closed(reason.to_owned()));
                     }
+                    self.written(&waiter.kind);
                     if let Some(queued) = waiter.queued.take() {
                         reply_to(queued, ());
                     }
@@ -463,32 +558,84 @@ impl Actor {
                 }
             }
             Command::CancelTurn { session, reply } => {
-                self.incoming.cancel_session(&session);
-                self.host.cancel_session(&session);
-                let notification = CancelNotification::new(session);
-                if let Some(reply) = reply {
-                    let line = match notification_line(&notification) {
-                        Ok(line) => line,
-                        Err(error) => {
-                            reply_to(reply, Err(error));
-                            return Ok(());
-                        }
-                    };
-                    if let Err(reason) =
-                        Self::send(&self.outgoing, line, CANCEL_WRITE_TIMEOUT).await
-                    {
-                        reply_to(reply, Err(Error::Closed(reason.to_owned())));
-                        return Err(Error::Closed(reason.to_owned()));
-                    }
-                    reply_to(reply, Ok(()));
-                } else {
-                    self.prompt_boundary();
-                    self.try_notify(&notification);
-                }
+                return self.cancel_turn(session, reply).await;
             }
+            Command::Negotiated(protocol) => {
+                let host = match std::mem::replace(&mut self.dialect, Dialect::V2) {
+                    Dialect::Pending(host) => host,
+                    dialect @ (Dialect::V1(_) | Dialect::V2) => {
+                        self.dialect = dialect;
+                        return Ok(());
+                    }
+                };
+                self.dialect = match protocol {
+                    Protocol::V1 => Dialect::V1(Box::new(v1::Inbound::new(*host))),
+                    Protocol::V2 => Dialect::V2,
+                };
+            }
+            Command::V1(command) => self.v1_command(command),
             Command::Session(command) => self.session(command),
         }
         Ok(())
+    }
+
+    /// Cancels `session`'s turn: its pending questions, its v1 terminals, and
+    /// the harness's work.
+    async fn cancel_turn(
+        &mut self,
+        session: String,
+        reply: Option<oneshot::Sender<Result<()>>>,
+    ) -> Result<()> {
+        self.incoming.cancel_session(&session);
+        let line = match &self.dialect {
+            Dialect::V1(inbound) => {
+                inbound.cancel_session(&session);
+                notification_line(&v1::wire::CancelNotification::new(session))
+            }
+            Dialect::Pending(_) | Dialect::V2 => {
+                notification_line(&CancelSessionNotification::new(session))
+            }
+        };
+        let Some(reply) = reply else {
+            self.prompt_boundary();
+            if let Ok(line) = line {
+                self.try_send(line);
+            }
+            return Ok(());
+        };
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                reply_to(reply, Err(error));
+                return Ok(());
+            }
+        };
+        if let Err(reason) = Self::send(&self.outgoing, line, CANCEL_WRITE_TIMEOUT).await {
+            reply_to(reply, Err(Error::Closed(reason.to_owned())));
+            return Err(Error::Closed(reason.to_owned()));
+        }
+        reply_to(reply, Ok(()));
+        Ok(())
+    }
+
+    /// What writing a request means to the session.
+    fn written(&mut self, kind: &RequestKind) {
+        if let RequestKind::V1Prompt { session } = kind {
+            if let Some(sink) = &mut self.session {
+                sink.prompt_accepted();
+            }
+            self.deliver(v1::Inbound::prompt_sent(session), observed_at(), 0);
+        }
+    }
+
+    fn v1_command(&mut self, command: V1Command) {
+        let Dialect::V1(inbound) = &mut self.dialect else {
+            return;
+        };
+        match command {
+            V1Command::Options(reply) => reply_to(reply, inbound.options()),
+            V1Command::ModeSet(mode, reply) => reply_to(reply, inbound.mode_set(mode)),
+        }
     }
 
     fn session(&mut self, command: SessionCommand) {
@@ -496,10 +643,14 @@ impl Actor {
             .session
             .as_mut()
             .expect("a session command implies a bound session");
-        if matches!(command, SessionCommand::Prepare(..)) {
-            self.host.flush();
+        if matches!(command, SessionCommand::Prepare(..))
+            && let Dialect::V1(inbound) = &mut self.dialect
+        {
+            for snapshot in inbound.terminal_snapshots() {
+                session.observe(snapshot);
+            }
         }
-        session.command(command, &self.host);
+        session.command(command);
     }
 
     fn can_read(&self) -> bool {
@@ -514,9 +665,10 @@ impl Actor {
         }
     }
 
+    /// Routes one session update; `false` when the opening buffer overflowed.
     fn deliver(
         &mut self,
-        notification: SessionNotification,
+        notification: UpdateSessionNotification,
         observed_at: i64,
         frame_bytes: usize,
     ) -> bool {
@@ -533,7 +685,7 @@ impl Actor {
                 self.notification(notification, line.len())?;
             }
             Ok(RawJsonRpcMessage::Request(request)) => {
-                if let Some(reply) = self.incoming.dispatch(&mut self.host, request).await {
+                if let Some(reply) = self.request(request).await {
                     Self::reply(&self.outgoing, reply).await?;
                 }
             }
@@ -544,6 +696,17 @@ impl Actor {
             ),
         }
         Ok(())
+    }
+
+    async fn request(&mut self, request: RawJsonRpcRequest) -> Option<RawJsonRpcResponse> {
+        match &mut self.dialect {
+            Dialect::V1(inbound) => inbound.request(&mut self.incoming, request).await,
+            Dialect::V2 => self.incoming.dispatch(request),
+            Dialect::Pending(_) => Some(crate::interaction::response(
+                request.id,
+                Err(agent_client_protocol::Error::method_not_found()),
+            )),
+        }
     }
 
     fn notification(
@@ -560,25 +723,34 @@ impl Actor {
                 self.incoming
                     .cancel_request(&RawJsonRpcId::from(cancel.request_id));
             }
-        } else if AgentNotification::matches_method(method) {
-            match AgentNotification::parse_message(method, &params) {
-                Ok(AgentNotification::SessionNotification(update)) => {
-                    self.observe_load_replay(&update);
-                    if !self.deliver(update, observed_at(), frame_bytes) {
+            return Ok(());
+        }
+        let events = match &mut self.dialect {
+            Dialect::Pending(_) => Vec::new(),
+            Dialect::V1(inbound) => {
+                let replays = self
+                    .pending
+                    .values()
+                    .filter_map(|waiter| match &waiter.kind {
+                        RequestKind::V1Load(watch) => Some(watch),
+                        RequestKind::Control
+                        | RequestKind::Prompt
+                        | RequestKind::V1Prompt { .. } => None,
+                    });
+                inbound.notification(method, &params, replays)
+            }
+            Dialect::V2 => v2_events(method, &params),
+        };
+        for event in events {
+            match event {
+                Event::Update(update) => {
+                    if !self.deliver(*update, observed_at(), frame_bytes) {
                         return Err(Error::Closed(
                             "ACP session update buffer overflow".to_owned(),
                         ));
                     }
                 }
-                Ok(AgentNotification::CompleteElicitationNotification(complete)) => {
-                    self.incoming
-                        .complete_elicitation(complete.elicitation_id.0.as_ref());
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    "invalid ACP notification"
-                ),
+                Event::ElicitationComplete(id) => self.incoming.complete_elicitation(&id),
             }
         }
         Ok(())
@@ -589,45 +761,46 @@ impl Actor {
             RawJsonRpcResponse::Result { id, result } => (id, Ok(result)),
             RawJsonRpcResponse::Error { id, error } => (id, Err(error.into_acp_error())),
         };
-        if let RawJsonRpcId::Number(id) = id
-            && let Some(waiter) = self.pending.remove(&id)
-        {
-            if matches!(waiter.kind, RequestKind::Prompt)
-                && let Some(session) = &mut self.session
-            {
-                session.prompt_boundary();
-            }
-            reply_to(
-                waiter.response,
-                result.map_err(|source| Error::protocol(&waiter.method, source)),
-            );
-        }
-    }
-
-    fn observe_load_replay(&self, notification: &SessionNotification) {
-        if !matches!(notification.update, SessionUpdate::UserMessageChunk(_))
-            && !crate::session::is_replay_agent_update(&notification.update)
-        {
+        let RawJsonRpcId::Number(id) = id else {
             return;
+        };
+        let Some(waiter) = self.pending.remove(&id) else {
+            return;
+        };
+        if let (Dialect::V1(inbound), Ok(value)) = (&mut self.dialect, &result) {
+            inbound.response(&waiter.method, value);
         }
-        for waiter in self.pending.values() {
-            if let RequestKind::Load { session, activity } = &waiter.kind
-                && notification.session_id.0.as_ref() == session
-            {
-                activity.send_replace(Some(tokio::time::Instant::now()));
+        match &waiter.kind {
+            RequestKind::Prompt => {
+                if let Some(session) = &mut self.session {
+                    if result.is_ok() {
+                        session.prompt_accepted();
+                    } else {
+                        session.prompt_boundary();
+                    }
+                }
             }
+            RequestKind::V1Prompt { session } => {
+                let idle = v1::Inbound::prompt_answered(session, result.clone());
+                self.deliver(idle, observed_at(), 0);
+            }
+            RequestKind::Control | RequestKind::V1Load(_) => {}
         }
+        reply_to(
+            waiter.response,
+            result.map_err(|source| Error::protocol(&waiter.method, source)),
+        );
     }
 
     fn try_notify(&self, notification: &impl JsonRpcNotification) {
-        let Ok(line) = notification_line(notification) else {
-            return;
-        };
+        if let Ok(line) = notification_line(notification) {
+            self.try_send(line);
+        }
+    }
+
+    fn try_send(&self, line: String) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.outgoing.try_send(line) {
-            tracing::debug!(
-                method = notification.method(),
-                "skipped best-effort ACP notification while outgoing queue was full"
-            );
+            tracing::debug!("skipped best-effort ACP notification while outgoing queue was full");
         }
     }
 
@@ -656,6 +829,39 @@ impl Actor {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err("the harness closed its input"),
             Err(_) => Err("writing to the harness timed out"),
+        }
+    }
+}
+
+/// Waits for v1 terminal output, which only a v1 connection has.
+async fn terminal_activity(dialect: &mut Dialect) {
+    match dialect {
+        Dialect::V1(inbound) => inbound.terminal_activity().await,
+        Dialect::Pending(_) | Dialect::V2 => std::future::pending().await,
+    }
+}
+
+/// The core events of one v2 notification.
+fn v2_events(method: &str, params: &Value) -> Vec<Event> {
+    if !AgentNotification::matches_method(method) {
+        return Vec::new();
+    }
+    match AgentNotification::parse_message(method, params) {
+        Ok(AgentNotification::UpdateSessionNotification(update)) => {
+            vec![Event::Update(update)]
+        }
+        Ok(AgentNotification::CompleteElicitationNotification(complete)) => {
+            vec![Event::ElicitationComplete(
+                complete.elicitation_id.0.to_string(),
+            )]
+        }
+        Ok(_) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "invalid ACP notification"
+            );
+            Vec::new()
         }
     }
 }

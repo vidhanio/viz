@@ -12,7 +12,8 @@ use crate::{
     error::Result,
     schema::{
         AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource,
-        EmbeddedResourceResource, ImageContent, ResourceLink, TextContent, TextResourceContents,
+        EmbeddedResourceResource, ImageContent, MediaType, ResourceLink, TextContent,
+        TextResourceContents,
     },
 };
 
@@ -125,7 +126,7 @@ async fn embed_text_file(
         return None;
     }
     let text = String::from_utf8(bytes).ok()?;
-    let contents = TextResourceContents::new(text, uri).mime_type(mime.map(str::to_owned));
+    let contents = TextResourceContents::new(text, uri).mime_type(mime.map(MediaType::new));
     Some(EmbeddedResourceResource::TextResourceContents(contents))
 }
 
@@ -139,11 +140,12 @@ async fn embed_attachment_file(
         && let Ok(text) = String::from_utf8(bytes.clone())
     {
         return Some(EmbeddedResourceResource::TextResourceContents(
-            TextResourceContents::new(text, uri).mime_type(mime.to_owned()),
+            TextResourceContents::new(text, uri).mime_type(MediaType::new(mime)),
         ));
     }
     Some(EmbeddedResourceResource::BlobResourceContents(
-        BlobResourceContents::new(BASE64_STANDARD.encode(bytes), uri).mime_type(mime.to_owned()),
+        BlobResourceContents::new(BASE64_STANDARD.encode(bytes), uri)
+            .mime_type(MediaType::new(mime)),
     ))
 }
 

@@ -1,7 +1,9 @@
-//! Supervised ACP v1 clients, sessions, and turn folding.
+//! Supervised ACP clients, sessions, and turn folding.
 //!
-//! RPCs use the SDK's v1 request, response, notification, and envelope types.
-//! The internal process module documents the transport and shutdown contract.
+//! Each connection negotiates ACP v2 or v1 at `initialize`. The core speaks
+//! v2's schema; the `v1` module adapts a v1 connection to it and holds every
+//! v1-only behavior. The internal process module documents the transport and
+//! shutdown contract.
 //! [`Session`] binds a single
 //! session to a process, filters load history, and folds observed updates into
 //! entries, tool patches, and a live tail. [`ClientEvents`] supplies the
@@ -11,7 +13,7 @@
 //!
 //! | Operation | Native path | Fallback |
 //! | --- | --- | --- |
-//! | Restore | `session/resume`, then `session/load` with content replay filtered from the bound session | Create a new session and insert the caller's rendered transcript as context in the next prompt. |
+//! | Restore | v2: `session/resume` without replay. v1: `session/resume`, then `session/load` with content replay filtered from the bound session | Create a new session and insert the caller's rendered transcript as context in the next prompt. |
 //! | Title | `session/set_title` when advertised | Return a local title for the caller to persist. |
 //! | Options | `session/options` when advertised | A prompt-free session reports options. Select the requested model there to discover dependent choices. Delete the disposable session when supported. |
 //!
@@ -19,12 +21,14 @@
 //! Other errors propagate because the operation may already have taken effect.
 //! The caller controls the replay text and its context budget. A handoff is
 //! included as historical context alongside the first new user prompt.
-//! Interrupted prompts have no idempotency key and aren't retried.
+//! A v2 prompt carries the caller's idempotency key, so a retried prompt is
+//! inserted at most once.
 //! Rich reports remain on the library boundary until a caller maps them into
 //! its own storage or UI.
 
 mod client;
 mod connection;
+mod diff;
 mod error;
 mod failure;
 mod housekeeping;
@@ -36,10 +40,12 @@ mod prompt;
 mod session;
 mod tool;
 mod transcript;
+mod v1;
 
-pub use agent_client_protocol::v1::schema::{self, StopReason};
+use agent_client_protocol::v2::schema;
 use client::Client;
 pub use client::{ForkedSession, OpenSession, SessionSetup, fork_session};
+pub use connection::Protocol;
 use connection::UpdateSink;
 pub use error::Error;
 pub use failure::{TurnFailure, run_failure};
@@ -51,7 +57,7 @@ pub use process::Harnesses;
 pub use prompt::StoredAttachment;
 pub use session::{
     FinalOutput, Finished, Follow, Outcome, Prompt, Session, SessionControl, SessionLaunch,
-    SessionSnapshot, stop_reason_name,
+    SessionSnapshot,
 };
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};
@@ -66,4 +72,14 @@ pub use viz_protocol::{
 pub struct ObservedUpdate {
     pub update: schema::SessionUpdate,
     pub observed_at: i64,
+    /// Whether a tool call report is the first the session saw for its call.
+    pub sighting: Sighting,
+}
+
+/// Whether a report names a tool call the session has not seen before. v2
+/// has no separate creation report: the first update for an id creates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sighting {
+    New,
+    Known,
 }

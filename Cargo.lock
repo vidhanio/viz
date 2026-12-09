@@ -154,6 +154,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "strum",
+ "uuid",
 ]
 
 [[package]]
@@ -6306,9 +6307,11 @@ dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
  "futures-util",
+ "proptest",
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "similar 3.2.1",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

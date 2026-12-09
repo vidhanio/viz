@@ -8,12 +8,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-agent-client-protocol = { workspace = true, features = ["unstable"] }
+agent-client-protocol = { workspace = true, features = [
+  "unstable",
+  "unstable_protocol_v2",
+] }
 base64.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
   "fs",
@@ -33,6 +37,9 @@ url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 viz-config.workspace = true
 viz-protocol.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

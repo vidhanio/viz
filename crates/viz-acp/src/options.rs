@@ -3,10 +3,6 @@
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
-use agent_client_protocol::v1::schema::{
-    InitializeResponse, SessionConfigKind, SessionConfigOption, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionModeState,
-};
 use serde::{Deserialize, Serialize};
 use viz_config::Secret;
 use viz_protocol::{
@@ -15,7 +11,13 @@ use viz_protocol::{
 };
 
 use crate::{
-    Client, Error, Harnesses, SessionSetup, UpdateSink, client::Disposable, error::Result,
+    Client, Error, Harnesses, OpenSession, SessionSetup, UpdateSink,
+    client::Disposable,
+    error::Result,
+    schema::{
+        InitializeResponse, SessionConfigKind, SessionConfigOption, SessionConfigSelectOption,
+        SessionConfigSelectOptions,
+    },
 };
 
 /// Harness launch configuration.
@@ -58,53 +60,34 @@ pub struct Capabilities {
 
     pub additional_directories: bool,
     pub system_prompt: bool,
-    pub system_prompt_override: bool,
     pub image: bool,
     pub audio: bool,
     pub embedded_context: bool,
 }
 
-impl From<&InitializeResponse> for Capabilities {
-    fn from(initialized: &InitializeResponse) -> Self {
-        let agent = &initialized.agent_capabilities;
-        let session = &agent.session_capabilities;
-        let prompt = &agent.prompt_capabilities;
+impl Capabilities {
+    /// What a v2 harness offers: every v2 harness resumes and closes
+    /// sessions, and none loads them.
+    pub(crate) fn v2(initialized: &InitializeResponse) -> Self {
+        let session = initialized.capabilities.session.clone().unwrap_or_default();
+        let prompt = session.prompt.clone().unwrap_or_default();
         Self {
-            load: agent.load_session,
-            resume: session.resume.is_some(),
+            load: false,
+            resume: true,
             fork: session.fork.is_some(),
-            close: session.close.is_some(),
+            close: true,
             delete: session.delete.is_some(),
             options: session.options.is_some(),
             title: session.title.is_some(),
             archive: session.archive.is_some(),
-
             additional_directories: session.additional_directories.is_some(),
             system_prompt: session.system_prompt.is_some(),
-            system_prompt_override: session
-                .system_prompt
-                .as_ref()
-                .and_then(|prompt| prompt.mode.as_ref())
-                .is_some_and(|modes| modes.override_.is_some()),
-            image: prompt.image,
-            audio: prompt.audio,
-            embedded_context: prompt.embedded_context,
+            image: prompt.image.is_some(),
+            audio: prompt.audio.is_some(),
+            embedded_context: prompt.embedded_context.is_some(),
         }
     }
-}
 
-/// Converts the harness identity reported during `initialize` into protocol
-/// [`AgentInfo`].
-#[must_use]
-pub fn agent_info(initialized: &InitializeResponse) -> Option<AgentInfo> {
-    initialized.agent_info.as_ref().map(|info| AgentInfo {
-        name: info.name.clone(),
-        version: info.version.clone(),
-        title: info.title.clone(),
-    })
-}
-
-impl Capabilities {
     /// Whether the same session identity can reopen in a new process.
     #[must_use]
     pub const fn can_restore(&self) -> bool {
@@ -125,7 +108,6 @@ const SPEED: &str = "speed";
 /// The category of a runner's own mode selector, which viz shows but never sets
 /// from config.
 const MODE: &str = "mode";
-pub const LEGACY_MODE: &str = "_acp_mode";
 
 /// Exact model and thinking selections for a delegated thread, applied before
 /// its first prompt.
@@ -432,7 +414,7 @@ fn option_category(
 }
 
 fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
-    let id = option.id.0.to_string();
+    let id = option.config_id.0.to_string();
     let category = option_category(&id, option.category);
     let (kind, value, choices) = match option.kind {
         SessionConfigKind::Select(select) => {
@@ -467,7 +449,7 @@ fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
             OptionValue::Boolean(boolean.current_value),
             Vec::new(),
         ),
-        _ => return None,
+        SessionConfigKind::Other(_) | _ => return None,
     };
     Some(ConfigOption {
         id,
@@ -601,49 +583,6 @@ fn with_model_profiles(
         .collect()
 }
 
-/// V1 agents may supply modes separately from config options. Some expose the
-/// same choices as an option with a different category, such as pi's effort.
-pub fn with_legacy_modes(
-    mut options: Vec<ConfigOption>,
-    modes: Option<&SessionModeState>,
-) -> Vec<ConfigOption> {
-    let Some(modes) = modes else { return options };
-    if modes.available_modes.is_empty()
-        || options.iter().any(|option| {
-            option.role() == OptionRole::Mode
-                || (option.choices.len() == modes.available_modes.len()
-                    && modes.available_modes.iter().all(|mode| {
-                        option
-                            .choices
-                            .iter()
-                            .any(|choice| choice.value == mode.id.0.as_ref())
-                    }))
-        })
-    {
-        return options;
-    }
-    options.push(ConfigOption {
-        id: LEGACY_MODE.to_owned(),
-        name: "Mode".to_owned(),
-        description: None,
-        category: Some(MODE.to_owned()),
-        kind: OptionKind::Select,
-        value: OptionValue::Select(modes.current_mode_id.0.to_string()),
-        choices: modes
-            .available_modes
-            .iter()
-            .map(|mode| OptionChoice {
-                value: mode.id.0.to_string(),
-                name: mode.name.clone(),
-                description: mode.description.clone(),
-                group: None,
-                thinking: None,
-            })
-            .collect(),
-    });
-    options
-}
-
 impl Harnesses {
     /// Gets the options for new sessions and returns any catalog change to
     /// persist.
@@ -737,22 +676,17 @@ impl Harnesses {
             if model.is_none()
                 && let Some(options) = agent.session_options(cwd).await?
             {
-                changed |= Catalog::merge_options(
-                    catalog,
-                    &with_legacy_modes(
-                        normalize(options.config_options.unwrap_or_default()),
-                        options.modes.as_ref(),
-                    ),
-                );
+                changed |= Catalog::merge_options(catalog, &normalize(options));
                 return Ok(changed);
             }
-            let response = agent.new_session(&SessionSetup::new(cwd)).await?;
-            let session = response.session_id.0.to_string();
-            let options = response.config_options.map_or_else(
+            let opened = agent
+                .open(&SessionSetup::new(cwd), OpenSession::New)
+                .await?;
+            let session = opened.id;
+            let options = opened.options.map_or_else(
                 || reported.borrow().clone().map_or_else(Vec::new, normalize),
                 normalize,
             );
-            let options = with_legacy_modes(options, response.modes.as_ref());
             let result = agent.select_model(&session, options, model, catalog).await;
             if agent.capabilities().delete
                 && let Err(error) = agent.delete_session(&session).await
@@ -821,7 +755,7 @@ impl Client {
             .map(|setting| setting.id.clone())
             .ok_or_else(|| Error::Unavailable("model".to_owned()))?;
         let selected = self.set_option(session, &id, &wanted).await?;
-        changed |= Catalog::merge_options(catalog, &normalize(selected.config_options));
+        changed |= Catalog::merge_options(catalog, &normalize(selected));
         Ok(changed)
     }
 }

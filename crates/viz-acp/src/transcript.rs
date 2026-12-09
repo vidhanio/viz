@@ -6,13 +6,12 @@ use agent_client_protocol::schema::MaybeUndefined;
 
 use crate::{
     Body, Compaction, CompactionStatus, Entry, LiveTurn, Media, ObservedUpdate, Plan, PlanContent,
-    PlanEntry, PlanPriority, PlanStatus, Segment, SessionMessageRecord, TextKind, ToolCall,
-    ToolPatch,
+    PlanEntry, PlanPriority, PlanStatus, Segment, SessionMessageRecord, Sighting, TextKind,
+    ToolCall, ToolPatch,
     schema::{
         CompactionStatus as AcpCompaction, CompactionSummaryChunk, CompactionUpdate, ContentBlock,
-        PlanEntryPriority, PlanEntryStatus, PlanUpdate, PlanUpdateContent, SessionId,
+        MessageId, PlanEntryPriority, PlanEntryStatus, PlanUpdate, PlanUpdateContent, SessionId,
         SessionMessage, SessionMessageChunk, SessionUpdate, ToolCallStatus as AcpStatus,
-        ToolCallUpdate,
     },
     tool::{ToolFields, block},
 };
@@ -101,6 +100,45 @@ impl IntoBody for TextSegment {
     }
 }
 
+/// One report on a tool call.
+struct ToolReport {
+    id: String,
+    fields: ToolFields,
+    observed_at: i64,
+    sighting: Sighting,
+}
+
+/// A message report: one streamed block, or the whole message so far.
+struct Message {
+    id: MessageId,
+    content: MessageContent,
+}
+
+enum MessageContent {
+    Chunk(Box<ContentBlock>),
+    Whole(Vec<ContentBlock>),
+}
+
+impl Message {
+    fn chunk(id: MessageId, block: ContentBlock) -> Self {
+        Self {
+            id,
+            content: MessageContent::Chunk(Box::new(block)),
+        }
+    }
+
+    fn upsert(id: MessageId, content: MaybeUndefined<Vec<ContentBlock>>) -> Self {
+        let blocks = match content {
+            MaybeUndefined::Value(blocks) => blocks,
+            MaybeUndefined::Null | MaybeUndefined::Undefined => Vec::new(),
+        };
+        Self {
+            id,
+            content: MessageContent::Whole(blocks),
+        }
+    }
+}
+
 /// Folds a turn in observation order, using only the time on each update.
 #[derive(Debug)]
 pub struct Transcript {
@@ -123,7 +161,10 @@ pub struct Transcript {
     prior_prose: String,
     next_order: u64,
     text: Option<Pending<TextSegment>>,
+    /// The kind and key of the text message segments belong to.
     message: Option<(TextKind, String)>,
+    /// The harness's id for the message being streamed, and its text so far.
+    streaming: Option<(MessageId, String)>,
 }
 
 impl Transcript {
@@ -144,6 +185,7 @@ impl Transcript {
             next_order: 0,
             text: None,
             message: None,
+            streaming: None,
         }
     }
 
@@ -175,9 +217,10 @@ impl Transcript {
         for ObservedUpdate {
             update,
             observed_at,
+            sighting,
         } in updates
         {
-            self.observe(update, observed_at, &mut output);
+            self.observe(update, observed_at, sighting, &mut output);
         }
         output
     }
@@ -186,32 +229,65 @@ impl Transcript {
         clippy::wildcard_enum_match_arm,
         reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
     )]
-    fn observe(&mut self, update: SessionUpdate, observed_at: i64, output: &mut Vec<Output>) {
+    fn observe(
+        &mut self,
+        update: SessionUpdate,
+        observed_at: i64,
+        sighting: Sighting,
+        output: &mut Vec<Output>,
+    ) {
+        let (kind, message) = match update {
+            SessionUpdate::AgentMessageChunk(chunk) => (
+                TextKind::Text,
+                Message::chunk(chunk.message_id, chunk.content),
+            ),
+            SessionUpdate::AgentThoughtChunk(chunk) => (
+                TextKind::Thought,
+                Message::chunk(chunk.message_id, chunk.content),
+            ),
+            SessionUpdate::AgentMessage(message) => (
+                TextKind::Text,
+                Message::upsert(message.message_id, message.content),
+            ),
+            SessionUpdate::AgentThought(thought) => (
+                TextKind::Thought,
+                Message::upsert(thought.message_id, thought.content),
+            ),
+            other => return self.report(other, observed_at, sighting, output),
+        };
+        self.message(kind, message, observed_at, output);
+    }
+
+    /// Folds an update other than an agent message.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "ACP enums are non-exhaustive; known ignored variants share the future-variant fallback"
+    )]
+    fn report(
+        &mut self,
+        update: SessionUpdate,
+        observed_at: i64,
+        sighting: Sighting,
+        output: &mut Vec<Output>,
+    ) {
         match update {
-            SessionUpdate::AgentMessageChunk(chunk) => {
-                self.chunk(TextKind::Text, chunk.content, observed_at, output);
-            }
-            SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.chunk(TextKind::Thought, chunk.content, observed_at, output);
-            }
-            SessionUpdate::ToolCall(call) => {
-                let id = call.tool_call_id.0.to_string();
-                self.patched_tools.remove(&id);
-                self.tool_boundary(output);
-                self.report_tool(id, call.into(), observed_at, output);
-            }
             SessionUpdate::ToolCallUpdate(update) => {
-                self.tool_update(update, observed_at, output);
+                let report = ToolReport {
+                    id: update.tool_call_id.0.to_string(),
+                    fields: update.into(),
+                    observed_at,
+                    sighting,
+                };
+                self.tool_update(report, output);
             }
-            SessionUpdate::Plan(plan) => {
-                self.plan(
-                    Plan {
-                        id: None,
-                        at: Some(observed_at),
-                        content: plan_items(plan.entries),
-                    },
-                    output,
-                );
+            SessionUpdate::ToolCallContentChunk(chunk) => {
+                let report = ToolReport {
+                    id: chunk.tool_call_id.0.to_string(),
+                    fields: ToolFields::appended(chunk.content),
+                    observed_at,
+                    sighting,
+                };
+                self.tool_update(report, output);
             }
             SessionUpdate::PlanUpdate(update) => {
                 self.plan_update(update, observed_at, output);
@@ -246,12 +322,23 @@ impl Transcript {
         }
     }
 
-    /// Applies a report for an unrecognized call, or stores it as a patch when
-    /// the call is not part of this turn.
-    fn tool_update(&mut self, update: ToolCallUpdate, observed_at: i64, output: &mut Vec<Output>) {
-        let id = update.tool_call_id.0.to_string();
-        let fields: ToolFields = update.into();
+    /// Applies a report to a call of this turn, starts a call at its first
+    /// report, or stores the report as a patch for a call an earlier turn
+    /// reported.
+    fn tool_update(&mut self, report: ToolReport, output: &mut Vec<Output>) {
+        let ToolReport {
+            id,
+            fields,
+            observed_at,
+            sighting,
+        } = report;
         if self.tools.iter().any(|pending| pending.body.id == id) {
+            self.report_tool(id, fields, observed_at, output);
+            return;
+        }
+        if sighting == Sighting::New {
+            self.patched_tools.remove(&id);
+            self.tool_boundary(output);
             self.report_tool(id, fields, observed_at, output);
             return;
         }
@@ -268,7 +355,7 @@ impl Transcript {
         output.push(Output::ToolPatch(Box::new(patch)));
     }
 
-    fn track_patch(&mut self, id: &str, status: Option<AcpStatus>, output: &mut Vec<Output>) {
+    fn track_patch(&mut self, id: &str, status: Option<&AcpStatus>, output: &mut Vec<Output>) {
         if matches!(status, Some(AcpStatus::Pending | AcpStatus::InProgress)) {
             if self.patched_tools.insert(id.to_owned()) {
                 self.tool_boundary(output);
@@ -287,10 +374,12 @@ impl Transcript {
                 plan.plan_id,
                 PlanContent::Markdown {
                     text: plan.content,
-                    path: plan.path.map(|path| path.to_string_lossy().into_owned()),
+                    path: plan
+                        .path
+                        .map(|path| path.into_inner().to_string_lossy().into_owned()),
                 },
             ),
-            _ => return,
+            PlanUpdateContent::Other(_) | _ => return,
         };
         self.plan(
             Plan {
@@ -320,7 +409,10 @@ impl Transcript {
         observed_at: i64,
         output: &mut Vec<Output>,
     ) {
-        let Some(status) = compaction_status(&update.status) else {
+        let MaybeUndefined::Value(status) = &update.status else {
+            return;
+        };
+        let Some(status) = compaction_status(status) else {
             return;
         };
         let id = update.compaction_id.0.to_string();
@@ -488,6 +580,50 @@ impl Transcript {
         }
     }
 
+    /// Folds a message chunk, or the new text of a whole-message report.
+    fn message(
+        &mut self,
+        kind: TextKind,
+        message: Message,
+        observed_at: i64,
+        output: &mut Vec<Output>,
+    ) {
+        let same_id = self
+            .streaming
+            .as_ref()
+            .is_some_and(|(id, _)| *id == message.id);
+        let blocks = match message.content {
+            MessageContent::Chunk(block) => vec![*block],
+            MessageContent::Whole(blocks) => {
+                let text = text_of(blocks.clone());
+                let streamed = self
+                    .streaming
+                    .as_ref()
+                    .filter(|_| same_id)
+                    .map_or("", |(_, streamed)| streamed.as_str());
+                match text.strip_prefix(streamed) {
+                    // Text the chunks already delivered, or a revision of it
+                    // the transcript cannot take back.
+                    Some("") | None if same_id => return,
+                    Some(added) if same_id => vec![ContentBlock::from(added.to_owned())],
+                    Some(_) | None => blocks,
+                }
+            }
+        };
+        if !same_id {
+            self.streaming = Some((message.id, String::new()));
+            // A new message starts new segments, even of the same kind.
+            self.commit_text(output);
+            self.message = None;
+        }
+        for block in blocks {
+            if let (ContentBlock::Text(text), Some((_, streamed))) = (&block, &mut self.streaming) {
+                streamed.push_str(&text.text);
+            }
+            self.chunk(kind, block, observed_at, output);
+        }
+    }
+
     fn chunk(
         &mut self,
         kind: TextKind,
@@ -573,6 +709,7 @@ impl Transcript {
         self.commit_text(output);
         self.commit_session_messages(output);
         self.message = None;
+        self.streaming = None;
         if !self.answer.is_empty() {
             self.prior_prose = std::mem::take(&mut self.answer);
         }
