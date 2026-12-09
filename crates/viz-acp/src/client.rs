@@ -79,7 +79,20 @@ impl SessionSetup {
     }
 
     /// The instructions as a v2 system prompt.
-    fn system_prompt(&self) -> Option<SystemPrompt> {
+    /// Drops what the harness cannot take, returning the instructions it
+    /// cannot take as a system prompt, to send ahead of the first prompt.
+    pub(crate) fn fit(&mut self, capabilities: &Capabilities) -> Option<String> {
+        if !capabilities.additional_directories {
+            self.additional_directories.clear();
+        }
+        if capabilities.system_prompt {
+            None
+        } else {
+            self.instructions.take()
+        }
+    }
+
+    pub(crate) fn system_prompt(&self) -> Option<SystemPrompt> {
         self.instructions
             .as_ref()
             .map(|text| SystemPrompt::new(vec![ContentBlock::from(text.clone())]))

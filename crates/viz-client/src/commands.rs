@@ -305,7 +305,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         slash: Some("cancel"),
         aliases: &[],
         args: None,
-        description: "Cancel a running subagent task",
+        description: "Cancel a subagent, terminal, or tool call without stopping the turn",
         surfaces: TUI_ONLY,
     },
     CommandSpec {

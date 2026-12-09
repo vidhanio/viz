@@ -164,6 +164,8 @@ mod tests {
             attachments: AttachmentCapabilities::default(),
             can_fork: false,
             subagents: Vec::new(),
+            background: Vec::new(),
+            cancellable: Vec::new(),
             live: None,
             usage: None,
             requests,

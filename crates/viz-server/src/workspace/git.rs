@@ -1031,6 +1031,7 @@ impl Workspace {
                 });
                 session.session_id = None;
                 session.subagents.clear();
+                session.work = viz_acp::Work::default();
                 let thread_key = thread.stored();
                 let next_cwd = next_checkout.cwd;
                 let next_worktree = next_checkout.worktree;

@@ -98,6 +98,34 @@ impl Daemon {
         Self::setup(environment, "", "", false)
     }
 
+    /// A daemon whose echo harness speaks ACP v2.
+    fn v2() -> Result<Self> {
+        let daemon = Self::named("v2")?;
+        let fixture =
+            toml_string(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py"))?;
+        let config = fs::read_to_string(&daemon.config)?;
+        let v2 = config.replace(
+            &format!("args = [ {fixture} ]"),
+            &format!("args = [ {fixture}, \"--protocol=2\" ]"),
+        );
+        ensure!(v2 != config, "the echo harness arguments were not found");
+        fs::write(&daemon.config, v2)?;
+        Ok(daemon)
+    }
+
+    /// The prompts the v2 echo harness in `cwd` logged to `log`, in order:
+    /// `executed`, or `deduplicated` by their idempotency key.
+    fn v2_prompts(cwd: &Path, log: &str) -> Result<Vec<String>> {
+        match fs::read_to_string(cwd.join(format!(".echo-acp-v2-{log}"))) {
+            Ok(log) => log
+                .lines()
+                .map(|line| Ok(serde_json::from_str(line)?))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// A daemon with one harness that exits until `fixed` exists, for setup
     /// failure and retry tests.
     fn broken() -> Result<Self> {
@@ -6046,7 +6074,7 @@ async fn thread_fork_native_session_fork_and_handoff_fallback() -> Result<()> {
 
 #[tokio::test]
 async fn harness_native_subagents_persist_and_fold() -> Result<()> {
-    use viz_client::protocol::{CancelSubagent, StopReason, SubagentState, ToolContent};
+    use viz_client::protocol::{CancelWork, StopReason, SubagentState, ToolContent, WorkItem};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -6146,9 +6174,11 @@ async fn harness_native_subagents_persist_and_fold() -> Result<()> {
         // Unknown and non-cancellable subagents must be rejected.
         ensure!(
             client
-                .request(&CancelSubagent {
+                .request(&CancelWork {
                     thread: launched.thread,
-                    session_id: "nonexistent".to_owned(),
+                    item: WorkItem::Subagent {
+                        session_id: "nonexistent".to_owned(),
+                    },
                 })
                 .await
                 .is_err(),
@@ -6156,9 +6186,11 @@ async fn harness_native_subagents_persist_and_fold() -> Result<()> {
         );
         ensure!(
             client
-                .request(&CancelSubagent {
+                .request(&CancelWork {
                     thread: launched.thread,
-                    session_id: "sub-2".to_owned(),
+                    item: WorkItem::Subagent {
+                        session_id: "sub-2".to_owned(),
+                    },
                 })
                 .await
                 .is_err(),
@@ -6310,4 +6342,337 @@ async fn wait_pending_request(
         );
         time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Every tool call in `entries` with `id`, latest first.
+fn tool_calls<'a>(entries: &'a [Entry], id: &str) -> Vec<&'a ToolCall> {
+    entries
+        .iter()
+        .filter_map(|entry| match &entry.data {
+            EntryData::Transcript(transcript) => {
+                if let Body::Tool(tool) = &transcript.body
+                    && tool.id == id
+                {
+                    Some(tool.as_ref())
+                } else {
+                    None
+                }
+            }
+            EntryData::ToolUpdate { .. }
+            | EntryData::Prompt { .. }
+            | EntryData::Run(_)
+            | EntryData::Continued
+            | EntryData::Resumed
+            | EntryData::TaskResult { .. } => None,
+        })
+        .collect()
+}
+
+/// Polls `thread`'s state until `ready` holds.
+async fn wait_state(
+    client: &TestClient,
+    thread: ThreadId,
+    what: &str,
+    ready: impl Fn(&ThreadState) -> bool,
+) -> Result<ThreadState> {
+    let deadline = time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = client.request(&ReadThreadState { thread }).await?.state;
+        if ready(&state) {
+            return Ok(state);
+        }
+        ensure!(
+            time::Instant::now() < deadline,
+            "timed out waiting for {what}: {state:?}"
+        );
+        time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_v2_turn_settles_once_from_its_idle_state() -> Result<()> {
+    use viz_client::protocol::{FileChange, ToolContent};
+
+    let daemon = Daemon::v2()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+
+        let answer = complete(&client, thread, "hello").await?;
+        ensure!(answer == "echo: hello", "unexpected v2 answer: {answer:?}");
+        complete(&client, thread, "tool-stream").await?;
+        complete(&client, thread, "diff").await?;
+
+        let failed = send(&client, thread, "error").await?;
+        let outcome = client
+            .request(&WaitThread {
+                thread,
+                run: Some(failed),
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let state = outcome.run.context("no failed run")?.state;
+        ensure!(
+            matches!(&state, RunState::Failed { error: Some(error) } if error.contains("model overloaded")),
+            "an error stop after acceptance did not fail the run: {state:?}"
+        );
+
+        let entries = all_entries(&client, thread).await?;
+        let ends = entries
+            .iter()
+            .filter(|entry| matches!(entry.data, EntryData::Run(_)))
+            .count();
+        ensure!(ends == 4, "four v2 turns settled {ends} times");
+
+        let stream = tool_calls(&entries, "stream-tool");
+        let streamed: String = stream
+            .first()
+            .context("the streamed tool is missing")?
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                ToolContent::Block(block) => block.payload.get("text")?.as_str(),
+                ToolContent::Diff(_) | ToolContent::Terminal(_) | ToolContent::Session { .. } => {
+                    None
+                }
+            })
+            .collect();
+        ensure!(
+            streamed == "compiling\ntesting\n",
+            "streamed tool output was not appended in order: {streamed:?}"
+        );
+
+        let diff = tool_calls(&entries, "diff-tool");
+        let diffs: Vec<_> = diff
+            .first()
+            .context("the diff tool is missing")?
+            .diffs()
+            .map(|diff| (diff.path.rsplit('/').next().unwrap_or_default(), &diff.change, diff.old_text.as_deref(), diff.new_text.as_str()))
+            .collect();
+        let cwd = client.request(&ReadThreadState { thread }).await?.state.cwd;
+        ensure!(
+            diffs
+                == [
+                    (
+                        "renamed.txt",
+                        &FileChange::Move {
+                            from: format!("{cwd}/old.txt")
+                        },
+                        Some("keep\nbefore\n"),
+                        "keep\nafter\n"
+                    ),
+                    ("added.txt", &FileChange::Add, None, "fresh\n"),
+                ],
+            "the structured diff did not fold into per-file hunks: {diffs:?}"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("a_v2_turn_settles_once_from_its_idle_state timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn cancelling_one_v2_terminal_or_tool_leaves_the_turn_running() -> Result<()> {
+    use viz_client::protocol::{CancelWork, ToolCallStatus, WorkItem};
+
+    let daemon = Daemon::v2()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let prompt = format!("cancellable {}", release.display());
+        let run = send(&client, thread, &prompt).await?;
+        wait_file(&release.with_extension("started")).await?;
+        let terminal = WorkItem::Terminal {
+            id: "long-terminal".to_owned(),
+        };
+        let search = WorkItem::ToolCall {
+            id: "long-search".to_owned(),
+        };
+        wait_state(&client, thread, "cancellable work", |state| {
+            state.cancellable.contains(&terminal) && state.cancellable.contains(&search)
+        })
+        .await?;
+
+        let refused = client
+            .request(&CancelWork {
+                thread,
+                item: WorkItem::Terminal {
+                    id: "unknown".to_owned(),
+                },
+            })
+            .await;
+        ensure!(
+            refused.is_err(),
+            "work the harness never offered was cancelled"
+        );
+
+        let cancelled = daemon
+            .cli(&[
+                "thread",
+                "cancel-terminal",
+                &thread.to_string(),
+                "long-terminal",
+            ])
+            .await?;
+        ensure!(
+            cancelled.contains("cancelled terminal long-terminal"),
+            "unexpected cancel-terminal output: {cancelled:?}"
+        );
+        client
+            .request(&CancelWork {
+                thread,
+                item: search.clone(),
+            })
+            .await?;
+        wait_state(&client, thread, "the cancelled work to clear", |state| {
+            state.cancellable.is_empty()
+        })
+        .await?;
+
+        let running = client
+            .request(&WaitThread {
+                thread,
+                run: Some(run),
+                timeout_ms: Some(200),
+            })
+            .await?;
+        ensure!(
+            running.timed_out
+                && running.run.as_ref().map(|run| &run.state) == Some(&RunState::Running),
+            "cancelling one terminal and one tool ended the turn: {running:?}"
+        );
+
+        fs::write(&release, "")?;
+        let answer = wait_answer(&client, thread, run).await?;
+        ensure!(
+            answer == format!("echo: {prompt}"),
+            "unexpected answer: {answer:?}"
+        );
+        let entries = all_entries(&client, thread).await?;
+        for id in ["long-command", "long-search"] {
+            let status = tool_calls(&entries, id).first().map(|tool| tool.status);
+            ensure!(
+                status == Some(ToolCallStatus::Failed),
+                "the cancelled {id} ended {status:?}"
+            );
+        }
+        let command = tool_calls(&entries, "long-command");
+        let output = command
+            .first()
+            .and_then(|tool| tool.terminals.first())
+            .map(|terminal| (terminal.output.as_str(), terminal.exit.is_some()));
+        ensure!(
+            output == Some(("started\ncancelled\n", true)),
+            "the agent terminal's output and exit were not shown: {output:?}"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("cancelling_one_v2_terminal_or_tool_leaves_the_turn_running timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn v2_background_work_outlives_its_turn_until_cancelled() -> Result<()> {
+    use viz_client::protocol::{CancelWork, WorkItem};
+
+    let daemon = Daemon::v2()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        complete(&client, thread, "background").await?;
+        let work = WorkItem::Terminal {
+            id: "background-terminal".to_owned(),
+        };
+        wait_state(&client, thread, "background work", |state| {
+            state.background == [work.clone()] && state.cancellable == [work.clone()]
+        })
+        .await?;
+
+        client
+            .request(&CancelWork {
+                thread,
+                item: work.clone(),
+            })
+            .await?;
+        wait_state(&client, thread, "the background work to end", |state| {
+            state.background.is_empty() && state.cancellable.is_empty()
+        })
+        .await?;
+        anyhow::Ok(())
+    })
+    .await
+    .context("v2_background_work_outlives_its_turn_until_cancelled timed out")??;
+    stop(&mut server).await
+}
+
+#[tokio::test]
+async fn a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice() -> Result<()> {
+    let daemon = Daemon::v2()?;
+    let mut server = daemon.spawn()?;
+    let endpoint = daemon.endpoint();
+    let release = daemon.root.path().join("release");
+    let prompt = format!("hold {}", release.display());
+    let thread = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        // The first prompt makes the session one the harness has saved.
+        complete(&client, thread, "hello").await?;
+        send(&client, thread, &prompt).await?;
+        wait_file(&release.with_extension("started")).await?;
+        anyhow::Ok(thread)
+    })
+    .await
+    .context("starting the held v2 prompt timed out")??;
+
+    // Crash mid-turn. The orphaned harness exits on its closed pipe once
+    // released, without recording an answer.
+    server.kill().await?;
+    server.wait().await?;
+    fs::write(&release, "")?;
+
+    let mut restarted = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut restarted, &endpoint).await?;
+        let outcome = client
+            .request(&WaitThread {
+                thread,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        let state = outcome.run.context("the restart queued no run")?.state;
+        ensure!(
+            state
+                == RunState::Completed {
+                    answer: Some("echo: Continue from where you left off.".to_owned())
+                },
+            "the retried prompt did not continue: {state:?}"
+        );
+        let cwd = client.request(&ReadThreadState { thread }).await?.state.cwd;
+        let executed = Daemon::v2_prompts(Path::new(&cwd), "executed")?;
+        let deduplicated = Daemon::v2_prompts(Path::new(&cwd), "deduplicated")?;
+        ensure!(
+            deduplicated == [prompt.clone()],
+            "the interrupted prompt was not resent under its key: {deduplicated:?}"
+        );
+        ensure!(
+            executed
+                == [
+                    "hello".to_owned(),
+                    prompt.clone(),
+                    "Continue from where you left off.".to_owned()
+                ],
+            "the harness ran the interrupted prompt again: {executed:?}"
+        );
+        anyhow::Ok(())
+    })
+    .await
+    .context("a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice timed out")??;
+    stop(&mut restarted).await
 }

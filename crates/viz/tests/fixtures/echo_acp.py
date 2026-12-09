@@ -92,6 +92,10 @@ def config_options():
 
 def dispatch(method, params):
     global system_prompt, model, effort, speed, additional_dirs, subagents_advertised, last_session_id
+    if V2 and method == "initialize" and params.get("protocolVersion", 0) >= 2:
+        return v2_initialize()
+    if V2 and method in V2_METHODS:
+        return V2_METHODS[method](params)
     if method == "initialize":
         client_caps = params.get("clientCapabilities") or {}
         subagents_advertised = client_caps.get("subagents") is not None
@@ -848,8 +852,331 @@ def request_approval(session_id):
     return reply["result"]["outcome"]["optionId"]
 
 
+# --- ACP v2 mode -------------------------------------------------------------
+#
+# With `--protocol=2` the fixture answers a v2 `initialize` with version 2 and
+# speaks v2: a prompt is answered with its message id as soon as it is
+# accepted, and the turn ends with an idle state update. Sessions, their
+# prompts' idempotency keys, and their message ids are kept in a file under
+# the working directory so a restarted harness can replay history and
+# deduplicate a retried prompt, as a real v2 agent must.
+
+V2 = "--protocol=2" in sys.argv
+V2_SESSIONS = os.path.join(os.getcwd(), ".echo-acp-v2-sessions.json")
+# Every prompt a v2 session executed, one JSON string per line, so a test can
+# tell a retried prompt that ran again from one that was deduplicated.
+V2_EXECUTED = os.path.join(os.getcwd(), ".echo-acp-v2-executed")
+# Every retried prompt a v2 session recognised by its idempotency key.
+V2_DEDUPLICATED = os.path.join(os.getcwd(), ".echo-acp-v2-deduplicated")
+# Background terminals still running, by terminal id, with their session.
+v2_background = {}
+
+
+def v2_initialize():
+    return {
+        "protocolVersion": 2,
+        "info": {"name": "viz-echo", "version": "2", "title": "Viz Echo"},
+        "capabilities": {
+            "session": {
+                "prompt": {"image": {}, "audio": {}, "embeddedContext": {}},
+                "systemPrompt": {},
+                "additionalDirectories": {},
+            }
+        },
+    }
+
+
+def v2_load():
+    try:
+        with open(V2_SESSIONS) as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return {}
+
+
+def v2_save(sessions):
+    with open(V2_SESSIONS, "w") as file:
+        json.dump(sessions, file)
+
+
+def v2_new(params):
+    session = f"echo2-{uuid.uuid4().hex}"
+    sessions = v2_load()
+    sessions[session] = {"messages": []}
+    v2_save(sessions)
+    return {"sessionId": session}
+
+
+def v2_resume(params):
+    session = params["sessionId"]
+    sessions = v2_load()
+    if session not in sessions:
+        raise TurnFailure(-32002, f"session not found: {session}")
+    if params.get("replayFrom"):
+        for message in sessions[session]["messages"]:
+            update(session, {
+                "sessionUpdate": "user_message",
+                "messageId": message["id"],
+                "content": [{"type": "text", "text": message["text"]}],
+            })
+            if "answer" in message:
+                update(session, {
+                    "sessionUpdate": "agent_message",
+                    "messageId": message["answer_id"],
+                    "content": [{"type": "text", "text": message["answer"]}],
+                })
+        update(session, {"sessionUpdate": "replay_complete"})
+    return {}
+
+
+def v2_close(params):
+    return {}
+
+
+def v2_cancel_terminal(params):
+    """Cancels a background terminal outside any turn."""
+    terminal = params["terminalId"]
+    session = v2_background.pop(terminal, None)
+    if session is None:
+        raise TurnFailure(-32602, f"terminal {terminal} cannot be cancelled")
+    v2_terminal_exit(session, terminal, "background\ncancelled\n")
+    v2_state(session, "idle", stop_reason="end_turn")
+    return {}
+
+
+V2_METHODS = {
+    "session/new": v2_new,
+    "session/resume": v2_resume,
+    "session/close": v2_close,
+    "terminal/cancel": v2_cancel_terminal,
+}
+
+
+def b64(text):
+    import base64
+    return base64.b64encode(text.encode()).decode()
+
+
+def v2_state(session, state, stop_reason=None):
+    body = {"sessionUpdate": "state_update", "state": state}
+    if stop_reason is not None:
+        body["stopReason"] = stop_reason
+    body["background"] = [
+        {"type": "terminal", "terminalId": terminal}
+        for terminal, owner in v2_background.items()
+        if owner == session
+    ]
+    update(session, body)
+
+
+def v2_terminal_exit(session, terminal, output):
+    update(session, {
+        "sessionUpdate": "terminal_update",
+        "terminalId": terminal,
+        "output": {"data": b64(output)},
+        "exitStatus": {"signal": "SIGTERM"},
+        "capabilities": None,
+    })
+
+
+def v2_prompt(request):
+    params = request["params"]
+    session = params["sessionId"]
+    text = "".join(block["text"] for block in params["prompt"] if block["type"] == "text")
+    key = params.get("idempotencyKey")
+    sessions = v2_load()
+    messages = sessions.setdefault(session, {"messages": []})["messages"]
+    for message in messages:
+        if key is not None and message.get("key") == key:
+            # A retried prompt: answer as before, without running it again.
+            with open(V2_DEDUPLICATED, "a") as file:
+                file.write(json.dumps(text) + "\n")
+            send({"id": request["id"], "result": {"messageId": message["id"]}})
+            return
+    message = {"id": f"user-{uuid.uuid4().hex}", "key": key, "text": text}
+    messages.append(message)
+    v2_save(sessions)
+    with open(V2_EXECUTED, "a") as file:
+        file.write(json.dumps(text) + "\n")
+    send({"id": request["id"], "result": {"messageId": message["id"]}})
+    v2_state(session, "running")
+    stop_reason = "end_turn"
+    if text == "tool-stream":
+        v2_tool_stream(session)
+    elif text == "diff":
+        v2_diff(session)
+    elif text.startswith("cancellable "):
+        stop_reason = v2_cancellable(session, text.removeprefix("cancellable "))
+    elif text == "background":
+        v2_start_background(session)
+    elif text.startswith("hold "):
+        hold(text.removeprefix("hold "))
+    elif text == "error":
+        stop_reason = None
+        message["answer_id"] = f"agent-{uuid.uuid4().hex}"
+        message["answer"] = "echo: error"
+        v2_save(sessions)
+        update(session, {"sessionUpdate": "state_update", "state": "idle",
+                         "stopReason": "error",
+                         "error": {"code": -32603, "message": "model overloaded"},
+                         "background": []})
+        return
+    answer_id = f"agent-{uuid.uuid4().hex}"
+    answer = f"echo: {text}"
+    update(session, {
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": answer_id,
+        "content": {"type": "text", "text": answer},
+    })
+    sessions = v2_load()
+    for stored in sessions[session]["messages"]:
+        if stored["id"] == message["id"]:
+            stored["answer_id"] = answer_id
+            stored["answer"] = answer
+    v2_save(sessions)
+    v2_state(session, "idle", stop_reason=stop_reason)
+
+
+def v2_tool_stream(session):
+    """A command whose output streams in chunks after the call is reported."""
+    update(session, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "stream-tool",
+        "title": "make test",
+        "kind": "execute",
+        "status": "in_progress",
+    })
+    for chunk in ("compiling\n", "testing\n"):
+        update(session, {
+            "sessionUpdate": "tool_call_content_chunk",
+            "toolCallId": "stream-tool",
+            "content": {"type": "content", "content": {"type": "text", "text": chunk}},
+        })
+    update(session, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "stream-tool",
+        "status": "completed",
+    })
+
+
+def v2_diff(session):
+    """An edit of two files reported as one structured diff."""
+    root = os.getcwd()
+    old, new = f"{root}/old.txt", f"{root}/renamed.txt"
+    added = f"{root}/added.txt"
+    patch = (
+        f"diff --git {old} {new}\n"
+        "similarity index 80%\n"
+        f"rename from {old}\n"
+        f"rename to {new}\n"
+        f"--- {old}\n"
+        f"+++ {new}\n"
+        "@@ -1,2 +1,2 @@\n"
+        " keep\n"
+        "-before\n"
+        "+after\n"
+        f"diff --git {added} {added}\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        f"+++ {added}\n"
+        "@@ -0,0 +1 @@\n"
+        "+fresh\n"
+    )
+    update(session, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "diff-tool",
+        "title": "Edit two files",
+        "kind": "edit",
+        "status": "completed",
+        "content": [{
+            "type": "diff",
+            "changes": [
+                {"operation": "move", "oldPath": old, "path": new},
+                {"operation": "add", "path": added},
+            ],
+            "patch": {"format": "git_patch", "text": patch},
+        }],
+    })
+
+
+def v2_cancellable(session, release):
+    """Runs an agent-owned terminal and a tool call that the user may cancel
+    one by one, until the test creates `release` or the turn is cancelled."""
+    update(session, {
+        "sessionUpdate": "terminal_update",
+        "terminalId": "long-terminal",
+        "command": "sleep 600",
+        "output": {"data": b64("started\n")},
+        "capabilities": {"cancel": {}},
+    })
+    update(session, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "long-command",
+        "title": "sleep 600",
+        "kind": "execute",
+        "status": "in_progress",
+        "content": [{"type": "terminal", "terminalId": "long-terminal"}],
+        "capabilities": {"cancel": {}},
+    })
+    update(session, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "long-search",
+        "title": "search the web",
+        "kind": "search",
+        "status": "in_progress",
+        "capabilities": {"cancel": {}},
+    })
+    open(f"{release}.started", "w").close()
+    while not os.path.exists(release):
+        ready, _, _ = select.select([sys.stdin], [], [], 0.01)
+        if not ready:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            return "cancelled"
+        incoming = json.loads(line)
+        method = incoming.get("method")
+        if method == "session/cancel":
+            return "cancelled"
+        if method == "terminal/cancel":
+            send({"id": incoming["id"], "result": {}})
+            v2_terminal_exit(session, incoming["params"]["terminalId"], "started\ncancelled\n")
+            update(session, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "long-command",
+                "status": "failed",
+                "capabilities": None,
+            })
+        elif method == "tool_call/cancel":
+            send({"id": incoming["id"], "result": {}})
+            update(session, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": incoming["params"]["toolCallId"],
+                "status": "failed",
+                "capabilities": None,
+            })
+        elif "id" in incoming:
+            send({"id": incoming["id"], "error": {"code": -32601, "message": f"busy: {method}"}})
+    return "end_turn"
+
+
+def v2_start_background(session):
+    """Leaves a cancellable terminal running after the turn ends."""
+    v2_background["background-terminal"] = session
+    update(session, {
+        "sessionUpdate": "terminal_update",
+        "terminalId": "background-terminal",
+        "command": "watch",
+        "output": {"data": b64("background\n")},
+        "capabilities": {"cancel": {}},
+    })
+
+
 for line in sys.stdin:
     request = json.loads(line)
+    if V2 and request.get("method") == "session/prompt" and "id" in request:
+        v2_prompt(request)
+        continue
     if "id" not in request:
         if request.get("method") == "session/cancel" and last_session_id:
             target = (request.get("params") or {}).get("sessionId")

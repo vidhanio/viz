@@ -71,11 +71,11 @@ pub use interactions::{
 pub use lifecycle::{Lifecycle, Standing, ThreadUpdated, TriageAction, TriageThread, Triaged};
 pub use prompt::{Prompt, PromptAnchor, PromptRef};
 pub use requests::{
-    BlobContent, BlobInfo, BranchList, CancelSubagent, ConfigureThread, CreateProject,
-    DeleteThread, Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot,
-    FileSearchKind, FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult,
-    LineWindow, ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread,
-    Moved, OptionChange, Patch, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadEntry, ReadFile,
+    BlobContent, BlobInfo, BranchList, CancelWork, ConfigureThread, CreateProject, DeleteThread,
+    Empty, EntryContent, FileBody, FileBytes, FileContent, FileList, FileRoot, FileSearchKind,
+    FileSearchMatch, GitBranch, HarnessList, HarnessOptions, HarnessOptionsResult, LineWindow,
+    ListBranches, ListHarnesses, ListProjects, ListRequests, ListWorktrees, MoveThread, Moved,
+    OptionChange, Patch, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadEntry, ReadFile,
     ReadFileBytes, ReadRequestBody, RemoveProject, RemoveWorktree, RenameProject, RequestPage,
     RetrySetup, SearchFiles, SendInput, Sent, StopScope, StopThread, Stopped, ThreadDeleted,
     UpdateThread, Worktree, WorktreeList,
@@ -89,10 +89,10 @@ pub use threads::{
     CapacityWait, CommandSource, ConfigOption, DependentChoice, DependentOption, ForkThread,
     LaunchThread, Launched, ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue,
     Placement, SetupFailure, SetupFailureReason, SlashCommand, SubagentInfo, SubagentState,
-    ThreadList, ThreadState, ThreadStatus, ThreadSummary,
+    ThreadList, ThreadState, ThreadStatus, ThreadSummary, WorkItem,
 };
 pub use tool::{
-    Exit, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
+    Exit, FileChange, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
     ToolCallStatus, ToolContent, ToolDiff, ToolPayload,
 };
 pub use transcript::{
@@ -103,7 +103,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -212,7 +212,7 @@ macro_rules! with_methods {
             workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
             workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
             workspace $crate::StopThread => "thread.stop", Stopped, OP_PEER;
-            workspace $crate::CancelSubagent => "thread.cancel_subagent", Empty, OP;
+            workspace $crate::CancelWork => "thread.cancel_work", Empty, OP;
             workspace $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER;
             workspace $crate::RetrySetup => "thread.retry_setup", Empty, OP;
             workspace $crate::DeleteThread => "thread.delete", ThreadDeleted, OP;

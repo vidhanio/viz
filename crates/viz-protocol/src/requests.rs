@@ -80,13 +80,14 @@ pub struct StopThread {
     pub scope: StopScope,
 }
 
-/// Cancel a harness-native subagent session on a thread.
+/// Cancel one piece of a thread's live work — a subagent session, a
+/// terminal, or a tool call — without stopping the rest of its turn. Only
+/// work the harness lets the user cancel is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CancelSubagent {
-    /// The parent thread owning the live ACP session.
+pub struct CancelWork {
+    /// The thread owning the live ACP session.
     pub thread: ThreadId,
-    /// The child subagent's ACP session ID.
-    pub session_id: String,
+    pub item: crate::WorkItem,
 }
 
 /// `thread.stop` result: the run the stop addressed and its state afterwards.

@@ -392,9 +392,9 @@ impl Workspace {
                         tx,
                         thread,
                         NewRun {
-                            prompt: &resume,
                             origin: Origin::Resume,
                             steers: steer,
+                            ..NewRun::new(&resume)
                         },
                     )
                     .await?
@@ -882,6 +882,8 @@ pub(in crate::workspace) struct SavedSession {
     pub(in crate::workspace) options: Vec<ConfigOption>,
     pub(in crate::workspace) commands: Vec<Command>,
     pub(in crate::workspace) subagents: Vec<SubagentInfo>,
+    /// Live work the harness last reported; a restart forgets it.
+    pub(in crate::workspace) work: viz_acp::Work,
     pub(in crate::workspace) desired: Desired,
     pub(in crate::workspace) configurations: Vec<Configuration>,
     pub(in crate::workspace) attachments: AttachmentCapabilities,
@@ -1499,6 +1501,8 @@ pub(in crate::workspace) async fn state_row(
         attachments: session.attachments,
         can_fork: session.can_fork,
         subagents: session.subagents,
+        background: session.work.background,
+        cancellable: session.work.cancellable,
         usage: session.usage,
         live: None,
         requests,
@@ -2094,6 +2098,8 @@ mod tests {
             attachments: AttachmentCapabilities::default(),
             can_fork: false,
             subagents: Vec::new(),
+            background: Vec::new(),
+            cancellable: Vec::new(),
             live: None,
             usage: None,
             requests,

@@ -1,9 +1,11 @@
 //! Right-hand thread inspector pane: classic staged/unstaged Git changes tree,
-//! active plan checklist, subagent controls, context window meter, and
+//! active plan checklist, subagent controls, live background and cancellable
+//! work, context window meter, and
 //! workspace metadata.
 
 mod changes;
 mod subagents;
+mod work;
 
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::IconButtonVariant;
@@ -36,6 +38,7 @@ pub fn pane(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> Op
         changes::section(desktop, theme),
         plan(desktop, theme),
         subagents::section(desktop, id, theme, layer),
+        work::section(desktop, theme),
         usage(desktop, theme),
         workspace(desktop, theme),
     ];

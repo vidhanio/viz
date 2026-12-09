@@ -622,6 +622,21 @@ fn footer_status(app: &App) -> Vec<Span<'static>> {
 
 fn footer_right(app: &App) -> Vec<Span<'static>> {
     let mut right = Vec::new();
+    if let Some(state) = &app.state {
+        let work = present::live_work(state);
+        if !work.is_empty() {
+            right.push(Span::styled(
+                format!("⟳ {}", present::live_work_heading(&work)),
+                theme::dim(),
+            ));
+        }
+    }
+    if let Some(usage) = app.state.as_ref().and_then(|state| state.usage)
+        && usage.size > 0
+        && !right.is_empty()
+    {
+        right.push(Span::styled(" · ", theme::dim()));
+    }
     if let Some(usage) = app.state.as_ref().and_then(|state| state.usage)
         && usage.size > 0
     {

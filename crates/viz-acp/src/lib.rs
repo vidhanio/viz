@@ -41,6 +41,7 @@ mod session;
 mod tool;
 mod transcript;
 mod v1;
+mod work;
 
 use agent_client_protocol::v2::schema;
 use client::Client;
@@ -56,7 +57,7 @@ pub use options::{Capabilities, Catalog, Desired, HarnessConfig, Selection, cata
 pub use process::Harnesses;
 pub use prompt::StoredAttachment;
 pub use session::{
-    FinalOutput, Finished, Follow, Outcome, Prompt, Session, SessionControl, SessionLaunch,
+    FinalOutput, Finished, Follow, Outcome, Prompt, Retry, Session, SessionControl, SessionLaunch,
     SessionSnapshot,
 };
 pub use tool::ToolPatch;
@@ -66,6 +67,7 @@ pub use viz_protocol::{
     PlanContent, PlanEntry, PlanPriority, PlanStatus, Segment, SessionMessageRecord, SessionNotice,
     SubagentInfo, SubagentState, TextKind, ToolCall, TranscriptEntry as Entry,
 };
+pub use work::Work;
 
 /// One update and the wall-clock observation time supplied to the pure fold.
 #[derive(Debug, Clone)]

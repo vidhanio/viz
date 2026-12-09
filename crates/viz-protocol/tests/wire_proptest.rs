@@ -7,14 +7,14 @@ use proptest::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use viz_protocol::{
-    AgentInfo, AnswerRequest, AnsweredBy, BlobDigest, Body, CancelDelivery, CancelSubagent,
+    AgentInfo, AnswerRequest, AnsweredBy, BlobDigest, Body, CancelDelivery, CancelWork,
     DeliveryCancelled, Draft, DraftId, DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind,
-    FieldOption, ForkThread, FormValue, HarnessRequestId, HostId, IdempotencyKey, Json, Launched,
-    NoticeSeverity, Patch, Placement, Plan, PlanContent, ProjectId, Prompt, PromptAttachment,
-    QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestState, RunId, RunState,
-    RunStatus, SaveDraft, SessionMessageRecord, SessionNotice, StopReason, StopScope, StopThread,
-    SubagentInfo, SubagentState, ThreadChange, ThreadId, ToolContent, VizUri, WireBytes,
-    Withdrawal, WorktreeTarget, decode, encode,
+    FieldOption, FileChange, ForkThread, FormValue, HarnessRequestId, HostId, IdempotencyKey, Json,
+    Launched, NoticeSeverity, Patch, Placement, Plan, PlanContent, ProjectId, Prompt,
+    PromptAttachment, QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestState,
+    RunId, RunState, RunStatus, SaveDraft, SessionMessageRecord, SessionNotice, StopReason,
+    StopScope, StopThread, SubagentInfo, SubagentState, ThreadChange, ThreadId, ToolContent,
+    ToolDiff, VizUri, WireBytes, Withdrawal, WorkItem, WorktreeTarget, decode, encode,
 };
 
 fn assert_round_trip<T>(value: &T) -> Value
@@ -221,6 +221,24 @@ fn arb_request_state() -> impl Strategy<Value = RequestState> {
     ]
 }
 
+fn arb_work_item() -> impl Strategy<Value = WorkItem> {
+    prop_oneof![
+        arb_segment().prop_map(|id| WorkItem::Terminal { id }),
+        arb_segment().prop_map(|id| WorkItem::ToolCall { id }),
+        arb_segment().prop_map(|session_id| WorkItem::Subagent { session_id }),
+    ]
+}
+
+fn arb_file_change() -> impl Strategy<Value = FileChange> {
+    prop_oneof![
+        Just(FileChange::Add),
+        Just(FileChange::Delete),
+        Just(FileChange::Modify),
+        arb_segment().prop_map(|from| FileChange::Move { from }),
+        arb_segment().prop_map(|from| FileChange::Copy { from }),
+    ]
+}
+
 fn arb_worktree_target() -> impl Strategy<Value = WorktreeTarget> {
     prop_oneof![
         Just(WorktreeTarget::Local),
@@ -232,6 +250,25 @@ fn arb_worktree_target() -> impl Strategy<Value = WorktreeTarget> {
 }
 
 proptest! {
+    /// Cancelling one piece of live work and a hunk of a multi-file edit
+    /// cross the wire unchanged.
+    #[test]
+    fn live_work_and_file_diffs_round_trip(
+        thread in arb_thread_id(),
+        item in arb_work_item(),
+        change in arb_file_change(),
+        old_text in prop::option::of(".{0,40}"),
+        new_text in ".{0,40}",
+        skip in any::<u32>(),
+    ) {
+        let cancel = CancelWork { thread, item };
+        assert_snake_case_keys(&assert_round_trip(&cancel), &[]);
+        let mut diff = ToolDiff::new("/repo/src/lib.rs".to_owned(), old_text, new_text);
+        diff.change = change;
+        diff.skip = skip;
+        assert_snake_case_keys(&assert_round_trip(&ToolContent::Diff(diff)), &[]);
+    }
+
     #[test]
     fn prefixed_ids_and_keys_round_trip(
         thread in arb_thread_id(),
@@ -401,12 +438,6 @@ proptest! {
             };
             assert_snake_case_keys(&assert_round_trip(&info), &[]);
         }
-
-        let cancel_subagent = CancelSubagent {
-            thread,
-            session_id: "child-1".to_owned(),
-        };
-        assert_snake_case_keys(&assert_round_trip(&cancel_subagent), &[]);
 
         let session_msg = Body::SessionMessage(SessionMessageRecord {
             id: "msg-1".to_owned(),

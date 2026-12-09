@@ -168,10 +168,13 @@ pub enum ToolContent {
     },
 }
 
-/// A file's contents before and after an edit.
+/// A file's contents before and after an edit. An edit of several files, or
+/// of distant parts of one file, is one diff per hunk.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ToolDiff {
     pub path: String,
+    /// What the edit does to the file at `path`.
+    pub change: FileChange,
     /// Previous content; `None` for a new file.
     pub old_text: Option<String>,
     pub new_text: String,
@@ -191,6 +194,11 @@ impl ToolDiff {
         let (added, removed) = Self::line_stats(old_text.as_deref(), &new_text);
         Self {
             path,
+            change: if old_text.is_some() {
+                FileChange::Modify
+            } else {
+                FileChange::Add
+            },
             old_text,
             new_text,
             skip: 0,
@@ -228,6 +236,23 @@ impl ToolDiff {
             u32::try_from(removed).unwrap_or(u32::MAX),
         )
     }
+}
+
+/// What an edit does to its file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChange {
+    Add,
+    Delete,
+    Modify,
+    /// The file was renamed from `from`, possibly with edits.
+    Move {
+        from: String,
+    },
+    /// The file was copied from `from`, possibly with edits.
+    Copy {
+        from: String,
+    },
 }
 
 /// A command's output so far.

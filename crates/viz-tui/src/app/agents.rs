@@ -1,7 +1,7 @@
 use ratatui::text::{Line, Span};
-use viz_client::protocol::{CancelChild, ThreadId};
+use viz_client::protocol::{CancelChild, CancelWork, ThreadId, WorkItem};
 pub use viz_transcript::present::AgentStanding as Standing;
-use viz_transcript::present::delegation_preview;
+use viz_transcript::present::{delegation_preview, live_work};
 
 use super::{App, Choice};
 use crate::{
@@ -87,8 +87,10 @@ pub(super) fn open_agents(app: &mut App) {
     app.pick = Some(Picker::new("Subagents", items));
 }
 
+/// Lists what can be cancelled without stopping the turn: delegated
+/// subagents, and the terminals and tool calls the harness allows.
 pub(super) fn open_cancel(app: &mut App) {
-    let items: Vec<Item<Choice>> = agents(app)
+    let mut items: Vec<Item<Choice>> = agents(app)
         .into_iter()
         .filter(|agent| agent.standing.active() && agent.delegated)
         .map(|agent| Item {
@@ -98,11 +100,39 @@ pub(super) fn open_cancel(app: &mut App) {
             value: Choice::CancelChild(agent.id),
         })
         .collect();
+    if let Some(state) = &app.state {
+        items.extend(
+            live_work(state)
+                .into_iter()
+                .filter(|work| work.cancellable)
+                .map(|work| Item {
+                    detail: match work.item {
+                        WorkItem::Terminal { .. } => "terminal",
+                        WorkItem::ToolCall { .. } => "tool call",
+                        WorkItem::Subagent { .. } => "subagent",
+                    }
+                    .to_owned(),
+                    label: work.label,
+                    current: false,
+                    value: Choice::CancelWork(work.item.clone()),
+                }),
+        );
+    }
     if items.is_empty() {
-        app.flash("No running subagents to cancel");
+        app.flash("Nothing running can be cancelled on its own");
         return;
     }
-    app.pick = Some(Picker::new("Cancel a subagent", items));
+    app.pick = Some(Picker::new("Cancel", items));
+}
+
+/// Cancels one terminal or tool call of the open thread, leaving its turn
+/// running.
+pub(super) fn cancel_work(app: &mut App, item: WorkItem) {
+    let Some(thread) = app.thread else {
+        return;
+    };
+    app.done_request("cancel the work", CancelWork { thread, item });
+    app.flash("Cancelling…");
 }
 
 pub(super) fn cancel_subagent(app: &mut App, task: ThreadId) {

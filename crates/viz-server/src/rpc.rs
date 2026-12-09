@@ -9,7 +9,7 @@ use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use serde::de::DeserializeOwned;
 use viz_protocol::{
     AnswerChild, AnswerRequest, BlobContent, BranchList, BrowseFolders, CancelChild,
-    CancelDelivery, CancelSubagent, ChildQuestion, ChildThreads, ConfigureThread, CreateProject,
+    CancelDelivery, CancelWork, ChildQuestion, ChildThreads, ConfigureThread, CreateProject,
     DelegateThread, DeleteDraft, DeleteThread, Empty, EntryContent, EnvironmentList, FileBytes,
     FileList, FileRoot, ForkThread, HarnessList, HarnessOptions, HarnessOptionsResult,
     LaunchThread, ListBranches, ListChildren, ListEntries, ListEnvironments, ListHarnesses,
@@ -538,14 +538,14 @@ pub(crate) fn route(method: &str) -> Option<Route> {
                 encode_response::<StopThread>(&server.workspace.stop(input).await?)
             })
         })),
-        CancelSubagent::NAME => Some(Route::Service(|server, ctx, raw| {
+        CancelWork::NAME => Some(Route::Service(|server, ctx, raw| {
             Box::pin(async move {
-                let input = ctx.params::<CancelSubagent>(raw)?;
+                let input = ctx.params::<CancelWork>(raw)?;
                 server
                     .workspace
-                    .cancel_subagent(input.thread, input.session_id)
+                    .cancel_work(input.thread, input.item)
                     .await?;
-                encode_response::<CancelSubagent>(&Empty {})
+                encode_response::<CancelWork>(&Empty {})
             })
         })),
         CancelDelivery::NAME => Some(Route::Service(|server, ctx, raw| {

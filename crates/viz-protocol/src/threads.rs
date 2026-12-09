@@ -339,6 +339,16 @@ pub struct SetupFailure {
     pub detail: String,
 }
 
+/// A piece of a session's work the harness reports on its own: a terminal, a
+/// tool call, or a subagent session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkItem {
+    Terminal { id: String },
+    ToolCall { id: String },
+    Subagent { session_id: String },
+}
+
 /// Current foreground-work state of a harness-native subagent session.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -397,6 +407,12 @@ pub struct ThreadState {
     /// Harness-native subagent sessions associated with this thread, in
     /// first-seen order.
     pub subagents: Vec<SubagentInfo>,
+    /// Work the harness reports still running after its foreground work,
+    /// such as a long command it left in the background.
+    pub background: Vec<WorkItem>,
+    /// Terminals and tool calls the harness lets the user cancel one by one
+    /// without stopping the turn.
+    pub cancellable: Vec<WorkItem>,
     /// An ACP turn's in-progress text and tools; `None` when none runs.
     pub live: Option<LiveTurn>,
     /// The ACP runner's last context usage report, if any.

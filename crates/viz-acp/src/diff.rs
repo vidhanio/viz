@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use viz_protocol::ToolDiff;
+use viz_protocol::{FileChange, ToolDiff};
 
-use crate::schema::{Diff, DiffChange, DiffChangeOperation};
+use crate::schema::{self, Diff, DiffChange, DiffChangeOperation};
 
 /// The marker git writes after a final line that has no newline.
 pub const NO_NEWLINE: &str = "\\ No newline at end of file";
@@ -36,9 +36,9 @@ enum Side {
     Both,
 }
 
-/// The textual hunks of each change in `diff`, in change order. Changes the
+/// The textual hunks of each change in `diff`, in change order. A change the
 /// patch has no hunks for (a binary file, a pure rename, or no patch at all)
-/// contribute none.
+/// is one empty diff, so the change itself still shows.
 pub fn tool_diffs(diff: &Diff) -> Vec<ToolDiff> {
     let files = diff
         .patch
@@ -48,7 +48,7 @@ pub fn tool_diffs(diff: &Diff) -> Vec<ToolDiff> {
     let single = diff.changes.len() == 1 && files.len() == 1;
     let mut diffs = Vec::new();
     for change in &diff.changes {
-        let Some(path) = change_path(change) else {
+        let Some((path, kind)) = file_change(change) else {
             continue;
         };
         let file = if single {
@@ -60,15 +60,18 @@ pub fn tool_diffs(diff: &Diff) -> Vec<ToolDiff> {
                     .is_some_and(|patched| names(path, patched))
             })
         };
-        let Some(file) = file else { continue };
-        let added = matches!(change.operation, DiffChangeOperation::Add(_));
-        let label = path.to_string_lossy();
-        for hunk in &file.hunks {
-            let mut tool = ToolDiff::new(
-                label.clone().into_owned(),
-                (!added).then(|| hunk.old.clone()),
-                hunk.new.clone(),
-            );
+        let label = path.to_string_lossy().into_owned();
+        let hunks = file.map(|file| file.hunks.as_slice()).unwrap_or_default();
+        if hunks.is_empty() {
+            let mut tool = ToolDiff::new(label, Some(String::new()), String::new());
+            tool.change = kind;
+            diffs.push(tool);
+            continue;
+        }
+        for hunk in hunks {
+            let old = (kind != FileChange::Add).then(|| hunk.old.clone());
+            let mut tool = ToolDiff::new(label.clone(), old, hunk.new.clone());
+            tool.change = kind.clone();
             tool.skip = if hunk.new_start == 0 {
                 hunk.old_start
             } else {
@@ -81,19 +84,31 @@ pub fn tool_diffs(diff: &Diff) -> Vec<ToolDiff> {
     diffs
 }
 
-/// The path a change leaves behind: its destination for a move or copy.
+/// The path a change leaves behind (its destination for a move or copy) and
+/// what it does there.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "ACP diff operations are non-exhaustive; unknown operations name no path viz can show"
 )]
-fn change_path(change: &DiffChange) -> Option<&Path> {
+fn file_change(change: &DiffChange) -> Option<(&Path, FileChange)> {
+    let source =
+        |from: &schema::AbsolutePath| AsRef::<Path>::as_ref(from).to_string_lossy().into_owned();
     match &change.operation {
-        DiffChangeOperation::Add(change)
-        | DiffChangeOperation::Delete(change)
-        | DiffChangeOperation::Modify(change) => Some(change.path.as_ref()),
-        DiffChangeOperation::Move(change) | DiffChangeOperation::Copy(change) => {
-            Some(change.path.as_ref())
-        }
+        DiffChangeOperation::Add(change) => Some((change.path.as_ref(), FileChange::Add)),
+        DiffChangeOperation::Delete(change) => Some((change.path.as_ref(), FileChange::Delete)),
+        DiffChangeOperation::Modify(change) => Some((change.path.as_ref(), FileChange::Modify)),
+        DiffChangeOperation::Move(change) => Some((
+            change.path.as_ref(),
+            FileChange::Move {
+                from: source(&change.old_path),
+            },
+        )),
+        DiffChangeOperation::Copy(change) => Some((
+            change.path.as_ref(),
+            FileChange::Copy {
+                from: source(&change.old_path),
+            },
+        )),
         _ => None,
     }
 }

@@ -587,6 +587,7 @@ async fn save_snapshot(
     session.options = snapshot.options;
     session.commands = snapshot.commands;
     session.subagents = snapshot.subagents;
+    session.work = snapshot.work;
     session.attachments = viz_protocol::AttachmentCapabilities {
         images: snapshot.images,
         audio: snapshot.audio,

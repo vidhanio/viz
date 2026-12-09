@@ -14,7 +14,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_acp::{ClientRequest, TerminalAccess};
-use viz_protocol::{HarnessRequestId, OptionChange, RunId, RunStatus, SessionNotice, ThreadId};
+use viz_protocol::{
+    HarnessRequestId, OptionChange, RunId, RunStatus, SessionNotice, ThreadId, WorkItem,
+};
 
 use super::{
     Workspace,
@@ -45,8 +47,8 @@ pub(super) enum ThreadMsg {
         reply: oneshot::Sender<Result<(), Error>>,
     },
     Title(String),
-    CancelSubagent {
-        session_id: String,
+    CancelWork {
+        item: WorkItem,
         reply: oneshot::Sender<Result<(), Error>>,
     },
     Housekeep(Box<threads::Binding>, Housekeeping),
@@ -105,7 +107,7 @@ impl Supervisor {
             }
             return;
         }
-        if let ThreadMsg::CancelSubagent { reply, .. } = message {
+        if let ThreadMsg::CancelWork { reply, .. } = message {
             drop(reply.send(Err(Error::unavailable("thread has no active session"))));
             return;
         }
@@ -277,10 +279,10 @@ impl ThreadInbox {
         match message {
             Some(ThreadMsg::Wake) => *wake = true,
             Some(ThreadMsg::Close(reply)) => self.close(reply),
-            Some(ThreadMsg::CancelSubagent { session_id, reply }) => {
+            Some(ThreadMsg::CancelWork { item, reply }) => {
                 let control = self.control.borrow().clone();
                 ws.jobs.spawn(async move {
-                    let result = cancel_subagent_with_control(control, &session_id).await;
+                    let result = cancel_work_with_control(control, &item).await;
                     drop(reply.send(result));
                 });
             }
@@ -338,9 +340,11 @@ pub(super) fn supervisor_closed() -> Error {
     Error::unavailable("thread supervisor stopped")
 }
 
-async fn cancel_subagent_with_control(
+/// Cancels `item` on the live session, if the harness currently lets the
+/// user cancel it.
+async fn cancel_work_with_control(
     control: Option<viz_acp::SessionControl>,
-    session_id: &str,
+    item: &WorkItem,
 ) -> Result<(), Error> {
     let Some(control) = control.filter(|ctrl| !ctrl.is_closed()) else {
         return Err(Error::unavailable("thread has no active session"));
@@ -348,21 +352,27 @@ async fn cancel_subagent_with_control(
     let Some(snapshot) = control.try_snapshot().await else {
         return Err(Error::unavailable("thread has no active session"));
     };
-    let Some(subagent) = snapshot
-        .subagents
-        .iter()
-        .find(|subagent| subagent.session_id == session_id)
-    else {
-        return Err(Error::invalid(format!(
-            "unknown subagent session {session_id}"
-        )));
+    let cancellable = match item {
+        WorkItem::Subagent { session_id } => {
+            let Some(subagent) = snapshot
+                .subagents
+                .iter()
+                .find(|subagent| subagent.session_id == *session_id)
+            else {
+                return Err(Error::invalid(format!(
+                    "unknown subagent session {session_id}"
+                )));
+            };
+            subagent.can_cancel
+        }
+        WorkItem::Terminal { .. } | WorkItem::ToolCall { .. } => {
+            snapshot.work.cancellable.contains(item)
+        }
     };
-    if !subagent.can_cancel {
-        return Err(Error::invalid(format!(
-            "subagent session {session_id} cannot be cancelled"
-        )));
+    if !cancellable {
+        return Err(Error::invalid(format!("{item:?} cannot be cancelled")));
     }
-    control.cancel_subagent(session_id).await?;
+    control.cancel_work(&snapshot.session_id, item).await?;
     Ok(())
 }
 
@@ -501,23 +511,23 @@ impl Workspace {
         })?
     }
 
-    /// Cancels a cancellable harness-native subagent session on `thread`'s
-    /// live ACP connection.
-    pub(crate) async fn cancel_subagent(
-        &self,
-        thread: ThreadId,
-        session_id: String,
-    ) -> Result<(), Error> {
-        if session_id.trim().is_empty() {
-            return Err(Error::invalid("subagent session_id must not be empty"));
+    /// Cancels one cancellable piece of `thread`'s live work on its ACP
+    /// connection, leaving the rest of the turn running.
+    pub(crate) async fn cancel_work(&self, thread: ThreadId, item: WorkItem) -> Result<(), Error> {
+        let empty = match &item {
+            WorkItem::Terminal { id } | WorkItem::ToolCall { id } => id.trim().is_empty(),
+            WorkItem::Subagent { session_id } => session_id.trim().is_empty(),
+        };
+        if empty {
+            return Err(Error::invalid("the work to cancel must name an id"));
         }
         self.db
             .read(async move |db| threads::require_thread(db, thread).await)
             .await?;
         let (reply, result) = oneshot::channel();
-        self.post(thread, ThreadMsg::CancelSubagent { session_id, reply });
+        self.post(thread, ThreadMsg::CancelWork { item, reply });
         result.await.map_err(|error| {
-            tracing::debug!(%error, "the thread supervisor stopped before cancelling subagent");
+            tracing::debug!(%error, "the thread supervisor stopped before cancelling work");
             supervisor_closed()
         })?
     }
@@ -651,9 +661,9 @@ impl Workspace {
                     .drive(self, thread, None, self.title_session(thread, slot, &title))
                     .await;
             }
-            ThreadMsg::CancelSubagent { session_id, reply } => {
+            ThreadMsg::CancelWork { item, reply } => {
                 let control = slot.current.as_ref().map(viz_acp::Session::control);
-                let result = cancel_subagent_with_control(control, &session_id).await;
+                let result = cancel_work_with_control(control, &item).await;
                 drop(reply.send(result));
             }
             ThreadMsg::Housekeep(binding, command) => {

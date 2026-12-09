@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AgentInfo, CommandSource, ConfigOption, ContextUsage, Exit, NoticeSeverity, OptionChange,
     OptionValue, SessionNotice, SlashCommand, StopReason, SubagentInfo, SubagentState, Terminal,
-    TurnTokens, TurnUsage, UsageCost,
+    TurnTokens, TurnUsage, UsageCost, WorkItem,
 };
 
 use crate::{
@@ -34,12 +34,14 @@ use crate::{
     options::{Desired, Selection, model_option, normalize, reconcile, thinking_option},
     prompt::build_prompt,
     schema::{
-        self, AvailableCommand, AvailableCommandInput, ConfigOptionUpdate, ContentBlock,
-        IdempotencyKey, IdleStateUpdate, PromptRequest, SessionConfigOption, SessionInfoUpdate,
-        SessionUpdate, StateUpdate, SubagentUpdate, TerminalOutputChunk, TerminalUpdate,
-        UpdateSessionNotification, UsageUpdate,
+        self, AvailableCommand, AvailableCommandInput, CancelTerminalRequest,
+        CancelToolCallRequest, ConfigOptionUpdate, ContentBlock, IdempotencyKey, IdleStateUpdate,
+        PromptRequest, PromptResponse, ReplayFrom, ReplayFromStart, ResumeSessionRequest,
+        SessionConfigOption, SessionInfoUpdate, SessionUpdate, StateUpdate, SubagentUpdate,
+        TerminalOutputChunk, TerminalUpdate, UpdateSessionNotification, UsageUpdate,
     },
     v1::quiet::{Expired, Quiet},
+    work::Work,
 };
 
 /// Inputs for opening a session on a freshly started harness.
@@ -71,6 +73,25 @@ pub struct Prompt<'a> {
     /// `session/cancel`, so tool execution finishes cleanly before
     /// interjecting.
     pub steer: CancellationToken,
+    /// An earlier prompt a crash may have left undelivered, which this turn
+    /// sends again first. See [`Retry`].
+    pub retry: Option<Retry<'a>>,
+}
+
+/// A prompt interrupted by a crash, retried before the turn's own prompt.
+///
+/// On ACP v2 the session's history is replayed to learn which user messages
+/// the harness holds, and the prompt is resent under its original turn as
+/// the idempotency key. If the harness answers with a message it already
+/// held, the prompt ran before the crash and the turn sends its own prompt
+/// (a continuation) instead; otherwise the retried prompt is the turn. On
+/// v1, which cannot tell, the turn sends only its own prompt.
+#[derive(Debug)]
+pub struct Retry<'a> {
+    /// The interrupted turn's identity, its prompt's idempotency key.
+    pub turn: String,
+    pub prompt: &'a viz_protocol::Prompt,
+    pub attachments: &'a [StoredAttachment],
 }
 
 /// How a turn ended.
@@ -151,6 +172,8 @@ pub struct Session {
     instructions: Option<String>,
     /// A failed or abandoned turn left the session in an unknown state.
     broken: bool,
+    /// How the session was opened, to resume it again for a replay.
+    setup: SessionSetup,
 }
 
 impl Session {
@@ -186,14 +209,7 @@ impl Session {
             events,
         })
         .await?;
-        let instructions = if agent.capabilities().system_prompt {
-            None
-        } else {
-            setup.instructions.take()
-        };
-        if !agent.capabilities().additional_directories {
-            setup.additional_directories.clear();
-        }
+        let instructions = setup.fit(agent.capabilities());
         let opened = match agent
             .with_deadline("opening session".to_owned(), agent.open(&setup, operation))
             .await
@@ -223,6 +239,7 @@ impl Session {
             prompted: false,
             instructions,
             broken: false,
+            setup,
         })
     }
 
@@ -299,15 +316,6 @@ impl Session {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         !self.broken && !self.agent.is_closed()
-    }
-
-    /// Sends `session/cancel` for a harness-native child subagent session on
-    /// this active connection.
-    ///
-    /// # Errors
-    /// Returns an error when the notification cannot be sent.
-    pub async fn cancel_subagent(&self, session_id: &str) -> Result<()> {
-        self.agent.cancel(session_id).await
     }
 
     /// Returns a cloneable control handle that can inspect the latest snapshot
@@ -518,15 +526,102 @@ impl Session {
         if input.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut blocks = build_prompt(
-            input.prompt,
-            input.cwd,
-            input.attachments,
-            self.agent.capabilities(),
-        )
-        .await?;
+        let blocks = self
+            .blocks(input.prompt, input.cwd, input.attachments, input.handoff)
+            .await?;
+        let retry = match (&input.retry, self.agent.protocol()) {
+            (Some(retry), Protocol::V2) => Some(Attempt {
+                key: retry.turn.clone(),
+                blocks: self
+                    .blocks(retry.prompt, input.cwd, retry.attachments, input.handoff)
+                    .await?,
+            }),
+            (Some(_), Protocol::V1) | (None, Protocol::V1 | Protocol::V2) => None,
+        };
+        if input.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.broken = true;
+        self.instructions = None;
+        let own = Attempt {
+            key: input.turn.clone(),
+            blocks,
+        };
+        let carried = match retry {
+            Some(retry) => match self.retry(&input, retry, &mut updates).await {
+                Turned::Finished(finished, settled) => {
+                    self.broken = !settled || self.agent.is_closed();
+                    return Ok(*finished);
+                }
+                Turned::Continue(entries) => entries,
+            },
+            None => Vec::new(),
+        };
+        let (mut finished, settled) = match self.prompt_turn(&input, own, None, &mut updates).await
+        {
+            Turned::Finished(finished, settled) => (*finished, settled),
+            Turned::Continue(entries) => (self.misanswered(entries), false),
+        };
+        finished.output.entries.splice(0..0, carried);
+        self.broken = !settled || self.agent.is_closed();
+        Ok(finished)
+    }
+
+    /// Retries an interrupted prompt under its own key, after learning from
+    /// a replay which messages the harness already holds.
+    async fn retry<F, Fut, E>(
+        &mut self,
+        input: &Prompt<'_>,
+        retry: Attempt,
+        updates: &mut F,
+    ) -> Turned
+    where
+        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
+        Fut: Future<Output = std::result::Result<(), E>> + Send,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        match self.replayed().await {
+            Ok(replayed) => {
+                self.prompt_turn(input, retry, Some(replayed), updates)
+                    .await
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "replaying the session failed; continuing without retrying its prompt"
+                );
+                Turned::Continue(Vec::new())
+            }
+        }
+    }
+
+    /// The end of a turn whose new prompt the harness answered as one it
+    /// already held.
+    fn misanswered(&self, entries: Vec<Output>) -> Finished {
+        Finished {
+            outcome: Err(Error::Closed(
+                "the harness answered a new prompt with an old message".to_owned(),
+            )),
+            output: FinalOutput {
+                session: self.id.clone(),
+                entries,
+                snapshot: None,
+            },
+        }
+    }
+
+    /// A prompt's content blocks, led by any instructions not yet sent and
+    /// the handoff note.
+    async fn blocks(
+        &self,
+        prompt: &viz_protocol::Prompt,
+        cwd: &std::path::Path,
+        attachments: &[StoredAttachment],
+        handoff: Option<&str>,
+    ) -> Result<Vec<ContentBlock>> {
+        let mut blocks = build_prompt(prompt, cwd, attachments, self.agent.capabilities()).await?;
         let mut preamble = String::new();
-        for text in [self.instructions.as_deref(), input.handoff]
+        for text in [self.instructions.as_deref(), handoff]
             .into_iter()
             .flatten()
         {
@@ -539,14 +634,39 @@ impl Session {
                 _ => blocks.insert(0, ContentBlock::from(preamble)),
             }
         }
-        if input.cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+        Ok(blocks)
+    }
+
+    /// Replays the session's history from the start and returns the ids of
+    /// the user messages the harness holds. The replayed updates are not
+    /// folded: the transcript already has them.
+    async fn replayed(&self) -> Result<HashSet<String>> {
+        let (done, ids) = oneshot::channel();
+        self.agent
+            .connection
+            .session(|reply| SessionCommand::Replay(Some(done), reply))
+            .await;
+        let request = ResumeSessionRequest::new(self.id.clone(), &self.setup.cwd)
+            .additional_directories(self.setup.additional_directories.clone())
+            .system_prompt(self.setup.system_prompt())
+            .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
+        let replayed = async {
+            self.agent.request(request).await?;
+            ids.await.map_err(|_closed| {
+                Error::Closed("the harness answered the replay without completing it".to_owned())
+            })
+        };
+        let result = self
+            .agent
+            .with_deadline("session/resume replay".to_owned(), replayed)
+            .await;
+        if result.is_err() {
+            self.agent
+                .connection
+                .session(|reply| SessionCommand::Replay(None, reply))
+                .await;
         }
-        self.broken = true;
-        self.instructions = None;
-        let (finished, settled) = self.prompt_turn(input, blocks, &mut updates).await;
-        self.broken = !settled || self.agent.is_closed();
-        Ok(finished)
+        result
     }
 
     /// Follows output the harness sends with no prompt running, as one turn:
@@ -620,7 +740,12 @@ impl Session {
 
     /// Starts a prompted turn: drains pending output into a transcript and
     /// sends the request that resolves when the harness answers.
-    async fn start_prompt(&self, turn: String, blocks: Vec<ContentBlock>) -> StartedPrompt {
+    async fn start_prompt(
+        &self,
+        turn: String,
+        attempt: Attempt,
+        replayed: Option<HashSet<String>>,
+    ) -> StartedPrompt {
         let (ended, idle) = oneshot::channel();
         let BeginTurn {
             updates: pending,
@@ -630,12 +755,12 @@ impl Session {
             .connection
             .session(|reply| SessionCommand::Begin(Begin::Prompt(ended), reply))
             .await;
-        let key = IdempotencyKey::new(turn.clone()).ok();
+        let key = IdempotencyKey::new(attempt.key).ok();
         let transcript = Transcript::new(turn).with_usage(usage);
         let (written, queued) = oneshot::channel();
-        let request = PromptRequest::new(self.id.clone(), blocks).idempotency_key(key);
+        let request = PromptRequest::new(self.id.clone(), attempt.blocks).idempotency_key(key);
         let accepted = self.agent.prompt_request(request, written);
-        let response = Box::pin(prompt_end(accepted, idle));
+        let response = Box::pin(prompt_end(accepted, idle, replayed));
         StartedPrompt {
             transcript,
             queued,
@@ -644,12 +769,16 @@ impl Session {
         }
     }
 
+    /// Runs one prompt of a turn. With `replayed`, a prompt the harness
+    /// answers with one of those messages was delivered before and ends at
+    /// once as [`Turned::Delivered`].
     async fn prompt_turn<F, Fut, E>(
         &mut self,
-        input: Prompt<'_>,
-        blocks: Vec<ContentBlock>,
+        input: &Prompt<'_>,
+        attempt: Attempt,
+        replayed: Option<HashSet<String>>,
         updates: &mut F,
-    ) -> (Finished, bool)
+    ) -> Turned
     where
         F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
         Fut: Future<Output = std::result::Result<(), E>> + Send,
@@ -660,7 +789,9 @@ impl Session {
             id: &self.id,
             settled: false,
         };
-        let mut started = self.start_prompt(input.turn, blocks).await;
+        let mut started = self
+            .start_prompt(input.turn.clone(), attempt, replayed)
+            .await;
         let (turn, pending) = started.begin(Instant::now());
         let StartedPrompt {
             mut transcript,
@@ -686,33 +817,30 @@ impl Session {
             entries,
             snapshot,
         } = ran;
-        let (result, settled) = match ended {
-            Ended::Prompt(end @ (PromptEnd::Idle(_) | PromptEnd::Rejected(_))) => {
-                guard.settled = true;
-                (end, true)
-            }
-            Ended::Prompt(end @ (PromptEnd::Unaccepted(_) | PromptEnd::Lost(_))) => (end, false),
-            Ended::Failed(error) => (PromptEnd::Unaccepted(error), false),
-            // A prompt turn ends with its prompt.
-            Ended::Follow(_) => (
-                PromptEnd::Lost(Error::Closed(
-                    "the prompt turn ended without its prompt".to_owned(),
-                )),
-                false,
-            ),
-        };
+        let (result, settled) = prompt_ending(ended);
+        guard.settled = settled;
+        if matches!(result, PromptEnd::Delivered) {
+            drop(guard);
+            self.agent
+                .connection
+                .session(SessionCommand::EndPrompt)
+                .await;
+            return Turned::Continue(entries);
+        }
         drop(guard);
         self.prompted |= saw_update || matches!(result, PromptEnd::Idle(_));
-        self.finish_prompt(PromptFinish {
-            result,
-            settled,
-            cancelling,
-            entries,
-            snapshot,
-            transcript: &transcript,
-            queued,
-        })
-        .await
+        let (finished, settled) = self
+            .finish_prompt(PromptFinish {
+                result,
+                settled,
+                cancelling,
+                entries,
+                snapshot,
+                transcript: &transcript,
+                queued,
+            })
+            .await;
+        Turned::Finished(Box::new(finished), settled)
     }
 
     async fn finish_prompt(&self, finish: PromptFinish<'_>) -> (Finished, bool) {
@@ -744,6 +872,10 @@ impl Session {
             }
             PromptEnd::Rejected(error) => (error, PromptProgress::Rejected),
             PromptEnd::Lost(error) => (error, PromptProgress::Accepted),
+            PromptEnd::Delivered => (
+                Error::Closed("the retried prompt had already run".to_owned()),
+                PromptProgress::Accepted,
+            ),
             PromptEnd::Unaccepted(error) => {
                 let progress = if queued.try_recv().is_ok() {
                     PromptProgress::Sent
@@ -1046,12 +1178,27 @@ impl SessionControl {
         self.connection.try_session(SessionCommand::Snapshot).await
     }
 
-    /// Sends `session/cancel` for a harness-native child subagent session.
+    /// Cancels one piece of `session`'s work: `session/cancel` for a child
+    /// subagent session, `terminal/cancel` or `tool_call/cancel` for a
+    /// terminal or tool call. The caller checks the harness allows it.
     ///
     /// # Errors
-    /// Returns an error when the notification cannot be sent.
-    pub async fn cancel_subagent(&self, session_id: &str) -> Result<()> {
-        self.connection.cancel(session_id).await
+    /// Returns an error when the harness cannot be reached or rejects the
+    /// cancellation.
+    pub async fn cancel_work(&self, session: &str, item: &WorkItem) -> Result<()> {
+        match item {
+            WorkItem::Subagent { session_id } => self.connection.cancel(session_id).await,
+            WorkItem::Terminal { id } => self
+                .connection
+                .request(CancelTerminalRequest::new(session.to_owned(), id.clone()))
+                .await
+                .map(drop),
+            WorkItem::ToolCall { id } => self
+                .connection
+                .request(CancelToolCallRequest::new(session.to_owned(), id.clone()))
+                .await
+                .map(drop),
+        }
     }
 }
 
@@ -1093,6 +1240,8 @@ pub struct SessionSnapshot {
     /// Harness-native subagent sessions reported on this session, in first-seen
     /// order.
     pub subagents: Vec<SubagentInfo>,
+    /// Background and cancellable work the harness last reported.
+    pub work: Work,
     /// The values the runner first reported in this process, the catalog's
     /// baseline for unseen options.
     pub opened: Desired,
@@ -1313,6 +1462,7 @@ pub struct State {
     turn_usage: Option<UsageUpdate>,
     title: Option<String>,
     subagents: Vec<SubagentInfo>,
+    work: Work,
     /// Session-level state changed since the running turn last published.
     dirty: bool,
     foreground: Foreground,
@@ -1330,6 +1480,36 @@ pub struct State {
     exited: VecDeque<String>,
     /// The terminals each tool call's content links.
     tool_terminals: HashMap<String, Vec<String>>,
+    /// A history replay being collected.
+    replay: Option<Replay>,
+}
+
+/// The user messages a history replay has shown so far.
+struct Replay {
+    ids: HashSet<String>,
+    done: oneshot::Sender<HashSet<String>>,
+}
+
+impl Replay {
+    /// Notes a replayed update, returning the ids once the replay completes.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only user messages and the completion marker matter to a replay"
+    )]
+    fn see(&mut self, update: &SessionUpdate) -> bool {
+        match update {
+            SessionUpdate::UserMessage(message) => {
+                self.ids.insert(message.message_id.0.to_string());
+                false
+            }
+            SessionUpdate::UserMessageChunk(chunk) => {
+                self.ids.insert(chunk.message_id.0.to_string());
+                false
+            }
+            SessionUpdate::ReplayComplete(_) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Pending output and current context usage when a turn starts.
@@ -1369,6 +1549,12 @@ pub enum SessionCommand {
     EndPrompt(oneshot::Sender<Option<UsageUpdate>>),
     Report(Box<SessionUpdate>, oneshot::Sender<()>),
     Prepare(Box<Batch>, oneshot::Sender<Batch>),
+    /// Starts collecting a history replay, which then reaches no turn, or
+    /// abandons one.
+    Replay(
+        Option<oneshot::Sender<HashSet<String>>>,
+        oneshot::Sender<()>,
+    ),
 }
 
 #[derive(Clone, Copy)]
@@ -1446,6 +1632,13 @@ impl SessionSink {
                 self.changes.send_replace(());
                 send_reply(reply, ());
             }
+            SessionCommand::Replay(done, reply) => {
+                state.replay = done.map(|done| Replay {
+                    ids: HashSet::new(),
+                    done,
+                });
+                send_reply(reply, ());
+            }
             SessionCommand::Prepare(batch, reply) => {
                 let mut batch = *batch;
                 state.prepare(&mut batch);
@@ -1499,6 +1692,9 @@ impl SessionSink {
             None => return true,
             Some(_) => {}
         }
+        if state.replaying(&notification.update) {
+            return true;
+        }
         if let SessionUpdate::Notice(notice) = notification.update {
             if let Some(notices) = &self.notices
                 && notices.try_send(map_notice(notice)).is_err()
@@ -1511,6 +1707,12 @@ impl SessionSink {
             state.dirty |= state.apply_report(notification.update.clone());
         }
         let sighting = state.sight(&notification.update);
+        if let SessionUpdate::ToolCallUpdate(update) = &notification.update
+            && state.work.tool(update)
+        {
+            state.dirty = true;
+            self.changes.send_replace(());
+        }
         let mut signal =
             (state.dirty && report) || matches!(notification.update, SessionUpdate::StateUpdate(_));
         if let SessionUpdate::StateUpdate(update) = &notification.update {
@@ -1545,6 +1747,19 @@ impl SessionSink {
 }
 
 impl State {
+    /// Whether `update` belongs to a history replay, which reaches no turn.
+    fn replaying(&mut self, update: &SessionUpdate) -> bool {
+        let Some(replay) = &mut self.replay else {
+            return false;
+        };
+        if replay.see(update)
+            && let Some(replay) = self.replay.take()
+        {
+            send_reply(replay.done, replay.ids);
+        }
+        true
+    }
+
     /// Starts filling a turn from updates buffered while no turn ran. The
     /// caller owns the returned batch and must apply all of it to that turn.
     fn begin(&mut self, begin: Begin) -> BeginTurn {
@@ -1781,6 +1996,7 @@ impl State {
             usage: self.usage.clone(),
             title: self.title.clone(),
             subagents: self.subagents.clone(),
+            work: self.work.clone(),
             opened: self.opened.clone().unwrap_or_default(),
         }
     }
@@ -1801,17 +2017,19 @@ impl State {
                 return self.title != before;
             }
             SessionUpdate::StateUpdate(update) => {
+                let changed = self.work.state(&update);
                 self.foreground = match update {
                     StateUpdate::Running(_) => Foreground::Running,
                     StateUpdate::RequiresAction(_) => Foreground::RequiresAction,
                     StateUpdate::Idle(_) => Foreground::Idle,
                     StateUpdate::Unknown(_) | StateUpdate::Other(_) | _ => Foreground::Unknown,
                 };
-                return false;
+                return changed;
             }
             SessionUpdate::TerminalUpdate(update) => {
+                let changed = self.work.terminal(&update);
                 self.apply_terminal(update);
-                return false;
+                return changed;
             }
             SessionUpdate::TerminalOutputChunk(chunk) => {
                 self.append_terminal(&chunk);
@@ -2026,6 +2244,25 @@ enum PromptEnd {
     Unaccepted(Error),
     /// The harness accepted the prompt, then the session failed.
     Lost(Error),
+    /// The harness answered a retried prompt with a message it already
+    /// held: the prompt ran before, and nothing more comes of it.
+    Delivered,
+}
+
+/// One prompt to send: its idempotency key and content.
+struct Attempt {
+    key: String,
+    blocks: Vec<ContentBlock>,
+}
+
+/// How one prompt of a turn went.
+enum Turned {
+    /// The turn is over, and whether its prompt settled.
+    Finished(Box<Finished>, bool),
+    /// The turn goes on to its own prompt: the retried one was delivered
+    /// before, or could not be retried. The output published meanwhile
+    /// belongs to the turn.
+    Continue(Vec<Output>),
 }
 
 /// The request a prompted turn resolves with.
@@ -2067,13 +2304,40 @@ impl Drop for ActivePrompt<'_> {
     }
 }
 
+/// How a prompt turn's loop ending ends its prompt, and whether the prompt
+/// settled.
+fn prompt_ending(ended: Ended) -> (PromptEnd, bool) {
+    match ended {
+        Ended::Prompt(
+            end @ (PromptEnd::Idle(_) | PromptEnd::Rejected(_) | PromptEnd::Delivered),
+        ) => (end, true),
+        Ended::Prompt(end @ (PromptEnd::Unaccepted(_) | PromptEnd::Lost(_))) => (end, false),
+        Ended::Failed(error) => (PromptEnd::Unaccepted(error), false),
+        // A prompt turn ends with its prompt.
+        Ended::Follow(_) => (
+            PromptEnd::Lost(Error::Closed(
+                "the prompt turn ended without its prompt".to_owned(),
+            )),
+            false,
+        ),
+    }
+}
+
 /// How a prompt ends: refused or lost on the way in, or at the idle report
 /// once the harness accepted it.
-async fn prompt_end<T>(
-    accepted: impl Future<Output = Result<T>>,
+async fn prompt_end(
+    accepted: impl Future<Output = Result<Option<PromptResponse>>>,
     idle: oneshot::Receiver<IdleStateUpdate>,
+    replayed: Option<HashSet<String>>,
 ) -> PromptEnd {
     match accepted.await {
+        Ok(Some(response))
+            if replayed
+                .as_ref()
+                .is_some_and(|replayed| replayed.contains(response.message_id.0.as_ref())) =>
+        {
+            PromptEnd::Delivered
+        }
         Ok(_) => idle.await.map_or_else(
             |_| {
                 PromptEnd::Lost(Error::Closed(

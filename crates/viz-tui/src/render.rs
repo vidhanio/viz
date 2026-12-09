@@ -384,6 +384,11 @@ fn diff_lines(diff: &ToolDiff, limit: usize, expanded: bool) -> Vec<Line<'static
         Span::styled(format!(" +{}", diff.added), theme::added()),
         Span::styled(format!(" -{}", diff.removed), theme::removed()),
     ])];
+    if let Some(change) = present::file_change_label(&diff.change, None) {
+        lines[0]
+            .spans
+            .push(Span::styled(format!(" ({change})"), theme::dim()));
+    }
     let old = diff.old_text.as_deref().unwrap_or("");
     let text_diff = TextDiff::from_lines(old, &diff.new_text);
     let mut shown = 0;

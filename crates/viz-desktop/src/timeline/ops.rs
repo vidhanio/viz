@@ -9,7 +9,8 @@ use viz_client::{
     content::DownloadedContent,
     protocol::{
         CancelChild, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent, FileRoot,
-        LineWindow, ListEntries, PromptAttachment, ReadFile, SendInput, ThreadId, VizUri, limits,
+        LineWindow, ListEntries, PromptAttachment, ReadFile, SendInput, ThreadId, VizUri, WorkItem,
+        limits,
     },
 };
 
@@ -687,17 +688,24 @@ impl Desktop {
     }
 
     pub fn timeline_cancel_subagent(&mut self, session_id: String, tx: &mut Tx) {
+        self.timeline_cancel_work(WorkItem::Subagent { session_id }, tx);
+    }
+
+    /// Cancels one cancellable terminal, tool call, or subagent of the
+    /// selected thread without stopping its turn.
+    pub fn timeline_cancel_work(&mut self, item: WorkItem, tx: &mut Tx) {
         if self.model.connected()
             && let Some(thread) = self.model.selection.selected()
         {
-            self.spawn_rpc_toast(
-                "Couldn’t cancel subagent",
-                Some(tx),
-                move |live| async move {
-                    let cancel = viz_client::protocol::CancelSubagent { thread, session_id };
-                    live.client.request(&cancel).await
-                },
-            );
+            let failure = match item {
+                WorkItem::Subagent { .. } => "Couldn’t cancel subagent",
+                WorkItem::Terminal { .. } => "Couldn’t cancel terminal",
+                WorkItem::ToolCall { .. } => "Couldn’t cancel tool call",
+            };
+            self.spawn_rpc_toast(failure, Some(tx), move |live| async move {
+                let cancel = viz_client::protocol::CancelWork { thread, item };
+                live.client.request(&cancel).await
+            });
             self.finish_mutation(Some(tx), true);
         }
     }

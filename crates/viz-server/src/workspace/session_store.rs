@@ -7,7 +7,7 @@ use uuid::Uuid;
 use viz_protocol::{
     CommandSource, ConfigOption, ContextUsage, DependentChoice, DependentOption, OptionChange,
     OptionChoice, OptionKind, SetupFailure, SetupFailureReason, SlashCommand, StopReason,
-    SubagentInfo, SubagentState, ThreadId,
+    SubagentInfo, SubagentState, ThreadId, WorkItem,
 };
 
 use super::{
@@ -70,6 +70,7 @@ pub(super) async fn load(
         options: options(db, thread).await?,
         commands: commands(db, thread).await?,
         subagents: subagents(db, thread).await?,
+        work: work(db, thread).await?,
         desired: desired(db, thread).await?,
         configurations: configurations(db, thread).await?,
         attachments: viz_protocol::AttachmentCapabilities {
@@ -130,6 +131,7 @@ pub(super) async fn save(
     save_options(db, thread, &session.options).await?;
     save_commands(db, thread, &session.commands).await?;
     save_subagents(db, thread, &session.subagents).await?;
+    save_work(db, thread, &session.work).await?;
     save_desired(db, thread, &session.desired).await?;
     save_configurations(db, thread, &session.configurations).await
 }
@@ -522,6 +524,69 @@ fn subagent_state_columns(state: Option<&SubagentState>) -> (Option<&'static str
         Some(SubagentState::RequiresAction) => (Some("requires_action"), None),
         Some(SubagentState::Unknown) => (Some("unknown"), None),
     }
+}
+
+/// The live work the harness last reported for `thread`'s session.
+async fn work(db: &mut SqliteConnection, thread: ThreadId) -> Result<viz_acp::Work, Error> {
+    let thread_key = thread.stored();
+    let rows = sqlx::query!(
+        "SELECT role, kind, id FROM thread_work WHERE thread = ?1 ORDER BY role, ord",
+        thread_key,
+    )
+    .fetch_all(db)
+    .await?;
+    let mut work = viz_acp::Work::default();
+    for row in rows {
+        let item = match row.kind.as_str() {
+            "terminal" => WorkItem::Terminal { id: row.id },
+            "tool_call" => WorkItem::ToolCall { id: row.id },
+            "subagent" => WorkItem::Subagent { session_id: row.id },
+            other => return Err(Error::corrupt(format!("unknown work kind {other}"))),
+        };
+        match row.role.as_str() {
+            "background" => work.background.push(item),
+            "cancellable" => work.cancellable.push(item),
+            other => return Err(Error::corrupt(format!("unknown work role {other}"))),
+        }
+    }
+    Ok(work)
+}
+
+async fn save_work(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    work: &viz_acp::Work,
+) -> Result<(), Error> {
+    let thread_key = thread.stored();
+    sqlx::query!("DELETE FROM thread_work WHERE thread = ?1", thread_key)
+        .execute(&mut *db)
+        .await?;
+    let roles = [
+        ("background", &work.background),
+        ("cancellable", &work.cancellable),
+    ];
+    for (role, items) in roles {
+        for (index, item) in items.iter().enumerate() {
+            let ord =
+                i64::try_from(index).map_err(|_error| Error::invalid("too much live work"))?;
+            let (kind, id) = match item {
+                WorkItem::Terminal { id } => ("terminal", id),
+                WorkItem::ToolCall { id } => ("tool_call", id),
+                WorkItem::Subagent { session_id } => ("subagent", session_id),
+            };
+            sqlx::query!(
+                "INSERT INTO thread_work (thread, role, ord, kind, id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                thread_key,
+                role,
+                ord,
+                kind,
+                id,
+            )
+            .execute(&mut *db)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn subagents(

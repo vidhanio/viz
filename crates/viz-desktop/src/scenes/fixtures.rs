@@ -136,6 +136,8 @@ pub(super) fn thread_state() -> ThreadState {
         },
         can_fork: false,
         subagents: Vec::new(),
+        background: Vec::new(),
+        cancellable: Vec::new(),
         live: None,
         usage: None,
         requests: Vec::new(),

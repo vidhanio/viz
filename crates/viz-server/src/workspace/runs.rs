@@ -233,6 +233,8 @@ pub(super) struct NewRun<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) origin: Origin,
     pub(super) steers: Option<RunId>,
+    /// The interrupted prompt run a resume retries first.
+    pub(super) retries: Option<RunId>,
 }
 
 impl<'a> NewRun<'a> {
@@ -241,6 +243,7 @@ impl<'a> NewRun<'a> {
             prompt,
             origin: Origin::Prompt,
             steers: None,
+            retries: None,
         }
     }
 }
@@ -304,14 +307,16 @@ pub(super) async fn enqueue(
     let thread_key = thread.stored();
     let origin_text = new.origin.as_str();
     let steers_key = new.steers.map(StoredId::stored);
+    let retries_key = new.retries.map(StoredId::stored);
     sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt_text, steers)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+        "INSERT INTO runs (id, thread, kind, status, prompt_text, steers, retries)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
         id_key,
         thread_key,
         origin_text,
         new.prompt.text,
         steers_key,
+        retries_key,
     )
     .execute(&mut *db)
     .await?;
@@ -479,6 +484,16 @@ pub(super) struct Claimed {
     pub(super) id: RunId,
     pub(super) entry: EntryId,
     pub(super) prompt: Prompt,
+    pub(super) retry: Option<Retried>,
+}
+
+/// An interrupted prompt run that a resume sends again first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Retried {
+    pub(super) run: RunId,
+    /// The interrupted turn's prompt entry, its idempotency key.
+    pub(super) entry: EntryId,
+    pub(super) prompt: Prompt,
 }
 
 /// The run at the head of a thread's queue, and the entry it starts with.
@@ -487,6 +502,37 @@ pub(super) struct Head {
     prompt: Prompt,
     /// The entry to append when it starts, if it has none yet.
     start: Option<NewEntry>,
+    retry: Option<Retried>,
+}
+
+/// The prompt run `run` retries, if it started before it was interrupted.
+async fn retried(
+    db: &mut SqliteConnection,
+    run: Option<Vec<u8>>,
+) -> Result<Option<Retried>, Error> {
+    let Some(run) = run.as_deref().map(RunId::from_stored).transpose()? else {
+        return Ok(None);
+    };
+    let run_key = run.stored();
+    let row = sqlx::query!(
+        "SELECT prompt_text, prompt_entry FROM runs WHERE id = ?1",
+        run_key,
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    let Some(entry) = row
+        .prompt_entry
+        .as_deref()
+        .map(EntryId::from_stored)
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Retried {
+        run,
+        entry,
+        prompt: prompts::run_prompt(db, run, row.prompt_text).await?,
+    }))
 }
 
 /// What an idle worker should do: the next runnable queued run, or an orphaned
@@ -498,7 +544,7 @@ pub(super) async fn next(
     let active = active_run(db, thread).await?;
     let thread_key = thread.stored();
     let head = sqlx::query!(
-        "SELECT id, kind, prompt_text, prompt_entry
+        "SELECT id, kind, prompt_text, prompt_entry, retries
          FROM runs
          WHERE thread = ?1 AND status = 'queued'
          ORDER BY kind <> 'prompt', id LIMIT 1",
@@ -532,6 +578,7 @@ pub(super) async fn next(
                 id: RunId::from_stored(&row.id)?,
                 prompt,
                 start,
+                retry: retried(db, row.retries).await?,
             })
         }
     };
@@ -591,6 +638,7 @@ impl Head {
             id: self.id,
             entry,
             prompt: self.prompt,
+            retry: self.retry,
         }))
     }
 }
@@ -1006,8 +1054,12 @@ async fn save_late_outcome(
 /// again if it still needs them.
 pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
     requests::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
+    // The work died with the harness processes that owned it.
+    sqlx::query!("DELETE FROM thread_work")
+        .execute(&mut *db)
+        .await?;
     let running = sqlx::query!(
-        "SELECT id, thread, stop_requested_at IS NOT NULL AS stopped
+        "SELECT id, thread, kind, retries, stop_requested_at IS NOT NULL AS stopped
          FROM runs WHERE status = 'running'",
     )
     .fetch_all(&mut *db)
@@ -1017,12 +1069,20 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
         let run = RunId::from_stored(&row.id)?;
         let thread = ThreadId::from_stored(&row.thread)?;
         settle_simple(db, thread, run, Settlement::interrupted(), false).await?;
+        // A prompt may not have reached the harness; a resume that was
+        // itself retrying one keeps retrying it.
+        let retries = match Origin::parse(&row.kind)? {
+            Origin::Prompt => Some(run),
+            Origin::Resume => row.retries.as_deref().map(RunId::from_stored).transpose()?,
+            Origin::Unprompted => None,
+        };
         if row.stopped == 0 {
             enqueue(
                 db,
                 thread,
                 NewRun {
                     origin: Origin::Resume,
+                    retries,
                     ..NewRun::new(&resume)
                 },
             )

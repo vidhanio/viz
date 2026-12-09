@@ -5,9 +5,10 @@
 //! frontends without pulling UI toolkit dependencies into `viz-client`.
 
 use viz_protocol::{
-    CompactionStatus, FileOperation, Location, RunFailure, RunFailureCertainty, RunFailureReason,
-    SessionMessageRecord, SetupFailureReason, StopReason, SubagentInfo, SubagentState, ToolCall,
-    ToolCallStatus, ToolPayload, UsageCost,
+    Body, CompactionStatus, FileChange, FileOperation, Location, RunFailure, RunFailureCertainty,
+    RunFailureReason, SessionMessageRecord, SetupFailureReason, StopReason, SubagentInfo,
+    SubagentState, ThreadState, ToolCall, ToolCallStatus, ToolContent, ToolPayload, UsageCost,
+    WorkItem,
 };
 
 /// Maximum characters kept for a single-line tool detail summary.
@@ -1045,6 +1046,94 @@ fn capitalize_first(text: &mut String) {
     if let Some(first) = text.chars().next() {
         let upper: String = first.to_uppercase().collect();
         text.replace_range(..first.len_utf8(), &upper);
+    }
+}
+
+/// What an edit did to its file, for a diff header; `None` for a plain edit.
+#[must_use]
+pub fn file_change_label(change: &FileChange, cwd: Option<&str>) -> Option<String> {
+    match change {
+        FileChange::Modify => None,
+        FileChange::Add => Some("new file".to_owned()),
+        FileChange::Delete => Some("deleted".to_owned()),
+        FileChange::Move { from } => Some(format!("renamed from {}", relative_path(from, cwd))),
+        FileChange::Copy { from } => Some(format!("copied from {}", relative_path(from, cwd))),
+    }
+}
+
+/// One piece of a thread's live work as clients list it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkRow<'a> {
+    pub item: &'a WorkItem,
+    /// The tool call's title, the subagent's name, or the work's kind and id.
+    pub label: String,
+    /// Whether the harness reports it running in the background.
+    pub background: bool,
+    /// Whether the user may cancel it without stopping the turn.
+    pub cancellable: bool,
+}
+
+/// A thread's live work in one list: background work in the harness's order,
+/// then cancellable work not already listed.
+#[must_use]
+pub fn live_work<'a>(state: &'a ThreadState) -> Vec<WorkRow<'a>> {
+    let tools: Vec<&ToolCall> = state
+        .live
+        .iter()
+        .flat_map(|live| &live.entries)
+        .filter_map(|entry| match &entry.body {
+            Body::Tool(tool) => Some(tool.as_ref()),
+            Body::Text(_)
+            | Body::Thought(_)
+            | Body::Media(_)
+            | Body::Plan(_)
+            | Body::Compaction(_)
+            | Body::SessionMessage(_) => None,
+        })
+        .collect();
+    let row = |item: &'a WorkItem| WorkRow {
+        label: work_label(item, &tools, &state.subagents),
+        background: state.background.contains(item),
+        cancellable: state.cancellable.contains(item),
+        item,
+    };
+    let mut rows: Vec<WorkRow<'a>> = state.background.iter().map(row).collect();
+    for item in &state.cancellable {
+        if !state.background.contains(item) {
+            rows.push(row(item));
+        }
+    }
+    rows
+}
+
+fn work_label(item: &WorkItem, tools: &[&ToolCall], subagents: &[SubagentInfo]) -> String {
+    match item {
+        WorkItem::ToolCall { id } => tools
+            .iter()
+            .find(|tool| tool.id == *id)
+            .map_or_else(|| format!("Tool call {id}"), |tool| tool.title.clone()),
+        WorkItem::Terminal { id } => tools
+            .iter()
+            .find(|tool| {
+                tool.content.iter().any(
+                    |content| matches!(content, ToolContent::Terminal(terminal) if terminal == id),
+                )
+            })
+            .map_or_else(|| format!("Terminal {id}"), |tool| tool.title.clone()),
+        WorkItem::Subagent { session_id } => {
+            subagent_display_name(session_id, subagents).to_owned()
+        }
+    }
+}
+
+/// Heading count for a thread's live work list.
+#[must_use]
+pub fn live_work_heading(rows: &[WorkRow<'_>]) -> String {
+    let background = rows.iter().filter(|row| row.background).count();
+    match (background, rows.len()) {
+        (0, total) => total.to_string(),
+        (background, total) if background == total => format!("{background} in background"),
+        (background, total) => format!("{background} in background · {total}"),
     }
 }
 

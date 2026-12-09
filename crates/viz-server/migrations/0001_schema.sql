@@ -78,6 +78,20 @@ CREATE TABLE thread_subagents (
     CHECK (stop_reason IS NULL OR state_kind = 'idle')
 ) STRICT;
 
+-- The live session's work as the harness last reported it: what runs in the
+-- background, and which terminals and tool calls the user may cancel one by
+-- one. A restart forgets it with the harness process that owned the work.
+CREATE TABLE thread_work (
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('background', 'cancellable')),
+    ord INTEGER NOT NULL CHECK (ord >= 0),
+    kind TEXT NOT NULL CHECK (kind IN ('terminal', 'tool_call', 'subagent')),
+    id TEXT NOT NULL,
+    PRIMARY KEY (thread, role, ord),
+    UNIQUE (thread, role, kind, id),
+    CHECK (role = 'background' OR kind != 'subagent')
+) STRICT;
+
 -- The session's configuration options as the harness last reported them, in
 -- its order. An option value is a choice or a boolean, never both.
 CREATE TABLE thread_options (
@@ -206,6 +220,11 @@ CREATE TABLE runs (
     retry_at INTEGER,
     stop_requested_at INTEGER,
     steers BLOB CHECK (length(steers) = 16),
+    -- The interrupted prompt run a resume retries first: on a harness that
+    -- deduplicates prompts, it is resent under its original turn and only
+    -- continued if it already ran.
+    retries BLOB CHECK (length(retries) = 16) REFERENCES runs(id) ON DELETE SET NULL,
+    CHECK (retries IS NULL OR kind = 'resume'),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
         OR (status = 'completed' AND end_entry IS NOT NULL AND error IS NULL)

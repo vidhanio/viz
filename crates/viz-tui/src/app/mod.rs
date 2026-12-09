@@ -173,6 +173,7 @@ pub enum Choice {
     Delete(ThreadId),
     ChildThread(ThreadId),
     CancelChild(ThreadId),
+    CancelWork(viz_client::protocol::WorkItem),
     Cancel,
 }
 

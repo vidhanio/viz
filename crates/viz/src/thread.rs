@@ -9,12 +9,12 @@ use serde::Serialize;
 use viz_client::{
     HydrateThreadState as _, Submission,
     protocol::{
-        AnswerRequest, Body, CancelSubagent, ConfigureThread, DeleteDraft, DeleteThread, Draft,
+        AnswerRequest, Body, CancelWork, ConfigureThread, DeleteDraft, DeleteThread, Draft,
         DraftId, DraftTarget, DraftWritten, Entry, EntryAnchor, EntryData, ForkThread,
         HarnessRequestId, ListEntries, ListThreads, MoveThread, OptionChange, OptionKind,
         OptionValue, Patch, Prompt, ReadDraft, ReadThreadState, RetrySetup, RunId, SaveDraft,
         SearchThreads, SendInput, StopScope, StopThread, ThreadDeleted, ThreadId, ThreadState,
-        TriageAction, TriageThread, UpdateThread, WorktreeTarget,
+        TriageAction, TriageThread, UpdateThread, WorkItem, WorktreeTarget,
     },
     time::now_ms,
     triage::ThreadTriage as _,
@@ -171,6 +171,22 @@ pub enum ThreadCommand {
         thread: ThreadId,
         /// The subagent's ACP session ID.
         session_id: String,
+    },
+    /// Cancel one terminal the harness runs on a thread, leaving its turn
+    /// running. Only terminals the harness lets you cancel are accepted.
+    CancelTerminal {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
+        /// The terminal's ACP id.
+        id: String,
+    },
+    /// Cancel one tool call on a thread, leaving its turn running. Only tool
+    /// calls the harness lets you cancel are accepted.
+    CancelTool {
+        #[arg(add = ArgValueCandidates::new(complete::threads))]
+        thread: ThreadId,
+        /// The tool call's ACP id.
+        id: String,
     },
 }
 
@@ -360,15 +376,23 @@ impl ThreadCommand {
                 request,
                 answer,
             } => Self::answer(context, thread, request, answer).await,
-            Self::RetrySetup { thread } => {
-                context.client.request(&RetrySetup { thread }).await?;
-                context.print(&thread, |out| writeln!(out, "retrying setup of {thread}"))
-            }
+            Self::RetrySetup { thread } => Self::retry_setup(context, thread).await,
             Self::Fork { thread, title } => Self::fork(context, thread, title).await,
             Self::CancelSubagent { thread, session_id } => {
-                Self::cancel_subagent(context, thread, session_id).await
+                Self::cancel_work(context, thread, WorkItem::Subagent { session_id }).await
+            }
+            Self::CancelTerminal { thread, id } => {
+                Self::cancel_work(context, thread, WorkItem::Terminal { id }).await
+            }
+            Self::CancelTool { thread, id } => {
+                Self::cancel_work(context, thread, WorkItem::ToolCall { id }).await
             }
         }
+    }
+
+    async fn retry_setup(context: &Context, thread: ThreadId) -> Result<Exit> {
+        context.client.request(&RetrySetup { thread }).await?;
+        context.print(&thread, |out| writeln!(out, "retrying setup of {thread}"))
     }
 
     async fn fork(context: &Context, thread: ThreadId, title: Option<String>) -> Result<Exit> {
@@ -379,28 +403,25 @@ impl ThreadCommand {
         context.print(&launched, |out| writeln!(out, "{}", launched.thread))
     }
 
-    async fn cancel_subagent(
-        context: &Context,
-        thread: ThreadId,
-        session_id: String,
-    ) -> Result<Exit> {
+    async fn cancel_work(context: &Context, thread: ThreadId, item: WorkItem) -> Result<Exit> {
         context
             .client
-            .request(&CancelSubagent {
+            .request(&CancelWork {
                 thread,
-                session_id: session_id.clone(),
+                item: item.clone(),
             })
             .await?;
         let result = Of {
             thread,
-            result: CancelledSubagent { session_id },
+            result: item,
         };
         context.print(&result, |out| {
-            writeln!(
-                out,
-                "cancelled subagent {} on {thread}",
-                result.result.session_id
-            )
+            let (kind, id) = match &result.result {
+                WorkItem::Subagent { session_id } => ("subagent", session_id),
+                WorkItem::Terminal { id } => ("terminal", id),
+                WorkItem::ToolCall { id } => ("tool call", id),
+            };
+            writeln!(out, "cancelled {kind} {id} on {thread}")
         })
     }
 
@@ -645,12 +666,6 @@ impl ThreadCommand {
 #[derive(Debug, Serialize)]
 struct Configured {
     changes: Vec<OptionChange>,
-}
-
-/// The subagent session `viz thread cancel-subagent` cancelled.
-#[derive(Debug, Serialize)]
-struct CancelledSubagent {
-    session_id: String,
 }
 
 impl NewArgs {

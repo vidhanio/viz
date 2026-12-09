@@ -18,7 +18,7 @@ use super::{
     transcript::{PreparedEntry, Publisher},
 };
 use crate::{
-    acp::{Finished, Follow, Outcome, Output, Prompt, Session, SessionSnapshot},
+    acp::{Finished, Follow, Outcome, Output, Prompt, Retry, Session, SessionSnapshot},
     error::Error,
     wire::{NewEntry, RunId, RunStatus},
     workspace::threads::Reason,
@@ -241,6 +241,23 @@ impl Workspace {
         }
     }
 
+    /// The interrupted prompt a run retries, with its attachments in place.
+    async fn retry_files(
+        &self,
+        thread: ThreadId,
+        retry: Option<runs::Retried>,
+    ) -> Result<Option<(runs::Retried, Vec<viz_acp::StoredAttachment>)>, Error> {
+        let Some(retry) = retry else {
+            return Ok(None);
+        };
+        let dest = self.attachment_dir(thread).join(retry.run.to_string());
+        let files = self
+            .blobs
+            .materialize(&dest, retry.prompt.attachments().collect())
+            .await?;
+        Ok(Some((retry, files)))
+    }
+
     pub(super) async fn prompt(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -254,6 +271,7 @@ impl Workspace {
             .blobs
             .materialize(&dest, claim.prompt.attachments().collect())
             .await?;
+        let retry = self.retry_files(thread, claim.retry).await?;
         let prompt = claim.prompt;
         let (cwd, handoff, saved) = self
             .db
@@ -280,6 +298,11 @@ impl Workspace {
                     attachments: &files,
                     cancel: turn.cancel.clone(),
                     steer: turn.steer.clone(),
+                    retry: retry.as_ref().map(|(retry, files)| Retry {
+                        turn: retry.entry.to_string(),
+                        prompt: &retry.prompt,
+                        attachments: files,
+                    }),
                 },
                 |entries, live, snapshot| {
                     self.publish(thread, claim.id, id, entries, live, snapshot)

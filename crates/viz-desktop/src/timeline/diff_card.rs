@@ -7,6 +7,7 @@ use rune_kit::{
     diff::{FileDiff, LineKind},
 };
 use viz_client::protocol::ToolDiff;
+use viz_transcript::present::file_change_label;
 
 use crate::{
     app::Desktop,
@@ -129,6 +130,8 @@ fn diff_header(
     let open_path = rel.clone();
     let tool_key = tool_key.to_owned();
     let diff_path = path.clone();
+    let cwd = desktop.model.thread_state().map(|state| state.cwd.as_str());
+    let change = file_change_label(&diff.change, cwd);
 
     row()
         .key("diff-head")
@@ -162,6 +165,15 @@ fn diff_header(
                     text(dir.trim_end_matches('/'))
                         .font(theme.mono_small)
                         .color(theme.faint)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0)
+                }))
+                .children(change.map(|label| {
+                    text(label)
+                        .key("change")
+                        .font(theme.micro)
+                        .color(theme.accent_text)
                         .truncate()
                         .shrink()
                         .min_w(0.0)

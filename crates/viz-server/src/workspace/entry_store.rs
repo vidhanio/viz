@@ -801,6 +801,7 @@ impl From<&wire::ToolContent> for ToolContent {
             wire::ToolContent::Block(block) => Self::Block(Box::new(block.as_ref().into())),
             wire::ToolContent::Diff(diff) => Self::Diff(ToolDiff {
                 path: diff.path.clone(),
+                change: diff.change.clone(),
                 old_text: diff.old_text.clone(),
                 new_text: diff.new_text.clone(),
                 skip: diff.skip,
@@ -821,6 +822,7 @@ impl From<ToolContent> for wire::ToolContent {
             ToolContent::Block(block) => Self::Block(Box::new((*block).into())),
             ToolContent::Diff(diff) => Self::Diff(wire::ToolDiff {
                 path: diff.path,
+                change: diff.change,
                 old_text: diff.old_text,
                 new_text: diff.new_text,
                 skip: diff.skip,
@@ -836,6 +838,7 @@ impl From<ToolContent> for wire::ToolContent {
 #[derive(Debug, Serialize, Deserialize)]
 struct ToolDiff {
     path: String,
+    change: wire::FileChange,
     old_text: Option<String>,
     new_text: String,
     skip: u32,

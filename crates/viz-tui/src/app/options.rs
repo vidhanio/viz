@@ -954,6 +954,7 @@ pub fn chose(app: &mut App, pick: Pick) {
         Choice::Delete(thread) => choose_delete(app, thread),
         Choice::ChildThread(task) => super::agents::describe_subagent(app, task),
         Choice::CancelChild(task) => super::agents::cancel_subagent(app, task),
+        Choice::CancelWork(item) => super::agents::cancel_work(app, item),
         Choice::Cancel => {}
     }
 }
