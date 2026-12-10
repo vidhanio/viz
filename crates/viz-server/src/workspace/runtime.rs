@@ -325,11 +325,13 @@ impl Workspace {
         let mut through = seen;
         let mut entries = Vec::new();
         let mut snapshot = None;
+        let mut accepted = None;
         for batch in batches.into_iter().filter(|batch| batch.number > seen) {
             through = batch.number;
             entries.extend(batch.entries);
             // Each snapshot is the whole session state, so the latest wins.
             snapshot = batch.snapshot.or(snapshot);
+            accepted = batch.accepted.or(accepted);
         }
         self.blobs.extract_media(&mut entries, live).await?;
         let mut publisher = Publisher::default();
@@ -344,6 +346,7 @@ impl Workspace {
             through,
             publications: publisher.finish(),
             snapshot,
+            accepted,
         }))
     }
 }
@@ -369,6 +372,8 @@ struct Unpublished {
     through: u64,
     publications: Vec<Publication>,
     snapshot: Option<SessionSnapshot>,
+    /// The message a v2 harness accepted the run's prompt as.
+    accepted: Option<String>,
 }
 
 impl Unpublished {
@@ -380,6 +385,9 @@ impl Unpublished {
         }
         if let Some(snapshot) = self.snapshot {
             persist_snapshot(tx, self.thread, snapshot, None, catalog).await?;
+        }
+        if let Some(message) = &self.accepted {
+            runs::record_acceptance(tx, self.run, &self.session, message).await?;
         }
         for publication in &self.publications {
             publication.publish(tx, self.thread, &self.session).await?;
@@ -672,6 +680,7 @@ mod tests {
                 number: 1,
                 entries: vec![answer()],
                 snapshot: None,
+                accepted: None,
             }],
         }
     }

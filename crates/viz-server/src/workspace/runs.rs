@@ -788,6 +788,26 @@ pub(super) async fn published(db: &mut SqliteConnection, run: RunId) -> Result<O
         .transpose()
 }
 
+/// Records that a v2 harness accepted `run`'s prompt as `message` in
+/// `session`.
+pub(super) async fn record_acceptance(
+    db: &mut SqliteConnection,
+    run: RunId,
+    session: &str,
+    message: &str,
+) -> Result<(), Error> {
+    let run_key = run.stored();
+    sqlx::query!(
+        "UPDATE runs SET accepted_session = ?2, accepted_message = ?3 WHERE id = ?1",
+        run_key,
+        session,
+        message
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Records `run`'s output batches through `through` as committed, if it still
 /// runs with `seen` of them committed. Returns whether it did.
 pub(super) async fn advance_published(
@@ -989,7 +1009,8 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
         .execute(&mut *db)
         .await?;
     let running = sqlx::query!(
-        "SELECT id, thread, kind, retries, stop_requested_at IS NOT NULL AS stopped
+        "SELECT id, thread, kind, retries, stop_requested_at IS NOT NULL AS stopped,
+            accepted_message IS NOT NULL AS \"accepted!: bool\"
          FROM runs WHERE status = 'running'",
     )
     .fetch_all(&mut *db)
@@ -999,12 +1020,15 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
         let run = RunId::from_stored(&row.id)?;
         let thread = ThreadId::from_stored(&row.thread)?;
         settle_simple(db, thread, run, Settlement::interrupted(), false).await?;
-        // A prompt may not have reached the harness; a resume that was
-        // itself retrying one keeps retrying it.
+        // A prompt a v2 harness accepted is in its session, so the resume
+        // only continues it. Otherwise it may not have reached the harness,
+        // and a resume that was itself retrying one keeps retrying it.
         let retries = match Origin::parse(&row.kind)? {
-            Origin::Prompt => Some(run),
-            Origin::Resume => row.retries.as_deref().map(RunId::from_stored).transpose()?,
-            Origin::Unprompted => None,
+            Origin::Prompt if !row.accepted => Some(run),
+            Origin::Resume if !row.accepted => {
+                row.retries.as_deref().map(RunId::from_stored).transpose()?
+            }
+            Origin::Prompt | Origin::Resume | Origin::Unprompted => None,
         };
         if row.stopped == 0 {
             enqueue(

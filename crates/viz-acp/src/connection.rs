@@ -617,7 +617,7 @@ impl Actor {
     fn written(&mut self, kind: &RequestKind) {
         if let RequestKind::V1Prompt { session } = kind {
             if let Some(sink) = &mut self.session {
-                sink.prompt_accepted();
+                sink.prompt_written();
             }
             self.deliver(v1::Inbound::prompt_sent(session), observed_at(), 0);
         }
@@ -768,10 +768,16 @@ impl Actor {
         match &waiter.kind {
             RequestKind::Prompt => {
                 if let Some(session) = &mut self.session {
-                    if result.is_ok() {
-                        session.prompt_accepted();
-                    } else {
-                        session.prompt_boundary();
+                    let accepted = result.as_ref().ok().and_then(|value| {
+                        PromptResponse::from_json(&waiter.method, value.clone()).ok()
+                    });
+                    match accepted {
+                        Some(response) => {
+                            session.prompt_accepted(response.message_id.0.to_string());
+                        }
+                        // The caller sees the refusal, or the reply it cannot
+                        // read, as the prompt's failure.
+                        None => session.prompt_boundary(),
                     }
                 }
             }

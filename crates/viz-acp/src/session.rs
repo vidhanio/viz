@@ -141,6 +141,9 @@ pub struct OutputBatch {
     pub entries: Vec<Output>,
     /// Session state to persist with the entries, when it changed.
     pub snapshot: Option<SessionSnapshot>,
+    /// The message a v2 harness accepted the turn's prompt as, once it has.
+    /// A v1 harness never confirms a prompt, so its turns carry none.
+    pub accepted: Option<String>,
 }
 
 /// Where a turn sends its output: commits a copy of each batch, with the live
@@ -191,13 +194,14 @@ impl<'a, P: Publish> Outbox<'a, P> {
         }
     }
 
-    /// Numbers `entries` and `snapshot` as the turn's next batch.
-    fn seal(&mut self, entries: Vec<Output>, snapshot: Option<SessionSnapshot>) {
+    /// Numbers what `batch` carries as the turn's next batch.
+    fn seal(&mut self, batch: Batch) {
         self.produced += 1;
         self.unacknowledged.push_back(OutputBatch {
             number: self.produced,
-            entries,
-            snapshot,
+            entries: batch.entries,
+            snapshot: batch.snapshot,
+            accepted: batch.accepted,
         });
     }
 
@@ -1107,7 +1111,7 @@ impl Session {
             self.prepare(entries, None, mem::take(reopened)).await
         };
         match finished.await {
-            Ok(batch) => outbox.seal(batch.entries, batch.snapshot),
+            Ok(batch) => outbox.seal(batch),
             Err(error) => ran.ended = Ended::Failed(error),
         }
         ran
@@ -1138,18 +1142,20 @@ impl Session {
         } else {
             Vec::new()
         };
-        let batch = self
+        let mut batch = self
             .prepare(entries, Some(transcript.live()), mem::take(reopened))
             .await?;
-        *reopened = batch.reopened;
-        if had_pending || batch.snapshot.is_some() {
-            outbox.seal(batch.entries, batch.snapshot);
-            self.publish_during_turn(outbox.flush(batch.live), cancel, turn, follow)
+        *reopened = mem::take(&mut batch.reopened);
+        let foreground = batch.foreground;
+        if had_pending || batch.snapshot.is_some() || batch.accepted.is_some() {
+            let live = batch.live.take();
+            outbox.seal(batch);
+            self.publish_during_turn(outbox.flush(live), cancel, turn, follow)
                 .await?;
         }
         let action = turn.after_publish(
             transcript.has_open_tools() || !reopened.is_empty(),
-            batch.foreground,
+            foreground,
             Instant::now(),
         );
         Ok((action, saw_update))
@@ -1188,6 +1194,7 @@ impl Session {
             live,
             reopened,
             snapshot: None,
+            accepted: None,
             foreground: Foreground::Unknown,
         };
         self.agent
@@ -1483,7 +1490,9 @@ enum PromptPhase {
 
 /// The prompt whose turn the session is routing updates to.
 struct PromptTurn {
-    accepted: bool,
+    /// The harness has the prompt, so an idle report can end its turn: a v2
+    /// harness accepted it, or a v1 prompt was written.
+    taken: bool,
     phase: PromptPhase,
     ended: oneshot::Sender<IdleStateUpdate>,
 }
@@ -1552,6 +1561,9 @@ pub struct State {
     work: Work,
     /// Session-level state changed since the running turn last published.
     dirty: bool,
+    /// The message a v2 harness accepted the running prompt as, until the
+    /// turn publishes it.
+    accepted: Option<String>,
     foreground: Foreground,
     /// The prompt whose turn is running, which takes the session's output.
     turn: Option<PromptTurn>,
@@ -1730,6 +1742,7 @@ impl SessionSink {
                 let mut batch = *batch;
                 state.prepare(&mut batch);
                 batch.snapshot = mem::take(&mut state.dirty).then(|| state.snapshot(&self.meta));
+                batch.accepted = state.accepted.take();
                 send_reply(reply, batch);
             }
         }
@@ -1740,12 +1753,29 @@ impl SessionSink {
         self.state.turn = None;
     }
 
-    /// The harness accepted the running prompt.
-    pub fn prompt_accepted(&mut self) {
+    /// A v1 prompt is on the harness's pipe. Its answer ends the turn, so the
+    /// turn takes an idle report from here; nothing confirms the harness took
+    /// the prompt.
+    pub fn prompt_written(&mut self) {
+        self.prompt_taken();
+    }
+
+    /// A v2 harness inserted the running prompt as `message`: the evidence a
+    /// recovery can rely on, published with the turn's next batch.
+    pub fn prompt_accepted(&mut self, message: String) {
+        if self.state.turn.is_none() {
+            return;
+        }
+        self.state.accepted = Some(message);
+        self.changes.send_replace(());
+        self.prompt_taken();
+    }
+
+    fn prompt_taken(&mut self) {
         let Some(turn) = &mut self.state.turn else {
             return;
         };
-        turn.accepted = true;
+        turn.taken = true;
         if matches!(turn.phase, PromptPhase::Idle(_))
             && let Some(turn) = self.state.turn.take()
             && let PromptPhase::Idle(idle) = turn.phase
@@ -1852,11 +1882,12 @@ impl State {
     fn begin(&mut self, begin: Begin) -> BeginTurn {
         if let Begin::Prompt(ended) = begin {
             self.turn = Some(PromptTurn {
-                accepted: false,
+                taken: false,
                 phase: PromptPhase::Unobserved,
                 ended,
             });
             self.turn_usage = None;
+            self.accepted = None;
         }
         BeginTurn {
             updates: self.idle.drain(),
@@ -1958,7 +1989,7 @@ impl State {
             StateUpdate::Running(_) | StateUpdate::RequiresAction(_) => {
                 turn.phase = PromptPhase::Active;
             }
-            StateUpdate::Idle(idle) => match (&turn.phase, turn.accepted) {
+            StateUpdate::Idle(idle) => match (&turn.phase, turn.taken) {
                 (PromptPhase::Active | PromptPhase::Unobserved, true) => {
                     if let Some(turn) = self.turn.take() {
                         send_reply(turn.ended, idle.clone());
@@ -2301,6 +2332,7 @@ pub struct Batch {
     live: Option<LiveTurn>,
     reopened: HashSet<String>,
     pub(super) snapshot: Option<SessionSnapshot>,
+    accepted: Option<String>,
     foreground: Foreground,
 }
 

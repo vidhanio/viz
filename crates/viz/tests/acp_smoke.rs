@@ -6728,7 +6728,9 @@ async fn a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice() ->
     let mut server = daemon.spawn()?;
     let endpoint = daemon.endpoint();
     let release = daemon.root.path().join("release");
-    let prompt = format!("hold {}", release.display());
+    // The harness inserts the prompt but never confirms it, so viz cannot
+    // know it arrived.
+    let prompt = format!("hold-unanswered {}", release.display());
     let thread = time::timeout(Duration::from_secs(30), async {
         let client = connect(&mut server, &endpoint).await?;
         let thread = client.request(&LaunchThread::default()).await?.thread;

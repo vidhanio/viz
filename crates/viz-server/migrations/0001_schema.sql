@@ -237,6 +237,11 @@ CREATE TABLE runs (
     -- holds a batch until its commit is acknowledged, so a batch numbered at
     -- or below this is one whose acknowledgement was lost.
     published INTEGER NOT NULL DEFAULT 0 CHECK (published >= 0),
+    -- The ACP session and message a v2 harness accepted the run's prompt
+    -- as. A v1 harness never confirms a prompt, so its runs have none.
+    accepted_session TEXT,
+    accepted_message TEXT,
+    CHECK ((accepted_session IS NULL) = (accepted_message IS NULL)),
     CHECK (retries IS NULL OR kind = 'resume'),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)

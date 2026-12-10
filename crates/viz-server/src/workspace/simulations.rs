@@ -58,7 +58,13 @@ impl Sim {
 
     /// A simulation whose default harness is the real echo fixture.
     async fn echo() -> Self {
-        Self::open_with(Self::echo_harness).await
+        Self::open_with(|dir| Self::echo_harness(dir, &[])).await
+    }
+
+    /// A simulation whose default harness is the echo fixture speaking ACP
+    /// v2.
+    async fn echo_v2() -> Self {
+        Self::open_with(|dir| Self::echo_harness(dir, &["--protocol=2"])).await
     }
 
     async fn open_with(harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>) -> Self {
@@ -92,9 +98,9 @@ impl Sim {
         (Self { dir, config, ws }, supervisor)
     }
 
-    /// The real echo fixture as harness `echo`, logging each prompt it
-    /// receives under `dir`.
-    fn echo_harness(dir: &Path) -> BTreeMap<String, HarnessConfig> {
+    /// The real echo fixture as harness `echo`, with `flags`, logging each
+    /// prompt it receives under `dir`.
+    fn echo_harness(dir: &Path, flags: &[&str]) -> BTreeMap<String, HarnessConfig> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz/tests/fixtures/echo_acp.py");
         let log = serde_json::from_value(serde_json::Value::String(
@@ -106,7 +112,9 @@ impl Sim {
             HarnessConfig {
                 name: Some("Echo".to_owned()),
                 command: "python3".to_owned(),
-                args: vec![fixture.to_string_lossy().into_owned()],
+                args: std::iter::once(fixture.to_string_lossy().into_owned())
+                    .chain(flags.iter().map(|flag| (*flag).to_owned()))
+                    .collect(),
                 env: BTreeMap::from([("ECHO_ACP_PROMPT_LOG".to_owned(), log)]),
                 model: Some("echo".to_owned()),
                 effort: None,
@@ -923,5 +931,105 @@ async fn a_requested_open_survives_a_restart() {
         .await
         .expect("the requested open ran after the restart");
     assert_eq!(failure, None, "the requested open failed");
+    sim.ws.shutdown().await;
+}
+
+/// A prompt a v2 harness accepted is in its session: the restart that cut it
+/// short continues it without resending it, where an unconfirmed prompt is
+/// resent under its key (`a_crashed_v2_prompt_is_retried_under_its_key_
+/// without_running_twice` in the ACP smoke tests).
+#[tokio::test]
+async fn an_accepted_v2_prompt_continues_without_a_resend() {
+    let sim = Sim::echo_v2().await;
+    let thread = sim
+        .seed_thread("echo", threads::SavedSession::default())
+        .await;
+    let (sim, supervisor) = sim.restart().await;
+    sim.ws.resume(supervisor);
+    let ctx = CallCtx::operator(Principal::Local);
+    let send = |text: String| SendInput {
+        thread,
+        prompt: Some(Prompt::new(text)),
+        request_id: Some(IdempotencyKey::generate()),
+    };
+    // The first prompt makes the session one the harness has saved.
+    sim.ws
+        .send(&ctx, send("hello".to_owned()))
+        .await
+        .expect("send hello");
+    sim.settle(thread).await;
+    let held = format!("hold {}", sim.dir.path().join("release").display());
+    let run = sim
+        .ws
+        .send(&ctx, send(held.clone()))
+        .await
+        .expect("send")
+        .run;
+    let mut changes = sim.ws.subscribe();
+    let accepted = async {
+        loop {
+            let accepted = sim
+                .ws
+                .db
+                .read(async move |db| {
+                    let run_key = run.stored();
+                    Ok(sqlx::query_scalar!(
+                        "SELECT accepted_message IS NOT NULL AS \"accepted!: bool\"
+                         FROM runs WHERE id = ?1",
+                        run_key
+                    )
+                    .fetch_one(&mut *db)
+                    .await?)
+                })
+                .await
+                .expect("read the run");
+            if accepted {
+                return;
+            }
+            Change::next_touching(&mut changes, &[Work::Thread(thread)]).await;
+        }
+    };
+    tokio::time::timeout(RUN_TIMEOUT, accepted)
+        .await
+        .expect("the harness accepted the held prompt");
+
+    let (sim, supervisor) = sim.restart().await;
+    let retries = sim
+        .ws
+        .db
+        .read(async move |db| {
+            let thread_key = thread.stored();
+            Ok(sqlx::query_scalar!(
+                "SELECT retries FROM runs WHERE thread = ?1 AND kind = 'resume'",
+                thread_key
+            )
+            .fetch_one(&mut *db)
+            .await?)
+        })
+        .await
+        .expect("read the resume");
+    assert_eq!(retries, None, "the resume retries an accepted prompt");
+    sim.ws.resume(supervisor);
+    sim.settle(thread).await;
+    let log = |name: &str| -> Vec<String> {
+        match fs::read_to_string(sim.config.cwd.join(format!(".echo-acp-v2-{name}"))) {
+            Ok(log) => log
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("a logged prompt"))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("reading the {name} log: {error}"),
+        }
+    };
+    assert_eq!(
+        log("deduplicated"),
+        Vec::<String>::new(),
+        "the prompt was resent"
+    );
+    assert_eq!(
+        log("executed"),
+        ["hello".to_owned(), held, runs::RESUME_PROMPT.to_owned()],
+        "the harness ran the accepted prompt again"
+    );
     sim.ws.shutdown().await;
 }

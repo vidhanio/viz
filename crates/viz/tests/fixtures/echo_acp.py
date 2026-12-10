@@ -1017,6 +1017,10 @@ def v2_prompt(request):
     v2_save(sessions)
     with open(V2_EXECUTED, "a") as file:
         file.write(json.dumps(text) + "\n")
+    if text.startswith("hold-unanswered "):
+        # Holds the inserted prompt before confirming it, as a harness that
+        # crashes before its answer arrives leaves it.
+        hold(text.removeprefix("hold-unanswered "))
     send({"id": request["id"], "result": {"messageId": message["id"]}})
     v2_state(session, "running")
     stop_reason = "end_turn"
