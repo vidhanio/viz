@@ -145,8 +145,20 @@ pub trait Method: Serialize + DeserializeOwned + Send + Sync + private::Sealed {
     type Response: Clone + DeserializeOwned + Serialize;
     /// The complete wire result, including a revision for workspace writes.
     type WireResponse: Clone + DeserializeOwned + Serialize;
+    /// How large the request or response can grow.
+    const PAYLOAD: Payload;
     /// Reads the handler value when the caller does not need the revision.
     fn response_value(response: Self::WireResponse) -> Self::Response;
+}
+
+/// How large a method's request or response can grow, which decides whether
+/// the server admits it under its bulk-transfer limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Payload {
+    /// Bounded by page limits and ordinary field sizes.
+    Small,
+    /// Can carry a whole file, blob, entry or request body.
+    Bulk,
 }
 
 mod private {
@@ -165,91 +177,99 @@ pub struct Revisioned<T> {
 
 macro_rules! methods {
     (@wire $response:ty, revisioned) => { Revisioned<$response> };
-    (@wire $response:ty) => { $response };
+    (@wire $response:ty, plain) => { $response };
     (@value $response:ident, revisioned) => { $response.value };
-    (@value $response:ident) => { $response };
-    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
+    (@value $response:ident, plain) => { $response };
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*) => {
         $(
         impl private::Sealed for $params {}
         impl Method for $params {
             const NAME: &'static str = $name;
             const SCOPE: MethodScope = $scope;
+            const PAYLOAD: Payload = Payload::$payload;
             type Response = $response;
-            type WireResponse = methods!(@wire $response $(, $revision)?);
+            type WireResponse = methods!(@wire $response, $write);
             fn response_value(response: Self::WireResponse) -> Self::Response {
-                methods!(@value response $(, $revision)?)
+                methods!(@value response, $write)
             }
         }
         )*
-
     };
 }
 
-/// Supplies the wire method declarations to a callback macro. Each starts
-/// with the server's dispatch lane: the service or per-connection state that
-/// handles it.
+/// The operations registry: every wire method, supplied to a callback macro
+/// that generates one surface from it. A row reads
+///
+/// ```text
+/// <lane> <Params> => "<wire name>", <Response>, <scope>, <plain|revisioned>, <Small|Bulk>;
+/// ```
+///
+/// The lane names the owner that handles the call: `service` for the shared
+/// server, `session` and `checkout` for state owned by the caller's
+/// connection. `revisioned` results carry the workspace revision their write
+/// published.
 #[macro_export]
-macro_rules! with_methods {
+macro_rules! operations {
     ($callback:ident) => {
         $callback! {
-            server $crate::ListEnvironments => "environments.list", EnvironmentList, OP;
-            server $crate::ReadBlob => "blob.read", BlobContent, OP;
-            server $crate::ReadFileBytes => "file.read", FileBytes, OP;
-            server $crate::ReadEntry => "entry.read", EntryContent, OP_PEER;
-            server $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER;
-            server $crate::PutBlob => "blob.put", BlobInfo, OP_PEER;
-            delegations $crate::CancelChild => "thread.cancel_child", ChildThread, OP;
-            delegations $crate::DelegateThread => "thread.delegate", ChildThread, OP;
-            delegations $crate::ListChildren => "threads.children", ChildThreads, OP;
-            delegations $crate::ReadChild => "thread.child", ChildThread, OP;
-            delegations $crate::ReadChildQuestion => "thread.child_question", ChildQuestion, OP;
-            delegations $crate::AnswerChild => "thread.answer_child", AnsweredRequest, OP;
-            workspace $crate::WaitThread => "thread.wait", WaitResult, OP_PEER;
-            workspace $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER;
-            workspace $crate::ListRequests => "requests.list", RequestPage, OP_PEER;
-            workspace $crate::ListThreads => "threads.list", ThreadList, OP_PEER;
-            workspace $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned;
-            workspace $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
-            workspace $crate::ConfigureThread => "thread.configure", Empty, OP;
-            workspace $crate::StopThread => "thread.stop", Stopped, OP_PEER;
-            workspace $crate::CancelWork => "thread.cancel_work", Empty, OP;
-            workspace $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER;
-            workspace $crate::RetrySetup => "thread.retry_setup", Empty, OP;
-            workspace $crate::DeleteThread => "thread.delete", ThreadDeleted, OP;
-            workspace $crate::ListProjects => "projects.list", ProjectList, OP_PEER;
-            workspace $crate::ReadDraft => "draft.read", Option<DraftBody>, OP;
-            workspace $crate::SaveDraft => "draft.save", DraftWritten, OP, revisioned;
-            workspace $crate::DeleteDraft => "draft.delete", DraftWritten, OP, revisioned;
-            workspace $crate::CreateProject => "project.create", ProjectResult, OP_PEER;
-            workspace $crate::RenameProject => "project.rename", Empty, OP_PEER, revisioned;
-            workspace $crate::BrowseFolders => "folders.browse", FolderEntries, OP;
-            checkout $crate::WatchGit => "git.watch", GitSnapshot, OP;
-            checkout $crate::UnwatchGit => "git.unwatch", Empty, OP;
-            workspace $crate::ReadGitStatus => "git.status", GitStatus, OP;
-            workspace $crate::ReadGitDiff => "git.diff", GitDiff, OP;
-            workspace $crate::RemoveProject => "project.remove", Empty, OP_PEER;
-            workspace $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER;
-            workspace $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER;
-            workspace $crate::SearchFiles => "files.search", FileList, OP;
-            workspace $crate::ReadFile => "files.read", FileContent, OP;
-            workspace $crate::LaunchThread => "thread.launch", Launched, OP_PEER;
-            workspace $crate::ForkThread => "thread.fork", Launched, OP_PEER;
-            workspace $crate::SendInput => "thread.send", Sent, OP_PEER;
-            session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP;
-            session $crate::WatchWorkspace => "workspace.watch", DirectoryPage, OP;
-            session $crate::Unwatch => "thread.unwatch", Empty, OP;
-            workspace $crate::SearchThreads => "threads.search", SearchHits, OP_PEER;
-            workspace $crate::ListEntries => "thread.entries", EntryPage, OP_PEER;
-            workspace $crate::AnswerRequest => "thread.answer", AnsweredRequest, OP_PEER;
-            workspace $crate::ListBranches => "project.branches", BranchList, OP_PEER;
-            workspace $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER;
-            workspace $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER;
-            workspace $crate::MoveThread => "thread.move", Moved, OP_PEER;
+            service $crate::ListEnvironments => "environments.list", EnvironmentList, OP, plain, Small;
+            service $crate::ReadBlob => "blob.read", BlobContent, OP, plain, Bulk;
+            service $crate::ReadFileBytes => "file.read", FileBytes, OP, plain, Bulk;
+            service $crate::ReadEntry => "entry.read", EntryContent, OP_PEER, plain, Bulk;
+            service $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER, plain, Bulk;
+            service $crate::PutBlob => "blob.put", BlobInfo, OP_PEER, plain, Bulk;
+            service $crate::CancelChild => "thread.cancel_child", ChildThread, OP, plain, Small;
+            service $crate::DelegateThread => "thread.delegate", ChildThread, OP, plain, Small;
+            service $crate::ListChildren => "threads.children", ChildThreads, OP, plain, Small;
+            service $crate::ReadChild => "thread.child", ChildThread, OP, plain, Small;
+            service $crate::ReadChildQuestion => "thread.child_question", ChildQuestion, OP, plain, Bulk;
+            service $crate::AnswerChild => "thread.answer_child", AnsweredRequest, OP, plain, Small;
+            service $crate::WaitThread => "thread.wait", WaitResult, OP_PEER, plain, Small;
+            service $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER, plain, Small;
+            service $crate::ListRequests => "requests.list", RequestPage, OP_PEER, plain, Small;
+            service $crate::ListThreads => "threads.list", ThreadList, OP_PEER, plain, Small;
+            service $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned, Small;
+            service $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned, Small;
+            service $crate::ConfigureThread => "thread.configure", Empty, OP, plain, Small;
+            service $crate::StopThread => "thread.stop", Stopped, OP_PEER, plain, Small;
+            service $crate::CancelWork => "thread.cancel_work", Empty, OP, plain, Small;
+            service $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER, plain, Small;
+            service $crate::RetrySetup => "thread.retry_setup", Empty, OP, plain, Small;
+            service $crate::DeleteThread => "thread.delete", ThreadDeleted, OP, plain, Small;
+            service $crate::ListProjects => "projects.list", ProjectList, OP_PEER, plain, Small;
+            service $crate::ReadDraft => "draft.read", Option<DraftBody>, OP, plain, Small;
+            service $crate::SaveDraft => "draft.save", DraftWritten, OP, revisioned, Small;
+            service $crate::DeleteDraft => "draft.delete", DraftWritten, OP, revisioned, Small;
+            service $crate::CreateProject => "project.create", ProjectResult, OP_PEER, plain, Small;
+            service $crate::RenameProject => "project.rename", Empty, OP_PEER, revisioned, Small;
+            service $crate::BrowseFolders => "folders.browse", FolderEntries, OP, plain, Small;
+            checkout $crate::WatchGit => "git.watch", GitSnapshot, OP, plain, Small;
+            checkout $crate::UnwatchGit => "git.unwatch", Empty, OP, plain, Small;
+            service $crate::ReadGitStatus => "git.status", GitStatus, OP, plain, Small;
+            service $crate::ReadGitDiff => "git.diff", GitDiff, OP, plain, Small;
+            service $crate::RemoveProject => "project.remove", Empty, OP_PEER, plain, Small;
+            service $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER, plain, Small;
+            service $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER, plain, Small;
+            service $crate::SearchFiles => "files.search", FileList, OP, plain, Small;
+            service $crate::ReadFile => "files.read", FileContent, OP, plain, Small;
+            service $crate::LaunchThread => "thread.launch", Launched, OP_PEER, plain, Small;
+            service $crate::ForkThread => "thread.fork", Launched, OP_PEER, plain, Small;
+            service $crate::SendInput => "thread.send", Sent, OP_PEER, plain, Small;
+            session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP, plain, Small;
+            session $crate::WatchWorkspace => "workspace.watch", DirectoryPage, OP, plain, Small;
+            session $crate::Unwatch => "thread.unwatch", Empty, OP, plain, Small;
+            service $crate::SearchThreads => "threads.search", SearchHits, OP_PEER, plain, Small;
+            service $crate::ListEntries => "thread.entries", EntryPage, OP_PEER, plain, Small;
+            service $crate::AnswerRequest => "thread.answer", AnsweredRequest, OP_PEER, plain, Small;
+            service $crate::ListBranches => "project.branches", BranchList, OP_PEER, plain, Small;
+            service $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER, plain, Small;
+            service $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER, plain, Small;
+            service $crate::MoveThread => "thread.move", Moved, OP_PEER, plain, Small;
         }
     };
 }
 
-with_methods!(methods);
+operations!(methods);
 
 /// The first request a client sends: the connection's handshake. `protocol`
 /// stays its first field in every version, so a server reads it before the

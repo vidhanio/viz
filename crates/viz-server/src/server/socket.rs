@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::ready,
     sync::Arc,
     time::Duration,
 };
@@ -15,16 +16,16 @@ use tokio::{
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, DirectoryPage, Empty, Encoded, Method as _, Notification, PutBlob, ReadBlob, ReadEntry,
-    ReadFileBytes, ReadRequestBody, Snapshot, ThreadChange, ThreadSnapshot, Unwatch, UnwatchGit,
-    Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange, limits,
+    Delta, DirectoryPage, Empty, Encoded, Notification, Payload, Snapshot, ThreadChange,
+    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace,
+    WorkspaceChange, limits,
     rpc::{RequestFrame, ServerFrame},
 };
 
 use super::{Server, SessionError};
 use crate::{
     error::Error,
-    rpc::{CallCtx, Route, route, unknown},
+    rpc::{CallCtx, HandleOnConnection, Route, route, unknown},
     wire::{ThreadId, encode_reply, rpc_error},
     workspace::{
         Change, WatchLease,
@@ -218,11 +219,11 @@ impl SessionState {
                 wire.send_response(id, result)?;
                 self.start_git_watch(server, wire);
             }
-            Some(Route::Service(_)) if self.jobs.len() >= MAX_SERVICE_REQUESTS => {
+            Some(Route::Service(..)) if self.jobs.len() >= MAX_SERVICE_REQUESTS => {
                 wire.send_response(id, Err(Error::unavailable("too many requests in flight")))?;
             }
-            Some(Route::Service(call)) => {
-                let accepted = PendingCall::accept(server, wire, request, call)?;
+            Some(Route::Service(call, payload)) => {
+                let accepted = PendingCall::accept(server, wire, request, call, payload)?;
                 if let Some(pending) = accepted {
                     let server = Arc::clone(server);
                     let ctx = ctx.clone();
@@ -249,19 +250,6 @@ impl SessionState {
             .spawn(watch_checkout(Arc::clone(server), wire.clone(), job));
         self.checkout.watches.insert(thread, handle);
     }
-}
-
-/// Methods whose whole request or response can hold a large payload.
-fn is_bulk(method: &str) -> bool {
-    matches!(
-        method,
-        ReadBlob::NAME
-            | ReadEntry::NAME
-            | ReadFileBytes::NAME
-            | viz_protocol::ReadChildQuestion::NAME
-            | ReadRequestBody::NAME
-            | PutBlob::NAME
-    )
 }
 
 async fn session(
@@ -446,20 +434,21 @@ impl PendingCall {
         wire: &Wire,
         request: RequestFrame,
         call: crate::rpc::ServiceCall<Server>,
+        payload: Payload,
     ) -> Result<Option<Self>> {
         let id = request.id;
-        let bulk = if is_bulk(&request.method) {
-            if let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() {
+        let bulk = match payload {
+            Payload::Small => None,
+            Payload::Bulk => {
+                let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() else {
+                    wire.send_response(
+                        id,
+                        Err(Error::unavailable("too many bulk transfers in flight")),
+                    )?;
+                    return Ok(None);
+                };
                 Some(permit)
-            } else {
-                wire.send_response(
-                    id,
-                    Err(Error::unavailable("too many bulk transfers in flight")),
-                )?;
-                return Ok(None);
             }
-        } else {
-            None
         };
         // An accepted call owns a reply slot even when the peer stops
         // reading.
@@ -559,8 +548,10 @@ impl Subscriptions {
         }
         Ok(())
     }
+}
 
-    pub(crate) async fn watch(
+impl HandleOnConnection<Watch> for Subscriptions {
+    async fn handle(
         &mut self,
         _: &CallCtx,
         Watch { thread, stream }: Watch,
@@ -584,14 +575,22 @@ impl Subscriptions {
         );
         Ok(snapshot)
     }
+}
 
-    pub(crate) fn unwatch(&mut self, _: &CallCtx, Unwatch { thread }: Unwatch) -> Empty {
+impl HandleOnConnection<Unwatch> for Subscriptions {
+    fn handle(
+        &mut self,
+        _: &CallCtx,
+        Unwatch { thread }: Unwatch,
+    ) -> impl Future<Output = Result<Empty, Error>> {
         self.watches.remove(&thread);
         self.events.remove(&Some(thread));
-        Empty {}
+        ready(Ok(Empty {}))
     }
+}
 
-    pub(crate) async fn watch_workspace(
+impl HandleOnConnection<WatchWorkspace> for Subscriptions {
+    async fn handle(
         &mut self,
         _: &CallCtx,
         WatchWorkspace { stream, next }: WatchWorkspace,
@@ -661,8 +660,10 @@ impl CheckoutWatches {
             pending: None,
         }
     }
+}
 
-    pub(crate) async fn watch_git(
+impl HandleOnConnection<WatchGit> for CheckoutWatches {
+    async fn handle(
         &mut self,
         _: &CallCtx,
         WatchGit { thread, stream }: WatchGit,
@@ -690,12 +691,18 @@ impl CheckoutWatches {
         });
         Ok(snapshot)
     }
+}
 
-    pub(crate) fn unwatch_git(&mut self, _: &CallCtx, UnwatchGit { thread }: UnwatchGit) -> Empty {
+impl HandleOnConnection<UnwatchGit> for CheckoutWatches {
+    fn handle(
+        &mut self,
+        _: &CallCtx,
+        UnwatchGit { thread }: UnwatchGit,
+    ) -> impl Future<Output = Result<Empty, Error>> {
         if let Some(handle) = self.watches.remove(&thread) {
             handle.abort();
         }
-        Empty {}
+        ready(Ok(Empty {}))
     }
 }
 

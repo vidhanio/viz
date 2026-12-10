@@ -60,16 +60,16 @@ fn assert_snake_case_keys(value: &Value, skip_map_keys: &[&str]) {
     }
 }
 
-/// Collects every wire method name from [`viz_protocol::with_methods`].
+/// Collects every wire method name from [`viz_protocol::operations`].
 macro_rules! method_names {
-    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:expr $(, $revision:ident)?;)*) => {
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*) => {
         [$($name),*]
     };
 }
 
 #[test]
 fn rpc_method_names_are_snake_case() {
-    for name in viz_protocol::with_methods!(method_names) {
+    for name in viz_protocol::operations!(method_names) {
         assert!(
             name.split('.').all(|segment| {
                 !segment.is_empty()
