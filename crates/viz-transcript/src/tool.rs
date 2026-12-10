@@ -101,7 +101,7 @@ fn output_and_json(record: &ToolCall, hydrated: bool) -> (String, bool) {
     (output, is_json)
 }
 
-fn tool_status(status: ToolCallStatus, exit_code: Option<i32>) -> ToolBadge {
+pub fn tool_status(status: ToolCallStatus, exit_code: Option<i32>) -> ToolBadge {
     match status {
         ToolCallStatus::Pending => ToolBadge::Pending,
         ToolCallStatus::InProgress => ToolBadge::Running,

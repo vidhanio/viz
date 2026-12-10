@@ -1,0 +1,158 @@
+use proptest::prelude::*;
+use viz_protocol::{Compaction, Plan, RunEnd, Segment, ThreadId, ToolCallStatus, TranscriptEntry};
+
+use super::*;
+
+fn transcript(body: Body) -> EntryData {
+    EntryData::Transcript(TranscriptEntry {
+        key: String::new(),
+        order: 0,
+        body,
+    })
+}
+
+fn tool(title: &str, output: String) -> Box<ToolCall> {
+    let mut record = ToolCall::new("call".into());
+    record.title = title.into();
+    record.display_output = Some(output);
+    Box::new(record)
+}
+
+fn budget() -> impl Strategy<Value = usize> {
+    prop_oneof![4 => 0_usize..500, 4 => 500_usize..10_000, 1 => any::<usize>()]
+}
+
+proptest! {
+    #[test]
+    fn partitions_history(
+        rows in proptest::collection::vec((0..12_u8, "[é🦀a ]{0,30}", 0..2400_usize), 0..50),
+        budget in budget(),
+        reason in "[é🦀a ]{0,60}",
+    ) {
+        let mut entries = Vec::new();
+        let mut eligible = Vec::new();
+        let mut expected_floor = None;
+        let mut last_tool = None;
+        for (index, (kind, text, size)) in rows.into_iter().enumerate() {
+            let id = EntryId::from_u128(index as u128);
+            let visible = !text.trim().is_empty();
+            let segment = || Segment {
+                text: text.clone(),
+                message: String::new(),
+                started_at: None,
+                ended_at: None,
+            };
+            let (data, role) = match kind {
+                0 => (EntryData::Prompt { prompt: viz_protocol::Prompt::new(text) }, Some("user")),
+                1 => (transcript(Body::Text(segment())), Some("assistant")),
+                2 => {
+                    last_tool = Some(id);
+                    (transcript(Body::Tool(tool("initial", "🦀".repeat(size)))), Some("tool"))
+                }
+                3 => (
+                    EntryData::ToolUpdate {
+                        entry: last_tool.unwrap_or(id),
+                        record: tool("updated", "é".repeat(size)),
+                    },
+                    None,
+                ),
+                4 | 5 => {
+                    let status = if kind == 4 {
+                        expected_floor = Some(id);
+                        eligible.clear();
+                        CompactionStatus::Completed
+                    } else {
+                        CompactionStatus::InProgress
+                    };
+                    (transcript(Body::Compaction(Compaction {
+                        id: String::new(),
+                        status,
+                        summary: text.repeat(size),
+                        error: None,
+                        tokens_before: None,
+                        tokens_after: None,
+                        started_at: 0,
+                        ended_at: 0,
+                    })), None)
+                }
+                6 => (EntryData::Run(RunEnd {
+                    stop_reason: None,
+                    error: Some(text),
+                    failure: None,
+                    answer: None,
+                    usage: None,
+                }), Some("run error")),
+                7 => (transcript(Body::Thought(segment())), None),
+                8 => (transcript(Body::Plan(Plan {
+                    id: None,
+                    at: None,
+                    content: PlanContent::Markdown { text, path: None },
+                })), Some("plan")),
+                9 => (EntryData::TaskResult {
+                    thread: ThreadId::from_u128(0),
+                    text,
+                    outcome: None,
+                }, Some("task result")),
+                10 => (EntryData::Continued, None),
+                _ => (EntryData::Resumed, None),
+            };
+            if let Some(role) = role.filter(|role| *role == "tool" || visible) {
+                eligible.push((id, role));
+            }
+            entries.push(Entry { id, data, rev: 0, full: None });
+        }
+
+        let full = Seed::render(&reason, &entries, usize::MAX);
+        if full.included.len() == eligible.len() {
+            prop_assert_eq!(Seed::render(&reason, &entries, full.text.len()), full);
+        }
+
+        let seed = Seed::render(&reason, &entries, budget);
+        prop_assert!(seed.text.len() <= budget.min(Seed::MAX_BYTES));
+        prop_assert_eq!(seed.floor, expected_floor);
+        prop_assert!(seed.included.len() <= eligible.len());
+        let (excluded, included) = eligible.split_at(eligible.len() - seed.included.len());
+        prop_assert_eq!(&seed.included, &included.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        let omitted = excluded.first().zip(excluded.last()).map(|(first, last)| EntryRange { oldest: first.0, newest: last.0 });
+        prop_assert_eq!(seed.omitted, omitted);
+
+        let mut remaining = seed.text.as_str();
+        for (id, role) in included {
+            let provenance = format!("[{role} entry={id}]\n");
+            let next = remaining.split_once(&provenance);
+            prop_assert!(next.is_some(), "missing or out-of-order provenance {provenance}");
+            remaining = next.unwrap_or_default().1;
+        }
+    }
+
+    #[test]
+    fn uses_latest_tool_at_original_position(length in 700..2400_usize) {
+        let original = EntryId::from_u128(1);
+        let mut latest = tool("final title", format!("discarded prefix{}end", "🦀".repeat(length)));
+        latest.status = ToolCallStatus::Completed;
+        latest.locations.push(viz_protocol::FileTarget {
+            path: "src/touched.rs".into(),
+            location: viz_protocol::Location { line: None, end_line: None },
+        });
+        let data = [
+            transcript(Body::Tool(tool("original title", String::new()))),
+            EntryData::Prompt { prompt: viz_protocol::Prompt::new("after the tool") },
+            EntryData::ToolUpdate { entry: original, record: tool("intermediate title", String::new()) },
+            EntryData::ToolUpdate { entry: original, record: latest },
+        ];
+        let entries: Vec<_> = data.into_iter().enumerate().map(|(index, data)| Entry {
+            id: EntryId::from_u128(index as u128 + 1), data, rev: 0, full: None,
+        }).collect();
+
+        let seed = Seed::render("New harness", &entries, usize::MAX);
+        prop_assert_eq!(seed.included, [original, entries[1].id]);
+        prop_assert!(!seed.text.contains("original title"));
+        prop_assert!(!seed.text.contains("intermediate title"));
+        prop_assert!(!seed.text.contains("discarded prefix"));
+        let expected = format!(
+            "final title (Done)\nsrc/touched.rs\n{}end\n\n[user entry={}]",
+            "🦀".repeat(511), entries[1].id,
+        );
+        prop_assert!(seed.text.contains(&expected));
+    }
+}

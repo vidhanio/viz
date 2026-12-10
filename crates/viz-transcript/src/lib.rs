@@ -4,6 +4,7 @@
 
 mod fold;
 pub mod present;
+mod seed;
 mod tool;
 
 use std::{
@@ -11,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub use seed::{EntryRange, Seed};
 use viz_protocol::{
     Compaction, Entry, EntryId, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch, Segment,
     SessionMessageRecord, StopReason, ThreadId, ToolCall, ToolPayload,
