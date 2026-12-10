@@ -9,15 +9,17 @@ use viz_protocol::{StopReason, ThreadId};
 
 use super::{
     Workspace,
+    db::Tx,
+    harnesses::Catalogs,
     runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
     sessions::{Bound, SessionSlot, persist_snapshot},
     supervisor::{ThreadInbox, Turn},
     threads,
     threads::{Handoff, StoredThread},
-    transcript::{PreparedEntry, Publisher},
+    transcript::{PreparedEntry, Publication, Publisher},
 };
 use crate::{
-    acp::{Finished, Follow, Outcome, Output, Prompt, Retry, Session, SessionSnapshot},
+    acp::{Finished, Follow, Outcome, OutputBatch, Prompt, Retry, Session, SessionSnapshot},
     error::Error,
     wire::{NewEntry, RunId, RunStatus},
     workspace::threads::Reason,
@@ -59,7 +61,11 @@ impl Workspace {
         if queued {
             turn.steer.cancel();
         }
-        let id = session.id();
+        let binding = RunBinding {
+            thread,
+            run,
+            session: session.id(),
+        };
         let (finished, unresolved) = mailbox
             .drive(
                 self,
@@ -71,9 +77,7 @@ impl Workspace {
                         cancel: turn.cancel.clone(),
                         steer: turn.steer.clone(),
                     },
-                    |entries, live, snapshot| {
-                        self.publish(thread, run, id, entries, live, snapshot)
-                    },
+                    |batch, live| self.publish(binding, vec![batch], live),
                 )),
             )
             .await;
@@ -93,10 +97,6 @@ impl Workspace {
     /// the transaction, the final entries and end entry are staged; nothing
     /// they contain is durable until it commits. A prompt failure is settled
     /// here too; only staging or transaction errors are left to `abandon`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "turn finish orders usage, entry, settlement, and wakeups"
-    )]
     pub(super) async fn finish(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -114,22 +114,20 @@ impl Workspace {
             ),
             Err(error) => (Err(run_error(&error)), None),
         };
+        let (session, batches) = output.map_or_else(
+            || (String::new(), Vec::new()),
+            |output| (output.session, output.batches),
+        );
+        let binding = RunBinding {
+            thread,
+            run,
+            session: &session,
+        };
         if self.closing.is_cancelled() {
             // Shutdown cut the turn short. It stays running, exactly as after
             // a crash, so startup recovery is the one place that settles it
             // and queues its continuation. Its last output is kept.
-            if let Some(output) = output {
-                self.publish(
-                    thread,
-                    run,
-                    &output.session,
-                    output.entries,
-                    None,
-                    output.snapshot,
-                )
-                .await?;
-            }
-            return Ok(());
+            return self.publish(binding, batches, None).await;
         }
         let settlement = runs::decide_settle(
             Signals {
@@ -139,44 +137,23 @@ impl Workspace {
         );
         let natural_end =
             PreparedEntry::stage(&self.blobs, &NewEntry::Run(settlement.end.clone())).await?;
-        let (session, mut entries, snapshot) = match output {
-            Some(output) => (output.session, output.entries, output.snapshot),
-            None => (String::new(), Vec::new(), None),
-        };
-        self.blobs.extract_media(&mut entries, None).await?;
-        let mut publisher = Publisher::default();
-        for entry in entries {
-            publisher.push(self, thread, &session, entry).await?;
-        }
-        let publications = publisher.finish();
+        let staged = self.stage(binding, batches, None).await?;
         let unresolved = turn.unresolved.clone();
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                // Settled already, by recovery: only the turn's bookkeeping is
-                // left. A stop does not settle, so a running run here is still
-                // the attempt this turn owns.
-                let current = runs::status(tx, thread, run).await? == Some(RunStatus::Running);
+                let current = match staged {
+                    Some(staged) => staged.commit(tx, &ws.catalog).await?,
+                    // Settled already, by recovery: only the turn's
+                    // bookkeeping is left.
+                    None => false,
+                };
                 if current {
                     for id in unresolved {
                         super::requests::withdraw_gone(tx, thread, id, false).await?;
                     }
                     let watched = tx.is_watched(thread);
-                    runs::settle_turn(
-                        tx,
-                        thread,
-                        run,
-                        runs::SettlementBatch {
-                            session: &session,
-                            publications: &publications,
-                            snapshot,
-                            catalog: &ws.catalog,
-                            natural: settlement,
-                            natural_end: &natural_end,
-                            watched,
-                        },
-                    )
-                    .await?;
+                    runs::settle_run(tx, thread, run, settlement, &natural_end, watched).await?;
                 }
                 tx.set_live(thread, None)?;
                 Ok(())
@@ -263,7 +240,11 @@ impl Workspace {
             })
             .await?;
         let id = session.id().to_owned();
-        let id = id.as_str();
+        let binding = RunBinding {
+            thread,
+            run: claim.id,
+            session: &id,
+        };
         let finished = session
             .prompt(
                 Prompt {
@@ -280,12 +261,10 @@ impl Workspace {
                         attachments: files,
                     }),
                 },
-                |entries, live, snapshot| {
-                    self.publish(thread, claim.id, id, entries, live, snapshot)
-                },
+                |batch, live| self.publish(binding, vec![batch], live),
             )
             .await?;
-        let restorable = session.is_restorable().then_some(id);
+        let restorable = session.is_restorable().then_some(id.as_str());
         let handoff_consumed = saved.handoff.is_some()
             && finished
                 .outcome
@@ -299,47 +278,113 @@ impl Workspace {
         Ok(finished)
     }
 
-    /// Commits a turn's new transcript entries and session state, and shows
-    /// its live tail to watchers. Output from a run the worker has moved past
-    /// is dropped.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the turn publication carries its independent protocol fields"
-    )]
-    async fn publish(
+    /// Commits a turn's output batches and shows its live tail to watchers.
+    /// A batch already committed is a repeat whose acknowledgement was lost;
+    /// output from a run that has settled is dropped.
+    pub(super) async fn publish(
         self: &Arc<Self>,
-        thread: ThreadId,
-        run: RunId,
-        session: &str,
-        mut entries: Vec<Output>,
+        binding: RunBinding<'_>,
+        batches: Vec<OutputBatch>,
         mut live: Option<viz_acp::LiveTurn>,
-        snapshot: Option<SessionSnapshot>,
     ) -> Result<(), Error> {
-        self.blobs
-            .extract_media(&mut entries, live.as_mut())
-            .await?;
+        let Some(staged) = self.stage(binding, batches, live.as_mut()).await? else {
+            return Ok(());
+        };
+        let ws = Arc::clone(self);
+        self.db
+            .write(async move |tx| {
+                let thread = staged.thread;
+                if staged.commit(tx, &ws.catalog).await? {
+                    tx.set_live(thread, live)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Stages the batches of the run's output that are not committed yet, or
+    /// `None` once the run has settled.
+    async fn stage(
+        &self,
+        binding: RunBinding<'_>,
+        batches: Vec<OutputBatch>,
+        live: Option<&mut viz_acp::LiveTurn>,
+    ) -> Result<Option<Unpublished>, Error> {
+        let RunBinding {
+            thread,
+            run,
+            session,
+        } = binding;
+        let Some(seen) = self
+            .db
+            .read(async move |db| runs::published(db, run).await)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut through = seen;
+        let mut entries = Vec::new();
+        let mut snapshot = None;
+        for batch in batches.into_iter().filter(|batch| batch.number > seen) {
+            through = batch.number;
+            entries.extend(batch.entries);
+            // Each snapshot is the whole session state, so the latest wins.
+            snapshot = batch.snapshot.or(snapshot);
+        }
+        self.blobs.extract_media(&mut entries, live).await?;
         let mut publisher = Publisher::default();
         for entry in entries {
             publisher.push(self, thread, session, entry).await?;
         }
-        let prepared = publisher.finish();
-        let session = session.to_owned();
-        let ws = Arc::clone(self);
-        self.db
-            .write(async move |tx| {
-                if runs::status(tx, thread, run).await? != Some(RunStatus::Running) {
-                    return Ok(());
-                }
-                if let Some(snapshot) = snapshot {
-                    persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?;
-                }
-                for entry in &prepared {
-                    entry.publish(tx, thread, &session).await?;
-                }
-                tx.set_live(thread, live)?;
-                Ok(())
-            })
-            .await
+        Ok(Some(Unpublished {
+            thread,
+            run,
+            session: session.to_owned(),
+            seen,
+            through,
+            publications: publisher.finish(),
+            snapshot,
+        }))
+    }
+}
+
+/// What a turn's output is fenced by: the run it belongs to while that run is
+/// still running, and the ACP session that produced it.
+#[derive(Clone, Copy)]
+pub(super) struct RunBinding<'a> {
+    pub(super) thread: ThreadId,
+    pub(super) run: RunId,
+    pub(super) session: &'a str,
+}
+
+/// A run's output batches after the ones already committed, staged for one
+/// write.
+struct Unpublished {
+    thread: ThreadId,
+    run: RunId,
+    session: String,
+    /// How many batches were committed when these were staged.
+    seen: u64,
+    /// The number of the last batch staged.
+    through: u64,
+    publications: Vec<Publication>,
+    snapshot: Option<SessionSnapshot>,
+}
+
+impl Unpublished {
+    /// Commits the staged output if the run still runs with the batches seen
+    /// committed, returning whether it does.
+    async fn commit(self, tx: &mut Tx<'_>, catalog: &Catalogs) -> Result<bool, Error> {
+        if !runs::advance_published(tx, self.run, self.seen, self.through).await? {
+            return Ok(false);
+        }
+        if let Some(snapshot) = self.snapshot {
+            persist_snapshot(tx, self.thread, snapshot, None, catalog).await?;
+        }
+        for publication in &self.publications {
+            publication.publish(tx, self.thread, &self.session).await?;
+        }
+        Ok(true)
     }
 }
 
@@ -425,7 +470,7 @@ mod tests {
             entry_store,
             ids::StoredId,
             runs::{Stop, TurnEnd},
-            threads, transcript,
+            threads,
         },
     };
 
@@ -522,11 +567,7 @@ mod tests {
                     stop_reason: StopReason::EndTurn,
                     usage: None,
                 }),
-                output: viz_acp::FinalOutput {
-                    session: "session".to_owned(),
-                    entries: vec![answer()],
-                    snapshot: None,
-                },
+                output: final_output(),
             };
             self.ws.finish(thread, &turn, Ok(finished)).await
         }
@@ -555,29 +596,17 @@ mod tests {
             &self,
             thread: ThreadId,
             run: RunId,
-            publications: Vec<transcript::Publication>,
+            publications: Vec<Publication>,
             natural: Settlement,
         ) -> Result<(), Error> {
-            let catalog = self.ws.catalog.clone();
             self.ws
                 .db
                 .write(async move |tx| {
                     let natural_end = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
-                    runs::settle_turn(
-                        tx,
-                        thread,
-                        run,
-                        runs::SettlementBatch {
-                            session: "session",
-                            publications: &publications,
-                            snapshot: None,
-                            catalog: &catalog,
-                            natural,
-                            natural_end: &natural_end,
-                            watched: false,
-                        },
-                    )
-                    .await
+                    for publication in &publications {
+                        publication.publish(tx, thread, "session").await?;
+                    }
+                    runs::settle_run(tx, thread, run, natural, &natural_end, false).await
                 })
                 .await
         }
@@ -622,8 +651,8 @@ mod tests {
         }
     }
 
-    fn answer() -> Output {
-        Output::Entry(Box::new(TranscriptEntry {
+    fn answer() -> crate::acp::Output {
+        crate::acp::Output::Entry(Box::new(TranscriptEntry {
             key: "answer".to_owned(),
             order: 0,
             body: Body::Text(Segment {
@@ -633,6 +662,18 @@ mod tests {
                 ended_at: Some(1),
             }),
         }))
+    }
+
+    /// A turn's output: its answer, in one unacknowledged batch.
+    fn final_output() -> viz_acp::FinalOutput {
+        viz_acp::FinalOutput {
+            session: "session".to_owned(),
+            batches: vec![OutputBatch {
+                number: 1,
+                entries: vec![answer()],
+                snapshot: None,
+            }],
+        }
     }
 
     fn finished() -> Settlement {
@@ -647,7 +688,7 @@ mod tests {
         )
     }
 
-    async fn stage(ws: &Arc<Workspace>, thread: ThreadId) -> Vec<transcript::Publication> {
+    async fn stage(ws: &Arc<Workspace>, thread: ThreadId) -> Vec<Publication> {
         let mut publisher = Publisher::default();
         publisher
             .push(ws, thread, "session", answer())
@@ -828,11 +869,7 @@ mod tests {
         let turn = Fixture::turn(run);
         let finished = Finished {
             outcome: Err(viz_acp::Error::FrameTooLarge),
-            output: viz_acp::FinalOutput {
-                session: "session".to_owned(),
-                entries: vec![answer()],
-                snapshot: None,
-            },
+            output: final_output(),
         };
         fixture
             .ws

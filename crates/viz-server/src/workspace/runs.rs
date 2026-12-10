@@ -12,15 +12,12 @@ use viz_protocol::{
 
 use super::{
     columns::UsageColumns,
-    harnesses::Catalogs,
     prompts, requests,
-    sessions::persist_snapshot,
     threads::{self, StoredThread},
     transcript,
-    transcript::{PreparedEntry, Publication},
+    transcript::PreparedEntry,
 };
 use crate::{
-    acp::SessionSnapshot,
     error::Error,
     wire::{EntryId, NewEntry, Run, RunKind},
     workspace::StoredId,
@@ -776,46 +773,41 @@ pub(super) async fn steer_requested(db: &mut SqliteConnection, run: RunId) -> Re
         != 0)
 }
 
-/// The final transcript batch that settles with a turn.
-pub(super) struct SettlementBatch<'a> {
-    pub(super) session: &'a str,
-    pub(super) publications: &'a [Publication],
-    pub(super) snapshot: Option<SessionSnapshot>,
-    /// What pending configuration in the snapshot projects against.
-    pub(super) catalog: &'a Catalogs,
-    /// The settlement implied by the harness response and the shell signals.
-    pub(super) natural: Settlement,
-    /// The end entry staged from `natural`.
-    pub(super) natural_end: &'a PreparedEntry,
-    pub(super) watched: bool,
+/// How many of `run`'s output batches are committed while it runs, or `None`
+/// once it has settled: a settled run's output is fenced off.
+pub(super) async fn published(db: &mut SqliteConnection, run: RunId) -> Result<Option<u64>, Error> {
+    let run_key = run.stored();
+    let published = sqlx::query_scalar!(
+        "SELECT published FROM runs WHERE id = ?1 AND status = 'running'",
+        run_key
+    )
+    .fetch_optional(db)
+    .await?;
+    published
+        .map(|count| u64::try_from(count).map_err(Error::corrupt))
+        .transpose()
 }
 
-/// Commits a turn's final transcript, session snapshot, and settlement in one
-/// writer transaction.
-///
-/// A response that lost to a stop is still published: its transcript entries
-/// are the evidence of what the harness said.
-pub(super) async fn settle_turn(
+/// Records `run`'s output batches through `through` as committed, if it still
+/// runs with `seen` of them committed. Returns whether it did.
+pub(super) async fn advance_published(
     db: &mut SqliteConnection,
-    thread: ThreadId,
     run: RunId,
-    batch: SettlementBatch<'_>,
-) -> Result<(), Error> {
-    if let Some(snapshot) = batch.snapshot {
-        persist_snapshot(db, thread, snapshot, None, batch.catalog).await?;
-    }
-    for publication in batch.publications {
-        publication.publish(db, thread, batch.session).await?;
-    }
-    settle_run(
-        db,
-        thread,
-        run,
-        batch.natural,
-        batch.natural_end,
-        batch.watched,
+    seen: u64,
+    through: u64,
+) -> Result<bool, Error> {
+    let run_key = run.stored();
+    let seen = i64::try_from(seen).map_err(Error::corrupt)?;
+    let through = i64::try_from(through).map_err(Error::corrupt)?;
+    let advanced = sqlx::query!(
+        "UPDATE runs SET published = ?3 WHERE id = ?1 AND status = 'running' AND published = ?2",
+        run_key,
+        seen,
+        through
     )
-    .await
+    .execute(db)
+    .await?;
+    Ok(advanced.rows_affected() == 1)
 }
 
 /// The stop intent that committed before this transaction, as the settlement
@@ -845,7 +837,7 @@ async fn committed_stop(
     clippy::too_many_arguments,
     reason = "settlement chooses between stop intent and natural outcome"
 )]
-async fn settle_run(
+pub(super) async fn settle_run(
     db: &mut SqliteConnection,
     thread: ThreadId,
     run: RunId,

@@ -21,7 +21,7 @@ const TEXT_RUN: usize = 4096;
 
 /// A committed transcript entry or a report for a call the caller already
 /// holds.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Output {
     Entry(Box<Entry>),
     ToolPatch(Box<ToolPatch>),

@@ -118,15 +118,113 @@ pub struct Finished {
     pub output: FinalOutput,
 }
 
-/// The final transcript batch and session snapshot of a turn.
+/// The output of a turn its caller has not acknowledged committing.
 #[derive(Debug)]
 pub struct FinalOutput {
     /// The ACP session the entries belong to.
     pub session: String,
-    /// Final entries, in commit order, with no live tail.
+    /// The batches the caller did not acknowledge, in order, ending with the
+    /// turn's final one, which has no live tail.
+    pub batches: Vec<OutputBatch>,
+}
+
+/// One batch of a turn's output.
+///
+/// A turn numbers its batches from 1 in the order it produces them and keeps
+/// each until the caller acknowledges committing it. A batch that comes again
+/// is one whose acknowledgement was lost: a caller that records the highest
+/// number it committed recognizes it.
+#[derive(Debug, Clone)]
+pub struct OutputBatch {
+    pub number: u64,
+    /// Entries in commit order.
     pub entries: Vec<Output>,
-    /// Session state to persist with the entries.
+    /// Session state to persist with the entries, when it changed.
     pub snapshot: Option<SessionSnapshot>,
+}
+
+/// Where a turn sends its output: commits a copy of each batch, with the live
+/// tail that follows it, and resolves once the commit is durable. Calls are
+/// serial, in batch order.
+pub trait Publish: Send {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    fn publish(
+        &mut self,
+        batch: OutputBatch,
+        live: Option<LiveTurn>,
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
+}
+
+impl<F, Fut, E> Publish for F
+where
+    F: FnMut(OutputBatch, Option<LiveTurn>) -> Fut + Send,
+    Fut: Future<Output = std::result::Result<(), E>> + Send,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    type Error = E;
+
+    fn publish(
+        &mut self,
+        batch: OutputBatch,
+        live: Option<LiveTurn>,
+    ) -> impl Future<Output = std::result::Result<(), E>> + Send {
+        self(batch, live)
+    }
+}
+
+/// A turn's output on its way to the caller: the batches it has not
+/// acknowledged committing.
+struct Outbox<'a, P> {
+    publish: &'a mut P,
+    /// How many batches the turn has produced.
+    produced: u64,
+    unacknowledged: VecDeque<OutputBatch>,
+}
+
+impl<'a, P: Publish> Outbox<'a, P> {
+    const fn new(publish: &'a mut P) -> Self {
+        Self {
+            publish,
+            produced: 0,
+            unacknowledged: VecDeque::new(),
+        }
+    }
+
+    /// Numbers `entries` and `snapshot` as the turn's next batch.
+    fn seal(&mut self, entries: Vec<Output>, snapshot: Option<SessionSnapshot>) {
+        self.produced += 1;
+        self.unacknowledged.push_back(OutputBatch {
+            number: self.produced,
+            entries,
+            snapshot,
+        });
+    }
+
+    /// Publishes the unacknowledged batches in order, `live` with the last,
+    /// keeping each until its commit is acknowledged.
+    async fn flush(&mut self, mut live: Option<LiveTurn>) -> Result<()> {
+        while let Some(batch) = self.unacknowledged.front() {
+            let live = if self.unacknowledged.len() == 1 {
+                live.take()
+            } else {
+                None
+            };
+            self.publish
+                .publish(batch.clone(), live)
+                .await
+                .map_err(|error| Error::Publish(Box::new(error)))?;
+            self.unacknowledged.pop_front();
+        }
+        Ok(())
+    }
+
+    fn into_output(self, session: &str) -> FinalOutput {
+        FinalOutput {
+            session: session.to_owned(),
+            batches: self.unacknowledged.into(),
+        }
+    }
 }
 /// An idle turn's input: output the harness sends with no prompt running.
 #[derive(Debug)]
@@ -146,8 +244,6 @@ struct Ran {
     /// `session/cancel` was sent.
     cancelling: bool,
     saw_update: bool,
-    entries: Vec<Output>,
-    snapshot: Option<SessionSnapshot>,
 }
 
 enum Ended {
@@ -510,25 +606,23 @@ impl Session {
         }
     }
 
-    /// Runs one prompt turn. `updates` receives the entries committed during
-    /// the turn, in order, with the live tail that follows them and a snapshot
-    /// when session state changed since its previous call; calls are serial,
-    /// batched about every 75 ms. The final entries are returned in
-    /// [`Finished::output`] instead, so the caller can commit them with the
-    /// settlement. A v2 prompt carries the turn's identity as its idempotency
-    /// key.
+    /// Runs one prompt turn. `publish` receives its output in numbered
+    /// batches, about every 75 ms, with the live tail that follows each and a
+    /// snapshot when session state changed. The final batch, and any whose
+    /// commit failed, are returned in [`Finished::output`] instead, so the
+    /// caller can commit them with the settlement. A failed commit ends the
+    /// turn. A v2 prompt carries the turn's identity as its idempotency key.
     ///
     /// # Errors
     ///
     /// When the turn could not begin. A turn that began returns failures in
-    /// [`Finished::outcome`] with its final entries, so they can be settled;
-    /// the session is then no longer alive.
-    pub async fn prompt<F, Fut, E>(&mut self, input: Prompt<'_>, mut updates: F) -> Result<Finished>
-    where
-        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    /// [`Finished::outcome`] with its final output, so it can be settled; the
+    /// session is then no longer alive.
+    pub async fn prompt<P: Publish>(
+        &mut self,
+        input: Prompt<'_>,
+        mut publish: P,
+    ) -> Result<Finished> {
         if !self.is_alive() {
             return Err(Error::Closed(
                 "the session cannot take another turn".to_owned(),
@@ -558,72 +652,49 @@ impl Session {
             key: input.turn.clone(),
             blocks,
         };
-        let carried = match retry {
-            Some(retry) => match self.retry(&input, retry, &mut updates).await {
-                Turned::Finished(finished, settled) => {
-                    self.broken = !settled || self.agent.is_closed();
-                    return Ok(*finished);
-                }
-                Turned::Continue(entries) => entries,
+        // The output a delivered retry published belongs to the turn, so
+        // both prompts share its batches.
+        let mut outbox = Outbox::new(&mut publish);
+        let retried = match retry {
+            Some(retry) => self.retry(&input, retry, &mut outbox).await,
+            None => Turned::Continue,
+        };
+        let (outcome, settled) = match retried {
+            Turned::Finished(outcome, settled) => (outcome, settled),
+            Turned::Continue => match self.prompt_turn(&input, own, None, &mut outbox).await {
+                Turned::Finished(outcome, settled) => (outcome, settled),
+                Turned::Continue => (
+                    Err(Error::Closed(
+                        "the harness answered a new prompt with an old message".to_owned(),
+                    )),
+                    false,
+                ),
             },
-            None => Vec::new(),
         };
-        let (mut finished, settled) = match self.prompt_turn(&input, own, None, &mut updates).await
-        {
-            Turned::Finished(finished, settled) => (*finished, settled),
-            Turned::Continue(entries) => (self.misanswered(entries), false),
-        };
-        finished.output.entries.splice(0..0, carried);
         self.broken = !settled || self.agent.is_closed();
-        Ok(finished)
+        Ok(Finished {
+            outcome,
+            output: outbox.into_output(&self.id),
+        })
     }
 
     /// Retries an interrupted prompt under its own key, after learning from
     /// a replay which messages the harness already holds.
-    async fn retry<F, Fut, E>(
+    async fn retry<P: Publish>(
         &mut self,
         input: &Prompt<'_>,
         retry: Attempt,
-        updates: &mut F,
-    ) -> Turned
-    where
-        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
-        E: std::error::Error + Send + Sync + 'static,
-    {
+        outbox: &mut Outbox<'_, P>,
+    ) -> Turned {
         match self.replayed().await {
-            Ok(replayed) => {
-                self.prompt_turn(input, retry, Some(replayed), updates)
-                    .await
-            }
+            Ok(replayed) => self.prompt_turn(input, retry, Some(replayed), outbox).await,
             Err(error) => {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     "replaying the session failed; continuing without retrying its prompt"
                 );
-                Turned::Continue(Vec::new())
+                Turned::Continue
             }
-        }
-    }
-
-    /// The end of a turn whose new prompt the harness answered as one it
-    /// already held.
-    fn misanswered(&self, entries: Vec<Output>) -> Finished {
-        self.failed(
-            Error::Closed("the harness answered a new prompt with an old message".to_owned()),
-            entries,
-        )
-    }
-
-    /// The end of a turn that failed with `entries` published.
-    fn failed(&self, error: Error, entries: Vec<Output>) -> Finished {
-        Finished {
-            outcome: Err(error),
-            output: FinalOutput {
-                session: self.id.clone(),
-                entries,
-                snapshot: None,
-            },
         }
     }
 
@@ -688,21 +759,22 @@ impl Session {
 
     /// Follows output the harness sends with no prompt running, as one turn:
     /// the same fold, batching, and terminal output as [`Self::prompt`],
-    /// ending once the harness goes quiet. The final entries are returned
-    /// for the caller to commit with the settlement. Works on a session whose
+    /// ending once the harness goes quiet. The final output is returned for
+    /// the caller to commit with the settlement. Works on a session whose
     /// transport has closed, to save what it buffered.
-    pub async fn follow<F, Fut, E>(&self, input: Follow, mut updates: F) -> Finished
-    where
-        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    pub async fn follow<P: Publish>(&self, input: Follow, mut publish: P) -> Finished {
+        let mut outbox = Outbox::new(&mut publish);
         let BeginTurn {
             updates: pending,
             usage,
         } = match self.begin(Begin::Follow).await {
             Ok(begun) => begun,
-            Err(error) => return self.failed(error, Vec::new()),
+            Err(error) => {
+                return Finished {
+                    outcome: Err(error),
+                    output: outbox.into_output(&self.id),
+                };
+            }
         };
         let end = match self.agent.protocol() {
             Protocol::V1 => Close::Quiet(Quiet::new(Instant::now())),
@@ -718,7 +790,7 @@ impl Session {
                 pending,
                 None::<Pin<&mut Ready<PromptEnd>>>,
                 (&input.cancel, &input.steer),
-                &mut updates,
+                &mut outbox,
             )
             .await;
         let stop_reason = match ran.ended {
@@ -746,11 +818,7 @@ impl Session {
         });
         Finished {
             outcome,
-            output: FinalOutput {
-                session: self.id.clone(),
-                entries: ran.entries,
-                snapshot: ran.snapshot,
-            },
+            output: outbox.into_output(&self.id),
         }
     }
 
@@ -783,19 +851,14 @@ impl Session {
 
     /// Runs one prompt of a turn. With `replayed`, a prompt the harness
     /// answers with one of those messages was delivered before and ends at
-    /// once as [`Turned::Delivered`].
-    async fn prompt_turn<F, Fut, E>(
+    /// once as [`Turned::Continue`].
+    async fn prompt_turn<P: Publish>(
         &mut self,
         input: &Prompt<'_>,
         attempt: Attempt,
         replayed: Option<HashSet<String>>,
-        updates: &mut F,
-    ) -> Turned
-    where
-        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
-        E: std::error::Error + Send + Sync + 'static,
-    {
+        outbox: &mut Outbox<'_, P>,
+    ) -> Turned {
         let mut guard = ActivePrompt {
             agent: &self.agent,
             id: &self.id,
@@ -806,7 +869,7 @@ impl Session {
             .await
         {
             Ok(started) => started,
-            Err(error) => return Turned::Finished(Box::new(self.failed(error, Vec::new())), false),
+            Err(error) => return Turned::Finished(Err(error), false),
         };
         let (turn, pending) = started.begin(Instant::now());
         let StartedPrompt {
@@ -819,8 +882,6 @@ impl Session {
             ended,
             cancelling,
             saw_update,
-            entries,
-            snapshot,
         } = self
             .run_turn(
                 turn,
@@ -829,7 +890,7 @@ impl Session {
                 pending,
                 Some(response.as_mut()),
                 (&input.cancel, &input.steer),
-                updates,
+                outbox,
             )
             .await;
         let (result, settled) = prompt_ending(ended);
@@ -837,50 +898,40 @@ impl Session {
         drop(guard);
         if matches!(result, PromptEnd::Delivered) {
             return match self.end_prompt().await {
-                Ok(_) => Turned::Continue(entries),
-                Err(error) => Turned::Finished(Box::new(self.failed(error, entries)), false),
+                Ok(_) => Turned::Continue,
+                Err(error) => Turned::Finished(Err(error), false),
             };
         }
         self.prompted |= saw_update || matches!(result, PromptEnd::Idle(_));
-        let (finished, settled) = self
+        let (outcome, settled) = self
             .finish_prompt(PromptFinish {
                 result,
                 settled,
                 cancelling,
-                entries,
-                snapshot,
                 transcript: &transcript,
                 queued,
             })
             .await;
-        Turned::Finished(Box::new(finished), settled)
+        Turned::Finished(outcome, settled)
     }
 
-    async fn finish_prompt(&self, finish: PromptFinish<'_>) -> (Finished, bool) {
+    async fn finish_prompt(&self, finish: PromptFinish<'_>) -> (Result<Outcome>, bool) {
         let PromptFinish {
             result,
             settled,
             cancelling,
-            entries,
-            snapshot,
             transcript,
             mut queued,
         } = finish;
         let usage = match self.end_prompt().await {
             Ok(usage) => usage,
-            Err(error) => return (self.failed(error, entries), false),
+            Err(error) => return (Err(error), false),
         };
         let answer = transcript.answer().to_owned();
         let prose = transcript.last_prose().to_owned();
-        let output = FinalOutput {
-            session: self.id.clone(),
-            entries,
-            snapshot,
-        };
         let (error, progress) = match result {
             PromptEnd::Idle(idle) => {
-                let outcome = idle_outcome(idle, answer, &prose, usage);
-                return (Finished { outcome, output }, settled);
+                return (idle_outcome(idle, answer, &prose, usage), settled);
             }
             PromptEnd::Rejected(error) => (error, PromptProgress::Rejected),
             PromptEnd::Lost(error) => (error, PromptProgress::Accepted),
@@ -907,7 +958,7 @@ impl Session {
         } else {
             Err(error.classify(&prose, progress))
         };
-        (Finished { outcome, output }, settled)
+        (outcome, settled)
     }
 
     /// The one turn loop. Folds `source`'s updates into `transcript` and
@@ -918,7 +969,7 @@ impl Session {
         clippy::too_many_arguments,
         reason = "the loop's inputs differ only in where prompt and idle turns get them"
     )]
-    async fn run_turn<F, Fut, E, R>(
+    async fn run_turn<P: Publish, R>(
         &self,
         mut turn: Turn,
         transcript: &mut Transcript,
@@ -926,12 +977,9 @@ impl Session {
         mut pending: Vec<ObservedUpdate>,
         mut response: Option<Pin<&mut R>>,
         (cancel, steer): (&CancellationToken, &CancellationToken),
-        updates: &mut F,
+        outbox: &mut Outbox<'_, P>,
     ) -> Ran
     where
-        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
-        E: std::error::Error + Send + Sync + 'static,
         R: Future<Output = PromptEnd> + ?Sized,
     {
         let mut ready = self.updates.clone();
@@ -969,8 +1017,9 @@ impl Session {
                         reopened: &mut reopened,
                         source,
                         cancel,
+                        outbox,
                     };
-                    match self.publish(publish, &mut turn, updates).await {
+                    match self.publish(publish, &mut turn).await {
                         Ok(result) => result,
                         Err(error) => break Ended::Failed(error),
                     }
@@ -990,6 +1039,7 @@ impl Session {
             reopened: &mut reopened,
             source,
             cancel,
+            outbox,
         };
         self.finish_turn(ended, &turn, saw_update, left).await
     }
@@ -1028,25 +1078,24 @@ impl Session {
 
     /// Ends the turn with the output left after its loop. A connection actor
     /// that stopped fails the turn.
-    async fn finish_turn(
+    async fn finish_turn<P: Publish>(
         &self,
         ended: Ended,
         turn: &Turn,
         saw_update: bool,
-        left: TurnPublish<'_>,
+        left: TurnPublish<'_, '_, P>,
     ) -> Ran {
         let mut ran = Ran {
             ended,
             cancelling: turn.cancelling(),
             saw_update,
-            entries: Vec::new(),
-            snapshot: None,
         };
         let TurnPublish {
             transcript,
             pending,
             reopened,
             source,
+            outbox,
             ..
         } = left;
         let finished = async {
@@ -1058,10 +1107,7 @@ impl Session {
             self.prepare(entries, None, mem::take(reopened)).await
         };
         match finished.await {
-            Ok(batch) => {
-                ran.entries = batch.entries;
-                ran.snapshot = batch.snapshot;
-            }
+            Ok(batch) => outbox.seal(batch.entries, batch.snapshot),
             Err(error) => ran.ended = Ended::Failed(error),
         }
         ran
@@ -1069,23 +1115,18 @@ impl Session {
 
     /// Publishes the batch a turn has ready, keeping cancellation ordered
     /// ahead of the output it races with.
-    async fn publish<F, Fut, E>(
+    async fn publish<P: Publish>(
         &self,
-        publish: TurnPublish<'_>,
+        publish: TurnPublish<'_, '_, P>,
         turn: &mut Turn,
-        updates: &mut F,
-    ) -> Result<(Action, bool)>
-    where
-        F: FnMut(Vec<Output>, Option<LiveTurn>, Option<SessionSnapshot>) -> Fut + Send,
-        Fut: Future<Output = std::result::Result<(), E>> + Send,
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    ) -> Result<(Action, bool)> {
         let TurnPublish {
             transcript,
             pending,
             reopened,
             source,
             cancel,
+            outbox,
         } = publish;
         let follow = matches!(source, QueueKind::Idle);
         let before = pending.len();
@@ -1102,8 +1143,8 @@ impl Session {
             .await?;
         *reopened = batch.reopened;
         if had_pending || batch.snapshot.is_some() {
-            let publishing = updates(batch.entries, batch.live, batch.snapshot);
-            self.publish_during_turn(publishing, cancel, turn, follow)
+            outbox.seal(batch.entries, batch.snapshot);
+            self.publish_during_turn(outbox.flush(batch.live), cancel, turn, follow)
                 .await?;
         }
         let action = turn.after_publish(
@@ -1158,18 +1199,15 @@ impl Session {
     /// Keeps the publication ordered while delivering a prompt's cancellation
     /// to the harness. A followed turn has no prompt to cancel; its loop ends
     /// on the cancellation instead.
-    async fn publish_during_turn<E>(
+    async fn publish_during_turn(
         &self,
-        publishing: impl Future<Output = std::result::Result<(), E>>,
+        publishing: impl Future<Output = Result<()>>,
         cancel: &CancellationToken,
         turn: &mut Turn,
         follow: bool,
-    ) -> Result<()>
-    where
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    ) -> Result<()> {
         tokio::pin!(publishing);
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             () = cancel.cancelled(), if !follow && !turn.cancelling() => {
                 turn.advance(Signal::Cancel, Instant::now());
@@ -1177,8 +1215,7 @@ impl Session {
                 publishing.await
             }
             result = &mut publishing => result,
-        };
-        result.map_err(|error| Error::Publish(Box::new(error)))
+        }
     }
 
     /// Sends `session/cancel`, logging a closed transport: the turn's own
@@ -2278,8 +2315,6 @@ struct PromptFinish<'a> {
     result: PromptEnd,
     settled: bool,
     cancelling: bool,
-    entries: Vec<Output>,
-    snapshot: Option<SessionSnapshot>,
     transcript: &'a Transcript,
     queued: oneshot::Receiver<()>,
 }
@@ -2307,12 +2342,11 @@ struct Attempt {
 
 /// How one prompt of a turn went.
 enum Turned {
-    /// The turn is over, and whether its prompt settled.
-    Finished(Box<Finished>, bool),
+    /// The turn is over with this outcome, and whether its prompt settled.
+    Finished(Result<Outcome>, bool),
     /// The turn goes on to its own prompt: the retried one was delivered
-    /// before, or could not be retried. The output published meanwhile
-    /// belongs to the turn.
-    Continue(Vec<Output>),
+    /// before, or could not be retried.
+    Continue,
 }
 
 /// The request a prompted turn resolves with.
@@ -2337,12 +2371,13 @@ impl StartedPrompt {
 }
 
 /// One batch's state inside the turn loop.
-struct TurnPublish<'a> {
+struct TurnPublish<'a, 'p, P> {
     transcript: &'a mut Transcript,
     pending: &'a mut Vec<ObservedUpdate>,
     reopened: &'a mut HashSet<String>,
     source: QueueKind,
     cancel: &'a CancellationToken,
+    outbox: &'a mut Outbox<'p, P>,
 }
 
 impl Drop for ActivePrompt<'_> {

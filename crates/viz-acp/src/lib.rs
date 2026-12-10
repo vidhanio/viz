@@ -57,8 +57,8 @@ pub use options::{Capabilities, Catalog, Desired, HarnessConfig, Selection, cata
 pub use process::Harnesses;
 pub use prompt::StoredAttachment;
 pub use session::{
-    FinalOutput, Finished, Follow, Outcome, Prompt, Retry, Session, SessionControl, SessionLaunch,
-    SessionSnapshot,
+    FinalOutput, Finished, Follow, Outcome, OutputBatch, Prompt, Publish, Retry, Session,
+    SessionControl, SessionLaunch, SessionSnapshot,
 };
 pub use tool::ToolPatch;
 pub use transcript::{Output, Transcript};

@@ -80,7 +80,7 @@ const REVIEW_TITLE_LIMIT: usize = 200;
 
 /// One report's fields: a `tool_call_update`, streamed content, or the
 /// latest state of the call's terminals.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ToolFields {
     title: Option<String>,
     name: Option<String>,
@@ -150,7 +150,7 @@ fn defined<T>(value: MaybeUndefined<T>) -> Option<T> {
 
 /// A report for a call the fold no longer holds, to apply to the record the
 /// caller stored.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolPatch {
     pub id: String,
     /// Identity used if this report is the first one persisted for the call.

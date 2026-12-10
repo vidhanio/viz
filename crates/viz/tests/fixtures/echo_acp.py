@@ -210,6 +210,8 @@ def dispatch(method, params):
             meta_tool(params["sessionId"])
         if prompt.startswith("journal "):
             journal(params["sessionId"], prompt.removeprefix("journal "))
+        if prompt.startswith("paced "):
+            paced(params["sessionId"], prompt.removeprefix("paced "))
         if prompt == "background":
             background(params["sessionId"])
         if prompt.startswith("hold "):
@@ -415,6 +417,23 @@ def journal(session_id, release):
             "sessionUpdate": "tool_call", "toolCallId": f"journal-{i}",
             "title": f"entry {i}", "kind": "execute", "status": "completed",
             "content": [{"type": "content", "content": {"type": "text", "text": "x" * 12_000}}],
+        })
+
+
+def paced(session_id, gate, steps=6):
+    """Reports one tool call per step, revising the one before it, and waits
+    for `<gate>.<step>` before each step after the first, so a test that opens
+    each gate as it receives a batch sees one batch per step."""
+    for step in range(steps):
+        if step:
+            hold(f"{gate}.{step}")
+            update(session_id, {
+                "sessionUpdate": "tool_call_update", "toolCallId": f"paced-{step - 1}",
+                "title": f"step {step - 1} revised", "status": "completed",
+            })
+        update(session_id, {
+            "sessionUpdate": "tool_call", "toolCallId": f"paced-{step}",
+            "title": f"step {step}", "kind": "execute", "status": "in_progress",
         })
 
 

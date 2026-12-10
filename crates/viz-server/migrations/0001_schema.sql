@@ -233,6 +233,10 @@ CREATE TABLE runs (
     -- deduplicates prompts, it is resent under its original turn and only
     -- continued if it already ran.
     retries BLOB CHECK (length(retries) = 16) REFERENCES runs(id) ON DELETE SET NULL,
+    -- How many of its turn's numbered output batches are committed. The turn
+    -- holds a batch until its commit is acknowledged, so a batch numbered at
+    -- or below this is one whose acknowledgement was lost.
+    published INTEGER NOT NULL DEFAULT 0 CHECK (published >= 0),
     CHECK (retries IS NULL OR kind = 'resume'),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
@@ -262,6 +266,15 @@ CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
 
 -- A run that ended keeps how it ended; recovery and settlement only move a
 -- run forward, and the first settlement wins.
+-- Output commits only to the attempt still running, and only forward.
+CREATE TRIGGER runs_publish_while_running
+BEFORE UPDATE OF published ON runs
+WHEN new.published <> old.published
+ AND (old.status <> 'running' OR new.published < old.published)
+BEGIN
+    SELECT RAISE(ABORT, 'output commits only forward to a running run');
+END;
+
 CREATE TRIGGER runs_terminal_is_final
 BEFORE UPDATE OF status ON runs
 WHEN old.status IN ('completed', 'failed', 'cancelled', 'interrupted')
