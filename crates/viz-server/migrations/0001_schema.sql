@@ -294,42 +294,6 @@ CREATE TABLE run_prompt_refs (
 
 CREATE INDEX run_prompt_refs_blob ON run_prompt_refs(blob_id) WHERE blob_id IS NOT NULL;
 
--- The harness outcome that lost to a stop, kept as evidence. It is not the
--- run's outcome: the run was stopped, not answered.
-CREATE TABLE run_late_outcomes (
-    run BLOB PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
-    stop_reason TEXT,
-    answer TEXT,
-    error TEXT,
-    failure_reason TEXT CHECK (failure_reason IN (
-        'transient', 'rate_limited', 'quota_exhausted', 'auth', 'policy',
-        'context_exhausted', 'refused', 'invalid', 'harness_lost'
-    )),
-    failure_certainty TEXT CHECK (failure_certainty IN (
-        'not_delivered', 'rejected_before_execution', 'possibly_executed', 'completed'
-    )),
-    retry_at INTEGER,
-    usage_context_used INTEGER CHECK (usage_context_used >= 0),
-    usage_context_size INTEGER CHECK (usage_context_size >= 0),
-    usage_cost_currency TEXT,
-    usage_cost_amount REAL,
-    usage_total_tokens INTEGER CHECK (usage_total_tokens >= 0),
-    usage_input_tokens INTEGER CHECK (usage_input_tokens >= 0),
-    usage_output_tokens INTEGER CHECK (usage_output_tokens >= 0),
-    usage_thought_tokens INTEGER CHECK (usage_thought_tokens >= 0),
-    usage_cached_read_tokens INTEGER CHECK (usage_cached_read_tokens >= 0),
-    usage_cached_write_tokens INTEGER CHECK (usage_cached_write_tokens >= 0),
-    CHECK ((failure_reason IS NULL) = (failure_certainty IS NULL)),
-    CHECK (retry_at IS NULL OR failure_reason IS NOT NULL),
-    CHECK ((usage_context_used IS NULL) = (usage_context_size IS NULL)),
-    CHECK ((usage_cost_currency IS NULL) = (usage_cost_amount IS NULL)),
-    CHECK ((usage_total_tokens IS NULL) = (usage_input_tokens IS NULL)
-       AND (usage_total_tokens IS NULL) = (usage_output_tokens IS NULL)),
-    CHECK (usage_total_tokens IS NOT NULL
-        OR (usage_thought_tokens IS NULL AND usage_cached_read_tokens IS NULL
-            AND usage_cached_write_tokens IS NULL))
-) STRICT;
-
 -- A request belongs to a run of its own thread.
 CREATE TABLE run_requests (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),

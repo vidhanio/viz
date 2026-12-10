@@ -701,7 +701,7 @@ const fn certainty_name(certainty: RunFailureCertainty) -> &'static str {
     }
 }
 
-pub(super) fn decode_failure(
+fn decode_failure(
     reason: Option<String>,
     certainty: Option<String>,
     retry_at: Option<i64>,
@@ -810,7 +810,6 @@ pub(super) async fn settle_turn(
     for publication in batch.publications {
         publication.publish(db, thread, batch.session).await?;
     }
-    let late_outcome = Some(batch.natural.end.clone());
     settle_run(
         db,
         thread,
@@ -818,7 +817,6 @@ pub(super) async fn settle_turn(
         batch.natural,
         batch.natural_end,
         batch.watched,
-        late_outcome,
     )
     .await?;
     Ok(relist)
@@ -834,21 +832,19 @@ pub(super) async fn settle_turn(
 async fn committed_stop(
     db: &mut SqliteConnection,
     run: RunId,
-    late_outcome: Option<RunEnd>,
 ) -> Result<Option<Settlement>, Error> {
     Ok(stop_requested(db, run)
         .await?
-        .then(|| Settlement::stopped_by_user(late_outcome)))
+        .then(Settlement::stopped_by_user))
 }
 
 /// Settles a run, choosing between the turn's natural outcome and a stop
 /// intent that committed first.
 ///
 /// If the stop won, the run ends cancelled even when the harness had answered;
-/// that outcome is retained in `run_late_outcomes` and its final transcript
-/// entries still commit as evidence. If this transaction commits first, the
-/// response decides the outcome, and a later stop finds no running row and
-/// changes nothing.
+/// the harness's final transcript entries still commit as evidence of what it
+/// said. If this transaction commits first, the response decides the outcome,
+/// and a later stop finds no running row and changes nothing.
 #[expect(
     clippy::too_many_arguments,
     reason = "settlement chooses between stop intent and natural outcome"
@@ -860,9 +856,8 @@ async fn settle_run(
     natural: Settlement,
     natural_end: &PreparedEntry,
     watched: bool,
-    late_outcome: Option<RunEnd>,
 ) -> Result<(), Error> {
-    if let Some(settlement) = committed_stop(db, run, late_outcome).await? {
+    if let Some(settlement) = committed_stop(db, run).await? {
         let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
         settle(db, thread, run, settlement, &prepared, watched).await
     } else {
@@ -879,7 +874,7 @@ pub(super) async fn settle_simple(
     watched: bool,
 ) -> Result<(), Error> {
     let prepared = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
-    settle_run(db, thread, run, natural, &prepared, watched, None).await
+    settle_run(db, thread, run, natural, &prepared, watched).await
 }
 
 #[expect(
@@ -894,11 +889,7 @@ async fn settle(
     prepared: &PreparedEntry,
     watched: bool,
 ) -> Result<(), Error> {
-    let Settlement {
-        status,
-        end,
-        late_outcome,
-    } = settlement;
+    let Settlement { status, end } = settlement;
     let ended: RunStatus = status.into();
     let entry = transcript::append_entry(db, thread, &NewEntry::Run(end.clone()), prepared).await?;
     let failure = end.failure.as_ref();
@@ -940,9 +931,6 @@ async fn settle(
     )
     .execute(&mut *db)
     .await?;
-    if let Some(late) = &late_outcome {
-        save_late_outcome(db, run, late).await?;
-    }
     requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
     threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
 }
@@ -954,7 +942,7 @@ pub(super) async fn mark_unsettled(
     run: RunId,
     message: &str,
 ) -> Result<(), Error> {
-    let settlement = committed_stop(db, run, None)
+    let settlement = committed_stop(db, run)
         .await?
         .unwrap_or_else(|| Settlement::unrecorded(message.to_owned()));
     release_without_entry(db, run, settlement).await
@@ -967,7 +955,7 @@ async fn release_without_entry(
     run: RunId,
     settlement: Settlement,
 ) -> Result<(), Error> {
-    let Settlement { status, end, .. } = settlement;
+    let Settlement { status, end } = settlement;
     let RunEnd { error, failure, .. } = end;
     let ended: RunStatus = status.into();
     let failure = failure.as_ref();
@@ -998,52 +986,6 @@ async fn release_without_entry(
     if changed != 0 {
         requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
     }
-    Ok(())
-}
-
-/// Keeps the harness outcome that lost to a stop as evidence for `run`.
-async fn save_late_outcome(
-    db: &mut SqliteConnection,
-    run: RunId,
-    late: &RunEnd,
-) -> Result<(), Error> {
-    let run_key = run.stored();
-    let stop_reason = late
-        .stop_reason
-        .as_ref()
-        .map(viz_protocol::StopReason::as_str);
-    let failure = late.failure.as_ref();
-    let failure_reason = failure.map(|failure| failure_name(failure.reason));
-    let failure_certainty = failure.map(|failure| certainty_name(failure.certainty));
-    let retry_at = failure.and_then(|failure| failure.retry_at);
-    let usage = UsageColumns::of(late.usage.as_ref())?;
-    sqlx::query!(
-        "INSERT INTO run_late_outcomes (run, stop_reason, answer, error, failure_reason,
-            failure_certainty, retry_at, usage_context_used, usage_context_size,
-            usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
-            usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
-            usage_cached_write_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        run_key,
-        stop_reason,
-        late.answer,
-        late.error,
-        failure_reason,
-        failure_certainty,
-        retry_at,
-        usage.context_used,
-        usage.context_size,
-        usage.cost_currency,
-        usage.cost_amount,
-        usage.total_tokens,
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.thought_tokens,
-        usage.cached_read_tokens,
-        usage.cached_write_tokens,
-    )
-    .execute(db)
-    .await?;
     Ok(())
 }
 
@@ -1345,7 +1287,6 @@ pub(super) fn decide_settle(signals: Signals, turn: Result<TurnEnd, RunError>) -
             failure: None,
             usage,
         },
-        late_outcome: None,
     }
 }
 
@@ -1354,9 +1295,6 @@ pub(super) fn decide_settle(signals: Signals, turn: Result<TurnEnd, RunError>) -
 pub(super) struct Settlement {
     pub(super) status: EndStatus,
     pub(super) end: RunEnd,
-    /// The harness outcome that lost to a stop, kept as evidence. It is not
-    /// the run's outcome: the run was stopped, not answered.
-    pub(super) late_outcome: Option<RunEnd>,
 }
 
 impl Settlement {
@@ -1378,7 +1316,6 @@ impl Settlement {
                 answer: None,
                 usage: None,
             },
-            late_outcome: None,
         }
     }
 
@@ -1405,7 +1342,6 @@ impl Settlement {
                 answer: None,
                 usage: None,
             },
-            late_outcome: None,
         }
     }
 
@@ -1423,18 +1359,14 @@ impl Settlement {
         )
     }
 
-    /// End a run because a stop committed before its settlement, retaining
-    /// the harness outcome that arrived too late as evidence.
+    /// End a run because a stop committed before its settlement.
     #[must_use]
-    pub(super) fn stopped_by_user(late_outcome: Option<RunEnd>) -> Self {
-        Self {
-            late_outcome,
-            ..Self::stopped(
-                EndStatus::Cancelled,
-                viz_protocol::StopReason::Cancelled,
-                None,
-            )
-        }
+    pub(super) fn stopped_by_user() -> Self {
+        Self::stopped(
+            EndStatus::Cancelled,
+            viz_protocol::StopReason::Cancelled,
+            None,
+        )
     }
 
     fn stopped(status: EndStatus, reason: viz_protocol::StopReason, error: Option<&str>) -> Self {
@@ -1447,7 +1379,6 @@ impl Settlement {
                 answer: None,
                 usage: None,
             },
-            late_outcome: None,
         }
     }
 }

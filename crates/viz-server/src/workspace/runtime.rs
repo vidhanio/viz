@@ -619,16 +619,8 @@ mod tests {
                 .await
         }
 
-        async fn row(
-            &self,
-            run: RunId,
-        ) -> (
-            Option<RunStatus>,
-            Option<i64>,
-            Option<LateOutcome>,
-            Option<Vec<u8>>,
-        ) {
-            let (status, requested_at, late_outcome, end_entry) = self
+        async fn row(&self, run: RunId) -> (Option<RunStatus>, Option<i64>, Option<Vec<u8>>) {
+            let (status, requested_at, end_entry) = self
                 .ws
                 .db
                 .read(async move |db| {
@@ -639,38 +631,12 @@ mod tests {
                     )
                     .fetch_one(&mut *db)
                     .await?;
-                    let late_outcome = sqlx::query!(
-                        "SELECT stop_reason, answer, error, failure_reason, failure_certainty,
-                                retry_at
-                         FROM run_late_outcomes WHERE run = ?1",
-                        stored_run,
-                    )
-                    .fetch_optional(&mut *db)
-                    .await?
-                    .map(|late| {
-                        Ok::<_, Error>(LateOutcome {
-                            stop_reason: late.stop_reason,
-                            answer: late.answer,
-                            error: late.error,
-                            failure: runs::decode_failure(
-                                late.failure_reason,
-                                late.failure_certainty,
-                                late.retry_at,
-                            )?,
-                        })
-                    })
-                    .transpose()?;
-                    Ok((
-                        row.status,
-                        row.stop_requested_at,
-                        late_outcome,
-                        row.end_entry,
-                    ))
+                    Ok((row.status, row.stop_requested_at, row.end_entry))
                 })
                 .await
                 .expect("run row");
             let status = Some(runs::decode_status(&status).expect("stored status"));
-            (status, requested_at, late_outcome, end_entry)
+            (status, requested_at, end_entry)
         }
 
         async fn entries(&self, thread: ThreadId) -> Vec<EntryData> {
@@ -691,15 +657,6 @@ mod tests {
                 .await
                 .expect("entries")
         }
-    }
-
-    /// The harness outcome a run kept after a stop won.
-    #[derive(Debug)]
-    struct LateOutcome {
-        stop_reason: Option<String>,
-        answer: Option<String>,
-        error: Option<String>,
-        failure: Option<RunFailure>,
     }
 
     fn answer() -> Output {
@@ -737,7 +694,7 @@ mod tests {
     }
 
     /// A stop committed first settles the run cancelled even though the
-    /// response arrived, and keeps the response as evidence.
+    /// response arrived, and keeps the response's transcript as evidence.
     #[tokio::test]
     async fn stop_first_wins_and_keeps_the_response() {
         let fixture = Fixture::open().await;
@@ -752,13 +709,9 @@ mod tests {
             .await
             .expect("settle");
 
-        let (status, requested_at, late_outcome, end_entry) = fixture.row(run).await;
+        let (status, requested_at, end_entry) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Cancelled));
         assert!(requested_at.is_some(), "the stop intent was not durable");
-        let late_outcome = late_outcome.expect("the late outcome was not kept as evidence");
-        assert_eq!(late_outcome.answer.as_deref(), Some("the answer"));
-        assert_eq!(late_outcome.stop_reason.as_deref(), Some("end_turn"));
-        assert!(late_outcome.error.is_none());
         assert!(end_entry.is_some());
 
         let entries = fixture.entries(thread).await;
@@ -879,9 +832,8 @@ mod tests {
             .await
             .expect("settle prompt failure");
 
-        let (status, _, late_outcome, end_entry) = fixture.row(run).await;
+        let (status, _, end_entry) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Failed));
-        assert!(late_outcome.is_none());
         assert!(end_entry.is_some());
         let entries = fixture.entries(thread).await;
         let Some(EntryData::Run(end)) = entries.last() else {
@@ -925,9 +877,8 @@ mod tests {
             .await
             .expect("settle begun failure");
 
-        let (status, _, late_outcome, end_entry) = fixture.row(run).await;
+        let (status, _, end_entry) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Failed));
-        assert!(late_outcome.is_none());
         assert!(end_entry.is_some());
         let entries = fixture.entries(thread).await;
         assert!(entries.iter().any(|entry| matches!(
@@ -952,52 +903,6 @@ mod tests {
         );
     }
 
-    /// A stop that committed first keeps the losing outcome's structured
-    /// failure as evidence while the run itself settles cancelled.
-    #[tokio::test]
-    async fn stop_first_keeps_the_late_outcomes_structured_failure() {
-        let fixture = Fixture::open().await;
-        let (thread, run) = fixture.running_run().await;
-        fixture.stop(thread, run).await;
-
-        let failure = RunFailure {
-            reason: RunFailureReason::RateLimited,
-            certainty: RunFailureCertainty::PossiblyExecuted,
-            retry_at: Some(1_800_000_000_000),
-        };
-        let natural = runs::decide_settle(
-            Signals { steered: false },
-            Err(RunError {
-                message: "the harness hit its rate limit".to_owned(),
-                failure: failure.clone(),
-            }),
-        );
-        fixture
-            .settle_natural(thread, run, Vec::new(), natural)
-            .await
-            .expect("settle after stop");
-
-        let (status, _, late_outcome, end_entry) = fixture.row(run).await;
-        assert_eq!(status, Some(RunStatus::Cancelled));
-        let late_outcome = late_outcome.expect("the losing outcome was not kept");
-        assert_eq!(
-            late_outcome.failure,
-            Some(failure),
-            "the late outcome lost its structured failure"
-        );
-        assert_eq!(
-            late_outcome.error.as_deref(),
-            Some("the harness hit its rate limit")
-        );
-        assert!(end_entry.is_some());
-        let entries = fixture.entries(thread).await;
-        let Some(EntryData::Run(end)) = entries.last() else {
-            panic!("the stop settlement did not append an end entry");
-        };
-        assert_eq!(end.stop_reason, Some(StopReason::Cancelled));
-        assert!(end.failure.is_none(), "the stop took the failure's outcome");
-    }
-
     /// A settlement committed first keeps the response, and a later stop is a
     /// no-op returning that settled outcome.
     #[tokio::test]
@@ -1018,10 +923,9 @@ mod tests {
                 answer: Some("the answer".to_owned())
             })
         );
-        let (status, requested_at, late_outcome, _) = fixture.row(run).await;
+        let (status, requested_at, _) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Completed));
         assert!(requested_at.is_none(), "a settled run took a stop intent");
-        assert!(late_outcome.is_none());
         assert_eq!(fixture.entries(thread).await.len(), 2);
     }
 
@@ -1043,7 +947,7 @@ mod tests {
             .await
             .expect("recover");
 
-        let (status, _, _, _) = fixture.row(run).await;
+        let (status, _, _) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Cancelled));
         let entries = fixture.entries(thread).await;
         let Some(EntryData::Run(end)) = entries.last() else {
@@ -1130,7 +1034,7 @@ mod tests {
             )
             .await;
 
-        let (status, _, _, end_entry) = fixture.row(run).await;
+        let (status, _, end_entry) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Cancelled));
         assert!(end_entry.is_none());
         assert_eq!(fixture.entries(thread).await, Vec::new());
@@ -1165,7 +1069,7 @@ mod tests {
             "the injected settlement failure was ignored"
         );
 
-        let (status, _, _, end_entry) = fixture.row(run).await;
+        let (status, _, end_entry) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Running));
         assert!(end_entry.is_none());
         assert!(
