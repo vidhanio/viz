@@ -2908,16 +2908,14 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
             use sqlx::Connection as _;
             let url = format!("sqlite://{}", daemon.database.display());
             let mut db = sqlx::SqliteConnection::connect(&url).await?;
-            // Saving the answer succeeds, but the writer's commit fails after
-            // the deferred constraint is checked. The effect must not have run.
+            // Saving the answer succeeds, but its trigger also writes a table
+            // the writer cannot account for, so the transaction rolls back
+            // before it commits. The effect must not have run.
             sqlx::raw_sql(
-                "CREATE TABLE answer_test_parent (id INTEGER PRIMARY KEY);
-                 CREATE TABLE answer_test_child (
-                     parent INTEGER REFERENCES answer_test_parent(id) DEFERRABLE INITIALLY DEFERRED
-                 );
+                "CREATE TABLE answer_test_unclassified (id INTEGER PRIMARY KEY);
                  CREATE TRIGGER fail_answer_commit AFTER UPDATE OF state_kind ON run_requests
                  WHEN OLD.state_kind = 'pending' AND NEW.state_kind = 'answered'
-                 BEGIN INSERT INTO answer_test_child VALUES (1); END;",
+                 BEGIN INSERT INTO answer_test_unclassified VALUES (1); END;",
             )
             .execute(&mut db)
             .await?;
@@ -2938,9 +2936,9 @@ async fn a_rolled_back_answer_leaves_the_harness_question_answerable() -> Result
                     code: ErrorCode::INTERNAL,
                     message,
                     ..
-                }) if message.contains("FOREIGN KEY constraint failed")
+                }) if message.contains("no capture disposition")
             ),
-            "expected the deferred constraint to reject the commit, got {rejected:?}"
+            "expected the unclassified write to roll the answer back, got {rejected:?}"
         );
         {
             use sqlx::Connection as _;

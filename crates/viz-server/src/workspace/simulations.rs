@@ -11,6 +11,8 @@
     reason = "multi-step deterministic concurrency simulations read top to bottom"
 )]
 
+mod fold;
+
 use std::{
     collections::BTreeMap,
     fs,

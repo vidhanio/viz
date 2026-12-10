@@ -557,10 +557,8 @@ impl Workspace {
                     .fetch_all(&mut **tx)
                     .await?;
                     for child in children {
-                        tx.effects
-                            .insert(super::broadcast::Effect::Child(ThreadId::from_stored(
-                                &child,
-                            )?));
+                        tx.keys
+                            .insert(super::capture::Key::Child(ThreadId::from_stored(&child)?));
                     }
                 }
                 Ok(())

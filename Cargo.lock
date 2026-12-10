@@ -6455,6 +6455,7 @@ dependencies = [
  "mime_guess",
  "notify",
  "postcard",
+ "proptest",
  "rustix 1.1.6",
  "sd-notify",
  "serde",

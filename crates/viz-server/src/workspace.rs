@@ -11,6 +11,7 @@
 
 mod blobs;
 pub(crate) mod broadcast;
+mod capture;
 mod columns;
 pub(crate) mod db;
 mod delegations;

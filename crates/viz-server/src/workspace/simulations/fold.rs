@@ -1,0 +1,514 @@
+//! Incremental projection agrees with a fresh baseline.
+//!
+//! Generated row writes run through the real writer, so change capture,
+//! foreign-key cascades and the writer's projection all take part. A replica
+//! folds every published record. After each step it must equal a baseline read
+//! from scratch, including after a write rolls back, after the subscriber
+//! starts again from a new baseline, and after the server restarts.
+
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+use tokio::sync::broadcast::error::TryRecvError;
+use viz_protocol::{
+    ChildThread, DraftId, DraftSummary, Project, ThreadChange, ThreadId, ThreadState,
+    ThreadSummary, WorkspaceChange,
+};
+
+use super::Sim;
+use crate::{
+    error::Error,
+    workspace::{
+        StoredId as _,
+        broadcast::{Change, RecordChange},
+        db::Tx,
+    },
+};
+
+/// The project paths a case chooses among.
+const PROJECTS: [&str; 3] = ["/sim/a", "/sim/b", "/sim/c"];
+
+/// One generated step.
+#[derive(Debug, Clone)]
+enum Step {
+    Commit(Write),
+    /// The write, then a failure: nothing it did may publish.
+    RolledBack(Write),
+    /// The subscriber starts again from a new baseline.
+    Resubscribe,
+    Restart,
+}
+
+/// One generated write. A `u8` picks among the threads created so far,
+/// deleted or not.
+#[derive(Debug, Clone)]
+enum Write {
+    AddProject(usize),
+    RemoveProject(usize),
+    /// Creates the newest thread the case knows, in an optional project.
+    NewThread(Option<usize>),
+    /// Points a thread at a worktree, or at none.
+    Worktree(u8, Option<usize>),
+    /// Adds a select option with one choice: WITHOUT ROWID children.
+    AddOption(u8),
+    ClearOptions(u8),
+    AddCommand(u8),
+    /// Stages a configuration batch: its changes name the thread only
+    /// through the batch.
+    Configure(u8),
+    /// Deletes a thread's configuration changes but keeps their batches.
+    ClearConfigurationChanges(u8),
+    Queue(u8),
+    CancelQueued(u8),
+    /// Opens a question with one field on the thread's latest run.
+    Ask(u8),
+    /// Answers the thread's pending questions with a value per field.
+    Answer(u8),
+    Draft(u8, String),
+    DeleteDraft(u8),
+    Delegate(u8, u8),
+    FinishDelegations(u8),
+    DeleteThread(u8),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let project = 0..PROJECTS.len();
+    let write = prop_oneof![
+        project.clone().prop_map(Write::AddProject),
+        project.clone().prop_map(Write::RemoveProject),
+        proptest::option::of(project.clone()).prop_map(Write::NewThread),
+        (any::<u8>(), proptest::option::of(project))
+            .prop_map(|(thread, path)| Write::Worktree(thread, path)),
+        any::<u8>().prop_map(Write::AddOption),
+        any::<u8>().prop_map(Write::ClearOptions),
+        any::<u8>().prop_map(Write::AddCommand),
+        any::<u8>().prop_map(Write::Configure),
+        any::<u8>().prop_map(Write::ClearConfigurationChanges),
+        any::<u8>().prop_map(Write::Queue),
+        any::<u8>().prop_map(Write::CancelQueued),
+        any::<u8>().prop_map(Write::Ask),
+        any::<u8>().prop_map(Write::Answer),
+        (any::<u8>(), "[a-z]{0,8}").prop_map(|(thread, text)| Write::Draft(thread, text)),
+        any::<u8>().prop_map(Write::DeleteDraft),
+        (any::<u8>(), any::<u8>()).prop_map(|(parent, child)| Write::Delegate(parent, child)),
+        any::<u8>().prop_map(Write::FinishDelegations),
+        any::<u8>().prop_map(Write::DeleteThread),
+    ];
+    prop_oneof![
+        8 => write.clone().prop_map(Step::Commit),
+        2 => write.prop_map(Step::RolledBack),
+        1 => Just(Step::Resubscribe),
+        1 => Just(Step::Restart),
+    ]
+}
+
+/// What a client folds from the published records.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Replica {
+    projects: BTreeMap<String, Project>,
+    threads: BTreeMap<ThreadId, ThreadSummary>,
+    children: BTreeMap<ThreadId, ChildThread>,
+    drafts: BTreeMap<DraftId, DraftSummary>,
+    states: BTreeMap<ThreadId, ThreadState>,
+}
+
+impl Replica {
+    fn apply(&mut self, change: WorkspaceChange) {
+        match change {
+            WorkspaceChange::ProjectUpsert { project } => {
+                self.projects.insert(project.path.clone(), *project);
+            }
+            WorkspaceChange::ProjectRemoved { project } => {
+                self.projects.remove(&project);
+            }
+            WorkspaceChange::ThreadUpsert { thread } => {
+                self.threads.insert(thread.id, *thread);
+            }
+            WorkspaceChange::ThreadRemoved { thread } => {
+                self.threads.remove(&thread);
+            }
+            WorkspaceChange::ChildUpsert { child } => {
+                self.children.insert(child.id, *child);
+            }
+            WorkspaceChange::ChildRemoved { thread } => {
+                self.children.remove(&thread);
+            }
+            WorkspaceChange::DraftSummaryUpsert { draft } => {
+                self.drafts.insert(draft.id, *draft);
+            }
+            WorkspaceChange::DraftRemoved { draft } => {
+                self.drafts.remove(&draft);
+            }
+            WorkspaceChange::Resync => panic!("a commit published a resync"),
+        }
+    }
+
+    fn fold(&mut self, change: &Change) {
+        let Change::Committed(records) = change else {
+            return;
+        };
+        for record in records.iter() {
+            match &record.change {
+                RecordChange::Directory(change) => self.apply(decoded(change)),
+                RecordChange::Thread(change) => {
+                    let thread = record.thread.expect("a thread record names its thread");
+                    match decoded(change) {
+                        ThreadChange::State(state) => {
+                            self.states.insert(thread, *state);
+                        }
+                        ThreadChange::Reset => {
+                            self.states.remove(&thread);
+                        }
+                        change @ (ThreadChange::Upsert(_)
+                        | ThreadChange::Live(_)
+                        | ThreadChange::Notice(_)) => {
+                            panic!("no generated write changes {change:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decoded<T: serde::de::DeserializeOwned>(encoded: &viz_protocol::Encoded<T>) -> T {
+    let bytes = viz_protocol::encode(encoded).expect("an encoded record");
+    viz_protocol::decode(&bytes).expect("a decodable record")
+}
+
+/// A subscriber: its replica and the receiver it folds from.
+struct Subscriber {
+    replica: Replica,
+    updates: tokio::sync::broadcast::Receiver<Change>,
+}
+
+impl Sim {
+    /// A fresh baseline of everything the fold covers, with the receiver
+    /// pinned at its revision.
+    async fn baseline(&self) -> Subscriber {
+        let directory = self.ws.snapshot().await.expect("directory baseline");
+        let mut replica = Replica::default();
+        for change in directory.changes {
+            replica.apply(change);
+        }
+        let threads: Vec<_> = replica.threads.keys().copied().collect();
+        let broadcast = std::sync::Arc::clone(&self.ws.broadcast);
+        replica.states = self
+            .ws
+            .db
+            .write(async move |tx| {
+                assert_eq!(
+                    tx.revision(),
+                    directory.seq,
+                    "a write ran between baselines"
+                );
+                let mut states = BTreeMap::new();
+                for thread in threads {
+                    states.insert(thread, broadcast.state(tx, thread).await?);
+                }
+                Ok(states)
+            })
+            .await
+            .expect("thread baselines");
+        Subscriber {
+            replica,
+            updates: directory.updates,
+        }
+    }
+
+    /// Runs `write`, then rolls it back unless `commit`. Returns whether it
+    /// committed: a generated write may also fail on its own.
+    async fn write(&self, write: Write, threads: Vec<ThreadId>, commit: bool) -> bool {
+        self.ws
+            .db
+            .write(async move |tx| {
+                write.apply(tx, &threads).await?;
+                if commit {
+                    Ok(())
+                } else {
+                    Err(Error::invalid("rolled back"))
+                }
+            })
+            .await
+            .is_ok()
+    }
+}
+
+impl Subscriber {
+    /// Folds everything published so far.
+    fn drain(&mut self) {
+        loop {
+            match self.updates.try_recv() {
+                Ok(change) => self.replica.fold(&change),
+                Err(TryRecvError::Empty) => return,
+                Err(error) => panic!("the subscriber lost changes: {error}"),
+            }
+        }
+    }
+}
+
+impl Write {
+    async fn apply(&self, tx: &mut Tx<'_>, threads: &[ThreadId]) -> Result<(), Error> {
+        let thread = |index: u8| threads[usize::from(index) % threads.len()].stored();
+        match self {
+            Self::AddProject(index) => {
+                let path = PROJECTS[*index];
+                sqlx::query(
+                    "INSERT INTO projects (id, path, name, created_at) VALUES (?1, ?2, ?2, 0)",
+                )
+                .bind(ThreadId::new().stored())
+                .bind(path)
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::RemoveProject(index) => {
+                sqlx::query("DELETE FROM projects WHERE path = ?1")
+                    .bind(PROJECTS[*index])
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            Self::NewThread(project) => {
+                sqlx::query(
+                    "INSERT INTO threads (id, title, user_title, harness, cwd, project, updated_at)
+                 VALUES (?1, 'sim', 0, 'echo', '/sim', ?2, 0)",
+                )
+                .bind(threads.last().map(|thread| thread.stored()))
+                .bind(project.map(|index| PROJECTS[index]))
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::Worktree(index, path) => {
+                sqlx::query("UPDATE threads SET worktree = ?2 WHERE id = ?1")
+                    .bind(thread(*index))
+                    .bind(path.map(|index| PROJECTS[index]))
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            Self::AddOption(index) => {
+                let thread = thread(*index);
+                sqlx::query(
+                    "INSERT INTO thread_options (thread, position, id, name, kind, value_select)
+                 SELECT ?1, coalesce(max(position) + 1, 0), 'o' || count(*), 'Option',
+                     'select', 'a'
+                 FROM thread_options WHERE thread = ?1",
+                )
+                .bind(&thread)
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query(
+                "INSERT INTO thread_option_choices (thread, option_position, position, value, name)
+                 SELECT ?1, max(position), 0, 'a', 'A' FROM thread_options WHERE thread = ?1",
+            )
+            .bind(&thread)
+            .execute(&mut **tx)
+            .await?;
+            }
+            Self::ClearOptions(index) => {
+                sqlx::query("DELETE FROM thread_options WHERE thread = ?1")
+                    .bind(thread(*index))
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            Self::AddCommand(index) => {
+                sqlx::query(
+                    "INSERT INTO thread_commands (thread, position, name, description, source)
+                 SELECT ?1, count(*), 'c' || count(*), 'Command', 'command'
+                 FROM thread_commands WHERE thread = ?1",
+                )
+                .bind(thread(*index))
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::Configure(index) => {
+                let configuration = ThreadId::new().stored();
+                sqlx::query("INSERT INTO thread_configurations (id, thread) VALUES (?1, ?2)")
+                    .bind(&configuration)
+                    .bind(thread(*index))
+                    .execute(&mut **tx)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO thread_configuration_changes
+                     (configuration, position, option, value_select)
+                 VALUES (?1, 0, 'o0', 'b')",
+                )
+                .bind(&configuration)
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::ClearConfigurationChanges(index) => {
+                sqlx::query(
+                    "DELETE FROM thread_configuration_changes WHERE configuration IN
+                     (SELECT id FROM thread_configurations WHERE thread = ?1)",
+                )
+                .bind(thread(*index))
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::Queue(index) => {
+                sqlx::query(
+                    "INSERT INTO runs (id, thread, kind, status, prompt_text)
+                 VALUES (?1, ?2, 'unprompted', 'queued', '')",
+                )
+                .bind(ThreadId::new().stored())
+                .bind(thread(*index))
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::CancelQueued(index) => {
+                sqlx::query(
+                    "UPDATE runs SET status = 'cancelled' WHERE thread = ?1 AND status = 'queued'",
+                )
+                .bind(thread(*index))
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::Ask(index) => {
+                let request = ThreadId::new().stored();
+                sqlx::query(
+                    "INSERT INTO run_requests
+                     (id, thread, run, created_at, body_kind, body_message, state_kind)
+                 SELECT ?1, thread, id, 0, 'question', 'sim', 'pending'
+                 FROM runs WHERE thread = ?2 ORDER BY id DESC LIMIT 1",
+                )
+                .bind(&request)
+                .bind(thread(*index))
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query(
+                "INSERT INTO run_request_fields (request, position, name, title, required, kind)
+                 SELECT id, 0, 'f', 'Field', 1, 'text' FROM run_requests WHERE id = ?1",
+            )
+            .bind(&request)
+            .execute(&mut **tx)
+            .await?;
+            }
+            Self::Answer(index) => {
+                let thread = thread(*index);
+                sqlx::query(
+                    "INSERT INTO run_request_answers (request, field, kind, value_text)
+                 SELECT request, name, 'text', 'yes' FROM run_request_fields
+                 WHERE request IN (SELECT id FROM run_requests
+                     WHERE thread = ?1 AND state_kind = 'pending')",
+                )
+                .bind(&thread)
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE run_requests SET state_kind = 'answered', settled_at = 0,
+                     answered_by = 'user', answer_kind = 'accept'
+                 WHERE thread = ?1 AND state_kind = 'pending'",
+                )
+                .bind(&thread)
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::Draft(index, text) => {
+                let thread = thread(*index);
+                sqlx::query(
+                    "INSERT INTO drafts (id, target, thread, prompt_text, updated_at)
+                 VALUES (?1, 'thread', ?1, ?2, 0)
+                 ON CONFLICT (id) DO UPDATE SET prompt_text = excluded.prompt_text",
+                )
+                .bind(&thread)
+                .bind(text)
+                .execute(&mut **tx)
+                .await?;
+                sqlx::query(
+                    "INSERT OR REPLACE INTO draft_prompt_refs (draft, position, kind, name, uri)
+                 VALUES (?1, 0, 'link', ?2, 'https://example.com')",
+                )
+                .bind(&thread)
+                .bind(text)
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::DeleteDraft(index) => {
+                sqlx::query("DELETE FROM drafts WHERE id = ?1")
+                    .bind(thread(*index))
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            Self::Delegate(parent, child) => {
+                sqlx::query(
+                    "INSERT INTO delegated_runs (id, parent, environment, title, child, status)
+                 VALUES (?1, ?2, 'test', 'sim', ?3, 'running')",
+                )
+                .bind(ThreadId::new().stored())
+                .bind(thread(*parent))
+                .bind(thread(*child))
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::FinishDelegations(index) => {
+                sqlx::query(
+                    "UPDATE delegated_runs SET status = 'completed', result = 'done'
+                 WHERE parent = ?1 AND status = 'running'",
+                )
+                .bind(thread(*index))
+                .execute(&mut **tx)
+                .await?;
+            }
+            Self::DeleteThread(index) => {
+                sqlx::query("DELETE FROM threads WHERE id = ?1")
+                    .bind(thread(*index))
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn run(steps: Vec<Step>) {
+    let mut sim = Sim::open().await;
+    let mut threads = vec![ThreadId::new()];
+    assert!(
+        sim.write(Write::NewThread(None), threads.clone(), true)
+            .await
+    );
+    let mut subscriber = sim.baseline().await;
+    for step in steps {
+        let (write, commit) = match step {
+            Step::Resubscribe => {
+                subscriber = sim.baseline().await;
+                continue;
+            }
+            Step::Restart => {
+                sim = sim.restart().await.0;
+                subscriber = sim.baseline().await;
+                continue;
+            }
+            Step::Commit(write) => (write, true),
+            Step::RolledBack(write) => (write, false),
+        };
+        if matches!(write, Write::NewThread(_)) {
+            threads.push(ThreadId::new());
+        }
+        if !sim.write(write, threads.clone(), commit).await {
+            assert!(
+                matches!(subscriber.updates.try_recv(), Err(TryRecvError::Empty)),
+                "a write that rolled back published"
+            );
+        }
+        subscriber.drain();
+        let fresh = sim.baseline().await;
+        assert_eq!(subscriber.replica, fresh.replica);
+    }
+    sim.ws.shutdown().await;
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Folding every published record reproduces what a fresh baseline
+    /// reads, through rollbacks, cascading deletes, resubscription and
+    /// restart.
+    #[test]
+    fn folded_records_equal_a_fresh_baseline(steps in proptest::collection::vec(step(), 1..24)) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(run(steps));
+    }
+}

@@ -11,3 +11,7 @@ allow-unwrap-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
+disallowed-methods = [
+  { path = "sqlx::Connection::begin", reason = "the writer opens the only transaction; a nested savepoint would roll back rows its change capture already copied" },
+  { path = "sqlx::Connection::begin_with", reason = "the writer opens the only transaction; a nested savepoint would roll back rows its change capture already copied" },
+]

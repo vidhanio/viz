@@ -701,7 +701,8 @@ pub(in crate::workspace) async fn changed_entry(
 ) -> Result<Option<(ThreadId, Entry)>, Error> {
     let id_key = id.stored();
     let row = sqlx::query!(
-        "SELECT id, data, payload_bytes, rev, thread FROM entries WHERE id = ?1",
+        "SELECT id, data, payload_bytes, rev, thread FROM entries
+         WHERE id = ?1 AND kind != 'tool_update'",
         id_key,
     )
     .fetch_optional(db)

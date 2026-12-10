@@ -10,17 +10,15 @@ use std::{
 };
 
 use serde::Serialize;
-use sqlx::{
-    Decode, Sqlite,
-    sqlite::{PreupdateHookResult, SqliteOperation},
-};
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 use viz_protocol::{
-    DraftId, DraftSummary, Encoded, EntryId, ThreadChange, ThreadId, ThreadState, ThreadSummary,
-    WorkspaceChange, limits,
+    DraftSummary, Encoded, ThreadChange, ThreadId, ThreadState, ThreadSummary, WorkspaceChange,
+    limits,
 };
 
-use super::{StoredId, Workspace, delegations, drafts, harnesses, projects, threads, transcript};
+use super::{
+    Workspace, capture::Key, delegations, drafts, harnesses, projects, threads, transcript,
+};
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
 pub(crate) const BROADCAST_CAPACITY: usize = 256;
@@ -90,107 +88,6 @@ impl Record {
 
 type Scoped = (Option<ThreadId>, Payload);
 
-/// `threads.worktree`'s position in the STRICT table declaration.
-const THREAD_WORKTREE_COLUMN: i32 = 6;
-
-/// Projected identities touched by one SQLite transaction, including
-/// foreign-key actions.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Effect {
-    Entry(EntryId),
-    Project(String),
-    Thread(ThreadId),
-    Draft(DraftId),
-    Child(ThreadId),
-    /// The set of checkout paths changed: a project was added or removed, or
-    /// a thread gained, lost, or moved its worktree. Publishes nothing by
-    /// itself; it tells the writer to reconcile checkout membership.
-    CheckoutPaths,
-}
-
-impl Effect {
-    /// The column positions below follow the STRICT table declarations.
-    /// Capture both images of a delegation: changing its child affects both
-    /// summaries.
-    pub(super) fn capture(row: &PreupdateHookResult<'_>) -> Result<Vec<Self>, Error> {
-        let mut effects = Vec::new();
-        let images: &[bool] = match row.operation {
-            SqliteOperation::Delete => &[true],
-            SqliteOperation::Update if row.table == "delegated_runs" => &[true, false],
-            SqliteOperation::Insert | SqliteOperation::Update => &[false],
-            SqliteOperation::Unknown(code) => {
-                return Err(Error::corrupt(format!(
-                    "unknown SQLite write operation {code}"
-                )));
-            }
-        };
-        let paths_changed = match row.table {
-            "projects" => !matches!(row.operation, SqliteOperation::Update),
-            "threads" => Self::moves_worktree(row)?,
-            _ => false,
-        };
-        if paths_changed {
-            effects.push(Self::CheckoutPaths);
-        }
-        for &old in images {
-            let column = |index| {
-                if old {
-                    row.get_old_column_value(index)
-                } else {
-                    row.get_new_column_value(index)
-                }
-                .map_err(Error::corrupt)
-            };
-            let blob =
-                |index| <Vec<u8> as Decode<Sqlite>>::decode(column(index)?).map_err(Error::corrupt);
-            let text =
-                |index| <String as Decode<Sqlite>>::decode(column(index)?).map_err(Error::corrupt);
-            match row.table {
-                "projects" => effects.push(Self::Project(text(1)?)),
-                "threads" | "thread_subagents" => {
-                    effects.push(Self::Thread(ThreadId::from_stored(&blob(0)?)?));
-                }
-                "runs" | "run_requests" => {
-                    effects.push(Self::Thread(ThreadId::from_stored(&blob(1)?)?));
-                }
-                "entries" if !old && text(6)? != "tool_update" => {
-                    effects.push(Self::Entry(EntryId::from_stored(&blob(1)?)?));
-                }
-                "drafts" => effects.push(Self::Draft(DraftId::from_stored(&blob(0)?)?)),
-                "delegated_runs" => {
-                    effects.push(Self::Child(ThreadId::from_stored(&blob(6)?)?));
-                    effects.push(Self::Thread(ThreadId::from_stored(&blob(2)?)?));
-                }
-                _ => {}
-            }
-        }
-        Ok(effects)
-    }
-
-    /// Whether a `threads` write adds, removes, or changes a worktree path.
-    fn moves_worktree(row: &PreupdateHookResult<'_>) -> Result<bool, Error> {
-        let worktree = |old: bool| {
-            let value = if old {
-                row.get_old_column_value(THREAD_WORKTREE_COLUMN)
-            } else {
-                row.get_new_column_value(THREAD_WORKTREE_COLUMN)
-            }
-            .map_err(Error::corrupt)?;
-            <Option<String> as Decode<Sqlite>>::decode(value).map_err(Error::corrupt)
-        };
-        Ok(match row.operation {
-            SqliteOperation::Insert => worktree(false)?.is_some(),
-            SqliteOperation::Delete => worktree(true)?.is_some(),
-            SqliteOperation::Update => worktree(true)? != worktree(false)?,
-            SqliteOperation::Unknown(code) => {
-                return Err(Error::corrupt(format!(
-                    "unknown SQLite write operation {code}"
-                )));
-            }
-        })
-    }
-}
-
 pub(crate) struct Publication {
     pub(super) checkouts: watch::Sender<Arc<super::git::Checkouts>>,
     pub(super) peers: watch::Sender<Arc<HashSet<String>>>,
@@ -224,12 +121,12 @@ impl Publication {
     pub(super) async fn records(
         &self,
         tx: &mut super::db::Tx<'_>,
-        keys: BTreeSet<Effect>,
+        keys: BTreeSet<Key>,
     ) -> Result<Vec<Record>, Error> {
         let mut records = Vec::new();
         let mut seq = tx.revision();
         for key in keys {
-            for (thread, payload) in self.project_key(tx, key).await?.into_iter().flatten() {
+            if let Some((thread, payload)) = self.project_key(tx, key).await? {
                 seq += 1;
                 records.push(Record::encode(seq, thread, payload)?);
             }
@@ -240,62 +137,54 @@ impl Publication {
     async fn project_key(
         &self,
         db: &mut super::db::Tx<'_>,
-        key: Effect,
-    ) -> Result<[Option<Scoped>; 2], Error> {
-        let mut thread_change = None;
+        key: Key,
+    ) -> Result<Option<Scoped>, Error> {
         let directory = match key {
-            Effect::Project(path) => Some(projects::StoredProject::find(db, &path).await?.map_or(
+            Key::Project(path) => projects::StoredProject::find(db, &path).await?.map_or(
                 WorkspaceChange::ProjectRemoved { project: path },
                 |project| WorkspaceChange::ProjectUpsert {
                     project: Box::new(project.into_project(&db.checkouts)),
                 },
-            )),
-            Effect::Thread(thread) => {
-                thread_change = Some((
-                    Some(thread),
-                    Payload::Thread(match self.state(db, thread).await {
-                        Ok(state) => ThreadChange::State(Box::new(state)),
-                        Err(Error::NoThread(_)) => ThreadChange::Reset,
-                        Err(error) => return Err(error),
-                    }),
-                ));
-                Some(threads::thread_row(db, thread).await?.map_or(
-                    WorkspaceChange::ThreadRemoved { thread },
-                    |record| WorkspaceChange::ThreadUpsert {
-                        thread: Box::new(self.summary(record, &db.checkouts)),
-                    },
-                ))
+            ),
+            Key::Summary(thread) => threads::thread_row(db, thread).await?.map_or(
+                WorkspaceChange::ThreadRemoved { thread },
+                |record| WorkspaceChange::ThreadUpsert {
+                    thread: Box::new(self.summary(record, &db.checkouts)),
+                },
+            ),
+            Key::State(thread) => {
+                let change = match self.state(db, thread).await {
+                    Ok(state) => ThreadChange::State(Box::new(state)),
+                    Err(Error::NoThread(_)) => ThreadChange::Reset,
+                    Err(error) => return Err(error),
+                };
+                return Ok(Some((Some(thread), Payload::Thread(change))));
             }
-            Effect::Entry(entry) => {
-                thread_change =
-                    transcript::changed_entry(db, entry)
-                        .await?
-                        .map(|(thread, entry)| {
-                            (
-                                Some(thread),
-                                Payload::Thread(ThreadChange::Upsert(vec![entry])),
-                            )
-                        });
-                None
+            Key::Entry(entry) => {
+                return Ok(transcript::changed_entry(db, entry)
+                    .await?
+                    .map(|(thread, entry)| {
+                        (
+                            Some(thread),
+                            Payload::Thread(ThreadChange::Upsert(vec![entry])),
+                        )
+                    }));
             }
-            Effect::Draft(draft) => Some(drafts::summary(db, draft).await?.map_or(
+            Key::Draft(draft) => drafts::summary(db, draft).await?.map_or(
                 WorkspaceChange::DraftRemoved { draft },
                 |draft| WorkspaceChange::DraftSummaryUpsert {
                     draft: Box::new(draft),
                 },
-            )),
-            Effect::Child(thread) => Some(delegations::read_child(db, thread).await?.map_or(
+            ),
+            Key::Child(thread) => delegations::read_child(db, thread).await?.map_or(
                 WorkspaceChange::ChildRemoved { thread },
                 |task| WorkspaceChange::ChildUpsert {
                     child: Box::new(self.child(db, &task)),
                 },
-            )),
-            Effect::CheckoutPaths => None,
+            ),
+            Key::CheckoutPaths => return Ok(None),
         };
-        Ok([
-            directory.map(|change| (None, Payload::Directory(change))),
-            thread_change,
-        ])
+        Ok(Some((None, Payload::Directory(directory))))
     }
 
     pub(super) fn summary(

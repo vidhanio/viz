@@ -35,7 +35,8 @@ use sqlx::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    broadcast::{Change, Effect, LiveViews, Publication, Record, Views},
+    broadcast::{Change, LiveViews, Publication, Record, Views},
+    capture::{Capture, Key, Touched},
     git::{CheckoutInfo, Checkouts},
     ids::StoredId as _,
 };
@@ -46,11 +47,17 @@ const READERS: u32 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Hook = Box<dyn FnOnce(&mut Views) + Send>;
-type Job = Box<
-    dyn for<'a> FnOnce(&'a mut SqliteConnection, &'a Publication, &'a mut Views) -> JobFuture<'a>
-        + Send,
->;
+type Job = Box<dyn for<'a> FnOnce(&'a mut Writer, &'a Publication) -> JobFuture<'a> + Send>;
+type Captured = std::sync::mpsc::Receiver<Result<Vec<Touched>, Error>>;
 type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+/// What the writer task owns: its connection, the rows its preupdate hook
+/// captured, and the views it publishes.
+struct Writer {
+    connection: SqliteConnection,
+    rows: Captured,
+    views: Views,
+}
 
 enum WriterMessage {
     Job(Job),
@@ -71,7 +78,7 @@ pub(crate) struct Tx<'a> {
     after: Vec<Hook>,
     views: &'a mut Views,
     live_change: Option<Record>,
-    pub(super) effects: BTreeSet<Effect>,
+    pub(super) keys: BTreeSet<Key>,
     pub(super) checkouts: Arc<Checkouts>,
     pub(super) peers: Arc<HashSet<String>>,
 }
@@ -124,15 +131,15 @@ impl Tx<'_> {
             .fetch_all(&mut **self)
             .await?;
         for id in threads {
-            self.effects
-                .insert(Effect::Thread(viz_protocol::ThreadId::from_stored(&id)?));
+            self.keys
+                .extend(Key::thread(viz_protocol::ThreadId::from_stored(&id)?));
         }
         if sqlx::query_scalar!("SELECT path FROM projects WHERE path = ?1", path)
             .fetch_optional(&mut **self)
             .await?
             .is_some()
         {
-            self.effects.insert(Effect::Project(path));
+            self.keys.insert(Key::Project(path));
         }
         Ok(())
     }
@@ -196,6 +203,8 @@ pub enum DatabaseError {
         #[source]
         source: MigrateError,
     },
+    #[error("the change capture does not match {path}: {problem}")]
+    Capture { path: PathBuf, problem: String },
     #[error("starting the database writer")]
     Writer(#[source] std::io::Error),
 }
@@ -226,6 +235,7 @@ impl Database {
             .execute(&mut writer)
             .await
             .map_err(opening)?;
+        let rows = capture(&mut writer, path).await?;
         let (views, live) = watch::channel(Arc::new(LiveViews::new(0)));
         let (jobs, inbox) = mpsc::unbounded_channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -235,7 +245,12 @@ impl Database {
         thread::Builder::new()
             .name("viz-sqlite-writer".to_owned())
             .spawn(move || {
-                runtime.block_on(run_writer(writer, inbox, broadcast, views));
+                let writer = Writer {
+                    connection: writer,
+                    rows,
+                    views: Views::new(views),
+                };
+                runtime.block_on(run_writer(writer, inbox, broadcast));
             })
             .map_err(DatabaseError::Writer)?;
         let readers = SqlitePoolOptions::new()
@@ -284,13 +299,15 @@ impl Database {
         F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
     {
         let (reply, result) = oneshot::channel();
-        let job: Job = Box::new(move |connection, broadcast, views| {
+        let job: Job = Box::new(move |writer, broadcast| {
             Box::pin(async move {
-                let outcome = AssertUnwindSafe(transact(connection, broadcast, views, write))
+                let outcome = AssertUnwindSafe(transact(writer, broadcast, write))
                     .catch_unwind()
                     .await;
                 let outcome = match outcome {
-                    Ok(outcome) => outcome.map(|commit| commit.dispatch(broadcast, views)),
+                    Ok(outcome) => {
+                        outcome.map(|commit| commit.dispatch(broadcast, &mut writer.views))
+                    }
                     Err(payload) => {
                         tracing::error!(
                             panic = panic_message(payload.as_ref()),
@@ -325,8 +342,9 @@ impl Database {
         thread: viz_protocol::ThreadId,
         notice: viz_protocol::SessionNotice,
     ) {
-        let job: Job = Box::new(move |_connection, broadcast, views| {
+        let job: Job = Box::new(move |writer, broadcast| {
             Box::pin(async move {
+                let views = &writer.views;
                 let seq = views.revision() + 1;
                 match Record::encode(
                     seq,
@@ -354,9 +372,9 @@ impl Database {
 
     /// Releases one app's watch on `thread`.
     pub(super) fn close_watch(&self, thread: viz_protocol::ThreadId) {
-        let job: Job = Box::new(move |_connection, _journal, views| {
+        let job: Job = Box::new(move |writer, _broadcast| {
             Box::pin(async move {
-                if !views.close_watch(thread) {
+                if !writer.views.close_watch(thread) {
                     tracing::warn!(%thread, "closing an unregistered live watch");
                 }
             })
@@ -379,22 +397,45 @@ impl Database {
     }
 }
 
+/// Installs the writer's preupdate hook, which copies the keys of every row a
+/// write touches, and returns where they arrive.
+async fn capture(writer: &mut SqliteConnection, path: &Path) -> Result<Captured, DatabaseError> {
+    let capture = Capture::resolve(writer)
+        .await
+        .map_err(|problem| DatabaseError::Capture {
+            path: path.to_owned(),
+            problem,
+        })?;
+    let (captured, rows) = std::sync::mpsc::channel();
+    writer
+        .lock_handle()
+        .await
+        .map_err(|source| DatabaseError::Open {
+            path: path.to_owned(),
+            source,
+        })?
+        .set_preupdate_hook(move |row| {
+            let touched = capture.touched(&row);
+            if !matches!(&touched, Ok(keys) if keys.is_empty()) {
+                drop(captured.send(touched));
+            }
+        });
+    Ok(rows)
+}
+
 #[expect(
     clippy::future_not_send,
     reason = "the writer's transaction jobs are non-Send and run on its dedicated current-thread runtime"
 )]
 async fn run_writer(
-    mut connection: SqliteConnection,
+    mut writer: Writer,
     mut inbox: mpsc::UnboundedReceiver<WriterMessage>,
     broadcast: Arc<Publication>,
-    live: watch::Sender<Arc<LiveViews>>,
 ) {
-    let mut views = Views::new(live);
     while let Some(message) = inbox.recv().await {
         match message {
             WriterMessage::Job(job) => {
-                let outcome =
-                    AssertUnwindSafe(job(&mut connection, &broadcast, &mut views)).catch_unwind();
+                let outcome = AssertUnwindSafe(job(&mut writer, &broadcast)).catch_unwind();
                 if let Err(payload) = outcome.await {
                     tracing::error!(
                         panic = panic_message(payload.as_ref()),
@@ -404,12 +445,12 @@ async fn run_writer(
             }
             WriterMessage::Close(reply) => {
                 if let Err(error) = sqlx::query("PRAGMA optimize")
-                    .execute(&mut connection)
+                    .execute(&mut writer.connection)
                     .await
                 {
                     tracing::debug!(%error, "PRAGMA optimize failed on database shutdown");
                 }
-                drop(connection);
+                drop(writer);
                 if reply.send(()).is_err() {
                     tracing::debug!("shutdown caller stopped waiting");
                 }
@@ -467,43 +508,40 @@ impl<T> Committed<T> {
 }
 
 async fn transact<T, F>(
-    connection: &mut SqliteConnection,
+    writer: &mut Writer,
     broadcast: &Publication,
-    views: &mut Views,
     write: F,
 ) -> Result<Committed<T>, Error>
 where
     T: Send,
     F: for<'a, 'b> AsyncFnOnce(&'a mut Tx<'b>) -> Result<T, Error> + Send + 'static,
 {
-    let (captured, rows) = std::sync::mpsc::channel();
-    connection
-        .lock_handle()
-        .await?
-        .set_preupdate_hook(move |row| {
-            let effects = Effect::capture(&row);
-            if !matches!(&effects, Ok(keys) if keys.is_empty()) {
-                drop(captured.send(effects));
-            }
-        });
-    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+    // What an earlier write captured before it rolled back is not a change.
+    writer.rows.try_iter().for_each(drop);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the writer's one top-level transaction; capture cannot roll back with a savepoint"
+    )]
+    let mut transaction = writer.connection.begin_with("BEGIN IMMEDIATE").await?;
     let mut tx = Tx {
         connection: &mut transaction,
         after: Vec::new(),
-        effects: BTreeSet::new(),
+        keys: BTreeSet::new(),
         live_change: None,
         checkouts: Arc::clone(&broadcast.checkouts.borrow()),
         peers: Arc::clone(&broadcast.peers.borrow()),
-        views,
+        views: &mut writer.views,
     };
     let value = write(&mut tx).await?;
-    for effects in rows.try_iter() {
-        tx.effects.extend(effects?);
+    let mut touched = BTreeSet::new();
+    for rows in writer.rows.try_iter() {
+        touched.extend(rows?);
     }
-    let paths_changed =
-        tx.effects.contains(&Effect::CheckoutPaths) && tx.reconcile_membership().await?;
-    let effects = std::mem::take(&mut tx.effects);
-    let mut changes = broadcast.records(&mut tx, effects).await?;
+    let resolved = Touched::resolve(&mut tx, touched).await?;
+    tx.keys.extend(resolved);
+    let paths_changed = tx.keys.contains(&Key::CheckoutPaths) && tx.reconcile_membership().await?;
+    let keys = std::mem::take(&mut tx.keys);
+    let mut changes = broadcast.records(&mut tx, keys).await?;
     if let Some(mut live) = tx.live_change {
         live.seq = changes
             .last()
