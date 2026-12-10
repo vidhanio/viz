@@ -200,7 +200,7 @@ macro_rules! methods {
 /// The operations registry: every wire method, supplied to a callback macro
 /// that generates one surface from it.
 ///
-/// Operations a CLI command projects directly sit in a `cli <noun> <Group>`
+/// Operations a CLI command projects directly sit in a `cli "<path>" <Group>`
 /// block, each under its verb; the rest are `internal`. A row reads
 ///
 /// ```text
@@ -216,17 +216,29 @@ macro_rules! operations {
     ($callback:ident $(, $next:ident)?) => {
         $callback! {
             $($next)?
-            cli env EnvOperation {
+            cli "env" EnvOperation {
                 List: service $crate::ListEnvironments => "environments.list", EnvironmentList, OP, plain, Small;
             }
-            cli thread ThreadOperation {
+            cli "thread" ThreadOperation {
+                List: service $crate::ListThreads => "threads.list", ThreadList, OP_PEER, plain, Small;
+                Read: service $crate::ListEntries => "thread.entries", EntryPage, OP_PEER, plain, Small;
+                Stop: service $crate::StopThread => "thread.stop", Stopped, OP_PEER, plain, Small;
+                Update: service $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned, Small;
+                Move: service $crate::MoveThread => "thread.move", Moved, OP_PEER, plain, Small;
+                Configure: service $crate::ConfigureThread => "thread.configure", Empty, OP, plain, Small;
+                Search: service $crate::SearchThreads => "threads.search", SearchHits, OP_PEER, plain, Small;
+                Fork: service $crate::ForkThread => "thread.fork", Launched, OP_PEER, plain, Small;
                 RetrySetup: service $crate::RetrySetup => "thread.retry_setup", Empty, OP, plain, Small;
                 Delete: service $crate::DeleteThread => "thread.delete", ThreadDeleted, OP, plain, Small;
-                Fork: service $crate::ForkThread => "thread.fork", Launched, OP_PEER, plain, Small;
             }
-            cli harness HarnessOperation {
+            cli "harness" HarnessOperation {
                 List: service $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER, plain, Small;
                 Options: service $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER, plain, Small;
+            }
+            cli "thread draft" DraftOperation {
+                Read: service $crate::ReadDraft => "draft.read", Option<DraftBody>, OP, plain, Small;
+                Set: service $crate::SaveDraft => "draft.save", DraftWritten, OP, revisioned, Small;
+                Clear: service $crate::DeleteDraft => "draft.delete", DraftWritten, OP, revisioned, Small;
             }
             internal {
                 service $crate::ReadBlob => "blob.read", BlobContent, OP, plain, Bulk;
@@ -244,17 +256,10 @@ macro_rules! operations {
                 service $crate::WaitThread => "thread.wait", WaitResult, OP_PEER, plain, Small;
                 service $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER, plain, Small;
                 service $crate::ListRequests => "requests.list", RequestPage, OP_PEER, plain, Small;
-                service $crate::ListThreads => "threads.list", ThreadList, OP_PEER, plain, Small;
-                service $crate::UpdateThread => "thread.update", ThreadUpdated, OP_PEER, revisioned, Small;
                 service $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned, Small;
-                service $crate::ConfigureThread => "thread.configure", Empty, OP, plain, Small;
-                service $crate::StopThread => "thread.stop", Stopped, OP_PEER, plain, Small;
                 service $crate::CancelWork => "thread.cancel_work", Empty, OP, plain, Small;
                 service $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER, plain, Small;
                 service $crate::ListProjects => "projects.list", ProjectList, OP_PEER, plain, Small;
-                service $crate::ReadDraft => "draft.read", Option<DraftBody>, OP, plain, Small;
-                service $crate::SaveDraft => "draft.save", DraftWritten, OP, revisioned, Small;
-                service $crate::DeleteDraft => "draft.delete", DraftWritten, OP, revisioned, Small;
                 service $crate::CreateProject => "project.create", ProjectResult, OP_PEER, plain, Small;
                 service $crate::RenameProject => "project.rename", Empty, OP_PEER, revisioned, Small;
                 service $crate::BrowseFolders => "folders.browse", FolderEntries, OP, plain, Small;
@@ -270,13 +275,10 @@ macro_rules! operations {
                 session $crate::Watch => "thread.watch", Snapshot<ThreadSnapshot>, OP, plain, Small;
                 session $crate::WatchWorkspace => "workspace.watch", DirectoryPage, OP, plain, Small;
                 session $crate::Unwatch => "thread.unwatch", Empty, OP, plain, Small;
-                service $crate::SearchThreads => "threads.search", SearchHits, OP_PEER, plain, Small;
-                service $crate::ListEntries => "thread.entries", EntryPage, OP_PEER, plain, Small;
                 service $crate::AnswerRequest => "thread.answer", AnsweredRequest, OP_PEER, plain, Small;
                 service $crate::ListBranches => "project.branches", BranchList, OP_PEER, plain, Small;
                 service $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER, plain, Small;
                 service $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER, plain, Small;
-                service $crate::MoveThread => "thread.move", Moved, OP_PEER, plain, Small;
             }
         }
     };
@@ -287,7 +289,7 @@ macro_rules! operations {
 macro_rules! flat_operations {
     (
         $callback:ident
-        $(cli $noun:ident $group:ident {
+        $(cli $path:literal $group:ident {
             $($verb:ident: $lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*
         })*
         internal {

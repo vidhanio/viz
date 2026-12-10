@@ -9,11 +9,12 @@ use viz_client::{
     HydrateThreadState as _, Submission,
     protocol::{
         AnswerRequest, Body, CancelWork, ConfigureThread, DeleteDraft, DeleteThread, Draft,
-        DraftId, DraftTarget, DraftWritten, Empty, Entry, EntryAnchor, EntryData, ForkThread,
-        HarnessRequestId, Launched, ListEntries, ListThreads, MoveThread, OptionChange, OptionKind,
-        OptionValue, Patch, Prompt, ReadDraft, ReadThreadState, RetrySetup, RunId, SaveDraft,
-        SearchThreads, SendInput, StopScope, StopThread, ThreadDeleted, ThreadId, ThreadState,
-        TriageAction, TriageThread, UpdateThread, WorkItem, WorktreeTarget,
+        DraftBody, DraftId, DraftTarget, DraftWritten, Empty, Entry, EntryAnchor, EntryData,
+        EntryPage, ForkThread, HarnessRequestId, Launched, ListEntries, ListThreads, MoveThread,
+        Moved, OptionChange, OptionKind, OptionValue, Patch, Prompt, ReadDraft, ReadThreadState,
+        RetrySetup, RunId, SaveDraft, SearchHits, SearchThreads, SendInput, StopScope, StopThread,
+        Stopped, ThreadDeleted, ThreadId, ThreadList, ThreadState, ThreadUpdated, TriageAction,
+        TriageThread, UpdateThread, WorkItem, WorktreeTarget,
     },
     time::now_ms,
     triage::ThreadTriage as _,
@@ -26,7 +27,7 @@ use crate::{
     context::{Assignment, Context, Exit, WireName as _, WriteText},
     error::{Error, Result},
     launch::{Accepted, KeyArgs, LaunchArgs},
-    operation::{Leaf, ThreadOperation},
+    operation::{DraftOperation, Leaf, ThreadOperation},
     project::ProjectRef,
     question::{AnswerArgs, Question},
     wait::{Timeout, WaitArgs, Waited},
@@ -37,30 +38,8 @@ use crate::{
 pub enum ThreadCommand {
     /// Start a thread, and print its ID and first run.
     New(NewArgs),
-    /// List threads, those needing attention first.
-    List {
-        /// List archived threads instead.
-        #[arg(long)]
-        archived: bool,
-        /// Only threads in this project (path, name, or ID).
-        #[arg(long)]
-        project: Option<ProjectRef>,
-        /// At most this many.
-        #[arg(short = 'n', long, default_value_t = 30)]
-        limit: usize,
-    },
     /// Show a thread's status, checkout, options, and open questions.
     Show { thread: ThreadId },
-    /// Print a thread's recent conversation.
-    Read {
-        thread: ThreadId,
-        /// At most this many entries.
-        #[arg(short = 'n', long, default_value_t = 50)]
-        limit: u16,
-        /// Include tool calls and thinking.
-        #[arg(short, long)]
-        verbose: bool,
-    },
     /// Send a message, and print the run it became. A busy thread is
     /// steered: its running turn stops at the next safe point and this
     /// message runs next.
@@ -76,47 +55,18 @@ pub enum ThreadCommand {
         #[command(flatten)]
         timeout: Timeout,
     },
-    /// Stop the running turn, moving any pending input into the thread's
-    /// draft.
-    Stop {
-        thread: ThreadId,
-        /// Also cancel queued runs and stop the thread's subagents.
-        #[arg(long, conflicts_with = "run")]
-        all: bool,
-        /// Stop only this run, running or queued.
-        #[arg(long)]
-        run: Option<RunId>,
-    },
-    /// Rename a thread, or file it under another project. Its checkout
-    /// stays where it is; `move` changes that.
-    Update(UpdateArgs),
     /// Archive a thread.
     Archive { thread: ThreadId },
     /// Restore an archived thread.
     Unarchive { thread: ThreadId },
-    /// Move an idle thread to another checkout of its project's repository,
-    /// where its conversation continues.
-    Move(MoveArgs),
-    /// Set harness options in order, such as `model=…`; `viz thread show`
-    /// lists them.
-    Configure {
-        thread: ThreadId,
-        /// `option=value`.
-        #[arg(required = true, value_parser = Assignment::parse)]
-        settings: Vec<Assignment>,
-    },
-    /// Search every thread's transcript.
-    Search {
-        #[arg(required = true)]
-        query: Vec<String>,
-        /// At most this many matches.
-        #[arg(short = 'n', long, default_value_t = 20)]
-        limit: u16,
-    },
     /// Read, save, or discard a thread's unsent draft.
+    ///
+    /// A thread has one draft, the one its composer shows; every change
+    /// names the revision it replaces, so it never overwrites an edit it has
+    /// not seen.
     Draft {
         #[command(subcommand)]
-        command: DraftCommand,
+        command: DraftOperation,
     },
     /// Answer a question a thread is waiting on, as the user. A delegating
     /// agent answers its subagent with `viz agent answer`.
@@ -183,6 +133,8 @@ pub struct MessageArgs {
     wait: WaitArgs,
 }
 
+/// Rename a thread, or file it under another project. Its checkout stays
+/// where it is; `move` changes that.
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("change")
@@ -206,6 +158,8 @@ pub struct UpdateArgs {
     no_project: bool,
 }
 
+/// Move an idle thread to another checkout of its project's repository,
+/// where its conversation continues.
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("destination")
@@ -230,32 +184,6 @@ pub struct MoveArgs {
     /// With `--new-worktree`, the new branch's name.
     #[arg(long, requires = "new_worktree")]
     branch: Option<String>,
-}
-
-/// `viz thread draft`. A thread has one draft, the one its composer shows;
-/// every change names the revision it replaces, so it never overwrites an
-/// edit it has not seen.
-#[derive(Debug, Subcommand)]
-pub enum DraftCommand {
-    /// Print a thread's draft and its revision.
-    Read { thread: ThreadId },
-    /// Save a thread's draft. Without `--revision` the thread must have no
-    /// draft; with it, the draft must still be at that revision.
-    Set {
-        thread: ThreadId,
-        #[arg(required = true)]
-        text: Vec<String>,
-        /// The revision `viz thread draft read` printed.
-        #[arg(long)]
-        revision: Option<u64>,
-    },
-    /// Discard a thread's draft, if it is still at `--revision`.
-    Clear {
-        thread: ThreadId,
-        /// The revision `viz thread draft read` printed.
-        #[arg(long)]
-        revision: u64,
-    },
 }
 
 /// A result about one thread, as `--json` prints it: the thread's ID beside
@@ -287,17 +215,7 @@ impl ThreadCommand {
     pub async fn run(self, context: &Context) -> Result<Exit> {
         match self {
             Self::New(new) => new.run(context).await,
-            Self::List {
-                archived,
-                project,
-                limit,
-            } => Self::list(context, archived, project, limit).await,
             Self::Show { thread } => Self::show(context, thread).await,
-            Self::Read {
-                thread,
-                limit,
-                verbose,
-            } => Self::read(context, thread, limit, verbose).await,
             Self::Send(message) => message.run(context).await,
             Self::Wait {
                 thread,
@@ -307,19 +225,12 @@ impl ThreadCommand {
                 let waited = Waited::for_thread(context, thread, run, timeout).await;
                 Waited::settle(thread, waited)?.print(context)
             }
-            Self::Stop { thread, all, run } => Self::stop(context, thread, all, run).await,
-            Self::Update(update) => update.run(context).await,
             Self::Archive { thread } => {
                 Self::triage(context, thread, TriageAction::Archive, "archived").await
             }
             Self::Unarchive { thread } => {
                 Self::triage(context, thread, TriageAction::Unarchive, "restored").await
             }
-            Self::Move(destination) => destination.run(context).await,
-            Self::Configure { thread, settings } => {
-                Self::configure(context, thread, settings).await
-            }
-            Self::Search { query, limit } => Self::search(context, query.join(" "), limit).await,
             Self::Draft { command } => command.run(context).await,
             Self::Answer {
                 thread,
@@ -361,44 +272,6 @@ impl ThreadCommand {
         })
     }
 
-    async fn list(
-        context: &Context,
-        archived: bool,
-        project: Option<ProjectRef>,
-        limit: usize,
-    ) -> Result<Exit> {
-        let mut threads = context
-            .client
-            .request(&ListThreads {
-                archived: Some(archived),
-                project: ProjectRef::optional_path(project, &context.client).await?,
-            })
-            .await?
-            .threads;
-        threads.sort_by_key(viz_client::protocol::ThreadSummary::triage_order);
-        threads.truncate(limit);
-        context.print(&threads, |out| {
-            for thread in &threads {
-                let title = if thread.title.is_empty() {
-                    "Untitled"
-                } else {
-                    &thread.title
-                };
-                write!(
-                    out,
-                    "{}  {:<7}  {title}",
-                    thread.id,
-                    thread.status.wire_name()
-                )?;
-                match thread.parent {
-                    Some(parent) => writeln!(out, "  (child of {parent})")?,
-                    None => writeln!(out)?,
-                }
-            }
-            Ok(())
-        })
-    }
-
     async fn show(context: &Context, thread: ThreadId) -> Result<Exit> {
         let mut state = context
             .client
@@ -420,42 +293,6 @@ impl ThreadCommand {
         context.print(&shown, |out| shown.write_text(out))
     }
 
-    async fn read(context: &Context, thread: ThreadId, limit: u16, verbose: bool) -> Result<Exit> {
-        let entries = context
-            .client
-            .request(&ListEntries {
-                thread,
-                anchor: EntryAnchor::Latest,
-                limit: Some(limit),
-            })
-            .await?
-            .entries;
-        let transcript = Transcript { entries, verbose };
-        context.print(&transcript.entries, |out| transcript.write_text(out))
-    }
-
-    async fn stop(
-        context: &Context,
-        thread: ThreadId,
-        all: bool,
-        run: Option<RunId>,
-    ) -> Result<Exit> {
-        let scope = match (all, run) {
-            (true, _) => StopScope::All,
-            (false, Some(run)) => StopScope::Run { run },
-            (false, None) => StopScope::Turn,
-        };
-        let stopped = context
-            .client
-            .request(&StopThread { thread, scope })
-            .await?;
-        let stopped = Of {
-            thread,
-            result: stopped,
-        };
-        context.print(&stopped, |out| writeln!(out, "stopped {thread}"))
-    }
-
     async fn triage(
         context: &Context,
         thread: ThreadId,
@@ -471,78 +308,6 @@ impl ThreadCommand {
             result: triaged,
         };
         context.print(&triaged, |out| writeln!(out, "{done} {thread}"))
-    }
-
-    async fn configure(
-        context: &Context,
-        thread: ThreadId,
-        settings: Vec<Assignment>,
-    ) -> Result<Exit> {
-        let state = context
-            .client
-            .request(&ReadThreadState { thread })
-            .await?
-            .state;
-        let mut changes = Vec::with_capacity(settings.len());
-        for Assignment { name, value } in settings {
-            let Some(option) = state.options.iter().find(|option| option.id == name) else {
-                let available: Vec<_> = state
-                    .options
-                    .iter()
-                    .map(|option| option.id.as_str())
-                    .collect();
-                return Err(Error::NoOption {
-                    thread,
-                    option: name,
-                    available: available.join(", "),
-                });
-            };
-            let value = match option.kind {
-                OptionKind::Select => OptionValue::Select(value),
-                OptionKind::Boolean => match value.parse() {
-                    Ok(on) => OptionValue::Boolean(on),
-                    Err(_) => {
-                        return Err(Error::NotBoolean {
-                            option: name,
-                            value,
-                        });
-                    }
-                },
-            };
-            changes.push(OptionChange {
-                option: name,
-                value,
-            });
-        }
-        context
-            .client
-            .request(&ConfigureThread {
-                thread,
-                changes: changes.clone(),
-            })
-            .await?;
-        let configured = Of {
-            thread,
-            result: Configured { changes },
-        };
-        context.print(&configured, |out| writeln!(out, "configured {thread}"))
-    }
-
-    async fn search(context: &Context, query: String, limit: u16) -> Result<Exit> {
-        let hits = context
-            .client
-            .request(&SearchThreads {
-                query,
-                limit: Some(limit),
-            })
-            .await?
-            .hits;
-        context.print(&hits, |out| {
-            for hit in &hits {
-                writeln!(out, "{}  {}", hit.thread, hit.snippet)?;
-            }
-            Ok(())
-        })
     }
 
     async fn answer(
@@ -597,144 +362,6 @@ impl MessageArgs {
         });
         let accepted = Accepted::submit(context, submission, self.key.key()).await?;
         accepted.print_or_wait(context, self.wait).await
-    }
-}
-
-impl UpdateArgs {
-    async fn run(self, context: &Context) -> Result<Exit> {
-        let title = match (self.title, self.clear_title) {
-            (Some(title), _) => Patch::Set(title),
-            (None, true) => Patch::Clear,
-            (None, false) => Patch::Keep,
-        };
-        let project = match (self.project, self.no_project) {
-            (Some(project), _) => Patch::Set(project.path(&context.client).await?),
-            (None, true) => Patch::Clear,
-            (None, false) => Patch::Keep,
-        };
-        let thread = self.thread;
-        let updated = context
-            .client
-            .request(&UpdateThread {
-                thread,
-                title,
-                project,
-            })
-            .await?;
-        let updated = Of {
-            thread,
-            result: updated,
-        };
-        context.print(&updated, |out| {
-            let project = updated.result.project.as_deref().unwrap_or("no project");
-            writeln!(out, "{thread}: {} ({project})", updated.result.title)
-        })
-    }
-}
-
-impl MoveArgs {
-    async fn run(self, context: &Context) -> Result<Exit> {
-        let thread = self.thread;
-        let worktree = match (self.worktree, self.local) {
-            (Some(path), _) => WorktreeTarget::Existing { path },
-            (None, true) => WorktreeTarget::Local,
-            (None, false) => WorktreeTarget::New {
-                base: self.base,
-                branch: self.branch,
-            },
-        };
-        let moved = context
-            .client
-            .request(&MoveThread { thread, worktree })
-            .await?;
-        let moved = Of {
-            thread,
-            result: moved,
-        };
-        context.print(&moved, |out| {
-            writeln!(out, "moved {thread} to {}", moved.result.cwd)
-        })
-    }
-}
-
-impl DraftCommand {
-    async fn run(self, context: &Context) -> Result<Exit> {
-        match self {
-            Self::Read { thread } => {
-                let draft = context
-                    .client
-                    .request(&ReadDraft {
-                        draft: DraftId::for_thread(thread),
-                    })
-                    .await?;
-                context.print(&draft, |out| match &draft {
-                    Some(draft) => writeln!(
-                        out,
-                        "revision {}\n{}",
-                        draft.revision,
-                        draft.prompt.display_text()
-                    ),
-                    None => writeln!(out, "no draft"),
-                })
-            }
-            Self::Set {
-                thread,
-                text,
-                revision,
-            } => {
-                let draft = Draft {
-                    id: DraftId::for_thread(thread),
-                    target: DraftTarget::Thread { thread },
-                    prompt: Prompt::new(text.join(" ")),
-                    updated_at: now_ms(),
-                };
-                let written = context
-                    .client
-                    .request(&SaveDraft {
-                        draft,
-                        expected_revision: revision,
-                    })
-                    .await?;
-                Self::written(context, thread, written)
-            }
-            Self::Clear { thread, revision } => {
-                let written = context
-                    .client
-                    .request(&DeleteDraft {
-                        draft: DraftId::for_thread(thread),
-                        expected_revision: revision,
-                    })
-                    .await?;
-                Self::written(context, thread, written)
-            }
-        }
-    }
-
-    /// Prints what a save or discard did; a conflict exits with
-    /// [`Exit::Conflict`].
-    fn written(context: &Context, thread: ThreadId, written: DraftWritten) -> Result<Exit> {
-        let exit = match written {
-            DraftWritten::Saved { .. } | DraftWritten::Deleted => Exit::Success,
-            DraftWritten::Conflict { .. } => Exit::Conflict,
-        };
-        let written = Of {
-            thread,
-            result: written,
-        };
-        context.print(&written, |out| match written.result {
-            DraftWritten::Saved { revision } => writeln!(out, "saved revision {revision}"),
-            DraftWritten::Deleted => writeln!(out, "discarded the draft"),
-            DraftWritten::Conflict {
-                revision: Some(revision),
-            } => writeln!(
-                out,
-                "the draft is at revision {revision}; read it again before changing it"
-            ),
-            DraftWritten::Conflict { revision: None } => {
-                writeln!(out, "the thread has no draft")
-            }
-        })?;
-        Ok(exit)
     }
 }
 
@@ -854,7 +481,7 @@ impl Leaf for RetrySetup {
         ready(Ok(*args))
     }
 
-    fn present(Self { thread }: Self, _: Empty, context: &Context) -> Result<Exit> {
+    fn present(Self { thread }: Self, _: Self, _: Empty, context: &Context) -> Result<Exit> {
         context.print(&thread, |out| writeln!(out, "retrying setup of {thread}"))
     }
 }
@@ -866,7 +493,7 @@ impl Leaf for ForkThread {
         ready(Ok(args.clone()))
     }
 
-    fn present(_: Self, response: Launched, context: &Context) -> Result<Exit> {
+    fn present(_: Self, _: Self, response: Launched, context: &Context) -> Result<Exit> {
         context.print(&response, |out| writeln!(out, "{}", response.thread))
     }
 }
@@ -880,6 +507,7 @@ impl Leaf for DeleteThread {
 
     fn present(
         Self { thread, .. }: Self,
+        _: Self,
         response: ThreadDeleted,
         context: &Context,
     ) -> Result<Exit> {
@@ -904,4 +532,427 @@ impl Leaf for DeleteThread {
         })?;
         Ok(exit)
     }
+}
+
+/// List threads, those needing attention first.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// List archived threads instead.
+    #[arg(long)]
+    archived: bool,
+    /// Only threads in this project (path, name, or ID).
+    #[arg(long)]
+    project: Option<ProjectRef>,
+    /// At most this many.
+    #[arg(short = 'n', long, default_value_t = 30)]
+    limit: usize,
+}
+
+impl Leaf for ListThreads {
+    type Args = ListArgs;
+
+    async fn params(args: &ListArgs, context: &Context) -> Result<Self> {
+        Ok(Self {
+            archived: Some(args.archived),
+            project: ProjectRef::optional_path(args.project.clone(), &context.client).await?,
+        })
+    }
+
+    fn present(args: ListArgs, _: Self, response: ThreadList, context: &Context) -> Result<Exit> {
+        let mut threads = response.threads;
+        threads.sort_by_key(viz_client::protocol::ThreadSummary::triage_order);
+        threads.truncate(args.limit);
+        context.print(&threads, |out| {
+            for thread in &threads {
+                let title = if thread.title.is_empty() {
+                    "Untitled"
+                } else {
+                    &thread.title
+                };
+                write!(
+                    out,
+                    "{}  {:<7}  {title}",
+                    thread.id,
+                    thread.status.wire_name()
+                )?;
+                match thread.parent {
+                    Some(parent) => writeln!(out, "  (child of {parent})")?,
+                    None => writeln!(out)?,
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Print a thread's recent conversation.
+#[derive(Debug, Args)]
+pub struct ReadArgs {
+    thread: ThreadId,
+    /// At most this many entries.
+    #[arg(short = 'n', long, default_value_t = 50)]
+    limit: u16,
+    /// Include tool calls and thinking.
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+impl Leaf for ListEntries {
+    type Args = ReadArgs;
+
+    fn params(args: &ReadArgs, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(Self {
+            thread: args.thread,
+            anchor: EntryAnchor::Latest,
+            limit: Some(args.limit),
+        }))
+    }
+
+    fn present(args: ReadArgs, _: Self, response: EntryPage, context: &Context) -> Result<Exit> {
+        let transcript = Transcript {
+            entries: response.entries,
+            verbose: args.verbose,
+        };
+        context.print(&transcript.entries, |out| transcript.write_text(out))
+    }
+}
+
+/// Stop the running turn, moving any pending input into the thread's draft.
+#[derive(Debug, Args)]
+pub struct StopArgs {
+    thread: ThreadId,
+    /// Also cancel queued runs and stop the thread's subagents.
+    #[arg(long, conflicts_with = "run")]
+    all: bool,
+    /// Stop only this run, running or queued.
+    #[arg(long)]
+    run: Option<RunId>,
+}
+
+impl Leaf for StopThread {
+    type Args = StopArgs;
+
+    fn params(args: &StopArgs, _: &Context) -> impl Future<Output = Result<Self>> {
+        let scope = match (args.all, args.run) {
+            (true, _) => StopScope::All,
+            (false, Some(run)) => StopScope::Run { run },
+            (false, None) => StopScope::Turn,
+        };
+        ready(Ok(Self {
+            thread: args.thread,
+            scope,
+        }))
+    }
+
+    fn present(
+        _: StopArgs,
+        Self { thread, .. }: Self,
+        response: Stopped,
+        context: &Context,
+    ) -> Result<Exit> {
+        let stopped = Of {
+            thread,
+            result: response,
+        };
+        context.print(&stopped, |out| writeln!(out, "stopped {thread}"))
+    }
+}
+
+impl Leaf for UpdateThread {
+    type Args = UpdateArgs;
+
+    async fn params(args: &UpdateArgs, context: &Context) -> Result<Self> {
+        let title = match (&args.title, args.clear_title) {
+            (Some(title), _) => Patch::Set(title.clone()),
+            (None, true) => Patch::Clear,
+            (None, false) => Patch::Keep,
+        };
+        let project = match (&args.project, args.no_project) {
+            (Some(project), _) => Patch::Set(project.path(&context.client).await?),
+            (None, true) => Patch::Clear,
+            (None, false) => Patch::Keep,
+        };
+        Ok(Self {
+            thread: args.thread,
+            title,
+            project,
+        })
+    }
+
+    fn present(
+        _: UpdateArgs,
+        Self { thread, .. }: Self,
+        response: ThreadUpdated,
+        context: &Context,
+    ) -> Result<Exit> {
+        let updated = Of {
+            thread,
+            result: response,
+        };
+        context.print(&updated, |out| {
+            let project = updated.result.project.as_deref().unwrap_or("no project");
+            writeln!(out, "{thread}: {} ({project})", updated.result.title)
+        })
+    }
+}
+
+impl Leaf for MoveThread {
+    type Args = MoveArgs;
+
+    fn params(args: &MoveArgs, _: &Context) -> impl Future<Output = Result<Self>> {
+        let worktree = match (&args.worktree, args.local) {
+            (Some(path), _) => WorktreeTarget::Existing { path: path.clone() },
+            (None, true) => WorktreeTarget::Local,
+            (None, false) => WorktreeTarget::New {
+                base: args.base.clone(),
+                branch: args.branch.clone(),
+            },
+        };
+        ready(Ok(Self {
+            thread: args.thread,
+            worktree,
+        }))
+    }
+
+    fn present(
+        _: MoveArgs,
+        Self { thread, .. }: Self,
+        response: Moved,
+        context: &Context,
+    ) -> Result<Exit> {
+        let moved = Of {
+            thread,
+            result: response,
+        };
+        context.print(&moved, |out| {
+            writeln!(out, "moved {thread} to {}", moved.result.cwd)
+        })
+    }
+}
+
+/// Set harness options in order, such as `model=…`; `viz thread show` lists
+/// them.
+#[derive(Debug, Args)]
+pub struct ConfigureArgs {
+    thread: ThreadId,
+    /// `option=value`.
+    #[arg(required = true, value_parser = Assignment::parse)]
+    settings: Vec<Assignment>,
+}
+
+impl Leaf for ConfigureThread {
+    type Args = ConfigureArgs;
+
+    /// Reads each value as the kind its option takes on this thread.
+    async fn params(args: &ConfigureArgs, context: &Context) -> Result<Self> {
+        let thread = args.thread;
+        let state = context
+            .client
+            .request(&ReadThreadState { thread })
+            .await?
+            .state;
+        let mut changes = Vec::with_capacity(args.settings.len());
+        for Assignment { name, value } in args.settings.iter().cloned() {
+            let Some(option) = state.options.iter().find(|option| option.id == name) else {
+                let available: Vec<_> = state
+                    .options
+                    .iter()
+                    .map(|option| option.id.as_str())
+                    .collect();
+                return Err(Error::NoOption {
+                    thread,
+                    option: name,
+                    available: available.join(", "),
+                });
+            };
+            let value = match option.kind {
+                OptionKind::Select => OptionValue::Select(value),
+                OptionKind::Boolean => match value.parse() {
+                    Ok(on) => OptionValue::Boolean(on),
+                    Err(_) => {
+                        return Err(Error::NotBoolean {
+                            option: name,
+                            value,
+                        });
+                    }
+                },
+            };
+            changes.push(OptionChange {
+                option: name,
+                value,
+            });
+        }
+        Ok(Self { thread, changes })
+    }
+
+    fn present(
+        _: ConfigureArgs,
+        Self { thread, changes }: Self,
+        _: Empty,
+        context: &Context,
+    ) -> Result<Exit> {
+        let configured = Of {
+            thread,
+            result: Configured { changes },
+        };
+        context.print(&configured, |out| writeln!(out, "configured {thread}"))
+    }
+}
+
+/// Search every thread's transcript.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    #[arg(required = true)]
+    query: Vec<String>,
+    /// At most this many matches.
+    #[arg(short = 'n', long, default_value_t = 20)]
+    limit: u16,
+}
+
+impl Leaf for SearchThreads {
+    type Args = SearchArgs;
+
+    fn params(args: &SearchArgs, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(Self {
+            query: args.query.join(" "),
+            limit: Some(args.limit),
+        }))
+    }
+
+    fn present(_: SearchArgs, _: Self, response: SearchHits, context: &Context) -> Result<Exit> {
+        let hits = response.hits;
+        context.print(&hits, |out| {
+            for hit in &hits {
+                writeln!(out, "{}  {}", hit.thread, hit.snippet)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Print a thread's draft and its revision.
+#[derive(Debug, Args)]
+pub struct DraftReadArgs {
+    thread: ThreadId,
+}
+
+impl Leaf for ReadDraft {
+    type Args = DraftReadArgs;
+
+    fn params(args: &DraftReadArgs, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(Self {
+            draft: DraftId::for_thread(args.thread),
+        }))
+    }
+
+    fn present(
+        _: DraftReadArgs,
+        _: Self,
+        response: Option<DraftBody>,
+        context: &Context,
+    ) -> Result<Exit> {
+        context.print(&response, |out| match &response {
+            Some(draft) => writeln!(
+                out,
+                "revision {}\n{}",
+                draft.revision,
+                draft.prompt.display_text()
+            ),
+            None => writeln!(out, "no draft"),
+        })
+    }
+}
+
+/// Save a thread's draft. Without `--revision` the thread must have no
+/// draft; with it, the draft must still be at that revision.
+#[derive(Debug, Args)]
+pub struct DraftSetArgs {
+    thread: ThreadId,
+    #[arg(required = true)]
+    text: Vec<String>,
+    /// The revision `viz thread draft read` printed.
+    #[arg(long)]
+    revision: Option<u64>,
+}
+
+impl Leaf for SaveDraft {
+    type Args = DraftSetArgs;
+
+    fn params(args: &DraftSetArgs, _: &Context) -> impl Future<Output = Result<Self>> {
+        let thread = args.thread;
+        ready(Ok(Self {
+            draft: Draft {
+                id: DraftId::for_thread(thread),
+                target: DraftTarget::Thread { thread },
+                prompt: Prompt::new(args.text.join(" ")),
+                updated_at: now_ms(),
+            },
+            expected_revision: args.revision,
+        }))
+    }
+
+    fn present(
+        args: DraftSetArgs,
+        _: Self,
+        response: DraftWritten,
+        context: &Context,
+    ) -> Result<Exit> {
+        print_written(context, args.thread, response)
+    }
+}
+
+/// Discard a thread's draft, if it is still at `--revision`.
+#[derive(Debug, Args)]
+pub struct DraftClearArgs {
+    thread: ThreadId,
+    /// The revision `viz thread draft read` printed.
+    #[arg(long)]
+    revision: u64,
+}
+
+impl Leaf for DeleteDraft {
+    type Args = DraftClearArgs;
+
+    fn params(args: &DraftClearArgs, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(Self {
+            draft: DraftId::for_thread(args.thread),
+            expected_revision: args.revision,
+        }))
+    }
+
+    fn present(
+        args: DraftClearArgs,
+        _: Self,
+        response: DraftWritten,
+        context: &Context,
+    ) -> Result<Exit> {
+        print_written(context, args.thread, response)
+    }
+}
+
+/// Prints what a draft save or discard did; a conflict exits with
+/// [`Exit::Conflict`].
+fn print_written(context: &Context, thread: ThreadId, written: DraftWritten) -> Result<Exit> {
+    let exit = match written {
+        DraftWritten::Saved { .. } | DraftWritten::Deleted => Exit::Success,
+        DraftWritten::Conflict { .. } => Exit::Conflict,
+    };
+    let written = Of {
+        thread,
+        result: written,
+    };
+    context.print(&written, |out| match written.result {
+        DraftWritten::Saved { revision } => writeln!(out, "saved revision {revision}"),
+        DraftWritten::Deleted => writeln!(out, "discarded the draft"),
+        DraftWritten::Conflict {
+            revision: Some(revision),
+        } => writeln!(
+            out,
+            "the draft is at revision {revision}; read it again before changing it"
+        ),
+        DraftWritten::Conflict { revision: None } => {
+            writeln!(out, "the thread has no draft")
+        }
+    })?;
+    Ok(exit)
 }

@@ -20,7 +20,7 @@ impl Leaf for ListHarnesses {
         ready(Ok(*args))
     }
 
-    fn present(_: Self, response: HarnessList, context: &Context) -> Result<Exit> {
+    fn present(_: Self, _: Self, response: HarnessList, context: &Context) -> Result<Exit> {
         let harnesses = response.harnesses;
         context.print(&harnesses, |out| {
             for harness in &harnesses {
@@ -38,7 +38,12 @@ impl Leaf for HarnessOptions {
         ready(Ok(args.clone()))
     }
 
-    fn present(_: Self, response: HarnessOptionsResult, context: &Context) -> Result<Exit> {
+    fn present(
+        _: Self,
+        _: Self,
+        response: HarnessOptionsResult,
+        context: &Context,
+    ) -> Result<Exit> {
         let harness = response.harness;
         context.print(&harness, |out| harness.write_text(out))
     }
@@ -53,7 +58,7 @@ impl Leaf for ListEnvironments {
         ready(Ok(*args))
     }
 
-    fn present(_: Self, response: EnvironmentList, context: &Context) -> Result<Exit> {
+    fn present(_: Self, _: Self, response: EnvironmentList, context: &Context) -> Result<Exit> {
         let environments = response.environments;
         context.print(&environments, |out| {
             for environment in &environments {

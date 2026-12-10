@@ -20,21 +20,27 @@ pub trait Leaf: Method {
     /// at once.
     fn params(args: &Self::Args, context: &Context) -> impl Future<Output = Result<Self>>;
 
-    /// Prints `response` and returns the exit status it means.
-    fn present(args: Self::Args, response: Self::Response, context: &Context) -> Result<Exit>;
+    /// Prints `response` to the request `params` made, and returns the exit
+    /// status it means.
+    fn present(
+        args: Self::Args,
+        params: Self,
+        response: Self::Response,
+        context: &Context,
+    ) -> Result<Exit>;
 }
 
 /// Runs `args` as operation `M`.
 async fn run<M: Leaf>(args: M::Args, context: &Context) -> Result<Exit> {
     let params = M::params(&args, context).await?;
     let response = context.client.request(&params).await?;
-    M::present(args, response, context)
+    M::present(args, params, response, context)
 }
 
 /// Generates one subcommand enum per registry group, and its dispatch.
 macro_rules! cli_operations {
     (
-        $(cli $noun:ident $group:ident {
+        $(cli $path:literal $group:ident {
             $($verb:ident: $lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*
         })*
         internal { $($internal:tt)* }
