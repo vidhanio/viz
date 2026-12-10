@@ -1016,7 +1016,6 @@ impl Workspace {
         tokio::fs::metadata(&after.cwd).await?;
         let expected_checkout = before.checkout.clone();
         let next_checkout = after.clone();
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 let current = StoredThread::require(tx, thread).await?.into_binding();
@@ -1046,7 +1045,6 @@ impl Workspace {
                 .execute(&mut **tx)
                 .await?;
                 threads::save_session(tx, thread, &session).await?;
-                tx.after(move || ws.relist(thread));
                 Ok(())
             })
             .await

@@ -306,16 +306,14 @@ impl Workspace {
                     .configurations
                     .retain(|batch| batch.id != configuration.id);
                 let catalog = &ws.catalog;
-                let relist = if let Some((_, snapshot)) = snapshot {
+                if let Some((_, snapshot)) = snapshot {
                     if let Some(desired) = &desired {
                         saved.adopt(desired);
                     }
-                    save_snapshot(tx, &record, saved, snapshot, catalog).await?
+                    save_snapshot(tx, &record, saved, snapshot, catalog).await
                 } else {
-                    save_configuration_queue(tx, &record, &saved, catalog).await?
-                };
-                tx.after(move || ws.session_changed(thread, relist));
-                Ok(())
+                    save_configuration_queue(tx, &record, &saved, catalog).await
+                }
             })
             .await?;
         result
@@ -334,9 +332,7 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                let relist =
-                    persist_snapshot(tx, thread, snapshot, Some(&desired), &ws.catalog).await?;
-                tx.after(move || ws.session_changed(thread, relist));
+                persist_snapshot(tx, thread, snapshot, Some(&desired), &ws.catalog).await?;
                 Ok(())
             })
             .await
@@ -349,14 +345,12 @@ impl Workspace {
         thread: ThreadId,
         failure: SetupFailure,
     ) -> Result<(), Error> {
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 threads::record_setup_failure(tx, thread, &failure).await?;
                 let (current, _) = threads::lifecycle(tx, thread).await?;
                 let next = on_run_end(&current, tx.is_watched(thread));
                 threads::save_lifecycle(tx, thread, &next).await?;
-                tx.after(move || ws.relist(thread));
                 Ok(())
             })
             .await
@@ -374,19 +368,10 @@ impl Workspace {
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                let relist = persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?;
-                tx.after(move || ws.session_changed(thread, relist));
+                persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?;
                 Ok(())
             })
             .await
-    }
-
-    pub(super) fn session_changed(&self, thread: ThreadId, relist: bool) {
-        if relist {
-            self.relist(thread);
-        } else {
-            self.changed(Some(thread));
-        }
     }
 }
 
@@ -448,7 +433,7 @@ pub(super) async fn stage_configuration(
     thread: ThreadId,
     batch: Configuration,
     catalogs: &Catalogs,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let record = StoredThread::require(db, thread).await?;
     let mut session = record.saved_session();
     let catalog = catalogs.catalog(&record.harness);
@@ -515,7 +500,7 @@ async fn save_configuration_queue(
     record: &StoredThread,
     session: &SavedSession,
     catalogs: &Catalogs,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let projected = projected_options(&record.harness, session, catalogs);
     let labels = Labels::from_options(projected.as_deref().unwrap_or(&session.options));
     write_configuration_queue(db, record, session, labels).await
@@ -526,7 +511,7 @@ async fn write_configuration_queue(
     record: &StoredThread,
     session: &SavedSession,
     Labels { model, thinking }: Labels<'_>,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let record_key = record.id.stored();
     let model_value = model;
     let thinking_value = thinking;
@@ -538,8 +523,7 @@ async fn write_configuration_queue(
     )
     .execute(&mut *db)
     .await?;
-    threads::save_session(db, record.id, session).await?;
-    Ok(model != record.model.as_deref() || thinking != record.thinking.as_deref())
+    threads::save_session(db, record.id, session).await
 }
 
 pub(super) async fn configuration(
@@ -556,17 +540,16 @@ pub(super) async fn configuration(
     }))
 }
 
-/// Saves what the harness last reported about the session, returning whether
-/// the thread's summary changed.
+/// Saves what the harness last reported about the session.
 pub(super) async fn persist_snapshot(
     db: &mut SqliteConnection,
     thread: ThreadId,
     snapshot: SessionSnapshot,
     desired: Option<&Desired>,
     catalogs: &Catalogs,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let Some(record) = StoredThread::find(db, thread).await? else {
-        return Ok(false);
+        return Ok(());
     };
     let mut session = record.saved_session();
     if let Some(desired) = desired {
@@ -581,7 +564,7 @@ async fn save_snapshot(
     mut session: SavedSession,
     snapshot: SessionSnapshot,
     catalogs: &Catalogs,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let title = observed(
         record.title.clone(),
         record.user_title,
@@ -606,10 +589,6 @@ async fn save_snapshot(
     let projected = projected_options(&record.harness, &session, catalogs);
     let Labels { model, thinking } =
         Labels::from_options(projected.as_deref().unwrap_or(&session.options));
-    let relist = title != record.title
-        || model != record.model.as_deref()
-        || thinking != record.thinking.as_deref()
-        || record.setup_failed();
     let record_key = record.id.stored();
     let title_value = title;
     let model_value = model;
@@ -625,8 +604,7 @@ async fn save_snapshot(
     )
     .execute(&mut *db)
     .await?;
-    threads::save_session(db, record.id, &session).await?;
-    Ok(relist)
+    threads::save_session(db, record.id, &session).await
 }
 
 /// A thread's saved harness session, as housekeeping addresses it.

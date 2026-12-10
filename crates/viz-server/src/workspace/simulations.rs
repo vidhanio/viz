@@ -28,7 +28,9 @@ use viz_protocol::{
     SaveDraft, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitUntil, WorkspaceChange,
 };
 
-use super::{StoredId, Workspace, blobs, reconcile, reservations::Gated, runs, threads};
+use super::{
+    Change, StoredId, Work, Workspace, blobs, reconcile, reservations::Gated, runs, threads,
+};
 use crate::{
     config::{Config, HarnessConfig},
     rpc::{CallCtx, Principal},
@@ -727,9 +729,9 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     let queued = sim
         .ws
         .db
-        .read(async |db| runs::queued_threads(db).await)
+        .read(async |db| threads::with_work(db).await)
         .await
-        .expect("queued threads");
+        .expect("threads with work");
     assert_eq!(queued, vec![thread_b, thread_c, thread_d, thread_a]);
 
     // 4. The restarted supervisor runs the threads concurrently, each queued
@@ -875,5 +877,49 @@ async fn late_remote_delivery_after_cancel_is_fenced() {
             .expect("status"),
         Some(RunStatus::Cancelled)
     );
+    sim.ws.shutdown().await;
+}
+
+/// A session open the thread asked for, committed while no supervisor ran,
+/// is found by the restarted supervisor's scan with no notification to
+/// deliver it. The task clears the request only once the open has run, and
+/// the open recorded no setup failure.
+#[tokio::test]
+async fn a_requested_open_survives_a_restart() {
+    let sim = Sim::echo().await;
+    let thread = sim
+        .seed_thread("echo", threads::SavedSession::default())
+        .await;
+    sim.ws.retry_setup(thread).await.expect("request an open");
+    let (sim, supervisor) = sim.restart().await;
+    let mut changes = sim.ws.subscribe();
+    sim.ws.resume(supervisor);
+    let opened = async {
+        loop {
+            let (requested, failure) = sim
+                .ws
+                .db
+                .read(async move |db| {
+                    let thread_key = thread.stored();
+                    let failure = sqlx::query_scalar!(
+                        "SELECT setup_failure_detail FROM threads WHERE id = ?1",
+                        thread_key
+                    )
+                    .fetch_one(&mut *db)
+                    .await?;
+                    Ok((threads::preparation_requested(db, thread).await?, failure))
+                })
+                .await
+                .expect("read the thread");
+            if requested.is_none() {
+                return failure;
+            }
+            Change::next_touching(&mut changes, &[Work::Thread(thread)]).await;
+        }
+    };
+    let failure = tokio::time::timeout(RUN_TIMEOUT, opened)
+        .await
+        .expect("the requested open ran after the restart");
+    assert_eq!(failure, None, "the requested open failed");
     sim.ws.shutdown().await;
 }

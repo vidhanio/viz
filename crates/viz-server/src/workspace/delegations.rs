@@ -344,22 +344,20 @@ pub(super) async fn all_children(db: &mut SqliteConnection) -> Result<Vec<Delega
     select(db, Selection::Latest).await
 }
 
-/// Asks every unfinished task `thread` delegated to stop, returning whether
-/// there were any.
+/// Asks every unfinished task `thread` delegated to stop.
 pub(super) async fn stop_delegations_of(
     db: &mut SqliteConnection,
     thread: ThreadId,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let thread_key = thread.stored();
-    Ok(sqlx::query!(
+    sqlx::query!(
         "UPDATE delegated_runs SET stop = 1
          WHERE parent = ?1 AND status IN ('pending', 'running')",
         thread_key,
     )
     .execute(&mut *db)
-    .await?
-    .rows_affected()
-        > 0)
+    .await?;
+    Ok(())
 }
 
 /// Releases the delegations of a thread being deleted: settled ones go, and the
@@ -446,7 +444,6 @@ impl Workspace {
         title: String,
         delegation: Delegation,
     ) -> Result<RecordedDelegation, Error> {
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 threads::require_thread(tx, parent).await?;
@@ -500,7 +497,6 @@ impl Workspace {
                 let task = read(tx, id)
                     .await?
                     .ok_or_else(|| Error::corrupt("task vanished"))?;
-                tx.after(move || ws.relist(parent));
                 Ok(RecordedDelegation::New(task))
             })
             .await
@@ -597,7 +593,6 @@ impl Workspace {
         id: RunId,
         launched: viz_protocol::Launched,
     ) -> Result<(), Error> {
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 let Some(previous) = read(tx, id).await? else {
@@ -625,9 +620,6 @@ impl Workspace {
                 )
                 .execute(&mut **tx)
                 .await?;
-                tx.after(move || {
-                    ws.relist(previous.parent);
-                });
                 Ok(())
             })
             .await
@@ -639,7 +631,6 @@ impl Workspace {
         id: RunId,
         outcome: Outcome,
     ) -> Result<(), Error> {
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 let id_key = id.stored();
@@ -670,7 +661,6 @@ impl Workspace {
                             .execute(&mut **tx)
                             .await?;
                     }
-                    tx.after(move || ws.relist(parent));
                 }
                 Ok(())
             })
@@ -683,7 +673,6 @@ impl Workspace {
         id: ThreadId,
         parent: Option<ThreadId>,
     ) -> Result<DelegatedRun, Error> {
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 let task = read_child(tx, id)
@@ -701,11 +690,6 @@ impl Workspace {
                 )
                 .execute(&mut **tx)
                 .await?;
-                let parent = task.parent;
-                tx.after(move || {
-                    ws.relist(parent);
-                    ws.delegations.notify_one();
-                });
                 Ok(DelegatedRun { stop: true, ..task })
             })
             .await
@@ -714,16 +698,12 @@ impl Workspace {
     /// Forgets a task whose launch was refused outright, which its delegating
     /// call reports itself.
     pub(crate) async fn forget_delegation(self: &Arc<Self>, id: RunId) -> Result<(), Error> {
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
-                if let Some(previous) = read(tx, id).await? {
-                    let id_key = id.stored();
-                    sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", id_key,)
-                        .execute(&mut **tx)
-                        .await?;
-                    tx.after(move || ws.relist(previous.parent));
-                }
+                let id_key = id.stored();
+                sqlx::query!("DELETE FROM delegated_runs WHERE id = ?1", id_key)
+                    .execute(&mut **tx)
+                    .await?;
                 Ok(())
             })
             .await

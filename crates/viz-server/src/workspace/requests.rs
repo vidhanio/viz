@@ -1011,7 +1011,6 @@ impl Workspace {
             answer,
             ..
         } = input;
-        let ws = Arc::clone(self);
         let request = self
             .db
             .write(async move |tx| {
@@ -1033,7 +1032,6 @@ impl Workspace {
                     now(),
                 )?;
                 save_request_state(tx, &request).await?;
-                tx.after(move || ws.wake(thread));
                 Ok(request)
             })
             .await?;

@@ -9,7 +9,6 @@ use viz_protocol::{StopReason, ThreadId};
 
 use super::{
     Workspace,
-    db::Tx,
     runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
     sessions::{Bound, SessionSlot, persist_snapshot},
     supervisor::{ThreadInbox, Turn},
@@ -158,7 +157,7 @@ impl Workspace {
                 // left. A stop does not settle, so a running run here is still
                 // the attempt this turn owns.
                 let current = runs::status(tx, thread, run).await? == Some(RunStatus::Running);
-                let relist = if current {
+                if current {
                     for id in unresolved {
                         super::requests::withdraw_gone(tx, thread, id, false).await?;
                     }
@@ -177,19 +176,9 @@ impl Workspace {
                             watched,
                         },
                     )
-                    .await?
-                } else {
-                    false
-                };
+                    .await?;
+                }
                 tx.set_live(thread, None)?;
-                tx.after(move || {
-                    if current && relist {
-                        ws.relist(thread);
-                    }
-                    if current {
-                        ws.settled(thread);
-                    }
-                });
                 Ok(())
             })
             .await
@@ -202,17 +191,6 @@ impl Workspace {
     /// bare update.
     pub(super) async fn abandon(self: &Arc<Self>, thread: ThreadId, run: RunId, error: &Error) {
         let message = format!("settling the run failed: {}", viz_rpc::report(error));
-        // Each write publishes its own settlement once it commits, so a
-        // cancelled caller cannot leave a settled run unannounced.
-        let ws = Arc::clone(self);
-        let announce = move |tx: &mut Tx<'_>| -> Result<(), Error> {
-            tx.set_live(thread, None)?;
-            tx.after(move || {
-                ws.settled(thread);
-            });
-            Ok(())
-        };
-        let fallback = announce.clone();
         let settled = self
             .db
             .write(async move |tx| {
@@ -221,8 +199,7 @@ impl Workspace {
                 }
                 let watched = tx.is_watched(thread);
                 runs::settle_simple(tx, thread, run, Settlement::orphaned(), watched).await?;
-                announce(tx)?;
-                Ok(())
+                tx.set_live(thread, None)
             })
             .await;
         if let Err(settling) = settled {
@@ -231,8 +208,7 @@ impl Workspace {
                 .db
                 .write(async move |tx| {
                     runs::mark_unsettled(tx, run, &message).await?;
-                    fallback(tx)?;
-                    Ok(())
+                    tx.set_live(thread, None)
                 })
                 .await
             {
@@ -354,24 +330,13 @@ impl Workspace {
                 if runs::status(tx, thread, run).await? != Some(RunStatus::Running) {
                     return Ok(());
                 }
-                let persisted = !prepared.is_empty() || snapshot.is_some();
-                let relist = match snapshot {
-                    Some(snapshot) => {
-                        persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?
-                    }
-                    None => false,
-                };
+                if let Some(snapshot) = snapshot {
+                    persist_snapshot(tx, thread, snapshot, None, &ws.catalog).await?;
+                }
                 for entry in &prepared {
                     entry.publish(tx, thread, &session).await?;
                 }
                 tx.set_live(thread, live)?;
-                tx.after(move || {
-                    if relist {
-                        ws.relist(thread);
-                    } else if persisted {
-                        ws.changed(Some(thread));
-                    }
-                });
                 Ok(())
             })
             .await
@@ -613,7 +578,6 @@ mod tests {
                         },
                     )
                     .await
-                    .map(drop)
                 })
                 .await
         }

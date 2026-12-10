@@ -35,8 +35,8 @@ use sqlx::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
-    broadcast::{Change, LiveViews, Publication, Record, Views},
-    capture::{Capture, Key, Touched},
+    broadcast::{Batch, Change, LiveViews, Publication, Record, Views},
+    capture::{Capture, Key, Touched, Work},
     git::{CheckoutInfo, Checkouts},
     ids::StoredId as _,
 };
@@ -353,11 +353,10 @@ impl Database {
                 ) {
                     Ok(record) => {
                         views.commit(seq);
-                        drop(
-                            broadcast
-                                .updates
-                                .send(Change::Committed(Arc::from([record]))),
-                        );
+                        drop(broadcast.updates.send(Change::Committed(Batch {
+                            records: Arc::from([record]),
+                            work: Arc::from([]),
+                        })));
                     }
                     Err(error) => {
                         tracing::warn!(%thread, %error, "encoding live ACP notice");
@@ -463,6 +462,7 @@ async fn run_writer(
 struct Committed<T> {
     value: T,
     changes: Vec<Record>,
+    work: BTreeSet<Work>,
     checkouts: Arc<Checkouts>,
     peers: Arc<HashSet<String>>,
     paths_changed: bool,
@@ -479,11 +479,13 @@ impl<T> Committed<T> {
         }
         if let Some(last) = self.changes.last() {
             views.commit(last.seq);
-            drop(
-                broadcast
-                    .updates
-                    .send(Change::Committed(self.changes.into())),
-            );
+        }
+        // A work-only commit still reaches the owners its work names.
+        if !self.changes.is_empty() || !self.work.is_empty() {
+            drop(broadcast.updates.send(Change::Committed(Batch {
+                records: self.changes.into(),
+                work: self.work.into_iter().collect(),
+            })));
         }
         if self.paths_changed {
             broadcast.checkout_paths.notify_one();
@@ -537,10 +539,10 @@ where
     for rows in writer.rows.try_iter() {
         touched.extend(rows?);
     }
-    let resolved = Touched::resolve(&mut tx, touched).await?;
-    tx.keys.extend(resolved);
-    let paths_changed = tx.keys.contains(&Key::CheckoutPaths) && tx.reconcile_membership().await?;
-    let keys = std::mem::take(&mut tx.keys);
+    let mut keys = std::mem::take(&mut tx.keys);
+    let mut work = BTreeSet::new();
+    Touched::resolve(&mut tx, touched, &mut keys, &mut work).await?;
+    let paths_changed = keys.contains(&Key::CheckoutPaths) && tx.reconcile_membership().await?;
     let mut changes = broadcast.records(&mut tx, keys).await?;
     if let Some(mut live) = tx.live_change {
         live.seq = changes
@@ -556,6 +558,7 @@ where
     Ok(Committed {
         value,
         changes,
+        work,
         checkouts,
         peers,
         paths_changed,

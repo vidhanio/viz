@@ -135,7 +135,6 @@ impl Workspace {
             Some(title) => (title, true),
             None => (source.title, false),
         };
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 require_thread(tx, source_id).await?;
@@ -176,7 +175,6 @@ impl Workspace {
                 )
                 .await?;
                 runs::clone_settled_runs(tx, source_id, new_thread, &entry_map).await?;
-                tx.after(move || ws.relist(new_thread));
                 Ok(Launched {
                     thread: new_thread,
                     run: None,
@@ -321,14 +319,9 @@ impl Workspace {
                 if let Some(delivery) = &request.delivery {
                     delivery.accept(tx, Launched { thread, run }).await?;
                 }
-                tx.after(move || {
-                    ws.relist(thread);
-                    if run.is_none() {
-                        ws.prepare(thread);
-                    } else {
-                        ws.wake(thread);
-                    }
-                });
+                if run.is_none() {
+                    request_preparation(tx, thread).await?;
+                }
                 Ok(Recorded::New(Launched { thread, run }))
             })
             .await;
@@ -369,7 +362,6 @@ impl Workspace {
             .take()
             .map(|id| Delivery::new(RequestKey::from_ctx(ctx, id), Operation::Send, &args))
             .transpose()?;
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 if let Some(delivery) = &delivery
@@ -413,10 +405,6 @@ impl Workspace {
                 if let Some(active) = steer {
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
                 }
-                tx.after(move || {
-                    ws.relist(thread);
-                    ws.wake(thread);
-                });
                 Ok(Sent { run })
             })
             .await
@@ -428,7 +416,6 @@ impl Workspace {
     /// observes.
     pub(crate) async fn stop(self: &Arc<Self>, args: StopThread) -> Result<Stopped, Error> {
         let StopThread { thread, scope } = args;
-        let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {
                 require_thread(tx, thread).await?;
@@ -464,15 +451,9 @@ impl Workspace {
                         state: None,
                     },
                 };
-                let delegations =
-                    scope == StopScope::All && delegations::stop_delegations_of(tx, thread).await?;
-                tx.after(move || {
-                    ws.wake(thread);
-                    if delegations {
-                        ws.delegations.notify_one();
-                    }
-                    ws.settled(thread);
-                });
+                if scope == StopScope::All {
+                    delegations::stop_delegations_of(tx, thread).await?;
+                }
                 Ok(stopped)
             })
             .await
@@ -513,16 +494,14 @@ impl Workspace {
         Ok(DeliveryCancelled::Accepted { launched })
     }
 
-    /// Asks the supervisor to open the session again. The surfaced failure
-    /// stays until an open succeeds, so a retry that crashes or fails remains
-    /// actionable.
-    pub(crate) async fn retry_setup(self: &Arc<Self>, thread: ThreadId) -> Result<(), Error> {
-        let ws = Arc::clone(self);
+    /// Asks the thread's task to open the session again. The surfaced
+    /// failure stays until an open succeeds, so a retry that crashes or fails
+    /// remains actionable.
+    pub(crate) async fn retry_setup(&self, thread: ThreadId) -> Result<(), Error> {
         self.db
             .write(async move |tx| {
                 require_thread(tx, thread).await?;
-                tx.after(move || ws.prepare(thread));
-                Ok(())
+                request_preparation(tx, thread).await
             })
             .await
     }
@@ -565,12 +544,9 @@ impl Workspace {
                     Title::User(title) if updated.title != current.title => Some(title.clone()),
                     Title::User(_) | Title::Derived(_) => None,
                 };
-                tx.after(move || {
-                    ws.relist(thread);
-                    if let Some(title) = title {
-                        ws.post(thread, ThreadMsg::Title(title));
-                    }
-                });
+                if let Some(title) = title {
+                    tx.after(move || ws.post(thread, ThreadMsg::Title(title)));
+                }
                 Ok(thread_updated(&current, &updated))
             })
             .await
@@ -704,8 +680,6 @@ impl Workspace {
                 tx.after_views(move |views| {
                     ws.post(thread, ThreadMsg::Close(reply));
                     views.remove(thread);
-                    ws.settled(thread);
-                    ws.delegations.notify_one();
                 });
                 Ok(binding)
             })
@@ -1311,21 +1285,91 @@ pub(in crate::workspace) async fn record_setup_failure(
     Ok(())
 }
 
-/// Marks a thread read, returning whether it was unread.
+/// Marks a thread read.
 pub(in crate::workspace) async fn mark_read(
     db: &mut SqliteConnection,
     thread: ThreadId,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     require_thread(db, thread).await?;
     let thread_key = thread.stored();
-    Ok(sqlx::query!(
+    sqlx::query!(
         "UPDATE threads SET unread = 0 WHERE id = ?1 AND unread = 1",
         thread_key,
     )
     .execute(db)
-    .await?
-    .rows_affected()
-        > 0)
+    .await?;
+    Ok(())
+}
+
+/// Asks the thread's task to open its session with no prompt to run. The
+/// request stays until the task clears it, so a restart opens it again.
+pub(in crate::workspace) async fn request_preparation(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<(), Error> {
+    let thread_key = thread.stored();
+    sqlx::query!(
+        "INSERT INTO thread_preparations (thread, request) VALUES (?1, 1)
+         ON CONFLICT (thread) DO UPDATE SET request = request + 1",
+        thread_key,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The thread's latest request for its session to open, if one is pending.
+pub(in crate::workspace) async fn preparation_requested(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<Option<i64>, Error> {
+    let thread_key = thread.stored();
+    Ok(sqlx::query_scalar!(
+        "SELECT request FROM thread_preparations WHERE thread = ?1",
+        thread_key,
+    )
+    .fetch_optional(db)
+    .await?)
+}
+
+/// Clears `request`, the open request a task just served. A later request
+/// stays for the next open.
+pub(in crate::workspace) async fn clear_preparation(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    request: i64,
+) -> Result<(), Error> {
+    let thread_key = thread.stored();
+    sqlx::query!(
+        "DELETE FROM thread_preparations WHERE thread = ?1 AND request = ?2",
+        thread_key,
+        request,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Every thread with durable work for its task: a run to claim, oldest
+/// first, or an open to prepare.
+pub(in crate::workspace) async fn with_work(
+    db: &mut SqliteConnection,
+) -> Result<Vec<ThreadId>, Error> {
+    let threads = sqlx::query_scalar!(
+        r#"SELECT thread AS "thread!" FROM (
+               SELECT thread, MIN(id) AS first FROM runs
+               WHERE status IN ('queued', 'running') GROUP BY thread
+               UNION ALL
+               SELECT thread, NULL FROM thread_preparations
+           )
+           GROUP BY thread ORDER BY MIN(first) IS NULL, MIN(first)"#
+    )
+    .fetch_all(db)
+    .await?;
+    threads
+        .iter()
+        .map(|thread| ThreadId::from_stored(thread))
+        .collect()
 }
 
 pub(crate) async fn thread_cwd(
@@ -2152,12 +2196,9 @@ impl Workspace {
                     };
                     Some(ThreadMsg::Housekeep(Box::new(binding), command))
                 };
-                tx.after(move || {
-                    ws.relist(thread);
-                    if let Some(message) = housekeeping {
-                        ws.post(thread, message);
-                    }
-                });
+                if let Some(message) = housekeeping {
+                    tx.after(move || ws.post(thread, message));
+                }
                 Ok(Triaged { prior, lifecycle })
             })
             .await

@@ -6,7 +6,8 @@
 //! type its key needs, and each column is read at the position SQLite itself
 //! reports. The preupdate callback copies only those key columns of each row's
 //! old and new images. The transaction then resolves them into [`Key`]s and
-//! projects the keys before it commits.
+//! projects the keys before it commits, and publishes the [`Work`] they name
+//! with its records.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -14,7 +15,7 @@ use sqlx::{
     Decode, Sqlite, SqliteConnection,
     sqlite::{PreupdateHookResult, SqliteOperation},
 };
-use viz_protocol::{DraftId, EntryId, ThreadId};
+use viz_protocol::{DraftId, EntryId, RunId, ThreadId};
 
 use super::StoredId as _;
 use crate::error::Error;
@@ -44,6 +45,17 @@ impl Key {
     }
 }
 
+/// Durable work a commit may have made ready, named for the owner that does
+/// it. A hint only: the owner rereads the rows and acts on what they say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Work {
+    /// A thread's runs, questions or preparation changed. Its task rechecks
+    /// what to claim, stop, steer, answer or open.
+    Thread(ThreadId),
+    /// A delegated task changed. Its driver rechecks it.
+    Delegation(RunId),
+}
+
 /// What a captured column's value names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Names {
@@ -64,6 +76,10 @@ enum Names {
     /// A thread ID. A task's child record shows only while the thread that
     /// delegated it exists.
     Delegator,
+    /// A thread ID, whose task the row is work for.
+    Work,
+    /// A delegated task's ID, whose driver the row is work for.
+    Delegation,
     /// A checkout path. Changing the value changes checkout membership.
     Checkout,
 }
@@ -80,7 +96,9 @@ impl Names {
             | Self::Child
             | Self::Request
             | Self::Configuration
-            | Self::Delegator => "BLOB",
+            | Self::Delegator
+            | Self::Work
+            | Self::Delegation => "BLOB",
         }
     }
 }
@@ -117,6 +135,7 @@ const TABLES: &[(&str, Disposition)] = &[
     ),
     ("thread_subagents", Projected(&[("thread", Names::State)])),
     ("thread_work", Projected(&[("thread", Names::State)])),
+    ("thread_preparations", Projected(&[("thread", Names::Work)])),
     ("thread_options", Projected(&[("thread", Names::State)])),
     (
         "thread_option_choices",
@@ -139,13 +158,21 @@ const TABLES: &[(&str, Disposition)] = &[
     ),
     (
         "runs",
-        Projected(&[("thread", Names::Summary), ("thread", Names::State)]),
+        Projected(&[
+            ("thread", Names::Summary),
+            ("thread", Names::State),
+            ("thread", Names::Work),
+        ]),
     ),
     // A run's prompt reaches clients as its entry.
     ("run_prompt_refs", Unobserved),
     (
         "run_requests",
-        Projected(&[("thread", Names::Summary), ("thread", Names::State)]),
+        Projected(&[
+            ("thread", Names::Summary),
+            ("thread", Names::State),
+            ("thread", Names::Work),
+        ]),
     ),
     (
         "run_request_fields",
@@ -180,7 +207,11 @@ const TABLES: &[(&str, Disposition)] = &[
     ("deliveries", Unobserved),
     (
         "delegated_runs",
-        Projected(&[("child", Names::Child), ("parent", Names::Summary)]),
+        Projected(&[
+            ("child", Names::Child),
+            ("parent", Names::Summary),
+            ("id", Names::Delegation),
+        ]),
     ),
     // A task's attachments are read once, when its child launches.
     ("delegated_run_attachments", Unobserved),
@@ -197,6 +228,7 @@ pub(super) enum Touched {
     Request(Vec<u8>),
     Configuration(Vec<u8>),
     Delegator(Vec<u8>),
+    Work(Work),
 }
 
 /// A key column, at the position SQLite reports for it.
@@ -337,24 +369,31 @@ impl Names {
             Self::Request => Touched::Request(value),
             Self::Configuration => Touched::Configuration(value),
             Self::Delegator => Touched::Delegator(value),
+            Self::Work => Touched::Work(Work::Thread(ThreadId::from_stored(&value)?)),
+            Self::Delegation => Touched::Work(Work::Delegation(RunId::from_stored(&value)?)),
             Self::Checkout => Touched::Key(Key::CheckoutPaths),
         })
     }
 }
 
 impl Touched {
-    /// Resolves what each row names into keys, inside the transaction that
-    /// wrote them. A row whose owner is gone was deleted with it, and the
-    /// owner's own delete names its keys.
+    /// Resolves what each row names into keys and work, inside the
+    /// transaction that wrote them. A row whose owner is gone was deleted
+    /// with it, and the owner's own delete names its keys.
     pub(super) async fn resolve(
         db: &mut SqliteConnection,
         touched: BTreeSet<Self>,
-    ) -> Result<BTreeSet<Key>, Error> {
-        let mut keys = BTreeSet::new();
+        keys: &mut BTreeSet<Key>,
+        work: &mut BTreeSet<Work>,
+    ) -> Result<(), Error> {
         for touched in touched {
             let thread = match touched {
                 Self::Key(key) => {
                     keys.insert(key);
+                    continue;
+                }
+                Self::Work(item) => {
+                    work.insert(item);
                     continue;
                 }
                 Self::Request(request) => {
@@ -387,6 +426,6 @@ impl Touched {
                 keys.insert(Key::State(ThreadId::from_stored(&thread)?));
             }
         }
-        Ok(keys)
+        Ok(())
     }
 }

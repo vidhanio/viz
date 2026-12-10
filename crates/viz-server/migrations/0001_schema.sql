@@ -92,6 +92,15 @@ CREATE TABLE thread_work (
     CHECK (role = 'background' OR kind != 'subagent')
 ) STRICT;
 
+-- A session open the thread asked for with no prompt to run: an empty launch
+-- or a setup retry. Its task clears the request it read once that open
+-- succeeds or records its failure, so a restart in between opens it again,
+-- and a request made during the open (a higher `request`) stays.
+CREATE TABLE thread_preparations (
+    thread BLOB PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    request INTEGER NOT NULL CHECK (request > 0)
+) STRICT, WITHOUT ROWID;
+
 -- The session's configuration options as the harness last reported them, in
 -- its order. An option value is a choice or a boolean, never both.
 CREATE TABLE thread_options (

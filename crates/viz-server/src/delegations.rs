@@ -10,7 +10,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time,
 };
@@ -27,7 +27,7 @@ use crate::{
     environments::{LinkState, Peers},
     error::Error,
     rpc::{CallCtx, Principal},
-    workspace::{Change, DelegatedRun, Delegation, Dispatch, Outcome, Workspace, threads},
+    workspace::{Change, DelegatedRun, Delegation, Dispatch, Outcome, Work, Workspace, threads},
 };
 
 /// How often owed delegations are looked over without being woken.
@@ -51,9 +51,6 @@ pub(crate) struct Delegations {
     peers: Arc<Peers>,
     shutdown: CancellationToken,
     dispatch: mpsc::UnboundedSender<DispatchRequest>,
-    /// Wakes drivers waiting on a child, so a cancelled task stops its child
-    /// now instead of after the current wait.
-    cancelled: watch::Sender<()>,
 }
 
 impl std::fmt::Debug for Delegations {
@@ -74,7 +71,6 @@ impl Delegations {
                 peers,
                 shutdown: CancellationToken::new(),
                 dispatch,
-                cancelled: watch::Sender::new(()),
             }),
             inbox,
         )
@@ -219,11 +215,13 @@ impl Delegations {
         parent: Option<ThreadId>,
     ) -> Result<ChildThread, Error> {
         let task = self.workspace.cancel_child(id, parent).await?;
-        self.cancelled.send_replace(());
         Ok(self.wire(&task))
     }
 
+    /// Records and drives tasks. It subscribes before its first scan, and a
+    /// commit naming a task without a driver, or missed changes, scan again.
     async fn supervise(self: Arc<Self>, mut inbox: mpsc::UnboundedReceiver<DispatchRequest>) {
+        let mut changes = self.workspace.subscribe();
         let mut active = HashSet::new();
         let mut drivers = JoinSet::new();
         let mut scan = time::interval(SCAN);
@@ -258,7 +256,19 @@ impl Delegations {
                 Some(done) = drivers.join_next() => {
                     active.remove(&done.expect("delegation driver panicked"));
                 }
-                () = self.workspace.delegations.notified() => self.resume_drivers(&mut active, &mut drivers).await,
+                change = changes.recv() => {
+                    let undriven = match change {
+                        Ok(Change::Committed(batch)) => batch.work.iter().any(|work| {
+                            matches!(work, Work::Delegation(id) if !active.contains(id))
+                        }),
+                        Ok(Change::Harnesses) => false,
+                        Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    if undriven {
+                        self.resume_drivers(&mut active, &mut drivers).await;
+                    }
+                }
                 _ = scan.tick() => self.resume_drivers(&mut active, &mut drivers).await,
             }
         }
@@ -316,9 +326,9 @@ impl Delegations {
 
     /// Takes the task's next step, returning whether it is done.
     async fn step(&self, id: RunId) -> Result<bool, Error> {
-        // Subscribed before the read, so a cancel after it still interrupts
-        // the wait in `follow`.
-        let mut cancelled = self.cancelled.subscribe();
+        // Subscribed before the read, so a stop committed after it still
+        // interrupts the wait in `follow`.
+        let mut changes = self.workspace.subscribe();
         let Some(task) = self.workspace.delegation(id).await? else {
             return Ok(true);
         };
@@ -330,7 +340,7 @@ impl Delegations {
         } else if task.status == RunStatus::Queued {
             self.dispatch(&task).await?;
         } else {
-            self.follow(&task, &mut cancelled).await?;
+            self.follow(&task, &mut changes).await?;
         }
         Ok(false)
     }
@@ -394,7 +404,7 @@ impl Delegations {
     async fn follow(
         &self,
         task: &DelegatedRun,
-        cancelled: &mut watch::Receiver<()>,
+        changes: &mut broadcast::Receiver<Change>,
     ) -> Result<(), Error> {
         // A stop is re-sent on every step until the run is seen to end, so it
         // survives a partition and a restart.
@@ -404,9 +414,10 @@ impl Delegations {
         // A task is its child's work, not one run: input sent to a busy child
         // steers its turn and carries the work on in a run of its own.
         let run = task.run.filter(|_| task.stop);
+        let this_task = [Work::Delegation(task.id)];
         let waited = tokio::select! {
             waited = self.wait(&task.environment, task.child, run) => waited,
-            _ = cancelled.changed(), if !task.stop => return Ok(()),
+            () = Change::next_touching(changes, &this_task), if !task.stop => return Ok(()),
         };
         match waited {
             // A question does not settle the task; follow it again.
@@ -646,7 +657,7 @@ impl Delegations {
             }
             let remote = live && task.environment != self.peers.local;
             ask = !remote;
-            let watched = [task.parent, thread];
+            let watched = [Work::Thread(thread), Work::Delegation(delegation.id)];
             tokio::select! {
                 () = time::sleep_until(deadline) => {}
                 () = self.shutdown.cancelled() => {}

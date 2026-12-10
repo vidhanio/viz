@@ -45,12 +45,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::{sync::Notify, time};
+use tokio::time;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{EntryId, RunId, ThreadId};
 
 pub(crate) use self::{
     broadcast::{Change, WatchLease},
+    capture::Work,
     delegations::{DelegatedRun, Delegation, Dispatch, Outcome, RecordedDelegation},
     files::FileError,
     ids::StoredId,
@@ -103,9 +104,6 @@ pub(crate) struct Workspace {
     /// Paths transiently held across filesystem work.
     pub(crate) reservations: reservations::Reservations,
     checks: tokio::sync::mpsc::UnboundedSender<String>,
-    /// Woken when a task needs the task supervisor: stopped, or owed to a
-    /// thread.
-    pub(crate) delegations: Arc<Notify>,
     agent: sessions::AgentContext,
     pub(crate) closing: CancellationToken,
     jobs: TaskTracker,
@@ -258,29 +256,21 @@ impl Workspace {
             catalog,
             reservations,
             checks,
-            delegations: Arc::new(Notify::new()),
             agent: sessions::AgentContext::new(&config.environment, &config.socket),
             closing,
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
-        let (configurations, queued) = workspace
+        let configurations = workspace
             .db
-            .read(async |db| {
-                Ok((
-                    threads::pending_configurations(db).await?,
-                    runs::queued_threads(db).await?,
-                ))
-            })
+            .read(async |db| threads::pending_configurations(db).await)
             .await
             .map_err(OpenError::Recover)?;
         for (thread, id) in configurations {
             workspace.post(thread, supervisor::ThreadMsg::Configure { id, reply: None });
         }
-        for thread in queued {
-            workspace.wake(thread);
-        }
-        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox);
+        let changes = workspace.subscribe();
+        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);
         let catalog = Arc::clone(&workspace).catalog(catalog_owner, check_inbox);
         let supervisor = async move {
             tokio::join!(supervisor, catalog);
@@ -446,7 +436,7 @@ impl Workspace {
     ) -> Result<WaitResult, Error> {
         let mut changes = self.subscribe();
         let deadline = time::Instant::now() + timeout;
-        let watched = [thread];
+        let watched = [Work::Thread(thread)];
         loop {
             let (run, end) = self
                 .db

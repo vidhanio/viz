@@ -144,10 +144,10 @@ impl Replica {
     }
 
     fn fold(&mut self, change: &Change) {
-        let Change::Committed(records) = change else {
+        let Change::Committed(batch) = change else {
             return;
         };
-        for record in records.iter() {
+        for record in batch.records.iter() {
             match &record.change {
                 RecordChange::Directory(change) => self.apply(decoded(change)),
                 RecordChange::Thread(change) => {

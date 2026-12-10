@@ -794,18 +794,16 @@ pub(super) struct SettlementBatch<'a> {
 /// writer transaction.
 ///
 /// A response that lost to a stop is still published: its transcript entries
-/// are the evidence of what the harness said. Returns whether the thread's
-/// summary needs relisting from the snapshot.
+/// are the evidence of what the harness said.
 pub(super) async fn settle_turn(
     db: &mut SqliteConnection,
     thread: ThreadId,
     run: RunId,
     batch: SettlementBatch<'_>,
-) -> Result<bool, Error> {
-    let relist = match batch.snapshot {
-        Some(snapshot) => persist_snapshot(db, thread, snapshot, None, batch.catalog).await?,
-        None => false,
-    };
+) -> Result<(), Error> {
+    if let Some(snapshot) = batch.snapshot {
+        persist_snapshot(db, thread, snapshot, None, batch.catalog).await?;
+    }
     for publication in batch.publications {
         publication.publish(db, thread, batch.session).await?;
     }
@@ -817,8 +815,7 @@ pub(super) async fn settle_turn(
         batch.natural_end,
         batch.watched,
     )
-    .await?;
-    Ok(relist)
+    .await
 }
 
 /// The stop intent that committed before this transaction, as the settlement
@@ -1035,21 +1032,6 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
 
 /// The hidden instruction a resumed run sends the agent.
 pub(super) const RESUME_PROMPT: &str = "Continue from where you left off.";
-
-/// The threads with open work, in the order their oldest open run was queued.
-pub(super) async fn queued_threads(db: &mut SqliteConnection) -> Result<Vec<ThreadId>, Error> {
-    let threads: Vec<Vec<u8>> = sqlx::query_scalar!(
-        r#"SELECT thread AS "thread!" FROM runs
-           WHERE status IN ('queued', 'running')
-           GROUP BY thread ORDER BY MIN(id)"#
-    )
-    .fetch_all(db)
-    .await?;
-    threads
-        .iter()
-        .map(|thread| ThreadId::from_stored(thread))
-        .collect()
-}
 
 /// Cancels what `scope` covers and returns the running attempt (if any) and
 /// any pending user prompt cancelled by the stop so the caller can move it

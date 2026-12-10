@@ -497,11 +497,11 @@ impl Subscriptions {
 
     fn publish(&mut self, scope: Option<ThreadId>, change: Change, wire: &Wire) -> Result<()> {
         let records = match change {
-            Change::Committed(records) => records,
+            Change::Committed(batch) => batch.records,
             Change::Harnesses if scope.is_none() => {
                 return wire.send_note(&Notification::HarnessesChanged(Empty {}));
             }
-            Change::Thread(_) | Change::Settled(_) | Change::Harnesses => return Ok(()),
+            Change::Harnesses => return Ok(()),
         };
         let cursor = match scope {
             Some(thread) => self.watches.get_mut(&thread).map(|watch| &mut watch.cursor),
@@ -752,8 +752,8 @@ async fn watch_checkout(
             },
             event = changes.recv() => {
                 match event {
-                    Ok(Change::Committed(records)) => {
-                        let Some(record) = records.iter().find(|record| record.thread == Some(thread) && !matches!(record.binding, BindingChange::Unchanged)) else {continue};
+                    Ok(Change::Committed(batch)) => {
+                        let Some(record) = batch.records.iter().find(|record| record.thread == Some(thread) && !matches!(record.binding, BindingChange::Unchanged)) else {continue};
                         match &record.binding {
                             BindingChange::Directory(path) if path != &cwd => {}
                             BindingChange::Removed => {

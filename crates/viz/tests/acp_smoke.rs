@@ -2311,6 +2311,68 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
     result.context("cancel test timed out")?
 }
 
+/// Stopping everything on the parent reaches a task already being followed:
+/// its child is stopped while its turn still holds, not after it ends.
+#[tokio::test]
+async fn stopping_a_parent_stops_a_followed_subagent() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        let spawned = daemon
+            .cli(&[
+                "agent",
+                "spawn",
+                "--json",
+                "--parent",
+                &parent.to_string(),
+                &format!("hold {}", release.display()),
+            ])
+            .await?;
+        let task: serde_json::Value = serde_json::from_str(&spawned)?;
+        let child: ThreadId = task["id"]
+            .as_str()
+            .context("spawn printed no child thread ID")?
+            .parse()?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        client
+            .request(&StopThread {
+                thread: parent,
+                scope: StopScope::All,
+            })
+            .await?;
+        // The hold is never released before the child's turn ends, so only a
+        // stop can end it.
+        let waited = client
+            .request(&WaitThread {
+                until: WaitUntil::Done,
+                thread: child,
+                run: None,
+                timeout_ms: Some(10_000),
+            })
+            .await?;
+        fs::write(&release, "")?;
+        ensure!(
+            waited.end == WaitEnd::Done
+                && waited
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.state.status() == RunStatus::Cancelled),
+            "the child kept running after its parent stopped: {waited:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("parent stop test timed out")?
+}
+
 /// Input sent to a busy subagent steers its turn, and the task follows the
 /// work into that input's run: it is not reported cancelled, and waiting
 /// returns the steering input's answer.
@@ -3688,6 +3750,9 @@ async fn setup_retry_survives_crash_before_the_session_opens() -> Result<()> {
 
         let endpoint = daemon.endpoint();
         let client = connect(&mut server, &endpoint).await?;
+        // The interrupted retry is still requested, so the restarted server
+        // opens again on its own; it stalls too.
+        wait_for_attempts(&attempts_path, 3).await?;
         let state = client.request(&ReadThreadState { thread }).await?.state;
         ensure!(
             state.setup_failure.is_some(),
@@ -3700,10 +3765,11 @@ async fn setup_retry_survives_crash_before_the_session_opens() -> Result<()> {
             state.status
         );
 
+        // A retry made while that open stalls is not lost when it fails.
         fs::remove_file(daemon.root.path().join("stall"))?;
         fs::write(daemon.root.path().join("fixed"), "")?;
         client.request(&RetrySetup { thread }).await?;
-        wait_for_attempts(&attempts_path, 3).await?;
+        wait_for_attempts(&attempts_path, 4).await?;
         let state = wait_for_state(&client, thread, Duration::from_secs(20), |state| {
             state.setup_failure.is_none()
         })

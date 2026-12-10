@@ -17,7 +17,9 @@ use viz_protocol::{
 };
 
 use super::{
-    Workspace, capture::Key, delegations, drafts, harnesses, projects, threads, transcript,
+    Workspace,
+    capture::{Key, Work},
+    delegations, drafts, harnesses, projects, threads, transcript,
 };
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
@@ -286,37 +288,34 @@ fn retain_budget<T: Serialize>(items: &mut Vec<T>, budget: usize) {
     });
 }
 
+/// One commit's records and the work it named, published in commit order.
+#[derive(Debug, Clone)]
+pub(crate) struct Batch {
+    pub(crate) records: Arc<[Record]>,
+    pub(crate) work: Arc<[Work]>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Change {
-    Committed(Arc<[Record]>),
-    /// Persisted entries or thread state changed for `thread`.
-    Thread(ThreadId),
-    /// A run settled on `thread` (wakes `wait_run` and refreshes watchers).
-    Settled(ThreadId),
+    Committed(Batch),
     Harnesses,
 }
 
 impl Change {
-    /// Whether this change can alter what a wait on `threads` reads.
-    pub(crate) fn touches(&self, threads: &[ThreadId]) -> bool {
+    /// Whether this change names any of `work`.
+    pub(crate) fn touches(&self, work: &[Work]) -> bool {
         match self {
-            Self::Thread(id) | Self::Settled(id) => threads.contains(id),
-            Self::Committed(records) => records
-                .iter()
-                .any(|record| record.thread.is_some_and(|id| threads.contains(&id))),
+            Self::Committed(batch) => batch.work.iter().any(|item| work.contains(item)),
             Self::Harnesses => false,
         }
     }
 
-    /// Completes on the next change that touches `threads`, or once changes
-    /// were missed and everything must be read again.
-    pub(crate) async fn next_touching(
-        changes: &mut broadcast::Receiver<Self>,
-        threads: &[ThreadId],
-    ) {
+    /// Completes on the next change that names any of `work`, or once
+    /// changes were missed and everything must be read again.
+    pub(crate) async fn next_touching(changes: &mut broadcast::Receiver<Self>, work: &[Work]) {
         loop {
             match changes.recv().await {
-                Ok(change) if change.touches(threads) => return,
+                Ok(change) if change.touches(work) => return,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => return,
                 Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
@@ -427,22 +426,8 @@ impl Workspace {
         self.broadcast.updates.subscribe()
     }
 
-    pub(super) fn changed(&self, thread: Option<ThreadId>) {
-        if let Some(thread) = thread {
-            drop(self.broadcast.updates.send(Change::Thread(thread)));
-        }
-    }
-
     pub(super) fn harnesses_changed(&self) {
         drop(self.broadcast.updates.send(Change::Harnesses));
-    }
-
-    pub(crate) fn relist(&self, thread: ThreadId) {
-        self.changed(Some(thread));
-    }
-
-    pub(super) fn settled(&self, thread: ThreadId) {
-        drop(self.broadcast.updates.send(Change::Settled(thread)));
     }
 
     /// Counts an app watching `thread`, which also reads it.
@@ -454,11 +439,8 @@ impl Workspace {
         let (opened, lease) = oneshot::channel();
         self.db
             .write(async move |tx| {
-                let changed = threads::mark_read(tx, thread).await?;
+                threads::mark_read(tx, thread).await?;
                 tx.after_views(move |views| {
-                    if changed {
-                        ws.relist(thread);
-                    }
                     views.open_watch(thread);
                     drop(opened.send(WatchLease {
                         workspace: ws,
