@@ -407,6 +407,35 @@ pub(crate) enum Change {
     Harnesses,
 }
 
+impl Change {
+    /// Whether this change can alter what a wait on `threads` reads.
+    pub(crate) fn touches(&self, threads: &[ThreadId]) -> bool {
+        match self {
+            Self::Thread(id) | Self::Settled(id) => threads.contains(id),
+            Self::Committed(records) => records
+                .iter()
+                .any(|record| record.thread.is_some_and(|id| threads.contains(&id))),
+            Self::Harnesses => false,
+        }
+    }
+
+    /// Completes on the next change that touches `threads`, or once changes
+    /// were missed and everything must be read again.
+    pub(crate) async fn next_touching(
+        changes: &mut broadcast::Receiver<Self>,
+        threads: &[ThreadId],
+    ) {
+        loop {
+            match changes.recv().await {
+                Ok(change) if change.touches(threads) => return,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => return,
+                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+            }
+        }
+    }
+}
+
 /// A counted app watch, including while it is in flight from the SQLite writer.
 pub(crate) struct WatchLease {
     workspace: Arc<Workspace>,

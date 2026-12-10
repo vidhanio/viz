@@ -230,7 +230,7 @@ impl Setup {
         autostart::ensure(self.config.as_deref(), &endpoint)?;
         Self::runtime()?.block_on(async {
             let connection = Client::connect(&endpoint, options.environment()).await?;
-            command(&Context::new(connection, options)).await
+            command(&Context::new(connection, options, endpoint)).await
         })
     }
 

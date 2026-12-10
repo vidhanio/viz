@@ -6,7 +6,7 @@ use std::{future::ready, path::Path, time::Duration};
 
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, BranchList, BrowseFolders,
-    CancelChild, CancelDelivery, CancelWork, ChildQuestion, ChildThread, ChildThreads,
+    CancelChild, CancelDelivery, CancelWork, ChildQuestion, ChildThread, ChildThreads, ChildWaited,
     ConfigureThread, CreateProject, DelegateThread, DeleteDraft, DeleteThread, DeliveryCancelled,
     DraftBody, DraftWritten, Empty, EntryContent, EntryPage, EnvironmentList, FileBytes,
     FileContent, FileList, FileRoot, FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList,
@@ -17,8 +17,8 @@ use viz_protocol::{
     ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RequestBody,
     RequestPage, RetrySetup, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads,
     SendInput, Sent, StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult,
-    ThreadUpdated, TriageThread, Triaged, UpdateThread, WaitResult, WaitThread, WireBytes,
-    WorktreeList, limits,
+    ThreadUpdated, TriageThread, Triaged, UpdateThread, WaitChild, WaitResult, WaitThread,
+    WireBytes, WorktreeList, limits,
 };
 
 use super::{CallCtx, Handle, bounded, page_limit, whole};
@@ -137,14 +137,32 @@ impl Handle<AnswerChild> for Server {
 
 impl Handle<WaitThread> for Server {
     async fn handle(&self, _: &CallCtx, input: WaitThread) -> Result<WaitResult, Error> {
-        let timeout = input.timeout_ms.unwrap_or(30_000);
-        if timeout > 120_000 {
-            return Err(Error::invalid("timeout_ms must not exceed 120000"));
-        }
         self.workspace
-            .wait_run(input.thread, input.run, Duration::from_millis(timeout))
+            .wait_run(
+                input.thread,
+                input.run,
+                input.until,
+                wait_timeout(input.timeout_ms)?,
+            )
             .await
     }
+}
+
+impl Handle<WaitChild> for Server {
+    async fn handle(&self, _: &CallCtx, input: WaitChild) -> Result<ChildWaited, Error> {
+        self.delegations
+            .wait_child(input.thread, input.run, wait_timeout(input.timeout_ms)?)
+            .await
+    }
+}
+
+/// A wait's timeout: 30 seconds unless given, and at most two minutes.
+fn wait_timeout(timeout_ms: Option<u64>) -> Result<Duration, Error> {
+    let timeout = timeout_ms.unwrap_or(30_000);
+    if timeout > 120_000 {
+        return Err(Error::invalid("timeout_ms must not exceed 120000"));
+    }
+    Ok(Duration::from_millis(timeout))
 }
 
 impl Handle<ReadThreadState> for Server {

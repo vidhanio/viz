@@ -17,16 +17,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
-    DelegateThread, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched, ListRequests,
-    Prompt, PromptAttachment, ReadRequestBody, RequestBodyView, RequestState, RunId, RunRequest,
-    RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitResult, WaitThread,
+    ChildWaited, DelegateThread, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched,
+    ListRequests, Prompt, PromptAttachment, ReadRequestBody, RequestBodyView, RequestState, RunId,
+    RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitEnd,
+    WaitResult, WaitThread, WaitUntil,
 };
 
 use crate::{
     environments::{LinkState, Peers},
     error::Error,
     rpc::{CallCtx, Principal},
-    workspace::{DelegatedRun, Delegation, Dispatch, Outcome, Workspace, threads},
+    workspace::{Change, DelegatedRun, Delegation, Dispatch, Outcome, Workspace, threads},
 };
 
 /// How often owed delegations are looked over without being woken.
@@ -408,7 +409,11 @@ impl Delegations {
             _ = cancelled.changed(), if !task.stop => return Ok(()),
         };
         match waited {
-            Ok(waited) if waited.timed_out => Ok(()),
+            // A question does not settle the task; follow it again.
+            Ok(WaitResult {
+                end: WaitEnd::TimedOut | WaitEnd::Question(_),
+                ..
+            }) => Ok(()),
             Ok(waited) => {
                 let outcome = Outcome::from_run(task.stop, waited.run.map(|run| run.state));
                 self.settle(task.id, outcome).await
@@ -530,12 +535,15 @@ impl Delegations {
         run: Option<RunId>,
     ) -> Result<WaitResult, Error> {
         if environment == self.peers.local {
-            self.workspace.wait_run(thread, run, WAIT).await
+            self.workspace
+                .wait_run(thread, run, WaitUntil::Done, WAIT)
+                .await
         } else {
             let wait = WaitThread {
                 thread,
                 run,
-                timeout_ms: Some(u64::try_from(WAIT.as_millis()).unwrap_or(u64::MAX)),
+                until: WaitUntil::Done,
+                timeout_ms: Some(millis(WAIT)),
             };
             self.peers.call(environment, &wait, WAIT).await
         }
@@ -572,13 +580,115 @@ impl Delegations {
     }
 
     /// The question the task's child is waiting on, read from wherever it
-    /// runs.
+    /// runs, its body inline.
     pub(crate) async fn question(
         &self,
         id: ThreadId,
         run: Option<RunId>,
     ) -> Result<Option<RunRequest>, Error> {
         let (task, thread) = self.child(id, run).await?;
+        let Some(mut question) = self.open_question(&task, thread).await? else {
+            return Ok(None);
+        };
+        if question.body.inline().is_none() {
+            let body = self
+                .read_request_body(&task.environment, thread, question.id)
+                .await?;
+            question.body = RequestBodyView::Inline(body);
+        }
+        Ok(Some(question))
+    }
+
+    /// Waits for subagent `thread`'s task to end, following it from `run`
+    /// across steering, or for its child to ask a question.
+    pub(crate) async fn wait_child(
+        &self,
+        thread: ThreadId,
+        mut run: Option<RunId>,
+        timeout: Duration,
+    ) -> Result<ChildWaited, Error> {
+        let deadline = time::Instant::now() + timeout;
+        let mut changes = self.workspace.subscribe();
+        // A local child's questions arrive as its own changes. A remote
+        // child's are read after its environment reports one, and once it
+        // reports the work done, the task's settlement arrives here.
+        let mut ask = true;
+        let mut following = true;
+        loop {
+            let delegation = self
+                .workspace
+                .child(thread, run)
+                .await?
+                .ok_or(Error::NoChild(thread))?;
+            let task = self.wire(&delegation);
+            run = task.run;
+            if task.status.is_settled() {
+                return Ok(ChildWaited {
+                    task,
+                    end: WaitEnd::Done,
+                });
+            }
+            let live = task.started && task.reachable;
+            if ask
+                && live
+                && let Some(request) = self.open_question(&delegation, thread).await?
+            {
+                return Ok(ChildWaited {
+                    task,
+                    end: WaitEnd::Question(request),
+                });
+            }
+            if time::Instant::now() >= deadline || self.shutdown.is_cancelled() {
+                return Ok(ChildWaited {
+                    task,
+                    end: WaitEnd::TimedOut,
+                });
+            }
+            let remote = live && task.environment != self.peers.local;
+            ask = !remote;
+            let watched = [task.parent, thread];
+            tokio::select! {
+                () = time::sleep_until(deadline) => {}
+                () = self.shutdown.cancelled() => {}
+                () = Change::next_touching(&mut changes, &watched) => {}
+                waited = self.remote_asked(&task, deadline), if remote && following => {
+                    ask = matches!(waited, Ok(WaitEnd::Question(_)));
+                    following = matches!(waited, Ok(WaitEnd::Question(_) | WaitEnd::TimedOut));
+                }
+            }
+        }
+    }
+
+    /// Waits on a remote child's environment until its work ends or asks a
+    /// question, at most until `deadline`.
+    async fn remote_asked(
+        &self,
+        task: &ChildThread,
+        deadline: time::Instant,
+    ) -> Result<WaitEnd, Error> {
+        let timeout = deadline
+            .saturating_duration_since(time::Instant::now())
+            .min(WAIT);
+        let wait = WaitThread {
+            thread: task.id,
+            run: task.run,
+            until: WaitUntil::DoneOrQuestion,
+            timeout_ms: Some(millis(timeout)),
+        };
+        Ok(self
+            .peers
+            .call(&task.environment, &wait, timeout)
+            .await?
+            .end)
+    }
+
+    /// The oldest question open on the task's run, its body as a page
+    /// carries it.
+    async fn open_question(
+        &self,
+        task: &DelegatedRun,
+        thread: ThreadId,
+    ) -> Result<Option<RunRequest>, Error> {
         let mut after = None;
         loop {
             let page = if task.environment == self.peers.local {
@@ -596,16 +706,10 @@ impl Delegations {
                     )
                     .await?
             };
-            if let Some(mut question) = page.requests.into_iter().find(|request| {
+            if let Some(question) = page.requests.into_iter().find(|request| {
                 matches!(request.state, RequestState::Pending)
                     && task.run.is_none_or(|run| request.run == run)
             }) {
-                if question.body.inline().is_none() {
-                    let body = self
-                        .read_request_body(&task.environment, thread, question.id)
-                        .await?;
-                    question.body = RequestBodyView::Inline(body);
-                }
                 return Ok(Some(question));
             }
             let Some(next) = page.next else {
@@ -752,4 +856,9 @@ impl Outcome {
             }
         }
     }
+}
+
+/// A duration as the milliseconds a wait request carries.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }

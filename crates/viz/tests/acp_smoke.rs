@@ -38,8 +38,9 @@ use viz_client::{
         RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
         RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
         SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
-        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitThread,
-        WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode, limits,
+        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread,
+        WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode,
+        limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -1057,6 +1058,7 @@ async fn wait_failed(
 ) -> Result<(viz_client::protocol::Run, RunEnd)> {
     let outcome = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(run),
             timeout_ms: Some(10_000),
@@ -1339,6 +1341,7 @@ async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()
     ensure!(download.bytes == bytes, "the attachment changed in transit");
     let settled = driver
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(sent.run),
             timeout_ms: Some(10_000),
@@ -1600,6 +1603,7 @@ async fn pills_reach_the_harness_by_name(client: &TestClient, thread: ThreadId) 
         .await?;
     let outcome = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(sent.run),
             timeout_ms: Some(10_000),
@@ -1623,6 +1627,7 @@ async fn authentication_failure_is_recorded(client: &TestClient, thread: ThreadI
     let run = send(client, thread, "auth-required").await?;
     let result = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(run),
             timeout_ms: Some(10_000),
@@ -2188,6 +2193,7 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
             .parse()?;
         let run = peer_client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread: child.id,
                 run: Some(cancelled_run),
                 timeout_ms: Some(1_000),
@@ -2434,6 +2440,57 @@ async fn manage_a_thread_through_the_cli(daemon: &Daemon, thread: &str) -> Resul
         "a missing thread was not reported: {code:?} {gone}"
     );
     Ok(())
+}
+
+/// The CLI launches, sends, and waits, and a wait outlives the server it
+/// waits on: it reconnects across a restart, follows the interrupted turn
+/// into its continuation, and prints that answer.
+#[tokio::test]
+async fn a_cli_wait_reconnects_across_a_server_restart() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let endpoint = daemon.endpoint();
+        let mut client = connect(&mut server, &endpoint).await?;
+        let (_, launched) = daemon
+            .cli_json(&["thread", "new", "--json", "durable"])
+            .await?;
+        let thread = launched["thread"].as_str().context("no thread")?.to_owned();
+        let first = daemon.cli(&["thread", "wait", &thread]).await?;
+        ensure!(first.trim() == "echo: durable", "{first:?}");
+        let release = daemon.root.path().join("release");
+        let hold = format!("hold {}", release.display());
+        daemon.cli(&["thread", "send", &thread, &hold]).await?;
+        while !release.with_extension("started").exists() {
+            time::sleep(Duration::from_millis(25)).await;
+        }
+        let wait = ["thread", "wait", "--json", &thread];
+        let waiting = daemon.cli_status(&wait);
+        tokio::pin!(waiting);
+        tokio::select! {
+            output = &mut waiting => bail!("the wait returned while the turn was held: {output:?}"),
+            () = time::sleep(Duration::from_millis(500)) => {}
+        }
+        terminate(&mut server, &mut client).await?;
+        // The harness from before the restart may still be holding.
+        fs::write(&release, "")?;
+        server = daemon.spawn()?;
+        let output = waiting.await?;
+        let waited: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .with_context(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
+        ensure!(
+            output.status.success()
+                && waited["outcome"] == "completed"
+                && waited["answer"]
+                    .as_str()
+                    .is_some_and(|answer| answer.ends_with("Continue from where you left off.")),
+            "the wait did not follow the turn across the restart: {waited}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("CLI wait across restart timed out")?
 }
 
 /// Waiting on a thread stops on its question, naming the request the user
@@ -2747,6 +2804,7 @@ async fn a_cancelled_delivery_is_never_accepted() -> Result<()> {
         let run = launched.run.context("the delivery queued no run")?;
         let outcome = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread: child,
                 run: Some(run),
                 timeout_ms: Some(10_000),
@@ -3506,6 +3564,7 @@ async fn prompt_launch_records_setup_failure() -> Result<()> {
             .context("a prompt launch did not start a run")?;
         let outcome = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: Some(run),
                 timeout_ms: Some(10_000),
@@ -3734,15 +3793,17 @@ async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &str) -
         fs::write(&release, "")?;
         let outcome = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: Some(held),
                 timeout_ms: Some(10_000),
             })
             .await?;
-        ensure!(!outcome.timed_out, "the stopped turn did not end");
+        ensure!(outcome.end == WaitEnd::Done, "the stopped turn did not end");
 
         let pending_wait = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: Some(pending),
                 timeout_ms: Some(10_000),
@@ -3854,12 +3915,16 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
 
         let outcome = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: Some(run),
                 timeout_ms: Some(10_000),
             })
             .await?;
-        ensure!(!outcome.timed_out, "the stopped attempt never ended");
+        ensure!(
+            outcome.end == WaitEnd::Done,
+            "the stopped attempt never ended"
+        );
         let state = outcome.run.context("no run in the wait result")?.state;
         ensure!(
             state == RunState::Cancelled,
@@ -3934,6 +3999,7 @@ async fn send(client: &TestClient, thread: ThreadId, prompt: &str) -> Result<Run
 async fn wait_answer(client: &TestClient, thread: ThreadId, run: RunId) -> Result<String> {
     let outcome = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(run),
             timeout_ms: Some(10_000),
@@ -4015,6 +4081,7 @@ async fn wait_started(releases: &[PathBuf]) -> Result<()> {
 async fn interrupted(client: &TestClient, thread: ThreadId, run: RunId) -> Result<bool> {
     let outcome = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(run),
             timeout_ms: Some(10_000),
@@ -4133,6 +4200,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
         );
         let requests = client.requests();
         let wait = WaitThread {
+            until: WaitUntil::Done,
             thread: selected,
             run: Some(run),
             timeout_ms: Some(60_000),
@@ -4170,6 +4238,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
         // it persisted before the restart.
         let resumed = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread: selected,
                 run: None,
                 timeout_ms: Some(10_000),
@@ -4317,6 +4386,7 @@ async fn complete(client: &TestClient, thread: ThreadId, prompt: &str) -> Result
         .await?;
     let outcome = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(sent.run),
             timeout_ms: Some(10_000),
@@ -4357,12 +4427,13 @@ async fn restore_prompt(
     );
     let outcome = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(sent.run),
             timeout_ms: Some(10_000),
         })
         .await?;
-    ensure!(!outcome.timed_out, "echo ACP run did not finish");
+    ensure!(outcome.end == WaitEnd::Done, "echo ACP run did not finish");
     let run = outcome
         .run
         .context("server did not return the submitted run")?;
@@ -4394,6 +4465,7 @@ async fn permissions_auto_approve(client: &TestClient, thread: ThreadId) -> Resu
         .await?;
     let outcome = client
         .request(&WaitThread {
+            until: WaitUntil::Done,
             thread,
             run: Some(sent.run),
             timeout_ms: Some(10_000),
@@ -4497,6 +4569,7 @@ async fn a_reconnected_thread_matches_fresh_history_after_a_multipage_outage() -
         fs::write(&release, "")?;
         let settled = writer
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: launched.run,
                 timeout_ms: Some(20_000),
@@ -5322,6 +5395,7 @@ async fn oversized_tool_is_bounded_in_live_updates_and_history() -> Result<()> {
         fs::write(&release, "")?;
         let settled = writer
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: launched.run,
                 timeout_ms: Some(20_000),
@@ -6340,6 +6414,7 @@ async fn a_v2_turn_settles_once_from_its_idle_state() -> Result<()> {
         let failed = send(&client, thread, "error").await?;
         let outcome = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: Some(failed),
                 timeout_ms: Some(10_000),
@@ -6468,13 +6543,14 @@ async fn cancelling_one_v2_terminal_or_tool_leaves_the_turn_running() -> Result<
 
         let running = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: Some(run),
                 timeout_ms: Some(200),
             })
             .await?;
         ensure!(
-            running.timed_out
+            running.end == WaitEnd::TimedOut
                 && running.run.as_ref().map(|run| &run.state) == Some(&RunState::Running),
             "cancelling one terminal and one tool ended the turn: {running:?}"
         );
@@ -6574,6 +6650,7 @@ async fn a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice() ->
         let client = connect(&mut restarted, &endpoint).await?;
         let outcome = client
             .request(&WaitThread {
+                until: WaitUntil::Done,
                 thread,
                 run: None,
                 timeout_ms: Some(10_000),
@@ -6611,11 +6688,13 @@ async fn a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice() ->
 }
 
 /// A pseudo-terminal for driving the TUI as a person would.
+#[cfg(feature = "tui")]
 struct Pty {
     master: fs::File,
     slave: PathBuf,
 }
 
+#[cfg(feature = "tui")]
 impl Pty {
     fn open(columns: u16, rows: u16) -> Result<Self> {
         use std::os::unix::ffi::OsStringExt as _;
@@ -6678,6 +6757,7 @@ impl Pty {
 }
 
 /// Reads `screen` into `seen` until it shows `wanted`.
+#[cfg(feature = "tui")]
 async fn until_shown(
     screen: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     seen: &mut Vec<u8>,
@@ -6696,6 +6776,7 @@ async fn until_shown(
 
 /// While the TUI owns the terminal, its diagnostics go to a log file: the
 /// screen shows only the TUI, and the log holds what it reported.
+#[cfg(feature = "tui")]
 #[tokio::test]
 async fn tui_diagnostics_go_to_a_log_while_it_owns_the_terminal() -> Result<()> {
     let daemon = Daemon::new()?;

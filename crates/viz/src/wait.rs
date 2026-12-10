@@ -15,7 +15,8 @@ use clap::Args;
 use serde::Serialize;
 use tokio::time::Instant;
 use viz_client::protocol::{
-    ChildThread, HarnessRequestId, RunId, RunState, RunStatus, ThreadId, WaitThread,
+    ChildThread, HarnessRequestId, RunId, RunState, RunStatus, ThreadId, WaitChild, WaitEnd,
+    WaitThread, WaitUntil,
 };
 
 use crate::{
@@ -25,8 +26,8 @@ use crate::{
     question::Question,
 };
 
-/// How often a wait checks for a question that stops it.
-const POLL: Duration = Duration::from_secs(1);
+/// The longest one server wait lasts; a longer wait repeats it.
+const SERVER_WAIT: Duration = Duration::from_secs(120);
 
 /// How long a wait command waits.
 #[derive(Debug, Clone, Copy, Default, Args)]
@@ -122,7 +123,8 @@ enum Outcome {
 }
 
 impl Waited {
-    /// Waits for `run`, or without one for `thread` to go idle.
+    /// Waits for `run`, or without one for `thread` to go idle, across
+    /// server restarts.
     pub async fn for_thread(
         context: &Context,
         thread: ThreadId,
@@ -130,42 +132,37 @@ impl Waited {
         timeout: Timeout,
     ) -> Result<Self> {
         let deadline = timeout.deadline();
+        let mut context = context.clone();
         loop {
-            let slice = deadline.map_or(POLL, |deadline| {
-                deadline.saturating_duration_since(Instant::now()).min(POLL)
-            });
-            if slice.is_zero() {
+            let Some(slice) = Self::slice(deadline) else {
                 return Ok(Self::new(thread, run, Outcome::TimedOut));
-            }
-            let result = context
-                .client
-                .request(&WaitThread {
+            };
+            let waited = context
+                .request_across_restart(&WaitThread {
                     thread,
                     run,
-                    timeout_ms: Some(u64::try_from(slice.as_millis()).unwrap_or(u64::MAX)),
+                    until: WaitUntil::DoneOrQuestion,
+                    timeout_ms: Some(slice),
                 })
                 .await?;
-            match result.run {
-                None if !result.timed_out => return Ok(Self::new(thread, None, Outcome::Idle)),
-                Some(ended) if !result.timed_out => {
+            match (waited.end, waited.run) {
+                (WaitEnd::Done, None) => return Ok(Self::new(thread, None, Outcome::Idle)),
+                (WaitEnd::Done, Some(ended)) => {
                     if let Some(outcome) = Outcome::settled(ended.state) {
                         return Ok(Self::new(thread, Some(ended.id), outcome));
                     }
                 }
-                None | Some(_) => {}
-            }
-            let open = Question::open(&context.client, thread).await?;
-            if let Some(question) = open
-                .iter()
-                .find(|question| run.is_none_or(|run| question.request().run == run))
-            {
-                return Ok(Self::asked(thread, Answerer::User, question));
+                (WaitEnd::Question(request), _) => {
+                    let question = Question::hydrate(&context.client, request).await?;
+                    return Ok(Self::asked(thread, Answerer::User, &question));
+                }
+                (WaitEnd::TimedOut, _) => {}
             }
         }
     }
 
     /// Waits for subagent `thread`'s task, following its run from `run`
-    /// across steering.
+    /// across steering and server restarts.
     pub async fn for_subagent(
         context: &Context,
         thread: ThreadId,
@@ -173,29 +170,53 @@ impl Waited {
         timeout: Timeout,
     ) -> Result<Self> {
         let deadline = timeout.deadline();
+        let mut context = context.clone();
         loop {
-            let task = Subagent::task(context, thread, run).await?;
-            run = task.run;
-            if let Some(outcome) = Outcome::of_task(&task) {
-                return Ok(Self {
+            let Some(slice) = Self::slice(deadline) else {
+                return Ok(Self::new(thread, run, Outcome::TimedOut));
+            };
+            let waited = context
+                .request_across_restart(&WaitChild {
                     thread,
                     run,
-                    outcome,
-                    answerer: Answerer::Parent(task.parent),
-                });
+                    timeout_ms: Some(slice),
+                })
+                .await
+                .map_err(|error| Subagent::missing(&context, thread, error))?;
+            let task = waited.task;
+            run = task.run;
+            let answerer = Answerer::Parent(task.parent);
+            match waited.end {
+                WaitEnd::Done => {
+                    if let Some(outcome) = Outcome::of_task(&task) {
+                        return Ok(Self {
+                            thread,
+                            run,
+                            outcome,
+                            answerer,
+                        });
+                    }
+                }
+                // The question arrives with its body read in full.
+                WaitEnd::Question(_) => {
+                    if let Some(question) = Subagent::question(&context, &task).await? {
+                        return Ok(Self::asked(thread, answerer, &question));
+                    }
+                }
+                WaitEnd::TimedOut => {}
             }
-            if let Some(question) = Subagent::question(context, &task).await? {
-                return Ok(Self::asked(
-                    thread,
-                    Answerer::Parent(task.parent),
-                    &question,
-                ));
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Ok(Self::new(thread, run, Outcome::TimedOut));
-            }
-            tokio::time::sleep(POLL).await;
         }
+    }
+
+    /// The milliseconds the next server wait may last, or `None` once the
+    /// deadline has passed.
+    fn slice(deadline: Option<Instant>) -> Option<u64> {
+        let slice = deadline.map_or(SERVER_WAIT, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(SERVER_WAIT)
+        });
+        (!slice.is_zero()).then(|| u64::try_from(slice.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// The outcome a failed wait still has for scripts: its target missing,

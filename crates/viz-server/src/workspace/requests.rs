@@ -485,6 +485,21 @@ pub(in crate::workspace) async fn pending_requests(
     decode_all(db, rows).await
 }
 
+/// The oldest question still open on `thread`, or on its run `run`, as a
+/// page would carry it: a body too large for one frame is deferred.
+pub(in crate::workspace) async fn first_pending(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    run: Option<RunId>,
+) -> Result<Option<RunRequest>, Error> {
+    let open = pending_requests(db, thread)
+        .await?
+        .into_iter()
+        .filter(|request| run.is_none_or(|run| request.run == run));
+    let (mut page, _) = threads::request_page(open.collect(), 1, limits::PAGE_WIRE_BYTES);
+    Ok(page.pop())
+}
+
 /// Reads at most `limit` pending requests after `after`, plus one lookahead
 /// row. The caller stops at its byte budget and keeps the lookahead as the
 /// continuation signal.

@@ -5,12 +5,14 @@
 use std::{
     io::{self, Write as _},
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::Args;
 use clap_complete::ArgValueCandidates;
 use serde::Serialize;
-use viz_client::{Client, Connection};
+use tokio::time::Instant;
+use viz_client::{Client, Connection, Endpoint, protocol::Method};
 
 use crate::{complete, error::Result};
 
@@ -90,7 +92,7 @@ impl ClientOptions {
 }
 
 /// A connected command's server and output format.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Context {
     pub client: Client,
     /// The environment the connection serves.
@@ -98,15 +100,54 @@ pub struct Context {
     /// Whether the server shares this machine, so its paths name local files.
     pub same_host: bool,
     pub json: bool,
+    /// Where the connection was opened, to open it again.
+    pub endpoint: Endpoint,
+    /// The environment selected with `--on`.
+    pub selection: Option<String>,
 }
 
+/// How long a command that waits keeps reconnecting to a server that went
+/// away under it, as one does while it restarts.
+const RECONNECT_GRACE: Duration = Duration::from_secs(30);
+/// The pause between reconnection attempts.
+const RECONNECT_PAUSE: Duration = Duration::from_millis(250);
+
 impl Context {
-    pub fn new(connection: Connection, options: &ClientOptions) -> Self {
+    pub fn new(connection: Connection, options: &ClientOptions, endpoint: Endpoint) -> Self {
         Self {
             client: connection.client,
             environment: connection.hello.environment,
             same_host: connection.same_host,
             json: options.json,
+            endpoint,
+            selection: options.environment.clone(),
+        }
+    }
+
+    /// Calls `params`, a read that is safe to repeat. When the connection is
+    /// lost, as it is while the server restarts, reconnects and calls again
+    /// for up to [`RECONNECT_GRACE`].
+    pub async fn request_across_restart<M: Method>(
+        &mut self,
+        params: &M,
+    ) -> Result<M::Response, viz_client::Error> {
+        let mut gave_up_at = None;
+        loop {
+            let error = match self.client.request(params).await {
+                Err(error @ (viz_client::Error::Closed(_) | viz_client::Error::Connect { .. })) => {
+                    error
+                }
+                result => return result,
+            };
+            let deadline = *gave_up_at.get_or_insert_with(|| Instant::now() + RECONNECT_GRACE);
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(RECONNECT_PAUSE).await;
+            if let Ok(connection) = Client::connect(&self.endpoint, self.selection.as_deref()).await
+            {
+                self.client = connection.client;
+            }
         }
     }
 

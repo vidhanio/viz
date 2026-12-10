@@ -34,10 +34,10 @@ pub use catalog::{
 };
 pub use connections::{
     AnswerChild, CancelChild, CancelDelivery, ChildQuestion, ChildThread, ChildThreads,
-    DelegateThread, DeliveryCancelled, Environment, EnvironmentList, EnvironmentStatus,
-    ListChildren, ListEnvironments, Notification, ReadChild, ReadChildQuestion, ReadThreadState,
-    Run, RunKind, RunState, RunStatus, ThreadStateResult, Unwatch, WaitResult, WaitThread, Watch,
-    WorkspaceChange,
+    ChildWaited, DelegateThread, DeliveryCancelled, Environment, EnvironmentList,
+    EnvironmentStatus, ListChildren, ListEnvironments, Notification, ReadChild, ReadChildQuestion,
+    ReadThreadState, Run, RunKind, RunState, RunStatus, ThreadStateResult, Unwatch, WaitChild,
+    WaitEnd, WaitResult, WaitThread, WaitUntil, Watch, WorkspaceChange,
 };
 pub use drafts::{
     DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSummary, DraftTarget, DraftWritten, ReadDraft,
@@ -103,7 +103,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -224,6 +224,7 @@ macro_rules! operations {
             service $crate::ReadChild => "thread.child", ChildThread, OP, plain, Small;
             service $crate::ReadChildQuestion => "thread.child_question", ChildQuestion, OP, plain, Bulk;
             service $crate::AnswerChild => "thread.answer_child", AnsweredRequest, OP, plain, Small;
+            service $crate::WaitChild => "thread.child_wait", ChildWaited, OP, plain, Small;
             service $crate::WaitThread => "thread.wait", WaitResult, OP_PEER, plain, Small;
             service $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER, plain, Small;
             service $crate::ListRequests => "requests.list", RequestPage, OP_PEER, plain, Small;

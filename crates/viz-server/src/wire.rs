@@ -6,7 +6,7 @@ pub(crate) use viz_protocol::{
     AttachmentCapabilities, ContextUsage as Usage, Entry, EntryData as NewEntry, EntryId,
     EntryPage, Environment, EnvironmentStatus, Harness, LiveTurn, Project, PromptAttachment, Run,
     RunId, RunKind, RunStatus, SearchHit, SetupFailure, SlashCommand as Command, ThreadId,
-    ThreadState, WaitResult,
+    ThreadState, WaitEnd, WaitResult, WaitUntil,
 };
 use viz_protocol::{
     Notification, WireBytes,

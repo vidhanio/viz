@@ -115,13 +115,53 @@ pub enum EnvironmentStatus {
 pub struct WaitThread {
     pub thread: ThreadId,
     pub run: Option<RunId>,
+    pub until: WaitUntil,
     pub timeout_ms: Option<u64>,
+}
+
+/// What ends a wait before its timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitUntil {
+    /// The work ends.
+    Done,
+    /// The work ends, or asks a question that blocks it.
+    DoneOrQuestion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WaitResult {
     pub run: Option<Run>,
-    pub timed_out: bool,
+    pub end: WaitEnd,
+}
+
+/// Why a wait returned.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitEnd {
+    /// The work ended.
+    Done,
+    /// The work is blocked on this open question. Its body may be deferred.
+    Question(crate::RunRequest),
+    /// The timeout elapsed first.
+    TimedOut,
+}
+
+/// `thread.child_wait`: wait for subagent `thread`'s task to end, following
+/// it from `run` across steering, or for its child to ask a question.
+/// Answered by the environment that recorded the delegation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitChild {
+    pub thread: ThreadId,
+    pub run: Option<RunId>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// The task a [`WaitChild`] followed, and why the wait returned.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ChildWaited {
+    pub task: ChildThread,
+    pub end: WaitEnd,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

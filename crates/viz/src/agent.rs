@@ -288,7 +288,7 @@ impl Subagent {
     }
 
     /// Classifies a missing delegation record as [`Error::NoSubagent`].
-    fn missing(context: &Context, thread: ThreadId, error: viz_client::Error) -> Error {
+    pub fn missing(context: &Context, thread: ThreadId, error: viz_client::Error) -> Error {
         if let viz_client::Error::Rpc {
             code: ErrorCode::NOT_FOUND,
             ..

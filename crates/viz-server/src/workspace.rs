@@ -66,7 +66,7 @@ pub(crate) fn now() -> i64 {
 use crate::{
     config::{Config, HarnessConfig},
     error::Error,
-    wire::{EntryPage, ThreadState, WaitResult},
+    wire::{EntryPage, ThreadState, WaitEnd, WaitResult, WaitUntil},
 };
 
 pub(crate) type DirectoryEvents = tokio::sync::broadcast::Receiver<Change>;
@@ -433,53 +433,56 @@ impl Workspace {
     }
 
     /// Waits for run `requested` to end, or without one for the thread to go
-    /// idle: no run open. Returns the run waited for, or the latest.
+    /// idle: no run open. With [`WaitUntil::DoneOrQuestion`] a question open
+    /// on that work also ends the wait. Returns the run waited for, or the
+    /// latest.
     pub(crate) async fn wait_run(
         &self,
         thread: ThreadId,
         requested: Option<RunId>,
+        until: WaitUntil,
         timeout: Duration,
     ) -> Result<WaitResult, Error> {
         let mut changes = self.subscribe();
         let deadline = time::Instant::now() + timeout;
+        let watched = [thread];
         loop {
-            let (run, done) = self
+            let (run, end) = self
                 .db
                 .read(async move |db| {
-                    if let Some(requested) = requested {
+                    let (run, done) = if let Some(requested) = requested {
                         let run = runs::require_run(db, thread, requested).await?;
                         let done = run.state.status().is_settled();
-                        Ok((Some(run), done))
+                        (Some(run), done)
                     } else {
                         let run = runs::latest_run(db, thread).await?;
-                        Ok((run, !runs::is_working(db, thread).await?))
+                        (run, !runs::is_working(db, thread).await?)
+                    };
+                    if done {
+                        return Ok((run, Some(WaitEnd::Done)));
                     }
+                    let question = match until {
+                        WaitUntil::Done => None,
+                        WaitUntil::DoneOrQuestion => {
+                            requests::first_pending(db, thread, requested).await?
+                        }
+                    };
+                    Ok((run, question.map(WaitEnd::Question)))
                 })
                 .await?;
-            if done {
-                return Ok(WaitResult {
-                    run,
-                    timed_out: false,
-                });
+            if let Some(end) = end {
+                return Ok(WaitResult { run, end });
             }
             if time::Instant::now() >= deadline || self.closing.is_cancelled() {
                 return Ok(WaitResult {
                     run,
-                    timed_out: true,
+                    end: WaitEnd::TimedOut,
                 });
             }
             tokio::select! {
                 () = time::sleep_until(deadline) => {},
                 () = self.closing.cancelled() => {},
-                () = async {
-                    loop {
-                        match changes.recv().await {
-                            Ok(Change::Settled(id) | Change::Thread(id)) if id == thread => break,
-                            Ok(_) => {},
-                            Err(_) => break,
-                        }
-                    }
-                } => {},
+                () = Change::next_touching(&mut changes, &watched) => {},
             }
         }
     }

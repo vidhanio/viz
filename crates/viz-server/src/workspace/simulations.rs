@@ -23,7 +23,7 @@ use tokio::sync::Barrier;
 use viz_protocol::{
     CancelDelivery, DeleteDraft, DeliveryCancelled, Draft, DraftId, DraftTarget, DraftWritten,
     IdempotencyKey, LaunchThread, Launched, OptionChange, OptionValue, Prompt, RunId, RunStatus,
-    SaveDraft, SendInput, StopScope, StopThread, ThreadId, WorkspaceChange,
+    SaveDraft, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitUntil, WorkspaceChange,
 };
 
 use super::{StoredId, Workspace, blobs, reconcile, reservations::Gated, runs, threads};
@@ -124,10 +124,10 @@ impl Sim {
     async fn settle(&self, thread: ThreadId) {
         let waited = self
             .ws
-            .wait_run(thread, None, RUN_TIMEOUT)
+            .wait_run(thread, None, WaitUntil::Done, RUN_TIMEOUT)
             .await
             .expect("wait for the thread");
-        assert!(!waited.timed_out, "thread {thread} did not settle");
+        assert_eq!(waited.end, WaitEnd::Done, "thread {thread} did not settle");
     }
 
     /// Runs one pass of the production collector.
@@ -328,10 +328,10 @@ async fn merged_steering_delivery_before_and_after_claim() {
     sim.ws.resume(supervisor);
     let finished = sim
         .ws
-        .wait_run(thread, Some(run_a), RUN_TIMEOUT)
+        .wait_run(thread, Some(run_a), WaitUntil::Done, RUN_TIMEOUT)
         .await
         .expect("wait for the merged run");
-    assert!(!finished.timed_out, "the merged run did not finish");
+    assert_eq!(finished.end, WaitEnd::Done, "the merged run did not finish");
     assert_eq!(
         finished.run.map(|run| run.state.status()),
         Some(RunStatus::Completed)
