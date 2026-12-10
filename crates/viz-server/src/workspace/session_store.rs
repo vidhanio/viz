@@ -1,6 +1,7 @@
-//! A thread's saved harness session: flat columns on `threads`, and child
-//! tables for its options, commands, desired values, and pending
-//! configuration batches.
+//! A thread's saved harness session: its current segment's binding and
+//! report, the launch selection and handoff on `threads`, and child tables
+//! for its options, commands, desired values, and pending configuration
+//! batches.
 
 use sqlx::SqliteConnection;
 use uuid::Uuid;
@@ -20,7 +21,7 @@ use crate::{
     error::Error,
 };
 
-/// The session columns of a `threads` row.
+/// The session columns of a `threads` row and its current segment.
 #[derive(Debug)]
 pub(super) struct SessionColumns {
     pub(super) session_id: Option<String>,
@@ -88,17 +89,14 @@ pub(super) async fn load(
     })
 }
 
-/// Replaces the saved session of `thread` with `session`.
+/// Replaces the saved session of `thread` with `session`. A session that
+/// replaces the one the current segment is bound to opens a new segment.
 pub(super) async fn save(
     db: &mut SqliteConnection,
     thread: ThreadId,
     session: &SavedSession,
 ) -> Result<(), Error> {
     let thread_key = thread.stored();
-    let (context_used, context_size) = match session.usage {
-        Some(usage) => (Some(integer(usage.used)?), Some(integer(usage.size)?)),
-        None => (None, None),
-    };
     let (handoff, handoff_from) = match &session.handoff {
         None => (None, None),
         Some(Handoff::Moved { from }) => (Some("moved"), Some(from.as_str())),
@@ -108,23 +106,34 @@ pub(super) async fn save(
     let selection_model = selection.and_then(|selection| selection.model.as_deref());
     let selection_thinking = selection.and_then(|selection| selection.thinking.as_deref());
     sqlx::query!(
-        "UPDATE threads SET session_id = ?2, session_images = ?3, session_title = ?4,
-            context_used = ?5, context_size = ?6, selection_model = ?7,
-            selection_thinking = ?8, handoff = ?9, handoff_from = ?10,
-            session_audio = ?11, session_can_fork = ?12
+        "UPDATE threads SET selection_model = ?2, selection_thinking = ?3, handoff = ?4,
+            handoff_from = ?5
          WHERE id = ?1",
         thread_key,
-        session.session_id,
-        session.attachments.images,
-        session.title,
-        context_used,
-        context_size,
         selection_model,
         selection_thinking,
         handoff,
         handoff_from,
+    )
+    .execute(&mut *db)
+    .await?;
+    let segment = bound_segment(db, thread, session.session_id.as_deref()).await?;
+    let (context_used, context_size) = match session.usage {
+        Some(usage) => (Some(integer(usage.used)?), Some(integer(usage.size)?)),
+        None => (None, None),
+    };
+    sqlx::query!(
+        "UPDATE segments SET session_id = ?2, images = ?3, audio = ?4, can_fork = ?5,
+            title = ?6, context_used = ?7, context_size = ?8
+         WHERE id = ?1",
+        segment,
+        session.session_id,
+        session.attachments.images,
         session.attachments.audio,
         session.can_fork,
+        session.title,
+        context_used,
+        context_size,
     )
     .execute(&mut *db)
     .await?;
@@ -134,6 +143,45 @@ pub(super) async fn save(
     save_work(db, thread, &session.work).await?;
     save_desired(db, thread, &session.desired).await?;
     save_configurations(db, thread, &session.configurations).await
+}
+
+/// The segment `thread`'s session `session_id` belongs to: its current one,
+/// unless that is bound to another session, which a new segment replaces.
+async fn bound_segment(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    session_id: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    let thread_key = thread.stored();
+    let current = sqlx::query!(
+        "SELECT id, session_id FROM segments WHERE thread = ?1 AND closed_at IS NULL",
+        thread_key
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    match current.session_id.as_deref() {
+        Some(bound) if Some(bound) != session_id => {}
+        Some(_) | None => return Ok(current.id),
+    }
+    let now = super::now();
+    sqlx::query!(
+        "UPDATE segments SET closed_at = ?2 WHERE id = ?1",
+        current.id,
+        now
+    )
+    .execute(&mut *db)
+    .await?;
+    let next = Uuid::now_v7().as_bytes().to_vec();
+    sqlx::query!(
+        "INSERT INTO segments (id, thread, harness, opened_at)
+         SELECT ?1, id, harness, ?3 FROM threads WHERE id = ?2",
+        next,
+        thread_key,
+        now
+    )
+    .execute(&mut *db)
+    .await?;
+    Ok(next)
 }
 
 /// Additional workspace directories exposed to `thread`'s harness, in order.

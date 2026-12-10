@@ -630,6 +630,7 @@ impl Head {
         )
         .execute(&mut *db)
         .await?;
+        bind(db, thread, self.id).await?;
         Ok(Some(Claimed {
             id: self.id,
             entry,
@@ -659,8 +660,26 @@ pub(super) async fn begin_unprompted(
     )
     .execute(&mut *db)
     .await?;
+    bind(db, thread, run).await?;
     threads::touch(db, thread, threads::on_agent_activity).await?;
     Ok((run, entry))
+}
+
+/// Binds a starting run to the thread's current segment and model.
+async fn bind(db: &mut SqliteConnection, thread: ThreadId, run: RunId) -> Result<(), Error> {
+    let run_key = run.stored();
+    let thread_key = thread.stored();
+    sqlx::query!(
+        "UPDATE runs SET
+            segment = (SELECT id FROM segments WHERE thread = ?2 AND closed_at IS NULL),
+            model = (SELECT model FROM threads WHERE id = ?2)
+         WHERE id = ?1",
+        run_key,
+        thread_key
+    )
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn has_queue(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {

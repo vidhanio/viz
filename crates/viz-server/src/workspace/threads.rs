@@ -1094,13 +1094,15 @@ impl StoredThread {
         let id_key = id.stored();
         let row = sqlx::query_as!(
             ThreadRow,
-            "SELECT id, title, user_title, harness, cwd, project, worktree, parent,
-                    parent_environment, archived, unread, model, thinking, settled_at,
-                    session_id, session_images, session_title,
-                    context_used, context_size, selection_model, selection_thinking, handoff,
-                    handoff_from, setup_failure_reason, setup_failure_detail, session_audio,
-                    session_can_fork
-             FROM threads WHERE id = ?1",
+            "SELECT t.id, t.title, t.user_title, t.harness, t.cwd, t.project, t.worktree,
+                    t.parent, t.parent_environment, t.archived, t.unread, t.model, t.thinking,
+                    t.settled_at, s.session_id, s.images AS session_images,
+                    s.title AS session_title, s.context_used, s.context_size,
+                    t.selection_model, t.selection_thinking, t.handoff, t.handoff_from,
+                    t.setup_failure_reason, t.setup_failure_detail, s.audio AS session_audio,
+                    s.can_fork AS session_can_fork
+             FROM threads t JOIN segments s ON s.thread = t.id AND s.closed_at IS NULL
+             WHERE t.id = ?1",
             id_key,
         )
         .fetch_optional(&mut *db)

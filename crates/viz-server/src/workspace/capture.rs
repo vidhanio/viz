@@ -129,6 +129,7 @@ const TABLES: &[(&str, Disposition)] = &[
             ("worktree", Names::Checkout),
         ]),
     ),
+    ("segments", Projected(&[("thread", Names::State)])),
     (
         "thread_additional_directories",
         Projected(&[("thread", Names::State)]),

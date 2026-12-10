@@ -26,14 +26,8 @@ CREATE TABLE threads (
     thinking TEXT,
     settled_at INTEGER,
     last_input_at INTEGER,
-    -- The harness session: its id, what it last reported, the launch
-    -- selection it has not yet adopted, and the earlier turns its next prompt
-    -- must carry.
-    session_id TEXT,
-    session_images INTEGER NOT NULL DEFAULT 0 CHECK (session_images IN (0, 1)),
-    session_title TEXT,
-    context_used INTEGER CHECK (context_used >= 0),
-    context_size INTEGER CHECK (context_size >= 0),
+    -- The launch selection the session has not yet adopted, and the earlier
+    -- turns its next prompt must carry.
     selection_model TEXT,
     selection_thinking TEXT,
     handoff TEXT CHECK (handoff IN ('moved', 'reopened')),
@@ -43,17 +37,51 @@ CREATE TABLE threads (
         'spawn', 'timeout', 'unsupported', 'invalid_option', 'auth', 'unknown'
     )),
     setup_failure_detail TEXT,
-    session_audio INTEGER NOT NULL DEFAULT 0 CHECK (session_audio IN (0, 1)),
-    session_can_fork INTEGER NOT NULL DEFAULT 0 CHECK (session_can_fork IN (0, 1)),
-    CHECK ((context_used IS NULL) = (context_size IS NULL)),
     CHECK ((handoff IS 'moved') = (handoff_from IS NOT NULL)),
     CHECK ((setup_failure_reason IS NULL) = (setup_failure_detail IS NULL))
 ) STRICT;
 
 CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
--- One thread per harness session.
-CREATE UNIQUE INDEX threads_session ON threads(harness, session_id) WHERE session_id IS NOT NULL;
+
+-- The harness sessions a thread continued in, in order. The open segment is
+-- the thread's current one: the session its next prompt goes to, and what
+-- that session last reported. A thread starts with one, and a new one opens
+-- when the session it is bound to is replaced.
+CREATE TABLE segments (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    harness TEXT NOT NULL,
+    session_id TEXT,
+    images INTEGER NOT NULL DEFAULT 0 CHECK (images IN (0, 1)),
+    audio INTEGER NOT NULL DEFAULT 0 CHECK (audio IN (0, 1)),
+    can_fork INTEGER NOT NULL DEFAULT 0 CHECK (can_fork IN (0, 1)),
+    title TEXT,
+    context_used INTEGER CHECK (context_used >= 0),
+    context_size INTEGER CHECK (context_size >= 0),
+    opened_at INTEGER NOT NULL,
+    closed_at INTEGER,
+    CHECK ((context_used IS NULL) = (context_size IS NULL)),
+    UNIQUE (id, thread)
+) STRICT;
+
+CREATE UNIQUE INDEX segments_current ON segments(thread) WHERE closed_at IS NULL;
+-- One segment per harness session.
+CREATE UNIQUE INDEX segments_session ON segments(harness, session_id) WHERE session_id IS NOT NULL;
+
+CREATE TRIGGER threads_first_segment
+AFTER INSERT ON threads
+BEGIN
+    INSERT INTO segments (id, thread, harness, opened_at)
+    VALUES (randomblob(16), new.id, new.harness, new.updated_at);
+END;
+
+CREATE TRIGGER segments_closed_is_final
+BEFORE UPDATE ON segments
+WHEN old.closed_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'a closed segment keeps what it was');
+END;
 
 -- Additional workspace directories the thread exposes to its harness.
 CREATE TABLE thread_additional_directories (
@@ -241,7 +269,13 @@ CREATE TABLE runs (
     -- as. A v1 harness never confirms a prompt, so its runs have none.
     accepted_session TEXT,
     accepted_message TEXT,
+    -- The segment it ran in and the model it ran with, bound when it starts.
+    -- A run a fork copied keeps neither.
+    segment BLOB,
+    model TEXT,
     CHECK ((accepted_session IS NULL) = (accepted_message IS NULL)),
+    CHECK (segment IS NOT NULL OR model IS NULL),
+    FOREIGN KEY (segment, thread) REFERENCES segments(id, thread),
     CHECK (retries IS NULL OR kind = 'resume'),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
