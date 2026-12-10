@@ -9,12 +9,11 @@ use std::{
 };
 
 use clap::Args;
-use clap_complete::ArgValueCandidates;
 use serde::Serialize;
 use tokio::time::Instant;
 use viz_client::{Client, Connection, Endpoint, protocol::Method};
 
-use crate::{complete, error::Result};
+use crate::error::Result;
 
 /// The exit statuses, for `viz --help`.
 pub const EXIT_STATUS: &str = "\
@@ -75,12 +74,7 @@ pub struct ClientOptions {
     json: bool,
     /// Run against this peer environment, through the configured server.
     /// `viz env list` still lists the configured server's environments.
-    #[arg(
-        long = "on",
-        value_name = "ENVIRONMENT",
-        global = true,
-        add = ArgValueCandidates::new(complete::environments)
-    )]
+    #[arg(long = "on", value_name = "ENVIRONMENT", global = true)]
     environment: Option<String>,
 }
 

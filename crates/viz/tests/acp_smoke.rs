@@ -2442,6 +2442,44 @@ async fn manage_a_thread_through_the_cli(daemon: &Daemon, thread: &str) -> Resul
     Ok(())
 }
 
+/// Shell completion offers live values for what each argument names: a
+/// thread's ID, a harness, and the environment of `--on`.
+#[tokio::test]
+async fn completion_offers_live_values_by_argument() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let (_, launched) = daemon.cli_json(&["thread", "new", "--json"]).await?;
+        let thread = launched["thread"].as_str().context("no thread")?.to_owned();
+        for (words, wanted) in [
+            (&["viz", "thread", "show", ""][..], thread.as_str()),
+            (&["viz", "harness", "options", ""][..], "echo"),
+            (&["viz", "thread", "list", "--on", ""][..], "smoke"),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_viz"))
+                .arg("--")
+                .args(words)
+                .env_clear()
+                .env("COMPLETE", "nushell")
+                .env("VIZ_SOCKET", &daemon.socket)
+                .env("HOME", daemon.root.path())
+                .output()
+                .await?;
+            let records: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
+                .with_context(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
+            ensure!(
+                records.iter().any(|record| record["value"] == wanted),
+                "completing {words:?} did not offer {wanted}: {records:?}"
+            );
+        }
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("completion test timed out")?
+}
+
 /// The CLI launches, sends, and waits, and a wait outlives the server it
 /// waits on: it reconnects across a restart, follows the interrupted turn
 /// into its continuation, and prints that answer.

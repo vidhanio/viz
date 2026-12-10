@@ -3,11 +3,9 @@
 use std::io;
 
 use clap::Subcommand;
-use clap_complete::ArgValueCandidates;
 use viz_client::protocol::{Harness, HarnessOptions, ListEnvironments, ListHarnesses};
 
 use crate::{
-    complete,
     context::{Context, Exit, WireName as _, WriteText},
     error::Result,
 };
@@ -18,12 +16,7 @@ pub enum HarnessCommand {
     /// List the harnesses this environment runs, and their options.
     List,
     /// Show a harness's options for a model, such as its thinking levels.
-    Options {
-        #[arg(add = ArgValueCandidates::new(complete::harnesses))]
-        harness: String,
-        #[arg(add = ArgValueCandidates::new(complete::models))]
-        model: String,
-    },
+    Options { harness: String, model: String },
 }
 
 /// `viz env`.

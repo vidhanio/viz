@@ -2,7 +2,6 @@
 //! thread, and submitting under an idempotency key that makes a retry safe.
 
 use clap::Args;
-use clap_complete::ArgValueCandidates;
 use serde::Serialize;
 use viz_client::{
     Submission, SubmissionOutcome, placement,
@@ -11,7 +10,6 @@ use viz_client::{
 };
 
 use crate::{
-    complete,
     context::{Context, Exit},
     error::{Error, Result},
     wait::{WaitArgs, Waited},
@@ -48,10 +46,10 @@ impl CheckoutArgs {
 #[derive(Debug, Clone, Default, Args)]
 pub struct PlacementArgs {
     /// Harness to run.
-    #[arg(long, add = ArgValueCandidates::new(complete::harnesses))]
+    #[arg(long)]
     harness: Option<String>,
     /// Model to use.
-    #[arg(long, add = ArgValueCandidates::new(complete::models))]
+    #[arg(long)]
     model: Option<String>,
     /// Thinking level.
     #[arg(long)]
@@ -78,7 +76,7 @@ impl PlacementArgs {
 pub struct LaunchArgs {
     /// Run in this registered project (path, name, or ID), or register this
     /// directory. Defaults to the project containing the current directory.
-    #[arg(long, add = ArgValueCandidates::new(complete::projects))]
+    #[arg(long)]
     project: Option<String>,
     #[command(flatten)]
     placement: PlacementArgs,
@@ -227,7 +225,7 @@ pub struct TargetArgs {
     #[arg(short = 'c', long = "continue", conflicts_with = "thread")]
     pub resume_latest: bool,
     /// Open this thread.
-    #[arg(long, add = ArgValueCandidates::new(complete::threads))]
+    #[arg(long)]
     pub thread: Option<ThreadId>,
     #[command(flatten)]
     pub launch: LaunchArgs,

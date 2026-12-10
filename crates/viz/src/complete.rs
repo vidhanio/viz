@@ -7,9 +7,9 @@
 
 use std::{ffi::OsString, io, path::Path, time::Duration};
 
-use clap::CommandFactory as _;
+use clap::{Command, CommandFactory as _};
 use clap_complete::{
-    CompletionCandidate,
+    ArgValueCandidates, CompletionCandidate,
     env::{Bash, CompleteEnv, Elvish, EnvCompleter, Fish, Powershell, Shells, Zsh},
 };
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ const SHELLS: Shells<'static> = Shells(&[&Bash, &Elvish, &Fish, &Nushell, &Power
 
 /// Answers a completion request and exits, when the shell made one.
 pub fn handle() {
-    CompleteEnv::with_factory(Cli::command)
+    CompleteEnv::with_factory(|| with_candidates(Cli::command(), Scope::Threads))
         .shells(SHELLS)
         // By name, so the shell finds the same wrapper it runs.
         .bin("viz")
@@ -35,8 +35,50 @@ pub fn handle() {
         .complete();
 }
 
+/// Which threads a bare `thread` argument names in part of the tree.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    Threads,
+    /// Under `viz agent`, where threads are subagents.
+    Subagents,
+}
+
+/// Attaches live candidates to every argument by what it names. One table
+/// covers the whole tree, so commands derived from protocol params complete
+/// like hand-written ones.
+fn with_candidates(command: Command, scope: Scope) -> Command {
+    let scope = if command.get_name() == "agent" {
+        Scope::Subagents
+    } else {
+        scope
+    };
+    // `mut_args` keeps the arguments in order, which fixes positional indices.
+    command
+        .mut_args(|arg| match source(arg.get_id().as_str(), scope) {
+            Some(source) => arg.add(ArgValueCandidates::new(source)),
+            None => arg,
+        })
+        .mut_subcommands(|subcommand| with_candidates(subcommand, scope))
+}
+
+/// Reads one kind of live value from the server.
+type Source = fn() -> Vec<CompletionCandidate>;
+
+/// The live values of an argument with this ID.
+fn source(id: &str, scope: Scope) -> Option<Source> {
+    match (id, scope) {
+        ("thread", Scope::Subagents) | ("to", _) => Some(subagents),
+        ("thread" | "parent", _) => Some(threads),
+        ("project", _) => Some(projects),
+        ("harness", _) => Some(harnesses),
+        ("model", _) => Some(models),
+        ("environment" | "env", _) => Some(environments),
+        _ => None,
+    }
+}
+
 /// Threads, newest first, described by their titles.
-pub fn threads() -> Vec<CompletionCandidate> {
+fn threads() -> Vec<CompletionCandidate> {
     query(async |client| {
         let threads = client.request(&ListThreads::default()).await?.threads;
         Ok(threads
@@ -47,7 +89,7 @@ pub fn threads() -> Vec<CompletionCandidate> {
 }
 
 /// Every subagent this environment's threads started.
-pub fn subagents() -> Vec<CompletionCandidate> {
+fn subagents() -> Vec<CompletionCandidate> {
     query(async |client| {
         let tasks = client.request(&ListChildren::default()).await?.children;
         Ok(tasks
@@ -57,7 +99,7 @@ pub fn subagents() -> Vec<CompletionCandidate> {
     })
 }
 
-pub fn harnesses() -> Vec<CompletionCandidate> {
+fn harnesses() -> Vec<CompletionCandidate> {
     query(async |client| {
         let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
         Ok(harnesses
@@ -68,7 +110,7 @@ pub fn harnesses() -> Vec<CompletionCandidate> {
 }
 
 /// Model choices offered by any harness.
-pub fn models() -> Vec<CompletionCandidate> {
+fn models() -> Vec<CompletionCandidate> {
     query(async |client| {
         let harnesses = client.request(&ListHarnesses {}).await?.harnesses;
         let mut models: Vec<_> = harnesses
@@ -95,7 +137,7 @@ pub fn models() -> Vec<CompletionCandidate> {
     })
 }
 
-pub fn environments() -> Vec<CompletionCandidate> {
+fn environments() -> Vec<CompletionCandidate> {
     query(async |client| {
         let environments = client.request(&ListEnvironments {}).await?.environments;
         Ok(environments
@@ -105,7 +147,7 @@ pub fn environments() -> Vec<CompletionCandidate> {
     })
 }
 
-pub fn projects() -> Vec<CompletionCandidate> {
+fn projects() -> Vec<CompletionCandidate> {
     query(async |client| {
         let projects = client.request(&ListProjects {}).await?.projects;
         Ok(projects
@@ -186,7 +228,7 @@ $env.config.completions.external.completer = do {{
 
     fn write_complete(
         &self,
-        cmd: &mut clap::Command,
+        cmd: &mut Command,
         args: Vec<OsString>,
         current_dir: Option<&Path>,
         buf: &mut dyn io::Write,
@@ -231,7 +273,7 @@ mod tests {
     /// a panic in that command alone.
     #[test]
     fn the_command_tree_is_consistent() {
-        Cli::command().debug_assert();
+        with_candidates(Cli::command(), Scope::Threads).debug_assert();
     }
 
     /// Nushell gets JSON records for subcommands and flags, from the same

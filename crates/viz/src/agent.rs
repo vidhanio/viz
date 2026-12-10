@@ -7,7 +7,6 @@
 //! wherever it runs.
 
 use clap::{Args, Subcommand};
-use clap_complete::ArgValueCandidates;
 use serde::Serialize;
 use viz_client::protocol::{
     AnswerChild, CancelChild, ChildThread, DelegateThread, ListChildren, ReadChild,
@@ -16,7 +15,6 @@ use viz_client::protocol::{
 use viz_transcript::present::delegation_status;
 
 use crate::{
-    complete,
     context::{Context, Exit, WriteText},
     error::{Error, Result},
     launch::{KeyArgs, PlacementArgs},
@@ -36,14 +34,10 @@ pub enum AgentCommand {
         parent: Parent,
     },
     /// Show a subagent, its result, and any question it is waiting on.
-    Show {
-        #[arg(add = ArgValueCandidates::new(complete::subagents))]
-        thread: ThreadId,
-    },
+    Show { thread: ThreadId },
     /// Wait for a subagent's task to end and print its result. Stops early
     /// on a question; see `viz --help` for exit statuses.
     Wait {
-        #[arg(add = ArgValueCandidates::new(complete::subagents))]
         thread: ThreadId,
         #[command(flatten)]
         timeout: Timeout,
@@ -53,16 +47,12 @@ pub enum AgentCommand {
     Answer {
         #[command(flatten)]
         parent: Parent,
-        #[arg(add = ArgValueCandidates::new(complete::subagents))]
         thread: ThreadId,
         #[command(flatten)]
         answer: AnswerArgs,
     },
     /// Stop a subagent and everything it started.
-    Cancel {
-        #[arg(add = ArgValueCandidates::new(complete::subagents))]
-        thread: ThreadId,
-    },
+    Cancel { thread: ThreadId },
 }
 
 /// The delegating thread a command acts as.
@@ -70,7 +60,7 @@ pub enum AgentCommand {
 pub struct Parent {
     /// The delegating thread: an agent's own thread ID, from its system
     /// prompt.
-    #[arg(id = "parent", long = "parent", add = ArgValueCandidates::new(complete::threads))]
+    #[arg(id = "parent", long = "parent")]
     thread: ThreadId,
 }
 
@@ -87,14 +77,12 @@ pub struct Spawn {
     /// Give the task to this existing subagent instead of starting one.
     #[arg(
         long,
-        conflicts_with_all = ["worktree", "local", "harness", "model", "thinking", "env"],
-        add = ArgValueCandidates::new(complete::subagents)
-    )]
+        conflicts_with_all = ["worktree", "local", "harness", "model", "thinking", "env"])]
     to: Option<ThreadId>,
     #[command(flatten)]
     placement: PlacementArgs,
     /// Environment to run in.
-    #[arg(long, add = ArgValueCandidates::new(complete::environments))]
+    #[arg(long)]
     env: Option<String>,
     #[command(flatten)]
     key: KeyArgs,

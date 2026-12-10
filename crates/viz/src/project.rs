@@ -4,7 +4,6 @@
 use std::{io, path::Path};
 
 use clap::Subcommand;
-use clap_complete::ArgValueCandidates;
 use viz_client::{
     Client,
     protocol::{
@@ -16,7 +15,6 @@ use viz_client::{
 };
 
 use crate::{
-    complete,
     context::{Context, Exit, WireName as _, WriteText},
     error::{Error, Result},
 };
@@ -75,19 +73,11 @@ pub enum ProjectCommand {
     /// List registered projects.
     List,
     /// Rename a project.
-    Rename {
-        #[arg(add = ArgValueCandidates::new(complete::projects))]
-        project: ProjectRef,
-        name: String,
-    },
+    Rename { project: ProjectRef, name: String },
     /// Unregister a project. Its directory and threads stay.
-    Remove {
-        #[arg(add = ArgValueCandidates::new(complete::projects))]
-        project: ProjectRef,
-    },
+    Remove { project: ProjectRef },
     /// List the branches a new worktree can start from.
     Branches {
-        #[arg(add = ArgValueCandidates::new(complete::projects))]
         project: ProjectRef,
         /// Only branches whose names contain this.
         #[arg(long)]
@@ -97,10 +87,7 @@ pub enum ProjectCommand {
         limit: u16,
     },
     /// List the worktrees of a project's repository and the threads in each.
-    Worktrees {
-        #[arg(add = ArgValueCandidates::new(complete::projects))]
-        project: ProjectRef,
-    },
+    Worktrees { project: ProjectRef },
     /// Remove a clean worktree viz created that no thread uses. Its branch
     /// is kept.
     RemoveWorktree {
@@ -113,7 +100,6 @@ pub enum ProjectCommand {
     /// Show the branch and changed files of every worktree of a project's
     /// repository, or of one.
     Status {
-        #[arg(add = ArgValueCandidates::new(complete::projects))]
         project: ProjectRef,
         /// Only this worktree's root directory.
         #[arg(long)]
@@ -122,7 +108,6 @@ pub enum ProjectCommand {
     /// Show the staged and unstaged changes of a project's checkout, or of
     /// another of its worktrees.
     Diff {
-        #[arg(add = ArgValueCandidates::new(complete::projects))]
         project: ProjectRef,
         /// This worktree's root directory instead of the project's checkout.
         #[arg(long)]
@@ -130,7 +115,6 @@ pub enum ProjectCommand {
     },
     /// Search a project's files by path.
     Files {
-        #[arg(add = ArgValueCandidates::new(complete::projects))]
         project: ProjectRef,
         /// A fuzzy path query; empty lists the first files.
         #[arg(default_value = "")]

@@ -4,7 +4,6 @@
 use std::io;
 
 use clap::{ArgGroup, Args, Subcommand};
-use clap_complete::ArgValueCandidates;
 use serde::Serialize;
 use viz_client::{
     HydrateThreadState as _, Submission,
@@ -24,7 +23,6 @@ use viz_transcript::present::{
 };
 
 use crate::{
-    complete,
     context::{Assignment, Context, Exit, WireName as _, WriteText},
     error::{Error, Result},
     launch::{Accepted, KeyArgs, LaunchArgs},
@@ -44,20 +42,16 @@ pub enum ThreadCommand {
         #[arg(long)]
         archived: bool,
         /// Only threads in this project (path, name, or ID).
-        #[arg(long, add = ArgValueCandidates::new(complete::projects))]
+        #[arg(long)]
         project: Option<ProjectRef>,
         /// At most this many.
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
     },
     /// Show a thread's status, checkout, options, and open questions.
-    Show {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
-        thread: ThreadId,
-    },
+    Show { thread: ThreadId },
     /// Print a thread's recent conversation.
     Read {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// At most this many entries.
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -74,7 +68,6 @@ pub enum ThreadCommand {
     /// with no subagent still owed, and print the answer. Stops early on a
     /// question; `viz --help` lists the exit statuses.
     Wait {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// Wait for this run only.
         #[arg(long)]
@@ -85,7 +78,6 @@ pub enum ThreadCommand {
     /// Stop the running turn, moving any pending input into the thread's
     /// draft.
     Stop {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// Also cancel queued runs and stop the thread's subagents.
         #[arg(long, conflicts_with = "run")]
@@ -98,18 +90,11 @@ pub enum ThreadCommand {
     /// stays where it is; `move` changes that.
     Update(UpdateArgs),
     /// Archive a thread.
-    Archive {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
-        thread: ThreadId,
-    },
+    Archive { thread: ThreadId },
     /// Restore an archived thread.
-    Unarchive {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
-        thread: ThreadId,
-    },
+    Unarchive { thread: ThreadId },
     /// Delete a thread and its history.
     Delete {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// Also remove the clean worktree viz created for it, when no other
         /// thread uses it. Its branch is kept.
@@ -122,7 +107,6 @@ pub enum ThreadCommand {
     /// Set harness options in order, such as `model=…`; `viz thread show`
     /// lists them.
     Configure {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// `option=value`.
         #[arg(required = true, value_parser = Assignment::parse)]
@@ -144,7 +128,6 @@ pub enum ThreadCommand {
     /// Answer a question a thread is waiting on, as the user. A delegating
     /// agent answers its subagent with `viz agent answer`.
     Answer {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// The question to answer, when several are open.
         #[arg(long)]
@@ -153,13 +136,9 @@ pub enum ThreadCommand {
         answer: AnswerArgs,
     },
     /// Retry opening a thread's ACP session after setup failed.
-    RetrySetup {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
-        thread: ThreadId,
-    },
+    RetrySetup { thread: ThreadId },
     /// Fork a thread into a new thread with a copy of its conversation history.
     Fork {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// Optional title for the forked thread.
         #[arg(long)]
@@ -167,7 +146,6 @@ pub enum ThreadCommand {
     },
     /// Cancel a harness-native subagent session on a thread.
     CancelSubagent {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// The subagent's ACP session ID.
         session_id: String,
@@ -175,7 +153,6 @@ pub enum ThreadCommand {
     /// Cancel one terminal the harness runs on a thread, leaving its turn
     /// running. Only terminals the harness lets you cancel are accepted.
     CancelTerminal {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// The terminal's ACP id.
         id: String,
@@ -183,7 +160,6 @@ pub enum ThreadCommand {
     /// Cancel one tool call on a thread, leaving its turn running. Only tool
     /// calls the harness lets you cancel are accepted.
     CancelTool {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// The tool call's ACP id.
         id: String,
@@ -211,7 +187,6 @@ pub struct NewArgs {
 
 #[derive(Debug, Args)]
 pub struct MessageArgs {
-    #[arg(add = ArgValueCandidates::new(complete::threads))]
     thread: ThreadId,
     /// The message.
     #[arg(required = true)]
@@ -230,7 +205,6 @@ pub struct MessageArgs {
         .args(["title", "clear_title", "project", "no_project"])
 ))]
 pub struct UpdateArgs {
-    #[arg(add = ArgValueCandidates::new(complete::threads))]
     thread: ThreadId,
     /// Rename the thread.
     #[arg(long)]
@@ -239,7 +213,7 @@ pub struct UpdateArgs {
     #[arg(long, conflicts_with = "title")]
     clear_title: bool,
     /// File it under this project (path, name, or ID).
-    #[arg(long, add = ArgValueCandidates::new(complete::projects))]
+    #[arg(long)]
     project: Option<ProjectRef>,
     /// File it under no project.
     #[arg(long, conflicts_with = "project")]
@@ -253,7 +227,6 @@ pub struct UpdateArgs {
         .args(["local", "worktree", "new_worktree"])
 ))]
 pub struct MoveArgs {
-    #[arg(add = ArgValueCandidates::new(complete::threads))]
     thread: ThreadId,
     /// To the project's own checkout.
     #[arg(long)]
@@ -279,14 +252,10 @@ pub struct MoveArgs {
 #[derive(Debug, Subcommand)]
 pub enum DraftCommand {
     /// Print a thread's draft and its revision.
-    Read {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
-        thread: ThreadId,
-    },
+    Read { thread: ThreadId },
     /// Save a thread's draft. Without `--revision` the thread must have no
     /// draft; with it, the draft must still be at that revision.
     Set {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         #[arg(required = true)]
         text: Vec<String>,
@@ -296,7 +265,6 @@ pub enum DraftCommand {
     },
     /// Discard a thread's draft, if it is still at `--revision`.
     Clear {
-        #[arg(add = ArgValueCandidates::new(complete::threads))]
         thread: ThreadId,
         /// The revision `viz thread draft read` printed.
         #[arg(long)]
