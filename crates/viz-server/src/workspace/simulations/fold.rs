@@ -4,7 +4,9 @@
 //! foreign-key cascades and the writer's projection all take part. A replica
 //! folds every published record. After each step it must equal a baseline read
 //! from scratch, including after a write rolls back, after the subscriber
-//! starts again from a new baseline, and after the server restarts.
+//! starts again from a new baseline, and after the server restarts. The
+//! replica and baseline here also serve the state-machine simulation, which
+//! drives a live harness.
 
 use std::collections::BTreeMap;
 
@@ -20,7 +22,7 @@ use crate::{
     error::Error,
     workspace::{
         StoredId as _,
-        broadcast::{Change, RecordChange},
+        broadcast::{Change, Record, RecordChange},
         db::Tx,
     },
 };
@@ -102,9 +104,11 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-/// What a client folds from the published records.
+/// What a client folds from the published records: the directory and each
+/// thread's state. Transcript entries, live previews and notices are outside
+/// it.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Replica {
+pub(super) struct Replica {
     projects: BTreeMap<String, Project>,
     threads: BTreeMap<ThreadId, ThreadSummary>,
     children: BTreeMap<ThreadId, ChildThread>,
@@ -143,28 +147,20 @@ impl Replica {
         }
     }
 
-    fn fold(&mut self, change: &Change) {
-        let Change::Committed(batch) = change else {
-            return;
-        };
-        for record in batch.records.iter() {
-            match &record.change {
-                RecordChange::Directory(change) => self.apply(decoded(change)),
-                RecordChange::Thread(change) => {
-                    let thread = record.thread.expect("a thread record names its thread");
-                    match decoded(change) {
-                        ThreadChange::State(state) => {
-                            self.states.insert(thread, *state);
-                        }
-                        ThreadChange::Reset => {
-                            self.states.remove(&thread);
-                        }
-                        change @ (ThreadChange::Upsert(_)
-                        | ThreadChange::Live(_)
-                        | ThreadChange::Notice(_)) => {
-                            panic!("no generated write changes {change:?}");
-                        }
+    /// Applies `record`.
+    fn fold(&mut self, record: &Record) {
+        match &record.change {
+            RecordChange::Directory(change) => self.apply(decoded(change)),
+            RecordChange::Thread(change) => {
+                let thread = record.thread.expect("a thread record names its thread");
+                match decoded(change) {
+                    ThreadChange::State(state) => {
+                        self.states.insert(thread, *state);
                     }
+                    ThreadChange::Reset => {
+                        self.states.remove(&thread);
+                    }
+                    ThreadChange::Upsert(_) | ThreadChange::Live(_) | ThreadChange::Notice(_) => {}
                 }
             }
         }
@@ -176,44 +172,41 @@ fn decoded<T: serde::de::DeserializeOwned>(encoded: &viz_protocol::Encoded<T>) -
     viz_protocol::decode(&bytes).expect("a decodable record")
 }
 
-/// A subscriber: its replica and the receiver it folds from.
-struct Subscriber {
-    replica: Replica,
+/// A subscriber: its replica, the revision it reflects, and the receiver it
+/// folds from.
+pub(super) struct Subscriber {
+    pub(super) replica: Replica,
+    seq: u64,
     updates: tokio::sync::broadcast::Receiver<Change>,
 }
 
 impl Sim {
-    /// A fresh baseline of everything the fold covers, with the receiver
-    /// pinned at its revision.
-    async fn baseline(&self) -> Subscriber {
-        let directory = self.ws.snapshot().await.expect("directory baseline");
-        let mut replica = Replica::default();
-        for change in directory.changes {
-            replica.apply(change);
-        }
-        let threads: Vec<_> = replica.threads.keys().copied().collect();
+    /// A fresh baseline of everything the fold covers, read in one writer
+    /// turn with the receiver pinned at its revision, so it is consistent
+    /// while a live harness keeps writing.
+    pub(super) async fn baseline(&self) -> Subscriber {
         let broadcast = std::sync::Arc::clone(&self.ws.broadcast);
-        replica.states = self
-            .ws
+        self.ws
             .db
             .write(async move |tx| {
-                assert_eq!(
-                    tx.revision(),
-                    directory.seq,
-                    "a write ran between baselines"
-                );
-                let mut states = BTreeMap::new();
-                for thread in threads {
-                    states.insert(thread, broadcast.state(tx, thread).await?);
+                let updates = broadcast.updates.subscribe();
+                let mut replica = Replica::default();
+                for change in broadcast.directory(tx).await? {
+                    replica.apply(change);
                 }
-                Ok(states)
+                let threads: Vec<_> = replica.threads.keys().copied().collect();
+                for thread in threads {
+                    let state = broadcast.state(tx, thread).await?;
+                    replica.states.insert(thread, state);
+                }
+                Ok(Subscriber {
+                    replica,
+                    seq: tx.revision(),
+                    updates,
+                })
             })
             .await
-            .expect("thread baselines");
-        Subscriber {
-            replica,
-            updates: directory.updates,
-        }
+            .expect("a baseline")
     }
 
     /// Runs `write`, then rolls it back unless `commit`. Returns whether it
@@ -235,15 +228,43 @@ impl Sim {
 }
 
 impl Subscriber {
+    fn fold(&mut self, change: &Change) {
+        let Change::Committed(batch) = change else {
+            return;
+        };
+        for record in batch.records.iter() {
+            self.replica.fold(record);
+            self.seq = record.seq;
+        }
+    }
+
     /// Folds everything published so far.
     fn drain(&mut self) {
         loop {
             match self.updates.try_recv() {
-                Ok(change) => self.replica.fold(&change),
+                Ok(change) => self.fold(&change),
                 Err(TryRecvError::Empty) => return,
                 Err(error) => panic!("the subscriber lost changes: {error}"),
             }
         }
+    }
+
+    /// Folds until the replica reflects revision `seq`, which a commit
+    /// published.
+    pub(super) async fn catch_up(&mut self, seq: u64) {
+        while self.seq < seq {
+            match self.updates.recv().await {
+                Ok(change) => self.fold(&change),
+                Err(error) => panic!("the subscriber lost changes: {error}"),
+            }
+        }
+        assert_eq!(self.seq, seq, "a batch crossed a commit boundary");
+    }
+
+    /// Checks that folding reproduces `fresh`, a later baseline.
+    pub(super) async fn agrees_with(&mut self, fresh: &Self) {
+        self.catch_up(fresh.seq).await;
+        assert_eq!(self.replica, fresh.replica);
     }
 }
 
@@ -492,7 +513,7 @@ async fn run(steps: Vec<Step>) {
         }
         subscriber.drain();
         let fresh = sim.baseline().await;
-        assert_eq!(subscriber.replica, fresh.replica);
+        subscriber.agrees_with(&fresh).await;
     }
     sim.ws.shutdown().await;
 }

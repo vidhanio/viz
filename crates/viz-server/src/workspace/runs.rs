@@ -1044,28 +1044,7 @@ pub(super) async fn cancel(
     let active = active_run_from(db, thread).await?;
     match scope {
         StopScope::Turn | StopScope::All => {
-            let thread_key = thread.stored();
-            let pending = sqlx::query!(
-                "SELECT id, prompt_text FROM runs
-                 WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'",
-                thread_key,
-            )
-            .fetch_optional(&mut *db)
-            .await?;
-            let returned_prompt = match pending {
-                Some(row) => {
-                    let run = RunId::from_stored(&row.id)?;
-                    Some(prompts::run_prompt(db, run, row.prompt_text).await?)
-                }
-                None => None,
-            };
-            sqlx::query!(
-                "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
-                 WHERE thread = ?1 AND status = 'queued'",
-                thread_key,
-            )
-            .execute(&mut *db)
-            .await?;
+            let returned_prompt = cancel_queued(db, thread, None).await?;
             if let Some(active) = active {
                 request_stop(db, active).await?;
             }
@@ -1074,30 +1053,54 @@ pub(super) async fn cancel(
                 returned_prompt,
             })
         }
-        StopScope::Run { run } => {
-            if active == Some(run) {
-                request_stop(db, run).await?;
-                return Ok(Cancellation {
-                    active: Some(run),
-                    returned_prompt: None,
-                });
-            }
-            let run_key = run.stored();
-            let thread_key = thread.stored();
-            sqlx::query!(
-                "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
-                 WHERE id = ?1 AND thread = ?2 AND status = 'queued'",
-                run_key,
-                thread_key,
-            )
-            .execute(&mut *db)
-            .await?;
+        StopScope::Run { run } if active == Some(run) => {
+            request_stop(db, run).await?;
             Ok(Cancellation {
-                active: None,
+                active: Some(run),
                 returned_prompt: None,
             })
         }
+        StopScope::Run { run } => Ok(Cancellation {
+            active: None,
+            returned_prompt: cancel_queued(db, thread, Some(run)).await?,
+        }),
     }
+}
+
+/// Cancels the thread's queued runs, or only `run`, before dispatch. Returns
+/// the pending user prompt among them, which goes back to the thread's draft.
+async fn cancel_queued(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    only: Option<RunId>,
+) -> Result<Option<Prompt>, Error> {
+    let thread_key = thread.stored();
+    let run_key = only.map(StoredId::stored);
+    let pending = sqlx::query!(
+        "SELECT id, prompt_text FROM runs
+         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
+           AND (?2 IS NULL OR id = ?2)",
+        thread_key,
+        run_key,
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    let returned = match pending {
+        Some(row) => {
+            let run = RunId::from_stored(&row.id)?;
+            Some(prompts::run_prompt(db, run, row.prompt_text).await?)
+        }
+        None => None,
+    };
+    sqlx::query!(
+        "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
+         WHERE thread = ?1 AND status = 'queued' AND (?2 IS NULL OR id = ?2)",
+        thread_key,
+        run_key,
+    )
+    .execute(&mut *db)
+    .await?;
+    Ok(returned)
 }
 
 pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {

@@ -12,6 +12,7 @@
 )]
 
 mod fold;
+mod machine;
 
 use std::{
     collections::BTreeMap,
