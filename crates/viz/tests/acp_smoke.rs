@@ -29,11 +29,11 @@ use tokio::{
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
-        AnswerRequest, Body, CapacityWait, ConfigureThread, CreateProject, DelegateThread,
-        DeleteThread, Entry, EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness,
-        HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey,
-        LaunchThread, Launched, ListChildren, ListEntries, ListEnvironments, ListHarnesses,
-        ListRequests, ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
+        AnswerRequest, Body, ConfigureThread, CreateProject, DelegateThread, DeleteThread, Entry,
+        EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness, HarnessOptions,
+        HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey, LaunchThread,
+        Launched, ListChildren, ListEntries, ListEnvironments, ListHarnesses, ListRequests,
+        ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
         PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild, ReadThreadState,
         RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
         RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
@@ -132,8 +132,7 @@ impl Daemon {
         Self::setup("broken", "", "", true)
     }
 
-    /// A daemon with extra server and harness configuration, such as quota
-    /// groups and the harness's group assignment.
+    /// A daemon with extra server and harness configuration.
     fn configured(environment: &str, server_extra: &str, harness_extra: &str) -> Result<Self> {
         Self::setup(environment, server_extra, harness_extra, false)
     }
@@ -3996,80 +3995,21 @@ fn hold_releases(root: &Path, prefix: &str, count: usize) -> Vec<PathBuf> {
         .collect()
 }
 
-fn started(releases: &[PathBuf]) -> Vec<usize> {
-    releases
-        .iter()
-        .enumerate()
-        .filter(|(_, release)| release.with_extension("started").exists())
-        .map(|(index, _)| index)
-        .collect()
-}
-
-/// Waits until every `wanted` run has started, failing if one outside
-/// `allowed` starts first. The fixture leaves `.started` files behind, so
-/// earlier runs stay in the observed set.
-async fn wait_started(releases: &[PathBuf], allowed: &[usize], wanted: &[usize]) -> Result<()> {
+/// Waits until every held run in `releases` has started. The fixture leaves
+/// `.started` files behind, so a finished run still counts.
+async fn wait_started(releases: &[PathBuf]) -> Result<()> {
     let deadline = time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let running = started(releases);
-        ensure!(
-            running.iter().all(|index| allowed.contains(index)),
-            "a run outside the permitted set started: {running:?} (permitted {allowed:?})"
-        );
-        if wanted.iter().all(|index| running.contains(index)) {
-            return Ok(());
-        }
+    while !releases
+        .iter()
+        .all(|release| release.with_extension("started").exists())
+    {
         ensure!(
             time::Instant::now() < deadline,
-            "timed out waiting for runs {wanted:?}; started {running:?}"
+            "timed out waiting for every held run to start"
         );
         time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-async fn launch_holds(client: &TestClient, releases: &[PathBuf]) -> Result<Vec<(ThreadId, RunId)>> {
-    let mut runs = Vec::with_capacity(releases.len());
-    for release in releases {
-        let thread = client.request(&LaunchThread::default()).await?.thread;
-        let sent = client
-            .request(&SendInput {
-                thread,
-                prompt: Some(Prompt::new(format!("hold {}", release.display()))),
-                request_id: None,
-            })
-            .await?;
-        // Wait for this launch to resolve admission before starting the next,
-        // so launch order is not a worker-scheduling race.
-        await_admission(client, thread, release).await?;
-        runs.push((thread, sent.run));
-    }
-    Ok(runs)
-}
-
-/// Waits until `thread` either starts its held input or records a capacity
-/// wait, so the caller observes admission's decision before queueing more.
-async fn await_admission(client: &TestClient, thread: ThreadId, release: &Path) -> Result<()> {
-    time::timeout(Duration::from_secs(10), async {
-        loop {
-            if release.with_extension("started").exists() {
-                return Ok(());
-            }
-            if capacity(client, thread).await?.is_some() {
-                return Ok(());
-            }
-            time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("waiting for a launch to resolve admission")?
-}
-
-async fn capacity(client: &TestClient, thread: ThreadId) -> Result<Option<CapacityWait>> {
-    Ok(client
-        .request(&ReadThreadState { thread })
-        .await?
-        .state
-        .capacity)
+    Ok(())
 }
 
 async fn interrupted(client: &TestClient, thread: ThreadId, run: RunId) -> Result<bool> {
@@ -4086,80 +4026,73 @@ async fn interrupted(client: &TestClient, thread: ThreadId, run: RunId) -> Resul
     ))
 }
 
-/// A crash leaves running rows behind. Restart settles them as interrupted
-/// before workers can admit queued work, and the queued remainder still
-/// observes the group limit.
+/// Threads run at once, while a thread's second input waits for its running
+/// turn. A crash leaves the running attempts behind; restart settles them as
+/// interrupted without re-running them, and the queued input then runs once.
 #[tokio::test]
-async fn quota_capacity_survives_restart() -> Result<()> {
-    let daemon = Daemon::configured(
-        "quota-restart",
-        "[server.quota_groups.limit]\nactive = 2\n",
-        "quota_group = \"limit\"\n",
-    )?;
+async fn threads_run_concurrently_and_a_crash_keeps_queued_input() -> Result<()> {
+    let daemon = Daemon::named("concurrent-restart")?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
         let endpoint = daemon.endpoint();
         let client = connect(&mut server, &endpoint).await?;
-        let releases = hold_releases(daemon.root.path(), "restart", 5);
-        let runs = launch_holds(&client, &releases).await?;
-        wait_started(&releases, &[0, 1], &[0, 1]).await?;
-        ensure!(
-            started(&releases) == [0, 1],
-            "the group admitted more than two runs before the restart: {:?}",
-            started(&releases)
-        );
-        for (index, (thread, _)) in runs.iter().enumerate().skip(2) {
-            let wait = capacity(&client, *thread).await?;
-            ensure!(
-                wait.as_ref().is_some_and(|wait| wait.group == "limit"),
-                "queued run {index} did not report capacity wait: {wait:?}"
-            );
+        let releases = hold_releases(daemon.root.path(), "restart", 3);
+        let mut runs = Vec::with_capacity(releases.len());
+        for release in &releases {
+            let thread = client.request(&LaunchThread::default()).await?.thread;
+            let sent = client
+                .request(&SendInput {
+                    thread,
+                    prompt: Some(Prompt::new(format!("hold {}", release.display()))),
+                    request_id: None,
+                })
+                .await?;
+            runs.push((thread, sent.run));
         }
+        wait_started(&releases).await?;
+        let (first, _) = runs[0];
+        let queued = client
+            .request(&SendInput {
+                thread: first,
+                prompt: Some(Prompt::new("after the hold")),
+                request_id: None,
+            })
+            .await?
+            .run;
+        let state = client.request(&ReadThreadState { thread: first }).await?;
+        ensure!(
+            state.state.status == ThreadStatus::Working,
+            "the held thread stopped working: {:?}",
+            state.state.status
+        );
 
-        // Kill mid-turn, without a shutdown settlement, and release the two
+        // Kill mid-turn, without a shutdown settlement, and release the
         // orphaned fixture processes so none outlives this test.
         server.kill().await?;
         server.wait().await?;
-        fs::write(&releases[0], "")?;
-        fs::write(&releases[1], "")?;
+        for release in &releases {
+            fs::write(release, "")?;
+        }
 
         let mut restarted = daemon.spawn()?;
-        let endpoint = daemon.endpoint();
         let client = connect(&mut restarted, &endpoint).await?;
-
-        // The two interrupted attempts must not be re-run, and their slots
-        // must not let the three queued runs exceed the limit.
-        for (thread, run) in runs.iter().take(2) {
+        for (thread, run) in &runs {
             ensure!(
                 interrupted(&client, *thread, *run).await?,
                 "a run left running by the crash was not interrupted"
             );
         }
-        wait_started(&releases, &[0, 1, 2, 3], &[2, 3]).await?;
+        let answer = wait_answer(&client, first, queued).await?;
         ensure!(
-            started(&releases) == [0, 1, 2, 3],
-            "the restarted group admitted too many runs: {:?}",
-            started(&releases)
+            answer.contains("after the hold"),
+            "the queued input did not run: {answer:?}"
         );
-        let wait = capacity(&client, runs[4].0).await?;
-        ensure!(
-            wait.as_ref().is_some_and(|wait| wait.group == "limit"),
-            "the last queued run lost its capacity wait after the restart: {wait:?}"
-        );
-
-        fs::write(&releases[2], "")?;
-        wait_started(&releases, &[0, 1, 2, 3, 4], &[4]).await?;
-        fs::write(&releases[3], "")?;
-        fs::write(&releases[4], "")?;
-        for (thread, run) in runs.iter().skip(2) {
-            wait_answer(&client, *thread, *run).await?;
-        }
         stop(&mut restarted).await?;
         Ok(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("quota restart test timed out")??;
+    result.context("concurrent restart test timed out")??;
     Ok(())
 }
 

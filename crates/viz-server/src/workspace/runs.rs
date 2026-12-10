@@ -2,8 +2,7 @@
 //!
 //! A thread runs one attempt at a time and holds at most one pending user input
 //! (`runs_one_pending_user_input`). User input runs before server-originated
-//! runs (resumes). Quota admission happens before a claim, in memory; see
-//! `capacity`.
+//! runs (resumes). Threads run independently of each other.
 
 use sqlx::SqliteConnection;
 use viz_protocol::{

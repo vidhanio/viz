@@ -42,7 +42,7 @@ impl Workspace {
             return Ok(());
         }
         // The harness already produced this work, so an autonomous turn has
-        // no queue position and may temporarily exceed a group's active count.
+        // no queue position.
         let begun = self
             .db
             .write(async move |tx| {
@@ -483,7 +483,6 @@ mod tests {
                 default_harness: None,
                 harnesses: BTreeMap::new(),
                 environments: BTreeMap::new(),
-                quota_groups: BTreeMap::new(),
             };
             let (ws, _inbox) = Workspace::open(&config).await.expect("workspace");
             Self { _dir: dir, ws }

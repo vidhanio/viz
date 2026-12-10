@@ -426,15 +426,4 @@ pub struct ThreadState {
     /// Why setup failed, until a session opens successfully or the thread moves
     /// to another checkout.
     pub setup_failure: Option<SetupFailure>,
-    /// Why queued work is not starting: its quota group has no free active
-    /// slot or another run in the group is ahead of it. `None` once it is
-    /// admitted or when no quota group applies.
-    pub capacity: Option<CapacityWait>,
-}
-
-/// A thread's queued run is waiting for static admission capacity.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct CapacityWait {
-    /// The quota group that is full or has an earlier run ahead.
-    pub group: String,
 }

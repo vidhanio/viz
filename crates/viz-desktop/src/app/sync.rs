@@ -809,7 +809,6 @@ mod tests {
                 requests: Vec::new(),
                 requests_next: None,
                 setup_failure: None,
-                capacity: None,
             },
         })
     }

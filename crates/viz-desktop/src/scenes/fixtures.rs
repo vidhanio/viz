@@ -143,7 +143,6 @@ pub(super) fn thread_state() -> ThreadState {
         requests: Vec::new(),
         requests_next: None,
         setup_failure: None,
-        capacity: None,
     }
 }
 

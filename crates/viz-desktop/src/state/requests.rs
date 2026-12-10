@@ -171,7 +171,6 @@ mod tests {
             requests,
             requests_next: None,
             setup_failure: None,
-            capacity: None,
         }
     }
 

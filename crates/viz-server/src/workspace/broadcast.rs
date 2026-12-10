@@ -20,9 +20,7 @@ use viz_protocol::{
     WorkspaceChange, limits,
 };
 
-use super::{
-    StoredId, Workspace, capacity, delegations, drafts, harnesses, projects, threads, transcript,
-};
+use super::{StoredId, Workspace, delegations, drafts, harnesses, projects, threads, transcript};
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
 pub(crate) const BROADCAST_CAPACITY: usize = 256;
@@ -201,7 +199,6 @@ pub(crate) struct Publication {
     environment: String,
     names: HashMap<String, String>,
     catalog: harnesses::Catalogs,
-    waits: capacity::Waits,
 }
 
 impl Publication {
@@ -209,7 +206,6 @@ impl Publication {
         environment: String,
         harnesses: &BTreeMap<String, HarnessConfig>,
         catalog: harnesses::Catalogs,
-        waits: capacity::Waits,
     ) -> Self {
         Self {
             checkouts: watch::channel(Arc::default()).0,
@@ -222,7 +218,6 @@ impl Publication {
                 .filter_map(|(id, harness)| Some((id.clone(), harness.name.clone()?)))
                 .collect(),
             catalog,
-            waits,
         }
     }
 
@@ -325,8 +320,7 @@ impl Publication {
         thread: ThreadId,
     ) -> Result<ThreadState, Error> {
         let checkouts = Arc::clone(&db.checkouts);
-        let mut state =
-            threads::state_row(db, thread, &self.catalog, &self.waits, &checkouts).await?;
+        let mut state = threads::state_row(db, thread, &self.catalog, &checkouts).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         retain_budget(&mut state.subagents, 64 * limits::KIB);

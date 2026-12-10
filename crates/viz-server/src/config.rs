@@ -20,10 +20,6 @@ pub(crate) struct Config {
     pub(crate) default_harness: Option<String>,
     pub(crate) harnesses: BTreeMap<String, HarnessConfig>,
     pub(crate) environments: BTreeMap<String, Endpoint>,
-    /// Static concurrency limits by quota group. A harness's runs belong to a
-    /// group through [`HarnessConfig::quota_group`] or one of its per-model
-    /// overrides.
-    pub(crate) quota_groups: BTreeMap<String, i64>,
 }
 
 pub(crate) use viz_acp::HarnessConfig;
@@ -37,14 +33,6 @@ pub enum ConfigError {
     EnvironmentId(String),
     #[error("invalid harness ID {0:?}")]
     HarnessId(String),
-    #[error("invalid quota group ID {0:?}")]
-    QuotaGroupId(String),
-    #[error("quota group {0:?} must admit at least one run")]
-    QuotaGroupEmpty(String),
-    #[error("harness {harness:?} names unknown quota group {group:?}")]
-    UnknownQuotaGroup { harness: String, group: String },
-    #[error("harness {0:?} has an empty model quota override")]
-    EmptyQuotaModel(String),
     #[error("harness {0:?} has an empty display name")]
     HarnessName(String),
     #[error("harness {0:?} has no executable")]
@@ -90,14 +78,6 @@ struct Server {
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
     peers: BTreeMap<String, PeerFile>,
-    quota_groups: BTreeMap<String, QuotaGroupFile>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QuotaGroupFile {
-    /// Maximum runs of the group executing at once.
-    active: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,16 +85,6 @@ struct QuotaGroupFile {
 struct PeerFile {
     ssh: Option<String>,
     remote_socket: Option<PathBuf>,
-}
-
-fn check_quota_groups(server: &Server) -> Result<()> {
-    for (id, group) in &server.quota_groups {
-        check(valid_name(id), || ConfigError::QuotaGroupId(id.clone()))?;
-        check(group.active > 0, || {
-            ConfigError::QuotaGroupEmpty(id.clone())
-        })?;
-    }
-    Ok(())
 }
 
 fn check_harnesses(server: &Server) -> Result<()> {
@@ -130,25 +100,6 @@ fn check_harnesses(server: &Server) -> Result<()> {
         check(!harness.command.is_empty(), || {
             ConfigError::HarnessCommand(id.clone())
         })?;
-        if let Some(group) = &harness.quota_group {
-            check(server.quota_groups.contains_key(group), || {
-                ConfigError::UnknownQuotaGroup {
-                    harness: id.clone(),
-                    group: group.clone(),
-                }
-            })?;
-        }
-        for (model, group) in &harness.quota_models {
-            check(!model.trim().is_empty(), || {
-                ConfigError::EmptyQuotaModel(id.clone())
-            })?;
-            check(server.quota_groups.contains_key(group), || {
-                ConfigError::UnknownQuotaGroup {
-                    harness: id.clone(),
-                    group: group.clone(),
-                }
-            })?;
-        }
     }
     Ok(())
 }
@@ -157,7 +108,6 @@ impl Config {
     pub(crate) fn load(explicit: Option<&Path>) -> Result<Self> {
         let paths = Paths::from_env()?;
         let server: Server = Component::Server.load(explicit)?;
-        check_quota_groups(&server)?;
         check_harnesses(&server)?;
         let environment = server.environment.unwrap_or_else(|| String::from("local"));
         check(valid_name(&environment), || {
@@ -184,11 +134,6 @@ impl Config {
             default_harness,
             harnesses: server.harnesses,
             environments,
-            quota_groups: server
-                .quota_groups
-                .into_iter()
-                .map(|(id, group)| (id, group.active))
-                .collect(),
         })
     }
 }

@@ -3,8 +3,8 @@
 //! Each scenario drives a real [`Workspace`] and SQLite database, ordering the
 //! race with barriers and reservation gates rather than timing sleeps, and
 //! asserts exact observable outcomes: prompts the harness actually received,
-//! readable bytes, retained draft text, terminal outcomes, and the order a
-//! restarted supervisor admits quota-limited runs.
+//! readable bytes, retained draft text, terminal outcomes, and the queued work
+//! a restarted supervisor resumes.
 
 #![expect(
     clippy::too_many_lines,
@@ -47,18 +47,15 @@ struct Sim {
 
 impl Sim {
     async fn open() -> Self {
-        Self::open_with(|_| BTreeMap::new(), BTreeMap::new()).await
+        Self::open_with(|_| BTreeMap::new()).await
     }
 
     /// A simulation whose default harness is the real echo fixture.
-    async fn echo(quota_groups: BTreeMap<String, i64>) -> Self {
-        Self::open_with(Self::echo_harness, quota_groups).await
+    async fn echo() -> Self {
+        Self::open_with(Self::echo_harness).await
     }
 
-    async fn open_with(
-        harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>,
-        quota_groups: BTreeMap<String, i64>,
-    ) -> Self {
+    async fn open_with(harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = dir.path().join("state");
         let cwd = dir.path().join("cwd");
@@ -73,7 +70,6 @@ impl Sim {
             default_harness,
             harnesses,
             environments: BTreeMap::new(),
-            quota_groups,
         };
         let (ws, _supervisor) = Workspace::open(&config).await.expect("open workspace");
         Self { dir, config, ws }
@@ -91,8 +87,7 @@ impl Sim {
     }
 
     /// The real echo fixture as harness `echo`, logging each prompt it
-    /// receives under `dir`. Both of its models count against quota group
-    /// `gpu`.
+    /// receives under `dir`.
     fn echo_harness(dir: &Path) -> BTreeMap<String, HarnessConfig> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz/tests/fixtures/echo_acp.py");
@@ -100,10 +95,6 @@ impl Sim {
             dir.join(PROMPT_LOG).to_string_lossy().into_owned(),
         ))
         .expect("an inline secret");
-        let quota_models = ["echo", "deep"]
-            .into_iter()
-            .map(|model| (model.to_owned(), "gpu".to_owned()))
-            .collect();
         BTreeMap::from([(
             "echo".to_owned(),
             HarnessConfig {
@@ -113,8 +104,6 @@ impl Sim {
                 env: BTreeMap::from([("ECHO_ACP_PROMPT_LOG".to_owned(), log)]),
                 model: Some("echo".to_owned()),
                 effort: None,
-                quota_group: None,
-                quota_models,
             },
         )])
     }
@@ -272,7 +261,7 @@ fn age_file(path: &Path) {
 /// new text is refused.
 #[tokio::test]
 async fn merged_steering_delivery_before_and_after_claim() {
-    let sim = Sim::echo(BTreeMap::new()).await;
+    let sim = Sim::echo().await;
     let thread = sim
         .seed_thread("echo", threads::SavedSession::default())
         .await;
@@ -674,11 +663,11 @@ async fn gc_races_same_digest_put_and_scratch_project_adoption() {
 }
 
 /// 5. Clean restart settles crashed runs, preserves pending configuration, and
-/// the restarted supervisor admits quota-limited runs in strict queued-run
-/// order, as the harness observes them.
+/// the restarted supervisor runs every queued input once, each thread's
+/// continuation only after its configuration applies.
 #[tokio::test]
-async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
-    let sim = Sim::echo(BTreeMap::from([("gpu".to_owned(), 1)])).await;
+async fn clean_restart_restores_pending_configuration_and_queued_runs() {
+    let sim = Sim::echo().await;
 
     let pending_cfg = threads::Configuration {
         id: uuid::Uuid::now_v7(),
@@ -713,7 +702,7 @@ async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
 
     let (sim, supervisor) = sim.restart().await;
 
-    // 1. Crashed run settled as Interrupted (releases quota slot).
+    // 1. Crashed run settled as Interrupted.
     let crashed_status = sim
         .ws
         .db
@@ -741,15 +730,24 @@ async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
         .expect("queued threads");
     assert_eq!(queued, vec![thread_b, thread_c, thread_d, thread_a]);
 
-    // 4. The restarted supervisor, holding one `gpu` slot, runs them in that
-    // order; A's continuation runs only after its configuration applies.
+    // 4. The restarted supervisor runs the threads concurrently, each queued
+    // input once; A's continuation runs only after its configuration applies.
     sim.ws.resume(supervisor);
     for thread in [thread_a, thread_b, thread_c, thread_d] {
         sim.settle(thread).await;
     }
     let executed = sim.executed();
     assert_eq!(executed.len(), 4, "every queued run executed once");
-    assert_eq!(executed[..3], ["first", "second", "third"]);
+    for prompt in ["first", "second", "third"] {
+        assert_eq!(
+            executed
+                .iter()
+                .filter(|executed| *executed == prompt)
+                .count(),
+            1,
+            "{prompt:?} did not run exactly once: {executed:?}"
+        );
+    }
     let pending = sim
         .ws
         .db
@@ -767,7 +765,7 @@ async fn clean_restart_restores_pending_configuration_and_quota_fifo() {
 /// cancel after accepted delivery returns that exact delivery and stops it.
 #[tokio::test]
 async fn late_remote_delivery_after_cancel_is_fenced() {
-    let sim = Sim::echo(BTreeMap::new()).await;
+    let sim = Sim::echo().await;
     let peer = CallCtx::peer(Principal::Peer(Arc::from("origin")));
     let parent = ThreadId::new();
 

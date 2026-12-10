@@ -517,7 +517,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::workspace::{broadcast::Publication, capacity::Capacity, harnesses::Catalogs};
+    use crate::workspace::{broadcast::Publication, harnesses::Catalogs};
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -531,8 +531,7 @@ mod tests {
         async fn new() -> Self {
             let dir = tempfile::tempdir().expect("create a state directory");
             let (catalog, _owner) = Catalogs::new([]);
-            let (_capacity, waits) = Capacity::new(BTreeMap::new());
-            let broadcast = Publication::new("test".to_owned(), &BTreeMap::new(), catalog, waits);
+            let broadcast = Publication::new("test".to_owned(), &BTreeMap::new(), catalog);
             let db = Arc::new(
                 Database::open(&dir.path().join("state.db"), Arc::new(broadcast))
                     .await

@@ -20,7 +20,6 @@ use viz_protocol::{
 
 use super::{
     Workspace,
-    capacity::{Capacity, Decision, QuotaSlot},
     requests::Replies,
     runs,
     sessions::{self, SessionSlot},
@@ -61,30 +60,12 @@ type Sender = mpsc::UnboundedSender<ThreadMsg>;
 pub(super) enum SupervisorMsg {
     Forward(ThreadId, ThreadMsg),
     Exited(ThreadId, Inbox, Option<oneshot::Sender<()>>),
-    /// Asks for a quota slot for the thread's next run.
-    Admit {
-        thread: ThreadId,
-        group: Option<String>,
-        reply: oneshot::Sender<Option<QuotaSlot>>,
-    },
-    /// The run claim committed: the provisional slot becomes a held one.
-    Confirm(ThreadId),
-    /// The run claim did not commit: give up the provisional slot but keep the
-    /// thread's place in line.
-    Rollback(ThreadId),
-    /// The thread's turn ended, or it has nothing to run: frees its slot and
-    /// its place in line.
-    Release(ThreadId),
-    /// The last runnable input was stopped or removed before a turn started.
-    Withdraw(ThreadId),
     Shutdown,
 }
 
-/// The supervisor task's state: each live thread task's mailbox, and the
-/// quota lines its threads wait in.
+/// The supervisor task's state: each live thread task's mailbox.
 struct Supervisor {
     tasks: HashMap<ThreadId, Sender>,
-    capacity: Capacity,
 }
 
 impl Supervisor {
@@ -135,48 +116,6 @@ impl Supervisor {
             && reply.send(()).is_err()
         {
             tracing::debug!("thread exit caller stopped waiting");
-        }
-    }
-
-    /// Decides admission. A slot granted to a caller that stopped waiting is
-    /// freed again at once.
-    fn admit(
-        &mut self,
-        ws: &Arc<Workspace>,
-        thread: ThreadId,
-        group: Option<String>,
-        reply: oneshot::Sender<Option<QuotaSlot>>,
-    ) {
-        let decision = self.capacity.admit(thread, group);
-        let slot = match decision {
-            Decision::Admitted => Some(QuotaSlot::new(thread, ws.supervisor.clone())),
-            Decision::Queued | Decision::StillQueued => None,
-        };
-        if reply.send(slot).is_err() {
-            tracing::debug!("the quota admission caller stopped waiting");
-        }
-        self.publish_waits(ws);
-        self.wake_startable(ws);
-    }
-
-    /// Writes change markers for every wait that changed since the last
-    /// publish, without blocking the supervisor on the SQLite writer.
-    fn publish_waits(&mut self, ws: &Arc<Workspace>) {
-        for thread in self.capacity.take_changed() {
-            let ws = Arc::clone(ws);
-            let jobs = ws.jobs.clone();
-            jobs.spawn(async move {
-                if let Err(error) = ws.announce_wait(thread).await {
-                    tracing::warn!(%thread, error = %viz_rpc::Report(&error), "announcing a quota wait");
-                }
-            });
-        }
-    }
-
-    /// Wakes every thread that is first in a line whose group has room.
-    fn wake_startable(&mut self, ws: &Arc<Workspace>) {
-        for thread in self.capacity.startable() {
-            self.forward(ws, thread, ThreadMsg::Wake);
         }
     }
 }
@@ -395,11 +334,9 @@ impl Workspace {
     pub(super) async fn supervise(
         workspace: Weak<Self>,
         mut inbox: mpsc::UnboundedReceiver<SupervisorMsg>,
-        capacity: Capacity,
     ) {
         let mut supervisor = Supervisor {
             tasks: HashMap::new(),
-            capacity,
         };
         while let Some(message) = inbox.recv().await {
             let Some(ws) = workspace.upgrade() else { break };
@@ -408,26 +345,6 @@ impl Workspace {
                 SupervisorMsg::Forward(thread, message) => supervisor.forward(&ws, thread, message),
                 SupervisorMsg::Exited(thread, inbox, closed) => {
                     supervisor.exited(&ws, thread, inbox, closed);
-                }
-                SupervisorMsg::Admit {
-                    thread,
-                    group,
-                    reply,
-                } => supervisor.admit(&ws, thread, group, reply),
-                SupervisorMsg::Confirm(thread) => {
-                    supervisor.capacity.confirm(thread);
-                    supervisor.publish_waits(&ws);
-                    supervisor.wake_startable(&ws);
-                }
-                SupervisorMsg::Rollback(thread) => {
-                    supervisor.capacity.rollback(thread);
-                    supervisor.publish_waits(&ws);
-                    supervisor.wake_startable(&ws);
-                }
-                SupervisorMsg::Release(thread) | SupervisorMsg::Withdraw(thread) => {
-                    supervisor.capacity.release(thread);
-                    supervisor.publish_waits(&ws);
-                    supervisor.wake_startable(&ws);
                 }
             }
         }
@@ -725,7 +642,6 @@ impl Workspace {
             }
         }
         if mailbox.lifetime.is_cancelled() {
-            self.release_quota(thread);
             return Ok(false);
         }
         let (claim, head) = self
@@ -748,7 +664,6 @@ impl Workspace {
         if let Some(head) = head {
             return self.run_head(thread, mailbox, slot, head).await;
         }
-        self.release_quota(thread);
         if prepare
             && self
                 .db
@@ -771,9 +686,8 @@ impl Workspace {
         Ok(false)
     }
 
-    /// Starts the queued head once the thread holds a quota slot, and drives
-    /// its turn until it settles. Returns whether a turn ran. The slot is
-    /// freed when this returns, however the turn ended.
+    /// Claims the queued head and drives its turn until it settles. Returns
+    /// whether a turn ran.
     async fn run_head(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -781,13 +695,9 @@ impl Workspace {
         slot: &mut SessionSlot,
         head: runs::Head,
     ) -> Result<bool, Error> {
-        let Some(mut quota) = self.admit(thread).await? else {
-            return Ok(false);
-        };
         let Some(claim) = self.claim_head(thread, head, &mailbox.lifetime).await? else {
             return Ok(true);
         };
-        quota.confirm()?;
         let mut turn = Turn::new(claim.id, &mailbox.lifetime);
         let (result, unresolved) = mailbox
             .drive(

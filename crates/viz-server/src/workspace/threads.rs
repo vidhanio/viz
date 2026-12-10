@@ -17,9 +17,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
     CancelDelivery, ConfigOption, DeliveryCancelled, ForkThread, HarnessRequestId, LaunchThread,
-    Launched, Lifecycle, OptionChange, OptionRole, OptionValue, Patch, Prompt, RequestBodyView,
-    RunId, RunRequest, RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped,
-    SubagentInfo, ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
+    Launched, Lifecycle, OptionChange, OptionRole, Patch, Prompt, RequestBodyView, RunId,
+    RunRequest, RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped, SubagentInfo,
+    ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
     ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
 
@@ -466,11 +466,7 @@ impl Workspace {
                 };
                 let delegations =
                     scope == StopScope::All && delegations::stop_delegations_of(tx, thread).await?;
-                let working = runs::is_working(tx, thread).await?;
                 tx.after(move || {
-                    if !working {
-                        ws.withdraw(thread);
-                    }
                     ws.wake(thread);
                     if delegations {
                         ws.delegations.notify_one();
@@ -706,7 +702,6 @@ impl Workspace {
                     .execute(&mut **tx)
                     .await?;
                 tx.after_views(move |views| {
-                    ws.withdraw(thread);
                     ws.post(thread, ThreadMsg::Close(reply));
                     views.remove(thread);
                     ws.settled(thread);
@@ -902,29 +897,6 @@ impl SavedSession {
     pub(in crate::workspace) fn adopt(&mut self, desired: &Desired) {
         self.desired.clone_from(desired);
         self.selection = None;
-    }
-
-    /// The raw model id the thread last chose, if any. The `threads.model`
-    /// column is the display label, so quota groups must resolve this instead.
-    pub(in crate::workspace) fn model(&self) -> Option<&str> {
-        self.options
-            .iter()
-            .find(|option| option.role() == OptionRole::Model)
-            .and_then(|option| match &option.value {
-                OptionValue::Select(value) => Some(value.as_str()),
-                OptionValue::Boolean(_) => None,
-            })
-            .or_else(|| {
-                self.selection
-                    .as_ref()
-                    .and_then(|selection| selection.model.as_deref())
-            })
-            .or_else(|| {
-                self.desired.get("model").and_then(|value| match value {
-                    OptionValue::Select(value) => Some(value.as_str()),
-                    OptionValue::Boolean(_) => None,
-                })
-            })
     }
 }
 
@@ -1191,11 +1163,6 @@ impl StoredThread {
 
     pub(in crate::workspace) fn saved_session(&self) -> SavedSession {
         self.session.clone()
-    }
-
-    /// The raw model id the thread last chose; see [`SavedSession::model`].
-    pub(in crate::workspace) fn chosen_model(&self) -> Option<&str> {
-        self.session.model()
     }
 
     pub(in crate::workspace) fn worktree(
@@ -1480,7 +1447,6 @@ pub(in crate::workspace) async fn state_row(
     db: &mut SqliteConnection,
     thread: ThreadId,
     catalogs: &super::harnesses::Catalogs,
-    waits: &super::capacity::Waits,
     checkouts: &git::Checkouts,
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread).await?;
@@ -1508,7 +1474,6 @@ pub(in crate::workspace) async fn state_row(
         requests,
         requests_next: None,
         setup_failure: record.setup_failure,
-        capacity: waits.of(thread, status),
     })
 }
 
@@ -2105,7 +2070,6 @@ mod tests {
             requests,
             requests_next: None,
             setup_failure: None,
-            capacity: None,
         }
     }
 

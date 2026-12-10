@@ -853,9 +853,6 @@ impl WriteText for Shown {
             let heading = setup_failure_heading(failure.reason);
             writeln!(out, "setup:    {heading}: {}", failure.detail)?;
         }
-        if let Some(capacity) = &state.capacity {
-            writeln!(out, "queued:   quota group {} is full", capacity.group)?;
-        }
         for option in &state.options {
             let choices: Vec<_> = option
                 .choices

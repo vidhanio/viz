@@ -11,7 +11,6 @@
 
 mod blobs;
 pub(crate) mod broadcast;
-mod capacity;
 mod columns;
 pub(crate) mod db;
 mod delegations;
@@ -100,8 +99,6 @@ pub(crate) struct Workspace {
     harnesses: BTreeMap<String, HarnessConfig>,
     supervisor: tokio::sync::mpsc::UnboundedSender<SupervisorMsg>,
     catalog: harnesses::Catalogs,
-    /// Which quota group each waiting thread waits in.
-    waits: capacity::Waits,
     /// Paths transiently held across filesystem work.
     pub(crate) reservations: reservations::Reservations,
     checks: tokio::sync::mpsc::UnboundedSender<String>,
@@ -206,12 +203,10 @@ impl Workspace {
         let (catalog, catalog_owner) = harnesses::Catalogs::new(config.harnesses.keys());
         let (reservations, reservation_owner) = reservations::Reservations::new();
         tokio::spawn(reservation_owner);
-        let (mut capacity, waits) = capacity::Capacity::new(config.quota_groups.clone());
         let broadcast = Arc::new(broadcast::Publication::new(
             config.environment.clone(),
             &config.harnesses,
             catalog.clone(),
-            waits.clone(),
         ));
         let writer_journal = Arc::clone(&broadcast);
         let db = Database::open(&path, writer_journal).await?;
@@ -235,8 +230,8 @@ impl Workspace {
             .await
             .map_err(reconcile::ReconcileError::Read)?;
         }
-        // Settlement runs before any thread can be admitted, so attempts left
-        // running by a previous process cannot hold quota slots.
+        // Settlement runs before any thread can claim a run, so attempts left
+        // running by a previous process cannot block their threads.
         db.write(async |tx| {
             tx.reconcile_membership().await?;
             runs::recover(tx).await
@@ -260,7 +255,6 @@ impl Workspace {
             harnesses: config.harnesses.clone(),
             supervisor,
             catalog,
-            waits,
             reservations,
             checks,
             delegations: Arc::new(Notify::new()),
@@ -272,26 +266,20 @@ impl Workspace {
         let (configurations, queued) = workspace
             .db
             .read(async |db| {
-                let mut queued = Vec::new();
-                for thread in runs::queued_threads(db).await? {
-                    queued.push(threads::StoredThread::require(db, thread).await?);
-                }
-                Ok((threads::pending_configurations(db).await?, queued))
+                Ok((
+                    threads::pending_configurations(db).await?,
+                    runs::queued_threads(db).await?,
+                ))
             })
             .await
             .map_err(OpenError::Recover)?;
-        for record in &queued {
-            if let Some(group) = workspace.quota_group(record) {
-                capacity.enqueue(record.id, group);
-            }
-        }
         for (thread, id) in configurations {
             workspace.post(thread, supervisor::ThreadMsg::Configure { id, reply: None });
         }
-        for record in queued {
-            workspace.wake(record.id);
+        for thread in queued {
+            workspace.wake(thread);
         }
-        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, capacity);
+        let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox);
         let catalog = Arc::clone(&workspace).catalog(catalog_owner, check_inbox);
         let supervisor = async move {
             tokio::join!(supervisor, catalog);
@@ -368,12 +356,10 @@ impl Workspace {
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
         let views = Arc::clone(&self.db);
         let catalog = self.catalog.clone();
-        let waits = self.waits.clone();
         self.db
             .write(async move |tx| {
                 let checkouts = Arc::clone(&tx.checkouts);
-                let mut state =
-                    threads::state_row(tx, thread, &catalog, &waits, &checkouts).await?;
+                let mut state = threads::state_row(tx, thread, &catalog, &checkouts).await?;
                 state.live = views.live().snapshot(thread);
                 threads::project(&mut state);
                 Ok(state)
