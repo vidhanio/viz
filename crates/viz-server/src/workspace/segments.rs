@@ -123,15 +123,15 @@ pub(super) async fn owed_seed(
 ) -> Result<Option<String>, Error> {
     let run_key = run.stored();
     let seeded = sqlx::query!(
-        "SELECT s.cwd,
+        "SELECT s.harness, s.cwd, earlier.harness AS earlier_harness, earlier.cwd AS earlier_cwd,
             EXISTS (SELECT 1 FROM runs taken WHERE taken.segment = s.id
                 AND (taken.status = 'completed' OR taken.accepted_message IS NOT NULL
-                     OR taken.published > 0)) AS \"taken!: bool\",
-            (SELECT earlier.cwd FROM runs before
-                JOIN segments earlier ON earlier.id = before.segment
-              WHERE before.thread = r.thread AND before.segment <> s.id
-              ORDER BY before.id DESC LIMIT 1) AS earlier_cwd
+                     OR taken.published > 0)) AS \"taken!: bool\"
          FROM runs r JOIN segments s ON s.id = r.segment
+         LEFT JOIN segments earlier ON earlier.id = (
+            SELECT before.segment FROM runs before
+             WHERE before.thread = r.thread AND before.segment <> s.id
+             ORDER BY before.id DESC LIMIT 1)
          WHERE r.id = ?1",
         run_key
     )
@@ -140,20 +140,20 @@ pub(super) async fn owed_seed(
     if seeded.taken {
         return Ok(None);
     }
-    let moved = seeded
-        .earlier_cwd
-        .filter(|from| *from != seeded.cwd)
-        .map(|from| {
-            format!(
-                "\nThe working directory has since moved from {from} to {}.",
-                seeded.cwd
-            )
-        })
-        .unwrap_or_default();
-    let header = format!(
+    let changes = [
+        ("harness", seeded.earlier_harness, seeded.harness),
+        ("working directory", seeded.earlier_cwd, seeded.cwd),
+    ];
+    let mut header = vec![
         "This conversation continues in a new agent session. Its earlier history follows as \
-         context; it is not a new request.{moved}"
-    );
+         context; it is not a new request."
+            .to_owned(),
+    ];
+    header.extend(changes.into_iter().filter_map(|(what, from, to)| {
+        let from = from.filter(|from| *from != to)?;
+        Some(format!("The {what} has since changed from {from} to {to}."))
+    }));
+    let header = header.join("\n");
     Ok(transcript::seed(db, thread, prompt, &header)
         .await?
         .map(|seed| seed.text))

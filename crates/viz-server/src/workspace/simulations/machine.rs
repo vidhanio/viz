@@ -2,8 +2,9 @@
 //!
 //! One thread runs on the real echo harness under the real supervisor.
 //! Generated steps send prompts (some hold the harness until released), repeat
-//! a send under its key, switch the model, stop with every scope, release held
-//! prompts, and restart the server. `Promises` records what each committed
+//! a send under its key, switch the model, relaunch under a harness (a new
+//! session, seeded with the thread's history), stop with every scope, release
+//! held prompts, and restart the server. `Promises` records what each committed
 //! reply promised: the run a key accepted, the model its input was sent under,
 //! and the runs a stop found running. After every step the folded records agree
 //! with a fresh baseline. Once everything drains:
@@ -14,8 +15,9 @@
 //!   thread's draft, and the harness ran it at most once, and only from the
 //!   transcript (no lost or repeated input);
 //! - no settled run still has a pending question;
-//! - every run started with the model of the last switch accepted before its
-//!   input (a switch waits for earlier input, and later input waits for it).
+//! - every run started with the model of the last switch or relaunch accepted
+//!   before its input (a switch waits for earlier input, and later input waits
+//!   for it); a model switch behind a pending relaunch is refused.
 
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -27,6 +29,7 @@ use viz_protocol::{
 
 use super::{RUN_TIMEOUT, Sim};
 use crate::{
+    error::Error,
     rpc::{CallCtx, Principal},
     workspace::{StoredId as _, threads},
 };
@@ -50,6 +53,12 @@ enum Action {
     Switch {
         deep: bool,
     },
+    /// Relaunches under `relay` or back under `echo`, with the `deep` model
+    /// or the harness's own.
+    Relaunch {
+        relay: bool,
+        deep: bool,
+    },
     Stop(Scope),
     /// Releases every held text so far.
     Release,
@@ -68,6 +77,7 @@ fn step() -> impl Strategy<Value = Step> {
         4 => any::<bool>().prop_map(|hold| Step::Act(Action::Send { hold })),
         1 => Just(Step::Act(Action::Resend)),
         2 => any::<bool>().prop_map(|deep| Step::Act(Action::Switch { deep })),
+        1 => any::<(bool, bool)>().prop_map(|(relay, deep)| Step::Act(Action::Relaunch { relay, deep })),
         1 => Just(Step::Act(Action::Stop(Scope::Turn))),
         1 => Just(Step::Act(Action::Stop(Scope::All))),
         1 => Just(Step::Act(Action::Stop(Scope::Latest))),
@@ -91,8 +101,22 @@ struct Promises {
     accepted: Vec<Accepted>,
     /// Runs a stop found running: each must end cancelled.
     stopped_running: BTreeSet<RunId>,
-    /// The model label the last accepted switch selects.
+    /// The model label the last accepted switch or relaunch selects.
     model: Option<&'static str>,
+    /// Whether a relaunch was accepted, so a model switch may meet one still
+    /// pending.
+    relaunched: bool,
+}
+
+fn model_change(deep: bool) -> OptionChange {
+    OptionChange {
+        option: "model".to_owned(),
+        value: OptionValue::Select(if deep { "deep" } else { "echo" }.to_owned()),
+    }
+}
+
+fn model_label(deep: bool) -> &'static str {
+    if deep { "Deep" } else { "Echo" }
 }
 
 /// The echo harness holds until the path after `hold ` exists.
@@ -164,22 +188,28 @@ async fn apply(sim: &Sim, thread: ThreadId, promises: &mut Promises, action: Act
             assert_eq!(sent.run, latest.run, "a key accepted a second run");
         }
         Action::Switch { deep } => {
-            let (value, label) = if deep {
-                ("deep", "Deep")
+            let model = model_change(deep);
+            match sim.ws.configure(thread, None, vec![model]).await {
+                Ok(()) => promises.model = Some(model_label(deep)),
+                // A model switch waits out a pending relaunch.
+                Err(Error::Invalid(_)) if promises.relaunched => {}
+                Err(error) => panic!("switch the model: {error}"),
+            }
+        }
+        Action::Relaunch { relay, deep } => {
+            let harness = if relay { "relay" } else { "echo" };
+            let changes = if deep {
+                vec![model_change(true)]
             } else {
-                ("echo", "Echo")
+                Vec::new()
             };
             sim.ws
-                .configure(
-                    thread,
-                    vec![OptionChange {
-                        option: "model".to_owned(),
-                        value: OptionValue::Select(value.to_owned()),
-                    }],
-                )
+                .configure(thread, Some(harness.to_owned()), changes)
                 .await
-                .expect("switch the model");
-            promises.model = Some(label);
+                .expect("relaunch under a harness");
+            // Without a change, the harness launches with its own model.
+            promises.model = Some(model_label(deep));
+            promises.relaunched = true;
         }
         Action::Stop(scope) => {
             let scope = match scope {

@@ -212,7 +212,7 @@ impl Handle<TriageThread> for Server {
 impl Handle<ConfigureThread> for Server {
     async fn handle(&self, _: &CallCtx, input: ConfigureThread) -> Result<Empty, Error> {
         self.workspace
-            .configure(input.thread, input.changes)
+            .configure(input.thread, input.harness, input.changes)
             .await?;
         Ok(Empty {})
     }

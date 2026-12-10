@@ -98,28 +98,30 @@ impl Sim {
         (Self { dir, config, ws }, supervisor)
     }
 
-    /// The real echo fixture as harness `echo`, with `flags`, logging each
-    /// prompt it receives under `dir`.
+    /// The real echo fixture as harness `echo`, the default, and again as
+    /// `relay`, for switching harness. Both run with `flags` and log each
+    /// prompt they receive under `dir`.
     fn echo_harness(dir: &Path, flags: &[&str]) -> BTreeMap<String, HarnessConfig> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz/tests/fixtures/echo_acp.py");
-        let log = serde_json::from_value(serde_json::Value::String(
+        let log: viz_config::Secret = serde_json::from_value(serde_json::Value::String(
             dir.join(PROMPT_LOG).to_string_lossy().into_owned(),
         ))
         .expect("an inline secret");
-        BTreeMap::from([(
-            "echo".to_owned(),
-            HarnessConfig {
-                name: Some("Echo".to_owned()),
-                command: "python3".to_owned(),
-                args: std::iter::once(fixture.to_string_lossy().into_owned())
-                    .chain(flags.iter().map(|flag| (*flag).to_owned()))
-                    .collect(),
-                env: BTreeMap::from([("ECHO_ACP_PROMPT_LOG".to_owned(), log)]),
-                model: Some("echo".to_owned()),
-                effort: None,
-            },
-        )])
+        let config = |name: &str| HarnessConfig {
+            name: Some(name.to_owned()),
+            command: "python3".to_owned(),
+            args: std::iter::once(fixture.to_string_lossy().into_owned())
+                .chain(flags.iter().map(|flag| (*flag).to_owned()))
+                .collect(),
+            env: BTreeMap::from([("ECHO_ACP_PROMPT_LOG".to_owned(), log.clone())]),
+            model: Some("echo".to_owned()),
+            effort: None,
+        };
+        BTreeMap::from([
+            ("echo".to_owned(), config("Echo")),
+            ("relay".to_owned(), config("Relay")),
+        ])
     }
 
     /// Every prompt the harness has received, in order.
@@ -684,6 +686,7 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     let sim = Sim::echo().await;
 
     let pending_cfg = threads::Configuration {
+        harness: None,
         id: uuid::Uuid::now_v7(),
         changes: vec![OptionChange {
             option: "model".to_owned(),

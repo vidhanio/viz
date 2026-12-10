@@ -240,6 +240,48 @@ impl Workspace {
             .await
     }
 
+    /// Moves `thread` to `harness`, as `batch` asks. Its session ends, and
+    /// the next one starts there as a launch would start it, with the
+    /// batch's changes, and is seeded with the thread's history.
+    pub(super) async fn switch_harness(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        slot: &mut SessionSlot,
+        batch: Configuration,
+        harness: String,
+    ) -> Result<(), Error> {
+        slot.close().await;
+        self.db
+            .write(async move |tx| {
+                let record = StoredThread::require(tx, thread).await?;
+                let thread_key = thread.stored();
+                sqlx::query!(
+                    "UPDATE threads SET harness = ?2, setup_failure_reason = NULL,
+                        setup_failure_detail = NULL
+                     WHERE id = ?1",
+                    thread_key,
+                    harness,
+                )
+                .execute(&mut **tx)
+                .await?;
+                segments::end(tx, thread).await?;
+                let mut configurations = record.saved_session().configurations;
+                configurations.retain(|pending| pending.id != batch.id);
+                let session = SavedSession {
+                    desired: batch
+                        .changes
+                        .into_iter()
+                        .map(|change| (change.option, change.value))
+                        .collect(),
+                    configurations,
+                    ..SavedSession::default()
+                };
+                save_configuration_queue(tx, &record, &session).await?;
+                threads::request_preparation(tx, thread).await
+            })
+            .await
+    }
+
     pub(super) async fn configure_session(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -414,22 +456,30 @@ pub(super) async fn stage_configuration(
 ) -> Result<(), Error> {
     let record = StoredThread::require(db, thread).await?;
     let mut session = record.saved_session();
-    let mut options = session.options.clone();
-    for pending in &session.configurations {
-        for change in &pending.changes {
-            project_option(&mut options, change);
+    if batch.harness.is_none() {
+        // Options belong to a session; behind a switch, that session has
+        // not opened, so nothing says what it offers.
+        if session
+            .configurations
+            .iter()
+            .any(|pending| pending.harness.is_some())
+        {
+            return Err(Error::invalid(
+                "the thread is switching harness; configure it once the switch applies",
+            ));
         }
-    }
-    for change in &batch.changes {
-        if !project_option(&mut options, change) {
-            return Err(Error::invalid(format!(
-                "invalid value for option {}",
-                change.option
-            )));
+        let mut options = session.shown_options();
+        for change in &batch.changes {
+            if !project_option(&mut options, change) {
+                return Err(Error::invalid(format!(
+                    "invalid value for option {}",
+                    change.option
+                )));
+            }
         }
     }
     session.configurations.push(batch);
-    write_configuration_queue(db, &record, &session, Labels::from_options(&options)).await
+    save_configuration_queue(db, &record, &session).await
 }
 
 /// Applies `change` to `options`. A new model brings the thinking levels its
@@ -462,10 +512,12 @@ impl SavedSession {
     /// these.
     pub(super) fn shown_options(&self) -> Vec<ConfigOption> {
         let mut options = self.options.clone();
-        for batch in &self.configurations {
-            for change in &batch.changes {
-                project_option(&mut options, change);
-            }
+        let applying = self
+            .configurations
+            .iter()
+            .take_while(|batch| batch.harness.is_none());
+        for change in applying.flat_map(|batch| &batch.changes) {
+            project_option(&mut options, change);
         }
         options
     }

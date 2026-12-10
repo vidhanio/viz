@@ -430,7 +430,15 @@ impl Desktop {
                     self.model.composer.model_menu.loading_levels =
                         Some((ticket, row.value.clone()));
                 }
-                self.spawn_configure_thread(ticket, ConfigureThread { thread, changes }, tx);
+                self.spawn_configure_thread(
+                    ticket,
+                    ConfigureThread {
+                        thread,
+                        harness: None,
+                        changes,
+                    },
+                    tx,
+                );
             }
             return true;
         }
@@ -477,7 +485,15 @@ impl Desktop {
         if let Some(thread) = self.model.selection.selected() {
             let ticket = self.model.tickets.next();
             let changes = vec![OptionChange { option, value }];
-            self.spawn_configure_thread(ticket, ConfigureThread { thread, changes }, tx);
+            self.spawn_configure_thread(
+                ticket,
+                ConfigureThread {
+                    thread,
+                    harness: None,
+                    changes,
+                },
+                tx,
+            );
         } else {
             let catalog = self
                 .model

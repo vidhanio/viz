@@ -52,13 +52,17 @@ pub struct UpdateThread {
     pub project: Patch<String>,
 }
 
-/// Apply one ordered batch of configuration changes to a thread.
+/// Apply one ordered batch of configuration changes to a thread. The batch
+/// waits for input sent before it, and input sent after waits for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigureThread {
     /// The thread to configure.
     pub thread: ThreadId,
+    /// Moves the thread to this harness: its next session starts there,
+    /// seeded with the thread's history, as a launch would start it.
+    pub harness: Option<String>,
     /// Changes to apply in order. A model may introduce the options that follow
-    /// it.
+    /// it. With `harness`, the options the new session starts with.
     pub changes: Vec<OptionChange>,
 }
 

@@ -3387,6 +3387,7 @@ async fn check_model_configuration(client: &TestClient, root: &Path) -> Result<(
 
     let configure = |level: &str| ConfigureThread {
         thread,
+        harness: None,
         changes: [("model", "deep"), ("effort", level)]
             .into_iter()
             .map(|(option, value)| OptionChange {
@@ -3536,11 +3537,17 @@ async fn a_launch_without_a_checkout_runs_in_the_project() -> Result<()> {
     result.context("checkout launch test timed out")?
 }
 
-/// A moved thread's next session is seeded once with its history and the
-/// move; the prompt after that goes out alone.
+/// A thread that continues in a new session, after a move or a harness
+/// switch, seeds it once with its history and what changed; the prompt after
+/// that goes out alone. A switch launches the new harness with its changes.
 #[tokio::test]
-async fn a_moved_thread_seeds_its_next_session_once() -> Result<()> {
-    let daemon = Daemon::new()?;
+async fn a_continued_thread_seeds_its_next_session_once() -> Result<()> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+    let other = format!(
+        "[server.harnesses.other]\ncommand = \"python3\"\nargs = [ {} ]\n",
+        toml_string(&fixture)?
+    );
+    let daemon = Daemon::configured("continued", "default_harness = \"echo\"\n", &other)?;
     let repo = daemon.root.path().join("repo");
     init_repo(&repo)?;
     let feature = daemon.root.path().join("feature");
@@ -3592,17 +3599,48 @@ async fn a_moved_thread_seeds_its_next_session_once() -> Result<()> {
         };
         let seeded = send("after the move").await?;
         ensure!(
-            seeded.contains(&format!("moved from {from} to {to}"))
+            seeded.contains(&format!("changed from {from} to {to}"))
                 && seeded.contains("]\nremember gamma\n")
                 && seeded.ends_with("after the move"),
             "the moved thread's first prompt was not seeded: {seeded:?}"
         );
         ensure!(send("and again").await? == "echo: and again");
+
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: Some("other".to_owned()),
+                changes: vec![OptionChange {
+                    option: "model".to_owned(),
+                    value: OptionValue::Select("deep".to_owned()),
+                }],
+            })
+            .await?;
+        let switched = send("after the switch").await?;
+        ensure!(
+            switched.contains("changed from echo to other")
+                && switched.contains("]\nand again\n")
+                && switched.ends_with("after the switch"),
+            "the switched thread's first prompt was not seeded: {switched:?}"
+        );
+        let configured = send("configured").await?;
+        ensure!(
+            configured.starts_with("echo: deep/"),
+            "the new harness did not launch with the switch's changes: {configured:?}"
+        );
+        ensure!(
+            client
+                .request(&ReadThreadState { thread })
+                .await?
+                .state
+                .harness
+                == "other"
+        );
         Ok(())
     })
     .await;
     stop(&mut server).await?;
-    result.context("move seed test timed out")?
+    result.context("continued seed test timed out")?
 }
 
 /// A setup failure stays durable across a daemon restart, and an explicit
@@ -5776,6 +5814,7 @@ async fn audio_capability_speed_option_and_agent_info_exposed() -> Result<()> {
         client
             .request(&ConfigureThread {
                 thread: launched.thread,
+                harness: None,
                 changes: vec![OptionChange {
                     option: "speed".into(),
                     value: OptionValue::Select("fast".into()),

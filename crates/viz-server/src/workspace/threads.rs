@@ -832,6 +832,9 @@ struct ForkedSession {
 #[derive(Debug, Clone)]
 pub(in crate::workspace) struct Configuration {
     pub id: Uuid,
+    /// The harness the thread moves to. Its session ends, and `changes` are
+    /// the options the next one starts with.
+    pub harness: Option<String>,
     pub changes: Vec<OptionChange>,
     /// The newest run queued or running when it was accepted, which it
     /// waits for.

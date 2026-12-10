@@ -427,14 +427,22 @@ impl Workspace {
     }
 
     /// Accepts a configuration batch in one commit. During a turn the
-    /// receipt acknowledges that commit; an idle caller waits for ACP.
+    /// receipt acknowledges that commit; an idle caller waits for it to
+    /// apply.
     pub(crate) async fn configure(
         self: &Arc<Self>,
         thread: ThreadId,
+        harness: Option<String>,
         changes: Vec<OptionChange>,
     ) -> Result<(), Error> {
-        if changes.is_empty() {
-            return Err(Error::invalid("configuration requires at least one change"));
+        match &harness {
+            Some(harness) => {
+                self.harness(Some(harness))?;
+            }
+            None if changes.is_empty() => {
+                return Err(Error::invalid("configuration requires at least one change"));
+            }
+            None => {}
         }
         let ws = Arc::clone(self);
         let id = Uuid::new_v4();
@@ -444,8 +452,13 @@ impl Workspace {
                 // Earlier input runs first: a batch accepted behind it is
                 // acknowledged now and applied once that input ends.
                 let after = runs::newest_pending(tx, thread).await?;
-                sessions::stage_configuration(tx, thread, Configuration { id, changes, after })
-                    .await?;
+                let batch = Configuration {
+                    id,
+                    harness,
+                    changes,
+                    after,
+                };
+                sessions::stage_configuration(tx, thread, batch).await?;
                 tx.after(move || {
                     if after.is_some() {
                         drop(reply.send(Ok(())));
@@ -649,6 +662,9 @@ impl Workspace {
         else {
             return Err(Error::unavailable("thread configuration was removed"));
         };
+        if let Some(harness) = batch.harness.clone() {
+            return self.switch_harness(thread, slot, batch, harness).await;
+        }
         let lifetime = mailbox.lifetime.clone();
         let (result, _) = mailbox
             .drive(

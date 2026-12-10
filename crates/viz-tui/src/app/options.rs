@@ -116,6 +116,7 @@ pub fn set_option(app: &mut App, id: String, category: Option<&str>, value: Opti
             "change the option",
             viz_client::protocol::ConfigureThread {
                 thread,
+                harness: None,
                 changes: vec![OptionChange { option: id, value }],
             },
         );

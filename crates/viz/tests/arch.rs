@@ -203,6 +203,34 @@ fn no_rustfmt_skip_in_crates() {
     );
 }
 
+/// Wire types travel as postcard, which is not self-describing: a field left
+/// out when serializing shifts every byte after it, so the reader fails or
+/// misreads. Every wire field is always written.
+#[test]
+fn wire_types_write_every_field() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("crates/viz-protocol"), &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("//") && line.contains("skip_serializing") {
+                let rel = path.strip_prefix(&root).unwrap_or(&path);
+                violations.push(format!("{}:{}: {}", rel.display(), line_no + 1, trimmed));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "postcard cannot read a skipped field:\n{}",
+        violations.join("\n")
+    );
+}
+
 /// Every workspace crate inherits `[lints] workspace = true`.
 #[test]
 fn every_crate_uses_workspace_lints() {

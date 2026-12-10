@@ -92,9 +92,10 @@ pub enum Error {
         thread: ThreadId,
         requests: Vec<HarnessRequestId>,
     },
-    #[error("thread {thread} has no option {option}; it has: {available}")]
+    /// `on` names the thread or harness that lacks the option.
+    #[error("{on} has no option {option}; it has: {available}")]
     NoOption {
-        thread: ThreadId,
+        on: String,
         option: String,
         available: String,
     },

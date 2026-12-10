@@ -691,7 +691,8 @@ async fn configurations(
 ) -> Result<Vec<Configuration>, Error> {
     let thread_key = thread.stored();
     let rows = sqlx::query!(
-        "SELECT id, after_run FROM thread_configurations WHERE thread = ?1 ORDER BY seq",
+        "SELECT id, harness, after_run FROM thread_configurations WHERE thread = ?1
+         ORDER BY seq",
         thread_key,
     )
     .fetch_all(&mut *db)
@@ -716,6 +717,7 @@ async fn configurations(
         .collect::<Result<_, Error>>()?;
         batches.push(Configuration {
             id: uuid(&id)?,
+            harness: row.harness,
             changes,
             after: row
                 .after_run
@@ -743,9 +745,11 @@ async fn save_configurations(
         let id = batch.id.as_bytes().as_slice();
         let after = batch.after.map(StoredId::stored);
         sqlx::query!(
-            "INSERT INTO thread_configurations (id, thread, after_run) VALUES (?1, ?2, ?3)",
+            "INSERT INTO thread_configurations (id, thread, harness, after_run)
+             VALUES (?1, ?2, ?3, ?4)",
             id,
             thread_key,
+            batch.harness,
             after,
         )
         .execute(&mut *db)

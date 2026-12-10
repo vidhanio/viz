@@ -213,6 +213,9 @@ CREATE TABLE thread_configurations (
     seq INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    -- The harness a switch moves the thread to; its changes are then the
+    -- options the next session starts with.
+    harness TEXT,
     after_run BLOB CHECK (length(after_run) = 16)
 ) STRICT;
 

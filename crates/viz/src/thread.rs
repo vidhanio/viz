@@ -10,11 +10,11 @@ use viz_client::{
     protocol::{
         AnswerRequest, Body, CancelWork, ConfigureThread, DeleteDraft, DeleteThread, Draft,
         DraftBody, DraftId, DraftTarget, DraftWritten, Empty, Entry, EntryAnchor, EntryData,
-        EntryPage, ForkThread, HarnessRequestId, Launched, ListEntries, ListThreads, MoveThread,
-        Moved, OptionChange, OptionKind, OptionValue, Patch, Prompt, ReadDraft, ReadThreadState,
-        RetrySetup, RunId, SaveDraft, SearchHits, SearchThreads, SendInput, StopScope, StopThread,
-        Stopped, ThreadDeleted, ThreadId, ThreadList, ThreadState, ThreadUpdated, TriageAction,
-        TriageThread, UpdateThread, WorkItem, WorktreeTarget,
+        EntryPage, ForkThread, HarnessRequestId, Launched, ListEntries, ListHarnesses, ListThreads,
+        MoveThread, Moved, OptionChange, OptionKind, OptionValue, Patch, Prompt, ReadDraft,
+        ReadThreadState, RetrySetup, RunId, SaveDraft, SearchHits, SearchThreads, SendInput,
+        StopScope, StopThread, Stopped, ThreadDeleted, ThreadId, ThreadList, ThreadState,
+        ThreadUpdated, TriageAction, TriageThread, UpdateThread, WorkItem, WorktreeTarget,
     },
     time::now_ms,
     triage::ThreadTriage as _,
@@ -333,9 +333,11 @@ impl ThreadCommand {
     }
 }
 
-/// The changes `viz thread configure` applied, in order.
+/// What `viz thread configure` queued: a harness to relaunch under, if any,
+/// and option changes in order.
 #[derive(Debug, Serialize)]
 struct Configured {
+    harness: Option<String>,
     changes: Vec<OptionChange>,
 }
 
@@ -731,36 +733,52 @@ impl Leaf for MoveThread {
 }
 
 /// Set harness options in order, such as `model=…`; `viz thread show` lists
-/// them.
+/// them. With `--harness`, the thread continues in a new session of that
+/// harness, launched with the given options.
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("change").required(true).multiple(true).args(["harness", "settings"])))]
 pub struct ConfigureArgs {
     thread: ThreadId,
+    /// Harness to continue under.
+    #[arg(long)]
+    harness: Option<String>,
     /// `option=value`.
-    #[arg(required = true, value_parser = Assignment::parse)]
+    #[arg(value_parser = Assignment::parse)]
     settings: Vec<Assignment>,
 }
 
 impl Leaf for ConfigureThread {
     type Args = ConfigureArgs;
 
-    /// Reads each value as the kind its option takes on this thread.
+    /// Reads each value as the kind its option takes on this thread, or on
+    /// the harness it switches to.
     async fn params(args: &ConfigureArgs, context: &Context) -> Result<Self> {
         let thread = args.thread;
-        let state = context
-            .client
-            .request(&ReadThreadState { thread })
-            .await?
-            .state;
+        let (on, options) = if let Some(harness) = &args.harness {
+            let options = context
+                .client
+                .request(&ListHarnesses {})
+                .await?
+                .harnesses
+                .into_iter()
+                .find(|listed| listed.id == *harness)
+                .map(|listed| listed.options)
+                .unwrap_or_default();
+            (format!("harness {harness}"), options)
+        } else {
+            let state = context
+                .client
+                .request(&ReadThreadState { thread })
+                .await?
+                .state;
+            (format!("thread {thread}"), state.options)
+        };
         let mut changes = Vec::with_capacity(args.settings.len());
         for Assignment { name, value } in args.settings.iter().cloned() {
-            let Some(option) = state.options.iter().find(|option| option.id == name) else {
-                let available: Vec<_> = state
-                    .options
-                    .iter()
-                    .map(|option| option.id.as_str())
-                    .collect();
+            let Some(option) = options.iter().find(|option| option.id == name) else {
+                let available: Vec<_> = options.iter().map(|option| option.id.as_str()).collect();
                 return Err(Error::NoOption {
-                    thread,
+                    on,
                     option: name,
                     available: available.join(", "),
                 });
@@ -782,18 +800,26 @@ impl Leaf for ConfigureThread {
                 value,
             });
         }
-        Ok(Self { thread, changes })
+        Ok(Self {
+            thread,
+            harness: args.harness.clone(),
+            changes,
+        })
     }
 
     fn present(
         _: ConfigureArgs,
-        Self { thread, changes }: Self,
+        Self {
+            thread,
+            harness,
+            changes,
+        }: Self,
         _: Empty,
         context: &Context,
     ) -> Result<Exit> {
         let configured = Of {
             thread,
-            result: Configured { changes },
+            result: Configured { harness, changes },
         };
         context.print(&configured, |out| writeln!(out, "configured {thread}"))
     }
