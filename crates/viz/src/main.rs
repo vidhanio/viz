@@ -151,6 +151,9 @@ fn main() -> ExitCode {
         Err(Error::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
             Exit::Success.into()
         }
+        Err(Error::Json(error)) if error.io_error_kind() == Some(io::ErrorKind::BrokenPipe) => {
+            Exit::Success.into()
+        }
         Err(error) => {
             // Nothing more can be reported when stderr itself is gone.
             let reported = writeln!(io::stderr(), "Error: {}", viz_client::report(&error));
