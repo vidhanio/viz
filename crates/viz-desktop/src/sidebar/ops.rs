@@ -32,14 +32,16 @@ const UNDO_TOAST_SECS: f64 = 5.0;
 
 impl Desktop {
     /// Starts a new draft thread seeded from the active project filter or
-    /// current thread's project.
+    /// current thread's project, else placed where the desktop started.
     pub fn sidebar_new_thread(&mut self, tx: &mut Tx) {
-        let seeded = match &self.model.sidebar.project_filter {
-            ProjectFilter::Project(path) => self.model.cache.project(path).cloned(),
-            ProjectFilter::NoProject => None,
-            ProjectFilter::All => self.model.project().cloned(),
+        let draft = match &self.model.sidebar.project_filter {
+            ProjectFilter::Project(path) => NewThread::new(self.model.cache.project(path)),
+            ProjectFilter::NoProject => NewThread::new(None),
+            ProjectFilter::All => self.model.project().map_or_else(
+                || self.model.draft_here(),
+                |project| NewThread::new(Some(project)),
+            ),
         };
-        let draft = NewThread::new(seeded.as_ref());
         self.prepare_draft(draft, Some(tx));
     }
 

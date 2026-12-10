@@ -969,4 +969,61 @@ mod tests {
         assert_eq!(desktop.model.selection.selected(), Some(PARENT));
         assert_eq!(desktop.model.selection.watch.live(), Some(PARENT));
     }
+
+    /// A thread the user starts without choosing a project runs where the
+    /// desktop started, in the project there or in that folder newly
+    /// registered, as in the TUI and CLI. Choosing no project keeps it out of
+    /// one.
+    #[test]
+    fn new_threads_start_where_the_desktop_started_unless_told_otherwise() {
+        use rune::Tx;
+        use viz_client::protocol::{Project, ProjectId};
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let root = root.path().canonicalize().expect("canonical root");
+        let registered = root.join("registered");
+        let unregistered = root.join("unregistered");
+        std::fs::create_dir_all(registered.join("nested")).expect("project folder");
+        std::fs::create_dir(&unregistered).expect("plain folder");
+        let project = Project {
+            id: ProjectId::new(),
+            name: "registered".into(),
+            path: registered.display().to_string(),
+            git: false,
+            branch: None,
+        };
+        let started_in = |dir: std::path::PathBuf| {
+            let mut event = connected(1, None);
+            if let SessionEvent::Connected { workspace, .. } = &mut event {
+                workspace.state.projects = vec![project.clone()];
+            }
+            let mut desktop = Desktop::detached();
+            desktop.model.launch_dir = dir;
+            desktop.handle_session_event(event, None);
+            desktop.widgets.draft.text = "hello".into();
+            desktop.composer_draft_changed(None);
+            desktop
+        };
+        let project_of = |desktop: &Desktop| {
+            desktop
+                .model
+                .selection
+                .new_thread()
+                .expect("typing starts a draft")
+                .launch
+                .project
+                .clone()
+        };
+
+        let mut desktop = started_in(registered.join("nested"));
+        assert_eq!(project_of(&desktop), Some(project.path.clone()));
+        desktop.start_without_project(&mut Tx::default());
+        assert_eq!(project_of(&desktop), None);
+
+        let desktop = started_in(unregistered.clone());
+        assert_eq!(
+            project_of(&desktop),
+            Some(unregistered.display().to_string())
+        );
+    }
 }

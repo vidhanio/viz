@@ -246,14 +246,15 @@ pub fn launch_harness<'a>(chosen: Option<&str>, harnesses: &'a [Harness]) -> Opt
 /// threads started there get the server's private scratch folder. A remote
 /// server's paths are unrelated to `cwd`, so only an explicit project applies.
 #[must_use]
-pub fn resolve(
-    projects: &[Project],
+pub fn resolve<'a>(
+    projects: impl IntoIterator<Item = &'a Project>,
     cwd: &Path,
     explicit: Option<&str>,
     same_host: bool,
 ) -> (Option<String>, bool) {
+    let mut projects = projects.into_iter();
     if let Some(explicit) = explicit {
-        if let Some(project) = projects.iter().find(|project| {
+        if let Some(project) = projects.find(|project| {
             project.path == explicit
                 || project.name == explicit
                 || project.id.to_string() == explicit
@@ -271,7 +272,6 @@ pub fn resolve(
     }
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     if let Some(project) = projects
-        .iter()
         .filter(|project| cwd.starts_with(&project.path))
         .max_by_key(|project| project.path.len())
     {

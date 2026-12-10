@@ -224,7 +224,10 @@ impl Desktop {
         }
         match command {
             CommandId::New if surface == Surface::DesktopSlash => {
-                let draft = NewThread::new(self.model.project());
+                let draft = self.model.project().map_or_else(
+                    || self.model.draft_here(),
+                    |project| NewThread::new(Some(project)),
+                );
                 self.prepare_draft(draft, Some(tx));
             }
             CommandId::New => self.sidebar_new_thread(tx),

@@ -150,6 +150,9 @@ pub struct Model {
     /// Per-thread timeline fold memory, scroll tracking, and chunk
     /// loads.
     pub timeline: TimelineState,
+    /// The directory the desktop started in, which places new threads the
+    /// user starts without choosing a project.
+    pub launch_dir: std::path::PathBuf,
 }
 
 impl Default for Model {
@@ -179,7 +182,23 @@ impl Model {
                 ..DisclosureState::default()
             },
             timeline: TimelineState::default(),
+            launch_dir: std::path::PathBuf::new(),
         }
+    }
+
+    /// A new draft for a thread the user starts without choosing a project:
+    /// placed from [`Self::launch_dir`] as the TUI and CLI place theirs.
+    #[must_use]
+    pub fn draft_here(&self) -> NewThread {
+        let (project, register) = viz_client::placement::resolve(
+            self.cache.projects(),
+            &self.launch_dir,
+            None,
+            self.connection.live.local_host,
+        );
+        let mut draft = NewThread::new(None);
+        draft.launch.set_project(project, register);
+        draft
     }
 
     /// Identity used for local editor state and pending submissions.
@@ -431,7 +450,7 @@ impl Model {
             return None;
         }
         if self.connected() && matches!(self.selection.target, shell::ActiveTarget::Home) {
-            self.selection.target = shell::ActiveTarget::Draft(Box::new(NewThread::new(None)));
+            self.selection.target = shell::ActiveTarget::Draft(Box::new(self.draft_here()));
         }
         self.selection.new_thread_mut()
     }

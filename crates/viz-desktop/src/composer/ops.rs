@@ -17,8 +17,8 @@ use crate::{
     platform::{AttachmentSource, LoadedAttachments},
     state::{
         AttachmentTarget, CompletionChoice, CompletionKind, DraftAttachment, DraftCursor, Model,
-        NewThread, PaneSwitch, Picker, TimelineItem, Transcript, completion_choice_at,
-        completion_count, completion_model_choice, completion_token_at, matching_models,
+        PaneSwitch, Picker, TimelineItem, Transcript, completion_choice_at, completion_count,
+        completion_model_choice, completion_token_at, matching_models,
         shell::ActiveTarget,
         step_index,
         submission::{
@@ -48,7 +48,7 @@ impl Desktop {
             && !self.widgets.draft.text.is_empty()
         {
             self.cancel_watch();
-            let draft = NewThread::new(None);
+            let draft = self.model.draft_here();
             self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
         }
         self.sync_open_draft();
@@ -98,7 +98,7 @@ impl Desktop {
             && self.model.connected()
         {
             self.cancel_watch();
-            let draft = NewThread::new(None);
+            let draft = self.model.draft_here();
             self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
         }
         self.model.composer.drag_over = false;
@@ -430,7 +430,7 @@ impl Desktop {
         if self.model.selection.selected().is_none() && self.model.selection.new_thread().is_none()
         {
             self.cancel_watch();
-            let draft = NewThread::new(None);
+            let draft = self.model.draft_here();
             self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
         }
         let mut submitted = self.take_open_draft();
@@ -444,13 +444,20 @@ impl Desktop {
                 .map(|runner| runner.id.clone());
             let mut params = thread.launch.launch(Some(prompt));
             params.placement.harness = harness;
+            // A saved draft does not keep the flag, so a path no project has
+            // yet is what needs registering.
+            let register = params
+                .placement
+                .project
+                .as_deref()
+                .is_some_and(|path| self.model.cache.project(path).is_none());
             let identity = submission::fingerprint(&environment, &params);
             let target = SubmissionTarget::Launch(Box::new(thread.clone()));
             (
                 target,
                 Submission::Launch {
                     launch: Box::new(params),
-                    register: false,
+                    register,
                 },
                 identity,
             )

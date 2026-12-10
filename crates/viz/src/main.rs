@@ -168,7 +168,9 @@ impl Setup {
             Command::Desktop { args } => {
                 Self::logging("viz_desktop=warn,viz_client=warn");
                 autostart::ensure(self.config.as_deref(), &self.endpoint()?)?;
-                viz_desktop::run(self.config.as_deref(), args);
+                let launch_dir = std::env::current_dir()
+                    .map_err(|source| Error::Read("the current directory", source))?;
+                viz_desktop::run(self.config.as_deref(), launch_dir, args);
                 Ok(Exit::Success)
             }
             Command::Config { json } => self.print_config(json),

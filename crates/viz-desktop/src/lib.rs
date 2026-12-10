@@ -52,7 +52,10 @@ mod theme;
 mod timeline;
 mod ui;
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
@@ -315,13 +318,14 @@ fn poll_palette(desktop: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
 
 /// Opens the desktop app and runs it until its window closes.
 ///
-/// `config` overrides the config file location. `args` are Rune's tooling
+/// `config` overrides the config file location. `launch_dir` places threads
+/// started without a project. `args` are Rune's tooling
 /// flags, such as `--snap out.png --scene <name>` for a headless render.
 #[expect(
     clippy::too_many_lines,
     reason = "application startup wires the session, model, and Rune runtime in one sequence"
 )]
-pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
+pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
     let tooling = rune::tooling::Args::parse_from(rune_args.clone());
     let headless = tooling.headless();
     let preview = headless && tooling.scene.is_some();
@@ -404,6 +408,7 @@ pub fn run(config: Option<&Path>, rune_args: Vec<String>) {
     let app = app
         .init(move || {
             let mut desktop = Desktop::new(session, Some(ui));
+            desktop.model.launch_dir = launch_dir;
             if !preview {
                 desktop.restore_prefs();
             }
