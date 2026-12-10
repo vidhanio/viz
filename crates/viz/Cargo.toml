@@ -33,6 +33,7 @@ viz-tui = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
+rustix = { workspace = true, features = ["pty", "termios"] }
 sqlx.workspace = true
 jiff.workspace = true
 serde_json.workspace = true

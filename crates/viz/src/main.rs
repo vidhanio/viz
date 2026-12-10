@@ -245,9 +245,21 @@ impl Setup {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(Error::NotATerminal);
         }
-        // The TUI owns the screen; diagnostics would corrupt it unless
-        // redirected.
-        if !io::stderr().is_terminal() {
+        // The TUI owns the screen, so diagnostics go to a file while stderr
+        // is the terminal.
+        if io::stderr().is_terminal() {
+            let dir = viz_config::Paths::from_env()?.state_dir;
+            let path = dir.join("tui.log");
+            let log = std::fs::create_dir_all(&dir)
+                .and_then(|()| {
+                    std::fs::File::options()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                })
+                .map_err(|source| Error::Write { path, source })?;
+            Self::logging_to("viz_client=warn", log);
+        } else {
             Self::logging("viz_client=warn");
         }
         let prompt = args.prompt.join(" ");
@@ -330,6 +342,17 @@ impl Setup {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(io::stderr)
+            .init();
+    }
+
+    #[cfg(feature = "tui")]
+    fn logging_to(default: &str, log: std::fs::File) {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| default.into());
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Arc::new(log))
             .init();
     }
 }

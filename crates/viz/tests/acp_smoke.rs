@@ -6676,3 +6676,130 @@ async fn a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice() ->
     .context("a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice timed out")??;
     stop(&mut restarted).await
 }
+
+/// A pseudo-terminal for driving the TUI as a person would.
+struct Pty {
+    master: fs::File,
+    slave: PathBuf,
+}
+
+impl Pty {
+    fn open(columns: u16, rows: u16) -> Result<Self> {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        use rustix::{pty, termios};
+
+        let master = pty::openpt(pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY)?;
+        pty::grantpt(&master)?;
+        pty::unlockpt(&master)?;
+        let slave = PathBuf::from(std::ffi::OsString::from_vec(
+            pty::ptsname(&master, Vec::new())?.into_bytes(),
+        ));
+        termios::tcsetwinsize(
+            &master,
+            termios::Winsize {
+                ws_row: rows,
+                ws_col: columns,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )?;
+        Ok(Self {
+            master: fs::File::from(master),
+            slave,
+        })
+    }
+
+    fn terminal(&self) -> Result<Stdio> {
+        Ok(fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.slave)?
+            .into())
+    }
+
+    /// Everything the program writes, read on a thread until it closes the
+    /// terminal.
+    fn screen(&self) -> Result<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>> {
+        use std::io::Read as _;
+
+        let mut master = self.master.try_clone()?;
+        let (send, screen) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(read @ 1..) = master.read(&mut buf) {
+                if send.send(buf[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(screen)
+    }
+
+    fn type_keys(&self, keys: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+
+        (&self.master).write_all(keys)?;
+        Ok(())
+    }
+}
+
+/// Reads `screen` into `seen` until it shows `wanted`.
+async fn until_shown(
+    screen: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    seen: &mut Vec<u8>,
+    wanted: &str,
+) -> Result<()> {
+    time::timeout(Duration::from_secs(15), async {
+        while !String::from_utf8_lossy(seen).contains(wanted) {
+            let chunk = screen.recv().await.context("the terminal closed")?;
+            seen.extend(chunk);
+        }
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("the TUI never showed {wanted:?}"))?
+}
+
+/// While the TUI owns the terminal, its diagnostics go to a log file: the
+/// screen shows only the TUI, and the log holds what it reported.
+#[tokio::test]
+async fn tui_diagnostics_go_to_a_log_while_it_owns_the_terminal() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    connect(&mut server, &daemon.endpoint()).await?;
+    let state = daemon.root.path().join("tui-state");
+    let pty = Pty::open(100, 30)?;
+    let mut screen = pty.screen()?;
+    let mut tui = Command::new(env!("CARGO_BIN_EXE_viz"))
+        .current_dir(daemon.root.path())
+        .env_clear()
+        .env("VIZ_SOCKET", &daemon.socket)
+        .env("HOME", daemon.root.path())
+        .env("XDG_CONFIG_HOME", daemon.root.path())
+        .env("XDG_STATE_HOME", &state)
+        .env("TERM", "xterm-256color")
+        .env("RUST_LOG", "viz_rpc=debug")
+        .stdin(pty.terminal()?)
+        .stdout(pty.terminal()?)
+        .stderr(pty.terminal()?)
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting the TUI")?;
+    let mut seen = Vec::new();
+    until_shown(&mut screen, &mut seen, "Ask anything").await?;
+    pty.type_keys(b"\x04")?;
+    let status = time::timeout(Duration::from_secs(10), tui.wait()).await??;
+    ensure!(status.success(), "the TUI exited with {status}");
+    let shown = String::from_utf8_lossy(&seen);
+    ensure!(
+        !shown.contains("connected to viz server"),
+        "a diagnostic reached the screen: {shown}"
+    );
+    let log = fs::read_to_string(state.join("viz/tui.log"))?;
+    ensure!(
+        log.contains("connected to viz server"),
+        "the log lacks the connection diagnostic: {log}"
+    );
+    stop(&mut server).await
+}
