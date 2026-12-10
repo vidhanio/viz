@@ -1,7 +1,7 @@
 //! `viz thread`: any thread of the selected environment, with what the
 //! desktop and terminal clients can do to it.
 
-use std::io;
+use std::{future::ready, io};
 
 use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
@@ -9,8 +9,8 @@ use viz_client::{
     HydrateThreadState as _, Submission,
     protocol::{
         AnswerRequest, Body, CancelWork, ConfigureThread, DeleteDraft, DeleteThread, Draft,
-        DraftId, DraftTarget, DraftWritten, Entry, EntryAnchor, EntryData, ForkThread,
-        HarnessRequestId, ListEntries, ListThreads, MoveThread, OptionChange, OptionKind,
+        DraftId, DraftTarget, DraftWritten, Empty, Entry, EntryAnchor, EntryData, ForkThread,
+        HarnessRequestId, Launched, ListEntries, ListThreads, MoveThread, OptionChange, OptionKind,
         OptionValue, Patch, Prompt, ReadDraft, ReadThreadState, RetrySetup, RunId, SaveDraft,
         SearchThreads, SendInput, StopScope, StopThread, ThreadDeleted, ThreadId, ThreadState,
         TriageAction, TriageThread, UpdateThread, WorkItem, WorktreeTarget,
@@ -26,6 +26,7 @@ use crate::{
     context::{Assignment, Context, Exit, WireName as _, WriteText},
     error::{Error, Result},
     launch::{Accepted, KeyArgs, LaunchArgs},
+    operation::{Leaf, ThreadOperation},
     project::ProjectRef,
     question::{AnswerArgs, Question},
     wait::{Timeout, WaitArgs, Waited},
@@ -93,14 +94,6 @@ pub enum ThreadCommand {
     Archive { thread: ThreadId },
     /// Restore an archived thread.
     Unarchive { thread: ThreadId },
-    /// Delete a thread and its history.
-    Delete {
-        thread: ThreadId,
-        /// Also remove the clean worktree viz created for it, when no other
-        /// thread uses it. Its branch is kept.
-        #[arg(long)]
-        remove_worktree: bool,
-    },
     /// Move an idle thread to another checkout of its project's repository,
     /// where its conversation continues.
     Move(MoveArgs),
@@ -135,15 +128,6 @@ pub enum ThreadCommand {
         #[command(flatten)]
         answer: AnswerArgs,
     },
-    /// Retry opening a thread's ACP session after setup failed.
-    RetrySetup { thread: ThreadId },
-    /// Fork a thread into a new thread with a copy of its conversation history.
-    Fork {
-        thread: ThreadId,
-        /// Optional title for the forked thread.
-        #[arg(long)]
-        title: Option<String>,
-    },
     /// Cancel a harness-native subagent session on a thread.
     CancelSubagent {
         thread: ThreadId,
@@ -164,6 +148,8 @@ pub enum ThreadCommand {
         /// The tool call's ACP id.
         id: String,
     },
+    #[command(flatten)]
+    Operation(ThreadOperation),
 }
 
 #[derive(Debug, Args)]
@@ -329,10 +315,6 @@ impl ThreadCommand {
             Self::Unarchive { thread } => {
                 Self::triage(context, thread, TriageAction::Unarchive, "restored").await
             }
-            Self::Delete {
-                thread,
-                remove_worktree,
-            } => Self::delete(context, thread, remove_worktree).await,
             Self::Move(destination) => destination.run(context).await,
             Self::Configure { thread, settings } => {
                 Self::configure(context, thread, settings).await
@@ -344,8 +326,6 @@ impl ThreadCommand {
                 request,
                 answer,
             } => Self::answer(context, thread, request, answer).await,
-            Self::RetrySetup { thread } => Self::retry_setup(context, thread).await,
-            Self::Fork { thread, title } => Self::fork(context, thread, title).await,
             Self::CancelSubagent { thread, session_id } => {
                 Self::cancel_work(context, thread, WorkItem::Subagent { session_id }).await
             }
@@ -355,20 +335,8 @@ impl ThreadCommand {
             Self::CancelTool { thread, id } => {
                 Self::cancel_work(context, thread, WorkItem::ToolCall { id }).await
             }
+            Self::Operation(operation) => operation.run(context).await,
         }
-    }
-
-    async fn retry_setup(context: &Context, thread: ThreadId) -> Result<Exit> {
-        context.client.request(&RetrySetup { thread }).await?;
-        context.print(&thread, |out| writeln!(out, "retrying setup of {thread}"))
-    }
-
-    async fn fork(context: &Context, thread: ThreadId, title: Option<String>) -> Result<Exit> {
-        let launched = context
-            .client
-            .request(&ForkThread { thread, title })
-            .await?;
-        context.print(&launched, |out| writeln!(out, "{}", launched.thread))
     }
 
     async fn cancel_work(context: &Context, thread: ThreadId, item: WorkItem) -> Result<Exit> {
@@ -503,36 +471,6 @@ impl ThreadCommand {
             result: triaged,
         };
         context.print(&triaged, |out| writeln!(out, "{done} {thread}"))
-    }
-
-    async fn delete(context: &Context, thread: ThreadId, remove_worktree: bool) -> Result<Exit> {
-        let deleted = context
-            .client
-            .request(&DeleteThread {
-                thread,
-                remove_worktree,
-            })
-            .await?;
-        let exit = match &deleted {
-            ThreadDeleted::Kept | ThreadDeleted::Removed { .. } => Exit::Success,
-            ThreadDeleted::RemovalFailed { .. } => Exit::Partial,
-        };
-        let deleted = Of {
-            thread,
-            result: deleted,
-        };
-        context.print(&deleted, |out| match &deleted.result {
-            ThreadDeleted::Kept => writeln!(out, "deleted {thread}"),
-            ThreadDeleted::Removed { path } => {
-                writeln!(out, "deleted {thread} and removed its worktree {path}")
-            }
-            ThreadDeleted::RemovalFailed { path, error } => writeln!(
-                out,
-                "deleted {thread}, but its worktree {path} remains: {error}\n\
-                 Remove it with `viz project remove-worktree {path}`"
-            ),
-        })?;
-        Ok(exit)
     }
 
     async fn configure(
@@ -906,5 +844,64 @@ impl Transcript {
             Body::Media(_) if self.verbose => writeln!(out, "\n[media]"),
             Body::Thought(_) | Body::Tool(_) | Body::Plan(_) | Body::Media(_) => Ok(()),
         }
+    }
+}
+
+impl Leaf for RetrySetup {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(*args))
+    }
+
+    fn present(Self { thread }: Self, _: Empty, context: &Context) -> Result<Exit> {
+        context.print(&thread, |out| writeln!(out, "retrying setup of {thread}"))
+    }
+}
+
+impl Leaf for ForkThread {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, response: Launched, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| writeln!(out, "{}", response.thread))
+    }
+}
+
+impl Leaf for DeleteThread {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(*args))
+    }
+
+    fn present(
+        Self { thread, .. }: Self,
+        response: ThreadDeleted,
+        context: &Context,
+    ) -> Result<Exit> {
+        let exit = match &response {
+            ThreadDeleted::Kept | ThreadDeleted::Removed { .. } => Exit::Success,
+            ThreadDeleted::RemovalFailed { .. } => Exit::Partial,
+        };
+        let deleted = Of {
+            thread,
+            result: response,
+        };
+        context.print(&deleted, |out| match &deleted.result {
+            ThreadDeleted::Kept => writeln!(out, "deleted {thread}"),
+            ThreadDeleted::Removed { path } => {
+                writeln!(out, "deleted {thread} and removed its worktree {path}")
+            }
+            ThreadDeleted::RemovalFailed { path, error } => writeln!(
+                out,
+                "deleted {thread}, but its worktree {path} remains: {error}\n\
+                 Remove it with `viz project remove-worktree {path}`"
+            ),
+        })?;
+        Ok(exit)
     }
 }

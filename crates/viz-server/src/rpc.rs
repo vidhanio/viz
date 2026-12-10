@@ -9,7 +9,7 @@ mod handlers;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use serde::de::DeserializeOwned;
-use viz_protocol::{Method, Payload, limits};
+use viz_protocol::{Method, Payload, flat_operations, limits};
 
 use crate::{
     error::{Error, RequestError},
@@ -176,7 +176,7 @@ macro_rules! routes {
     };
 }
 
-viz_protocol::operations!(routes);
+viz_protocol::operations!(flat_operations, routes);
 
 pub(crate) fn bounded(hard: usize, requested: u64) -> usize {
     usize::try_from(requested).unwrap_or(usize::MAX).min(hard)

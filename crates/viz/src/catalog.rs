@@ -1,79 +1,71 @@
 //! `viz harness` and `viz env`: what an environment can run, and where.
 
-use std::io;
+use std::{future::ready, io};
 
-use clap::Subcommand;
-use viz_client::protocol::{Harness, HarnessOptions, ListEnvironments, ListHarnesses};
+use viz_client::protocol::{
+    EnvironmentList, Harness, HarnessList, HarnessOptions, HarnessOptionsResult, ListEnvironments,
+    ListHarnesses,
+};
 
 use crate::{
     context::{Context, Exit, WireName as _, WriteText},
     error::Result,
+    operation::Leaf,
 };
 
-/// `viz harness`.
-#[derive(Debug, Subcommand)]
-pub enum HarnessCommand {
-    /// List the harnesses this environment runs, and their options.
-    List,
-    /// Show a harness's options for a model, such as its thinking levels.
-    Options { harness: String, model: String },
-}
+impl Leaf for ListHarnesses {
+    type Args = Self;
 
-/// `viz env`.
-#[derive(Debug, Clone, Copy, Subcommand)]
-pub enum EnvCommand {
-    /// List the configured server's environment and its peers.
-    List,
-}
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(*args))
+    }
 
-impl HarnessCommand {
-    pub async fn run(self, context: &Context) -> Result<Exit> {
-        match self {
-            Self::List => {
-                let harnesses = context.client.request(&ListHarnesses {}).await?.harnesses;
-                context.print(&harnesses, |out| {
-                    for harness in &harnesses {
-                        harness.write_text(out)?;
-                    }
-                    Ok(())
-                })
+    fn present(_: Self, response: HarnessList, context: &Context) -> Result<Exit> {
+        let harnesses = response.harnesses;
+        context.print(&harnesses, |out| {
+            for harness in &harnesses {
+                harness.write_text(out)?;
             }
-            Self::Options { harness, model } => {
-                let harness = context
-                    .client
-                    .request(&HarnessOptions { harness, model })
-                    .await?
-                    .harness;
-                context.print(&harness, |out| harness.write_text(out))
-            }
-        }
+            Ok(())
+        })
     }
 }
 
-impl EnvCommand {
-    /// Lists environments. A selected peer still gets the configured
-    /// server's list: only the gateway knows the whole network.
-    pub async fn run(self, context: &Context) -> Result<Exit> {
-        match self {
-            Self::List => {
-                let environments = context
-                    .client
-                    .request(&ListEnvironments {})
-                    .await?
-                    .environments;
-                context.print(&environments, |out| {
-                    for environment in &environments {
-                        writeln!(
-                            out,
-                            "{:<16} {}",
-                            environment.id,
-                            environment.status.wire_name()
-                        )?;
-                    }
-                    Ok(())
-                })
+impl Leaf for HarnessOptions {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, response: HarnessOptionsResult, context: &Context) -> Result<Exit> {
+        let harness = response.harness;
+        context.print(&harness, |out| harness.write_text(out))
+    }
+}
+
+/// Lists environments. A selected peer still gets the configured server's
+/// list: only the gateway knows the whole network.
+impl Leaf for ListEnvironments {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(*args))
+    }
+
+    fn present(_: Self, response: EnvironmentList, context: &Context) -> Result<Exit> {
+        let environments = response.environments;
+        context.print(&environments, |out| {
+            for environment in &environments {
+                writeln!(
+                    out,
+                    "{:<16} {}",
+                    environment.id,
+                    environment.status.wire_name()
+                )?;
             }
-        }
+            Ok(())
+        })
     }
 }
 

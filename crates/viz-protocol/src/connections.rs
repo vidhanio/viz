@@ -81,7 +81,9 @@ pub enum Notification<Thread = ThreadChange, Workspace = WorkspaceChange> {
     HarnessesChanged(Empty),
 }
 
+/// List the configured server's environment and its peers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[expect(
     clippy::empty_structs_with_brackets,
     reason = "empty params read as an empty JSON object"

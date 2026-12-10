@@ -8,6 +8,7 @@ mod complete;
 mod context;
 mod error;
 mod launch;
+mod operation;
 mod project;
 mod question;
 mod send;
@@ -101,14 +102,14 @@ enum Command {
     /// List harnesses and their options.
     Harness {
         #[command(subcommand)]
-        command: catalog::HarnessCommand,
+        command: operation::HarnessOperation,
         #[command(flatten)]
         options: ClientOptions,
     },
     /// List this environment and its peers.
     Env {
         #[command(subcommand)]
-        command: catalog::EnvCommand,
+        command: operation::EnvOperation,
         #[command(flatten)]
         options: ClientOptions,
     },

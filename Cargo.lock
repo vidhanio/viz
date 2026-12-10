@@ -6284,6 +6284,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "jiff 1.1.0",
+ "proptest",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -6296,6 +6297,7 @@ dependencies = [
  "viz-client",
  "viz-config",
  "viz-desktop",
+ "viz-protocol",
  "viz-server",
  "viz-transcript",
  "viz-tui",
@@ -6415,6 +6417,7 @@ name = "viz-protocol"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "clap",
  "percent-encoding",
  "postcard",
  "proptest",

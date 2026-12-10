@@ -104,13 +104,15 @@ pub struct LaunchThread {
     pub additional_directories: Vec<String>,
 }
 
-/// `thread.fork` params: clone an existing thread and fork its ACP session
-/// when supported.
+/// Fork a thread into a new thread with a copy of its conversation history,
+/// forking its ACP session when the harness supports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ForkThread {
     /// The thread to fork.
     pub thread: ThreadId,
-    /// Optional explicit title for the forked thread.
+    /// A title for the forked thread.
+    #[cfg_attr(feature = "cli", arg(long))]
     pub title: Option<String>,
 }
 

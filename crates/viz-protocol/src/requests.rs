@@ -103,8 +103,9 @@ pub struct Stopped {
     pub state: Option<RunState>,
 }
 
-/// Retry opening a thread's ACP session after a setup failure.
+/// Retry opening a thread's ACP session after its setup failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct RetrySetup {
     /// The thread whose setup failed.
     pub thread: ThreadId,
@@ -125,13 +126,15 @@ pub enum StopScope {
     All,
 }
 
-/// Delete a thread.
+/// Delete a thread and its history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct DeleteThread {
     /// The thread to delete.
     pub thread: ThreadId,
     /// Also remove the worktree viz created for the thread, when it is clean
     /// and no other thread uses it. Its branch is kept.
+    #[cfg_attr(feature = "cli", arg(long))]
     pub remove_worktree: bool,
 }
 
@@ -291,8 +294,9 @@ pub struct RemoveProject {
     pub project: String,
 }
 
-/// List configured ACP runners.
+/// List the harnesses this environment runs, and their options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[expect(
     clippy::empty_structs_with_brackets,
     reason = "empty params read as an empty JSON object"
@@ -306,12 +310,13 @@ pub struct HarnessList {
     pub harnesses: Vec<Harness>,
 }
 
-/// Fetch the runner's options for a model before creating a thread.
+/// Show a harness's options for a model, such as its thinking levels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct HarnessOptions {
-    /// Configured runner name.
+    /// The configured harness.
     pub harness: String,
-    /// Model option value.
+    /// The model's option value.
     pub model: String,
 }
 
