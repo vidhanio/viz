@@ -21,7 +21,8 @@ CREATE TABLE threads (
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     unread INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
     updated_at INTEGER NOT NULL,
-    -- Display labels of the chosen model and thinking level.
+    -- Display labels of the chosen model and thinking level, counting
+    -- configuration batches still waiting to apply (`shown_options`).
     model TEXT,
     thinking TEXT,
     settled_at INTEGER,
@@ -206,11 +207,14 @@ CREATE TABLE thread_desired_options (
 ) STRICT, WITHOUT ROWID;
 
 -- Accepted configuration batches, pending until the thread's task reports
--- their outcome, in acceptance order.
+-- their outcome, in acceptance order. A batch takes its place among the
+-- thread's inputs: it waits for `after_run`, the newest run queued or running
+-- when it was accepted, and every run queued after it waits for it.
 CREATE TABLE thread_configurations (
     seq INTEGER PRIMARY KEY,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE
+    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    after_run BLOB CHECK (length(after_run) = 16)
 ) STRICT;
 
 CREATE INDEX thread_configurations_thread ON thread_configurations(thread, seq);
@@ -269,7 +273,8 @@ CREATE TABLE runs (
     -- as. A v1 harness never confirms a prompt, so its runs have none.
     accepted_session TEXT,
     accepted_message TEXT,
-    -- The segment it ran in and the model it ran with, bound when it starts.
+    -- The segment it ran in and the model it ran with (`held_model`, not
+    -- `threads.model`), bound when it starts.
     -- A run a fork copied keeps neither.
     segment BLOB,
     model TEXT,
@@ -295,9 +300,8 @@ CREATE TABLE runs (
     UNIQUE (id, thread)
 ) STRICT;
 
--- A thread runs one attempt at a time and holds at most one pending user input.
+-- A thread runs one attempt at a time.
 CREATE UNIQUE INDEX runs_one_running_per_thread ON runs(thread) WHERE status = 'running';
-CREATE UNIQUE INDEX runs_one_pending_user_input ON runs(thread) WHERE status = 'queued' AND kind = 'prompt';
 CREATE INDEX runs_thread ON runs(thread, id DESC);
 CREATE INDEX runs_queue ON runs(thread, id) WHERE status = 'queued';
 CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;

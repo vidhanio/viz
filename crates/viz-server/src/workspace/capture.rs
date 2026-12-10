@@ -151,7 +151,7 @@ const TABLES: &[(&str, Disposition)] = &[
     ("thread_desired_options", Unobserved),
     (
         "thread_configurations",
-        Projected(&[("thread", Names::State)]),
+        Projected(&[("thread", Names::State), ("thread", Names::Work)]),
     ),
     (
         "thread_configuration_changes",

@@ -689,6 +689,7 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
             option: "model".to_owned(),
             value: OptionValue::Select("deep".to_owned()),
         }],
+        after: None,
     };
     let thread_a = sim
         .seed_thread(

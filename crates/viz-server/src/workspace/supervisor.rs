@@ -36,10 +36,8 @@ use crate::{
 pub(super) enum ThreadMsg {
     /// Durable work for the thread may be ready: reread it.
     Wake,
-    Configure {
-        id: Uuid,
-        reply: Option<oneshot::Sender<Result<(), Error>>>,
-    },
+    /// Batch `id` was accepted with no input to wait for: apply it now.
+    Configure(Requested),
     Rebind {
         before: Box<threads::Binding>,
         after: threads::Checkout,
@@ -52,6 +50,13 @@ pub(super) enum ThreadMsg {
     },
     Housekeep(Box<threads::Binding>, Housekeeping),
     Close(oneshot::Sender<()>),
+}
+
+/// A configuration batch whose acceptance asked for it to apply now.
+pub(super) struct Requested {
+    pub(super) id: Uuid,
+    /// The caller awaiting its outcome; none for a batch a restart found.
+    pub(super) reply: Option<oneshot::Sender<Result<(), Error>>>,
 }
 
 type Inbox = mpsc::UnboundedReceiver<ThreadMsg>;
@@ -247,7 +252,7 @@ impl ThreadInbox {
                 // The claim may have won the race with an idle
                 // configuration. Its intent is already durable.
                 if in_turn
-                    && let ThreadMsg::Configure { reply, .. } = &mut message
+                    && let ThreadMsg::Configure(Requested { reply, .. }) = &mut message
                     && let Some(reply) = reply.take()
                 {
                     drop(reply.send(Ok(())));
@@ -436,22 +441,21 @@ impl Workspace {
         let (reply, result) = oneshot::channel();
         self.db
             .write(async move |tx| {
-                sessions::stage_configuration(
-                    tx,
-                    thread,
-                    Configuration { id, changes },
-                    &ws.catalog,
-                )
-                .await?;
-                let active = runs::active_run_from(tx, thread).await?.is_some();
+                // Earlier input runs first: a batch accepted behind it is
+                // acknowledged now and applied once that input ends.
+                let after = runs::newest_pending(tx, thread).await?;
+                sessions::stage_configuration(tx, thread, Configuration { id, changes, after })
+                    .await?;
                 tx.after(move || {
-                    let reply = if active {
+                    if after.is_some() {
                         drop(reply.send(Ok(())));
-                        None
                     } else {
-                        Some(reply)
-                    };
-                    ws.post(thread, ThreadMsg::Configure { id, reply });
+                        let requested = Requested {
+                            id,
+                            reply: Some(reply),
+                        };
+                        ws.post(thread, ThreadMsg::Configure(requested));
+                    }
                 });
                 Ok(())
             })
@@ -582,12 +586,12 @@ impl Workspace {
         message: ThreadMsg,
     ) -> bool {
         match message {
-            ThreadMsg::Configure { id, reply } => {
-                let result = self.apply_configuration(thread, mailbox, slot, id).await;
-                if let Some(reply) = reply {
-                    drop(reply.send(result));
-                } else if let Err(error) = result {
-                    tracing::warn!(%thread, error = %viz_rpc::Report(&error), "applying a deferred configuration");
+            ThreadMsg::Configure(requested) => {
+                let applied = self
+                    .apply_configurations(thread, mailbox, slot, Some(requested))
+                    .await;
+                if let Err(error) = applied {
+                    tracing::error!(%thread, error = %viz_rpc::Report(&error), "reading thread configuration");
                 }
             }
             ThreadMsg::Rebind {
@@ -657,6 +661,43 @@ impl Workspace {
         result
     }
 
+    /// Applies `thread`'s configuration batches in acceptance order, each
+    /// once it is ready: it waited for input that has since ended, or it is
+    /// `requested`. This is the only place batches apply. Returns whether it
+    /// applied any.
+    async fn apply_configurations(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        mailbox: &mut ThreadInbox,
+        slot: &mut SessionSlot,
+        mut requested: Option<Requested>,
+    ) -> Result<bool, Error> {
+        let mut applied = false;
+        while !mailbox.lifetime.is_cancelled() {
+            let requested_id = requested.as_ref().map(|requested| requested.id);
+            let Some(id) = self
+                .db
+                .read(async move |db| sessions::ready_configuration(db, thread, requested_id).await)
+                .await?
+            else {
+                break;
+            };
+            let result = self.apply_configuration(thread, mailbox, slot, id).await;
+            applied = true;
+            match requested.take_if(|requested| requested.id == id) {
+                Some(Requested {
+                    reply: Some(reply), ..
+                }) => drop(reply.send(result)),
+                Some(Requested { reply: None, .. }) | None => {
+                    if let Err(error) = result {
+                        tracing::warn!(%thread, error = %viz_rpc::Report(&error), "applying a configuration");
+                    }
+                }
+            }
+        }
+        Ok(applied)
+    }
+
     async fn step(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -675,6 +716,12 @@ impl Workspace {
         }
         if mailbox.lifetime.is_cancelled() {
             return Ok(false);
+        }
+        if self
+            .apply_configurations(thread, mailbox, slot, None)
+            .await?
+        {
+            return Ok(true);
         }
         let (claim, head) = self
             .db

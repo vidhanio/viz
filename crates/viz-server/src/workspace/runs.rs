@@ -1,8 +1,11 @@
 //! Durable runs: steering input, the single running slot, and how runs end.
 //!
-//! A thread runs one attempt at a time and holds at most one pending user input
-//! (`runs_one_pending_user_input`). User input runs before server-originated
-//! runs (resumes). Threads run independently of each other.
+//! A thread runs one attempt at a time. Its inputs queue in order with its
+//! configuration batches: a batch waits for the runs queued before it, and
+//! runs queued after it wait for the batch. Within that order user input runs
+//! before server-originated runs (resumes), and new user input joins the
+//! newest pending prompt unless a batch stands between them. Threads run
+//! independently of each other.
 
 use sqlx::SqliteConnection;
 use viz_protocol::{
@@ -254,8 +257,12 @@ pub(super) async fn enqueue_user_input(
 ) -> Result<RunId, Error> {
     let thread_key = thread.stored();
     let pending = sqlx::query!(
-        "SELECT id, prompt_text FROM runs
-         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'",
+        "SELECT id, prompt_text FROM runs r
+         WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
+           AND id = (SELECT max(id) FROM runs WHERE thread = ?1 AND status = 'queued'
+                     AND kind = 'prompt')
+           AND NOT EXISTS (SELECT 1 FROM thread_configurations c
+                           WHERE c.thread = r.thread AND c.after_run >= r.id)",
         thread_key,
     )
     .fetch_optional(&mut *db)
@@ -541,8 +548,11 @@ pub(super) async fn next(
     let thread_key = thread.stored();
     let head = sqlx::query!(
         "SELECT id, kind, prompt_text, prompt_entry, retries
-         FROM runs
+         FROM runs r
          WHERE thread = ?1 AND status = 'queued'
+           AND NOT EXISTS (SELECT 1 FROM thread_configurations c
+                           WHERE c.thread = r.thread
+                             AND (c.after_run IS NULL OR c.after_run < r.id))
          ORDER BY kind <> 'prompt', id LIMIT 1",
         thread_key,
     )
@@ -665,17 +675,40 @@ pub(super) async fn begin_unprompted(
     Ok((run, entry))
 }
 
-/// Binds a starting run to the thread's current segment and model.
+/// The newest run of `thread` queued or running: what a configuration
+/// accepted now waits for.
+pub(super) async fn newest_pending(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+) -> Result<Option<RunId>, Error> {
+    let thread_key = thread.stored();
+    sqlx::query_scalar!(
+        "SELECT max(id) AS \"id: Vec<u8>\" FROM runs
+         WHERE thread = ?1 AND status IN ('queued', 'running')",
+        thread_key
+    )
+    .fetch_one(db)
+    .await?
+    .as_deref()
+    .map(RunId::from_stored)
+    .transpose()
+}
+
+/// Binds a starting run to the thread's current segment and the model its
+/// session holds.
 async fn bind(db: &mut SqliteConnection, thread: ThreadId, run: RunId) -> Result<(), Error> {
+    let session = StoredThread::require(db, thread).await?.saved_session();
+    let model = session.held_model();
     let run_key = run.stored();
     let thread_key = thread.stored();
     sqlx::query!(
         "UPDATE runs SET
             segment = (SELECT id FROM segments WHERE thread = ?2 AND closed_at IS NULL),
-            model = (SELECT model FROM threads WHERE id = ?2)
+            model = ?3
          WHERE id = ?1",
         run_key,
-        thread_key
+        thread_key,
+        model
     )
     .execute(db)
     .await?;
@@ -1079,25 +1112,25 @@ pub(super) async fn cancel(
     let active = active_run_from(db, thread).await?;
     match scope {
         StopScope::Turn | StopScope::All => {
-            let returned_prompt = cancel_queued(db, thread, None).await?;
+            let returned_prompts = cancel_queued(db, thread, None).await?;
             if let Some(active) = active {
                 request_stop(db, active).await?;
             }
             Ok(Cancellation {
                 active,
-                returned_prompt,
+                returned_prompts,
             })
         }
         StopScope::Run { run } if active == Some(run) => {
             request_stop(db, run).await?;
             Ok(Cancellation {
                 active: Some(run),
-                returned_prompt: None,
+                returned_prompts: Vec::new(),
             })
         }
         StopScope::Run { run } => Ok(Cancellation {
             active: None,
-            returned_prompt: cancel_queued(db, thread, Some(run)).await?,
+            returned_prompts: cancel_queued(db, thread, Some(run)).await?,
         }),
     }
 }
@@ -1108,25 +1141,24 @@ async fn cancel_queued(
     db: &mut SqliteConnection,
     thread: ThreadId,
     only: Option<RunId>,
-) -> Result<Option<Prompt>, Error> {
+) -> Result<Vec<Prompt>, Error> {
     let thread_key = thread.stored();
     let run_key = only.map(StoredId::stored);
     let pending = sqlx::query!(
         "SELECT id, prompt_text FROM runs
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
-           AND (?2 IS NULL OR id = ?2)",
+           AND (?2 IS NULL OR id = ?2)
+         ORDER BY id",
         thread_key,
         run_key,
     )
-    .fetch_optional(&mut *db)
+    .fetch_all(&mut *db)
     .await?;
-    let returned = match pending {
-        Some(row) => {
-            let run = RunId::from_stored(&row.id)?;
-            Some(prompts::run_prompt(db, run, row.prompt_text).await?)
-        }
-        None => None,
-    };
+    let mut returned = Vec::with_capacity(pending.len());
+    for row in pending {
+        let run = RunId::from_stored(&row.id)?;
+        returned.push(prompts::run_prompt(db, run, row.prompt_text).await?);
+    }
     sqlx::query!(
         "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
          WHERE thread = ?1 AND status = 'queued' AND (?2 IS NULL OR id = ?2)",
@@ -1192,9 +1224,9 @@ pub(super) const fn claim(active: Option<RunId>, next: Option<RunId>) -> Claim {
 pub(super) struct Cancellation {
     /// The running run, if one was marked for stop.
     pub(super) active: Option<RunId>,
-    /// The pending user input cancelled by the stop, to move into the thread
-    /// draft.
-    pub(super) returned_prompt: Option<Prompt>,
+    /// The pending user input cancelled by the stop, in order, to move into
+    /// the thread draft.
+    pub(super) returned_prompts: Vec<Prompt>,
 }
 
 #[derive(Debug, thiserror::Error)]

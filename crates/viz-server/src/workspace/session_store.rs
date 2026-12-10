@@ -7,7 +7,7 @@ use sqlx::SqliteConnection;
 use uuid::Uuid;
 use viz_protocol::{
     CommandSource, ConfigOption, ContextUsage, DependentChoice, DependentOption, OptionChange,
-    OptionChoice, OptionKind, SetupFailure, SetupFailureReason, SlashCommand, StopReason,
+    OptionChoice, OptionKind, RunId, SetupFailure, SetupFailureReason, SlashCommand, StopReason,
     SubagentInfo, SubagentState, ThreadId, WorkItem,
 };
 
@@ -225,13 +225,16 @@ pub(super) async fn save_additional_directories(
     Ok(())
 }
 
-/// Every accepted configuration batch still pending, in acceptance order.
+/// Every pending batch accepted with no earlier input to wait for, in
+/// acceptance order: each waits for the `Configure` message that applies it.
 pub(super) async fn pending_configurations(
     db: &mut SqliteConnection,
 ) -> Result<Vec<(ThreadId, Uuid)>, Error> {
-    let rows = sqlx::query!("SELECT thread, id FROM thread_configurations ORDER BY seq")
-        .fetch_all(db)
-        .await?;
+    let rows = sqlx::query!(
+        "SELECT thread, id FROM thread_configurations WHERE after_run IS NULL ORDER BY seq"
+    )
+    .fetch_all(db)
+    .await?;
     rows.into_iter()
         .map(|row| Ok((ThreadId::from_stored(&row.thread)?, uuid(&row.id)?)))
         .collect()
@@ -748,14 +751,15 @@ async fn configurations(
     thread: ThreadId,
 ) -> Result<Vec<Configuration>, Error> {
     let thread_key = thread.stored();
-    let ids = sqlx::query_scalar!(
-        "SELECT id FROM thread_configurations WHERE thread = ?1 ORDER BY seq",
+    let rows = sqlx::query!(
+        "SELECT id, after_run FROM thread_configurations WHERE thread = ?1 ORDER BY seq",
         thread_key,
     )
     .fetch_all(&mut *db)
     .await?;
-    let mut batches = Vec::with_capacity(ids.len());
-    for id in ids {
+    let mut batches = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row.id;
         let changes = sqlx::query!(
             "SELECT option, value_select, value_boolean FROM thread_configuration_changes
              WHERE configuration = ?1 ORDER BY position",
@@ -774,6 +778,11 @@ async fn configurations(
         batches.push(Configuration {
             id: uuid(&id)?,
             changes,
+            after: row
+                .after_run
+                .as_deref()
+                .map(RunId::from_stored)
+                .transpose()?,
         });
     }
     Ok(batches)
@@ -793,10 +802,12 @@ async fn save_configurations(
     .await?;
     for batch in batches {
         let id = batch.id.as_bytes().as_slice();
+        let after = batch.after.map(StoredId::stored);
         sqlx::query!(
-            "INSERT INTO thread_configurations (id, thread) VALUES (?1, ?2)",
+            "INSERT INTO thread_configurations (id, thread, after_run) VALUES (?1, ?2, ?3)",
             id,
             thread_key,
+            after,
         )
         .execute(&mut *db)
         .await?;

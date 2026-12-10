@@ -11,7 +11,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
-    ConfigOption, OptionChange, OptionRole, OptionValue, SetupFailure, SetupFailureReason, ThreadId,
+    ConfigOption, DependentOption, OptionChange, OptionRole, OptionValue, SetupFailure,
+    SetupFailureReason, ThreadId,
 };
 
 use super::{
@@ -21,7 +22,7 @@ use super::{
     threads::{self, Binding, Configuration, Handoff, SavedSession, StoredThread},
 };
 use crate::{
-    acp::{Catalog, Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
+    acp::{Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
     error::Error,
     workspace::{
         StoredId,
@@ -312,7 +313,7 @@ impl Workspace {
                     }
                     save_snapshot(tx, &record, saved, snapshot, catalog).await
                 } else {
-                    save_configuration_queue(tx, &record, &saved, catalog).await
+                    save_configuration_queue(tx, &record, &saved).await
                 }
             })
             .await?;
@@ -432,19 +433,17 @@ pub(super) async fn stage_configuration(
     db: &mut SqliteConnection,
     thread: ThreadId,
     batch: Configuration,
-    catalogs: &Catalogs,
 ) -> Result<(), Error> {
     let record = StoredThread::require(db, thread).await?;
     let mut session = record.saved_session();
-    let catalog = catalogs.catalog(&record.harness);
     let mut options = session.options.clone();
     for pending in &session.configurations {
         for change in &pending.changes {
-            project_option(&mut options, catalog.as_ref(), change);
+            project_option(&mut options, change);
         }
     }
     for change in &batch.changes {
-        if !project_option(&mut options, catalog.as_ref(), change) {
+        if !project_option(&mut options, change) {
             return Err(Error::invalid(format!(
                 "invalid value for option {}",
                 change.option
@@ -455,11 +454,9 @@ pub(super) async fn stage_configuration(
     write_configuration_queue(db, &record, &session, Labels::from_options(&options)).await
 }
 
-fn project_option(
-    options: &mut Vec<ConfigOption>,
-    catalog: Option<&Catalog>,
-    change: &OptionChange,
-) -> bool {
+/// Applies `change` to `options`. A new model brings the thinking levels its
+/// choice carries in the stored options, so the projection reads only rows.
+fn project_option(options: &mut Vec<ConfigOption>, change: &OptionChange) -> bool {
     let Some(option) = options.iter_mut().find(|option| option.id == change.option) else {
         return false;
     };
@@ -469,41 +466,46 @@ fn project_option(
     let model_changed = option.role() == OptionRole::Model && option.value != change.value;
     option.value = change.value.clone();
     if model_changed && let OptionValue::Select(model) = &change.value {
+        let thinking = option
+            .choices
+            .iter()
+            .find(|choice| choice.value == *model)
+            .and_then(|choice| choice.thinking.as_ref())
+            .map(DependentOption::option);
         options.retain(|option| option.role() != OptionRole::Thinking);
-        options.extend(catalog.and_then(|catalog| catalog.thinking_for(model)));
+        options.extend(thinking);
     }
     true
 }
 
-/// The controls shown to the client while the owner is applying accepted
-/// choices. The saved harness snapshot remains the starting point.
-pub(super) fn projected_options(
-    harness: &str,
-    session: &SavedSession,
-    catalogs: &Catalogs,
-) -> Option<Vec<ConfigOption>> {
-    if session.configurations.is_empty() {
-        return None;
-    }
-    let catalog = catalogs.catalog(harness);
-    let mut options = session.options.clone();
-    for batch in &session.configurations {
-        for change in &batch.changes {
-            project_option(&mut options, catalog.as_ref(), change);
+impl SavedSession {
+    /// The options clients see: those the session holds with every batch
+    /// still waiting applied. `threads.model` and `threads.thinking` label
+    /// these.
+    pub(super) fn shown_options(&self) -> Vec<ConfigOption> {
+        let mut options = self.options.clone();
+        for batch in &self.configurations {
+            for change in &batch.changes {
+                project_option(&mut options, change);
+            }
         }
+        options
     }
-    Some(options)
+
+    /// The label of the model the session holds now, before any batch still
+    /// waiting: what a run starting now runs with.
+    pub(super) fn held_model(&self) -> Option<&str> {
+        Labels::from_options(&self.options).model
+    }
 }
 
 async fn save_configuration_queue(
     db: &mut SqliteConnection,
     record: &StoredThread,
     session: &SavedSession,
-    catalogs: &Catalogs,
 ) -> Result<(), Error> {
-    let projected = projected_options(&record.harness, session, catalogs);
-    let labels = Labels::from_options(projected.as_deref().unwrap_or(&session.options));
-    write_configuration_queue(db, record, session, labels).await
+    let shown = session.shown_options();
+    write_configuration_queue(db, record, session, Labels::from_options(&shown)).await
 }
 
 async fn write_configuration_queue(
@@ -524,6 +526,34 @@ async fn write_configuration_queue(
     .execute(&mut *db)
     .await?;
     threads::save_session(db, record.id, session).await
+}
+
+/// `thread`'s oldest pending batch, when it may apply: it waited for input
+/// that has since ended, or it is `requested`, a batch accepted with nothing
+/// to wait for. A later batch never applies before an earlier one.
+pub(super) async fn ready_configuration(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    requested: Option<Uuid>,
+) -> Result<Option<Uuid>, Error> {
+    let thread_key = thread.stored();
+    let requested_key = requested.map(|id| id.as_bytes().to_vec());
+    sqlx::query_scalar!(
+        "SELECT id FROM thread_configurations c
+         WHERE thread = ?1
+           AND seq = (SELECT min(seq) FROM thread_configurations WHERE thread = ?1)
+           AND (id = ?2
+                OR (after_run IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM runs r
+                                    WHERE r.thread = c.thread AND r.id <= c.after_run
+                                      AND r.status IN ('queued', 'running'))))",
+        thread_key,
+        requested_key
+    )
+    .fetch_optional(db)
+    .await?
+    .map(|id| Uuid::from_slice(&id).map_err(Error::corrupt))
+    .transpose()
 }
 
 pub(super) async fn configuration(
@@ -570,7 +600,10 @@ async fn save_snapshot(
         record.user_title,
         snapshot.title.as_deref(),
     );
-    session.options = snapshot.options;
+    session.options = match catalogs.catalog(&record.harness) {
+        Some(catalog) => catalog.annotate(snapshot.options),
+        None => snapshot.options,
+    };
     session.commands = snapshot.commands;
     session.subagents = snapshot.subagents;
     session.work = snapshot.work;
@@ -586,9 +619,8 @@ async fn save_snapshot(
     if snapshot.title.is_some() {
         session.title = snapshot.title;
     }
-    let projected = projected_options(&record.harness, &session, catalogs);
-    let Labels { model, thinking } =
-        Labels::from_options(projected.as_deref().unwrap_or(&session.options));
+    let shown = session.shown_options();
+    let Labels { model, thinking } = Labels::from_options(&shown);
     let record_key = record.id.stored();
     let title_value = title;
     let model_value = model;

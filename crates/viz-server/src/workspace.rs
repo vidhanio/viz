@@ -205,7 +205,6 @@ impl Workspace {
         let broadcast = Arc::new(broadcast::Publication::new(
             config.environment.clone(),
             &config.harnesses,
-            catalog.clone(),
         ));
         let writer_journal = Arc::clone(&broadcast);
         let db = Database::open(&path, writer_journal).await?;
@@ -267,7 +266,8 @@ impl Workspace {
             .await
             .map_err(OpenError::Recover)?;
         for (thread, id) in configurations {
-            workspace.post(thread, supervisor::ThreadMsg::Configure { id, reply: None });
+            let requested = supervisor::Requested { id, reply: None };
+            workspace.post(thread, supervisor::ThreadMsg::Configure(requested));
         }
         let changes = workspace.subscribe();
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);
@@ -346,11 +346,10 @@ impl Workspace {
 
     pub(crate) async fn state(&self, thread: ThreadId) -> Result<ThreadState, Error> {
         let views = Arc::clone(&self.db);
-        let catalog = self.catalog.clone();
         self.db
             .write(async move |tx| {
                 let checkouts = Arc::clone(&tx.checkouts);
-                let mut state = threads::state_row(tx, thread, &catalog, &checkouts).await?;
+                let mut state = threads::state_row(tx, thread, &checkouts).await?;
                 state.live = views.live().snapshot(thread);
                 threads::project(&mut state);
                 Ok(state)

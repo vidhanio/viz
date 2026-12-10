@@ -240,7 +240,14 @@ impl Catalog {
             .find(|profile| profile.model == model)?
             .thinking
             .as_ref()
-            .map(thinking_config)
+            .map(DependentOption::option)
+    }
+
+    /// `options` with each model choice carrying the thinking levels last
+    /// reported for that model.
+    #[must_use]
+    pub fn annotate(&self, options: Vec<ConfigOption>) -> Vec<ConfigOption> {
+        with_model_profiles(options, &self.profiles, None)
     }
 
     /// The options a new thread starts with: `selected` model (else the
@@ -278,7 +285,7 @@ impl Catalog {
         options.extend(
             profile
                 .and_then(|profile| profile.thinking.as_ref())
-                .map(thinking_config),
+                .map(DependentOption::option),
         );
         let preferred = config.defaults(&options);
         for option in &mut options {
@@ -289,28 +296,6 @@ impl Catalog {
             }
         }
         with_model_profiles(options, &self.profiles, config.effort.as_deref())
-    }
-}
-
-fn thinking_config(thinking: &DependentOption) -> ConfigOption {
-    ConfigOption {
-        id: thinking.id.clone(),
-        name: thinking.name.clone(),
-        description: thinking.description.clone(),
-        category: Some(THOUGHT_LEVEL.to_owned()),
-        kind: OptionKind::Select,
-        value: thinking.value.clone(),
-        choices: thinking
-            .choices
-            .iter()
-            .map(|choice| OptionChoice {
-                value: choice.value.clone(),
-                name: choice.name.clone(),
-                description: choice.description.clone(),
-                group: None,
-                thinking: None,
-            })
-            .collect(),
     }
 }
 

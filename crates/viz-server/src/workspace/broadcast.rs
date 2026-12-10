@@ -19,7 +19,7 @@ use viz_protocol::{
 use super::{
     Workspace,
     capture::{Key, Work},
-    delegations, drafts, harnesses, projects, threads, transcript,
+    delegations, drafts, projects, threads, transcript,
 };
 use crate::{config::HarnessConfig, error::Error, wire::LiveTurn};
 
@@ -97,15 +97,10 @@ pub(crate) struct Publication {
     pub(super) updates: broadcast::Sender<Change>,
     environment: String,
     names: HashMap<String, String>,
-    catalog: harnesses::Catalogs,
 }
 
 impl Publication {
-    pub(super) fn new(
-        environment: String,
-        harnesses: &BTreeMap<String, HarnessConfig>,
-        catalog: harnesses::Catalogs,
-    ) -> Self {
+    pub(super) fn new(environment: String, harnesses: &BTreeMap<String, HarnessConfig>) -> Self {
         Self {
             checkouts: watch::channel(Arc::default()).0,
             peers: watch::channel(Arc::default()).0,
@@ -116,7 +111,6 @@ impl Publication {
                 .iter()
                 .filter_map(|(id, harness)| Some((id.clone(), harness.name.clone()?)))
                 .collect(),
-            catalog,
         }
     }
 
@@ -211,7 +205,7 @@ impl Publication {
         thread: ThreadId,
     ) -> Result<ThreadState, Error> {
         let checkouts = Arc::clone(&db.checkouts);
-        let mut state = threads::state_row(db, thread, &self.catalog, &checkouts).await?;
+        let mut state = threads::state_row(db, thread, &checkouts).await?;
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         retain_budget(&mut state.subagents, 64 * limits::KIB);

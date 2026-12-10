@@ -186,6 +186,32 @@ pub struct DependentOption {
     pub choices: Vec<DependentChoice>,
 }
 
+impl DependentOption {
+    /// The thinking option a session holds while its model offers this.
+    #[must_use]
+    pub fn option(&self) -> ConfigOption {
+        ConfigOption {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            category: Some("thought_level".to_owned()),
+            kind: OptionKind::Select,
+            value: self.value.clone(),
+            choices: self
+                .choices
+                .iter()
+                .map(|choice| OptionChoice {
+                    value: choice.value.clone(),
+                    name: choice.name.clone(),
+                    description: choice.description.clone(),
+                    group: None,
+                    thinking: None,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A choice in a model-dependent setting.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DependentChoice {

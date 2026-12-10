@@ -517,7 +517,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::workspace::{broadcast::Publication, harnesses::Catalogs};
+    use crate::workspace::broadcast::Publication;
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -530,8 +530,7 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let dir = tempfile::tempdir().expect("create a state directory");
-            let (catalog, _owner) = Catalogs::new([]);
-            let broadcast = Publication::new("test".to_owned(), &BTreeMap::new(), catalog);
+            let broadcast = Publication::new("test".to_owned(), &BTreeMap::new());
             let db = Arc::new(
                 Database::open(&dir.path().join("state.db"), Arc::new(broadcast))
                     .await

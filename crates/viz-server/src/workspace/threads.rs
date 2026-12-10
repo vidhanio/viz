@@ -423,7 +423,7 @@ impl Workspace {
                     runs::require_run(tx, thread, run).await?;
                 }
                 let cancellation = runs::cancel(tx, thread, scope).await?;
-                if let Some(prompt) = &cancellation.returned_prompt {
+                for prompt in &cancellation.returned_prompts {
                     drafts::append_to_thread(tx, thread, prompt).await?;
                 }
                 let active = cancellation.active;
@@ -841,6 +841,9 @@ pub(in crate::workspace) enum Handoff {
 pub(in crate::workspace) struct Configuration {
     pub id: Uuid,
     pub changes: Vec<OptionChange>,
+    /// The newest run queued or running when it was accepted, which it
+    /// waits for.
+    pub after: Option<RunId>,
 }
 
 /// What the server keeps about a thread's ACP session. The harness's options
@@ -1363,6 +1366,8 @@ pub(in crate::workspace) async fn with_work(
                WHERE status IN ('queued', 'running') GROUP BY thread
                UNION ALL
                SELECT thread, NULL FROM thread_preparations
+               UNION ALL
+               SELECT thread, NULL FROM thread_configurations
            )
            GROUP BY thread ORDER BY MIN(first) IS NULL, MIN(first)"#
     )
@@ -1492,12 +1497,11 @@ pub(in crate::workspace) async fn thread_row(
 pub(in crate::workspace) async fn state_row(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    catalogs: &super::harnesses::Catalogs,
     checkouts: &git::Checkouts,
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
-    let projected = super::sessions::projected_options(&record.harness, &session, catalogs);
+    let shown = session.shown_options();
     let status = runs::read_status(db, thread, record.setup_failed()).await?;
     let requests = requests::pending_requests(db, thread).await?;
     let worktree = record.worktree(checkouts);
@@ -1508,7 +1512,7 @@ pub(in crate::workspace) async fn state_row(
         cwd: record.cwd,
         additional_directories: record.additional_directories,
         status,
-        options: projected.unwrap_or(session.options),
+        options: shown,
         commands: session.commands,
         attachments: session.attachments,
         can_fork: session.can_fork,

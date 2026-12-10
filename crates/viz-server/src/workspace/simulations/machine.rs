@@ -2,24 +2,27 @@
 //!
 //! One thread runs on the real echo harness under the real supervisor.
 //! Generated steps send prompts (some hold the harness until released), repeat
-//! a send under its key, stop with every scope, release held prompts, and
-//! restart the server. A model records what each committed reply promised:
-//! the run a key accepted, and the runs a stop found running. After every step
-//! the folded records agree with a fresh baseline. Once everything drains:
+//! a send under its key, switch the model, stop with every scope, release held
+//! prompts, and restart the server. `Promises` records what each committed
+//! reply promised: the run a key accepted, the model its input was sent under,
+//! and the runs a stop found running. After every step the folded records agree
+//! with a fresh baseline. Once everything drains:
 //!
 //! - a stop that found its run running ended it cancelled, whatever the harness
 //!   did after (stop wins in commit order);
 //! - every accepted text is in exactly one place, the transcript or the
 //!   thread's draft, and the harness ran it at most once, and only from the
 //!   transcript (no lost or repeated input);
-//! - no settled run still has a pending question.
+//! - no settled run still has a pending question;
+//! - every run started with the model of the last switch accepted before its
+//!   input (a switch waits for earlier input, and later input waits for it).
 
 use std::{collections::BTreeSet, fs, path::Path};
 
 use proptest::prelude::*;
 use viz_protocol::{
-    DraftId, IdempotencyKey, Prompt, RunId, RunStatus, SendInput, StopScope, StopThread, ThreadId,
-    WaitEnd, WaitUntil,
+    DraftId, IdempotencyKey, OptionChange, OptionValue, Prompt, RunId, RunStatus, SendInput,
+    StopScope, StopThread, ThreadId, WaitEnd, WaitUntil,
 };
 
 use super::{RUN_TIMEOUT, Sim};
@@ -43,6 +46,10 @@ enum Action {
     },
     /// Sends the latest text again under its key.
     Resend,
+    /// Switches the model, to `deep` or back to `echo`.
+    Switch {
+        deep: bool,
+    },
     Stop(Scope),
     /// Releases every held text so far.
     Release,
@@ -60,6 +67,7 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         4 => any::<bool>().prop_map(|hold| Step::Act(Action::Send { hold })),
         1 => Just(Step::Act(Action::Resend)),
+        2 => any::<bool>().prop_map(|deep| Step::Act(Action::Switch { deep })),
         1 => Just(Step::Act(Action::Stop(Scope::Turn))),
         1 => Just(Step::Act(Action::Stop(Scope::All))),
         1 => Just(Step::Act(Action::Stop(Scope::Latest))),
@@ -73,14 +81,18 @@ struct Accepted {
     input: SendInput,
     token: String,
     run: RunId,
+    /// The model label of the last switch accepted before it.
+    model: Option<&'static str>,
 }
 
 /// What committed replies promised.
 #[derive(Default)]
-struct Model {
+struct Promises {
     accepted: Vec<Accepted>,
     /// Runs a stop found running: each must end cancelled.
     stopped_running: BTreeSet<RunId>,
+    /// The model label the last accepted switch selects.
+    model: Option<&'static str>,
 }
 
 /// The echo harness holds until the path after `hold ` exists.
@@ -115,11 +127,11 @@ async fn release(sim: &Sim, thread: ThreadId) {
     }
 }
 
-async fn apply(sim: &Sim, thread: ThreadId, model: &mut Model, action: Action) {
+async fn apply(sim: &Sim, thread: ThreadId, promises: &mut Promises, action: Action) {
     let ctx = CallCtx::operator(Principal::Local);
     match action {
         Action::Send { hold } => {
-            let token = format!("<t{}>", model.accepted.len());
+            let token = format!("<t{}>", promises.accepted.len());
             // A held prompt is only its path, so the path carries the token.
             let text = if hold {
                 let path = sim.dir.path().join(format!("hold-{token}"));
@@ -133,14 +145,15 @@ async fn apply(sim: &Sim, thread: ThreadId, model: &mut Model, action: Action) {
                 request_id: Some(IdempotencyKey::generate()),
             };
             let sent = sim.ws.send(&ctx, input.clone()).await.expect("send");
-            model.accepted.push(Accepted {
+            promises.accepted.push(Accepted {
                 input,
                 token,
                 run: sent.run,
+                model: promises.model,
             });
         }
         Action::Resend => {
-            let Some(latest) = model.accepted.last() else {
+            let Some(latest) = promises.accepted.last() else {
                 return;
             };
             let sent = sim
@@ -150,11 +163,29 @@ async fn apply(sim: &Sim, thread: ThreadId, model: &mut Model, action: Action) {
                 .expect("resend");
             assert_eq!(sent.run, latest.run, "a key accepted a second run");
         }
+        Action::Switch { deep } => {
+            let (value, label) = if deep {
+                ("deep", "Deep")
+            } else {
+                ("echo", "Echo")
+            };
+            sim.ws
+                .configure(
+                    thread,
+                    vec![OptionChange {
+                        option: "model".to_owned(),
+                        value: OptionValue::Select(value.to_owned()),
+                    }],
+                )
+                .await
+                .expect("switch the model");
+            promises.model = Some(label);
+        }
         Action::Stop(scope) => {
             let scope = match scope {
                 Scope::Turn => StopScope::Turn,
                 Scope::All => StopScope::All,
-                Scope::Latest => match model.accepted.last() {
+                Scope::Latest => match promises.accepted.last() {
                     Some(latest) => StopScope::Run { run: latest.run },
                     None => return,
                 },
@@ -167,17 +198,24 @@ async fn apply(sim: &Sim, thread: ThreadId, model: &mut Model, action: Action) {
             if let (Some(run), Some(state)) = (stopped.run, stopped.state)
                 && state.status() == RunStatus::Running
             {
-                model.stopped_running.insert(run);
+                promises.stopped_running.insert(run);
             }
         }
         Action::Release => release(sim, thread).await,
     }
 }
 
+/// One run as stored once the thread drains.
+struct StoredRun {
+    id: RunId,
+    status: String,
+    /// The model it started with.
+    model: Option<String>,
+}
+
 /// What a drained thread holds.
 struct Outcome {
-    /// Every run's id and final status.
-    runs: Vec<(RunId, String)>,
+    runs: Vec<StoredRun>,
     /// The prompt text of every run that reached the transcript.
     transcript: String,
     pending_questions: i64,
@@ -189,7 +227,8 @@ async fn outcome(sim: &Sim, thread: ThreadId) -> Outcome {
         .read(async move |db| {
             let thread_key = thread.stored();
             let rows = sqlx::query!(
-                "SELECT id, status, prompt_text, prompt_entry IS NOT NULL AS \"recorded!: bool\"
+                "SELECT id, status, model, prompt_text,
+                    prompt_entry IS NOT NULL AS \"recorded!: bool\"
                  FROM runs WHERE thread = ?1",
                 thread_key
             )
@@ -204,7 +243,11 @@ async fn outcome(sim: &Sim, thread: ThreadId) -> Outcome {
             let mut runs = Vec::with_capacity(rows.len());
             let mut transcript = String::new();
             for row in rows {
-                runs.push((RunId::from_stored(&row.id)?, row.status));
+                runs.push(StoredRun {
+                    id: RunId::from_stored(&row.id)?,
+                    status: row.status,
+                    model: row.model,
+                });
                 if row.recorded {
                     transcript.push_str(&row.prompt_text);
                     transcript.push('\n');
@@ -220,6 +263,35 @@ async fn outcome(sim: &Sim, thread: ThreadId) -> Outcome {
         .expect("read the outcome")
 }
 
+/// `prompt` without the handoff notes a reopened session's first prompt
+/// carries: a note quotes earlier turns as context, which runs nothing. The
+/// echo harness echoes whole prompts, so a quoted turn can hold a note too.
+fn without_handoff(prompt: &str) -> String {
+    const OPEN: &str = "<context>";
+    const CLOSE: &str = "</context>";
+    let mut out = String::with_capacity(prompt.len());
+    let mut depth = 0_usize;
+    let mut rest = prompt;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(OPEN) {
+            depth += 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(CLOSE) {
+            depth = depth.saturating_sub(1);
+            rest = after;
+        } else {
+            let mut letters = rest.chars();
+            if let Some(letter) = letters.next()
+                && depth == 0
+            {
+                out.push(letter);
+            }
+            rest = letters.as_str();
+        }
+    }
+    out
+}
+
 async fn run(steps: Vec<Step>) {
     let sim = Sim::echo().await;
     let thread = sim
@@ -227,11 +299,22 @@ async fn run(steps: Vec<Step>) {
         .await;
     let (mut sim, supervisor) = sim.restart().await;
     sim.ws.resume(supervisor);
-    let mut model = Model::default();
+    // A switch is checked against the options the session reports.
+    let warmup = SendInput {
+        thread,
+        prompt: Some(Prompt::new("warmup")),
+        request_id: None,
+    };
+    sim.ws
+        .send(&CallCtx::operator(Principal::Local), warmup)
+        .await
+        .expect("send the warmup");
+    sim.settle(thread).await;
+    let mut promises = Promises::default();
     let mut subscriber = sim.baseline().await;
     for step in steps {
         match step {
-            Step::Act(action) => apply(&sim, thread, &mut model, action).await,
+            Step::Act(action) => apply(&sim, thread, &mut promises, action).await,
             Step::Restart => {
                 let (restarted, supervisor) = sim.restart().await;
                 sim = restarted;
@@ -255,12 +338,31 @@ async fn run(steps: Vec<Step>) {
         outcome.pending_questions, 0,
         "a drained thread kept a pending question"
     );
-    for (run, status) in &outcome.runs {
-        if model.stopped_running.contains(run) {
-            assert_eq!(status, "cancelled", "run {run} lost to its stop");
+    for run in &outcome.runs {
+        if promises.stopped_running.contains(&run.id) {
+            assert_eq!(run.status, "cancelled", "run {} lost to its stop", run.id);
         }
     }
-    let executed = sim.executed().join("\n");
+    for accepted in &promises.accepted {
+        let started = outcome
+            .runs
+            .iter()
+            .find(|run| run.id == accepted.run)
+            .and_then(|run| run.model.as_deref());
+        if let (Some(expected), Some(started)) = (accepted.model, started) {
+            assert_eq!(
+                started, expected,
+                "{} started under {started}, not the switch before it",
+                accepted.token
+            );
+        }
+    }
+    let executed = sim
+        .executed()
+        .iter()
+        .map(|prompt| without_handoff(prompt))
+        .collect::<Vec<_>>()
+        .join("\n");
     let draft = sim
         .ws
         .read_draft(DraftId::for_thread(thread))
@@ -268,7 +370,7 @@ async fn run(steps: Vec<Step>) {
         .expect("read the draft")
         .map(|draft| draft.prompt.text)
         .unwrap_or_default();
-    for accepted in &model.accepted {
+    for accepted in &promises.accepted {
         let token = &accepted.token;
         let recorded = outcome.transcript.matches(token).count();
         let returned = draft.matches(token).count();
