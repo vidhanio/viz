@@ -1,4 +1,10 @@
-//! Bounded context for handing a thread to a new harness session.
+//! Bounded context for continuing a thread in a new harness session.
+//!
+//! A seed is the newest stretch of a thread's history that fits a byte
+//! budget, read newest first. Each entry renders whole or not at all, and a
+//! completed compaction ends the stretch: its summary stands for everything
+//! before it. So whatever did not fit is exactly the history up to one entry,
+//! which the seed names for paging.
 
 use std::{
     borrow::Cow,
@@ -9,173 +15,194 @@ use viz_protocol::{Body, CompactionStatus, Entry, EntryData, EntryId, PlanConten
 
 use crate::{present::describe_tool, tool::tool_status};
 
-/// Earlier conversation rendered for a new harness session, and which
-/// entries it covers.
+const OPEN: &str = "<context>\n";
+const CLOSE: &str = "</context>\n";
+/// Keeps quoted history from reading as a slash command or closing the block.
+const WORD_JOINER: char = '\u{2060}';
+
+/// Earlier conversation rendered for a new harness session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seed {
-    /// The rendered block, at most the budget (and `Seed::MAX_BYTES`) in
-    /// bytes.
+    /// The rendered block, at most its budget in bytes.
     pub text: String,
-    /// The completed compaction entry whose summary opens the seed; entries at
-    /// or before it are covered by that summary.
-    pub floor: Option<EntryId>,
-    /// The eligible entries after the floor rendered in full, oldest first.
+    /// The entries it renders, oldest first.
     pub included: Vec<EntryId>,
-    /// The eligible entries after the floor that did not fit.
-    pub omitted: Option<EntryRange>,
-}
-
-/// An inclusive range of entries, oldest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EntryRange {
-    pub oldest: EntryId,
-    pub newest: EntryId,
-}
-
-/// The latest completed compaction: its summary stands for every entry up to
-/// and including it.
-struct Floor<'a> {
-    index: usize,
-    id: EntryId,
-    summary: &'a str,
-}
-
-struct Item<'a> {
-    id: EntryId,
-    provenance: String,
-    body: Cow<'a, str>,
-}
-
-impl Item<'_> {
-    fn len(&self) -> usize {
-        self.provenance.len() + self.body.len() + 1
-    }
+    /// The newest entry that did not fit; it and everything before it are
+    /// left to paging.
+    pub omitted_through: Option<EntryId>,
 }
 
 impl Seed {
     /// The most a seed may take, whatever budget the caller allows.
     pub const MAX_BYTES: usize = 64 * 1024;
 
-    /// Renders `entries`, the thread's history oldest first, within `budget`
-    /// bytes: the latest compaction summary, then the newest entries that fit.
+    /// Starts a seed under `header` that takes at most `budget` bytes.
     #[must_use]
-    pub fn render(reason: &str, entries: &[Entry], budget: usize) -> Self {
-        render(reason, entries, budget.min(Self::MAX_BYTES))
-    }
-}
-
-fn render(reason: &str, entries: &[Entry], budget: usize) -> Seed {
-    let floor = Floor::latest(entries);
-    let summary = floor.as_ref().map_or_else(String::new, |floor| {
-        format!("\n[compaction entry={}]\n{}\n", floor.id, floor.summary)
-    });
-    let entries = &entries[floor.as_ref().map_or(0, |floor| floor.index + 1)..];
-    let updates: HashMap<_, _> = entries
-        .iter()
-        .filter_map(|entry| {
-            if let EntryData::ToolUpdate { entry, record } = &entry.data {
-                Some((*entry, record.as_ref()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let items: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| {
-            let (role, body) = item_body(entry, &updates)?;
-            let id = entry.id;
-            Some(Item {
-                id,
-                provenance: format!("\n[{role} entry={id}]\n"),
-                body,
-            })
-        })
-        .collect();
-
-    let header =
-        format!("Context from earlier sessions. This is not a new request.\nReason: {reason}\n");
-    let used = header.len() + summary.len();
-    let included_start = suffix_start(&items, used, budget);
-    let (excluded, included) = items.split_at(included_start);
-    let omitted = omitted_range(excluded);
-    let mut text = header;
-    text.push_str(&omission_notice(omitted));
-    text.push_str(&summary);
-    text.truncate(text.floor_char_boundary(budget));
-    for item in included {
-        text.push_str(&item.provenance);
-        text.push_str(&item.body);
-        text.push('\n');
-    }
-    Seed {
-        text,
-        floor: floor.map(|floor| floor.id),
-        included: included.iter().map(|item| item.id).collect(),
-        omitted,
-    }
-}
-
-impl<'a> Floor<'a> {
-    fn latest(entries: &'a [Entry]) -> Option<Self> {
-        entries.iter().enumerate().rev().find_map(|(index, entry)| {
-            if let EntryData::Transcript(transcript) = &entry.data
-                && let Body::Compaction(compaction) = &transcript.body
-                && compaction.status == CompactionStatus::Completed
-            {
-                Some(Floor {
-                    index,
-                    id: entry.id,
-                    summary: compaction.summary.as_str(),
-                })
-            } else {
-                None
-            }
-        })
-    }
-}
-
-fn suffix_start(items: &[Item<'_>], mut used: usize, budget: usize) -> usize {
-    // A seed that fits in full needs no space for an omission notice.
-    if used + items.iter().map(Item::len).sum::<usize>() <= budget {
-        return 0;
-    }
-    for (index, item) in items.iter().enumerate().rev() {
-        let notice = omission_notice(omitted_range(&items[..index]));
-        if used + item.len() + notice.len() > budget {
-            return index + 1;
+    pub fn builder(header: &str, budget: usize) -> SeedBuilder {
+        let budget = budget.min(Self::MAX_BYTES);
+        let fixed = OPEN.len() + header.len() + 1 + CLOSE.len();
+        SeedBuilder {
+            header: header.to_owned(),
+            budget,
+            room: budget.saturating_sub(fixed + notice(EntryId::from_u128(0)).len()),
+            items: Vec::new(),
+            updates: HashMap::new(),
+            end: None,
         }
-        used += item.len();
     }
-    0
 }
 
-fn omitted_range(items: &[Item<'_>]) -> Option<EntryRange> {
-    Some(EntryRange {
-        oldest: items.first()?.id,
-        newest: items.last()?.id,
-    })
+/// A seed being filled with a thread's history, newest entry first.
+#[derive(Debug)]
+pub struct SeedBuilder {
+    header: String,
+    budget: usize,
+    /// Bytes left for items: the budget less the fixed text and room for the
+    /// omission notice.
+    room: usize,
+    /// Rendered items, newest first.
+    items: Vec<Item>,
+    /// The latest record of each tool call not yet reached, by its entry.
+    updates: HashMap<EntryId, Box<ToolCall>>,
+    end: Option<End>,
 }
 
-fn omission_notice(omitted: Option<EntryRange>) -> String {
-    omitted.map_or_else(String::new, |EntryRange { oldest, newest }| {
-        format!("Omitted entries {oldest} through {newest}. Page thread history for this range.\n")
-    })
+/// Why a seed takes no more history.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    /// It reached a completed compaction, which covers everything earlier.
+    Floor,
+    /// This entry did not fit.
+    Omitted(EntryId),
+}
+
+#[derive(Debug)]
+struct Item {
+    id: EntryId,
+    text: String,
+}
+
+impl SeedBuilder {
+    /// Offers the next older entry. Returns whether the seed takes more.
+    pub fn push(&mut self, entry: Entry) -> bool {
+        if self.end.is_some() {
+            return false;
+        }
+        let Entry { id, data, .. } = entry;
+        if let EntryData::ToolUpdate { entry, record } = data {
+            // Read newest first, the first update seen is the latest.
+            self.updates.entry(entry).or_insert(record);
+            return true;
+        }
+        let floor = is_floor(&data);
+        let Some((role, body)) = item_body(id, &data, &mut self.updates) else {
+            if floor {
+                self.end = Some(End::Floor);
+            }
+            return self.end.is_none();
+        };
+        let text = format!("\n[{role} entry={id}]\n{}\n", quote(&body));
+        if text.len() > self.room {
+            self.end = Some(End::Omitted(id));
+            return false;
+        }
+        self.room -= text.len();
+        self.items.push(Item { id, text });
+        if floor {
+            self.end = Some(End::Floor);
+        }
+        self.end.is_none()
+    }
+
+    /// The rendered seed, or none when there was no history to render.
+    #[must_use]
+    pub fn finish(self) -> Option<Seed> {
+        let omitted_through = match self.end {
+            Some(End::Omitted(id)) => Some(id),
+            Some(End::Floor) | None => None,
+        };
+        if self.items.is_empty() && omitted_through.is_none() {
+            return None;
+        }
+        let mut text = String::from(OPEN);
+        text.push_str(&self.header);
+        text.push('\n');
+        if let Some(id) = omitted_through {
+            text.push_str(&notice(id));
+        }
+        for item in self.items.iter().rev() {
+            text.push_str(&item.text);
+        }
+        text.push_str(CLOSE);
+        text.truncate(text.floor_char_boundary(self.budget));
+        Some(Seed {
+            text,
+            included: self.items.iter().rev().map(|item| item.id).collect(),
+            omitted_through,
+        })
+    }
+}
+
+fn notice(id: EntryId) -> String {
+    format!(
+        "Earlier entries, through {id}, are omitted; page this thread's history to read them.\n"
+    )
+}
+
+fn is_floor(data: &EntryData) -> bool {
+    matches!(
+        data,
+        EntryData::Transcript(transcript)
+            if matches!(&transcript.body, Body::Compaction(compaction)
+                if compaction.status == CompactionStatus::Completed)
+    )
+}
+
+/// `text` as it may appear in a seed: no line reads as a slash command and
+/// nothing closes the block early.
+fn quote(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let command = line.strip_prefix('/').filter(|rest| {
+            rest.starts_with(|letter: char| letter.is_ascii_alphabetic())
+                && !rest
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|word| word.contains('/'))
+        });
+        match command {
+            Some(rest) => {
+                quoted.push('/');
+                quoted.push(WORD_JOINER);
+                quoted.push_str(rest);
+            }
+            None => quoted.push_str(line),
+        }
+    }
+    let close = CLOSE.trim_end();
+    if quoted.contains(close) {
+        quoted = quoted.replace(close, &format!("<{WORD_JOINER}/context>"));
+    }
+    quoted
 }
 
 fn item_body<'a>(
-    entry: &'a Entry,
-    updates: &HashMap<EntryId, &'a ToolCall>,
+    id: EntryId,
+    data: &'a EntryData,
+    updates: &mut HashMap<EntryId, Box<ToolCall>>,
 ) -> Option<(&'static str, Cow<'a, str>)> {
-    let (role, text) = match &entry.data {
+    let (role, text) = match data {
         EntryData::Prompt { prompt } => ("user", Cow::Borrowed(prompt.text.as_str())),
         EntryData::Run(run) => ("run error", Cow::Borrowed(run.error.as_deref()?)),
         EntryData::TaskResult { text, .. } => ("task result", Cow::Borrowed(text.as_str())),
         EntryData::Transcript(transcript) => match &transcript.body {
             Body::Text(segment) => ("assistant", Cow::Borrowed(segment.text.as_str())),
             Body::Tool(record) => {
-                let record = updates.get(&entry.id).copied().unwrap_or(record);
-                ("tool", Cow::Owned(tool_body(record)))
+                let latest = updates.remove(&id);
+                (
+                    "tool",
+                    Cow::Owned(tool_body(latest.as_deref().unwrap_or(record))),
+                )
             }
             Body::Plan(plan) => {
                 let text = match &plan.content {
@@ -191,6 +218,10 @@ fn item_body<'a>(
                 };
                 ("plan", text)
             }
+            Body::Compaction(compaction) if compaction.status == CompactionStatus::Completed => (
+                "summary of everything earlier",
+                Cow::Borrowed(compaction.summary.as_str()),
+            ),
             Body::Thought(_) | Body::Media(_) | Body::Compaction(_) | Body::SessionMessage(_) => {
                 return None;
             }

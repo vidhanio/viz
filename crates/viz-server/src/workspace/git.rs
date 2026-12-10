@@ -26,9 +26,9 @@ use viz_protocol::{
 use super::{
     Workspace, projects,
     reservations::{Reservation, ReservationError, Reservations},
-    runs,
+    runs, segments,
     supervisor::{ThreadMsg, supervisor_closed},
-    threads::{self, Checkout, Handoff, Placed, Site, StoredThread},
+    threads::{self, Checkout, Placed, Site, StoredThread},
 };
 use crate::{error::Error, workspace::StoredId};
 
@@ -1023,12 +1023,8 @@ impl Workspace {
                     return Err(threads::TitleRejection::Moved.into());
                 }
                 runs::require_idle(tx, thread).await?;
-                let prompted = runs::has_history(tx, thread).await?;
                 let mut session = current.session;
-                session.handoff = threads::handoff(prompted, session.handoff, || Handoff::Moved {
-                    from: current.checkout.cwd,
-                });
-                session.session_id = None;
+                session.usage = None;
                 session.subagents.clear();
                 session.work = viz_acp::Work::default();
                 let thread_key = thread.stored();
@@ -1044,6 +1040,9 @@ impl Workspace {
                 )
                 .execute(&mut **tx)
                 .await?;
+                // The session stays behind; the next one opens in the new
+                // directory and is seeded with the history.
+                segments::end(tx, thread).await?;
                 threads::save_session(tx, thread, &session).await?;
                 Ok(())
             })

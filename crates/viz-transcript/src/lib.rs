@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub use seed::{EntryRange, Seed};
+pub use seed::{Seed, SeedBuilder};
 use viz_protocol::{
     Compaction, Entry, EntryId, FileTarget, Media, Plan, Prompt, RunEnd, SearchMatch, Segment,
     SessionMessageRecord, StopReason, ThreadId, ToolCall, ToolPayload,

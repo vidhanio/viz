@@ -12,17 +12,16 @@ use super::{
     db::Tx,
     harnesses::Catalogs,
     runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
-    sessions::{Bound, SessionSlot, persist_snapshot},
+    segments,
+    sessions::{Bound, Opened, SessionSlot, persist_snapshot},
     supervisor::{ThreadInbox, Turn},
-    threads,
-    threads::{Handoff, StoredThread},
+    threads::{self, StoredThread},
     transcript::{PreparedEntry, Publication, Publisher},
 };
 use crate::{
     acp::{Finished, Follow, Outcome, OutputBatch, Prompt, Retry, Session, SessionSnapshot},
     error::Error,
     wire::{NewEntry, RunId, RunStatus},
-    workspace::threads::Reason,
 };
 
 impl Workspace {
@@ -226,17 +225,16 @@ impl Workspace {
             .await?;
         let retry = self.retry_files(thread, claim.retry).await?;
         let prompt = claim.prompt;
-        let (cwd, handoff, saved) = self
+        let (run, entry) = (claim.id, claim.entry);
+        // The run joins the segment of the session it goes to, which may be
+        // owed the history before it.
+        let (cwd, seed, saved) = self
             .db
-            .read(async move |db| {
-                let binding = StoredThread::require(db, thread).await?.into_binding();
-                let handoff = match binding.session.handoff.as_ref() {
-                    Some(from) => {
-                        Some(handoff_note(db, thread, &binding.checkout.cwd, from).await?)
-                    }
-                    None => None,
-                };
-                Ok((binding.checkout.cwd, handoff, binding.session))
+            .write(async move |tx| {
+                runs::bind(tx, thread, run).await?;
+                let seed = segments::owed_seed(tx, thread, run, entry).await?;
+                let binding = StoredThread::require(tx, thread).await?.into_binding();
+                Ok((binding.checkout.cwd, seed, binding.session.restorable))
             })
             .await?;
         let id = session.id().to_owned();
@@ -249,7 +247,7 @@ impl Workspace {
             .prompt(
                 Prompt {
                     prompt: &prompt,
-                    handoff: handoff.as_deref(),
+                    seed: seed.as_deref(),
                     cwd: std::path::Path::new(&cwd),
                     turn: claim.entry.to_string(),
                     attachments: &files,
@@ -264,15 +262,9 @@ impl Workspace {
                 |batch, live| self.publish(binding, vec![batch], live),
             )
             .await?;
-        let restorable = session.is_restorable().then_some(id.as_str());
-        let handoff_consumed = saved.handoff.is_some()
-            && finished
-                .outcome
-                .as_ref()
-                .is_ok_and(|outcome| outcome.stop_reason != StopReason::Cancelled);
-        let pending_handoff = saved.handoff.filter(|_| !handoff_consumed);
-        if restorable != saved.session_id.as_deref() || handoff_consumed {
-            self.persist_session_binding(thread, restorable.map(str::to_owned), pending_handoff)
+        let restorable = session.is_restorable().then(|| id.clone());
+        if restorable != saved {
+            self.record_session(thread, Opened::Restored, restorable)
                 .await?;
         }
         Ok(finished)
@@ -439,26 +431,6 @@ fn turn_end(outcome: Result<Outcome, Error>) -> Result<TurnEnd, Error> {
     })
 }
 
-/// Load the durable turns for the first prompt after a move.
-async fn handoff_note(
-    db: &mut sqlx::SqliteConnection,
-    thread: ThreadId,
-    cwd: &str,
-    handoff: &Handoff,
-) -> Result<String, Error> {
-    let turns = runs::handoff_turns(db, thread, threads::HANDOFF_BYTES).await?;
-    let reason = match handoff {
-        Handoff::Moved { from } => Reason::Moved { from, to: cwd },
-        Handoff::Reopened => Reason::Reopened,
-    };
-    Ok(threads::note(
-        reason,
-        turns
-            .iter()
-            .map(|turn| (turn.prompt.as_str(), turn.answer.as_str())),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -478,7 +450,6 @@ mod tests {
             entry_store,
             ids::StoredId,
             runs::{Stop, TurnEnd},
-            threads,
         },
     };
 
@@ -771,61 +742,6 @@ mod tests {
                 .expect("draft body");
             assert_eq!(draft.prompt.text, "queued prompt");
         }
-    }
-
-    /// Only prompts that reached the harness are part of its session: a
-    /// prompt stopped while still queued neither calls for a handoff nor
-    /// appears in one.
-    #[tokio::test]
-    async fn a_handoff_carries_only_dispatched_prompts() {
-        let fixture = Fixture::open().await;
-        let (thread, active) = fixture.running_run().await;
-        let queued = fixture.queued_run(thread).await;
-        fixture
-            .ws
-            .stop(StopThread {
-                thread,
-                scope: StopScope::All,
-            })
-            .await
-            .expect("stop");
-        assert_eq!(fixture.row(queued).await.0, Some(RunStatus::Cancelled));
-        let history = async |fixture: &Fixture| {
-            fixture
-                .ws
-                .db
-                .read(async move |db| {
-                    Ok((
-                        runs::has_history(db, thread).await?,
-                        runs::handoff_turns(db, thread, threads::HANDOFF_BYTES).await?,
-                    ))
-                })
-                .await
-                .expect("history")
-        };
-        let (dispatched, turns) = history(&fixture).await;
-        assert!(!dispatched && turns.is_empty(), "nothing was sent yet");
-
-        let active_key = StoredId::stored(active);
-        fixture
-            .ws
-            .db
-            .write(async move |tx| {
-                sqlx::query!(
-                    "UPDATE runs SET prompt_entry = randomblob(16) WHERE id = ?1",
-                    active_key,
-                )
-                .execute(&mut **tx)
-                .await?;
-                Ok(())
-            })
-            .await
-            .expect("dispatch the active run");
-        fixture.finish(thread, active).await.expect("finish");
-        let (dispatched, turns) = history(&fixture).await;
-        assert!(dispatched);
-        let prompts: Vec<_> = turns.iter().map(|turn| turn.prompt.as_str()).collect();
-        assert_eq!(prompts, ["prompt"]);
     }
 
     /// A prompt that fails after the turn began settles failed with its real

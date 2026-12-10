@@ -29,6 +29,7 @@ pub(crate) mod requests;
 pub(crate) mod reservations;
 pub(crate) mod runs;
 mod runtime;
+mod segments;
 mod session_store;
 mod sessions;
 #[cfg(test)]

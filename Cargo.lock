@@ -6474,6 +6474,7 @@ dependencies = [
  "viz-git",
  "viz-protocol",
  "viz-rpc",
+ "viz-transcript",
 ]
 
 [[package]]

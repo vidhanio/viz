@@ -18,8 +18,8 @@ use viz_protocol::{
 use super::{
     Workspace,
     harnesses::Catalogs,
-    runs,
-    threads::{self, Binding, Configuration, Handoff, SavedSession, StoredThread},
+    segments,
+    threads::{self, Binding, Configuration, SavedSession, StoredThread},
 };
 use crate::{
     acp::{Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
@@ -76,23 +76,13 @@ impl SessionSlot {
     }
 }
 
-/// What the attempt learned about an earlier session and the thread's history.
-#[derive(Clone, Copy)]
-struct HandoffInputs {
-    fell_back: bool,
-    has_history: bool,
-}
-
-fn resolved_handoff(
-    operation: OpenSession<'_>,
-    current: Option<&Handoff>,
-    inputs: HandoffInputs,
-) -> Option<Handoff> {
-    match operation {
-        OpenSession::Restore { .. } if inputs.fell_back => Some(Handoff::Reopened),
-        OpenSession::New if inputs.has_history && current.is_none() => Some(Handoff::Reopened),
-        OpenSession::Restore { .. } | OpenSession::New => current.cloned(),
-    }
+/// What opening a session made of the thread's current segment.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Opened {
+    /// The segment's own session, restored.
+    Restored,
+    /// A new session, which has not seen the thread's history.
+    Fresh,
 }
 
 impl Workspace {
@@ -144,22 +134,15 @@ impl Workspace {
         slot: &'slot mut SessionSlot,
         cancel: &CancellationToken,
     ) -> Result<Bound<'slot>, Error> {
-        let (
-            Binding {
-                harness,
-                checkout,
-                additional_directories,
-                session,
-                ..
-            },
-            has_history,
-        ) = self
+        let Binding {
+            harness,
+            checkout,
+            additional_directories,
+            session,
+            ..
+        } = self
             .db
-            .read(async move |db| {
-                let binding = StoredThread::require(db, thread).await?.into_binding();
-                let has_history = runs::has_history(db, thread).await?;
-                Ok((binding, has_history))
-            })
+            .read(async move |db| Ok(StoredThread::require(db, thread).await?.into_binding()))
             .await?;
         if slot.current.as_ref().is_some_and(Session::is_alive) {
             return Ok(Bound {
@@ -185,7 +168,7 @@ impl Workspace {
             .collect();
         let env = self.agent.env();
         let operation = session
-            .session_id
+            .restorable
             .as_deref()
             .map_or(OpenSession::New, |id| OpenSession::Restore { id });
         let running = tokio::select! {
@@ -203,18 +186,13 @@ impl Workspace {
         let setup = async {
             let fell_back = running.fell_back();
             tracing::info!(%thread, session = running.id(), ?operation, fell_back, "opened ACP session");
-            let handoff = resolved_handoff(
-                operation,
-                session.handoff.as_ref(),
-                HandoffInputs {
-                    fell_back,
-                    has_history,
-                },
-            );
-            let running_id = running.is_restorable().then(|| running.id().to_owned());
-            if session.session_id != running_id || handoff != session.handoff {
-                self.persist_session_binding(thread, running_id, handoff)
-                    .await?;
+            let restorable = running.is_restorable().then(|| running.id().to_owned());
+            let opened = match operation {
+                OpenSession::Restore { .. } if !fell_back => Opened::Restored,
+                OpenSession::Restore { .. } | OpenSession::New => Opened::Fresh,
+            };
+            if matches!(opened, Opened::Fresh) || restorable != session.restorable {
+                self.record_session(thread, opened, restorable).await?;
             }
             let desired = running
                 .restore(&session.desired, session.selection.as_ref())
@@ -246,18 +224,18 @@ impl Workspace {
         })
     }
 
-    pub(super) async fn persist_session_binding(
+    /// Records the session that opened for `thread`, restorable under
+    /// `restorable` when the harness can restore it.
+    pub(super) async fn record_session(
         &self,
         thread: ThreadId,
-        running_id: Option<String>,
-        handoff: Option<Handoff>,
+        opened: Opened,
+        restorable: Option<String>,
     ) -> Result<(), Error> {
         self.db
-            .write(async move |tx| {
-                let mut session = StoredThread::require(tx, thread).await?.saved_session();
-                session.session_id = running_id;
-                session.handoff = handoff;
-                threads::save_session(tx, thread, &session).await
+            .write(async move |tx| match opened {
+                Opened::Fresh => segments::fresh(tx, thread, restorable.as_deref()).await,
+                Opened::Restored => segments::rebind(tx, thread, restorable.as_deref()).await,
             })
             .await
     }
@@ -650,7 +628,7 @@ impl SavedRef {
     fn of(binding: &Binding) -> Option<Self> {
         Some(Self {
             harness: binding.harness.clone(),
-            session: binding.session.session_id.clone()?,
+            session: binding.session.restorable.clone()?,
             cwd: PathBuf::from(&binding.checkout.cwd),
         })
     }

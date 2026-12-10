@@ -3536,6 +3536,75 @@ async fn a_launch_without_a_checkout_runs_in_the_project() -> Result<()> {
     result.context("checkout launch test timed out")?
 }
 
+/// A moved thread's next session is seeded once with its history and the
+/// move; the prompt after that goes out alone.
+#[tokio::test]
+async fn a_moved_thread_seeds_its_next_session_once() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let repo = daemon.root.path().join("repo");
+    init_repo(&repo)?;
+    let feature = daemon.root.path().join("feature");
+    let feature = feature.to_str().context("UTF-8 path")?.to_owned();
+    git(&repo, &["worktree", "add", "-q", "-b", "feature", &feature])?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let project = client
+            .request(&CreateProject {
+                path: repo.to_str().context("UTF-8 path")?.to_owned(),
+                name: None,
+            })
+            .await?
+            .project
+            .path;
+        let launched = client
+            .request(&LaunchThread {
+                prompt: Some(Prompt::new("remember gamma")),
+                placement: Placement {
+                    project: Some(project),
+                    ..Placement::default()
+                },
+                ..LaunchThread::default()
+            })
+            .await?;
+        let thread = launched.thread;
+        let run = launched.run.context("expected run")?;
+        ensure!(wait_answer(&client, thread, run).await? == "echo: remember gamma");
+        let from = client.request(&ReadThreadState { thread }).await?.state.cwd;
+        let to = client
+            .request(&viz_client::protocol::MoveThread {
+                thread,
+                worktree: WorktreeTarget::Existing {
+                    path: feature.clone(),
+                },
+            })
+            .await?
+            .cwd;
+        let send = async |text: &str| {
+            let sent = client
+                .request(&SendInput {
+                    thread,
+                    prompt: Some(Prompt::new(text)),
+                    request_id: None,
+                })
+                .await?;
+            wait_answer(&client, thread, sent.run).await
+        };
+        let seeded = send("after the move").await?;
+        ensure!(
+            seeded.contains(&format!("moved from {from} to {to}"))
+                && seeded.contains("]\nremember gamma\n")
+                && seeded.ends_with("after the move"),
+            "the moved thread's first prompt was not seeded: {seeded:?}"
+        );
+        ensure!(send("and again").await? == "echo: and again");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("move seed test timed out")?
+}
+
 /// A setup failure stays durable across a daemon restart, and an explicit
 /// retry opens the session without waiting for a prompt.
 #[tokio::test]
@@ -4353,7 +4422,7 @@ async fn daemon_restart_restores_selection() -> Result<()> {
             bail!("the interrupted turn did not resume to completion: {resumed:?}");
         };
         ensure!(
-            answer.contains("User: durable")
+            answer.contains("]\ndurable\n")
                 && answer.ends_with("Continue from where you left off."),
             "the resumed turn did not continue the persisted transcript: {answer:?}"
         );

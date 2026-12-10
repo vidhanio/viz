@@ -402,85 +402,24 @@ pub(super) async fn status(
     status.as_deref().map(decode_status).transpose()
 }
 
-pub(super) struct ReplayPrompt {
-    pub(super) prompt: String,
-    pub(super) answer: String,
-}
-
-/// The user's dispatched prompts and their answers, newest first, until
-/// together they exceed `budget` bytes. Rows stream from SQLite, so a long
-/// history is never loaded whole. A prompt never sent to the harness (still
-/// queued, or cancelled before it started) is not part of the session being
-/// handed off; resumes and task results are the server's and left out.
-pub(super) async fn handoff_turns(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    budget: usize,
-) -> Result<Vec<ReplayPrompt>, Error> {
-    let thread_key = thread.stored();
-    let mut turns = Vec::new();
-    let mut size = 0;
-    let mut before: Option<Vec<u8>> = None;
-    while size <= budget {
-        let row = sqlx::query_as!(
-            ReplayRow,
-            "SELECT id, prompt_text, answer FROM runs
-             WHERE thread = ?1 AND kind = 'prompt' AND prompt_entry IS NOT NULL
-               AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-               AND (?2 IS NULL OR id < ?2)
-             ORDER BY id DESC LIMIT 1",
-            thread_key,
-            before,
-        )
-        .fetch_optional(&mut *db)
-        .await?;
-        let Some(row) = row else {
-            break;
-        };
-        before = Some(row.id.clone());
-        let turn = row.into_turn(db).await?;
-        size += turn.prompt.len() + turn.answer.len();
-        turns.push(turn);
-    }
-    Ok(turns)
-}
-
 /// The text of the thread's latest prompt, sent or not.
 pub(super) async fn latest_prompt(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<Option<String>, Error> {
     let thread_key = thread.stored();
-    let row = sqlx::query_as!(
-        ReplayRow,
-        "SELECT id, prompt_text, answer FROM runs WHERE thread = ?1 AND kind = 'prompt'
+    let row = sqlx::query!(
+        "SELECT id, prompt_text FROM runs WHERE thread = ?1 AND kind = 'prompt'
          ORDER BY id DESC LIMIT 1",
         thread_key,
     )
     .fetch_optional(&mut *db)
     .await?;
-    match row {
-        Some(row) => Ok(Some(row.into_turn(db).await?.prompt)),
-        None => Ok(None),
-    }
-}
-
-#[derive(sqlx::FromRow)]
-struct ReplayRow {
-    id: Vec<u8>,
-    prompt_text: String,
-    answer: Option<String>,
-}
-
-impl ReplayRow {
-    async fn into_turn(self, db: &mut SqliteConnection) -> Result<ReplayPrompt, Error> {
-        let prompt =
-            prompts::run_prompt(db, RunId::from_stored(&self.id)?, self.prompt_text).await?;
-        Ok(ReplayPrompt {
-            prompt: prompt.display_text(),
-            answer: self.answer.unwrap_or_default(),
-        })
-    }
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let prompt = prompts::run_prompt(db, RunId::from_stored(&row.id)?, row.prompt_text).await?;
+    Ok(Some(prompt.display_text()))
 }
 
 pub(super) struct Claimed {
@@ -640,7 +579,6 @@ impl Head {
         )
         .execute(&mut *db)
         .await?;
-        bind(db, thread, self.id).await?;
         Ok(Some(Claimed {
             id: self.id,
             entry,
@@ -694,9 +632,13 @@ pub(super) async fn newest_pending(
     .transpose()
 }
 
-/// Binds a starting run to the thread's current segment and the model its
-/// session holds.
-async fn bind(db: &mut SqliteConnection, thread: ThreadId, run: RunId) -> Result<(), Error> {
+/// Binds a run to the thread's current segment and the model its session
+/// holds, as it is sent there.
+pub(super) async fn bind(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    run: RunId,
+) -> Result<(), Error> {
     let session = StoredThread::require(db, thread).await?.saved_session();
     let model = session.held_model();
     let run_key = run.stored();
@@ -1175,27 +1117,6 @@ pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) ->
         return Err(Busy.into());
     }
     Ok(())
-}
-
-/// Whether the harness session holds earlier turns of the thread: a run was
-/// sent to it and has ended. Runs still queued, or cancelled before they
-/// started, were never sent; the run being sent now is not an earlier turn.
-pub(super) async fn has_history(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<bool, Error> {
-    let thread_key = thread.stored();
-    Ok(sqlx::query_scalar!(
-        "SELECT EXISTS (
-            SELECT 1 FROM runs
-            WHERE thread = ?1 AND prompt_entry IS NOT NULL
-              AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-         ) != 0",
-        thread_key,
-    )
-    .fetch_one(db)
-    .await?
-        != 0)
 }
 
 /// What an idle worker does with its thread's runs.

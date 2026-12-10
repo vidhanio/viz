@@ -61,7 +61,8 @@ pub struct SessionLaunch<'a> {
 #[derive(Debug)]
 pub struct Prompt<'a> {
     pub prompt: &'a viz_protocol::Prompt,
-    pub handoff: Option<&'a str>,
+    /// Earlier history the session has not seen, sent ahead of the prompt.
+    pub seed: Option<&'a str>,
     pub cwd: &'a std::path::Path,
     /// The live turn's identity; text run keys extend it.
     pub turn: String,
@@ -636,13 +637,13 @@ impl Session {
             return Err(Error::Cancelled);
         }
         let blocks = self
-            .blocks(input.prompt, input.cwd, input.attachments, input.handoff)
+            .blocks(input.prompt, input.cwd, input.attachments, input.seed)
             .await?;
         let retry = match (&input.retry, self.agent.protocol()) {
             (Some(retry), Protocol::V2) => Some(Attempt {
                 key: retry.turn.clone(),
                 blocks: self
-                    .blocks(retry.prompt, input.cwd, retry.attachments, input.handoff)
+                    .blocks(retry.prompt, input.cwd, retry.attachments, input.seed)
                     .await?,
             }),
             (Some(_), Protocol::V1) | (None, Protocol::V1 | Protocol::V2) => None,
@@ -703,20 +704,17 @@ impl Session {
     }
 
     /// A prompt's content blocks, led by any instructions not yet sent and
-    /// the handoff note.
+    /// the seed.
     async fn blocks(
         &self,
         prompt: &viz_protocol::Prompt,
         cwd: &std::path::Path,
         attachments: &[StoredAttachment],
-        handoff: Option<&str>,
+        seed: Option<&str>,
     ) -> Result<Vec<ContentBlock>> {
         let mut blocks = build_prompt(prompt, cwd, attachments, self.agent.capabilities()).await?;
         let mut preamble = String::new();
-        for text in [self.instructions.as_deref(), handoff]
-            .into_iter()
-            .flatten()
-        {
+        for text in [self.instructions.as_deref(), seed].into_iter().flatten() {
             preamble.push_str(text.trim_end());
             preamble.push_str("\n\n");
         }

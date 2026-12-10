@@ -14,6 +14,7 @@ use viz_protocol::{
     Plan, PlanContent, Segment, SessionMessageRecord, ThreadId, ToolCall, ToolContent, ToolDiff,
     TranscriptEntry, limits, starts_turn,
 };
+use viz_transcript::Seed;
 
 use super::{Workspace, entry_store, threads::require_thread};
 use crate::{
@@ -643,6 +644,32 @@ impl SizedRow {
             },
             wire,
         ))
+    }
+}
+
+/// A seed of `thread`'s history before entry `before`, under `header`, read
+/// back a page at a time until it is full.
+pub(in crate::workspace) async fn seed(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    before: EntryId,
+    header: &str,
+) -> Result<Option<Seed>, Error> {
+    const PAGE: usize = 64;
+    let mut builder = Seed::builder(header, Seed::MAX_BYTES);
+    let mut anchor = before;
+    loop {
+        let page = visible(&mut *db, thread, Some(anchor), Direction::Back, false, PAGE).await?;
+        let full = page.len() < PAGE;
+        for (entry, _) in page {
+            anchor = entry.id;
+            if !builder.push(entry) {
+                return Ok(builder.finish());
+            }
+        }
+        if full {
+            return Ok(builder.finish());
+        }
     }
 }
 

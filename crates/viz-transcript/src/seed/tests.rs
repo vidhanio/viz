@@ -22,19 +22,32 @@ fn budget() -> impl Strategy<Value = usize> {
     prop_oneof![4 => 0_usize..500, 4 => 500_usize..10_000, 1 => any::<usize>()]
 }
 
+/// Builds a seed from `entries`, oldest first, offering them newest first.
+fn seed(header: &str, entries: &[Entry], budget: usize) -> Option<Seed> {
+    let mut builder = Seed::builder(header, budget);
+    for entry in entries.iter().rev() {
+        if !builder.push(entry.clone()) {
+            break;
+        }
+    }
+    builder.finish()
+}
+
 proptest! {
+    /// A seed holds the newest eligible entries back to the floor or the
+    /// first that did not fit, in order, within its budget.
     #[test]
-    fn partitions_history(
-        rows in proptest::collection::vec((0..12_u8, "[é🦀a ]{0,30}", 0..2400_usize), 0..50),
+    fn holds_the_newest_history_that_fits(
+        rows in proptest::collection::vec((0..12_u8, "[é🦀a /]{0,30}", 0..2400_usize), 0..50),
         budget in budget(),
-        reason in "[é🦀a ]{0,60}",
+        header in "[é🦀a ]{0,60}",
     ) {
         let mut entries = Vec::new();
+        // Each eligible entry since the latest floor, with its role.
         let mut eligible = Vec::new();
-        let mut expected_floor = None;
         let mut last_tool = None;
         for (index, (kind, text, size)) in rows.into_iter().enumerate() {
-            let id = EntryId::from_u128(index as u128);
+            let id = EntryId::from_u128(index as u128 + 1);
             let visible = !text.trim().is_empty();
             let segment = || Segment {
                 text: text.clone(),
@@ -58,12 +71,12 @@ proptest! {
                 ),
                 4 | 5 => {
                     let status = if kind == 4 {
-                        expected_floor = Some(id);
                         eligible.clear();
                         CompactionStatus::Completed
                     } else {
                         CompactionStatus::InProgress
                     };
+                    let role = (kind == 4).then_some("summary of everything earlier");
                     (transcript(Body::Compaction(Compaction {
                         id: String::new(),
                         status,
@@ -73,7 +86,7 @@ proptest! {
                         tokens_after: None,
                         started_at: 0,
                         ended_at: 0,
-                    })), None)
+                    })), role.filter(|_| visible && size > 0))
                 }
                 6 => (EntryData::Run(RunEnd {
                     stop_reason: None,
@@ -102,19 +115,14 @@ proptest! {
             entries.push(Entry { id, data, rev: 0, full: None });
         }
 
-        let full = Seed::render(&reason, &entries, usize::MAX);
-        if full.included.len() == eligible.len() {
-            prop_assert_eq!(Seed::render(&reason, &entries, full.text.len()), full);
-        }
-
-        let seed = Seed::render(&reason, &entries, budget);
+        let Some(seed) = seed(&header, &entries, budget) else {
+            prop_assert!(eligible.is_empty(), "history went unrendered");
+            return Ok(());
+        };
         prop_assert!(seed.text.len() <= budget.min(Seed::MAX_BYTES));
-        prop_assert_eq!(seed.floor, expected_floor);
-        prop_assert!(seed.included.len() <= eligible.len());
-        let (excluded, included) = eligible.split_at(eligible.len() - seed.included.len());
+        let (omitted, included) = eligible.split_at(eligible.len() - seed.included.len());
         prop_assert_eq!(&seed.included, &included.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        let omitted = excluded.first().zip(excluded.last()).map(|(first, last)| EntryRange { oldest: first.0, newest: last.0 });
-        prop_assert_eq!(seed.omitted, omitted);
+        prop_assert_eq!(seed.omitted_through, omitted.last().map(|(id, _)| *id));
 
         let mut remaining = seed.text.as_str();
         for (id, role) in included {
@@ -122,6 +130,21 @@ proptest! {
             let next = remaining.split_once(&provenance);
             prop_assert!(next.is_some(), "missing or out-of-order provenance {provenance}");
             remaining = next.unwrap_or_default().1;
+        }
+    }
+
+    /// Quoted history holds no slash command at a line start and cannot close
+    /// the seed's block.
+    #[test]
+    fn quoted_history_stays_inert(text in "(/[a-z]{1,4}|</context>|[a /\n]){0,40}") {
+        let quoted = quote(&text);
+        prop_assert!(!quoted.contains("</context>"));
+        for line in quoted.lines() {
+            let command = line.strip_prefix('/').is_some_and(|rest| {
+                rest.starts_with(|letter: char| letter.is_ascii_alphabetic())
+                    && !rest.split_whitespace().next().is_some_and(|word| word.contains('/'))
+            });
+            prop_assert!(!command, "{line:?} reads as a command");
         }
     }
 
@@ -144,7 +167,9 @@ proptest! {
             id: EntryId::from_u128(index as u128 + 1), data, rev: 0, full: None,
         }).collect();
 
-        let seed = Seed::render("New harness", &entries, usize::MAX);
+        let Some(seed) = seed("New harness", &entries, usize::MAX) else {
+            return Err(TestCaseError::fail("the history went unrendered"));
+        };
         prop_assert_eq!(seed.included, [original, entries[1].id]);
         prop_assert!(!seed.text.contains("original title"));
         prop_assert!(!seed.text.contains("intermediate title"));

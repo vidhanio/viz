@@ -19,8 +19,8 @@
 //!
 //! A missing method can trigger the same fallback as an absent capability.
 //! Other errors propagate because the operation may already have taken effect.
-//! The caller controls the replay text and its context budget. A handoff is
-//! included as historical context alongside the first new user prompt.
+//! The caller controls the replay text and its context budget. A seed of
+//! earlier history is sent as context alongside a new session's prompt.
 //! A v2 prompt carries the caller's idempotency key, so a retried prompt is
 //! inserted at most once.
 //! Rich reports remain on the library boundary until a caller maps them into

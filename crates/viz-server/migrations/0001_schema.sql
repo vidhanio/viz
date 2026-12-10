@@ -27,32 +27,31 @@ CREATE TABLE threads (
     thinking TEXT,
     settled_at INTEGER,
     last_input_at INTEGER,
-    -- The launch selection the session has not yet adopted, and the earlier
-    -- turns its next prompt must carry.
+    -- The launch selection the session has not yet adopted.
     selection_model TEXT,
     selection_thinking TEXT,
-    handoff TEXT CHECK (handoff IN ('moved', 'reopened')),
-    handoff_from TEXT,
     -- Why setup failed, until a session opens or the thread moves.
     setup_failure_reason TEXT CHECK (setup_failure_reason IN (
         'spawn', 'timeout', 'unsupported', 'invalid_option', 'auth', 'unknown'
     )),
     setup_failure_detail TEXT,
-    CHECK ((handoff IS 'moved') = (handoff_from IS NOT NULL)),
     CHECK ((setup_failure_reason IS NULL) = (setup_failure_detail IS NULL))
 ) STRICT;
 
 CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
 
--- The harness sessions a thread continued in, in order. The open segment is
--- the thread's current one: the session its next prompt goes to, and what
--- that session last reported. A thread starts with one, and a new one opens
--- when the session it is bound to is replaced.
+-- The native harness sessions a thread continued in, in order. The open
+-- segment is the thread's current one: the session its next prompt goes to,
+-- and what that session last reported. A thread starts with one; a fresh
+-- session opens another once the current one is used, and a move ends it.
+-- `session_id` is set while the harness can restore the session; `cwd` is
+-- the directory it runs in.
 CREATE TABLE segments (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     harness TEXT NOT NULL,
+    cwd TEXT NOT NULL,
     session_id TEXT,
     images INTEGER NOT NULL DEFAULT 0 CHECK (images IN (0, 1)),
     audio INTEGER NOT NULL DEFAULT 0 CHECK (audio IN (0, 1)),
@@ -73,8 +72,8 @@ CREATE UNIQUE INDEX segments_session ON segments(harness, session_id) WHERE sess
 CREATE TRIGGER threads_first_segment
 AFTER INSERT ON threads
 BEGIN
-    INSERT INTO segments (id, thread, harness, opened_at)
-    VALUES (randomblob(16), new.id, new.harness, new.updated_at);
+    INSERT INTO segments (id, thread, harness, cwd, opened_at)
+    VALUES (randomblob(16), new.id, new.harness, new.cwd, new.updated_at);
 END;
 
 CREATE TRIGGER segments_closed_is_final

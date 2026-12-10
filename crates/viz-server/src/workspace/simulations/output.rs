@@ -122,7 +122,7 @@ async fn turn(
         .prompt(
             Prompt {
                 prompt: &prompt,
-                handoff: None,
+                seed: None,
                 cwd: &sim.config.cwd,
                 turn: run.to_string(),
                 attachments: &[],

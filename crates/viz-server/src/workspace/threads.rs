@@ -31,6 +31,7 @@ use super::{
     now, projects, requests,
     reservations::Reservation,
     runs::{self, NewRun, Origin},
+    segments,
     session_store::{self, SessionColumns},
     supervisor::{ThreadMsg, supervisor_closed},
     transcript::{self, serialized_len, truncate_owned},
@@ -50,24 +51,18 @@ fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selectio
 impl Workspace {
     /// Forks an existing thread into a new thread with a copy of its
     /// conversation history. Attempts native ACP `session/fork` when advertised
-    /// and the source thread holds a saved session ID, falling back cleanly to
-    /// a fresh session with handoff context when unsupported.
+    /// and the source thread holds a restorable session; otherwise the fork's
+    /// first session starts fresh and is seeded with the copied history.
     pub(crate) async fn fork_thread(self: &Arc<Self>, args: ForkThread) -> Result<Launched, Error> {
         validate_title(args.title.as_deref())?;
         let source_id = args.thread;
-        let (source, has_history) = self
+        let source = self
             .db
-            .read(async move |db| {
-                let source = StoredThread::require(db, source_id).await?;
-                let has_history = runs::has_history(db, source_id).await?;
-                Ok((source, has_history))
-            })
+            .read(async move |db| StoredThread::require(db, source_id).await)
             .await?;
         let new_thread = ThreadId::new();
-        let session = self
-            .prepare_forked_session(&source, new_thread, has_history)
-            .await?;
-        self.commit_forked_thread(source, new_thread, args.title, session)
+        let forked = self.prepare_forked_session(&source, new_thread).await?;
+        self.commit_forked_thread(source, new_thread, args.title, forked)
             .await
     }
 
@@ -75,10 +70,9 @@ impl Workspace {
         &self,
         source: &StoredThread,
         new_thread: ThreadId,
-        has_history: bool,
-    ) -> Result<SavedSession, Error> {
+    ) -> Result<ForkedSession, Error> {
         let forked = if source.session.can_fork
-            && let Some(source_session_id) = source.session.session_id.as_deref()
+            && let Some(source_session_id) = source.session.restorable.as_deref()
         {
             let (_, config) = self.harness(Some(&source.harness))?;
             let mut setup = viz_acp::SessionSetup::new(&source.cwd);
@@ -109,17 +103,21 @@ impl Workspace {
             selection: source.session.selection.clone(),
             ..SavedSession::default()
         };
-        if let Some(forked) = forked {
-            session.session_id = Some(forked.session_id);
-            if !forked.options.is_empty() {
-                session.options = forked.options;
-            }
-            session.attachments = forked.attachments;
-            session.can_fork = forked.can_fork;
-        } else if has_history {
-            session.handoff = Some(Handoff::Reopened);
+        let Some(forked) = forked else {
+            return Ok(ForkedSession {
+                session,
+                native: None,
+            });
+        };
+        if !forked.options.is_empty() {
+            session.options = forked.options;
         }
-        Ok(session)
+        session.attachments = forked.attachments;
+        session.can_fork = forked.can_fork;
+        Ok(ForkedSession {
+            session,
+            native: Some(forked.session_id),
+        })
     }
 
     async fn commit_forked_thread(
@@ -127,10 +125,9 @@ impl Workspace {
         source: StoredThread,
         new_thread: ThreadId,
         explicit_title: Option<String>,
-        session: SavedSession,
+        ForkedSession { session, native }: ForkedSession,
     ) -> Result<Launched, Error> {
         let source_id = source.id;
-        let session_id_for_clone = session.session_id.clone();
         let (title, user_title) = match explicit_title {
             Some(title) => (title, true),
             None => (source.title, false),
@@ -167,14 +164,12 @@ impl Workspace {
                     &source.additional_directories,
                 )
                 .await?;
-                let entry_map = transcript::clone_entries(
-                    tx,
-                    source_id,
-                    new_thread,
-                    session_id_for_clone.as_deref(),
-                )
-                .await?;
+                let entry_map =
+                    transcript::clone_entries(tx, source_id, new_thread, native.as_deref()).await?;
                 runs::clone_settled_runs(tx, source_id, new_thread, &entry_map).await?;
+                if let Some(native) = &native {
+                    segments::fork_native(tx, new_thread, native).await?;
+                }
                 Ok(Launched {
                     thread: new_thread,
                     run: None,
@@ -824,15 +819,12 @@ impl LaunchRequest {
     }
 }
 
-/// Why a thread continues in a new session whose first prompt carries its
-/// earlier turns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::workspace) enum Handoff {
-    /// It moved away from this directory. Harnesses differ in whether a
-    /// restored session follows a new one.
-    Moved { from: String },
-    /// The harness could not reopen the thread's session.
-    Reopened,
+/// A fork's session before it is committed: what it copies from its
+/// source, and the native fork of the source's session, when the harness
+/// made one.
+struct ForkedSession {
+    session: SavedSession,
+    native: Option<String>,
 }
 
 /// An accepted configuration batch, pending until its thread task reports the
@@ -850,7 +842,9 @@ pub(in crate::workspace) struct Configuration {
 /// and commands are what it last reported.
 #[derive(Debug, Clone, Default)]
 pub(in crate::workspace) struct SavedSession {
-    pub(in crate::workspace) session_id: Option<String>,
+    /// The current segment's session, when the harness can restore it.
+    /// `segments` writes it; `save` leaves it alone.
+    pub(in crate::workspace) restorable: Option<String>,
     pub(in crate::workspace) options: Vec<ConfigOption>,
     pub(in crate::workspace) commands: Vec<Command>,
     pub(in crate::workspace) subagents: Vec<SubagentInfo>,
@@ -864,8 +858,6 @@ pub(in crate::workspace) struct SavedSession {
     /// The harness's latest title for the session.
     pub(in crate::workspace) title: Option<String>,
     pub(in crate::workspace) selection: Option<Selection>,
-    /// The earlier turns the next prompt must carry, and why.
-    pub(in crate::workspace) handoff: Option<Handoff>,
 }
 
 impl SavedSession {
@@ -968,8 +960,6 @@ struct ThreadRow {
     context_size: Option<i64>,
     selection_model: Option<String>,
     selection_thinking: Option<String>,
-    handoff: Option<String>,
-    handoff_from: Option<String>,
     setup_failure_reason: Option<String>,
     setup_failure_detail: Option<String>,
     session_audio: i64,
@@ -992,8 +982,6 @@ impl ThreadRow {
                 context_size: self.context_size,
                 selection_model: self.selection_model,
                 selection_thinking: self.selection_thinking,
-                handoff: self.handoff,
-                handoff_from: self.handoff_from,
             },
         )
         .await?;
@@ -1101,7 +1089,7 @@ impl StoredThread {
                     t.parent, t.parent_environment, t.archived, t.unread, t.model, t.thinking,
                     t.settled_at, s.session_id, s.images AS session_images,
                     s.title AS session_title, s.context_used, s.context_size,
-                    t.selection_model, t.selection_thinking, t.handoff, t.handoff_from,
+                    t.selection_model, t.selection_thinking,
                     t.setup_failure_reason, t.setup_failure_detail, s.audio AS session_audio,
                     s.can_fork AS session_can_fork
              FROM threads t JOIN segments s ON s.thread = t.id AND s.closed_at IS NULL
@@ -1744,17 +1732,6 @@ pub(crate) fn update(
     })
 }
 
-/// The handoff a move leaves for the next prompt. One still waiting for its
-/// prompt stays as it is.
-#[must_use]
-pub(crate) fn handoff<T>(
-    has_history: bool,
-    prior: Option<T>,
-    moved: impl FnOnce() -> T,
-) -> Option<T> {
-    prior.or_else(|| has_history.then(moved))
-}
-
 /// Why a thread cannot be triaged as asked.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum TriageRejection {
@@ -1938,54 +1915,6 @@ pub(crate) fn enqueue(current: String, prompt: &str) -> String {
     } else {
         current
     }
-}
-
-/// The size of a handoff. The newest turn is kept even when it alone is
-/// larger, in part.
-pub(crate) const HANDOFF_BYTES: usize = 24 * 1024;
-
-/// Why a conversation continues in a new session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reason<'a> {
-    /// Its thread moved to another directory.
-    Moved { from: &'a str, to: &'a str },
-    /// Its harness could not reopen the session it was in.
-    Reopened,
-}
-
-/// Build the handoff using transcript turns supplied newest first.
-#[must_use]
-pub(crate) fn note<'a>(
-    reason: Reason<'_>,
-    newest_first: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> String {
-    let reason = match reason {
-        Reason::Moved { from, to } => {
-            format!(
-                "The working directory moved from {from} to {to}. This conversation continues in a new session"
-            )
-        }
-        Reason::Reopened => "The agent could not reopen its earlier session, so this conversation continues in a new one".to_owned(),
-    };
-    let mut turns = Vec::new();
-    let mut size = 0;
-    for (prompt, answer) in newest_first {
-        let mut turn = format!("User: {prompt}\n\nAssistant: {answer}\n\n");
-        if turns.is_empty() && turn.len() > HANDOFF_BYTES {
-            turn.truncate(turn.floor_char_boundary(HANDOFF_BYTES));
-            turn.push_str("…\n\n");
-        }
-        size += turn.len();
-        if size > HANDOFF_BYTES && !turns.is_empty() {
-            break;
-        }
-        turns.push(turn);
-    }
-    turns.reverse();
-    format!(
-        "<context>\n{reason}; its earlier turns, oldest first:\n\n{}</context>\n\n",
-        turns.concat()
-    )
 }
 
 /// The model and thinking labels come from the selected choices in the latest
