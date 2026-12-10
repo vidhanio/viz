@@ -11,6 +11,7 @@ mod launch;
 mod operation;
 mod project;
 mod question;
+mod schema;
 mod send;
 mod thread;
 mod wait;
@@ -67,6 +68,13 @@ enum Command {
     },
     /// Print the config file location and the effective server connection.
     Config {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print every operation the server answers: its wire name, who may
+    /// call it, and the command that runs it alone.
+    Schema {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -175,6 +183,7 @@ impl Setup {
                 Ok(Exit::Success)
             }
             Command::Config { json } => self.print_config(json),
+            Command::Schema { json } => schema::print(json),
             Command::Status { json } => {
                 Self::logging("viz_client=warn");
                 let endpoint = self.endpoint()?;

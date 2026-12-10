@@ -8,7 +8,7 @@ This file is the single architectural source of truth (no separate `docs/` direc
 
 | Crate | Owns | Must NOT depend on |
 |---|---|---|
-| `viz-protocol` | Shared wire types, IDs, RPC contracts | Any other `viz-*` crate |
+| `viz-protocol` | Shared wire types, IDs, RPC contracts, and the `operations!` registry that server dispatch, CLI commands, and `viz schema` are generated from | Any other `viz-*` crate |
 | `viz-transcript` | Transcript fold + canonical presentation copy (`present`) | Anything beyond `viz-protocol` |
 | `viz-config` | Configuration parsing and endpoint resolution | Client/server/UI crates |
 | `viz-rpc` | Local Unix socket + SSH transport and JSON-RPC framing | `viz-client`, `viz-server`, UI |
