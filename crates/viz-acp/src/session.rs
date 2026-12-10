@@ -636,18 +636,21 @@ impl Session {
         if input.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let blocks = self
-            .blocks(input.prompt, input.cwd, input.attachments, input.seed)
-            .await?;
+        // The first message sent leads with the preamble: the retry when
+        // there is one, else the prompt. Neither repeats it.
+        let mut preamble = self.preamble(input.seed);
         let retry = match (&input.retry, self.agent.protocol()) {
             (Some(retry), Protocol::V2) => Some(Attempt {
                 key: retry.turn.clone(),
                 blocks: self
-                    .blocks(retry.prompt, input.cwd, retry.attachments, input.seed)
+                    .blocks(retry.prompt, input.cwd, retry.attachments, preamble.take())
                     .await?,
             }),
             (Some(_), Protocol::V1) | (None, Protocol::V1 | Protocol::V2) => None,
         };
+        let blocks = self
+            .blocks(input.prompt, input.cwd, input.attachments, preamble)
+            .await?;
         if input.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -703,22 +706,27 @@ impl Session {
         }
     }
 
-    /// A prompt's content blocks, led by any instructions not yet sent and
-    /// the seed.
-    async fn blocks(
-        &self,
-        prompt: &viz_protocol::Prompt,
-        cwd: &std::path::Path,
-        attachments: &[StoredAttachment],
-        seed: Option<&str>,
-    ) -> Result<Vec<ContentBlock>> {
-        let mut blocks = build_prompt(prompt, cwd, attachments, self.agent.capabilities()).await?;
+    /// What leads the first message of a turn: any instructions not yet
+    /// sent, and `seed`.
+    fn preamble(&self, seed: Option<&str>) -> Option<String> {
         let mut preamble = String::new();
         for text in [self.instructions.as_deref(), seed].into_iter().flatten() {
             preamble.push_str(text.trim_end());
             preamble.push_str("\n\n");
         }
-        if !preamble.is_empty() {
+        (!preamble.is_empty()).then_some(preamble)
+    }
+
+    /// A prompt's content blocks, led by `preamble`.
+    async fn blocks(
+        &self,
+        prompt: &viz_protocol::Prompt,
+        cwd: &std::path::Path,
+        attachments: &[StoredAttachment],
+        preamble: Option<String>,
+    ) -> Result<Vec<ContentBlock>> {
+        let mut blocks = build_prompt(prompt, cwd, attachments, self.agent.capabilities()).await?;
+        if let Some(preamble) = preamble {
             match blocks.first_mut() {
                 Some(ContentBlock::Text(text)) => text.text.insert_str(0, &preamble),
                 _ => blocks.insert(0, ContentBlock::from(preamble)),
