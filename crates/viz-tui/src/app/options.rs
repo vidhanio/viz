@@ -932,6 +932,13 @@ pub fn chose(app: &mut App, pick: Pick) {
     };
     match choice {
         Choice::Thread(thread) => app.switch_to(thread, None),
+        Choice::PeerThread {
+            environment,
+            thread,
+        } => {
+            super::draft::leave_draft(app);
+            app.reset_for_environment(&environment, Some(thread));
+        }
         Choice::Option {
             id,
             category,
@@ -973,7 +980,7 @@ fn choose_environment(app: &mut App, environment: &str) {
         app.flash(format!("Already on {environment}"));
     } else {
         super::draft::leave_draft(app);
-        app.reset_for_environment(environment);
+        app.reset_for_environment(environment, None);
     }
 }
 

@@ -30,7 +30,7 @@ pub fn agents(app: &App) -> Vec<Agent> {
         .map(|child| Agent {
             title: child.title.to_owned(),
             standing: Standing::for_subagent(child.delivery, child.summary),
-            thread: (child.can_open && child.environment.is_none()).then_some(child.id),
+            thread: child.can_open.then_some(child.id),
             id: child.id,
             delegated: child.delivery.is_some(),
             environment: child.environment.map(str::to_owned),
@@ -73,9 +73,14 @@ pub(super) fn open_agents(app: &mut App) {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
-            let value = agent
-                .thread
-                .map_or(Choice::ChildThread(agent.id), Choice::Thread);
+            let value = match (agent.thread, agent.environment) {
+                (Some(thread), None) => Choice::Thread(thread),
+                (Some(thread), Some(environment)) => Choice::PeerThread {
+                    environment,
+                    thread,
+                },
+                (None, _) => Choice::ChildThread(agent.id),
+            };
             Item {
                 label: agent.title,
                 detail,
@@ -190,16 +195,72 @@ pub(super) fn open_parent(app: &mut App) {
         .summary()
         .map(|summary| (summary.parent, summary.parent_environment.clone()))
     {
-        Some((Some(parent), environment))
-            if environment
-                .as_deref()
-                .is_none_or(|environment| environment == app.ctx.environment) =>
-        {
-            app.switch_to(parent, None);
+        Some((Some(parent), Some(environment))) if environment != app.ctx.environment => {
+            super::draft::leave_draft(app);
+            app.reset_for_environment(&environment, Some(parent));
         }
-        Some((Some(_), Some(environment))) => {
-            app.flash(format!("The parent thread runs on {environment}"));
-        }
-        _ => app.flash("This thread is not a subagent"),
+        Some((Some(parent), _)) => app.switch_to(parent, None),
+        Some((None, _)) | None => app.flash("This thread is not a subagent"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viz_client::{
+        SessionHandle,
+        protocol::{ChildThread, RunStatus, WorkspaceSnapshot},
+        workspace::WorkspaceReplica,
+    };
+
+    use super::*;
+    use crate::app::{Context, Settings, options};
+
+    /// Opening a subagent another environment runs switches to that
+    /// environment with the child open, as the desktop does.
+    #[test]
+    fn a_remote_child_opens_on_its_environment() {
+        const PARENT: ThreadId = ThreadId::from_u128(1);
+        const CHILD: ThreadId = ThreadId::from_u128(2);
+
+        let context = Context {
+            same_host: true,
+            environment: "local".into(),
+            cwd: std::env::temp_dir(),
+        };
+        let (updates, _updates) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            context,
+            Settings::default(),
+            SessionHandle::detached(),
+            updates,
+        );
+        app.thread = Some(PARENT);
+        app.workspace = Some(WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                projects: Vec::new(),
+                draft_summaries: Vec::new(),
+                threads: Vec::new(),
+                delegated: vec![ChildThread {
+                    id: CHILD,
+                    parent: PARENT,
+                    environment: "peer".into(),
+                    started: true,
+                    run: None,
+                    status: RunStatus::Running,
+                    reachable: true,
+                    title: "remote child".into(),
+                    result: None,
+                    error: None,
+                }],
+            },
+        ));
+
+        open_agents(&mut app);
+        let pick = app.pick.take().expect("the subagents picker opens");
+        options::chose(&mut app, pick);
+
+        assert_eq!(app.ctx.environment, "peer");
+        assert_eq!(app.thread, Some(CHILD));
     }
 }

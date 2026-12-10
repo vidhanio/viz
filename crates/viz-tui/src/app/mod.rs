@@ -148,6 +148,11 @@ pub type Pick = Picker<Choice>;
 #[derive(Debug, Clone)]
 pub enum Choice {
     Thread(ThreadId),
+    /// A thread another environment owns.
+    PeerThread {
+        environment: String,
+        thread: ThreadId,
+    },
     Option {
         id: String,
         category: Option<String>,
@@ -640,11 +645,12 @@ impl App {
         }
     }
 
-    pub fn reset_for_environment(&mut self, environment: &str) {
+    /// Reconnects to `environment`, opening `thread` there.
+    pub fn reset_for_environment(&mut self, environment: &str, thread: Option<ThreadId>) {
         environment.clone_into(&mut self.ctx.environment);
         self.ctx.same_host = false;
         self.settings = Settings::default();
-        self.thread = None;
+        self.thread = thread;
         self.state = None;
         self.workspace = None;
         self.harnesses.clear();
@@ -666,7 +672,8 @@ impl App {
         self.screen = Screen::Reset;
         self.session = None;
         self.watch = None;
-        self.handle.switch_environment(environment.to_owned(), None);
+        self.handle
+            .switch_environment(environment.to_owned(), thread);
         self.say(Line::styled(
             format!("── environment: {environment} ──"),
             theme::dim(),
