@@ -240,6 +240,15 @@ macro_rules! operations {
                 Set: service $crate::SaveDraft => "draft.save", DraftWritten, OP, revisioned, Small;
                 Clear: service $crate::DeleteDraft => "draft.delete", DraftWritten, OP, revisioned, Small;
             }
+            cli "project" ProjectOperation {
+                Add: service $crate::CreateProject => "project.create", ProjectResult, OP_PEER, plain, Small;
+                List: service $crate::ListProjects => "projects.list", ProjectList, OP_PEER, plain, Small;
+                Branches: service $crate::ListBranches => "project.branches", BranchList, OP_PEER, plain, Small;
+                Worktrees: service $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER, plain, Small;
+                RemoveWorktree: service $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER, plain, Small;
+                Diff: service $crate::ReadGitDiff => "git.diff", GitDiff, OP, plain, Small;
+                Files: service $crate::SearchFiles => "files.search", FileList, OP, plain, Small;
+            }
             internal {
                 service $crate::ReadBlob => "blob.read", BlobContent, OP, plain, Bulk;
                 service $crate::ReadFileBytes => "file.read", FileBytes, OP, plain, Bulk;
@@ -259,16 +268,12 @@ macro_rules! operations {
                 service $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned, Small;
                 service $crate::CancelWork => "thread.cancel_work", Empty, OP, plain, Small;
                 service $crate::CancelDelivery => "delivery.cancel", DeliveryCancelled, OP_PEER, plain, Small;
-                service $crate::ListProjects => "projects.list", ProjectList, OP_PEER, plain, Small;
-                service $crate::CreateProject => "project.create", ProjectResult, OP_PEER, plain, Small;
                 service $crate::RenameProject => "project.rename", Empty, OP_PEER, revisioned, Small;
                 service $crate::BrowseFolders => "folders.browse", FolderEntries, OP, plain, Small;
                 checkout $crate::WatchGit => "git.watch", GitSnapshot, OP, plain, Small;
                 checkout $crate::UnwatchGit => "git.unwatch", Empty, OP, plain, Small;
                 service $crate::ReadGitStatus => "git.status", GitStatus, OP, plain, Small;
-                service $crate::ReadGitDiff => "git.diff", GitDiff, OP, plain, Small;
                 service $crate::RemoveProject => "project.remove", Empty, OP_PEER, plain, Small;
-                service $crate::SearchFiles => "files.search", FileList, OP, plain, Small;
                 service $crate::ReadFile => "files.read", FileContent, OP, plain, Small;
                 service $crate::LaunchThread => "thread.launch", Launched, OP_PEER, plain, Small;
                 service $crate::SendInput => "thread.send", Sent, OP_PEER, plain, Small;
@@ -276,9 +281,6 @@ macro_rules! operations {
                 session $crate::WatchWorkspace => "workspace.watch", DirectoryPage, OP, plain, Small;
                 session $crate::Unwatch => "thread.unwatch", Empty, OP, plain, Small;
                 service $crate::AnswerRequest => "thread.answer", AnsweredRequest, OP_PEER, plain, Small;
-                service $crate::ListBranches => "project.branches", BranchList, OP_PEER, plain, Small;
-                service $crate::ListWorktrees => "worktrees.list", WorktreeList, OP_PEER, plain, Small;
-                service $crate::RemoveWorktree => "worktree.remove", Empty, OP_PEER, plain, Small;
             }
         }
     };

@@ -1,22 +1,23 @@
 //! `viz project`: registered projects, their branches and worktrees, and the
 //! Git status, diff, and files of their checkouts, with or without threads.
 
-use std::{io, path::Path};
+use std::{future::ready, io, path::Path};
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use viz_client::{
     Client,
     protocol::{
-        CreateProject, FileRoot, FileSearchKind, GitCheckout, GitDiff, GitDiffContent,
-        GitDiffLineKind, GitFileDiff, GitStatus, ListBranches, ListProjects, ListWorktrees,
-        Project, ReadGitDiff, ReadGitStatus, RemoveProject, RemoveWorktree, RenameProject,
-        SearchFiles,
+        BranchList, CreateProject, Empty, FileList, FileRoot, FileSearchKind, GitCheckout, GitDiff,
+        GitDiffContent, GitDiffLineKind, GitFileDiff, GitStatus, ListBranches, ListProjects,
+        ListWorktrees, Project, ProjectList, ProjectResult, ReadGitDiff, ReadGitStatus,
+        RemoveProject, RemoveWorktree, RenameProject, SearchFiles, WorktreeList,
     },
 };
 
 use crate::{
     context::{Context, Exit, WireName as _, WriteText},
     error::{Error, Result},
+    operation::{Leaf, ProjectOperation},
 };
 
 /// A project as the command line names it: its path, name, or ID.
@@ -61,42 +62,10 @@ impl ProjectRef {
 /// `viz project`.
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommand {
-    /// Register a directory as a project.
-    Add {
-        /// The directory; a relative path is resolved here when the server
-        /// shares this machine, and `~` on the server.
-        path: String,
-        /// Display name; defaults to the directory's name.
-        #[arg(long)]
-        name: Option<String>,
-    },
-    /// List registered projects.
-    List,
     /// Rename a project.
     Rename { project: ProjectRef, name: String },
     /// Unregister a project. Its directory and threads stay.
     Remove { project: ProjectRef },
-    /// List the branches a new worktree can start from.
-    Branches {
-        project: ProjectRef,
-        /// Only branches whose names contain this.
-        #[arg(long)]
-        query: Option<String>,
-        /// At most this many.
-        #[arg(short = 'n', long, default_value_t = 50)]
-        limit: u16,
-    },
-    /// List the worktrees of a project's repository and the threads in each.
-    Worktrees { project: ProjectRef },
-    /// Remove a clean worktree viz created that no thread uses. Its branch
-    /// is kept.
-    RemoveWorktree {
-        /// The worktree's root directory.
-        path: String,
-        /// Also discard its uncommitted changes and untracked files.
-        #[arg(long)]
-        force: bool,
-    },
     /// Show the branch and changed files of every worktree of a project's
     /// repository, or of one.
     Status {
@@ -105,39 +74,13 @@ pub enum ProjectCommand {
         #[arg(long)]
         worktree: Option<String>,
     },
-    /// Show the staged and unstaged changes of a project's checkout, or of
-    /// another of its worktrees.
-    Diff {
-        project: ProjectRef,
-        /// This worktree's root directory instead of the project's checkout.
-        #[arg(long)]
-        worktree: Option<String>,
-    },
-    /// Search a project's files by path.
-    Files {
-        project: ProjectRef,
-        /// A fuzzy path query; empty lists the first files.
-        #[arg(default_value = "")]
-        query: String,
-        /// At most this many, from 1 to 200.
-        #[arg(short = 'n', long, default_value_t = 50)]
-        limit: u16,
-    },
+    #[command(flatten)]
+    Operation(ProjectOperation),
 }
 
 impl ProjectCommand {
     pub async fn run(self, context: &Context) -> Result<Exit> {
         match self {
-            Self::Add { path, name } => Self::add(context, path, name).await,
-            Self::List => {
-                let projects = context.client.request(&ListProjects {}).await?.projects;
-                context.print(&projects, |out| {
-                    for project in &projects {
-                        writeln!(out, "{:<20} {}", project.name, project.path)?;
-                    }
-                    Ok(())
-                })
-            }
             Self::Rename { project, name } => Self::rename(context, &project, name).await,
             Self::Remove { project } => {
                 let project = project.resolve(&context.client).await?;
@@ -148,60 +91,9 @@ impl ProjectCommand {
                     .await?;
                 context.print(&project, |out| writeln!(out, "removed {}", project.path))
             }
-            Self::Branches {
-                project,
-                query,
-                limit,
-            } => Self::branches(context, &project, query, limit).await,
-            Self::Worktrees { project } => Self::worktrees(context, &project).await,
-            Self::RemoveWorktree { path, force } => {
-                context
-                    .client
-                    .request(&RemoveWorktree {
-                        path: path.clone(),
-                        force,
-                    })
-                    .await?;
-                context.print(&path, |out| writeln!(out, "removed {path}"))
-            }
             Self::Status { project, worktree } => Self::status(context, &project, worktree).await,
-            Self::Diff { project, worktree } => {
-                let project = project.path(&context.client).await?;
-                let diff = context
-                    .client
-                    .request(&ReadGitDiff {
-                        checkout: GitCheckout::Project { project, worktree },
-                    })
-                    .await?;
-                context.print(&diff, |out| diff.write_text(out))
-            }
-            Self::Files {
-                project,
-                query,
-                limit,
-            } => Self::files(context, &project, query, limit).await,
+            Self::Operation(operation) => operation.run(context).await,
         }
-    }
-
-    async fn add(context: &Context, path: String, name: Option<String>) -> Result<Exit> {
-        let local = Path::new(&path);
-        let path = if context.same_host && local.is_relative() && !path.starts_with('~') {
-            let absolute = std::fs::canonicalize(local).map_err(|source| Error::Check {
-                path: local.to_owned(),
-                source,
-            })?;
-            absolute.display().to_string()
-        } else {
-            path
-        };
-        let project = context
-            .client
-            .request(&CreateProject { path, name })
-            .await?
-            .project;
-        context.print(&project, |out| {
-            writeln!(out, "{}  {}", project.name, project.path)
-        })
     }
 
     async fn rename(context: &Context, project: &ProjectRef, name: String) -> Result<Exit> {
@@ -215,67 +107,6 @@ impl ProjectCommand {
             .await?;
         let renamed = ProjectRef(path).resolve(&context.client).await?;
         context.print(&renamed, |out| writeln!(out, "renamed {}", renamed.path))
-    }
-
-    async fn branches(
-        context: &Context,
-        project: &ProjectRef,
-        query: Option<String>,
-        limit: u16,
-    ) -> Result<Exit> {
-        let listed = context
-            .client
-            .request(&ListBranches {
-                project: project.path(&context.client).await?,
-                query,
-                offset: None,
-                limit: Some(limit),
-            })
-            .await?;
-        context.print(&listed, |out| {
-            for branch in &listed.branches {
-                let default = if listed.default.as_ref() == Some(&branch.name) {
-                    "  (default)"
-                } else {
-                    ""
-                };
-                let elsewhere = if branch.checked_out_elsewhere {
-                    "  (checked out elsewhere)"
-                } else {
-                    ""
-                };
-                writeln!(out, "{}{default}{elsewhere}", branch.name)?;
-            }
-            Ok(())
-        })
-    }
-
-    async fn worktrees(context: &Context, project: &ProjectRef) -> Result<Exit> {
-        let worktrees = context
-            .client
-            .request(&ListWorktrees {
-                project: project.path(&context.client).await?,
-            })
-            .await?
-            .worktrees;
-        context.print(&worktrees, |out| {
-            for worktree in &worktrees {
-                let role = match (worktree.main, worktree.managed) {
-                    (true, _) => "main",
-                    (false, true) => "viz",
-                    (false, false) => "other",
-                };
-                let threads: Vec<_> = worktree.threads.iter().map(ToString::to_string).collect();
-                writeln!(
-                    out,
-                    "{}  {}  [{role}]  {}",
-                    worktree.path,
-                    worktree.branch.as_deref().unwrap_or("(detached)"),
-                    threads.join(" ")
-                )?;
-            }
-            Ok(())
-        })
     }
 
     async fn status(
@@ -312,24 +143,219 @@ impl ProjectCommand {
             Ok(())
         })
     }
+}
 
-    async fn files(
+/// Register a directory as a project.
+#[derive(Debug, Args)]
+pub struct AddArgs {
+    /// The directory; a relative path is resolved here when the server
+    /// shares this machine, and `~` on the server.
+    path: String,
+    /// Display name; defaults to the directory's name.
+    #[arg(long)]
+    name: Option<String>,
+}
+
+impl Leaf for CreateProject {
+    type Args = AddArgs;
+
+    fn params(args: &AddArgs, context: &Context) -> impl Future<Output = Result<Self>> {
+        let local = Path::new(&args.path);
+        let path = if context.same_host && local.is_relative() && !args.path.starts_with('~') {
+            std::fs::canonicalize(local)
+                .map(|absolute| absolute.display().to_string())
+                .map_err(|source| Error::Check {
+                    path: local.to_owned(),
+                    source,
+                })
+        } else {
+            Ok(args.path.clone())
+        };
+        ready(path.map(|path| Self {
+            path,
+            name: args.name.clone(),
+        }))
+    }
+
+    fn present(_: AddArgs, _: Self, response: ProjectResult, context: &Context) -> Result<Exit> {
+        let project = response.project;
+        context.print(&project, |out| {
+            writeln!(out, "{}  {}", project.name, project.path)
+        })
+    }
+}
+
+impl Leaf for ListProjects {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(*args))
+    }
+
+    fn present(_: Self, _: Self, response: ProjectList, context: &Context) -> Result<Exit> {
+        let projects = response.projects;
+        context.print(&projects, |out| {
+            for project in &projects {
+                writeln!(out, "{:<20} {}", project.name, project.path)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// List the branches a new worktree can start from.
+#[derive(Debug, Args)]
+pub struct BranchesArgs {
+    project: ProjectRef,
+    /// Only branches whose names contain this.
+    #[arg(long)]
+    query: Option<String>,
+    /// At most this many.
+    #[arg(short = 'n', long, default_value_t = 50)]
+    limit: u16,
+}
+
+impl Leaf for ListBranches {
+    type Args = BranchesArgs;
+
+    async fn params(args: &BranchesArgs, context: &Context) -> Result<Self> {
+        Ok(Self {
+            project: args.project.path(&context.client).await?,
+            query: args.query.clone(),
+            offset: None,
+            limit: Some(args.limit),
+        })
+    }
+
+    fn present(_: BranchesArgs, _: Self, response: BranchList, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| {
+            for branch in &response.branches {
+                let default = if response.default.as_ref() == Some(&branch.name) {
+                    "  (default)"
+                } else {
+                    ""
+                };
+                let elsewhere = if branch.checked_out_elsewhere {
+                    "  (checked out elsewhere)"
+                } else {
+                    ""
+                };
+                writeln!(out, "{}{default}{elsewhere}", branch.name)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// List the worktrees of a project's repository and the threads in each.
+#[derive(Debug, Args)]
+pub struct WorktreesArgs {
+    project: ProjectRef,
+}
+
+impl Leaf for ListWorktrees {
+    type Args = WorktreesArgs;
+
+    async fn params(args: &WorktreesArgs, context: &Context) -> Result<Self> {
+        Ok(Self {
+            project: args.project.path(&context.client).await?,
+        })
+    }
+
+    fn present(
+        _: WorktreesArgs,
+        _: Self,
+        response: WorktreeList,
         context: &Context,
-        project: &ProjectRef,
-        query: String,
-        limit: u16,
     ) -> Result<Exit> {
-        let files = context
-            .client
-            .request(&SearchFiles {
-                root: FileRoot::Project {
-                    project: project.path(&context.client).await?,
-                },
-                query,
-                limit: Some(limit),
-            })
-            .await?
-            .files;
+        let worktrees = response.worktrees;
+        context.print(&worktrees, |out| {
+            for worktree in &worktrees {
+                let role = match (worktree.main, worktree.managed) {
+                    (true, _) => "main",
+                    (false, true) => "viz",
+                    (false, false) => "other",
+                };
+                let threads: Vec<_> = worktree.threads.iter().map(ToString::to_string).collect();
+                writeln!(
+                    out,
+                    "{}  {}  [{role}]  {}",
+                    worktree.path,
+                    worktree.branch.as_deref().unwrap_or("(detached)"),
+                    threads.join(" ")
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Leaf for RemoveWorktree {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, Self { path, .. }: Self, _: Empty, context: &Context) -> Result<Exit> {
+        context.print(&path, |out| writeln!(out, "removed {path}"))
+    }
+}
+
+/// Show the staged and unstaged changes of a project's checkout, or of
+/// another of its worktrees.
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    project: ProjectRef,
+    /// This worktree's root directory instead of the project's checkout.
+    #[arg(long)]
+    worktree: Option<String>,
+}
+
+impl Leaf for ReadGitDiff {
+    type Args = DiffArgs;
+
+    async fn params(args: &DiffArgs, context: &Context) -> Result<Self> {
+        Ok(Self {
+            checkout: GitCheckout::Project {
+                project: args.project.path(&context.client).await?,
+                worktree: args.worktree.clone(),
+            },
+        })
+    }
+
+    fn present(_: DiffArgs, _: Self, response: GitDiff, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| response.write_text(out))
+    }
+}
+
+/// Search a project's files by path.
+#[derive(Debug, Args)]
+pub struct FilesArgs {
+    project: ProjectRef,
+    /// A fuzzy path query; empty lists the first files.
+    #[arg(default_value = "")]
+    query: String,
+    /// At most this many, from 1 to 200.
+    #[arg(short = 'n', long, default_value_t = 50)]
+    limit: u16,
+}
+
+impl Leaf for SearchFiles {
+    type Args = FilesArgs;
+
+    async fn params(args: &FilesArgs, context: &Context) -> Result<Self> {
+        Ok(Self {
+            root: FileRoot::Project {
+                project: args.project.path(&context.client).await?,
+            },
+            query: args.query.clone(),
+            limit: Some(args.limit),
+        })
+    }
+
+    fn present(_: FilesArgs, _: Self, response: FileList, context: &Context) -> Result<Exit> {
+        let files = response.files;
         context.print(&files, |out| {
             for file in &files {
                 let slash = match file.kind {

@@ -236,17 +236,21 @@ pub struct Worktree {
     pub threads: Vec<ThreadId>,
 }
 
-/// Remove a clean, unused worktree that viz created. Its branch is kept.
+/// Remove a clean worktree viz created that no thread uses. Its branch is
+/// kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct RemoveWorktree {
-    /// Absolute path of the worktree root.
+    /// The worktree's root directory.
     pub path: String,
-    /// Discard uncommitted changes and untracked files in it.
+    /// Also discard its uncommitted changes and untracked files.
+    #[cfg_attr(feature = "cli", arg(long))]
     pub force: bool,
 }
 
-/// List projects.
+/// List registered projects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[expect(
     clippy::empty_structs_with_brackets,
     reason = "empty params read as an empty JSON object"

@@ -73,8 +73,8 @@ mod tests {
     use serde::{Serialize, de::DeserializeOwned};
     use serde_json::Value;
     use viz_client::protocol::{
-        DeleteThread, ForkThread, HarnessOptions, ListEnvironments, ListHarnesses, RetrySetup,
-        ThreadId,
+        DeleteThread, ForkThread, HarnessOptions, ListEnvironments, ListHarnesses, ListProjects,
+        RemoveWorktree, RetrySetup, ThreadId,
     };
 
     /// The command line that says what `wire` says, written from the
@@ -141,6 +141,8 @@ mod tests {
             remove_worktree in any::<bool>(),
             harness in "\\PC*",
             model in "\\PC*",
+            path in "\\PC*",
+            force in any::<bool>(),
         ) {
             agrees(&ListEnvironments {})?;
             agrees(&ListHarnesses {})?;
@@ -148,6 +150,8 @@ mod tests {
             agrees(&RetrySetup { thread })?;
             agrees(&ForkThread { thread, title })?;
             agrees(&DeleteThread { thread, remove_worktree })?;
+            agrees(&ListProjects {})?;
+            agrees(&RemoveWorktree { path, force })?;
         }
     }
 }
