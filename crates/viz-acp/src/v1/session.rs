@@ -159,7 +159,7 @@ pub async fn set_option(
             value,
         ))
         .await?;
-    Ok(client.connection.v1_options().await)
+    client.connection.v1_options().await
 }
 
 /// Changes the legacy mode and returns the option list it leaves.
@@ -170,7 +170,7 @@ async fn set_mode(client: &Client, session: &str, mode: &str) -> Result<Vec<Sess
             mode.to_owned(),
         ))
         .await?;
-    Ok(client.connection.v1_mode_set(mode.to_owned()).await)
+    client.connection.v1_mode_set(mode.to_owned()).await
 }
 
 /// The core's prompt as a v1 prompt, which has no idempotency key.

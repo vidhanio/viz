@@ -280,7 +280,10 @@ impl Workspace {
                     () = cancel.cancelled() => Err(Error::unavailable("ACP configuration cancelled")),
                     result = session.configure(&configuration.changes, desired) => result.map_err(Error::from),
                 };
-                (Some((harness, session.snapshot().await)), outcome)
+                match session.snapshot().await {
+                    Ok(snapshot) => (Some((harness, snapshot)), outcome),
+                    Err(error) => (None, outcome.and(Err(error.into()))),
+                }
             }
             Err(error) => (None, Err(error)),
         };
@@ -325,7 +328,7 @@ impl Workspace {
         session: &Session,
         desired: &Desired,
     ) -> Result<(), Error> {
-        let snapshot = session.snapshot().await;
+        let snapshot = session.snapshot().await?;
         self.catalog.learn(harness, &snapshot).await?;
         let desired = desired.clone();
         let ws = Arc::clone(self);
@@ -367,7 +370,7 @@ impl Workspace {
         let Some(session) = slot.current.as_ref() else {
             return Ok(());
         };
-        let snapshot = session.snapshot().await;
+        let snapshot = session.snapshot().await?;
         let ws = Arc::clone(self);
         self.db
             .write(async move |tx| {

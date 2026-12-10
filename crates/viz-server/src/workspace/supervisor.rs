@@ -349,7 +349,7 @@ async fn cancel_work_with_control(
     let Some(control) = control.filter(|ctrl| !ctrl.is_closed()) else {
         return Err(Error::unavailable("thread has no active session"));
     };
-    let Some(snapshot) = control.try_snapshot().await else {
+    let Ok(snapshot) = control.snapshot().await else {
         return Err(Error::unavailable("thread has no active session"));
     };
     let cancellable = match item {

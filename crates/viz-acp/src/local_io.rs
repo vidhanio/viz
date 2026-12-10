@@ -297,23 +297,23 @@ impl Host {
         Some(terminal.output.snapshot(exit))
     }
 
+    /// Applies the next terminal event. The host keeps a sender, so the
+    /// stream ends only once [`Self::close_events`] closed it, after which
+    /// this never completes.
     pub async fn update(&mut self) {
-        let (id, event) = self
-            .receiver
-            .recv()
-            .await
-            .expect("host owns a terminal sender");
-        self.apply(&id, event);
+        match self.receiver.recv().await {
+            Some((id, event)) => self.apply(&id, event),
+            None => std::future::pending().await,
+        }
     }
 
     /// Makes already-delivered pipe events visible to a terminal query or
     /// transcript batch. Bound the work even while the terminal keeps writing.
     pub fn flush(&mut self) {
         for _ in 0..self.receiver.len() {
-            let (id, event) = self
-                .receiver
-                .try_recv()
-                .expect("terminal event has one consumer");
+            let Ok((id, event)) = self.receiver.try_recv() else {
+                break;
+            };
             self.apply(&id, event);
         }
     }
@@ -364,7 +364,7 @@ impl Host {
         loop {
             tokio::select! {
                 biased;
-                (id, event) = async { self.receiver.recv().await.expect("host owns a terminal sender") } => {
+                Some((id, event)) = self.receiver.recv() => {
                     self.apply(&id, event);
                 }
                 () = processes.wait() => break,

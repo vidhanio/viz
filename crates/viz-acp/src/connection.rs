@@ -205,24 +205,21 @@ impl Connection {
         }
     }
 
+    /// Asks the actor about the session. The actor answers until every
+    /// handle is gone, so a missing reply means it stopped.
     pub async fn session<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
-    ) -> T {
-        let (reply, result) = oneshot::channel();
-        self.send(Command::Session(command(reply)));
-        result
-            .await
-            .expect("session task replies while its handle lives")
+    ) -> Result<T> {
+        self.ask(|reply| Command::Session(command(reply))).await
     }
 
-    pub async fn try_session<T>(
-        &self,
-        command: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
-    ) -> Option<T> {
+    async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {
         let (reply, result) = oneshot::channel();
-        self.commands.send(Command::Session(command(reply))).ok()?;
-        result.await.ok()
+        self.commands
+            .send(command(reply))
+            .map_err(|_error| self.closed.error())?;
+        result.await.map_err(|_error| self.closed.error())
     }
 
     /// Switches the actor to the negotiated version's framing.
@@ -327,18 +324,16 @@ impl Connection {
 
     /// The v1 option list, with legacy modes folded in, after the latest
     /// options response.
-    pub async fn v1_options(&self) -> Vec<SessionConfigOption> {
-        let (reply, result) = oneshot::channel();
-        self.send(Command::V1(V1Command::Options(reply)));
-        result.await.unwrap_or_default()
+    pub async fn v1_options(&self) -> Result<Vec<SessionConfigOption>> {
+        self.ask(|reply| Command::V1(V1Command::Options(reply)))
+            .await
     }
 
     /// Records a mode set through v1's `session/set_mode` and returns the
     /// option list it leaves.
-    pub async fn v1_mode_set(&self, mode: String) -> Vec<SessionConfigOption> {
-        let (reply, result) = oneshot::channel();
-        self.send(Command::V1(V1Command::ModeSet(mode, reply)));
-        result.await.unwrap_or_default()
+    pub async fn v1_mode_set(&self, mode: String) -> Result<Vec<SessionConfigOption>> {
+        self.ask(|reply| Command::V1(V1Command::ModeSet(mode, reply)))
+            .await
     }
 
     fn frame(&self, method: &str, params: Value) -> Result<Frame> {
@@ -958,4 +953,59 @@ async fn write_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
     stdin.write_all(line.as_bytes()).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        interaction::ClientEvents, local_io::TerminalAccess, process::Harnesses,
+        session::SessionCommand,
+    };
+
+    async fn host(harnesses: &Harnesses) -> Host {
+        Host::new(
+            TerminalAccess::Disabled,
+            &std::env::temp_dir(),
+            harnesses.exits(),
+        )
+        .await
+        .expect("host without terminals")
+    }
+
+    /// An actor that stops while holding a session request fails it
+    /// instead of leaving its caller to panic.
+    #[tokio::test]
+    async fn session_request_fails_when_the_actor_stops_holding_it() {
+        let harnesses = Harnesses::default();
+        let (outgoing, _lines) = mpsc::channel(1);
+        let (connection, mut actor) = Connection::new(
+            outgoing,
+            Incoming::new(ClientEvents::default()),
+            host(&harnesses).await,
+            UpdateSink::Ignore,
+            None,
+        );
+        let stop = async move {
+            let held = actor.mailbox.recv().await;
+            drop(actor);
+            drop(held);
+        };
+        let (asked, ()) = tokio::join!(connection.session(SessionCommand::HasIdle), stop);
+        assert!(matches!(asked, Err(Error::Closed(_))));
+    }
+
+    /// Abandoned terminal events leave the host idle: no event arrives, and
+    /// its shutdown still finishes.
+    #[tokio::test]
+    async fn closed_terminal_events_stay_quiet() {
+        let harnesses = Harnesses::default();
+        let mut host = host(&harnesses).await;
+        host.close_events();
+        let waited = tokio::time::timeout(Duration::from_millis(50), host.update()).await;
+        assert!(waited.is_err());
+        host.shutdown().await;
+    }
 }

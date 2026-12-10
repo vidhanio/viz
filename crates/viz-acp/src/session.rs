@@ -223,10 +223,14 @@ impl Session {
         let session_id = opened.id.clone();
         let origin = opened.origin;
         let meta = BoundMeta::from_client(&agent);
-        agent
+        if let Err(error) = agent
             .connection
             .session(|reply| SessionCommand::Bind(Box::new(opened), Box::new(meta), reply))
-            .await;
+            .await
+        {
+            agent.close().await;
+            return Err(error);
+        }
         // A restored session already saw them in its history.
         let instructions = instructions.filter(|_| !matches!(origin, SessionOrigin::Restored));
         Ok(Self {
@@ -243,7 +247,10 @@ impl Session {
         })
     }
 
-    pub async fn snapshot(&self) -> SessionSnapshot {
+    ///
+    /// # Errors
+    /// Returns [`Error::Closed`] once the connection actor has stopped.
+    pub async fn snapshot(&self) -> Result<SessionSnapshot> {
         self.agent
             .connection
             .session(SessionCommand::Snapshot)
@@ -258,9 +265,14 @@ impl Session {
         changes
     }
 
-    /// Whether unsolicited transcript updates are buffered.
+    /// Whether unsolicited transcript updates are buffered. A stopped
+    /// connection actor holds none.
     pub async fn has_idle_updates(&self) -> bool {
-        self.agent.connection.session(SessionCommand::HasIdle).await
+        self.agent
+            .connection
+            .session(SessionCommand::HasIdle)
+            .await
+            .is_ok_and(|idle| idle)
     }
 
     /// Whether stopping the harness now loses nothing: the harness can
@@ -344,7 +356,7 @@ impl Session {
         let mut base = if self.restored() {
             Desired::new()
         } else {
-            self.config.defaults(&self.options().await)
+            self.config.defaults(&self.options().await?)
         };
         base.extend(
             desired
@@ -354,7 +366,7 @@ impl Session {
         let model = selection.and_then(|selection| selection.model.as_deref());
         let thinking = selection.and_then(|selection| selection.thinking.as_deref());
         let mut preferred = base.clone();
-        let mut model_id = model_option(&self.options().await).map(|option| option.id.clone());
+        let mut model_id = model_option(&self.options().await?).map(|option| option.id.clone());
         if let Some(model) = model {
             let id = self.set_exact(model_option, "Model", model).await?;
             preferred.insert(id.clone(), OptionValue::Select(model.to_owned()));
@@ -365,12 +377,12 @@ impl Session {
             self.set_option(id, value).await?;
         }
         if !self.restored() {
-            let mut with_defaults = self.config.defaults(&self.options().await);
+            let mut with_defaults = self.config.defaults(&self.options().await?);
             with_defaults.extend(preferred);
             preferred = with_defaults;
         }
         let thinking_id = if thinking.is_some() {
-            thinking_option(&self.options().await).map(|option| option.id.clone())
+            thinking_option(&self.options().await?).map(|option| option.id.clone())
         } else {
             None
         };
@@ -386,13 +398,13 @@ impl Session {
             preferred.insert(id, OptionValue::Select(thinking.to_owned()));
         }
         if let Some(model) = model {
-            let retained = model_option(&self.options().await)
+            let retained = model_option(&self.options().await?)
                 .is_some_and(|option| option.value == OptionValue::Select(model.to_owned()));
             if !retained {
                 return Err(Error::Selection(format!("model {model:?}")));
             }
         }
-        Ok(reconcile(&self.options().await, &preferred))
+        Ok(reconcile(&self.options().await?, &preferred))
     }
 
     /// Applies changes in order, looking up each option after all earlier
@@ -406,7 +418,7 @@ impl Session {
         mut desired: Desired,
     ) -> Result<Desired> {
         for (index, OptionChange { option, value }) in changes.iter().enumerate() {
-            let options = self.options().await;
+            let options = self.options().await?;
             let setting = options
                 .iter()
                 .find(|known| known.id == *option)
@@ -417,7 +429,7 @@ impl Session {
             desired.insert(option.clone(), value.clone());
             self.set_option(option, value).await?;
             if setting.role() == viz_protocol::OptionRole::Model
-                && let Some(thinking) = thinking_option(&self.options().await)
+                && let Some(thinking) = thinking_option(&self.options().await?)
                 && !changes[index + 1..]
                     .iter()
                     .any(|change| change.option == thinking.id)
@@ -431,7 +443,7 @@ impl Session {
                 }
             }
         }
-        Ok(reconcile(&self.options().await, &desired))
+        Ok(reconcile(&self.options().await?, &desired))
     }
 
     /// Sets the title and returns the value to persist, using a local title
@@ -448,25 +460,25 @@ impl Session {
         self.report(SessionUpdate::SessionInfoUpdate(
             SessionInfoUpdate::new().title(title.clone()),
         ))
-        .await;
+        .await?;
         Ok(title)
     }
 
-    async fn options(&self) -> Vec<ConfigOption> {
+    async fn options(&self) -> Result<Vec<ConfigOption>> {
         self.agent.connection.session(SessionCommand::Options).await
     }
 
-    async fn report(&self, update: SessionUpdate) {
+    async fn report(&self, update: SessionUpdate) -> Result<()> {
         self.agent
             .connection
             .session(|reply| SessionCommand::Report(Box::new(update), reply))
-            .await;
+            .await
     }
 
     async fn set_option(&self, id: &str, value: &OptionValue) -> Result<()> {
         let unchanged = self
             .options()
-            .await
+            .await?
             .iter()
             .find(|option| option.id == id)
             .is_none_or(|option| option.value == *value || !option.accepts(value));
@@ -477,19 +489,18 @@ impl Session {
         self.report(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
             options,
         )))
-        .await;
-        Ok(())
+        .await
     }
 
     /// Sets the option `find` locates to exactly `value`, returning its id.
     async fn set_exact(&self, find: OptionFinder, label: &str, value: &str) -> Result<String> {
         let wanted = OptionValue::Select(value.to_owned());
-        let id = find(&self.options().await)
+        let id = find(&self.options().await?)
             .filter(|option| option.accepts(&wanted))
             .map(|option| option.id.clone())
             .ok_or_else(|| Error::Unavailable(format!("{label} {value:?}")))?;
         self.set_option(&id, &wanted).await?;
-        let options = self.options().await;
+        let options = self.options().await?;
         match find(&options) {
             Some(applied) if applied.value == wanted => Ok(applied.id.clone()),
             _ => Err(Error::Selection(format!(
@@ -598,10 +609,16 @@ impl Session {
     /// The end of a turn whose new prompt the harness answered as one it
     /// already held.
     fn misanswered(&self, entries: Vec<Output>) -> Finished {
+        self.failed(
+            Error::Closed("the harness answered a new prompt with an old message".to_owned()),
+            entries,
+        )
+    }
+
+    /// The end of a turn that failed with `entries` published.
+    fn failed(&self, error: Error, entries: Vec<Output>) -> Finished {
         Finished {
-            outcome: Err(Error::Closed(
-                "the harness answered a new prompt with an old message".to_owned(),
-            )),
+            outcome: Err(error),
             output: FinalOutput {
                 session: self.id.clone(),
                 entries,
@@ -645,7 +662,7 @@ impl Session {
         self.agent
             .connection
             .session(|reply| SessionCommand::Replay(Some(done), reply))
-            .await;
+            .await?;
         let request = ResumeSessionRequest::new(self.id.clone(), &self.setup.cwd)
             .additional_directories(self.setup.additional_directories.clone())
             .system_prompt(self.setup.system_prompt())
@@ -664,7 +681,7 @@ impl Session {
             self.agent
                 .connection
                 .session(|reply| SessionCommand::Replay(None, reply))
-                .await;
+                .await?;
         }
         result
     }
@@ -683,11 +700,10 @@ impl Session {
         let BeginTurn {
             updates: pending,
             usage,
-        } = self
-            .agent
-            .connection
-            .session(|reply| SessionCommand::Begin(Begin::Follow, reply))
-            .await;
+        } = match self.begin(Begin::Follow).await {
+            Ok(begun) => begun,
+            Err(error) => return self.failed(error, Vec::new()),
+        };
         let end = match self.agent.protocol() {
             Protocol::V1 => Close::Quiet(Quiet::new(Instant::now())),
             Protocol::V2 => Close::Signalled,
@@ -745,28 +761,24 @@ impl Session {
         turn: String,
         attempt: Attempt,
         replayed: Option<HashSet<String>>,
-    ) -> StartedPrompt {
+    ) -> Result<StartedPrompt> {
         let (ended, idle) = oneshot::channel();
         let BeginTurn {
             updates: pending,
             usage,
-        } = self
-            .agent
-            .connection
-            .session(|reply| SessionCommand::Begin(Begin::Prompt(ended), reply))
-            .await;
+        } = self.begin(Begin::Prompt(ended)).await?;
         let key = IdempotencyKey::new(attempt.key).ok();
         let transcript = Transcript::new(turn).with_usage(usage);
         let (written, queued) = oneshot::channel();
         let request = PromptRequest::new(self.id.clone(), attempt.blocks).idempotency_key(key);
         let accepted = self.agent.prompt_request(request, written);
         let response = Box::pin(prompt_end(accepted, idle, replayed));
-        StartedPrompt {
+        Ok(StartedPrompt {
             transcript,
             queued,
             response,
             pending,
-        }
+        })
     }
 
     /// Runs one prompt of a turn. With `replayed`, a prompt the harness
@@ -789,9 +801,13 @@ impl Session {
             id: &self.id,
             settled: false,
         };
-        let mut started = self
+        let mut started = match self
             .start_prompt(input.turn.clone(), attempt, replayed)
-            .await;
+            .await
+        {
+            Ok(started) => started,
+            Err(error) => return Turned::Finished(Box::new(self.failed(error, Vec::new())), false),
+        };
         let (turn, pending) = started.begin(Instant::now());
         let StartedPrompt {
             mut transcript,
@@ -799,7 +815,13 @@ impl Session {
             mut response,
             ..
         } = started;
-        let ran = self
+        let Ran {
+            ended,
+            cancelling,
+            saw_update,
+            entries,
+            snapshot,
+        } = self
             .run_turn(
                 turn,
                 &mut transcript,
@@ -810,24 +832,15 @@ impl Session {
                 updates,
             )
             .await;
-        let Ran {
-            ended,
-            cancelling,
-            saw_update,
-            entries,
-            snapshot,
-        } = ran;
         let (result, settled) = prompt_ending(ended);
         guard.settled = settled;
-        if matches!(result, PromptEnd::Delivered) {
-            drop(guard);
-            self.agent
-                .connection
-                .session(SessionCommand::EndPrompt)
-                .await;
-            return Turned::Continue(entries);
-        }
         drop(guard);
+        if matches!(result, PromptEnd::Delivered) {
+            return match self.end_prompt().await {
+                Ok(_) => Turned::Continue(entries),
+                Err(error) => Turned::Finished(Box::new(self.failed(error, entries)), false),
+            };
+        }
         self.prompted |= saw_update || matches!(result, PromptEnd::Idle(_));
         let (finished, settled) = self
             .finish_prompt(PromptFinish {
@@ -853,11 +866,10 @@ impl Session {
             transcript,
             mut queued,
         } = finish;
-        let usage = self
-            .agent
-            .connection
-            .session(SessionCommand::EndPrompt)
-            .await;
+        let usage = match self.end_prompt().await {
+            Ok(usage) => usage,
+            Err(error) => return (self.failed(error, entries), false),
+        };
         let answer = transcript.answer().to_owned();
         let prose = transcript.last_prose().to_owned();
         let output = FinalOutput {
@@ -939,11 +951,12 @@ impl Session {
                 () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
                 () = wait_until(turn.quiet_deadline()) => Signal::QuietExpired,
                 Ok(()) = ready.changed() => match self.update_signal(source, &mut pending).await {
-                    Some(signal) => {
+                    Ok(Some(signal)) => {
                         saw_update = true;
                         signal
                     }
-                    None => continue,
+                    Ok(None) => continue,
+                    Err(error) => break Ended::Failed(error),
                 },
                 Ok(()) = changes.changed() => Signal::Update,
                 _ = self.agent.closed(), if matches!(source, QueueKind::Idle) => Signal::Closed,
@@ -955,7 +968,6 @@ impl Session {
                         pending: &mut pending,
                         reopened: &mut reopened,
                         source,
-                        follow: matches!(source, QueueKind::Idle),
                         cancel,
                     };
                     match self.publish(publish, &mut turn, updates).await {
@@ -972,16 +984,14 @@ impl Session {
                 break end;
             }
         };
-        let (published, entries, snapshot) = self
-            .finish_turn(transcript, source, pending, reopened)
-            .await;
-        Ran {
-            ended,
-            cancelling: turn.cancelling(),
-            saw_update: saw_update || published,
-            entries,
-            snapshot,
-        }
+        let left = TurnPublish {
+            transcript,
+            pending: &mut pending,
+            reopened: &mut reopened,
+            source,
+            cancel,
+        };
+        self.finish_turn(ended, &turn, saw_update, left).await
     }
 
     /// Carries out a turn action, returning the end it decides.
@@ -1003,35 +1013,58 @@ impl Session {
         &self,
         source: QueueKind,
         pending: &mut Vec<ObservedUpdate>,
-    ) -> Option<Signal> {
-        let updates = self.drain(source).await;
+    ) -> Result<Option<Signal>> {
+        let updates = self.drain(source).await?;
         if updates.is_empty() {
-            return None;
+            return Ok(None);
         }
         pending.extend(updates);
-        Some(if pending.len() >= UPDATE_CAPACITY {
+        Ok(Some(if pending.len() >= UPDATE_CAPACITY {
             Signal::BatchReady
         } else {
             Signal::Update
-        })
+        }))
     }
 
-    /// Publishes the output left after the loop, returning whether any arrived
-    /// with it.
+    /// Ends the turn with the output left after its loop. A connection actor
+    /// that stopped fails the turn.
     async fn finish_turn(
         &self,
-        transcript: &mut Transcript,
-        source: QueueKind,
-        mut pending: Vec<ObservedUpdate>,
-        reopened: HashSet<String>,
-    ) -> (bool, Vec<Output>, Option<SessionSnapshot>) {
-        let before = pending.len();
-        pending.extend(self.drain(source).await);
-        let saw_update = pending.len() > before;
-        let mut entries = transcript.apply(pending);
-        entries.extend(transcript.finish());
-        let batch = self.prepare(entries, None, reopened).await;
-        (saw_update, batch.entries, batch.snapshot)
+        ended: Ended,
+        turn: &Turn,
+        saw_update: bool,
+        left: TurnPublish<'_>,
+    ) -> Ran {
+        let mut ran = Ran {
+            ended,
+            cancelling: turn.cancelling(),
+            saw_update,
+            entries: Vec::new(),
+            snapshot: None,
+        };
+        let TurnPublish {
+            transcript,
+            pending,
+            reopened,
+            source,
+            ..
+        } = left;
+        let finished = async {
+            let before = pending.len();
+            pending.extend(self.drain(source).await?);
+            ran.saw_update |= pending.len() > before;
+            let mut entries = transcript.apply(mem::take(pending));
+            entries.extend(transcript.finish());
+            self.prepare(entries, None, mem::take(reopened)).await
+        };
+        match finished.await {
+            Ok(batch) => {
+                ran.entries = batch.entries;
+                ran.snapshot = batch.snapshot;
+            }
+            Err(error) => ran.ended = Ended::Failed(error),
+        }
+        ran
     }
 
     /// Publishes the batch a turn has ready, keeping cancellation ordered
@@ -1052,11 +1085,11 @@ impl Session {
             pending,
             reopened,
             source,
-            follow,
             cancel,
         } = publish;
+        let follow = matches!(source, QueueKind::Idle);
         let before = pending.len();
-        pending.extend(self.drain(source).await);
+        pending.extend(self.drain(source).await?);
         let saw_update = pending.len() > before;
         let had_pending = !pending.is_empty();
         let entries = if had_pending {
@@ -1066,7 +1099,7 @@ impl Session {
         };
         let batch = self
             .prepare(entries, Some(transcript.live()), mem::take(reopened))
-            .await;
+            .await?;
         *reopened = batch.reopened;
         if had_pending || batch.snapshot.is_some() {
             let publishing = updates(batch.entries, batch.live, batch.snapshot);
@@ -1081,7 +1114,22 @@ impl Session {
         Ok((action, saw_update))
     }
 
-    async fn drain(&self, kind: QueueKind) -> Vec<ObservedUpdate> {
+    async fn begin(&self, begin: Begin) -> Result<BeginTurn> {
+        self.agent
+            .connection
+            .session(|reply| SessionCommand::Begin(begin, reply))
+            .await
+    }
+
+    /// Ends the prompt's turn, returning its usage.
+    async fn end_prompt(&self) -> Result<Option<UsageUpdate>> {
+        self.agent
+            .connection
+            .session(SessionCommand::EndPrompt)
+            .await
+    }
+
+    async fn drain(&self, kind: QueueKind) -> Result<Vec<ObservedUpdate>> {
         self.agent
             .connection
             .session(|reply| SessionCommand::Drain(kind, reply))
@@ -1093,7 +1141,7 @@ impl Session {
         entries: Vec<Output>,
         live: Option<LiveTurn>,
         reopened: HashSet<String>,
-    ) -> Batch {
+    ) -> Result<Batch> {
         let batch = Batch {
             entries,
             live,
@@ -1172,10 +1220,12 @@ impl SessionControl {
         self.stop.is_cancelled() || self.connection.closed().is_closed()
     }
 
-    /// Reads the latest session snapshot, returning `None` if the connection
-    /// actor has already stopped.
-    pub async fn try_snapshot(&self) -> Option<SessionSnapshot> {
-        self.connection.try_session(SessionCommand::Snapshot).await
+    /// Reads the latest session snapshot.
+    ///
+    /// # Errors
+    /// Returns [`Error::Closed`] once the connection actor has stopped.
+    pub async fn snapshot(&self) -> Result<SessionSnapshot> {
+        self.connection.session(SessionCommand::Snapshot).await
     }
 
     /// Cancels one piece of `session`'s work: `session/cancel` for a child
@@ -2292,7 +2342,6 @@ struct TurnPublish<'a> {
     pending: &'a mut Vec<ObservedUpdate>,
     reopened: &'a mut HashSet<String>,
     source: QueueKind,
-    follow: bool,
     cancel: &'a CancellationToken,
 }
 
