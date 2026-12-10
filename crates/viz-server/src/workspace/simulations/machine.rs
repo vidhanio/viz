@@ -15,6 +15,9 @@
 //!   thread's draft, and the harness ran it at most once, and only from the
 //!   transcript (no lost or repeated input);
 //! - no settled run still has a pending question;
+//! - every native session after the first, whether a relaunch or a restart
+//!   opened it, ran its first prompt with the thread's history (no session
+//!   starts without context);
 //! - every run started with the model of the last switch or relaunch accepted
 //!   before its input (a switch waits for earlier input, and later input waits
 //!   for it); a model switch behind a pending relaunch is refused.
@@ -293,10 +296,10 @@ async fn outcome(sim: &Sim, thread: ThreadId) -> Outcome {
         .expect("read the outcome")
 }
 
-/// `prompt` without the handoff notes a reopened session's first prompt
-/// carries: a note quotes earlier turns as context, which runs nothing. The
-/// echo harness echoes whole prompts, so a quoted turn can hold a note too.
-fn without_handoff(prompt: &str) -> String {
+/// `prompt` without the seeds a new session's prompts carry: a seed quotes
+/// earlier turns as context, which runs nothing. The echo harness echoes
+/// whole prompts, so a quoted turn can hold a seed too.
+fn without_seed(prompt: &str) -> String {
     const OPEN: &str = "<context>";
     const CLOSE: &str = "</context>";
     let mut out = String::with_capacity(prompt.len());
@@ -387,10 +390,21 @@ async fn run(steps: Vec<Step>) {
             );
         }
     }
-    let executed = sim
-        .executed()
+    let executions = sim.executions();
+    let mut sessions = BTreeSet::new();
+    for (index, execution) in executions.iter().enumerate() {
+        if sessions.insert(execution.session.as_str()) && index > 0 {
+            assert!(
+                execution.prompt.starts_with("<context>"),
+                "session {} started without the thread's history: {:?}",
+                execution.session,
+                execution.prompt
+            );
+        }
+    }
+    let executed = executions
         .iter()
-        .map(|prompt| without_handoff(prompt))
+        .map(|execution| without_seed(&execution.prompt))
         .collect::<Vec<_>>()
         .join("\n");
     let draft = sim

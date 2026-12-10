@@ -42,7 +42,8 @@ after_response = []
 # visible to the smoke test even if it reopens the session first.
 ATTEMPTS = os.path.join(os.getcwd(), ".echo-acp-attempts")
 # When set, every prompt the harness receives is appended here as one JSON
-# line, so a test can count executions rather than run rows.
+# line with the session it arrived in, so a test can count executions rather
+# than run rows.
 PROMPT_LOG = os.environ.get("ECHO_ACP_PROMPT_LOG")
 
 
@@ -156,7 +157,7 @@ def dispatch(method, params):
         )
         if PROMPT_LOG:
             with open(PROMPT_LOG, "a") as file:
-                file.write(json.dumps(prompt) + "\n")
+                file.write(json.dumps({"session": params["sessionId"], "prompt": prompt}) + "\n")
         if prompt == "configured":
             prompt = f"{model}/{effort}" if model == "deep" else model
         if prompt == "delegate":

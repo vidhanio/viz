@@ -45,6 +45,14 @@ const PROMPT_LOG: &str = "prompts.jsonl";
 /// How long a simulation waits for the real harness to finish its runs.
 const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// One prompt the echo fixture received.
+#[derive(Debug, serde::Deserialize)]
+struct Execution {
+    /// The native session it arrived in.
+    session: String,
+    prompt: String,
+}
+
 struct Sim {
     dir: tempfile::TempDir,
     config: Config,
@@ -126,6 +134,14 @@ impl Sim {
 
     /// Every prompt the harness has received, in order.
     fn executed(&self) -> Vec<String> {
+        self.executions()
+            .into_iter()
+            .map(|execution| execution.prompt)
+            .collect()
+    }
+
+    /// Every prompt the harness has received, in order, with its session.
+    fn executions(&self) -> Vec<Execution> {
         match fs::read_to_string(self.dir.path().join(PROMPT_LOG)) {
             Ok(log) => log
                 .lines()
