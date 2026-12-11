@@ -5,8 +5,8 @@ use ratatui::{
 use viz_client::{
     commands::CommandId,
     protocol::{
-        GitChanges, GitChangesFile, GitCheckout, GitDiff, GitFileKind, Patch, ReadGitDiff,
-        SendInput, TriageAction, TriageThread, UpdateThread,
+        GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitFileKind, Patch,
+        ReadGitDiff, SendInput, TriageAction, TriageThread, UpdateThread,
     },
 };
 
@@ -175,7 +175,7 @@ fn diff_lines(changes: &GitChanges) -> Vec<Line<'static>> {
             format!("  {heading} ({})", files.len()),
             theme::dim(),
         ));
-        lines.extend(files.iter().filter_map(diff_file));
+        lines.extend(files.iter().map(diff_file));
     }
     if changes.incomplete {
         lines.push(Line::styled(
@@ -186,11 +186,12 @@ fn diff_lines(changes: &GitChanges) -> Vec<Line<'static>> {
     lines
 }
 
-fn diff_file(file: &GitChangesFile) -> Option<Line<'static>> {
-    let path = match (&file.old_path, &file.new_path) {
-        (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
-        (_, Some(path)) | (Some(path), None) => path.clone(),
-        (None, None) => return None,
+fn diff_file(file: &GitChangesFile) -> Line<'static> {
+    let path = match &file.paths {
+        GitChangePaths::Moved { old, new } => format!("{old} → {new}"),
+        GitChangePaths::Added(path)
+        | GitChangePaths::Deleted(path)
+        | GitChangePaths::Same(path) => path.clone(),
     };
     let (mark, style) = file_mark(file.kind);
     let mut spans = vec![Span::styled(format!("    {mark} "), style), Span::raw(path)];
@@ -201,7 +202,7 @@ fn diff_file(file: &GitChangesFile) -> Option<Line<'static>> {
             theme::removed(),
         ));
     }
-    Some(Line::from(spans))
+    Line::from(spans)
 }
 
 pub(super) fn show_patches(app: &mut App, diff: &GitDiff) {

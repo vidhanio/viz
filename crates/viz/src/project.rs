@@ -381,12 +381,7 @@ impl WriteText for GitStatus {
         )?;
         for (stage, files) in [("staged", &changes.staged), ("unstaged", &changes.unstaged)] {
             for file in files {
-                // A deleted file has only its old path.
-                let path = file
-                    .new_path
-                    .as_deref()
-                    .or(file.old_path.as_deref())
-                    .unwrap_or_default();
+                let path = file.paths.path();
                 writeln!(out, "  {stage:<8} {:<12} {path}", file.kind.wire_name())?;
             }
         }
@@ -415,8 +410,13 @@ impl WriteText for GitDiff {
 
 impl WriteText for GitFileDiff {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        let old = self.file.old_path.as_deref().unwrap_or("/dev/null");
-        let new = self.file.new_path.as_deref().unwrap_or("/dev/null");
+        let (old, new) = match &self.file.paths {
+            viz_protocol::GitChangePaths::Added(path) => ("/dev/null", path.as_str()),
+            viz_protocol::GitChangePaths::Deleted(path) => (path.as_str(), "/dev/null"),
+            viz_protocol::GitChangePaths::Same(_) | viz_protocol::GitChangePaths::Moved { .. } => {
+                self.file.paths.display_paths()
+            }
+        };
         writeln!(out, "--- {old}\n+++ {new}")?;
         let hunks = match &self.content {
             GitDiffContent::Text(hunks) => hunks,

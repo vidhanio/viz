@@ -145,11 +145,44 @@ impl GitChanges {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitChangesFile {
-    pub old_path: Option<String>,
-    pub new_path: Option<String>,
+    pub paths: GitChangePaths,
     pub kind: GitFileKind,
     pub incomplete: bool,
     pub stats: Option<GitLineStats>,
+}
+
+/// Path identities on the two sides of a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitChangePaths {
+    Added(String),
+    Deleted(String),
+    Same(String),
+    Moved { old: String, new: String },
+}
+
+impl GitChangePaths {
+    /// Both paths for a diff header, repeating the path for a one-sided change.
+    #[must_use]
+    pub fn display_paths(&self) -> (&str, &str) {
+        match self {
+            Self::Added(path) | Self::Deleted(path) | Self::Same(path) => (path, path),
+            Self::Moved { old, new } => (old, new),
+        }
+    }
+
+    /// The destination path, or the original path for a deletion.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        self.display_paths().1
+    }
+
+    /// The source path when it displays differently from the destination.
+    #[must_use]
+    pub fn previous_path(&self) -> Option<&str> {
+        let (old, new) = self.display_paths();
+        (old != new).then_some(old)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

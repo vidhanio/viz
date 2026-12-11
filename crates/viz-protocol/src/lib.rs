@@ -52,9 +52,9 @@ pub use fold::{FoldedEntry, TranscriptFold, starts_turn};
 pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField};
 pub use git::{
-    GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent, GitDiffLineKind, GitFailure,
-    GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitStatus, ReadGitDiff, ReadGitStatus,
-    UnwatchGit, WatchGit,
+    GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent,
+    GitDiffLineKind, GitFailure, GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitStatus,
+    ReadGitDiff, ReadGitStatus, UnwatchGit, WatchGit,
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,

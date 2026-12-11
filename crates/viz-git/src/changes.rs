@@ -47,11 +47,19 @@ pub struct Changes {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedFile {
-    pub old_path: Option<PathBuf>,
-    pub new_path: Option<PathBuf>,
+    pub paths: ChangePaths,
     pub kind: FileKind,
     pub incomplete: bool,
     pub stats: Option<LineStats>,
+}
+
+/// Path identities on the two sides of a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangePaths {
+    Added(PathBuf),
+    Deleted(PathBuf),
+    Same(PathBuf),
+    Moved { old: PathBuf, new: PathBuf },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -407,8 +415,7 @@ struct Conflict {
 impl Conflict {
     fn into_changed(self) -> ChangedFile {
         ChangedFile {
-            old_path: Some(self.path.clone()),
-            new_path: Some(self.path),
+            paths: ChangePaths::Same(self.path),
             kind: FileKind::Conflicted,
             incomplete: false,
             stats: None,
@@ -433,8 +440,7 @@ struct UntrackedEntry {
 
 #[derive(Debug)]
 struct RawFile {
-    old_path: Option<PathBuf>,
-    new_path: Option<PathBuf>,
+    paths: ChangePaths,
     old_mode: Option<u16>,
     new_mode: Option<u16>,
     kind: FileKind,
@@ -485,7 +491,7 @@ impl RawFile {
                 }
                 return Err(Error::Invalid("git diff --raw output"));
             };
-            let paths = match RawPaths::parse(meta.letter, first, &mut fields) {
+            let paths = match ChangePaths::parse(meta.letter, first, &mut fields) {
                 Ok(Some(paths)) => paths,
                 Ok(None) => continue,
                 Err(error) => {
@@ -496,15 +502,8 @@ impl RawFile {
                     return Err(error);
                 }
             };
-            if paths
-                .old
-                .as_ref()
-                .is_some_and(|path| conflicts.contains(path))
-                || paths
-                    .new
-                    .as_ref()
-                    .is_some_and(|path| conflicts.contains(path))
-            {
+            let (old, new) = paths.display_paths();
+            if conflicts.contains(old) || (old != new && conflicts.contains(new)) {
                 continue;
             }
             files.push(Self::parse(&meta, paths)?);
@@ -518,7 +517,7 @@ impl RawFile {
         Ok((files, incomplete))
     }
 
-    fn parse(meta: &RawMeta<'_>, paths: RawPaths) -> Result<Self, Error> {
+    fn parse(meta: &RawMeta<'_>, paths: ChangePaths) -> Result<Self, Error> {
         let kind = match meta.letter {
             b'A' => FileKind::Added,
             b'D' => FileKind::Deleted,
@@ -529,8 +528,7 @@ impl RawFile {
             _ => FileKind::Other,
         };
         Ok(Self {
-            old_path: paths.old,
-            new_path: paths.new,
+            paths,
             old_mode: mode(meta.old_mode)?,
             new_mode: mode(meta.new_mode)?,
             kind,
@@ -538,19 +536,8 @@ impl RawFile {
         })
     }
 
-    fn display_paths(&self) -> Option<(&Path, &Path)> {
-        match (self.old_path.as_deref(), self.new_path.as_deref()) {
-            (Some(old), Some(new)) => Some((old, new)),
-            (Some(old), None) => Some((old, old)),
-            (None, Some(new)) => Some((new, new)),
-            (None, None) => None,
-        }
-    }
-
     fn patch_header_matches(&self, header: &[u8]) -> bool {
-        let Some((old, new)) = self.display_paths() else {
-            return false;
-        };
+        let (old, new) = self.paths.display_paths();
         let old_plain = prefixed_path(b"a/", old);
         let new_plain = prefixed_path(b"b/", new);
         let old_quoted = quote_path(&old_plain);
@@ -629,44 +616,41 @@ impl<'a> RawMeta<'a> {
     }
 }
 
-struct RawPaths {
-    old: Option<PathBuf>,
-    new: Option<PathBuf>,
-}
+impl ChangePaths {
+    fn display_paths(&self) -> (&Path, &Path) {
+        match self {
+            Self::Added(path) | Self::Deleted(path) | Self::Same(path) => (path, path),
+            Self::Moved { old, new } => (old, new),
+        }
+    }
 
-impl RawPaths {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Added(path) | Self::Deleted(path) | Self::Same(path) => path_cost(path),
+            Self::Moved { old, new } => path_cost(old) + path_cost(new),
+        }
+    }
+
     fn parse<'a>(
         letter: u8,
         first: &'a [u8],
         fields: &mut impl Iterator<Item = &'a [u8]>,
     ) -> Result<Option<Self>, Error> {
         Ok(match letter {
-            b'A' => Some(Self {
-                old: None,
-                new: Some(bytes_path(first)),
-            }),
-            b'D' => Some(Self {
-                old: Some(bytes_path(first)),
-                new: None,
-            }),
+            b'A' => Some(Self::Added(bytes_path(first))),
+            b'D' => Some(Self::Deleted(bytes_path(first))),
             b'R' | b'C' => {
                 let second = fields
                     .next()
                     .filter(|path| !path.is_empty())
                     .ok_or(Error::Invalid("git diff --raw output"))?;
-                Some(Self {
-                    old: Some(bytes_path(first)),
-                    new: Some(bytes_path(second)),
+                Some(Self::Moved {
+                    old: bytes_path(first),
+                    new: bytes_path(second),
                 })
             }
             b'U' => None,
-            _ => {
-                let path = bytes_path(first);
-                Some(Self {
-                    old: Some(path.clone()),
-                    new: Some(path),
-                })
-            }
+            _ => Some(Self::Same(bytes_path(first))),
         })
     }
 }
@@ -779,8 +763,7 @@ impl Patches {
         };
         FileDiff {
             file: ChangedFile {
-                old_path: raw.old_path,
-                new_path: raw.new_path,
+                paths: raw.paths,
                 kind: raw.kind,
                 incomplete: !complete || section_incomplete,
                 stats,
@@ -1056,8 +1039,7 @@ impl Budget {
         incomplete: &mut bool,
     ) -> Result<bool, Error> {
         let mut file = ChangedFile {
-            old_path: None,
-            new_path: Some(entry.path.clone()),
+            paths: ChangePaths::Added(entry.path.clone()),
             kind: FileKind::Untracked,
             incomplete: false,
             stats: None,
@@ -1089,8 +1071,7 @@ impl Budget {
     ) -> Result<bool, Error> {
         let mut file = FileDiff {
             file: ChangedFile {
-                old_path: None,
-                new_path: Some(entry.path.clone()),
+                paths: ChangePaths::Added(entry.path.clone()),
                 kind: FileKind::Untracked,
                 incomplete: false,
                 stats: None,
@@ -1130,26 +1111,21 @@ fn path_cost(path: &Path) -> usize {
     2 + escaped_len(&path.to_string_lossy())
 }
 
-fn paths_cost(old: Option<&Path>, new: Option<&Path>) -> usize {
-    old.into_iter().chain(new).map(path_cost).sum::<usize>()
-}
-
 impl ChangedFile {
     fn cost(&self) -> usize {
-        CHANGE_COST + paths_cost(self.old_path.as_deref(), self.new_path.as_deref())
+        CHANGE_COST + self.paths.cost()
     }
 
-    fn path(&self) -> &Path {
-        self.new_path
-            .as_deref()
-            .or(self.old_path.as_deref())
-            .unwrap_or_else(|| Path::new(""))
+    /// The destination path, or the original path for a deletion.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.paths.display_paths().1
     }
 }
 
 impl FileDiff {
     fn cost(&self) -> usize {
-        FILE_COST + paths_cost(self.file.old_path.as_deref(), self.file.new_path.as_deref())
+        FILE_COST + self.file.paths.cost()
     }
 }
 
@@ -1361,13 +1337,9 @@ mod tests {
             let (files, patches) = parse_tracked(prefix, truncated, &conflicts)
                 .expect("truncated prefix must parse without failing");
             for file in &files {
-                prop_assert!(file.old_path.is_some() || file.new_path.is_some());
-                for path in [file.old_path.as_ref(), file.new_path.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    prop_assert!(!path.as_os_str().is_empty());
-                }
+                let (old, new) = file.paths.display_paths();
+                prop_assert!(!old.as_os_str().is_empty());
+                prop_assert!(!new.as_os_str().is_empty());
             }
             if truncated {
                 prop_assert!(patches.truncated);
@@ -1379,13 +1351,9 @@ mod tests {
             let conflicts = HashSet::new();
             if let Ok((files, _)) = parse_tracked(&bytes, true, &conflicts) {
                 for file in &files {
-                    prop_assert!(file.old_path.is_some() || file.new_path.is_some());
-                    for path in [file.old_path.as_ref(), file.new_path.as_ref()]
-                        .into_iter()
-                        .flatten()
-                    {
-                        prop_assert!(!path.as_os_str().is_empty());
-                    }
+                    let (old, new) = file.paths.display_paths();
+                    prop_assert!(!old.as_os_str().is_empty());
+                    prop_assert!(!new.as_os_str().is_empty());
                 }
             }
         }

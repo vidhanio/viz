@@ -16,11 +16,11 @@ use notify::{Event, EventKind, RecursiveMode, Watcher as _, event::RemoveKind};
 use sqlx::SqliteConnection;
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
-use viz_git::{Repository, WorktreeRemoval};
+use viz_git::{ChangePaths, Repository, WorktreeRemoval};
 use viz_protocol::{
-    GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent, GitDiffLineKind, GitFileDiff,
-    GitFileKind, GitHunk, GitLineStats, GitStatus, MoveThread, Moved, ThreadId, Worktree,
-    WorktreeList, WorktreeTarget, limits,
+    GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent,
+    GitDiffLineKind, GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitStatus, MoveThread, Moved,
+    ThreadId, Worktree, WorktreeList, WorktreeTarget, limits,
 };
 
 use super::{
@@ -364,12 +364,17 @@ fn wire_hunk(hunk: viz_git::Hunk) -> GitHunk {
 
 fn wire_file(file: viz_git::ChangedFile) -> GitChangesFile {
     GitChangesFile {
-        old_path: file
-            .old_path
-            .map(|path| path.to_string_lossy().into_owned()),
-        new_path: file
-            .new_path
-            .map(|path| path.to_string_lossy().into_owned()),
+        paths: match file.paths {
+            ChangePaths::Added(path) => GitChangePaths::Added(path.to_string_lossy().into_owned()),
+            ChangePaths::Deleted(path) => {
+                GitChangePaths::Deleted(path.to_string_lossy().into_owned())
+            }
+            ChangePaths::Same(path) => GitChangePaths::Same(path.to_string_lossy().into_owned()),
+            ChangePaths::Moved { old, new } => GitChangePaths::Moved {
+                old: old.to_string_lossy().into_owned(),
+                new: new.to_string_lossy().into_owned(),
+            },
+        },
         kind: match file.kind {
             viz_git::FileKind::Added => GitFileKind::Added,
             viz_git::FileKind::Deleted => GitFileKind::Deleted,

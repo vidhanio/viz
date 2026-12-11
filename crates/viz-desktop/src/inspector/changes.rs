@@ -239,13 +239,9 @@ fn collect_files<'a>(
     files: impl Iterator<Item = &'a GitChangesFile>,
 ) -> Vec<TreeFile> {
     files
-        .filter_map(|file| {
-            let display_path = file.new_path.as_ref().or(file.old_path.as_ref())?.clone();
-            let previous_path = file
-                .old_path
-                .as_ref()
-                .filter(|old| old.as_str() != display_path.as_str())
-                .cloned();
+        .map(|file| {
+            let display_path = file.paths.path().to_owned();
+            let previous_path = file.paths.previous_path().map(str::to_owned);
             let open_path = if Path::new(&display_path).is_absolute() || checkout.is_empty() {
                 display_path.clone()
             } else {
@@ -254,13 +250,13 @@ fn collect_files<'a>(
                     .to_string_lossy()
                     .into_owned()
             };
-            Some(TreeFile {
+            TreeFile {
                 display_path,
                 open_path,
                 previous_path,
                 kind: file.kind,
                 stats: file.stats,
-            })
+            }
         })
         .collect()
 }

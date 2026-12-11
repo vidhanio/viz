@@ -4,13 +4,13 @@ use viz_client::{
     SessionEvent,
     protocol::{
         AttachmentCapabilities, Body, ConfigOption, Entry, EntryData, EntryId, EntryPage,
-        Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, GitChanges,
-        GitChangesFile, GitFileKind, GitLineStats, GitStatus, Harness, HarnessIcon, Hello,
-        Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue, PROTOCOL_VERSION,
-        Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId, Prompt, RunEnd,
-        Segment, Snapshot, StopReason, ThreadId, ThreadSnapshot, ThreadState, ThreadStatus,
-        ThreadSummary, ThreadWorktree, ToolCall, ToolCallStatus, ToolContent, ToolDiff,
-        ToolPayload, TranscriptEntry, WatchGeneration, WorkspaceSnapshot,
+        Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, GitChangePaths,
+        GitChanges, GitChangesFile, GitFileKind, GitLineStats, GitStatus, Harness, HarnessIcon,
+        Hello, Lifecycle, LiveTurn, Location, OptionChoice, OptionKind, OptionValue,
+        PROTOCOL_VERSION, Plan, PlanContent, PlanEntry, PlanPriority, PlanStatus, Project,
+        ProjectId, Prompt, RunEnd, Segment, Snapshot, StopReason, ThreadId, ThreadSnapshot,
+        ThreadState, ThreadStatus, ThreadSummary, ThreadWorktree, ToolCall, ToolCallStatus,
+        ToolContent, ToolDiff, ToolPayload, TranscriptEntry, WatchGeneration, WorkspaceSnapshot,
     },
 };
 
@@ -449,8 +449,10 @@ pub(super) fn git_status() -> GitStatus {
             },
             incomplete: false,
             staged: vec![GitChangesFile {
-                old_path: Some("src/export.rs".into()),
-                new_path: Some("src/export/report.rs".into()),
+                paths: GitChangePaths::Moved {
+                    old: "src/export.rs".into(),
+                    new: "src/export/report.rs".into(),
+                },
                 kind: GitFileKind::Renamed,
                 incomplete: false,
                 stats: Some(GitLineStats {
@@ -460,8 +462,7 @@ pub(super) fn git_status() -> GitStatus {
             }],
             unstaged: vec![
                 GitChangesFile {
-                    old_path: Some("src/export/report.rs".into()),
-                    new_path: Some("src/export/report.rs".into()),
+                    paths: GitChangePaths::Same("src/export/report.rs".into()),
                     kind: GitFileKind::Modified,
                     incomplete: false,
                     stats: Some(GitLineStats {
@@ -470,8 +471,7 @@ pub(super) fn git_status() -> GitStatus {
                     }),
                 },
                 GitChangesFile {
-                    old_path: None,
-                    new_path: Some("docs/export-notes.md".into()),
+                    paths: GitChangePaths::Added("docs/export-notes.md".into()),
                     kind: GitFileKind::Untracked,
                     incomplete: false,
                     stats: Some(GitLineStats {

@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use viz_protocol::{GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind, GitHunk};
+use viz_protocol::{
+    GitChangePaths, GitDiffContent, GitDiffLineKind, GitFileDiff, GitFileKind, GitHunk,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum PatchLineKind {
@@ -34,18 +36,24 @@ pub fn to_unified(file: &GitFileDiff) -> String {
 /// Formats unified patch rows while retaining their original line kinds.
 #[must_use]
 pub fn patch_lines(diff: &GitFileDiff) -> Vec<PatchLine> {
-    let old = diff.file.old_path.as_deref();
-    let new = diff.file.new_path.as_deref();
-    let old_label = path_label("a/", old.or(new).unwrap_or_default());
-    let new_label = path_label("b/", new.or(old).unwrap_or_default());
-    let old_file = old.map_or("/dev/null", |_| &old_label);
-    let new_file = new.map_or("/dev/null", |_| &new_label);
+    let (old, new) = diff.file.paths.display_paths();
+    let old_label = path_label("a/", old);
+    let new_label = path_label("b/", new);
+    let (old_file, new_file) = match &diff.file.paths {
+        GitChangePaths::Added(_) => ("/dev/null", new_label.as_str()),
+        GitChangePaths::Deleted(_) => (old_label.as_str(), "/dev/null"),
+        GitChangePaths::Same(_) | GitChangePaths::Moved { .. } => {
+            (old_label.as_str(), new_label.as_str())
+        }
+    };
     let mut lines = vec![PatchLine {
         kind: PatchLineKind::File,
         text: format!("diff --git {old_label} {new_label}"),
     }];
     push_mode_lines(&mut lines, diff);
-    push_rename_lines(&mut lines, diff, old, new);
+    if let Some(old) = diff.file.paths.previous_path() {
+        push_rename_lines(&mut lines, diff.file.kind, old, new);
+    }
     push_content_lines(&mut lines, diff, old_file, new_file);
     lines
 }
@@ -64,19 +72,8 @@ fn push_mode_lines(lines: &mut Vec<PatchLine>, diff: &GitFileDiff) {
     }
 }
 
-fn push_rename_lines(
-    lines: &mut Vec<PatchLine>,
-    diff: &GitFileDiff,
-    old: Option<&str>,
-    new: Option<&str>,
-) {
-    let (Some(old), Some(new)) = (old, new) else {
-        return;
-    };
-    if old == new {
-        return;
-    }
-    let verb = if diff.file.kind == GitFileKind::Copied {
+fn push_rename_lines(lines: &mut Vec<PatchLine>, kind: GitFileKind, old: &str, new: &str) {
+    let verb = if kind == GitFileKind::Copied {
         "copy"
     } else {
         "rename"

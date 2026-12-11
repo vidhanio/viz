@@ -24,8 +24,8 @@ mod watch;
 
 pub use branches::{Branch, Branches, Worktree, WorktreeRemoval};
 pub use changes::{
-    ChangedFile, Changes, Diff, DiffContent, DiffLineKind, FileDiff, FileKind, Hunk, HunkHeader,
-    LineStats,
+    ChangePaths, ChangedFile, Changes, Diff, DiffContent, DiffLineKind, FileDiff, FileKind, Hunk,
+    HunkHeader, LineStats,
 };
 pub use files::{FileMatch, PathKind, find_files};
 pub use repository::{Identity, Repository, fast_head_branch, head_path};

@@ -7,7 +7,7 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
-use viz_git::{ChangedFile, DiffContent, FileDiff, FileKind, Repository};
+use viz_git::{ChangePaths, ChangedFile, DiffContent, FileDiff, FileKind, Repository};
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
@@ -120,14 +120,14 @@ fn stage_edits(root: &Path, weird: &Path) -> TestResult<()> {
 fn changed<'a>(files: &'a [ChangedFile], path: &str) -> TestResult<&'a ChangedFile> {
     files
         .iter()
-        .find(|file| file.new_path.as_deref() == Some(Path::new(path)))
+        .find(|file| file.path() == Path::new(path))
         .ok_or_else(|| std::io::Error::other(format!("missing change for {path}")).into())
 }
 
 fn diff<'a>(files: &'a [FileDiff], path: &str) -> TestResult<&'a FileDiff> {
     files
         .iter()
-        .find(|file| file.file.new_path.as_deref() == Some(Path::new(path)))
+        .find(|file| file.file.path() == Path::new(path))
         .ok_or_else(|| std::io::Error::other(format!("missing diff for {path}")).into())
 }
 
@@ -143,8 +143,7 @@ async fn reports_exact_paths_and_git_kinds() -> TestResult<()> {
     let changes = repo.changes(1_000_000, &cancel).await?;
     let plain = changed(&changes.staged, "plain file")?;
     assert_eq!(plain.kind, FileKind::TypeChanged);
-    assert_eq!(plain.old_path, plain.new_path);
-    assert_eq!(plain.new_path, Some(PathBuf::from("plain file")));
+    assert_eq!(plain.paths, ChangePaths::Same("plain file".into()));
 
     let module_change = changed(&changes.staged, "mod ule")?;
     assert_eq!(module_change.kind, FileKind::Modified);
@@ -160,9 +159,6 @@ async fn reports_exact_paths_and_git_kinds() -> TestResult<()> {
 
     let spaced = changed(&changes.unstaged, "dir with \" b/file name.txt")?;
     assert_eq!(spaced.kind, FileKind::Modified);
-    assert_eq!(
-        spaced.new_path.as_deref(),
-        Some(Path::new("dir with \" b/file name.txt"))
-    );
+    assert_eq!(spaced.path(), Path::new("dir with \" b/file name.txt"));
     Ok(())
 }
