@@ -321,6 +321,13 @@ CREATE INDEX runs_queue ON runs(thread, id) WHERE status = 'queued';
 CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
 CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
 
+-- Runs whose prompt the harness shows it took: it completed, a v2 harness
+-- accepted it, or it published output. What a segment's session has seen
+-- follows from these.
+CREATE VIEW runs_taken AS
+SELECT id, thread, segment FROM runs
+ WHERE status = 'completed' OR accepted_message IS NOT NULL OR published > 0;
+
 -- A run that ended keeps how it ended; recovery and settlement only move a
 -- run forward, and the first settlement wins.
 -- Output commits only to the attempt still running, and only forward.
@@ -360,6 +367,23 @@ END;
 
 -- A run's prompt references, in `ref:N` order. An attachment names a stored
 -- blob.
+-- What a bot's home run was told of the bot: the bot's revision and the
+-- digest of the shared USER.md it read, and the exact text sent ahead of
+-- its prompt, if any. A retry sends the same bytes; a later run in the
+-- segment sends only what changed since the last run the harness took.
+CREATE TABLE run_bot_context (
+    run BLOB PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    revision TEXT NOT NULL CHECK (length(revision) BETWEEN 40 AND 64),
+    profile TEXT NOT NULL CHECK (length(profile) = 64),
+    context TEXT CHECK (length(context) BETWEEN 1 AND 65536)
+) STRICT;
+
+CREATE TRIGGER run_bot_context_is_fixed
+BEFORE UPDATE ON run_bot_context
+BEGIN
+    SELECT RAISE(ABORT, 'a run keeps the bot context it was sent');
+END;
+
 CREATE TABLE run_prompt_refs (
     run BLOB NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK (position >= 0),

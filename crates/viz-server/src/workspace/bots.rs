@@ -22,6 +22,8 @@ use super::{
 };
 use crate::error::Error;
 
+pub(super) mod context;
+
 /// The file that makes a directory a bot.
 const SETTINGS: &str = "bot.toml";
 
@@ -29,6 +31,8 @@ const SETTINGS: &str = "bot.toml";
 #[derive(Debug)]
 pub(crate) struct Bots {
     dir: PathBuf,
+    /// The owner's profile every bot on this machine is told: `USER.md`.
+    profile: PathBuf,
     owner: mpsc::UnboundedSender<Change>,
 }
 
@@ -49,6 +53,12 @@ enum Change {
         handle: BotHandle,
         message: String,
         reply: oneshot::Sender<Result<(), Error>>,
+    },
+    /// Reads the revision at `HEAD`, after committing outstanding edits so
+    /// it holds them.
+    Head {
+        handle: BotHandle,
+        reply: oneshot::Sender<Result<String, Error>>,
     },
     /// Reads the latest `limit` commits, after committing outstanding
     /// edits so the history shows them.
@@ -78,7 +88,15 @@ impl Bots {
         let dir = data_dir.join("bots");
         let (owner, changes) = mpsc::unbounded_channel();
         let owner_task = Owner { dir: dir.clone() }.run(changes, closing);
-        (Self { dir, owner }, owner_task)
+        let profile = data_dir.join("USER.md");
+        (
+            Self {
+                dir,
+                profile,
+                owner,
+            },
+            owner_task,
+        )
     }
 
     /// Every bot, by handle.
@@ -161,6 +179,21 @@ impl Bots {
         .await
     }
 
+    /// Bot `handle`'s revision at `HEAD`, with every edit committed.
+    pub(super) async fn head(&self, handle: BotHandle) -> Result<String, Error> {
+        self.ask(|reply| Change::Head { handle, reply }).await
+    }
+
+    /// Bot `handle`'s repository.
+    pub(super) fn path(&self, handle: &BotHandle) -> PathBuf {
+        self.dir.join(handle.as_str())
+    }
+
+    /// The owner's profile, `USER.md`.
+    pub(super) fn profile(&self) -> PathBuf {
+        self.profile.clone()
+    }
+
     /// Has the owner make `change`, and returns its outcome.
     async fn ask<T>(
         &self,
@@ -232,6 +265,9 @@ impl Owner {
                     message,
                     reply,
                 }) => drop(reply.send(self.commit(&handle, &message, &closing).await.map(drop))),
+                Some(Change::Head { handle, reply }) => {
+                    drop(reply.send(self.head(&handle, &closing).await));
+                }
                 Some(Change::History {
                     handle,
                     limit,
@@ -338,6 +374,14 @@ impl Owner {
             .await?;
         tokio::fs::rename(&staging, &path).await?;
         Ok(())
+    }
+
+    async fn head(&self, handle: &BotHandle, cancel: &CancellationToken) -> Result<String, Error> {
+        self.save(handle, cancel)
+            .await?
+            .head(cancel)
+            .await?
+            .ok_or_else(|| Error::corrupt(format!("bot {handle} has no commits")))
     }
 
     async fn history(

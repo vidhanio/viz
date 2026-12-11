@@ -124,9 +124,8 @@ pub(super) async fn owed_seed(
     let run_key = run.stored();
     let seeded = sqlx::query!(
         "SELECT s.harness, s.cwd, earlier.harness AS earlier_harness, earlier.cwd AS earlier_cwd,
-            EXISTS (SELECT 1 FROM runs taken WHERE taken.segment = s.id
-                AND (taken.status = 'completed' OR taken.accepted_message IS NOT NULL
-                     OR taken.published > 0)) AS \"taken!: bool\"
+            EXISTS (SELECT 1 FROM runs_taken taken WHERE taken.segment = s.id)
+                AS \"taken!: bool\"
          FROM runs r JOIN segments s ON s.id = r.segment
          LEFT JOIN segments earlier ON earlier.id = (
             SELECT before.segment FROM runs before

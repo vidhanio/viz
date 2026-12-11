@@ -139,8 +139,55 @@ impl Repository {
         self.last(cancel).await
     }
 
+    /// The bytes of file `path` at commit `revision`, or `None` when it has
+    /// no such file.
+    ///
+    /// # Errors
+    /// Returns an error when Git fails.
+    pub async fn read_at(
+        &self,
+        revision: &str,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let mut git = command(self.open_path());
+        git.args(["cat-file", "blob", "--end-of-options"])
+            .arg(format!("{revision}:{path}"));
+        let output = output(&mut git, cancel).await?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+
+    /// The names in directory `path` at commit `revision`, empty when it has
+    /// no such directory.
+    ///
+    /// # Errors
+    /// Returns an error when Git fails.
+    pub async fn list_at(
+        &self,
+        revision: &str,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, Error> {
+        let mut git = command(self.open_path());
+        git.args(["ls-tree", "-z", "--name-only", "--end-of-options"])
+            .arg(format!("{revision}:{path}"));
+        let output = output(&mut git, cancel).await?;
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect())
+    }
+
     /// `HEAD`'s commit, or `None` before the first commit.
-    async fn head(&self, cancel: &CancellationToken) -> Result<Option<String>, Error> {
+    ///
+    /// # Errors
+    /// Returns an error when Git fails.
+    pub async fn head(&self, cancel: &CancellationToken) -> Result<Option<String>, Error> {
         let mut git = command(self.open_path());
         git.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
         let output = output(&mut git, cancel).await?;

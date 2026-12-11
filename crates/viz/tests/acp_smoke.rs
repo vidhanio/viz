@@ -1797,16 +1797,24 @@ async fn a_bots_history_is_its_undo() -> Result<()> {
 }
 
 /// A bot's home thread is made the first time it is asked for, once, in the
-/// bot's repository. What a run changes in the bot's files is committed
-/// under the run's ID by the time the run is seen to end.
+/// bot's repository. Its session is told the bot's files and its owner's
+/// profile once, then only what changed. What a run changes in the bot's
+/// files is committed under the run's ID by the time the run is seen to end.
 #[tokio::test]
-async fn a_bot_home_commits_each_run() -> Result<()> {
-    let daemon = Daemon::new()?;
+async fn a_bot_home_keeps_and_is_told_its_files() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let log = logs.path().join("prompts");
+    let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
+    let daemon = Daemon::configured("local", "", &harness)?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         connect(&mut server, &daemon.endpoint()).await?;
         let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
         let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        fs::write(
+            daemon.root.path().join("data/USER.md"),
+            "Prefers brevity.\n",
+        )?;
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
             .await?;
@@ -1815,12 +1823,18 @@ async fn a_bot_home_commits_each_run() -> Result<()> {
             .await?;
         ensure!(home == again, "a second home was made: {home} then {again}");
         let home = home["thread"].as_str().context("no home thread")?;
+        let turn = async |text: &str| -> Result<String> {
+            let (_, sent) = daemon
+                .cli_json(&["thread", "send", "--json", home, text])
+                .await?;
+            let run = sent["run"].as_str().context("no run")?.to_owned();
+            daemon.cli(&["thread", "wait", home, "--run", &run]).await?;
+            Ok(run)
+        };
 
-        let (_, sent) = daemon
-            .cli_json(&["thread", "send", "--json", home, "remember likes tea"])
-            .await?;
-        let run = sent["run"].as_str().context("no run")?;
-        daemon.cli(&["thread", "wait", home, "--run", run]).await?;
+        turn("hello").await?;
+        turn("again").await?;
+        let run = turn("remember likes tea").await?;
         ensure!(
             fs::read_to_string(repo.join("MEMORY.md"))?.ends_with("likes tea\n"),
             "the run did not write in the bot's repository"
@@ -1831,6 +1845,36 @@ async fn a_bot_home_commits_each_run() -> Result<()> {
         ensure!(
             history[0]["summary"] == format!("Run {run}"),
             "the run's edit is not its own commit: {history}"
+        );
+        turn("later").await?;
+
+        let prompts: Vec<String> = fs::read_to_string(&log)?
+            .lines()
+            .map(|line| {
+                let logged: serde_json::Value = serde_json::from_str(line)?;
+                Ok(logged["prompt"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect::<Result<_>>()?;
+        let [first, second, third, fourth] = prompts.as_slice() else {
+            bail!("expected four prompts: {prompts:?}");
+        };
+        ensure!(
+            ["## SOUL.md", "Prefers brevity.", "## MEMORY.md"]
+                .iter()
+                .all(|part| first.contains(part))
+                && first.ends_with("hello"),
+            "the first prompt was not told the bot's files: {first:?}"
+        );
+        ensure!(
+            second == "again" && third == "remember likes tea",
+            "an unchanged bot was told its files again: {second:?}, {third:?}"
+        );
+        ensure!(
+            fourth.contains("## MEMORY.md")
+                && fourth.contains("likes tea")
+                && !fourth.contains("## SOUL.md")
+                && fourth.ends_with("later"),
+            "the prompt after an edit was not told only what changed: {fourth:?}"
         );
         Ok(())
     })

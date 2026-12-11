@@ -59,8 +59,9 @@ pub struct SessionLaunch<'a> {
 #[derive(Debug)]
 pub struct Prompt<'a> {
     pub prompt: &'a viz_protocol::Prompt,
-    /// Earlier history the session has not seen, sent ahead of the prompt.
-    pub seed: Option<&'a str>,
+    /// What the session has not seen, sent ahead of the prompt: earlier
+    /// history, or a bot's files.
+    pub context: Option<&'a str>,
     pub cwd: &'a std::path::Path,
     /// The live turn's identity; text run keys extend it.
     pub turn: String,
@@ -626,7 +627,7 @@ impl Session {
         }
         // The first message sent leads with the preamble: the retry when
         // there is one, else the prompt. Neither repeats it.
-        let mut preamble = self.preamble(input.seed);
+        let mut preamble = self.preamble(input.context);
         let retry = match (&input.retry, self.agent.protocol()) {
             (Some(retry), Protocol::V2) => Some(Attempt {
                 key: retry.turn.clone(),
@@ -695,10 +696,13 @@ impl Session {
     }
 
     /// What leads the first message of a turn: any instructions not yet
-    /// sent, and `seed`.
-    fn preamble(&self, seed: Option<&str>) -> Option<String> {
+    /// sent, and `context`.
+    fn preamble(&self, context: Option<&str>) -> Option<String> {
         let mut preamble = String::new();
-        for text in [self.instructions.as_deref(), seed].into_iter().flatten() {
+        for text in [self.instructions.as_deref(), context]
+            .into_iter()
+            .flatten()
+        {
             preamble.push_str(text.trim_end());
             preamble.push_str("\n\n");
         }

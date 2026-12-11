@@ -5,10 +5,11 @@
 
 use std::sync::Arc;
 
-use viz_protocol::{StopReason, ThreadId};
+use viz_protocol::{EntryId, StopReason, ThreadId};
 
 use super::{
     Workspace,
+    bots::context::Owed,
     db::Tx,
     harnesses::Catalogs,
     runs::{self, Claimed, RunError, Settlement, Signals, Stop, TurnEnd},
@@ -23,6 +24,17 @@ use crate::{
     error::Error,
     wire::{NewEntry, RunId, RunStatus},
 };
+
+/// A run bound to its segment, about to be sent.
+struct BoundRun {
+    /// The directory it runs in.
+    cwd: String,
+    /// What it sends ahead of its prompt: the history its segment's session
+    /// is owed and, in a bot's home, the bot's files.
+    context: Option<String>,
+    /// The session the thread saved, to compare with the one it runs in.
+    saved: Option<String>,
+}
 
 impl Workspace {
     /// Saves output the harness sent on its own as a turn of its own, before
@@ -229,17 +241,11 @@ impl Workspace {
         let retry = self.retry_files(thread, claim.retry).await?;
         let prompt = claim.prompt;
         let (run, entry) = (claim.id, claim.entry);
-        // The run joins the segment of the session it goes to, which may be
-        // owed the history before it.
-        let (cwd, seed, saved) = self
-            .db
-            .write(async move |tx| {
-                runs::bind(tx, thread, run).await?;
-                let seed = segments::owed_seed(tx, thread, run, entry).await?;
-                let binding = StoredThread::require(tx, thread).await?.into_binding();
-                Ok((binding.checkout.cwd, seed, binding.session.restorable))
-            })
-            .await?;
+        let BoundRun {
+            cwd,
+            context,
+            saved,
+        } = self.bind_run(thread, run, entry).await?;
         let id = session.id().to_owned();
         let binding = RunBinding {
             thread,
@@ -250,7 +256,7 @@ impl Workspace {
             .prompt(
                 Prompt {
                     prompt: &prompt,
-                    seed: seed.as_deref(),
+                    context: context.as_deref(),
                     cwd: std::path::Path::new(&cwd),
                     turn: claim.entry.to_string(),
                     attachments: &files,
@@ -271,6 +277,40 @@ impl Workspace {
                 .await?;
         }
         Ok(finished)
+    }
+
+    /// Binds `run`, whose prompt is entry `prompt`, to the segment of the
+    /// session it goes to.
+    async fn bind_run(
+        &self,
+        thread: ThreadId,
+        run: RunId,
+        prompt: EntryId,
+    ) -> Result<BoundRun, Error> {
+        let (cwd, seed, owed, saved) = self
+            .db
+            .write(async move |tx| {
+                runs::bind(tx, thread, run).await?;
+                let seed = segments::owed_seed(tx, thread, run, prompt).await?;
+                let owed = Owed::of(tx, run).await?;
+                let binding = StoredThread::require(tx, thread).await?.into_binding();
+                Ok((binding.checkout.cwd, seed, owed, binding.session.restorable))
+            })
+            .await?;
+        let bot = match owed {
+            Owed::Nothing => None,
+            Owed::Chosen(context) => context,
+            Owed::Unchosen { bot, seen } => self.choose_bot_context(run, bot, seen).await?,
+        };
+        let context = [bot, seed]
+            .into_iter()
+            .flatten()
+            .reduce(|bot, seed| format!("{bot}\n\n{seed}"));
+        Ok(BoundRun {
+            cwd,
+            context,
+            saved,
+        })
     }
 
     /// Commits a turn's output batches and shows its live tail to watchers.

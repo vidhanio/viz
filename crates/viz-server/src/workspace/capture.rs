@@ -171,6 +171,8 @@ const TABLES: &[(&str, Disposition)] = &[
     ),
     // A run's prompt reaches clients as its entry.
     ("run_prompt_refs", Unobserved),
+    // The thread's task reads it when it sends the run's prompt.
+    ("run_bot_context", Unobserved),
     (
         "run_requests",
         Projected(&[
