@@ -1687,8 +1687,8 @@ async fn delegate_through_the_tools(daemon: &Daemon) -> Result<()> {
         let tools = complete(&client, parent, "mcp tools").await?;
         ensure!(
             tools
-                == "echo: agent_answer agent_cancel agent_list agent_question agent_show \
-                    agent_spawn agent_wait environments_list harnesses_list",
+                == "echo: agent_answer agent_cancel agent_list agent_question agent_send \
+                    agent_show agent_spawn agent_wait environments_list harnesses_list",
             "the harness discovered other tools: {tools:?}"
         );
         let run = send(&client, parent, "delegate").await?;
@@ -2025,11 +2025,12 @@ async fn verify_remote_follow_ups(
         id,
         first_run,
     } = delivered;
-    let follow_up = |text: &str, key: &str| json!({ "text": text, "environment": "peer", "thread": id, "request_id": key });
+    let follow_up =
+        |text: &str, key: &str| json!({ "text": text, "thread": id, "request_id": key });
     let second = tool(
         client,
         parent,
-        "agent_spawn",
+        "agent_send",
         follow_up("second delivery", "second"),
     )
     .await?;
@@ -2066,7 +2067,7 @@ async fn verify_remote_follow_ups(
     tool(
         client,
         parent,
-        "agent_spawn",
+        "agent_send",
         follow_up("big-form", "large-question"),
     )
     .await?;
@@ -2194,6 +2195,7 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
         for (name, arguments) in [
             ("agent_show", json!({ "thread": task })),
             ("agent_answer", answer.clone()),
+            ("agent_send", json!({ "thread": task, "text": "not yours" })),
         ] {
             let refused = tool(&client, stranger, name, arguments).await;
             ensure!(

@@ -43,7 +43,7 @@ Status: early.
 
 - A thread can delegate a self-contained task to a child thread, optionally in a new worktree or on another environment. Nothing is pushed into the parent: it waits on or lists its child threads by thread ID to read results, sees when a child is waiting on a question, and answers it wherever the child runs. A parent can cancel its subagents by thread ID.
 - Environments link to peers over SSH. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
-- Agents drive viz through MCP tools. Each session gets a `viz` MCP server, `viz mcp`, bound to its thread by a proof only its server can mint, so every tool acts as that thread: `agent_spawn | agent_list | agent_show | agent_wait | agent_question | agent_answer | agent_cancel` start and manage its own subagents, and `harnesses_list` and `environments_list` show where they can run. A one-line system prompt (sent ahead of the first message when a harness cannot take one) tells the agent its thread ID and environment.
+- Agents drive viz through MCP tools. Each session gets a `viz` MCP server, carried over its ACP connection when the harness supports that and otherwise run as `viz mcp`, bound to its thread by a proof only its server can mint, so every tool acts as that thread: `agent_spawn | agent_send | agent_list | agent_show | agent_wait | agent_question | agent_answer | agent_cancel` start and manage its own subagents, and `harnesses_list` and `environments_list` show where they can run. A one-line system prompt (sent ahead of the first message when a harness cannot take one) tells the agent its thread ID and environment.
 
 ### Clients
 

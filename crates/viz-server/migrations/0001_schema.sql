@@ -614,7 +614,7 @@ CREATE TABLE delegated_runs (
     result TEXT,
     error TEXT,
     dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
-    -- What the task asks of its child, kept until the child exists.
+    -- What the task asks of its child, kept while it is pending.
     input_text TEXT,
     input_project TEXT,
     input_worktree TEXT CHECK (input_worktree IN ('local', 'new', 'existing')),
@@ -624,11 +624,13 @@ CREATE TABLE delegated_runs (
     input_harness TEXT,
     input_model TEXT,
     input_thinking TEXT,
-    input_thread BLOB CHECK (length(input_thread) = 16),
     UNIQUE (parent, request_id),
-    CHECK (input_text IS NOT NULL OR (
+    CHECK ((status = 'pending') = (input_text IS NOT NULL)),
+    -- A placement only for a new child: a pending task whose child is
+    -- already started follows up on it.
+    CHECK ((input_text IS NOT NULL AND started = 0) OR (
         input_project IS NULL AND input_worktree IS NULL AND input_harness IS NULL
-        AND input_model IS NULL AND input_thinking IS NULL AND input_thread IS NULL
+        AND input_model IS NULL AND input_thinking IS NULL
     )),
     CHECK ((input_worktree_base IS NULL AND input_worktree_branch IS NULL)
         OR input_worktree IS 'new'),

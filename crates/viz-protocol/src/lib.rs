@@ -36,10 +36,10 @@ pub use catalog::{
 };
 pub use connections::{
     AnswerChild, CancelChild, CancelDelivery, ChildQuestion, ChildThread, ChildThreads,
-    ChildWaited, DelegateThread, DeliveryCancelled, Environment, EnvironmentList,
-    EnvironmentStatus, ListChildren, ListEnvironments, Notification, ReadChild, ReadChildQuestion,
-    ReadThreadState, Run, RunKind, RunState, RunStatus, ThreadStateResult, Unwatch, WaitChild,
-    WaitEnd, WaitResult, WaitThread, WaitUntil, Watch, WorkspaceChange,
+    ChildWaited, DeliveryCancelled, Environment, EnvironmentList, EnvironmentStatus, ListChildren,
+    ListEnvironments, Notification, ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind,
+    RunState, RunStatus, SendChild, SpawnChild, ThreadStateResult, Unwatch, WaitChild, WaitEnd,
+    WaitResult, WaitThread, WaitUntil, Watch, WorkspaceChange,
 };
 pub use drafts::{
     DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSummary, DraftTarget, DraftWritten, ReadDraft,
@@ -105,7 +105,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -250,7 +250,8 @@ macro_rules! operations {
                 service $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER, plain;
                 service $crate::PutBlob => "blob.put", BlobInfo, OP, plain;
                 service $crate::CancelChild => "agent.cancel", ChildThread, OP_THREAD, plain;
-                service $crate::DelegateThread => "agent.spawn", ChildThread, THREAD, plain;
+                service $crate::SpawnChild => "agent.spawn", ChildThread, THREAD, plain;
+                service $crate::SendChild => "agent.send", ChildThread, THREAD, plain;
                 service $crate::ListChildren => "agent.list", ChildThreads, THREAD, plain;
                 service $crate::ReadChild => "agent.show", ChildThread, THREAD, plain;
                 service $crate::ReadChildQuestion => "agent.question", ChildQuestion, THREAD, plain;

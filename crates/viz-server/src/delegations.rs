@@ -17,9 +17,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
-    ChildWaited, DelegateThread, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched,
-    ListRequests, Prompt, ReadRequestBody, RequestBodyView, RequestState, RunId, RunRequest,
-    RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitResult,
+    ChildWaited, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched, ListRequests, Prompt,
+    ReadRequestBody, RequestBodyView, RequestState, RunId, RunRequest, RunState, RunStatus,
+    SendChild, SendInput, SpawnChild, StopScope, StopThread, ThreadId, WaitEnd, WaitResult,
     WaitThread, WaitUntil,
 };
 
@@ -27,7 +27,10 @@ use crate::{
     environments::{LinkState, Peers},
     error::Error,
     rpc::{CallCtx, Principal},
-    workspace::{Change, DelegatedRun, Delegation, Dispatch, Outcome, Work, Workspace, threads},
+    workspace::{
+        Change, DelegatedRun, Delegation, Dispatch, Outcome, Target, TaskState, Work, Workspace,
+        threads,
+    },
 };
 
 /// How often owed delegations are looked over without being woken.
@@ -39,7 +42,6 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 
 pub(crate) struct DispatchRequest {
     parent: ThreadId,
-    environment: String,
     request_id: Option<String>,
     title: String,
     delegation: Delegation,
@@ -136,13 +138,11 @@ impl Delegations {
             .collect())
     }
 
-    /// Delegates a task from `parent`. The first launch happens here, so a
-    /// task its environment refuses outright fails this call and is not
-    /// recorded; one that cannot reach its environment yet is retried.
-    pub(crate) async fn delegate(
+    /// Starts a subagent of `parent` on a task.
+    pub(crate) async fn spawn(
         self: &Arc<Self>,
         parent: ThreadId,
-        input: DelegateThread,
+        input: SpawnChild,
     ) -> Result<ChildThread, Error> {
         let environment = input
             .environment
@@ -150,33 +150,58 @@ impl Delegations {
         if environment != self.peers.local && self.peers.get(&environment).is_none() {
             return Err(Error::invalid(format!("unknown environment {environment}")));
         }
-        if input.text.trim().is_empty() {
-            return Err(Error::invalid("a task needs text"));
-        }
-        let title = match input.title.as_deref().map(str::trim) {
-            Some(title) if (1..=200).contains(&title.chars().count()) => title.to_owned(),
-            Some(_) => return Err(Error::invalid("a task title must have 1 to 200 characters")),
-            None => threads::from_prompt(&input.text),
-        };
         let delegation = Delegation {
             text: input.text,
-            placement: input.placement,
-            thread: input.thread,
-        };
-        let request_id = input.request_id.map(|key| key.as_str().to_owned());
-        let (reply, result) = oneshot::channel();
-        if self
-            .dispatch
-            .send(DispatchRequest {
-                parent,
+            target: Target::Spawn {
                 environment,
-                request_id,
-                title,
-                delegation,
-                reply,
-            })
-            .is_err()
-        {
+                placement: input.placement,
+            },
+        };
+        self.delegate(parent, delegation, input.title, input.request_id)
+            .await
+    }
+
+    /// Gives `parent`'s subagent another task.
+    pub(crate) async fn send(
+        self: &Arc<Self>,
+        parent: ThreadId,
+        input: SendChild,
+    ) -> Result<ChildThread, Error> {
+        let delegation = Delegation {
+            text: input.text,
+            target: Target::FollowUp(input.thread),
+        };
+        self.delegate(parent, delegation, input.title, input.request_id)
+            .await
+    }
+
+    /// Delegates a task from `parent`. The first delivery happens here, so a
+    /// task its environment refuses outright fails this call and is not
+    /// recorded; one that cannot reach its environment yet is retried.
+    async fn delegate(
+        self: &Arc<Self>,
+        parent: ThreadId,
+        delegation: Delegation,
+        title: Option<String>,
+        request_id: Option<IdempotencyKey>,
+    ) -> Result<ChildThread, Error> {
+        if delegation.text.trim().is_empty() {
+            return Err(Error::invalid("a task needs text"));
+        }
+        let title = match title.as_deref().map(str::trim) {
+            Some(title) if (1..=200).contains(&title.chars().count()) => title.to_owned(),
+            Some(_) => return Err(Error::invalid("a task title must have 1 to 200 characters")),
+            None => threads::from_prompt(&delegation.text),
+        };
+        let (reply, result) = oneshot::channel();
+        let request = DispatchRequest {
+            parent,
+            request_id: request_id.map(|key| key.as_str().to_owned()),
+            title,
+            delegation,
+            reply,
+        };
+        if self.dispatch.send(request).is_err() {
             return Err(Error::unavailable("delegation supervisor stopped"));
         }
         result.await.map_err(|error| {
@@ -184,9 +209,13 @@ impl Delegations {
         })?
     }
 
-    async fn begin(self: &Arc<Self>, delivery: DelegatedRun) -> Result<ChildThread, Error> {
+    async fn begin(
+        self: &Arc<Self>,
+        delivery: DelegatedRun,
+        input: Delegation,
+    ) -> Result<ChildThread, Error> {
         let id = delivery.id;
-        let started = match self.launch(&delivery).await {
+        let started = match self.launch(&delivery, &input).await {
             Ok(Some(launched)) => self.workspace.delegation_started(id, launched).await,
             Ok(None) => Ok(()),
             Err(error) if error.rejected() => {
@@ -229,18 +258,18 @@ impl Delegations {
             tokio::select! {
                 () = self.shutdown.cancelled() => break,
                 Some(request) = inbox.recv() => {
-                    let DispatchRequest { parent, environment, request_id, title, delegation, reply } = request;
+                    let DispatchRequest { parent, request_id, title, delegation, reply } = request;
                     match self
                         .workspace
-                        .record_delegation(parent, environment, request_id, title, delegation)
+                        .record_delegation(parent, request_id, title, delegation)
                         .await
                     {
-                        Ok(crate::workspace::RecordedDelegation::New(task)) => {
+                        Ok(crate::workspace::RecordedDelegation::New { task, input }) => {
                             let id = task.id;
                             active.insert(id);
                             let service = Arc::clone(&self);
                             drivers.spawn(async move {
-                                let started = service.begin(task).await;
+                                let started = service.begin(task, input).await;
                                 drop(reply.send(started));
                                 service.drive(id).await;
                                 id
@@ -331,24 +360,30 @@ impl Delegations {
         let Some(task) = self.workspace.delegation(id).await? else {
             return Ok(true);
         };
-        if task.status.is_settled() {
-            return Ok(true);
-        }
-        if task.environment != self.peers.local && self.peers.get(&task.environment).is_none() {
-            self.abandon(&task).await?;
-        } else if task.status == RunStatus::Queued {
-            self.dispatch(&task).await?;
-        } else {
-            self.follow(&task, &mut changes).await?;
+        let configured =
+            task.environment == self.peers.local || self.peers.get(&task.environment).is_some();
+        match &task.state {
+            TaskState::Ended(_) => return Ok(true),
+            _ if !configured => self.abandon(&task).await?,
+            TaskState::Pending { input, dispatch } => {
+                self.dispatch(&task, input, *dispatch).await?;
+            }
+            TaskState::Running => self.follow(&task, &mut changes).await?,
         }
         Ok(false)
     }
 
     /// Settles a task whose environment is no longer configured.
     async fn abandon(&self, task: &DelegatedRun) -> Result<(), Error> {
-        if task.stop
-            && (task.dispatch == Dispatch::PossiblyReceived || task.status == RunStatus::Running)
-        {
+        let may_have_arrived = matches!(
+            task.state,
+            TaskState::Running
+                | TaskState::Pending {
+                    dispatch: Dispatch::PossiblyReceived,
+                    ..
+                }
+        );
+        if task.stop && may_have_arrived {
             return Err(Error::unavailable(format!(
                 "cannot confirm cancellation: environment {} is no longer configured",
                 task.environment
@@ -369,9 +404,14 @@ impl Delegations {
     /// its delivery: one never sent is cancelled here, and one that may have
     /// arrived is fenced on its environment, or followed as the delivery
     /// accepted there first.
-    async fn dispatch(&self, task: &DelegatedRun) -> Result<(), Error> {
+    async fn dispatch(
+        &self,
+        task: &DelegatedRun,
+        input: &Delegation,
+        dispatch: Dispatch,
+    ) -> Result<(), Error> {
         if task.stop {
-            return match task.dispatch {
+            return match dispatch {
                 Dispatch::Unsent => {
                     self.settle(task.id, Outcome::of(RunStatus::Cancelled))
                         .await
@@ -387,7 +427,7 @@ impl Delegations {
                 },
             };
         }
-        match self.launch(task).await {
+        match self.launch(task, input).await {
             Ok(Some(child)) => self.workspace.delegation_started(task.id, child).await,
             Ok(None) => Ok(()),
             Err(error) if error.rejected() => {
@@ -447,47 +487,50 @@ impl Delegations {
     }
 
     /// Launches the task's child, or gives the task to its earlier child.
-    async fn launch(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
-        let input = task
-            .input
-            .clone()
-            .ok_or_else(|| Error::corrupt("an unlaunched task lost its request"))?;
+    async fn launch(
+        &self,
+        task: &DelegatedRun,
+        input: &Delegation,
+    ) -> Result<Option<Launched>, Error> {
         let local = task.environment == self.peers.local;
-        let prompt = Prompt::new(input.text);
+        let prompt = Prompt::new(input.text.clone());
         let key = task.delivery_key()?;
         let prepare = || self.workspace.begin_delivery(task.id);
-        if let Some(child) = input.thread {
-            let send = SendInput {
-                thread: child,
-                prompt: Some(prompt),
-                request_id: Some(key),
-            };
-            let delivery = if local {
-                if !prepare().await? {
-                    return Ok(None);
-                }
-                self.workspace.require_child(task.parent, child).await?;
-                Some(
-                    self.workspace
-                        .send(&CallCtx::operator(Principal::Local), send)
-                        .await?,
-                )
-            } else {
-                self.peers
-                    .call_prepared(&task.environment, &send, Duration::ZERO, prepare())
-                    .await?
-            };
-            return Ok(delivery.map(|delivery| Launched {
-                thread: child,
-                run: Some(delivery.run),
-            }));
-        }
+        let placement = match &input.target {
+            Target::Spawn { placement, .. } => placement.clone(),
+            Target::FollowUp(child) => {
+                let send = SendInput {
+                    thread: *child,
+                    prompt: Some(prompt),
+                    request_id: Some(key),
+                };
+                let delivery = if local {
+                    if !prepare().await? {
+                        return Ok(None);
+                    }
+                    self.workspace.require_child(task.parent, *child).await?;
+                    Some(
+                        self.workspace
+                            .send(&CallCtx::operator(Principal::Local), send)
+                            .await?,
+                    )
+                } else {
+                    self.peers
+                        .call_prepared(&task.environment, &send, Duration::ZERO, prepare())
+                        .await?
+                };
+                return Ok(delivery.map(|delivery| Launched {
+                    thread: *child,
+                    run: Some(delivery.run),
+                }));
+            }
+        };
         let launch = LaunchThread {
             child: Some(task.child),
             title: Some(task.title.clone()),
             prompt: Some(prompt),
             request_id: Some(key),
-            placement: input.placement,
+            placement,
             parent: Some(task.parent),
             ..LaunchThread::default()
         };

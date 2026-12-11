@@ -311,14 +311,14 @@ pub struct CancelChild {
     pub thread: ThreadId,
 }
 
-/// Start a subagent on a self-contained task, or give one of yours another.
+/// Start a subagent on a self-contained task.
 ///
 /// A subagent is a child thread that runs while you keep working,
 /// possibly with another harness or model, in a new worktree, or on another
 /// environment. Nothing about it is sent to you: wait for it or read it to
-/// learn how it went.
+/// learn how it went. Give it more work with `agent_send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct DelegateThread {
+pub struct SpawnChild {
     /// The task. The subagent sees nothing else of yours.
     pub text: String,
     /// A short name for the task and its thread; the start of `text` when
@@ -326,13 +326,26 @@ pub struct DelegateThread {
     pub title: Option<String>,
     /// The environment to run in; yours when omitted.
     pub environment: Option<String>,
-    /// Where a new subagent runs; where you do when omitted.
+    /// Where the subagent runs; where you do when omitted.
     #[serde(default)]
     pub placement: crate::Placement,
-    /// One of your subagents to give the task to, instead of starting one.
-    pub thread: Option<ThreadId>,
     /// A key of yours for this task: a retry under the same key returns the
     /// same task rather than starting another.
+    pub request_id: Option<crate::IdempotencyKey>,
+}
+
+/// Give one of your subagents another task, once its last one has reached
+/// it. It keeps its thread, environment and everything it has done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SendChild {
+    /// The subagent.
+    pub thread: ThreadId,
+    /// The task.
+    pub text: String,
+    /// A short name for the task; the start of `text` when omitted.
+    pub title: Option<String>,
+    /// A key of yours for this task: a retry under the same key returns the
+    /// same task rather than sending it again.
     pub request_id: Option<crate::IdempotencyKey>,
 }
 

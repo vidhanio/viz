@@ -7,16 +7,16 @@ use std::{future::ready, path::Path, time::Duration};
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, BranchList, BrowseFolders,
     CancelChild, CancelDelivery, CancelWork, ChildQuestion, ChildThread, ChildThreads, ChildWaited,
-    ConfigureThread, CreateProject, DelegateThread, DeleteDraft, DeleteThread, DeliveryCancelled,
-    DraftBody, DraftWritten, Empty, EntryContent, EntryPage, EnvironmentList, FileBytes,
-    FileContent, FileList, FileRoot, FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList,
-    HarnessOptions, HarnessOptionsResult, LaunchThread, Launched, ListBranches, ListChildren,
-    ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListRequests, ListThreads,
-    ListWorktrees, MoveThread, Moved, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadChild,
-    ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus,
-    ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RequestBody,
-    RequestPage, RetrySetup, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads,
-    SendInput, Sent, StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult,
+    ConfigureThread, CreateProject, DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody,
+    DraftWritten, Empty, EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent,
+    FileList, FileRoot, FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList, HarnessOptions,
+    HarnessOptionsResult, LaunchThread, Launched, ListBranches, ListChildren, ListEntries,
+    ListEnvironments, ListHarnesses, ListProjects, ListRequests, ListThreads, ListWorktrees,
+    MoveThread, Moved, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadChild, ReadChildQuestion,
+    ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody,
+    ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RequestBody, RequestPage,
+    RetrySetup, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendChild,
+    SendInput, Sent, SpawnChild, StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult,
     ThreadUpdated, TriageThread, Triaged, UpdateThread, WaitChild, WaitResult, WaitThread,
     WireBytes, WorktreeList, limits,
 };
@@ -103,11 +103,15 @@ impl Handle<CancelChild> for Server {
     }
 }
 
-impl Handle<DelegateThread> for Server {
-    async fn handle(&self, ctx: &CallCtx, input: DelegateThread) -> Result<ChildThread, Error> {
-        self.delegations
-            .delegate(ctx.require_thread()?, input)
-            .await
+impl Handle<SpawnChild> for Server {
+    async fn handle(&self, ctx: &CallCtx, input: SpawnChild) -> Result<ChildThread, Error> {
+        self.delegations.spawn(ctx.require_thread()?, input).await
+    }
+}
+
+impl Handle<SendChild> for Server {
+    async fn handle(&self, ctx: &CallCtx, input: SendChild) -> Result<ChildThread, Error> {
+        self.delegations.send(ctx.require_thread()?, input).await
     }
 }
 

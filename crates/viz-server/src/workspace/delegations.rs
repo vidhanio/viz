@@ -7,19 +7,92 @@ use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId};
 use super::{Workspace, columns::PlacementColumns, threads};
 use crate::{error::Error, workspace::StoredId};
 
-/// What a task asks of its child, kept until the child exists.
+/// Where a task goes.
+#[derive(Debug, Clone)]
+pub(crate) enum Target {
+    /// A new child in `environment`, placed so.
+    Spawn {
+        environment: String,
+        placement: Placement,
+    },
+    /// The parent's existing child, in its environment.
+    FollowUp(ThreadId),
+}
+
+/// Where a recorded task's child is.
+struct Destination {
+    environment: String,
+    child: ThreadId,
+    /// The child already exists.
+    started: bool,
+}
+
+impl Target {
+    /// Where the task goes: a new child, or the one `parent`'s latest task
+    /// for it reached.
+    async fn destination(
+        &self,
+        db: &mut SqliteConnection,
+        parent: ThreadId,
+    ) -> Result<Destination, Error> {
+        Ok(match self {
+            Self::Spawn { environment, .. } => Destination {
+                environment: environment.clone(),
+                child: ThreadId::new(),
+                started: false,
+            },
+            Self::FollowUp(child) => Destination {
+                environment: delivered_child(db, parent, *child).await?.environment,
+                child: *child,
+                started: true,
+            },
+        })
+    }
+
+    /// The new child's placement; a follow-up has none.
+    fn placement(&self) -> PlacementColumns {
+        match self {
+            Self::Spawn { placement, .. } => PlacementColumns::of(placement),
+            Self::FollowUp(_) => PlacementColumns::default(),
+        }
+    }
+}
+
+/// What a task asks of its child.
 #[derive(Debug, Clone)]
 pub(crate) struct Delegation {
     pub(crate) text: String,
-    pub(crate) placement: Placement,
-    /// An earlier child of the same thread to give the task to.
-    pub(crate) thread: Option<ThreadId>,
+    pub(crate) target: Target,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dispatch {
     Unsent,
     PossiblyReceived,
+}
+
+/// Where a task stands.
+#[derive(Debug, Clone)]
+pub(crate) enum TaskState {
+    /// Waiting for its child's owner to acknowledge `input`.
+    Pending {
+        input: Delegation,
+        dispatch: Dispatch,
+    },
+    /// Its child is working on it.
+    Running,
+    /// It ended, whether or not it reached its child.
+    Ended(Outcome),
+}
+
+impl TaskState {
+    pub(crate) const fn status(&self) -> RunStatus {
+        match self {
+            Self::Pending { .. } => RunStatus::Queued,
+            Self::Running => RunStatus::Running,
+            Self::Ended(outcome) => outcome.status,
+        }
+    }
 }
 
 /// One row of `delegated_runs`.
@@ -31,14 +104,11 @@ pub(crate) struct DelegatedRun {
     pub(crate) parent: ThreadId,
     pub(crate) environment: String,
     pub(crate) title: String,
-    pub(crate) input: Option<Delegation>,
+    /// The child thread exists for the parent to open.
     pub(crate) started: bool,
-    pub(crate) dispatch: Dispatch,
-    pub(crate) status: RunStatus,
     /// Someone asked for the task to stop.
     pub(crate) stop: bool,
-    pub(crate) result: Option<String>,
-    pub(crate) error: Option<String>,
+    pub(crate) state: TaskState,
 }
 
 /// How a task ended.
@@ -53,17 +123,21 @@ impl DelegatedRun {
     /// The wire task: the durable row plus its environment's live
     /// `reachable`, which never changes how the row is read.
     pub(crate) fn wire(&self, reachable: bool) -> ChildThread {
+        let (result, error) = match &self.state {
+            TaskState::Ended(outcome) => (outcome.result.clone(), outcome.error.clone()),
+            TaskState::Pending { .. } | TaskState::Running => (None, None),
+        };
         ChildThread {
             id: self.child,
             parent: self.parent,
             environment: self.environment.clone(),
             started: self.started,
             run: self.run,
-            status: self.status,
+            status: self.state.status(),
             reachable,
             title: self.title.clone(),
-            result: self.result.clone(),
-            error: self.error.clone(),
+            result,
+            error,
         }
     }
 }
@@ -83,7 +157,6 @@ struct DelegatedRow {
     input_harness: Option<String>,
     input_model: Option<String>,
     input_thinking: Option<String>,
-    input_thread: Option<Vec<u8>>,
     started: i64,
     status: String,
     stop: i64,
@@ -117,59 +190,67 @@ const fn encode(status: RunStatus) -> &'static str {
 }
 
 fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
-    let id = RunId::from_stored(&row.id)?;
-    let input = match row.input_text {
-        Some(text) => Some(Delegation {
-            text,
-            placement: PlacementColumns {
-                project: row.input_project,
-                worktree: row.input_worktree,
-                worktree_base: row.input_worktree_base,
-                worktree_branch: row.input_worktree_branch,
-                worktree_path: row.input_worktree_path,
-                harness: row.input_harness,
-                model: row.input_model,
-                thinking: row.input_thinking,
-            }
-            .into_placement()?,
-            thread: row
-                .input_thread
-                .as_deref()
-                .map(ThreadId::from_stored)
-                .transpose()?,
-        }),
-        None => None,
+    let child = ThreadId::from_stored(&row.child)?;
+    let started = row.started != 0;
+    let ended = |status| {
+        TaskState::Ended(Outcome {
+            status,
+            result: row.result.clone(),
+            error: row.error.clone(),
+        })
     };
-    let task = DelegatedRun {
-        id,
-        child: ThreadId::from_stored(&row.child)?,
+    let state = match row.status.as_str() {
+        "pending" => {
+            // The schema keeps input exactly while a task is pending, and a
+            // placement only for a child not yet started.
+            let text = row
+                .input_text
+                .ok_or_else(|| Error::corrupt("a pending task has no input"))?;
+            let target = if started {
+                Target::FollowUp(child)
+            } else {
+                Target::Spawn {
+                    environment: row.environment.clone(),
+                    placement: PlacementColumns {
+                        project: row.input_project,
+                        worktree: row.input_worktree,
+                        worktree_base: row.input_worktree_base,
+                        worktree_branch: row.input_worktree_branch,
+                        worktree_path: row.input_worktree_path,
+                        harness: row.input_harness,
+                        model: row.input_model,
+                        thinking: row.input_thinking,
+                    }
+                    .into_placement()?,
+                }
+            };
+            TaskState::Pending {
+                input: Delegation { text, target },
+                dispatch: if row.dispatched != 0 {
+                    Dispatch::PossiblyReceived
+                } else {
+                    Dispatch::Unsent
+                },
+            }
+        }
+        "running" => TaskState::Running,
+        "completed" => ended(RunStatus::Completed),
+        "failed" => ended(RunStatus::Failed),
+        "cancelled" => ended(RunStatus::Cancelled),
+        "interrupted" => ended(RunStatus::Interrupted),
+        other => return Err(Error::corrupt(format_args!("unknown task status {other}"))),
+    };
+    Ok(DelegatedRun {
+        id: RunId::from_stored(&row.id)?,
+        child,
         run: row.run.as_deref().map(RunId::from_stored).transpose()?,
         parent: ThreadId::from_stored(&row.parent)?,
         environment: row.environment,
         title: row.title,
-        input,
-        started: row.started != 0,
-        dispatch: if row.dispatched != 0 {
-            Dispatch::PossiblyReceived
-        } else {
-            Dispatch::Unsent
-        },
-        status: match row.status.as_str() {
-            "pending" => RunStatus::Queued,
-            "running" => RunStatus::Running,
-            "completed" => RunStatus::Completed,
-            "failed" => RunStatus::Failed,
-            "cancelled" => RunStatus::Cancelled,
-            "interrupted" => RunStatus::Interrupted,
-            other => {
-                return Err(Error::corrupt(format_args!("unknown task status {other}")));
-            }
-        },
+        started,
         stop: row.stop != 0,
-        result: row.result,
-        error: row.error,
-    };
-    Ok(task)
+        state,
+    })
 }
 
 #[expect(
@@ -187,7 +268,7 @@ async fn select(
                 DelegatedRow,
                 "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
              FROM delegated_runs WHERE id = ?1 ORDER BY seq",
                 id_key,
@@ -200,7 +281,7 @@ async fn select(
                 DelegatedRow,
                 "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
              FROM delegated_runs
              WHERE seq = (
@@ -218,7 +299,7 @@ async fn select(
                 DelegatedRow,
                 "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
              FROM delegated_runs
              WHERE child = ?1 AND seq = (
@@ -237,7 +318,7 @@ async fn select(
                 DelegatedRow,
                 "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
              FROM delegated_runs
              WHERE (?1 IS NULL OR parent = ?1) AND seq = (
@@ -257,7 +338,7 @@ async fn select(
                 DelegatedRow,
                 "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
              FROM delegated_runs WHERE parent = ?1 AND request_id = ?2 ORDER BY seq",
                 parent_key,
@@ -273,7 +354,7 @@ async fn select(
                 DelegatedRow,
                 "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
              FROM delegated_runs WHERE child = ?1 AND run = ?2 ORDER BY seq",
                 child_key,
@@ -287,7 +368,7 @@ async fn select(
                 DelegatedRow,
                 "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
-                    input_harness, input_model, input_thinking, input_thread, started, status,
+                    input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
              FROM delegated_runs WHERE status IN ('pending', 'running') ORDER BY seq",
             )
@@ -349,41 +430,38 @@ pub(super) async fn release_delegations_of(
 
 /// Outcome of recording a delegated run.
 pub(crate) enum RecordedDelegation {
-    /// Newly recorded delegation that needs dispatch.
-    New(DelegatedRun),
+    /// Newly recorded delegation that needs dispatch, with its input.
+    New {
+        task: DelegatedRun,
+        input: Delegation,
+    },
     /// Earlier delegation matched by idempotency key.
     Existing(DelegatedRun),
 }
 
-/// Checks that `child` is an earlier child `parent` delegated to
-/// `environment` and that its last task reached it.
-async fn require_idle_child(
+/// The latest task of `parent`'s child `child`, which must have reached it:
+/// a follow-up goes where that task went.
+async fn delivered_child(
     db: &mut SqliteConnection,
     parent: ThreadId,
-    environment: &str,
     child: ThreadId,
-) -> Result<(), Error> {
+) -> Result<DelegatedRun, Error> {
     let prior = read_child(db, child)
         .await?
-        .filter(|prior| prior.parent == parent && prior.environment == environment)
+        .filter(|prior| prior.parent == parent)
         .ok_or(Error::NoChild(child))?;
-    if !prior.started || prior.status == RunStatus::Queued {
-        return Err(Error::invalid("the child thread has an undelivered run"));
+    if !prior.started || matches!(prior.state, TaskState::Pending { .. }) {
+        return Err(Error::invalid("the child thread has an undelivered task"));
     }
-    Ok(())
+    Ok(prior)
 }
 
 impl Workspace {
     /// Records a task `parent` delegates, or returns the one an earlier
     /// request with the same id recorded.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the delegated run fields are the request payload"
-    )]
     pub(crate) async fn record_delegation(
         self: &Arc<Self>,
         parent: ThreadId,
-        environment: String,
         request_id: Option<String>,
         title: String,
         delegation: Delegation,
@@ -399,24 +477,24 @@ impl Workspace {
                 {
                     return Ok(RecordedDelegation::Existing(task));
                 }
-                if let Some(child) = delegation.thread {
-                    require_idle_child(tx, parent, &environment, child).await?;
-                }
+                let Destination {
+                    environment,
+                    child,
+                    started,
+                } = delegation.target.destination(tx, parent).await?;
+                let placement = delegation.target.placement();
                 let id = RunId::new();
-                let child = delegation.thread.unwrap_or_else(ThreadId::new);
                 let id_key = id.stored();
                 let parent_key = parent.stored();
                 let child_key = child.stored();
-                let placement = PlacementColumns::of(&delegation.placement);
-                let input_thread = delegation.thread.map(StoredId::stored);
                 sqlx::query!(
                     "INSERT INTO delegated_runs
                      (id, parent, environment, request_id, title, input_text, input_project,
                       input_worktree, input_worktree_base, input_worktree_branch,
                       input_worktree_path, input_harness, input_model, input_thinking,
-                      input_thread, status, child, started)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                             'pending', ?16, ?17)",
+                      status, child, started)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                             'pending', ?15, ?16)",
                     id_key,
                     parent_key,
                     environment,
@@ -431,16 +509,18 @@ impl Workspace {
                     placement.harness,
                     placement.model,
                     placement.thinking,
-                    input_thread,
                     child_key,
-                    input_thread.is_some(),
+                    started,
                 )
                 .execute(&mut **tx)
                 .await?;
                 let task = read(tx, id)
                     .await?
                     .ok_or_else(|| Error::corrupt("task vanished"))?;
-                Ok(RecordedDelegation::New(task))
+                Ok(RecordedDelegation::New {
+                    task,
+                    input: delegation,
+                })
             })
             .await
     }
@@ -554,8 +634,7 @@ impl Workspace {
                      status = 'running', input_text = NULL, input_project = NULL,
                      input_worktree = NULL, input_worktree_base = NULL,
                      input_worktree_branch = NULL, input_worktree_path = NULL,
-                     input_harness = NULL, input_model = NULL, input_thinking = NULL,
-                     input_thread = NULL
+                     input_harness = NULL, input_model = NULL, input_thinking = NULL
                      WHERE id = ?1 AND status = 'pending'",
                     id_key,
                     launched_thread_key,
@@ -585,8 +664,7 @@ impl Workspace {
                      SET status = ?2, result = ?3, error = ?4, input_text = NULL,
                      input_project = NULL, input_worktree = NULL, input_worktree_base = NULL,
                      input_worktree_branch = NULL, input_worktree_path = NULL,
-                     input_harness = NULL, input_model = NULL, input_thinking = NULL,
-                     input_thread = NULL
+                     input_harness = NULL, input_model = NULL, input_thinking = NULL
                      WHERE id = ?1 AND status IN ('pending', 'running')
                      RETURNING parent, child",
                     id_key,
@@ -622,7 +700,7 @@ impl Workspace {
                     .await?
                     .filter(|task| parent.is_none_or(|parent| parent == task.parent))
                     .ok_or(Error::NoChild(id))?;
-                if task.status.is_settled() || task.stop {
+                if task.state.status().is_settled() || task.stop {
                     return Ok(task);
                 }
                 let id_key = id.stored();

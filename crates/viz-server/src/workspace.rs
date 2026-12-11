@@ -55,7 +55,9 @@ use viz_protocol::{EntryId, RunId, ThreadId};
 pub(crate) use self::{
     broadcast::{Change, WatchLease},
     capture::Work,
-    delegations::{DelegatedRun, Delegation, Dispatch, Outcome, RecordedDelegation},
+    delegations::{
+        DelegatedRun, Delegation, Dispatch, Outcome, RecordedDelegation, Target, TaskState,
+    },
     files::FileError,
     ids::StoredId,
 };

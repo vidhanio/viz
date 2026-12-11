@@ -634,12 +634,11 @@ impl SubagentUse {
             .find_map(agent_verb)?;
         let named = tool.raw_input.as_deref().and_then(named_thread);
         let (call, thread) = match verb {
-            "spawn" if named.is_some() => (SubagentCall::Message, named),
             "spawn" => (
                 SubagentCall::Spawn,
                 tool.output_text().as_deref().and_then(returned_thread),
             ),
-            "answer" => (SubagentCall::Message, named),
+            "send" | "answer" => (SubagentCall::Message, named),
             "show" | "question" | "wait" => (SubagentCall::Read, named),
             "list" => (SubagentCall::List, None),
             "cancel" => (SubagentCall::Cancel, named),
@@ -1266,7 +1265,7 @@ mod tests {
             })
         );
         let follow_up = tool(
-            "Tool: viz/agent_spawn",
+            "Tool: viz/agent_send",
             serde_json::json!({ "arguments": { "text": "also tests", "thread": task } }),
             None,
         );
