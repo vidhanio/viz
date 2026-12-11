@@ -107,6 +107,7 @@ async fn turn(
             requests: None,
             notices: None,
             terminals: TerminalAccess::Local,
+            tools: None,
         },
     })
     .await

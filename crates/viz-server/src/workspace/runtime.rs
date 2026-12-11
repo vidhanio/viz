@@ -473,7 +473,9 @@ mod tests {
                 harnesses: BTreeMap::new(),
                 environments: BTreeMap::new(),
             };
-            let (ws, _inbox) = Workspace::open(&config).await.expect("workspace");
+            let (ws, _inbox) = Workspace::open(&config, tokio::sync::mpsc::unbounded_channel().0)
+                .await
+                .expect("workspace");
             Self { _dir: dir, ws }
         }
 

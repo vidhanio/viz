@@ -1657,12 +1657,22 @@ async fn authentication_failure_is_recorded(client: &TestClient, thread: ThreadI
 }
 
 /// A harness learns its thread from its system prompt and gets its viz tools
-/// as an MCP server, not through its environment. Delegating twice through
-/// those tools with one key makes one task, whose result the parent reads by
-/// waiting; nothing is pushed into the parent's conversation.
+/// as an MCP server, not through its environment, over ACP when it can and
+/// otherwise as a subprocess. Delegating twice through those tools with one
+/// key makes one task, whose result the parent reads by waiting; nothing is
+/// pushed into the parent's conversation.
 #[tokio::test]
 async fn delegation_through_the_tools_is_read_not_pushed() -> Result<()> {
-    let daemon = Daemon::new()?;
+    for transport in ["stdio", "acp"] {
+        let harness = format!("env.ECHO_ACP_MCP = \"{transport}\"\n");
+        delegate_through_the_tools(&Daemon::configured("local", "", &harness)?)
+            .await
+            .with_context(|| format!("with the tools over {transport}"))?;
+    }
+    Ok(())
+}
+
+async fn delegate_through_the_tools(daemon: &Daemon) -> Result<()> {
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         let endpoint = daemon.endpoint();

@@ -96,7 +96,8 @@ async fn run(
     let stop = CancellationToken::new();
     let signals = daemon::shutdown_signals(stop.clone())?;
     let peers = Arc::new(Peers::new(&config));
-    let (workspace, thread_supervisor) = Workspace::open(&config).await?;
+    let (tool_calls, calls) = tokio::sync::mpsc::unbounded_channel();
+    let (workspace, thread_supervisor) = Workspace::open(&config, tool_calls).await?;
     let (delegations, dispatch) = Delegations::new(Arc::clone(&workspace), Arc::clone(&peers));
     let server = Arc::new(Server::new(
         &config,
@@ -112,6 +113,7 @@ async fn run(
         peer_links = Some(peers.resume(&stop));
         workspace.resume(thread_supervisor);
         supervisor = Some(delegations.resume(dispatch));
+        tokio::spawn(mcp::host(Arc::clone(&server), calls));
         server.run(&config, unix).await
     }
     .await;

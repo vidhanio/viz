@@ -27,7 +27,7 @@ use std::time::Duration;
 
 pub use agent_client_protocol::v1::schema as wire;
 use agent_client_protocol::{
-    JsonRpcMessage as _, JsonRpcResponse as _, RawJsonRpcRequest, RawJsonRpcResponse,
+    JsonRpcMessage as _, JsonRpcResponse as _, RawJsonRpcId, RawJsonRpcRequest, RawJsonRpcResponse,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -58,6 +58,22 @@ pub fn patch_diff(path: &std::path::Path, old_text: Option<&str>, new_text: &str
 /// Converts a value between two schema types that share a wire shape.
 pub fn reshape<T: Serialize, U: DeserializeOwned>(value: &T) -> serde_json::Result<U> {
     serde_json::from_value(serde_json::to_value(value)?)
+}
+
+/// Serves request `id` in v2's shape, which it shares, or answers that it
+/// does not fit.
+fn as_v2<T: Serialize, U: DeserializeOwned>(
+    id: RawJsonRpcId,
+    request: &T,
+    serve: impl FnOnce(RawJsonRpcId, U) -> Option<RawJsonRpcResponse>,
+) -> Option<RawJsonRpcResponse> {
+    match reshape(request) {
+        Ok(request) => serve(id, request),
+        Err(error) => Some(crate::interaction::response(
+            id,
+            Err(agent_client_protocol::Error::into_internal_error(error)),
+        )),
+    }
 }
 
 /// The `initialize` request a v1 harness needs: v1 names its capabilities
@@ -108,6 +124,7 @@ pub const fn capabilities(initialized: &wire::InitializeResponse) -> Capabilitie
         archive: session.archive.is_some(),
         additional_directories: session.additional_directories.is_some(),
         system_prompt: session.system_prompt.is_some(),
+        mcp_acp: agent.mcp_capabilities.acp,
         // Every v1 harness runs stdio MCP servers.
         mcp_stdio: true,
         image: prompt.image,
@@ -215,13 +232,12 @@ impl Inbound {
                 ));
             }
             wire::AgentRequest::CreateElicitationRequest(request) => {
-                return match reshape(&request) {
-                    Ok(request) => incoming.elicit(id, request, encode_elicitation),
-                    Err(error) => Some(crate::interaction::response(
-                        id,
-                        Err(agent_client_protocol::Error::into_internal_error(error)),
-                    )),
-                };
+                return as_v2(id, &request, |id, request| {
+                    incoming.elicit(id, request, encode_elicitation)
+                });
+            }
+            wire::AgentRequest::MessageMcpRequest(request) => {
+                return as_v2(id, &request, |id, request| incoming.serve_tool(id, request));
             }
             wire::AgentRequest::WaitForTerminalExitRequest(request) => {
                 host.flush();

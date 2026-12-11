@@ -399,6 +399,7 @@ impl Workspace {
                 requests: Some(requests),
                 notices: Some(notices_tx),
                 terminals: TerminalAccess::Local,
+                tools: Some(ws.tools.host(thread)),
             });
             let mailbox = ThreadInbox {
                 inbox,

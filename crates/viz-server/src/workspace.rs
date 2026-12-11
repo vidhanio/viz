@@ -38,6 +38,7 @@ mod state_dir;
 mod supervisor;
 pub(crate) mod threads;
 mod tools;
+pub(crate) use tools::ToolCall;
 pub(crate) mod transcript;
 
 use std::{
@@ -167,12 +168,15 @@ async fn canonical(path: &Path) -> Result<PathBuf, OpenError> {
 }
 
 impl Workspace {
+    /// Opens the workspace in `config`'s state directory. Its threads' tool
+    /// calls over ACP go to `tool_calls`, for the server to answer.
     #[expect(
         clippy::too_many_lines,
         reason = "opening the workspace initializes owners in dependency order"
     )]
     pub(crate) async fn open(
         config: &Config,
+        tool_calls: tokio::sync::mpsc::UnboundedSender<ToolCall>,
     ) -> Result<(Arc<Self>, impl Future<Output = ()> + Send + use<>), OpenError> {
         let dir = config.state_dir.join(&config.environment);
         tokio::fs::DirBuilder::new()
@@ -257,7 +261,7 @@ impl Workspace {
             catalog,
             reservations,
             checks,
-            tools: tools::ThreadTools::new(&config.environment, &config.socket),
+            tools: tools::ThreadTools::new(&config.environment, &config.socket, tool_calls),
             closing,
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),

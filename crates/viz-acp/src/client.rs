@@ -29,14 +29,15 @@ use crate::{
     error::Result,
     interaction::{ClientEvents, Incoming},
     local_io::Host,
+    mcp::{ToolServer, Transport},
     options::{Capabilities, normalize},
     process::{Harnesses, LaunchRequest},
     schema::{
         ArchiveSessionRequest, AvailableCommand, CloseSessionRequest, ContentBlock,
-        DeleteSessionRequest, EnvVariable, ForkSessionRequest, Implementation, InitializeRequest,
-        InitializeResponse, McpServer, McpServerStdio, NewSessionRequest, PromptRequest,
-        PromptResponse, ResumeSessionRequest, SessionConfigOption, SessionConfigOptionValue,
-        SessionOptionsRequest, SetSessionConfigOptionRequest, SetSessionTitleRequest, SystemPrompt,
+        DeleteSessionRequest, ForkSessionRequest, Implementation, InitializeRequest,
+        InitializeResponse, McpServer, NewSessionRequest, PromptRequest, PromptResponse,
+        ResumeSessionRequest, SessionConfigOption, SessionConfigOptionValue, SessionOptionsRequest,
+        SetSessionConfigOptionRequest, SetSessionTitleRequest, SystemPrompt,
         UnarchiveSessionRequest,
     },
     session::SessionSink,
@@ -67,30 +68,6 @@ pub struct SessionSetup {
     pub tools: Option<ToolServer>,
 }
 
-/// viz's MCP server for one thread, which the harness runs as a stdio
-/// subprocess named `viz`.
-#[derive(Clone)]
-pub struct ToolServer {
-    pub command: PathBuf,
-    pub args: Vec<String>,
-    /// Holds the thread's binding, so it stays out of argv and logs.
-    pub env: Vec<(String, String)>,
-}
-
-impl ToolServer {
-    pub(crate) const NAME: &str = "viz";
-}
-
-/// Leaves out `env`, which holds the binding.
-impl fmt::Debug for ToolServer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ToolServer")
-            .field("command", &self.command)
-            .field("args", &self.args)
-            .finish_non_exhaustive()
-    }
-}
-
 impl SessionSetup {
     /// Starts with a workspace root and no optional session inputs.
     #[must_use]
@@ -110,8 +87,10 @@ impl SessionSetup {
         if !capabilities.additional_directories {
             self.additional_directories.clear();
         }
-        if !capabilities.mcp_stdio && self.tools.take().is_some() {
-            tracing::warn!("the harness runs no stdio MCP servers, so its thread has no viz tools");
+        if Transport::of(capabilities).is_none() && self.tools.take().is_some() {
+            tracing::warn!(
+                "the harness can reach no MCP server of viz's, so its thread has no viz tools"
+            );
         }
         if capabilities.system_prompt {
             None
@@ -126,22 +105,12 @@ impl SessionSetup {
             .map(|text| SystemPrompt::new(vec![ContentBlock::from(text.clone())]))
     }
 
-    pub(crate) fn mcp_servers(&self) -> Vec<McpServer> {
+    /// viz's MCP server, as the harness with `capabilities` reaches it.
+    pub(crate) fn mcp_servers(&self, capabilities: &Capabilities) -> Vec<McpServer> {
         self.tools
             .iter()
-            .map(|tools| {
-                McpServer::Stdio(
-                    McpServerStdio::new(ToolServer::NAME, &tools.command)
-                        .args(tools.args.clone())
-                        .env(
-                            tools
-                                .env
-                                .iter()
-                                .map(|(name, value)| EnvVariable::new(name, value))
-                                .collect(),
-                        ),
-                )
-            })
+            .zip(Transport::of(capabilities))
+            .map(|(tools, transport)| tools.declare(transport))
             .collect()
     }
 }
@@ -227,6 +196,7 @@ impl Client {
             events,
         } = startup;
         let label = config.command.clone();
+        let serves_tools = events.tools.is_some();
         let host = Host::new(events.terminals, cwd, harnesses.exits()).await?;
         let (outgoing, lines) = mpsc::channel(OUTGOING_CAPACITY);
         let v2 = InitializeRequest::new(
@@ -260,10 +230,12 @@ impl Client {
                 return Err(error);
             }
         };
+        let mut capabilities = initialized.capabilities;
+        capabilities.mcp_acp &= serves_tools;
         Ok(Self {
             connection,
             protocol: initialized.protocol,
-            capabilities: initialized.capabilities,
+            capabilities,
             agent_info: initialized.agent_info,
             label,
             stop,
@@ -398,7 +370,7 @@ impl Client {
                         let request = ResumeSessionRequest::new(id.to_owned(), &setup.cwd)
                             .additional_directories(setup.additional_directories.clone())
                             .system_prompt(setup.system_prompt())
-                            .mcp_servers(setup.mcp_servers());
+                            .mcp_servers(setup.mcp_servers(self.capabilities()));
                         match self.request(request).await {
                             Ok(response) => {
                                 return Ok(OpenedSession {
@@ -416,7 +388,7 @@ impl Client {
                 let request = NewSessionRequest::new(&setup.cwd)
                     .additional_directories(setup.additional_directories.clone())
                     .system_prompt(setup.system_prompt())
-                    .mcp_servers(setup.mcp_servers());
+                    .mcp_servers(setup.mcp_servers(self.capabilities()));
                 let response = self.request(request).await?;
                 Ok(OpenedSession {
                     id: response.session_id.0.to_string(),
@@ -445,7 +417,7 @@ impl Client {
                 let request = ForkSessionRequest::new(session_id.to_owned(), &setup.cwd)
                     .additional_directories(setup.additional_directories.clone())
                     .system_prompt(setup.system_prompt())
-                    .mcp_servers(setup.mcp_servers());
+                    .mcp_servers(setup.mcp_servers(self.capabilities()));
                 let response = self.request(request).await?;
                 Ok(OpenedSession {
                     id: response.session_id.0.to_string(),

@@ -91,7 +91,9 @@ impl Sim {
             harnesses,
             environments: BTreeMap::new(),
         };
-        let (ws, _supervisor) = Workspace::open(&config).await.expect("open workspace");
+        let (ws, _supervisor) = Workspace::open(&config, tokio::sync::mpsc::unbounded_channel().0)
+            .await
+            .expect("open workspace");
         Self { dir, config, ws }
     }
 
@@ -102,7 +104,9 @@ impl Sim {
         let Self { dir, config, ws } = self;
         ws.shutdown().await;
         drop(ws);
-        let (ws, supervisor) = Workspace::open(&config).await.expect("reopen workspace");
+        let (ws, supervisor) = Workspace::open(&config, tokio::sync::mpsc::unbounded_channel().0)
+            .await
+            .expect("reopen workspace");
         (Self { dir, config, ws }, supervisor)
     }
 

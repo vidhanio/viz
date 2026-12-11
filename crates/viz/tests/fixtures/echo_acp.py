@@ -43,6 +43,9 @@ after_response = []
 # Failed prompt invocations seen anywhere under this checkout, so a resend is
 # visible to the smoke test even if it reopens the session first.
 ATTEMPTS = os.path.join(os.getcwd(), ".echo-acp-attempts")
+# `acp` when the harness reaches MCP servers over ACP (`mcp/message`), so it
+# takes viz's tools that way and refuses them as a subprocess.
+MCP_OVER_ACP = os.environ.get("ECHO_ACP_MCP") == "acp"
 # When set, every prompt the harness receives is appended here as one JSON
 # line with the session it arrived in, so a test can count executions rather
 # than run rows.
@@ -117,6 +120,7 @@ def dispatch(method, params):
                     "embeddedContext": True,
                 },
                 "sessionCapabilities": session_caps,
+                "mcpCapabilities": {"acp": MCP_OVER_ACP},
             },
         }
     if method == "session/fork":
@@ -318,7 +322,7 @@ def own_thread():
 
 
 def mcp_call(session_id, name, arguments):
-    """Calls viz tool `name` as a harness does: runs the session's `viz` MCP
+    """Calls viz tool `name` as a harness does: reaches the session's `viz` MCP
     server, initializes it, and calls the tool. Returns the tool's text, led
     by `error: ` when it failed."""
     server = next(
@@ -327,42 +331,91 @@ def mcp_call(session_id, name, arguments):
     )
     if server is None:
         return "error: no viz tools"
-    env = dict(os.environ)
-    env.update({variable["name"]: variable["value"] for variable in server.get("env", [])})
-    process = subprocess.Popen(
-        [server["command"], *server.get("args", [])],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        env=env,
-        text=True,
-    )
-
-    def message(body):
-        process.stdin.write(json.dumps({"jsonrpc": "2.0", **body}) + "\n")
-        process.stdin.flush()
-
-    def request(id, method, params):
-        message({"id": id, "method": method, "params": params})
-        return json.loads(process.stdout.readline())
-
-    try:
-        request(1, "initialize", {
+    if MCP_OVER_ACP != (server.get("type") == "acp"):
+        return f"error: viz tools over {server.get('type')}"
+    connect = mcp_over_acp if MCP_OVER_ACP else mcp_subprocess
+    with connect(server) as request:
+        request("initialize", {
             "protocolVersion": "2025-06-18",
             "capabilities": {},
             "clientInfo": {"name": "viz-echo", "version": "1"},
         })
-        message({"method": "notifications/initialized"})
+        request("notifications/initialized", None)
         if name == "tools":
-            listed = request(2, "tools/list", {})["result"]["tools"]
+            listed = request("tools/list", {})["result"]["tools"]
             return " ".join(sorted(tool["name"] for tool in listed))
-        reply = request(2, "tools/call", {"name": name, "arguments": arguments})
-    finally:
-        process.stdin.close()
-        process.wait()
+        reply = request("tools/call", {"name": name, "arguments": arguments})
     if "error" in reply:
         return f"error: {reply['error']['message']}"
     text = "".join(block["text"] for block in reply["result"]["content"])
     return f"error: {text}" if reply["result"].get("isError") else text
+
+
+class mcp_subprocess:
+    """An MCP session with `server` run as a stdio subprocess."""
+
+    def __init__(self, server):
+        env = dict(os.environ)
+        env.update({variable["name"]: variable["value"] for variable in server.get("env", [])})
+        self.process = subprocess.Popen(
+            [server["command"], *server.get("args", [])],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        self.next_id = 0
+
+    def __enter__(self):
+        return self.request
+
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        self.process.wait()
+
+    def request(self, method, params):
+        """Sends `method`, and returns its reply unless it is a notification."""
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        notification = method.startswith("notifications/")
+        if not notification:
+            self.next_id += 1
+            message["id"] = self.next_id
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+        return None if notification else json.loads(self.process.stdout.readline())
+
+
+class mcp_over_acp:
+    """An MCP session with `server` over this ACP connection: each MCP
+    message is an `mcp/message` request to the client."""
+
+    next_id = 0
+
+    def __init__(self, server):
+        self.server = server["serverId"]
+
+    def __enter__(self):
+        return self.request
+
+    def __exit__(self, *_):
+        pass
+
+    def request(self, method, params):
+        mcp_over_acp.next_id += 1
+        id = f"mcp-{mcp_over_acp.next_id}"
+        body = {"serverId": self.server, "requestId": id, "method": method}
+        if params is not None:
+            body["params"] = params
+        send({"id": id, "method": "mcp/message", "params": body})
+        while True:
+            reply = json.loads(next(sys.stdin))
+            if reply.get("id") == id:
+                break
+        if "error" in reply:
+            return {"error": reply["error"]}
+        return reply["result"]
 
 
 def delegate(session_id):

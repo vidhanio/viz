@@ -1,11 +1,13 @@
 //! A thread's viz tools, over MCP.
 //!
-//! A connection whose handshake presents a thread binding carries
-//! newline-delimited JSON-RPC from then on: the MCP session of that thread's
-//! `viz mcp`. Its tools are the registry's operations open to threads
-//! ([`MethodScope::THREAD`]), each acting as the bound thread. A tool's name
-//! is its operation's, dotted names joined with `_`, and its description and
-//! input schema derive from the operation's params type.
+//! Its harness reaches them one of two ways. Over its ACP connection, which
+//! belongs to the thread, each `mcp/message` arrives as a [`ToolCall`] for
+//! [`host`]. Otherwise it runs `viz mcp`, whose connection presents a thread
+//! binding in its handshake and carries newline-delimited JSON-RPC from then
+//! on, for [`serve`]. Either way the tools are the registry's operations open
+//! to threads ([`MethodScope::THREAD`]), each acting as the thread. A tool's
+//! name is its operation's, dotted names joined with `_`, and its description
+//! and input schema derive from the operation's params type.
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
@@ -16,12 +18,14 @@ use tokio::{
     sync::{OwnedSemaphorePermit, mpsc},
     task::JoinSet,
 };
+use viz_acp::{ToolFailure, ToolMessage};
 use viz_protocol::{Method, MethodScope, Payload, flat_operations};
 
 use crate::{
     error::Error,
     rpc::{CallCtx, Handle},
     server::Server,
+    workspace::ToolCall,
 };
 
 /// The MCP version this server speaks when the client asks for none it
@@ -142,19 +146,23 @@ where
                 let message = match serde_json::from_str::<Message>(&line) {
                     Ok(message) => message,
                     Err(error) => {
-                        let reply = failure(&Value::Null, -32700, &error.to_string());
-                        write(&mut writer, &reply).await?;
+                        let failure = ToolFailure { code: -32700, message: error.to_string() };
+                        write(&mut writer, &reply_failure(&Value::Null, &failure)).await?;
                         continue;
                     }
                 };
                 match (message.id, message.method.as_deref()) {
-                    (Some(id), Some(_)) => {
+                    (Some(id), Some(method)) => {
                         let server = Arc::clone(&server);
                         let ctx = ctx.clone();
                         let finish = finish.clone();
+                        let method = method.to_owned();
                         let key = id.to_string();
                         let task = running.spawn(async move {
-                            let reply = answer(&server, &ctx, &id, message.method.as_deref(), message.params).await;
+                            let reply = match respond(&server, &ctx, &method, message.params).await {
+                                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                                Err(failure) => reply_failure(&id, &failure),
+                            };
                             drop(finish.send((id.to_string(), reply)));
                         });
                         in_flight.insert(key, task);
@@ -189,41 +197,68 @@ async fn write<W: AsyncWrite + Unpin>(writer: &mut W, reply: &Value) -> std::io:
     writer.flush().await
 }
 
-/// The reply to request `id`.
-async fn answer(
+/// Answers the tool calls threads make over their ACP connections, each as
+/// its thread, until the server stops. A call its harness cancels stops.
+pub(crate) async fn host(server: Arc<Server>, mut calls: mpsc::UnboundedReceiver<ToolCall>) {
+    let mut running = JoinSet::new();
+    loop {
+        tokio::select! {
+            () = server.stop.cancelled() => break,
+            call = calls.recv() => {
+                let Some(ToolCall { thread, message }) = call else { break };
+                let server = Arc::clone(&server);
+                running.spawn(async move {
+                    let ToolMessage { method, params, mut reply } = message;
+                    let ctx = CallCtx::thread(thread);
+                    tokio::select! {
+                        result = respond(&server, &ctx, &method, params) => drop(reply.send(result)),
+                        () = reply.closed() => {}
+                    }
+                });
+            }
+            Some(_) = running.join_next() => {}
+        }
+    }
+    running.shutdown().await;
+}
+
+/// The outcome of MCP request `method` from the thread `ctx` acts as.
+async fn respond(
     server: &Server,
     ctx: &CallCtx,
-    id: &Value,
-    method: Option<&str>,
+    method: &str,
     params: Value,
-) -> Value {
-    let result = match method {
-        Some("initialize") => {
+) -> Result<Value, ToolFailure> {
+    match method {
+        "initialize" => {
             let asked = params.get("protocolVersion").and_then(Value::as_str);
-            json!({
+            Ok(json!({
                 "protocolVersion": asked.unwrap_or(PROTOCOL),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "viz", "version": env!("CARGO_PKG_VERSION") },
-            })
+            }))
         }
-        Some("ping") => json!({}),
-        Some("tools/list") => {
-            json!({ "tools": tools().iter().map(Tool::describe).collect::<Vec<_>>() })
+        "ping" => Ok(json!({})),
+        "tools/list" => {
+            Ok(json!({ "tools": tools().iter().map(Tool::describe).collect::<Vec<_>>() }))
         }
-        Some("tools/call") => {
+        "tools/call" => {
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let Some(tool) = tools().into_iter().find(|tool| tool.name() == name) else {
-                return failure(id, -32602, &format!("unknown tool {name:?}"));
+                return Err(ToolFailure {
+                    code: -32602,
+                    message: format!("unknown tool {name:?}"),
+                });
             };
             let arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             // A tool's failure is its result, for the agent to read.
-            match (tool.call)(server, ctx, arguments).await {
+            Ok(match (tool.call)(server, ctx, arguments).await {
                 Ok(value) => json!({
                     "content": [{ "type": "text", "text": value.to_string() }],
                     "isError": false,
@@ -232,13 +267,21 @@ async fn answer(
                     "content": [{ "type": "text", "text": viz_rpc::report(&error) }],
                     "isError": true,
                 }),
-            }
+            })
         }
-        _ => return failure(id, -32601, "method not found"),
-    };
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        // Over ACP a notification is a request too, with nothing to answer.
+        notification if notification.starts_with("notifications/") => Ok(Value::Null),
+        _ => Err(ToolFailure {
+            code: -32601,
+            message: "method not found".to_owned(),
+        }),
+    }
 }
 
-fn failure(id: &Value, code: i64, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+fn reply_failure(id: &Value, failure: &ToolFailure) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": failure.code, "message": failure.message },
+    })
 }

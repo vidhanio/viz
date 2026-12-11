@@ -19,13 +19,14 @@ use viz_protocol::{
 
 use crate::{
     local_io::TerminalAccess,
+    mcp::ToolHost,
     schema::{
         AgentRequest, CancelledPermissionOutcome, ClientCapabilities, CreateElicitationRequest,
         CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction,
         ElicitationCapabilities, ElicitationContentValue, ElicitationFormCapabilities,
-        ElicitationMode, ElicitationScope, ElicitationUrlCapabilities, PermissionOptionId,
-        PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-        RequestPermissionResponse, SelectedPermissionOutcome,
+        ElicitationMode, ElicitationScope, ElicitationUrlCapabilities, MessageMcpRequest,
+        PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     },
 };
 
@@ -40,6 +41,8 @@ pub struct ClientEvents {
     pub terminals: TerminalAccess,
     pub requests: Option<mpsc::Sender<ClientRequest>>,
     pub notices: Option<mpsc::Sender<SessionNotice>>,
+    /// Serves viz's MCP server to a harness that reaches it over ACP.
+    pub tools: Option<ToolHost>,
 }
 
 /// A request from the harness with a typed, single-use response channel.
@@ -133,8 +136,28 @@ impl Incoming {
                     answer.clone().into_json(&method)
                 })
             }
+            AgentRequest::MessageMcpRequest(request) => self.serve_tool(id, *request),
             // ACP requests this client does not serve, including future kinds.
             _ => Some(response(id, Err(Error::method_not_found()))),
+        }
+    }
+
+    /// Hands a tool request to the connection's [`ToolHost`], answering
+    /// once it does or the harness cancels the request.
+    pub fn serve_tool(
+        &mut self,
+        id: RawJsonRpcId,
+        request: MessageMcpRequest,
+    ) -> Option<RawJsonRpcResponse> {
+        let Some(host) = &self.events.tools else {
+            return Some(response(id, Err(Error::method_not_found())));
+        };
+        match host.serve(request) {
+            Ok(answer) => {
+                self.defer(id, None, answer);
+                None
+            }
+            Err(error) => Some(response(id, Err(error))),
         }
     }
 

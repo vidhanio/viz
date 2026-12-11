@@ -743,7 +743,7 @@ impl Session {
         let request = ResumeSessionRequest::new(self.id.clone(), &self.setup.cwd)
             .additional_directories(self.setup.additional_directories.clone())
             .system_prompt(self.setup.system_prompt())
-            .mcp_servers(self.setup.mcp_servers())
+            .mcp_servers(self.setup.mcp_servers(self.agent.capabilities()))
             .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
         let replayed = async {
             self.agent.request(request).await?;
