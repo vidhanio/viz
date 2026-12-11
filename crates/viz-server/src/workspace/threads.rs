@@ -424,18 +424,10 @@ impl Workspace {
                     StopScope::Run { run } => Some(run),
                     StopScope::Turn | StopScope::All => active,
                 };
-                let addressed = match addressed {
-                    Some(run) => Some(runs::require_run(tx, thread, run).await?),
-                    None => runs::latest_run(tx, thread).await?,
-                };
-                let stopped = match addressed {
-                    Some(run) => Stopped {
-                        run: Some(run.id),
-                        state: Some(run.state),
-                    },
-                    None => Stopped {
-                        run: None,
-                        state: None,
+                let stopped = Stopped {
+                    run: match addressed {
+                        Some(run) => Some(runs::require_run(tx, thread, run).await?),
+                        None => runs::latest_run(tx, thread).await?,
                     },
                 };
                 if scope == StopScope::All {

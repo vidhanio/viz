@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    EntryId, Harness, HarnessRequestId, OptionValue, Project, RunId, RunRequest, RunState,
-    ThreadId, ThreadWorktree, WorktreeTarget,
+    EntryId, Harness, HarnessRequestId, OptionValue, Project, RunId, RunRequest, ThreadId,
+    ThreadWorktree, WorktreeTarget,
 };
 
 /// A tri-state field patch: keep, clear, or set the existing value.
@@ -101,10 +101,10 @@ pub struct CancelWork {
 /// settlement committed first, or this stop cancelled a queued run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stopped {
-    /// The run the stop addressed: the running attempt when there is one, or
-    /// the thread's latest run when none is running.
-    pub run: Option<RunId>,
-    pub state: Option<RunState>,
+    /// The run the stop addressed, as it stands after the stop: the running
+    /// attempt when there is one, or the thread's latest run when none is
+    /// running. `None` when the thread has never run.
+    pub run: Option<crate::Run>,
 }
 
 /// Retry opening a thread's ACP session after its setup failed.

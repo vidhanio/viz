@@ -4023,7 +4023,10 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
             })
             .await?;
         ensure!(
-            stopped.run == Some(run) && stopped.state == Some(RunState::Running),
+            stopped
+                .run
+                .as_ref()
+                .is_some_and(|stopped| stopped.id == run && stopped.state == RunState::Running),
             "the stop did not commit against the running attempt: {stopped:?}"
         );
 
@@ -4089,7 +4092,10 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
             })
             .await?;
         ensure!(
-            later.state == Some(RunState::Cancelled),
+            later
+                .run
+                .as_ref()
+                .is_some_and(|later| later.state == RunState::Cancelled),
             "a later stop changed the settled outcome: {later:?}"
         );
         Ok(())

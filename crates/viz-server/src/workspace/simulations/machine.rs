@@ -228,10 +228,10 @@ async fn apply(sim: &Sim, thread: ThreadId, promises: &mut Promises, action: Act
                 .stop(StopThread { thread, scope })
                 .await
                 .expect("stop");
-            if let (Some(run), Some(state)) = (stopped.run, stopped.state)
-                && state.status() == RunStatus::Running
+            if let Some(run) = stopped.run
+                && run.state.status() == RunStatus::Running
             {
-                promises.stopped_running.insert(run);
+                promises.stopped_running.insert(run.id);
             }
         }
         Action::Release => release(sim, thread).await,

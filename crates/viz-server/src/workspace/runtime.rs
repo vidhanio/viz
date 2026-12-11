@@ -686,9 +686,9 @@ mod tests {
     async fn stop_first_wins_and_keeps_the_response() {
         let fixture = Fixture::open().await;
         let (thread, run) = fixture.running_run().await;
-        let stopped = fixture.stop(thread, run).await;
-        assert_eq!(stopped.run, Some(run));
-        assert_eq!(stopped.state, Some(RunState::Running));
+        let stopped = fixture.stop(thread, run).await.run.expect("a run");
+        assert_eq!(stopped.id, run);
+        assert_eq!(stopped.state, RunState::Running);
 
         let publications = stage(&fixture.ws, thread).await;
         fixture
@@ -729,9 +729,11 @@ mod tests {
                 .ws
                 .stop(StopThread { thread, scope })
                 .await
-                .expect("stop");
-            assert_eq!(stopped.run, Some(active), "scope {scope:?}");
-            assert_eq!(stopped.state, Some(RunState::Running), "scope {scope:?}");
+                .expect("stop")
+                .run
+                .expect("a run");
+            assert_eq!(stopped.id, active, "scope {scope:?}");
+            assert_eq!(stopped.state, RunState::Running, "scope {scope:?}");
             assert_eq!(
                 fixture.row(queued).await.0,
                 Some(RunStatus::Cancelled),
@@ -843,13 +845,13 @@ mod tests {
             .await
             .expect("settle");
 
-        let stopped = fixture.stop(thread, run).await;
-        assert_eq!(stopped.run, Some(run));
+        let stopped = fixture.stop(thread, run).await.run.expect("a run");
+        assert_eq!(stopped.id, run);
         assert_eq!(
             stopped.state,
-            Some(RunState::Completed {
+            RunState::Completed {
                 answer: Some("the answer".to_owned())
-            })
+            }
         );
         let (status, requested_at, _) = fixture.row(run).await;
         assert_eq!(status, Some(RunStatus::Completed));
