@@ -64,7 +64,7 @@ fn assert_snake_case_keys(value: &Value, skip_map_keys: &[&str]) {
 use viz_protocol::flat_operations;
 
 macro_rules! method_names {
-    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*) => {
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident;)*) => {
         [$($name),*]
     };
 }

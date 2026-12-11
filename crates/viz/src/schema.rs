@@ -20,9 +20,6 @@ struct Operation {
     /// `revisioned` when its result carries the workspace revision its write
     /// published, else `plain`.
     result: &'static str,
-    /// `bulk` when its request or result can carry a whole file or blob,
-    /// else `small`.
-    payload: &'static str,
     /// The command that runs it alone, when one does.
     command: Option<String>,
 }
@@ -45,14 +42,12 @@ macro_rules! schema_rows {
     (@scope THREAD) => { &["thread"] };
     (@scope OP_THREAD) => { &["operator", "thread"] };
     (@scope OP_PEER_THREAD) => { &["operator", "peer", "thread"] };
-    (@payload Small) => { "small" };
-    (@payload Bulk) => { "bulk" };
     (
         $(cli $path:literal $group:ident {
-            $($verb:ident: $lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*
+            $($verb:ident: $lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident;)*
         })*
         internal {
-            $($internal_lane:ident $internal_params:ty => $internal_name:literal, $internal_response:ty, $internal_scope:ident, $internal_write:ident, $internal_payload:ident;)*
+            $($internal_lane:ident $internal_params:ty => $internal_name:literal, $internal_response:ty, $internal_scope:ident, $internal_write:ident;)*
         }
     ) => {
         fn operations() -> Vec<Operation> {
@@ -62,7 +57,6 @@ macro_rules! schema_rows {
                     lane: stringify!($lane),
                     scope: schema_rows!(@scope $scope),
                     result: stringify!($write),
-                    payload: schema_rows!(@payload $payload),
                     command: Some(format!("viz {} {}", $path, kebab(stringify!($verb)))),
                 },)*)*
                 $(Operation {
@@ -70,7 +64,6 @@ macro_rules! schema_rows {
                     lane: stringify!($internal_lane),
                     scope: schema_rows!(@scope $internal_scope),
                     result: stringify!($internal_write),
-                    payload: schema_rows!(@payload $internal_payload),
                     command: None,
                 },)*
             ]

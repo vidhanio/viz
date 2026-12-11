@@ -8,7 +8,7 @@ use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::UnixStream,
-    sync::{Semaphore, mpsc},
+    sync::mpsc,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
@@ -32,8 +32,6 @@ type Result<T, E = SessionError> = std::result::Result<T, E>;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// Whole-value transfers allowed in flight across every connection.
-const MAX_BULK_REQUESTS: usize = 2;
 
 /// Why one client connection ended.
 #[derive(Debug, thiserror::Error)]
@@ -64,8 +62,6 @@ pub(crate) struct Server {
     pub(crate) delegations: Arc<Delegations>,
     pub(crate) environment: String,
     pub(crate) host: HostId,
-    /// Bounds memory held by concurrent whole-value transfers.
-    pub(crate) bulk: Arc<Semaphore>,
     pub(crate) stop: CancellationToken,
 }
 
@@ -90,7 +86,6 @@ impl Server {
             host: host
                 .and_then(|value| HostId::try_from(value).ok())
                 .unwrap_or_else(|| HostId::from(uuid::Uuid::new_v4())),
-            bulk: Arc::new(Semaphore::new(MAX_BULK_REQUESTS)),
             stop,
         }
     }

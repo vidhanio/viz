@@ -9,7 +9,7 @@ mod handlers;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use serde::de::DeserializeOwned;
-use viz_protocol::{Method, Payload, flat_operations, limits};
+use viz_protocol::{Method, flat_operations, limits};
 
 use crate::{
     error::{Error, RequestError},
@@ -140,7 +140,7 @@ type SessionCall<C> = for<'a> fn(&'a mut C, &'a CallCtx, &'a [u8]) -> RpcResult<
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
-    Service(ServiceCall<Server>, Payload),
+    Service(ServiceCall<Server>),
     Subscription(SessionCall<socket::Subscriptions>),
     Checkout(SessionCall<socket::CheckoutWatches>),
 }
@@ -161,15 +161,12 @@ pub(crate) trait HandleOnConnection<M: Method> {
 /// without a handler fails to compile.
 macro_rules! routes {
     (@service $params:ty) => {
-        Route::Service(
-            |server, ctx, raw| {
-                Box::pin(async move {
-                    let input = ctx.params::<$params>(raw)?;
-                    encode_response::<$params>(&Handle::<$params>::handle(server, ctx, input).await?)
-                })
-            },
-            <$params as Method>::PAYLOAD,
-        )
+        Route::Service(|server, ctx, raw| {
+            Box::pin(async move {
+                let input = ctx.params::<$params>(raw)?;
+                encode_response::<$params>(&Handle::<$params>::handle(server, ctx, input).await?)
+            })
+        })
     };
     (@session $params:ty) => {
         Route::Subscription(|state, ctx, raw| {
@@ -191,7 +188,7 @@ macro_rules! routes {
             })
         })
     };
-    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*) => {
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident;)*) => {
         pub(crate) fn route(method: &str) -> Option<Route> {
             match method {
                 $(<$params as Method>::NAME => Some(routes!(@$lane $params)),)*

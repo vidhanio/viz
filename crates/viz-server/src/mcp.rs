@@ -15,11 +15,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader},
-    sync::{OwnedSemaphorePermit, mpsc},
+    sync::mpsc,
     task::JoinSet,
 };
 use viz_acp::{ToolFailure, ToolMessage};
-use viz_protocol::{Method, MethodScope, Payload, flat_operations};
+use viz_protocol::{Method, MethodScope, flat_operations};
 
 use crate::{
     error::Error,
@@ -61,26 +61,6 @@ impl Tool {
     }
 }
 
-/// The call's input, admitted for `ctx`, with a bulk permit when its payload
-/// needs one, held until it ends.
-fn admit<M: Method>(
-    server: &Server,
-    ctx: &CallCtx,
-    arguments: Value,
-) -> Result<(M, Option<OwnedSemaphorePermit>), Error> {
-    ctx.authorize::<M>()?;
-    let input = serde_json::from_value(arguments)
-        .map_err(|error| Error::invalid(format!("invalid arguments: {error}")))?;
-    let bulk =
-        match M::PAYLOAD {
-            Payload::Small => None,
-            Payload::Bulk => Some(Arc::clone(&server.bulk).try_acquire_owned().map_err(
-                |error| Error::unavailable(format!("too many bulk transfers in flight: {error}")),
-            )?),
-        };
-    Ok((input, bulk))
-}
-
 /// Generates the tool table from the registry: every operation open to
 /// threads. An operation outside the arms below must not be open to them,
 /// so a new thread scope fails to compile until it is listed here.
@@ -92,7 +72,9 @@ macro_rules! tools {
             schema: || schemars::SchemaGenerator::default().into_root_schema_for::<$params>(),
             call: |server, ctx, arguments| {
                 Box::pin(async move {
-                    let (input, _bulk) = admit::<$params>(server, ctx, arguments)?;
+                    ctx.authorize::<$params>()?;
+                    let input: $params = serde_json::from_value(arguments)
+                        .map_err(|error| Error::invalid(format!("invalid arguments: {error}")))?;
                     let response = Handle::<$params>::handle(server, ctx, input).await?;
                     Ok(serde_json::to_value(<$params as Method>::response_value(response))?)
                 })
@@ -108,7 +90,7 @@ macro_rules! tools {
         }
         None
     }};
-    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*) => {
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident;)*) => {
         fn tools() -> Vec<Tool> {
             [$(tools!(@tool $params, $scope)),*].into_iter().flatten().collect()
         }

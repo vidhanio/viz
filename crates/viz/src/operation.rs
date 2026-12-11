@@ -41,7 +41,7 @@ async fn run<M: Leaf>(args: M::Args, context: &Context) -> Result<Exit> {
 macro_rules! cli_operations {
     (
         $(cli $path:literal $group:ident {
-            $($verb:ident: $lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*
+            $($verb:ident: $lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident;)*
         })*
         internal { $($internal:tt)* }
     ) => {

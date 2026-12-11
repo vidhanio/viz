@@ -16,9 +16,8 @@ use tokio::{
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, DirectoryPage, Empty, Encoded, Notification, Payload, Snapshot, ThreadChange,
-    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace,
-    WorkspaceChange, limits,
+    Delta, DirectoryPage, Empty, Encoded, Notification, Snapshot, ThreadChange, ThreadSnapshot,
+    Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange, limits,
     rpc::{RequestFrame, ServerFrame},
 };
 
@@ -222,14 +221,12 @@ impl SessionState {
             Some(Route::Service(..)) if self.jobs.len() >= MAX_SERVICE_REQUESTS => {
                 wire.send_response(id, Err(Error::unavailable("too many requests in flight")))?;
             }
-            Some(Route::Service(call, payload)) => {
-                let accepted = PendingCall::accept(server, wire, request, call, payload)?;
-                if let Some(pending) = accepted {
-                    let server = Arc::clone(server);
-                    let ctx = ctx.clone();
-                    self.jobs
-                        .spawn(async move { client_call(&server, &ctx, pending).await });
-                }
+            Some(Route::Service(call)) => {
+                let pending = PendingCall::accept(wire, request, call)?;
+                let server = Arc::clone(server);
+                let ctx = ctx.clone();
+                self.jobs
+                    .spawn(async move { client_call(&server, &ctx, pending).await });
             }
             None => {
                 let error = unknown(&request.method);
@@ -422,44 +419,22 @@ struct PendingCall {
     call: crate::rpc::ServiceCall<Server>,
     /// Reply capacity reserved before the call was accepted.
     permit: mpsc::OwnedPermit<Vec<u8>>,
-    /// Held for the whole transfer so bulk requests stay bounded.
-    _bulk: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl PendingCall {
-    /// Accepts a service call with its reply slot and, for a bulk transfer,
-    /// its bulk permit, or answers at once that the server is saturated.
+    /// Accepts a service call with its reply slot, which it owns even when
+    /// the peer stops reading.
     fn accept(
-        server: &Server,
         wire: &Wire,
         request: RequestFrame,
         call: crate::rpc::ServiceCall<Server>,
-        payload: Payload,
-    ) -> Result<Option<Self>> {
-        let id = request.id;
-        let bulk = match payload {
-            Payload::Small => None,
-            Payload::Bulk => {
-                let Ok(permit) = Arc::clone(&server.bulk).try_acquire_owned() else {
-                    wire.send_response(
-                        id,
-                        Err(Error::unavailable("too many bulk transfers in flight")),
-                    )?;
-                    return Ok(None);
-                };
-                Some(permit)
-            }
-        };
-        // An accepted call owns a reply slot even when the peer stops
-        // reading.
-        let permit = wire.reserve_reply()?;
-        Ok(Some(Self {
-            id,
+    ) -> Result<Self> {
+        Ok(Self {
+            id: request.id,
             params: request.params.0,
             call,
-            permit,
-            _bulk: bulk,
-        }))
+            permit: wire.reserve_reply()?,
+        })
     }
 }
 
@@ -469,7 +444,6 @@ async fn client_call(server: &Server, ctx: &CallCtx, pending: PendingCall) -> Re
         params,
         call,
         permit,
-        _bulk,
     } = pending;
     let result = call(server, ctx, &params).await;
     permit.send(response_frame(id, result)?);
