@@ -88,10 +88,10 @@ pub use stream::{
     ThreadSnapshot, WatchGeneration, WatchWorkspace, WorkspaceSnapshot,
 };
 pub use threads::{
-    CommandSource, ConfigOption, DependentChoice, DependentOption, ForkThread, LaunchThread,
-    Launched, ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue, Placement,
-    SetupFailure, SetupFailureReason, SlashCommand, SubagentInfo, SubagentState, ThreadList,
-    ThreadState, ThreadStatus, ThreadSummary, WorkItem,
+    CommandSource, ConfigOption, DependentChoice, DependentOption, ForkThread, LaunchIdentity,
+    LaunchThread, Launched, ListThreads, OptionChoice, OptionKind, OptionRole, OptionValue,
+    Placement, SetupFailure, SetupFailureReason, SlashCommand, SubagentInfo, SubagentState,
+    ThreadList, ThreadState, ThreadStatus, ThreadSummary, WorkItem,
 };
 pub use tool::{
     Exit, FileChange, FileOperation, FileTarget, Location, Review, SearchMatch, Terminal, ToolCall,
@@ -105,7 +105,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 39;
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";

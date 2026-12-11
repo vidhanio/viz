@@ -88,22 +88,83 @@ impl Placement {
 /// `thread.launch` params.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchThread {
-    /// Preallocated identity for a delegated child. A parent and an
-    /// idempotency key are required when supplying it.
-    pub child: Option<ThreadId>,
+    pub identity: LaunchIdentity,
     pub title: Option<String>,
     pub prompt: Option<crate::Prompt>,
-    /// Idempotency key scoped to the caller. Retrying with the same key
-    /// returns the existing thread.
-    pub request_id: Option<crate::IdempotencyKey>,
     pub placement: Placement,
     /// Initial configuration by option id.
     pub options: std::collections::BTreeMap<String, OptionValue>,
-    /// The thread delegating this one, on the caller's environment: its
-    /// agent may answer the new thread's questions.
-    pub parent: Option<ThreadId>,
     /// Additional absolute workspace directories to activate for the session.
     pub additional_directories: Vec<String>,
+}
+
+/// Which thread a launch creates, and how a retry finds it again.
+///
+/// A `parent` is the thread delegating this one, on the caller's
+/// environment: its agent may answer the new thread's questions. A
+/// `request_id` is an idempotency key scoped to the caller; retrying with
+/// the same key returns the thread the first attempt launched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchIdentity {
+    /// The server draws the new thread's id.
+    Allocate {
+        parent: Option<ThreadId>,
+        request_id: Option<crate::IdempotencyKey>,
+    },
+    /// A delegating parent chose the child's id before launching it, so it
+    /// can record the child before the launch's reply arrives.
+    Preallocated {
+        child: ThreadId,
+        parent: ThreadId,
+        request_id: crate::IdempotencyKey,
+    },
+}
+
+impl Default for LaunchIdentity {
+    fn default() -> Self {
+        Self::Allocate {
+            parent: None,
+            request_id: None,
+        }
+    }
+}
+
+impl LaunchIdentity {
+    /// A thread with no parent, launched under `request_id`.
+    #[must_use]
+    pub const fn keyed(request_id: crate::IdempotencyKey) -> Self {
+        Self::Allocate {
+            parent: None,
+            request_id: Some(request_id),
+        }
+    }
+
+    /// The thread delegating the launched one, if any.
+    #[must_use]
+    pub const fn parent(&self) -> Option<ThreadId> {
+        match self {
+            Self::Allocate { parent, .. } => *parent,
+            Self::Preallocated { parent, .. } => Some(*parent),
+        }
+    }
+
+    #[must_use]
+    pub const fn request_id(&self) -> Option<&crate::IdempotencyKey> {
+        match self {
+            Self::Allocate { request_id, .. } => request_id.as_ref(),
+            Self::Preallocated { request_id, .. } => Some(request_id),
+        }
+    }
+
+    /// The child's id when its parent chose it.
+    #[must_use]
+    pub const fn preallocated(&self) -> Option<ThreadId> {
+        match self {
+            Self::Allocate { .. } => None,
+            Self::Preallocated { child, .. } => Some(*child),
+        }
+    }
 }
 
 /// Fork a thread into a new thread with a copy of its conversation history,

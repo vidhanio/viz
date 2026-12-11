@@ -11,8 +11,8 @@ use std::io;
 
 use sha2::{Digest, Sha256};
 use viz_protocol::{
-    CreateProject, IdempotencyKey, LaunchThread, Launched, SendInput, Sent, ThreadId,
-    rpc::ErrorCode,
+    CreateProject, IdempotencyKey, LaunchIdentity, LaunchThread, Launched, SendInput, Sent,
+    ThreadId, rpc::ErrorCode,
 };
 
 use crate::{
@@ -80,7 +80,7 @@ impl Submission {
                         let project = client.request(&CreateProject { path, name: None }).await?;
                         launch.placement.project = Some(project.project.path);
                     }
-                    launch.request_id = Some(id);
+                    launch.identity = LaunchIdentity::keyed(id);
                     if let Some(prompt) = &mut launch.prompt {
                         upload_prompt_attachments(client, attachments, prompt).await?;
                     }

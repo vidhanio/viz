@@ -183,14 +183,9 @@ impl Workspace {
     pub(crate) async fn launch(
         self: &Arc<Self>,
         ctx: CallCtx,
-        mut args: LaunchThread,
+        args: LaunchThread,
     ) -> Result<Launched, Error> {
-        if args.child.is_some() && (args.parent.is_none() || args.request_id.is_none()) {
-            return Err(Error::invalid(
-                "a preallocated child requires a parent and request id",
-            ));
-        }
-        let delivery = match self.accept_launch(&ctx, &mut args).await? {
+        let delivery = match self.accept_launch(&ctx, &args).await? {
             Accepted::Replayed(launched) => return Ok(launched),
             Accepted::New(delivery) => delivery,
         };
@@ -213,8 +208,12 @@ impl Workspace {
         self: &Arc<Self>,
         mut request: LaunchRequest,
     ) -> Result<Launched, Error> {
-        let thread = request.args.child.unwrap_or_else(ThreadId::new);
-        let parent = match request.args.parent {
+        let thread = request
+            .args
+            .identity
+            .preallocated()
+            .unwrap_or_else(ThreadId::new);
+        let parent = match request.args.identity.parent() {
             Some(parent) if request.ctx.delegator().is_none() => {
                 let binding = self
                     .db
@@ -263,12 +262,8 @@ impl Workspace {
     /// under that key produced, if one was accepted. Runs before resolving
     /// mutable placement defaults or preparing a checkout; the accepting
     /// transaction checks again for racing launches.
-    async fn accept_launch(
-        &self,
-        ctx: &CallCtx,
-        args: &mut LaunchThread,
-    ) -> Result<Accepted, Error> {
-        let Some(id) = args.request_id.take() else {
+    async fn accept_launch(&self, ctx: &CallCtx, args: &LaunchThread) -> Result<Accepted, Error> {
+        let Some(id) = args.identity.request_id().cloned() else {
             return Ok(Accepted::New(None));
         };
         let delivery = Delivery::new(RequestKey::from_ctx(ctx, id), Operation::Launch, args)?;
@@ -772,7 +767,7 @@ impl LaunchRequest {
                 harness,
                 checkout,
                 project: args.placement.project.as_deref(),
-                parent: args.parent,
+                parent: args.identity.parent(),
                 parent_environment: self.ctx.delegator(),
                 title: args.title.as_deref(),
                 additional_directories: &args.additional_directories,
@@ -799,7 +794,10 @@ impl LaunchRequest {
     /// The parent thread when it lives in this environment, rather than on a
     /// delegating peer.
     fn local_parent(&self) -> Option<ThreadId> {
-        self.args.parent.filter(|_| self.ctx.delegator().is_none())
+        self.args
+            .identity
+            .parent()
+            .filter(|_| self.ctx.delegator().is_none())
     }
 }
 

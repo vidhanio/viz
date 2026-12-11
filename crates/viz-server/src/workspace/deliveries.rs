@@ -56,8 +56,8 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
-    /// Keys `request`, which must no longer carry its request ID, so the
-    /// digest covers only what it asks for.
+    /// Keys `request`. The digest covers what it asks for; a request ID it
+    /// carries is the key's own, the same on every retry.
     pub(super) fn new(
         key: RequestKey,
         operation: Operation,

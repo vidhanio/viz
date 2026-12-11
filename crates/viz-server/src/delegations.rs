@@ -17,10 +17,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
-    ChildWaited, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched, ListRequests, Prompt,
-    ReadRequestBody, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, RunState,
-    RunStatus, SendChild, SendInput, SpawnChild, StopScope, StopThread, ThreadId, WaitEnd,
-    WaitResult, WaitThread, WaitUntil,
+    ChildWaited, DeliveryCancelled, IdempotencyKey, LaunchIdentity, LaunchThread, Launched,
+    ListRequests, Prompt, ReadRequestBody, RequestBody, RequestBodyView, RequestState, RunId,
+    RunRequest, RunState, RunStatus, SendChild, SendInput, SpawnChild, StopScope, StopThread,
+    ThreadId, WaitEnd, WaitResult, WaitThread, WaitUntil,
 };
 
 use crate::{
@@ -526,12 +526,14 @@ impl Delegations {
             }
         };
         let launch = LaunchThread {
-            child: Some(task.child),
+            identity: LaunchIdentity::Preallocated {
+                child: task.child,
+                parent: task.parent,
+                request_id: key,
+            },
             title: Some(task.title.clone()),
             prompt: Some(prompt),
-            request_id: Some(key),
             placement,
-            parent: Some(task.parent),
             ..LaunchThread::default()
         };
         if local {

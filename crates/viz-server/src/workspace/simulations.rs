@@ -26,8 +26,9 @@ use std::{
 use tokio::sync::Barrier;
 use viz_protocol::{
     CancelDelivery, DeleteDraft, DeliveryCancelled, Draft, DraftId, DraftTarget, DraftWritten,
-    IdempotencyKey, LaunchThread, Launched, OptionChange, OptionValue, Prompt, RunId, RunStatus,
-    SaveDraft, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitUntil, WorkspaceChange,
+    IdempotencyKey, LaunchIdentity, LaunchThread, Launched, OptionChange, OptionValue, Prompt,
+    RunId, RunStatus, SaveDraft, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitUntil,
+    WorkspaceChange,
 };
 
 use super::{
@@ -839,11 +840,13 @@ async fn late_remote_delivery_after_cancel_is_fenced() {
         .launch(
             peer.clone(),
             LaunchThread {
-                child: Some(fenced_child),
+                identity: LaunchIdentity::Preallocated {
+                    child: fenced_child,
+                    parent,
+                    request_id: fenced_key,
+                },
                 title: Some("late".to_owned()),
                 prompt: Some(Prompt::new("must not run")),
-                request_id: Some(fenced_key),
-                parent: Some(parent),
                 ..LaunchThread::default()
             },
         )
@@ -859,11 +862,13 @@ async fn late_remote_delivery_after_cancel_is_fenced() {
         .launch(
             peer.clone(),
             LaunchThread {
-                child: Some(accepted_child),
+                identity: LaunchIdentity::Preallocated {
+                    child: accepted_child,
+                    parent,
+                    request_id: accepted_key.clone(),
+                },
                 title: Some("accepted".to_owned()),
                 prompt: Some(Prompt::new("already accepted")),
-                request_id: Some(accepted_key.clone()),
-                parent: Some(parent),
                 ..LaunchThread::default()
             },
         )

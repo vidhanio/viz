@@ -32,15 +32,15 @@ use viz_client::{
     protocol::{
         AnswerRequest, Body, Caller, ConfigureThread, CreateProject, DeleteThread, Entry,
         EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness, HarnessOptions,
-        HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey, LaunchThread,
-        Launched, ListEntries, ListEnvironments, ListHarnesses, ListRequests, ListThreads,
-        LiveTurn, Method as _, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch,
-        Placement, Prompt, PromptRef, ReadThreadState, RenameProject, RequestAnswer, RequestBody,
-        RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId,
-        RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope, StopThread,
-        ThreadChange, ThreadId, ThreadList, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
-        UpdateThread, WaitEnd, WaitThread, WaitUntil, WatchGeneration, WatchWorkspace, WireBytes,
-        WorktreeTarget, decode, encode, limits,
+        HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey, LaunchIdentity,
+        LaunchThread, Launched, ListEntries, ListEnvironments, ListHarnesses, ListRequests,
+        ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
+        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadThreadState, RenameProject,
+        RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty,
+        RunFailureReason, RunId, RunState, RunStatus, SendInput, SetupFailureReason, StopReason,
+        StopScope, StopThread, ThreadChange, ThreadId, ThreadList, ThreadState, ThreadStatus,
+        ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread, WaitUntil, WatchGeneration,
+        WatchWorkspace, WireBytes, WorktreeTarget, decode, encode, limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -818,7 +818,7 @@ async fn keyed_submissions_replay_across_daemon_restart() -> Result<()> {
         let client = connect(&mut server, &endpoint).await?;
         let key = IdempotencyKey::generate();
         let launch = LaunchThread {
-            request_id: Some(key.clone()),
+            identity: LaunchIdentity::keyed(key.clone()),
             prompt: Some(Prompt::new("first prompt")),
             ..LaunchThread::default()
         };
@@ -893,9 +893,15 @@ async fn check_request_namespaces(
     .await?;
     let delegated = delegator
         .request(&LaunchThread {
-            child: Some(ThreadId::new()),
-            parent: Some(ThreadId::new()),
-            request_id: launch.request_id.clone(),
+            identity: LaunchIdentity::Preallocated {
+                child: ThreadId::new(),
+                parent: ThreadId::new(),
+                request_id: launch
+                    .identity
+                    .request_id()
+                    .cloned()
+                    .context("the launch is keyed")?,
+            },
             ..LaunchThread::default()
         })
         .await?;
@@ -2763,10 +2769,12 @@ async fn a_cancelled_delivery_is_never_accepted() -> Result<()> {
         let client = connect(&mut server, &endpoint).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let delivery = |child, text: &str, key: &IdempotencyKey| LaunchThread {
-            child: Some(child),
-            parent: Some(parent),
+            identity: LaunchIdentity::Preallocated {
+                child,
+                parent,
+                request_id: key.clone(),
+            },
             prompt: Some(Prompt::new(text)),
-            request_id: Some(key.clone()),
             ..LaunchThread::default()
         };
 
