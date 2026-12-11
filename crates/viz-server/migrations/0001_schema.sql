@@ -579,21 +579,23 @@ CREATE TABLE blobs (
     created_at INTEGER NOT NULL
 ) STRICT;
 
--- One keyed launch or send to `thread`, decided once: accepted (with the
--- digest of what it asked for and what it produced) or cancelled before any
--- delivery under its key was accepted. The first commit for a key wins, so a
--- retry replays the accepted result and a cancelled key is never accepted.
--- Deleting a thread forgets its deliveries.
+-- One keyed launch or send to `thread`, decided once: accepted as a launch
+-- or a send (with the digest of what it asked for and what it produced), or
+-- cancelled before any delivery under its key was accepted. The first commit
+-- for a key wins, so a retry replays the accepted result and a cancelled key
+-- is never accepted. A launch queues a run when it has a prompt; a send
+-- always queues one. Deleting a thread forgets its deliveries.
 CREATE TABLE deliveries (
     namespace TEXT NOT NULL,
     key TEXT NOT NULL,
     thread BLOB NOT NULL CHECK (length(thread) = 16),
-    state TEXT NOT NULL CHECK (state IN ('accepted', 'cancelled')),
+    decision TEXT NOT NULL CHECK (decision IN ('launched', 'sent', 'cancelled')),
     digest BLOB CHECK (length(digest) = 32),
     run BLOB CHECK (length(run) = 16),
     PRIMARY KEY (namespace, key),
-    CHECK ((state = 'accepted') = (digest IS NOT NULL)),
-    CHECK (state = 'accepted' OR run IS NULL)
+    CHECK ((decision = 'cancelled') = (digest IS NULL)),
+    CHECK (decision != 'sent' OR run IS NOT NULL),
+    CHECK (decision != 'cancelled' OR run IS NULL)
 ) STRICT;
 
 CREATE INDEX deliveries_thread ON deliveries(thread);

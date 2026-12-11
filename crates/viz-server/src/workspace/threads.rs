@@ -25,7 +25,7 @@ use viz_protocol::{
 
 use super::{
     OpenError, Workspace, blobs, canonical, delegations,
-    deliveries::{self, Cancellation, Delivery, Operation, RequestKey},
+    deliveries::{self, Cancellation, Delivery, Launch, RequestKey, SendTo},
     drafts,
     git::{self, Placement},
     now, projects,
@@ -266,7 +266,7 @@ impl Workspace {
         let Some(id) = args.identity.request_id().cloned() else {
             return Ok(Accepted::New(None));
         };
-        let delivery = Delivery::new(RequestKey::from_ctx(ctx, id), Operation::Launch, args)?;
+        let delivery = Delivery::new(Launch, RequestKey::from_ctx(ctx, id), args)?;
         let (delivery, replay) = self
             .db
             .read(async move |db| {
@@ -336,25 +336,20 @@ impl Workspace {
     pub(crate) async fn send(
         self: &Arc<Self>,
         ctx: &CallCtx,
-        mut args: SendInput,
+        args: SendInput,
     ) -> Result<Sent, Error> {
         let thread = args.thread;
         let delivery = args
             .request_id
-            .take()
-            .map(|id| Delivery::new(RequestKey::from_ctx(ctx, id), Operation::Send, &args))
+            .clone()
+            .map(|id| Delivery::new(SendTo { thread }, RequestKey::from_ctx(ctx, id), &args))
             .transpose()?;
         self.db
             .write(async move |tx| {
                 if let Some(delivery) = &delivery
-                    && let Some(accepted) = delivery.accepted(tx).await?
+                    && let Some(sent) = delivery.accepted(tx).await?
                 {
-                    // The digest covers the operation and thread, so this
-                    // is a send to this thread, which always queues a run.
-                    let run = accepted
-                        .run
-                        .ok_or_else(|| Error::corrupt("an accepted send recorded no run"))?;
-                    return Ok(Sent { run });
+                    return Ok(sent);
                 }
                 let steer = runs::active_run_from(tx, thread).await?;
                 let run = if let Some(prompt) = &args.prompt {
@@ -374,15 +369,7 @@ impl Workspace {
                     .await?
                 };
                 if let Some(delivery) = &delivery {
-                    delivery
-                        .accept(
-                            tx,
-                            Launched {
-                                thread,
-                                run: Some(run),
-                            },
-                        )
-                        .await?;
+                    delivery.accept(tx, Sent { run }).await?;
                 }
                 if let Some(active) = steer {
                     requests::withdraw_pending(tx, Some(active), Withdrawal::Steered).await?;
@@ -451,7 +438,7 @@ impl Workspace {
             .await?;
         let launched = match decided {
             Cancellation::Fenced => return Ok(DeliveryCancelled::Fenced),
-            Cancellation::Accepted(launched) => launched,
+            Cancellation::Accepted(receipt) => receipt.launched(),
         };
         if let Some(run) = launched.run {
             let stop = StopThread {
@@ -703,14 +690,14 @@ impl LaunchSite {
 enum Accepted {
     Replayed(Launched),
     /// A launch to record, keyed when the caller sent a request ID.
-    New(Option<Delivery>),
+    New(Option<Delivery<Launch>>),
 }
 
 /// A launch on its way to the transaction that records it.
 struct LaunchRequest {
     ctx: CallCtx,
     args: LaunchThread,
-    delivery: Option<Delivery>,
+    delivery: Option<Delivery<Launch>>,
 }
 
 impl LaunchRequest {
