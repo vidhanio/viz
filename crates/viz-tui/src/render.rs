@@ -34,10 +34,7 @@ pub fn item(
         && !lines.is_empty()
     {
         lines.push(Line::styled(
-            format!(
-                "  … shortened by the server; the full entry is {}",
-                present::format_bytes(size)
-            ),
+            format!("  {}", present::shortened_entry(size)),
             theme::dim(),
         ));
     }

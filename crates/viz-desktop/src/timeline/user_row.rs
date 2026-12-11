@@ -9,6 +9,7 @@ use std::{collections::HashMap, fmt::Write as _, path::Path};
 use rune::{El, Image, TextStyle, Transition, Tx, col, icon, row, text};
 use rune_kit::{Markdown, MarkdownStyle};
 use viz_client::protocol::{Prompt, PromptRef, ThreadId, VizUri};
+use viz_transcript::EntryProvenance;
 
 use super::{file_preview, markdown as timeline_md};
 use crate::{
@@ -81,8 +82,7 @@ impl StackPos {
 pub(super) fn continue_prompt(desktop: &Desktop, boundary: &str, theme: &Theme) -> El {
     let user = User {
         key: format!("{boundary}-continue"),
-        entry_id: None,
-        full: None,
+        provenance: EntryProvenance::Live,
         prompt: Prompt::new("Continue"),
         steered: false,
     };
@@ -95,7 +95,8 @@ pub(super) fn continue_prompt(desktop: &Desktop, boundary: &str, theme: &Theme) 
 pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) -> El {
     let model = &desktop.model;
     let fold_key = format!("{}-full", user.key);
-    let collapsible = should_collapse(&user.prompt.text) || user.full.is_some();
+    let collapsible =
+        should_collapse(&user.prompt.text) || user.provenance.partial_entry().is_some();
     let expanded = !collapsible || model.is_fold_open(&fold_key, false);
 
     let side_actions = matches!(pos, StackPos::First | StackPos::Middle);
@@ -218,10 +219,11 @@ fn bubble(
     if collapsible {
         let toggle_key = fold_key.to_owned();
         let anchor_key = user.key.clone();
-        let preview_entry = user.entry_id.filter(|_| {
-            user.full
-                .is_some_and(|size| size > viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES)
-        });
+        let preview_entry = user
+            .provenance
+            .partial_entry()
+            .filter(|&(_, size)| size > viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES)
+            .map(|(entry, _)| entry);
         let label = if expanded {
             "Show less"
         } else {
@@ -442,7 +444,7 @@ fn context_file_url(path: &str, cwd: Option<&str>) -> String {
 }
 
 fn hover_actions(desktop: &Desktop, user: &User, theme: &Theme) -> Option<El> {
-    if user.prompt.text.is_empty() && user.entry_id.is_none() {
+    if user.prompt.text.is_empty() && user.provenance == EntryProvenance::Live {
         return None;
     }
     let copy_key = format!("copy-{}", user.key);
@@ -460,7 +462,7 @@ fn hover_actions(desktop: &Desktop, user: &User, theme: &Theme) -> Option<El> {
 }
 
 fn copy_action(user: &User, copied: bool, theme: &Theme) -> Option<El> {
-    if let Some(entry) = user.entry_id.filter(|_| user.full.is_some()) {
+    if let Some((entry, _)) = user.provenance.partial_entry() {
         let key = user.key.clone();
         return Some(copy_morph_button(
             "copy-user",

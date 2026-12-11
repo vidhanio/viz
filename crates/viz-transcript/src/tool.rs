@@ -2,11 +2,11 @@
 
 use viz_protocol::{ToolCall, ToolCallStatus, ToolPayload};
 
-use super::{ToolBadge, ToolRow};
+use super::{EntryProvenance, ToolBadge, ToolRow};
 use crate::present::{TOOL_DETAIL_CHARS, ToolAction, first_line_truncated};
 
 /// Projects a normalized call into a timeline row.
-pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> ToolRow {
+pub fn project_tool(turn: Option<&str>, record: &ToolCall, provenance: EntryProvenance) -> ToolRow {
     let action = ToolAction::from_payload(&record.payload);
     let detail = payload_detail(&record.payload);
     let target = record.payload.targets().first();
@@ -18,7 +18,7 @@ pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> To
             .unwrap_or_default(),
         TOOL_DETAIL_CHARS,
     );
-    let (output, output_is_json) = output_and_json(record, hydrated);
+    let (output, output_is_json) = output_and_json(record, provenance);
     let exit = record.exit_status();
     let exit_code = exit
         .and_then(|exit| exit.code)
@@ -27,7 +27,7 @@ pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> To
     let terminal_truncated = record.terminals.iter().any(|terminal| terminal.truncated);
     ToolRow {
         key: format!("acp-{}-{}", turn.unwrap_or_default(), record.id),
-        entry: None,
+        provenance,
         name: record
             .name
             .clone()
@@ -44,7 +44,6 @@ pub fn project_tool(turn: Option<&str>, record: &ToolCall, hydrated: bool) -> To
         output,
         output_is_json,
         terminal_truncated,
-        full: None,
         record: record.clone(),
     }
 }
@@ -88,11 +87,16 @@ fn payload_detail(payload: &ToolPayload) -> PayloadDetail<'_> {
     }
 }
 
-fn output_and_json(record: &ToolCall, hydrated: bool) -> (String, bool) {
-    let output = if hydrated {
-        record.full_output_text()
-    } else {
-        record.output_text()
+fn output_and_json(record: &ToolCall, provenance: EntryProvenance) -> (String, bool) {
+    let output = match provenance {
+        EntryProvenance::Stored {
+            full_bytes: None, ..
+        } => record.full_output_text(),
+        EntryProvenance::Live
+        | EntryProvenance::Stored {
+            full_bytes: Some(_),
+            ..
+        } => record.output_text(),
     }
     .unwrap_or_default();
     let trimmed = output.trim();

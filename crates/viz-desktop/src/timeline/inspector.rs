@@ -27,7 +27,7 @@ pub fn has_inspector(tool: &ToolRow) -> bool {
         || tool.record.sessions().next().is_some()
         || !tool.search_matches().is_empty()
         || (action == ToolAction::Other && tool.record.arguments.is_some())
-        || tool.full.is_some()
+        || tool.provenance.partial_entry().is_some()
         || tool.exit_code.is_some_and(|code| code != 0)
         || tool.exit_signal.is_some()
 }
@@ -518,8 +518,7 @@ fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, theme: &
 }
 
 fn full_output_status(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> Option<El> {
-    let full = tool.full?;
-    let entry = tool.entry?;
+    let (entry, full) = tool.provenance.partial_entry()?;
     if full <= viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES {
         return desktop
             .model

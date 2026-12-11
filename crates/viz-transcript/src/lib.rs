@@ -270,39 +270,22 @@ impl TimelineItem {
     /// trimmed and can be hydrated over the content plane.
     #[must_use]
     pub const fn partial_entry(&self) -> Option<(EntryId, u64)> {
-        match self {
-            Self::User(user) => match (user.entry_id, user.full) {
-                (Some(id), Some(full)) => Some((id, full)),
-                _ => None,
-            },
-            Self::Tool(tool) => match (tool.entry, tool.full) {
-                (Some(id), Some(full)) => Some((id, full)),
-                _ => None,
-            },
-            Self::Plan(plan) => match (plan.entry_id, plan.full) {
-                (Some(id), Some(full)) => Some((id, full)),
-                _ => None,
-            },
-            Self::Compaction(notice) => match (notice.entry_id, notice.full) {
-                (Some(id), Some(full)) => Some((id, full)),
-                _ => None,
-            },
-            Self::SessionMessage(message) => match (message.entry_id, message.full) {
-                (Some(id), Some(full)) => Some((id, full)),
-                _ => None,
-            },
-            Self::TaskResult(result) => match (result.entry_id, result.full) {
-                (Some(id), Some(full)) => Some((id, full)),
-                _ => None,
-            },
+        let provenance = match self {
+            Self::User(user) => user.provenance,
+            Self::Tool(tool) => tool.provenance,
+            Self::Plan(plan) => plan.provenance,
+            Self::Compaction(notice) => notice.provenance,
+            Self::SessionMessage(message) => message.provenance,
+            Self::TaskResult(result) => result.provenance,
             Self::Text { .. }
             | Self::Thinking { .. }
             | Self::Media(_)
             | Self::Continued { .. }
             | Self::TurnStatus { .. }
             | Self::Notice { .. }
-            | Self::TurnEnd(_) => None,
-        }
+            | Self::TurnEnd(_) => return None,
+        };
+        provenance.partial_entry()
     }
 
     pub(crate) fn from_segment(key: String, segment: Segment, thinking: bool) -> Self {
@@ -326,16 +309,47 @@ impl TimelineItem {
     }
 }
 
+/// Source of a timeline payload. A trimmed payload always has a stored entry to
+/// fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryProvenance {
+    /// Payload from the live timeline.
+    Live,
+    /// Payload from a committed entry.
+    Stored {
+        id: EntryId,
+        /// Full size in bytes while the payload is trimmed.
+        full_bytes: Option<u64>,
+    },
+}
+
+impl EntryProvenance {
+    pub(crate) const fn stored(id: EntryId, full_bytes: Option<u64>) -> Self {
+        Self::Stored { id, full_bytes }
+    }
+
+    /// Returns the entry to fetch and its size when the payload is trimmed.
+    #[must_use]
+    pub const fn partial_entry(self) -> Option<(EntryId, u64)> {
+        match self {
+            Self::Stored {
+                id,
+                full_bytes: Some(size),
+            } => Some((id, size)),
+            Self::Live
+            | Self::Stored {
+                full_bytes: None, ..
+            } => None,
+        }
+    }
+}
+
 /// Something the user wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     /// Stable element key.
     pub key: String,
-    /// Wire entry id, used for hydration.
-    pub entry_id: Option<EntryId>,
-    /// Stored byte size when the wire prompt was trimmed; cleared once
-    /// hydrated over the content plane.
-    pub full: Option<u64>,
+    pub provenance: EntryProvenance,
     pub prompt: Prompt,
     /// Whether this prompt arrived while a prior run was active (steer).
     pub steered: bool,
@@ -345,8 +359,7 @@ pub struct User {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryRow<T> {
     pub key: String,
-    pub entry_id: Option<EntryId>,
-    pub full: Option<u64>,
+    pub provenance: EntryProvenance,
     pub data: T,
 }
 
@@ -364,16 +377,10 @@ pub type MediaRow = EntryRow<Media>;
 pub type SessionMessageRow = EntryRow<SessionMessageRecord>;
 
 impl<T: Clone> EntryRow<T> {
-    pub(crate) fn from_wire(
-        key: String,
-        entry_id: Option<EntryId>,
-        full: Option<u64>,
-        data: &T,
-    ) -> Self {
+    pub(crate) fn from_wire(key: String, provenance: EntryProvenance, data: &T) -> Self {
         Self {
             key,
-            entry_id,
-            full,
+            provenance,
             data: data.clone(),
         }
     }
@@ -398,10 +405,7 @@ pub struct RunSummaryRow {
 pub struct TaskResultRow {
     /// Stable element key.
     pub key: String,
-    /// Wire entry id when committed.
-    pub entry_id: Option<EntryId>,
-    /// Stored byte size when the wire task result was trimmed.
-    pub full: Option<u64>,
+    pub provenance: EntryProvenance,
     /// The child thread that did the work.
     pub thread: ThreadId,
     /// How the task ended, when the harness reported it.
@@ -420,8 +424,7 @@ impl TaskResultRow {
     ) -> Self {
         Self {
             key: format!("e{id}"),
-            entry_id: Some(id),
-            full,
+            provenance: EntryProvenance::stored(id, full),
             thread,
             outcome,
             detail: text.trim().to_owned(),
@@ -450,9 +453,7 @@ pub struct ToolRow {
     /// Stable element key.
     pub key: String,
     pub record: ToolCall,
-    /// Committed entry id when persisted, used for `ToolUpdate` and content-
-    /// plane hydration.
-    pub entry: Option<EntryId>,
+    pub provenance: EntryProvenance,
     /// Normalized category/tool name.
     pub name: String,
     /// Semantic action derived from the wire payload.
@@ -478,9 +479,6 @@ pub struct ToolRow {
     pub output_is_json: bool,
     /// True when the beginning of terminal output was dropped.
     pub terminal_truncated: bool,
-    /// Stored byte size when the wire tool entry was trimmed; cleared once
-    /// hydrated over the content plane.
-    pub full: Option<u64>,
 }
 
 impl ToolRow {

@@ -10,9 +10,9 @@ use viz_protocol::{
 };
 
 use super::{
-    CompactionRow, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow, RunSummaryRow,
-    SessionMessageRow, TaskResultRow, TimelineItem, ToolBadge, ToolRow, Transcript, User,
-    tool::project_tool,
+    CompactionRow, EntryProvenance, LeadingPrefix, LiveEntryMeta, MediaRow, OrphanUpdate, PlanRow,
+    RunSummaryRow, SessionMessageRow, TaskResultRow, TimelineItem, ToolBadge, ToolRow, Transcript,
+    User, tool::project_tool,
 };
 use crate::present;
 
@@ -415,7 +415,11 @@ impl Transcript {
                     }
                     return;
                 }
-                let parsed = TimelineItem::Tool(Box::new(project_tool(Some(turn), record, false)));
+                let parsed = TimelineItem::Tool(Box::new(project_tool(
+                    Some(turn),
+                    record,
+                    EntryProvenance::Live,
+                )));
                 if let Some(idx) = existing_idx {
                     self.acp_partial[idx] = parsed;
                     self.live_meta[idx].order = entry.order;
@@ -432,15 +436,17 @@ impl Transcript {
             Body::Compaction(compaction) => {
                 let item = TimelineItem::Compaction(CompactionRow::from_wire(
                     entry.key.clone(),
-                    None,
-                    None,
+                    EntryProvenance::Live,
                     compaction,
                 ));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
             Body::Media(media) => {
-                let item =
-                    TimelineItem::Media(MediaRow::from_wire(entry.key.clone(), None, None, media));
+                let item = TimelineItem::Media(MediaRow::from_wire(
+                    entry.key.clone(),
+                    EntryProvenance::Live,
+                    media,
+                ));
                 self.replace_or_push_live(existing_idx, entry, item);
             }
             Body::SessionMessage(message) => {
@@ -457,8 +463,7 @@ impl Transcript {
     ) {
         let item = TimelineItem::SessionMessage(SessionMessageRow::from_wire(
             entry.key.clone(),
-            None,
-            None,
+            EntryProvenance::Live,
             message,
         ));
         let existing = existing_idx.or_else(|| {
@@ -485,7 +490,11 @@ impl Transcript {
             self.retain_live(|_, item| !is_plan_with_id(item, target));
             return;
         }
-        let item = TimelineItem::Plan(PlanRow::from_wire(entry.key.clone(), None, None, plan));
+        let item = TimelineItem::Plan(PlanRow::from_wire(
+            entry.key.clone(),
+            EntryProvenance::Live,
+            plan,
+        ));
         self.replace_or_push_live(existing_idx, entry, item);
     }
 
@@ -969,8 +978,7 @@ impl Transcript {
             self.message_rows.insert(id, format!("e{id}-0-row"));
             let index = self.push_item(TimelineItem::User(User {
                 key: format!("e{id}-0"),
-                entry_id: Some(id),
-                full,
+                provenance: EntryProvenance::stored(id, full),
                 prompt: prompt.clone(),
                 steered,
             }));
@@ -1026,8 +1034,7 @@ impl Transcript {
             Body::Media(media) => {
                 self.push_item(TimelineItem::Media(MediaRow::from_wire(
                     format!("e{id}"),
-                    Some(id),
-                    full,
+                    EntryProvenance::stored(id, full),
                     media,
                 )));
                 false
@@ -1037,9 +1044,11 @@ impl Transcript {
     }
 
     fn push_committed_tool(&mut self, id: EntryId, full: Option<u64>, record: &ToolCall) {
-        let mut tool = project_tool(self.acp_turn.as_deref(), record, full.is_none());
-        tool.entry = Some(id);
-        tool.full = full;
+        let tool = project_tool(
+            self.acp_turn.as_deref(),
+            record,
+            EntryProvenance::stored(id, full),
+        );
         self.committed_turn_tools.insert(record.id.clone());
         self.message_rows.insert(id, tool.key.clone());
         let index = self.push_item(TimelineItem::Tool(Box::new(tool)));
@@ -1050,7 +1059,8 @@ impl Transcript {
         if matches!(plan.content, PlanContent::Removed) {
             return self.remove_committed_plan(plan.id.as_deref());
         }
-        let projected = PlanRow::from_wire(format!("e{id}"), Some(id), full, plan);
+        let projected =
+            PlanRow::from_wire(format!("e{id}"), EntryProvenance::stored(id, full), plan);
         let existing_index = self
             .plan
             .as_ref()
@@ -1070,8 +1080,7 @@ impl Transcript {
         if let Some(index) = existing_index
             && let Some(TimelineItem::Plan(existing)) = self.items.get_mut(index)
         {
-            existing.entry_id = Some(id);
-            existing.full = full;
+            existing.provenance = projected.provenance;
             existing.data.at = projected.at.or(existing.at);
             existing.data.content = projected.data.content;
             self.plan = Some((plan.id.clone(), index));
@@ -1133,14 +1142,17 @@ impl Transcript {
         full: Option<u64>,
         compaction: &Compaction,
     ) -> bool {
-        let projected = CompactionRow::from_wire(format!("e{id}"), Some(id), full, compaction);
+        let projected = CompactionRow::from_wire(
+            format!("e{id}"),
+            EntryProvenance::stored(id, full),
+            compaction,
+        );
         if let Some(offset) = self.items[self.acp_start..].iter().position(
             |item| matches!(item, TimelineItem::Compaction(prev) if prev.id == compaction.id),
         ) {
             let index = self.acp_start + offset;
             if let TimelineItem::Compaction(existing) = &mut self.items[index] {
-                existing.entry_id = Some(id);
-                existing.full = full;
+                existing.provenance = projected.provenance;
                 existing.data.status = projected.data.status;
                 existing.data.summary = projected.data.summary;
                 existing.data.error = projected.data.error;
@@ -1168,14 +1180,17 @@ impl Transcript {
         full: Option<u64>,
         message: &SessionMessageRecord,
     ) -> bool {
-        let projected = SessionMessageRow::from_wire(format!("e{id}"), Some(id), full, message);
+        let projected = SessionMessageRow::from_wire(
+            format!("e{id}"),
+            EntryProvenance::stored(id, full),
+            message,
+        );
         if let Some(offset) = self.items[self.acp_start..].iter().position(
             |item| matches!(item, TimelineItem::SessionMessage(prev) if prev.id == message.id),
         ) {
             let index = self.acp_start + offset;
             if let TimelineItem::SessionMessage(existing) = &mut self.items[index] {
-                existing.entry_id = Some(id);
-                existing.full = full;
+                existing.provenance = projected.provenance;
                 existing.data.sender_session_id = projected
                     .data
                     .sender_session_id
@@ -1333,15 +1348,13 @@ impl Transcript {
             return;
         };
         if let Some(TimelineItem::Tool(tool)) = self.items.get_mut(index) {
-            let mut updated = project_tool(None, record, full.is_none());
+            let mut updated = project_tool(None, record, EntryProvenance::stored(payload_id, full));
             if tool.status == ToolBadge::Abandoned
                 && matches!(updated.status, ToolBadge::Pending | ToolBadge::Running)
             {
                 updated.status = ToolBadge::Abandoned;
             }
             updated.key.clone_from(&tool.key);
-            updated.entry = Some(payload_id);
-            updated.full = full;
             **tool = updated;
             self.entry_indices.insert(payload_id, index);
             self.touch_item(index);
@@ -1418,7 +1431,7 @@ fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
                 return false;
             };
             user.prompt = prompt;
-            user.full = None;
+            user.provenance = EntryProvenance::stored(id, None);
             true
         }
         EntryData::ToolUpdate { record, .. } => hydrate_tool(item, id, &record),
@@ -1433,8 +1446,7 @@ fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
             let key = existing.key.clone();
             *existing = TaskResultRow {
                 key,
-                entry_id: Some(id),
-                full: None,
+                provenance: EntryProvenance::stored(id, None),
                 thread,
                 outcome,
                 detail: text.trim().to_owned(),
@@ -1456,7 +1468,7 @@ fn hydrate_transcript_item(item: &mut TimelineItem, id: EntryId, entry: &Transcr
                 return false;
             };
             let key = existing.key.clone();
-            *existing = PlanRow::from_wire(key, Some(id), None, plan);
+            *existing = PlanRow::from_wire(key, EntryProvenance::stored(id, None), plan);
             true
         }
         Body::Compaction(compaction) => {
@@ -1464,7 +1476,8 @@ fn hydrate_transcript_item(item: &mut TimelineItem, id: EntryId, entry: &Transcr
                 return false;
             };
             let key = existing.key.clone();
-            *existing = CompactionRow::from_wire(key, Some(id), None, compaction);
+            *existing =
+                CompactionRow::from_wire(key, EntryProvenance::stored(id, None), compaction);
             true
         }
         Body::SessionMessage(message) => {
@@ -1472,7 +1485,8 @@ fn hydrate_transcript_item(item: &mut TimelineItem, id: EntryId, entry: &Transcr
                 return false;
             };
             let key = existing.key.clone();
-            *existing = SessionMessageRow::from_wire(key, Some(id), None, message);
+            *existing =
+                SessionMessageRow::from_wire(key, EntryProvenance::stored(id, None), message);
             true
         }
         Body::Text(_) | Body::Thought(_) | Body::Media(_) => false,
@@ -1484,13 +1498,11 @@ fn hydrate_tool(item: &mut TimelineItem, id: EntryId, record: &ToolCall) -> bool
         return false;
     };
     let was_abandoned = tool.status == ToolBadge::Abandoned;
-    let mut parsed = project_tool(None, record, true);
+    let mut parsed = project_tool(None, record, EntryProvenance::stored(id, None));
     if was_abandoned && matches!(parsed.status, ToolBadge::Pending | ToolBadge::Running) {
         parsed.status = ToolBadge::Abandoned;
     }
     parsed.key.clone_from(&tool.key);
-    parsed.entry = Some(id);
-    parsed.full = None;
     **tool = parsed;
     true
 }
@@ -1902,7 +1914,7 @@ mod tests {
     struct ToolRevisions<'a> {
         authoritative: &'a mut [Entry],
         parts: &'a [CommittedPart],
-        texts: &'a [String],
+        previews: &'a [(String, Option<u64>)],
         revised: HashSet<usize>,
     }
 
@@ -1916,7 +1928,7 @@ mod tests {
                 {
                     continue;
                 }
-                let Some(text) = self.texts.get(part_index).cloned() else {
+                let Some((text, full)) = self.previews.get(part_index).cloned() else {
                     continue;
                 };
                 let Some(original) = self.authoritative.get(entry_index) else {
@@ -1924,6 +1936,7 @@ mod tests {
                 };
                 let mut entry = original.clone();
                 entry.rev = original.rev + 1;
+                entry.full = full;
                 if let EntryData::Transcript(TranscriptEntry {
                     body: Body::Tool(record),
                     ..
@@ -1957,7 +1970,7 @@ mod tests {
             parts in prop::collection::vec(committed_part_strategy(), 0..8),
             cut in 0usize..=8,
             append_sizes in prop::collection::vec(0usize..=3, 5),
-            revision_texts in prop::collection::vec("[a-z]{1,6}", 8),
+            revision_previews in prop::collection::vec(("[a-z]{1,6}", prop::option::of(7..5_000u64)), 8),
             live_snapshots in prop::collection::vec(
                 prop::collection::vec(live_extra_strategy(), 0..3),
                 5,
@@ -1985,7 +1998,7 @@ mod tests {
                 let mut revisions = ToolRevisions {
                     authoritative: &mut authoritative,
                     parts: &parts,
-                    texts: &revision_texts,
+                    previews: &revision_previews,
                     revised: HashSet::new(),
                 };
                 for (stage, size) in append_sizes.iter().enumerate() {
@@ -2006,6 +2019,11 @@ mod tests {
                 let total = revisions.authoritative.len();
                 revisions.apply(&mut incremental, total);
             }
+
+            let expected_fetches: Vec<_> = authoritative.iter()
+                .filter_map(|entry| Some((entry.id, entry.full?)))
+                .collect();
+            prop_assert_eq!(incremental.partial_entries().collect::<Vec<_>>(), expected_fetches);
 
             let mut fresh = Transcript::from_entries(&authoritative, None);
             if let Some(final_live) = live_turns.last() {
@@ -2250,7 +2268,7 @@ mod tests {
             panic!("expected tool");
         };
         assert_eq!(tool_row.output, "full output");
-        assert_eq!(tool_row.full, None);
+        assert_eq!(transcript.items[0].partial_entry(), None);
     }
 
     #[test]

@@ -11,6 +11,15 @@ use viz_protocol::{
     WorkItem,
 };
 
+/// Describes a trimmed entry's full size.
+#[must_use]
+pub fn shortened_entry(full_bytes: u64) -> String {
+    format!(
+        "… shortened by the server; the full entry is {}",
+        format_bytes(full_bytes)
+    )
+}
+
 /// Maximum characters kept for a single-line tool detail summary.
 pub const TOOL_DETAIL_CHARS: usize = 96;
 
