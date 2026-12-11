@@ -23,7 +23,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    io::{
+        AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
+        BufReader,
+    },
     process::{Child, Command},
     time,
 };
@@ -150,7 +153,8 @@ impl Daemon {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.path().join("config.toml");
         let mut contents = format!(
-            "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ndata_dir = {}\ncwd = {}\n{server_extra}",
+            "[client.server]\nsocket = {}\n[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ndata_dir = {}\ncwd = {}\n{server_extra}",
+            toml_string(socket.as_path())?,
             toml_string(socket.as_path())?,
             toml_string(&state)?,
             toml_string(&root.path().join("data"))?,
@@ -236,6 +240,51 @@ impl Daemon {
             .output()
             .await
             .context("running the viz CLI")
+    }
+
+    /// Runs `viz mcp` with `binding`, as a harness would, against this
+    /// daemon's config, and calls `agent_list` through it. Returns how it
+    /// exited, its reply, and what it reported.
+    async fn mcp(&self, binding: &str) -> Result<(std::process::ExitStatus, String, String)> {
+        let mut relay = Command::new(env!("CARGO_BIN_EXE_viz"))
+            .arg("--config")
+            .arg(&self.config)
+            .arg("mcp")
+            .current_dir(self.root.path())
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("XDG_RUNTIME_DIR", self.root.path())
+            .env("VIZ_BINDING", binding)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("running viz mcp")?;
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "agent_list", "arguments": {} },
+        });
+        let mut stdin = relay.stdin.take().context("viz mcp has no stdin")?;
+        match stdin.write_all(format!("{call}\n").as_bytes()).await {
+            // A refused relay may exit before it reads.
+            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        let stdout = relay.stdout.take().context("viz mcp has no stdout")?;
+        let mut reply = String::new();
+        BufReader::new(stdout).read_line(&mut reply).await?;
+        // Closing its input ends the session.
+        drop(stdin);
+        let output = relay
+            .wait_with_output()
+            .await
+            .context("waiting for viz mcp")?;
+        Ok((output.status, reply, String::from_utf8(output.stderr)?))
     }
 
     fn command(&self) -> Result<Command> {
@@ -1731,6 +1780,96 @@ async fn delegate_through_the_tools(daemon: &Daemon) -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("delegation test timed out")?
+}
+
+/// A thread's binding lapses with the server that minted it: after a
+/// restart `viz mcp` refuses it, and the thread's reopened session is
+/// declared a fresh binding whose tools answer.
+#[tokio::test]
+async fn a_binding_lapses_with_its_server() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let minted = complete(&client, thread, "binding").await?;
+        let minted = minted.strip_prefix("echo: ").unwrap_or(&minted).to_owned();
+        drop(client);
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+
+        let client = connect(&mut server, &endpoint).await?;
+        // The echo harness cannot load its old session, so the reopened one's
+        // first prompt carries the thread's history.
+        complete(&client, thread, "reopen").await?;
+        let fresh = complete(&client, thread, "binding").await?;
+        let fresh = fresh.strip_prefix("echo: ").unwrap_or(&fresh).to_owned();
+        ensure!(fresh != minted, "the restarted server reused the binding");
+        let (status, _, refusal) = daemon.mcp(&minted).await?;
+        ensure!(
+            !status.success() && refusal.contains("invalid thread binding"),
+            "viz mcp accepted a binding from before the restart: {status} {refusal}"
+        );
+        let (status, reply, report) = daemon.mcp(&fresh).await?;
+        let reply: serde_json::Value = serde_json::from_str(&reply).with_context(|| {
+            format!("viz mcp did not answer the fresh binding: {status} {report}")
+        })?;
+        ensure!(
+            reply["result"]["isError"] == false,
+            "the fresh binding's tools failed: {reply}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("binding rotation test timed out")?
+}
+
+/// A harness that cancels its wait on a subagent that keeps running gets the
+/// wait back at once, as cancelled over ACP and unanswered over stdio, as
+/// MCP has it. Its tools keep answering on the same connection, and its turn
+/// finishes normally.
+#[tokio::test]
+async fn a_cancelled_wait_ends_at_once_and_leaves_the_tools_answering() -> Result<()> {
+    for (transport, wait) in [("acp", "error -32800"), ("stdio", "unanswered")] {
+        let harness = format!("env.ECHO_ACP_MCP = \"{transport}\"\n");
+        cancel_a_wait(&Daemon::configured("local", "", &harness)?, wait)
+            .await
+            .with_context(|| format!("with the tools over {transport}"))?;
+    }
+    Ok(())
+}
+
+async fn cancel_a_wait(daemon: &Daemon, wait: &str) -> Result<()> {
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let release = daemon.root.path().join("release");
+        let child = spawn_task(&client, parent, &format!("hold {}", release.display())).await?;
+        wait_file(&release.with_extension("started")).await?;
+        // Uncancelled, the wait would outlast the ten seconds the turn gets.
+        let answer = complete(&client, parent, &format!("mcp-cancel-wait {child}")).await?;
+        let listed = answer
+            .strip_prefix(&format!("echo: wait={wait} list="))
+            .with_context(|| format!("the wait did not end as cancelled: {answer}"))?;
+        let listed: serde_json::Value = serde_json::from_str(listed)
+            .with_context(|| format!("the tools stopped answering: {answer}"))?;
+        ensure!(
+            listed["children"][0]["id"] == child.to_string()
+                && listed["children"][0]["status"] == "running",
+            "the listing after the cancelled wait is wrong: {listed}"
+        );
+        fs::write(&release, "")?;
+        let task = wait_task(&client, parent, child).await?;
+        ensure!(task["status"] == "completed", "{task}");
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("cancelled wait test timed out")?
 }
 
 /// A bot is the repository its files live in. Creating one commits starter
@@ -4597,13 +4736,6 @@ async fn daemon_restart_restores_selection() -> Result<()> {
 #[tokio::test]
 async fn a_client_starts_the_server() -> Result<()> {
     let daemon = Daemon::new()?;
-    let mut config = fs::read_to_string(&daemon.config)?;
-    write!(
-        config,
-        "[client.server]\nsocket = {}\n",
-        toml_string(daemon.socket.as_path())?
-    )?;
-    fs::write(&daemon.config, config)?;
     let output = Command::new(env!("CARGO_BIN_EXE_viz"))
         .arg("--config")
         .arg(&daemon.config)

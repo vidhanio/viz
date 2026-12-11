@@ -180,6 +180,10 @@ def dispatch(method, params):
             # notes does.
             with open(os.path.join(cwds[params["sessionId"]], "MEMORY.md"), "a") as file:
                 file.write(prompt.removeprefix("remember ") + "\n")
+        if prompt.startswith("mcp-cancel-wait "):
+            prompt = mcp_cancel_wait(params["sessionId"], prompt.removeprefix("mcp-cancel-wait "))
+        if prompt == "binding":
+            prompt = viz_binding(params["sessionId"])
         if prompt == "context":
             told = "viz tools" in system_prompt
             inherited = "VIZ_SOCKET" in os.environ
@@ -329,34 +333,93 @@ def own_thread():
     return found.group(1) if found else None
 
 
-def mcp_call(session_id, name, arguments):
-    """Calls viz tool `name` as a harness does: reaches the session's `viz` MCP
-    server, initializes it, and calls the tool. Returns the tool's text, led
-    by `error: ` when it failed."""
+def viz_server(session_id):
+    """The session's `viz` MCP server, or why the harness cannot reach it."""
     server = next(
         (server for server in mcp_servers.get(session_id, []) if server.get("name") == "viz"),
         None,
     )
     if server is None:
-        return "error: no viz tools"
+        return None, "error: no viz tools"
     if MCP_OVER_ACP != (server.get("type") == "acp"):
-        return f"error: viz tools over {server.get('type')}"
-    connect = mcp_over_acp if MCP_OVER_ACP else mcp_subprocess
-    with connect(server) as request:
-        request("initialize", {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "viz-echo", "version": "1"},
-        })
-        request("notifications/initialized", None)
-        if name == "tools":
-            listed = request("tools/list", {})["result"]["tools"]
-            return " ".join(sorted(tool["name"] for tool in listed))
-        reply = request("tools/call", {"name": name, "arguments": arguments})
+        return None, f"error: viz tools over {server.get('type')}"
+    return server, None
+
+
+def viz_binding(session_id):
+    """The binding the session's stdio `viz` MCP server was declared with."""
+    server, refused = viz_server(session_id)
+    if refused:
+        return refused
+    env = {variable["name"]: variable["value"] for variable in server.get("env", [])}
+    return env.get("VIZ_BINDING", "error: no binding")
+
+
+def tool_text(reply):
+    """A `tools/call` reply as the agent reads it, led by `error: ` when it
+    failed."""
     if "error" in reply:
         return f"error: {reply['error']['message']}"
     text = "".join(block["text"] for block in reply["result"]["content"])
     return f"error: {text}" if reply["result"].get("isError") else text
+
+
+def mcp_call(session_id, name, arguments):
+    """Calls viz tool `name` as a harness does: reaches the session's `viz` MCP
+    server, initializes it, and calls the tool. Returns the tool's text, led
+    by `error: ` when it failed."""
+    server, refused = viz_server(session_id)
+    if refused:
+        return refused
+    with mcp_connect(server) as tools:
+        if name == "tools":
+            listed = tools.request("tools/list", {})["result"]["tools"]
+            return " ".join(sorted(tool["name"] for tool in listed))
+        return tool_text(tools.request("tools/call", {"name": name, "arguments": arguments}))
+
+
+def mcp_cancel_wait(session_id, child):
+    """Waits through the session's viz tools on subagent `child`, which keeps
+    running, and cancels the wait; then lists subagents on the same
+    connection. Reports how the wait ended and the listing's text."""
+    server, refused = viz_server(session_id)
+    if refused:
+        return refused
+    with mcp_connect(server) as tools:
+        waiting = tools.send("tools/call", {
+            "name": "agent_wait",
+            "arguments": {"thread": child, "timeout_ms": 120000},
+        })
+        tools.cancel(waiting)
+        # Over ACP the cancelled request is answered; over stdio it is not,
+        # so the next reply on the connection must be the listing's.
+        if MCP_OVER_ACP:
+            ended = tools.reply(waiting)
+            wait = f"error {ended['error']['code']}" if "error" in ended else "answered"
+        else:
+            wait = "unanswered"
+        listed = tools.request("tools/call", {"name": "agent_list", "arguments": {}})
+    return f"wait={wait} list={tool_text(listed)}"
+
+
+class mcp_connect:
+    """An initialized MCP session with `server`, over ACP or as a stdio
+    subprocess as the harness reaches it."""
+
+    def __init__(self, server):
+        self.transport = mcp_over_acp(server) if MCP_OVER_ACP else mcp_subprocess(server)
+
+    def __enter__(self):
+        self.transport.request("initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "viz-echo", "version": "1"},
+        })
+        self.transport.notify("notifications/initialized", None)
+        return self.transport
+
+    def __exit__(self, *_):
+        self.transport.close()
 
 
 class mcp_subprocess:
@@ -374,25 +437,38 @@ class mcp_subprocess:
         )
         self.next_id = 0
 
-    def __enter__(self):
-        return self.request
-
-    def __exit__(self, *_):
+    def close(self):
         self.process.stdin.close()
         self.process.wait()
 
-    def request(self, method, params):
-        """Sends `method`, and returns its reply unless it is a notification."""
-        message = {"jsonrpc": "2.0", "method": method}
+    def write(self, message):
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        self.process.stdin.flush()
+
+    def notify(self, method, params):
+        message = {"method": method}
         if params is not None:
             message["params"] = params
-        notification = method.startswith("notifications/")
-        if not notification:
-            self.next_id += 1
-            message["id"] = self.next_id
-        self.process.stdin.write(json.dumps(message) + "\n")
-        self.process.stdin.flush()
-        return None if notification else json.loads(self.process.stdout.readline())
+        self.write(message)
+
+    def send(self, method, params):
+        """Sends request `method` and returns its id."""
+        self.next_id += 1
+        self.write({"id": self.next_id, "method": method, "params": params})
+        return self.next_id
+
+    def reply(self, id):
+        """The next message from the server, which must answer `id`."""
+        reply = json.loads(self.process.stdout.readline())
+        if reply.get("id") != id:
+            raise ValueError(f"expected the reply to {id}, got {reply}")
+        return reply
+
+    def request(self, method, params):
+        return self.reply(self.send(method, params))
+
+    def cancel(self, id):
+        self.notify("notifications/cancelled", {"requestId": id})
 
 
 class mcp_over_acp:
@@ -404,19 +480,23 @@ class mcp_over_acp:
     def __init__(self, server):
         self.server = server["serverId"]
 
-    def __enter__(self):
-        return self.request
-
-    def __exit__(self, *_):
+    def close(self):
         pass
 
-    def request(self, method, params):
+    def send(self, method, params):
+        """Sends `method` and returns the id of its `mcp/message`."""
         mcp_over_acp.next_id += 1
         id = f"mcp-{mcp_over_acp.next_id}"
         body = {"serverId": self.server, "requestId": id, "method": method}
         if params is not None:
             body["params"] = params
         send({"id": id, "method": "mcp/message", "params": body})
+        return id
+
+    def notify(self, method, params):
+        self.reply(self.send(method, params))
+
+    def reply(self, id):
         while True:
             reply = json.loads(next(sys.stdin))
             if reply.get("id") == id:
@@ -424,6 +504,12 @@ class mcp_over_acp:
         if "error" in reply:
             return {"error": reply["error"]}
         return reply["result"]
+
+    def request(self, method, params):
+        return self.reply(self.send(method, params))
+
+    def cancel(self, id):
+        send({"method": "$/cancel_request", "params": {"requestId": id}})
 
 
 def delegate(session_id):
