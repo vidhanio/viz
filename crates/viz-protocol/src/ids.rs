@@ -210,6 +210,14 @@ pub struct BlobDigest(String);
 #[serde(try_from = "String")]
 pub struct IdempotencyKey(String);
 
+/// A bot's name in viz: 1–32 lowercase ASCII letters, digits, `-` and `_`,
+/// starting with a letter or digit. It names the bot's directory too.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(try_from = "String")]
+pub struct BotHandle(String);
+
 /// A string failed the invariants of its wire identifier type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidKey {
@@ -219,6 +227,10 @@ pub enum InvalidKey {
     IdempotencyKey,
     #[error("host id must contain 1 to 256 non-control characters")]
     HostId,
+    #[error(
+        "a bot handle is 1 to 32 lowercase letters, digits, `-` and `_`, starting with a letter or digit"
+    )]
+    BotHandle,
 }
 
 fn valid_bounded_key(value: &str) -> bool {
@@ -263,6 +275,18 @@ impl IdempotencyKey {
 impl HostId {
     fn is_valid(value: &str) -> bool {
         valid_bounded_key(value)
+    }
+}
+
+impl BotHandle {
+    fn is_valid(value: &str) -> bool {
+        let lowercase = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        value.len() <= 32
+            && value.as_bytes().first().is_some_and(lowercase)
+            && value
+                .as_bytes()
+                .iter()
+                .all(|byte| lowercase(byte) || matches!(byte, b'-' | b'_'))
     }
 }
 
@@ -319,3 +343,4 @@ macro_rules! string_key {
 string_key!(BlobDigest);
 string_key!(IdempotencyKey);
 string_key!(HostId);
+string_key!(BotHandle);

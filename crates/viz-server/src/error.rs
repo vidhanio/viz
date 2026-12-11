@@ -17,6 +17,10 @@ pub(crate) enum Error {
     NoChild(ThreadId),
     #[error("no project {0}")]
     NoProject(String),
+    #[error("no bot {0}")]
+    NoBot(viz_protocol::BotHandle),
+    #[error("bot {0} already exists")]
+    BotExists(viz_protocol::BotHandle),
     #[error("{0}")]
     NotFound(String),
     #[error(transparent)]
@@ -167,9 +171,11 @@ impl Error {
             | Self::NoRun { .. }
             | Self::NoChild(_)
             | Self::NoProject(_)
+            | Self::NoBot(_)
             | Self::NotFound(_)
             | Self::MissingBlob(_) => Kind::NotFound,
             Self::Busy(_)
+            | Self::BotExists(_)
             | Self::Thread(_)
             | Self::Answer(_)
             | Self::Triage(_)

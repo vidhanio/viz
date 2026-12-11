@@ -691,6 +691,8 @@ fn setup_failure(error: &Error) -> SetupFailure {
         | Error::NoRun { .. }
         | Error::NoChild(_)
         | Error::NoProject(_)
+        | Error::NoBot(_)
+        | Error::BotExists(_)
         | Error::NotFound(_)
         | Error::Busy(_)
         | Error::Thread(_)

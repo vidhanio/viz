@@ -10,6 +10,7 @@
 )]
 
 mod blobs;
+pub(crate) mod bots;
 pub(crate) mod broadcast;
 mod capture;
 mod columns;
@@ -110,6 +111,7 @@ pub(crate) struct Workspace {
     pub(crate) reservations: reservations::Reservations,
     checks: tokio::sync::mpsc::UnboundedSender<String>,
     pub(crate) tools: tools::ThreadTools,
+    pub(crate) bots: bots::Bots,
     pub(crate) closing: CancellationToken,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
@@ -244,6 +246,7 @@ impl Workspace {
         })
         .await
         .map_err(OpenError::Recover)?;
+        let (bots, bots_owner) = bots::Bots::new(&config.data_dir, closing.clone());
         let (supervisor, inbox) = tokio::sync::mpsc::unbounded_channel();
         let (checks, check_inbox) = tokio::sync::mpsc::unbounded_channel();
         let workspace = Arc::new(Self {
@@ -264,6 +267,7 @@ impl Workspace {
             reservations,
             checks,
             tools: tools::ThreadTools::new(&config.environment, &config.socket, tool_calls),
+            bots,
             closing,
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
@@ -277,6 +281,7 @@ impl Workspace {
             let requested = supervisor::Requested { id, reply: None };
             workspace.post(thread, supervisor::ThreadMsg::Configure(requested));
         }
+        workspace.jobs.spawn(bots_owner);
         let changes = workspace.subscribe();
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);
         let catalog = Arc::clone(&workspace).catalog(catalog_owner, check_inbox);

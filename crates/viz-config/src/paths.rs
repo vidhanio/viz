@@ -29,6 +29,8 @@ pub struct Paths {
     /// `$STATE_DIRECTORY` (systemd `StateDirectory=`), default
     /// `$XDG_STATE_HOME/viz`: databases and logs.
     pub state_dir: PathBuf,
+    /// `$XDG_DATA_HOME/viz`: files the user owns and edits, such as bots.
+    pub data_dir: PathBuf,
 }
 
 impl Paths {
@@ -42,9 +44,11 @@ impl Paths {
     pub fn from_env() -> Result<Self> {
         let config_dir = config_dir()?;
         let state_dir = state_dir()?;
+        let data_dir = xdg("XDG_DATA_HOME", ".local/share")?.join("viz");
         Ok(Self {
             config_dir,
             state_dir,
+            data_dir,
         })
     }
 }

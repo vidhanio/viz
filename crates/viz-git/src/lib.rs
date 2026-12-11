@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 mod branches;
 mod changes;
 mod files;
+mod history;
 mod repository;
 mod watch;
 
@@ -28,6 +29,7 @@ pub use changes::{
     HunkHeader, LineStats,
 };
 pub use files::{FileMatch, PathKind, find_files};
+pub use history::{Commit, Signature};
 pub use repository::{Identity, Repository, fast_head_branch, head_path};
 pub use watch::StatusWatch;
 

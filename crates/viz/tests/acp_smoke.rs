@@ -150,9 +150,10 @@ impl Daemon {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.path().join("config.toml");
         let mut contents = format!(
-            "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n{server_extra}",
+            "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ndata_dir = {}\ncwd = {}\n{server_extra}",
             toml_string(socket.as_path())?,
             toml_string(&state)?,
+            toml_string(&root.path().join("data"))?,
             toml_string(root.path())?,
         );
         write!(
@@ -1730,6 +1731,69 @@ async fn delegate_through_the_tools(daemon: &Daemon) -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("delegation test timed out")?
+}
+
+/// A bot is the repository its files live in. Creating one commits starter
+/// files; the user's edits become commits too; reverting one restores the
+/// files with a new commit; and a `bot.toml` that cannot be read is
+/// reported, not hidden.
+#[tokio::test]
+async fn a_bots_history_is_its_undo() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let (_, created) = daemon
+            .cli_json(&["bot", "new", "--json", "reviewer", "--name", "Reviewer"])
+            .await?;
+        ensure!(
+            created["definition"]["valid"]["name"] == "Reviewer",
+            "the new bot has no name: {created}"
+        );
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let starter = fs::read_to_string(repo.join("SOUL.md"))?;
+        let again = daemon.cli_status(&["bot", "new", "reviewer"]).await?;
+        ensure!(!again.status.success(), "a second bot took the same handle");
+
+        fs::write(repo.join("SOUL.md"), "You are terse.\n")?;
+        let (_, history) = daemon
+            .cli_json(&["bot", "history", "--json", "reviewer"])
+            .await?;
+        let summaries: Vec<_> = history
+            .as_array()
+            .context("history is not a list")?
+            .iter()
+            .map(|commit| commit["summary"].as_str().unwrap_or_default())
+            .collect();
+        ensure!(
+            summaries == ["Save edits", "Create Reviewer"],
+            "the edit is not in the history: {history}"
+        );
+        let edit = history[0]["revision"].as_str().context("no revision")?;
+        daemon.cli(&["bot", "revert", "reviewer", edit]).await?;
+        ensure!(
+            fs::read_to_string(repo.join("SOUL.md"))? == starter,
+            "reverting the edit did not restore the file"
+        );
+        let (_, history) = daemon
+            .cli_json(&["bot", "history", "--json", "reviewer"])
+            .await?;
+        ensure!(
+            history.as_array().map(Vec::len) == Some(3),
+            "the revert is not a commit of its own: {history}"
+        );
+
+        fs::write(repo.join("bot.toml"), "name = 3\n")?;
+        let (_, listed) = daemon.cli_json(&["bot", "list", "--json"]).await?;
+        ensure!(
+            listed[0]["definition"]["invalid"]["error"].is_string(),
+            "an unreadable bot.toml was not reported: {listed}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("bot history test timed out")?
 }
 
 /// An SSH authentication failure is permanent and carries OpenSSH's stderr,

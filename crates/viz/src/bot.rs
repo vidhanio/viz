@@ -1,0 +1,150 @@
+//! `viz bot`: bots' repositories, their history, and editing their files.
+
+use std::{future::ready, io, path::Path};
+
+use clap::Subcommand;
+use viz_client::{
+    editor::Editor,
+    protocol::{
+        Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotList, CreateBot, ListBots,
+        ReadBotHistory, RevertBot, ShowBot,
+    },
+};
+
+use crate::{
+    context::{Context, Exit},
+    error::{Error, Result},
+    operation::{BotOperation, Leaf},
+};
+
+/// `viz bot`.
+#[derive(Debug, Subcommand)]
+pub enum BotCommand {
+    /// Open a bot's files in `$VISUAL` or `$EDITOR`. The bot's next commit
+    /// records the edits.
+    Edit {
+        handle: BotHandle,
+        /// A file within the bot, such as `SOUL.md`; the bot's directory
+        /// when omitted.
+        file: Option<String>,
+    },
+    #[command(flatten)]
+    Operation(BotOperation),
+}
+
+impl BotCommand {
+    pub async fn run(self, context: &Context) -> Result<Exit> {
+        match self {
+            Self::Edit { handle, file } => Self::edit(context, handle, file).await,
+            Self::Operation(operation) => operation.run(context).await,
+        }
+    }
+
+    async fn edit(context: &Context, handle: BotHandle, file: Option<String>) -> Result<Exit> {
+        if !context.same_host {
+            return Err(Error::RemoteBot(handle));
+        }
+        let bot = context.client.request(&ShowBot { handle }).await?;
+        let path = Path::new(&bot.path).join(file.unwrap_or_default());
+        let editor = Editor::from_env()?;
+        let status = editor
+            .open(&path)
+            .status()
+            .await
+            .map_err(|source| Error::Editor {
+                program: editor.program().to_owned(),
+                source,
+            })?;
+        Ok(if status.success() {
+            Exit::Success
+        } else {
+            Exit::Failure
+        })
+    }
+}
+
+fn write_bot(out: &mut dyn io::Write, bot: &Bot) -> io::Result<()> {
+    match &bot.definition {
+        BotDefinition::Valid(settings) => {
+            writeln!(out, "{:<20} {:<24} {}", bot.handle, settings.name, bot.path)
+        }
+        BotDefinition::Invalid { error } => writeln!(
+            out,
+            "{:<20} {:<24} {}\n  invalid bot.toml: {error}",
+            bot.handle, "?", bot.path
+        ),
+    }
+}
+
+fn write_commit(out: &mut dyn io::Write, commit: &BotCommit) -> io::Result<()> {
+    let short = commit.revision.get(..12).unwrap_or(&commit.revision);
+    writeln!(out, "{short}  {}", commit.summary)
+}
+
+impl Leaf for ListBots {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(*args))
+    }
+
+    fn present(_: Self, _: Self, response: BotList, context: &Context) -> Result<Exit> {
+        let bots = response.bots;
+        context.print(&bots, |out| {
+            bots.iter().try_for_each(|bot| write_bot(out, bot))
+        })
+    }
+}
+
+impl Leaf for ShowBot {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: Bot, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| write_bot(out, &response))
+    }
+}
+
+impl Leaf for CreateBot {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: Bot, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| write_bot(out, &response))
+    }
+}
+
+impl Leaf for ReadBotHistory {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: BotHistory, context: &Context) -> Result<Exit> {
+        let commits = response.commits;
+        context.print(&commits, |out| {
+            commits
+                .iter()
+                .try_for_each(|commit| write_commit(out, commit))
+        })
+    }
+}
+
+impl Leaf for RevertBot {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: BotCommit, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| write_commit(out, &response))
+    }
+}

@@ -16,6 +16,7 @@ pub mod commands;
 pub mod completion;
 pub mod content;
 pub mod draft;
+pub mod editor;
 pub mod filter;
 pub mod git;
 pub mod links;

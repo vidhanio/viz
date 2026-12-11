@@ -2,7 +2,7 @@
 
 #![expect(
     clippy::multiple_inherent_impl,
-    reason = "`Repository` and `Identity` impls split across `branches`, `changes`, and `watch`"
+    reason = "`Repository` and `Identity` impls split across `branches`, `changes`, `history`, and `watch`"
 )]
 
 use std::path::{Path, PathBuf};

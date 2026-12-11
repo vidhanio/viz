@@ -60,8 +60,8 @@ pub enum TuiError {
 enum EditorError {
     #[error("writing the prompt to a temporary file")]
     Temp(#[source] std::io::Error),
-    #[error("can't parse the editor command {0:?}")]
-    Command(String),
+    #[error(transparent)]
+    Command(#[from] viz_client::editor::InvalidEditor),
     #[error("driving the terminal")]
     Terminal(#[source] std::io::Error),
     #[error("running {program}")]
@@ -360,25 +360,15 @@ impl Session<'_> {
             .tempfile()
             .map_err(EditorError::Temp)?;
         std::io::Write::write_all(&mut file, text.as_bytes()).map_err(EditorError::Temp)?;
-        let editor = ["VISUAL", "EDITOR"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(|value| value.to_string_lossy().into_owned())
-            .find(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "vi".to_owned());
-        let mut words = shlex::split(&editor)
-            .filter(|words| !words.is_empty())
-            .ok_or_else(|| EditorError::Command(editor.clone()))?;
-        let program = words.remove(0);
+        let editor = viz_client::editor::Editor::from_env()?;
         self.terminal.suspend().map_err(EditorError::Terminal)?;
-        let status = tokio::process::Command::new(&program)
-            .args(words)
-            .arg(file.path())
-            .status()
-            .await;
+        let status = editor.open(file.path()).status().await;
         self.terminal.resume().map_err(EditorError::Terminal)?;
         if !status
-            .map_err(|source| EditorError::Run { program, source })?
+            .map_err(|source| EditorError::Run {
+                program: editor.program().to_owned(),
+                source,
+            })?
             .success()
         {
             return Ok(None);

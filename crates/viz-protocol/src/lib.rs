@@ -8,6 +8,7 @@
 //! the wire and its result type.
 
 mod binding;
+mod bots;
 mod catalog;
 mod connections;
 mod drafts;
@@ -31,6 +32,10 @@ mod transcript;
 mod uri;
 
 pub use binding::{InvalidBinding, ThreadBinding};
+pub use bots::{
+    Bot, BotCommit, BotDefinition, BotHistory, BotList, BotSettings, CreateBot, ListBots,
+    ReadBotHistory, RevertBot, ShowBot,
+};
 pub use catalog::{
     AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
 };
@@ -63,8 +68,8 @@ pub use history::{
     TaskOutcome, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
-    BlobDigest, DraftId, EntryId, HarnessRequestId, HostId, IdParseError, IdempotencyKey,
-    InvalidKey, ProjectId, RunId, ThreadId,
+    BlobDigest, BotHandle, DraftId, EntryId, HarnessRequestId, HostId, IdParseError,
+    IdempotencyKey, InvalidKey, ProjectId, RunId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,
@@ -105,7 +110,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 42;
+pub const PROTOCOL_VERSION: u32 = 43;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -228,6 +233,13 @@ macro_rules! operations {
             cli "harness" HarnessOperation {
                 List: service $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER_THREAD, plain;
                 Options: service $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER, plain;
+            }
+            cli "bot" BotOperation {
+                List: service $crate::ListBots => "bots.list", BotList, OP, plain;
+                Show: service $crate::ShowBot => "bot.show", Bot, OP, plain;
+                New: service $crate::CreateBot => "bot.create", Bot, OP, plain;
+                History: service $crate::ReadBotHistory => "bot.history", BotHistory, OP, plain;
+                Revert: service $crate::RevertBot => "bot.revert", BotCommit, OP, plain;
             }
             cli "thread draft" DraftOperation {
                 Read: service $crate::ReadDraft => "draft.read", Option<DraftBody>, OP, plain;

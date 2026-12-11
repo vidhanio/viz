@@ -3,7 +3,7 @@
 use std::{io, path::PathBuf};
 
 use viz_client::protocol::{
-    FormParseError, HarnessRequestId, IdempotencyKey, ThreadId, rpc::ErrorCode,
+    BotHandle, FormParseError, HarnessRequestId, IdempotencyKey, ThreadId, rpc::ErrorCode,
 };
 
 use crate::context::Exit;
@@ -98,6 +98,16 @@ pub enum Error {
     NotBoolean { option: String, value: String },
     #[error(transparent)]
     Answer(#[from] AnswerError),
+    #[error("bot {0} lives on the server's machine; edit it there")]
+    RemoteBot(BotHandle),
+    #[error(transparent)]
+    InvalidEditor(#[from] viz_client::editor::InvalidEditor),
+    #[error("running {program}")]
+    Editor {
+        program: String,
+        #[source]
+        source: io::Error,
+    },
 }
 
 impl Error {
@@ -150,7 +160,10 @@ impl Error {
             | Self::ManyQuestions { .. }
             | Self::NoOption { .. }
             | Self::NotBoolean { .. }
-            | Self::Answer(_) => Exit::Failure,
+            | Self::Answer(_)
+            | Self::RemoteBot(_)
+            | Self::InvalidEditor(_)
+            | Self::Editor { .. } => Exit::Failure,
             #[cfg(feature = "tui")]
             Self::Tui(_) | Self::NotATerminal => Exit::Failure,
             #[cfg(not(feature = "tui"))]

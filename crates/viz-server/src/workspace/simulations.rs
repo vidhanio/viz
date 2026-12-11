@@ -87,6 +87,7 @@ impl Sim {
             environment: "test".to_owned(),
             cwd,
             state_dir: state,
+            data_dir: dir.path().join("data"),
             socket: viz_config::SocketPath::new(dir.path().join("viz.sock"))
                 .expect("a socket path"),
             default_harness,

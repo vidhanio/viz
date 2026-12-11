@@ -5,20 +5,21 @@
 use std::{future::ready, path::Path, time::Duration};
 
 use viz_protocol::{
-    AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, BranchList, BrowseFolders,
-    CancelChild, CancelDelivery, CancelWork, ChildQuestion, ChildThread, ChildThreads, ChildWaited,
-    ConfigureThread, CreateProject, DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody,
-    DraftWritten, Empty, EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent,
-    FileList, FileRoot, FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList, HarnessOptions,
-    HarnessOptionsResult, LaunchThread, Launched, ListBranches, ListChildren, ListEntries,
-    ListEnvironments, ListHarnesses, ListProjects, ListRequests, ListThreads, ListWorktrees,
-    MoveThread, Moved, ProjectList, ProjectResult, PutBlob, ReadBlob, ReadChild, ReadChildQuestion,
-    ReadDraft, ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody,
+    AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, Bot, BotCommit, BotHistory,
+    BotList, BranchList, BrowseFolders, CancelChild, CancelDelivery, CancelWork, ChildQuestion,
+    ChildThread, ChildThreads, ChildWaited, ConfigureThread, CreateBot, CreateProject, DeleteDraft,
+    DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Empty, EntryContent, EntryPage,
+    EnvironmentList, FileBytes, FileContent, FileList, FileRoot, FolderEntries, ForkThread,
+    GitDiff, GitStatus, HarnessList, HarnessOptions, HarnessOptionsResult, LaunchThread, Launched,
+    ListBots, ListBranches, ListChildren, ListEntries, ListEnvironments, ListHarnesses,
+    ListProjects, ListRequests, ListThreads, ListWorktrees, MoveThread, Moved, ProjectList,
+    ProjectResult, PutBlob, ReadBlob, ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft,
+    ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody,
     ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RequestBody, RequestPage,
-    RetrySetup, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads, SendChild,
-    SendInput, Sent, SpawnChild, StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult,
-    ThreadUpdated, TriageThread, Triaged, UpdateThread, WaitChild, WaitResult, WaitThread,
-    WireBytes, WorktreeList, limits,
+    RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads,
+    SendChild, SendInput, Sent, ShowBot, SpawnChild, StopThread, Stopped, ThreadDeleted,
+    ThreadList, ThreadStateResult, ThreadUpdated, TriageThread, Triaged, UpdateThread, WaitChild,
+    WaitResult, WaitThread, WireBytes, WorktreeList, limits,
 };
 
 use super::{CallCtx, Handle, bounded, page_limit, whole};
@@ -541,5 +542,47 @@ impl Handle<RemoveWorktree> for Server {
 impl Handle<MoveThread> for Server {
     async fn handle(&self, _: &CallCtx, input: MoveThread) -> Result<Moved, Error> {
         self.workspace.move_thread(input).await
+    }
+}
+
+impl Handle<ListBots> for Server {
+    async fn handle(&self, _: &CallCtx, _: ListBots) -> Result<BotList, Error> {
+        Ok(BotList {
+            bots: self.workspace.bots.list().await?,
+        })
+    }
+}
+
+impl Handle<ShowBot> for Server {
+    async fn handle(&self, _: &CallCtx, input: ShowBot) -> Result<Bot, Error> {
+        self.workspace.bots.show(input.handle).await
+    }
+}
+
+impl Handle<CreateBot> for Server {
+    async fn handle(&self, _: &CallCtx, input: CreateBot) -> Result<Bot, Error> {
+        let name = input.name.unwrap_or_else(|| input.handle.to_string());
+        self.workspace.bots.create(input.handle, name).await
+    }
+}
+
+impl Handle<ReadBotHistory> for Server {
+    async fn handle(&self, _: &CallCtx, input: ReadBotHistory) -> Result<BotHistory, Error> {
+        Ok(BotHistory {
+            commits: self
+                .workspace
+                .bots
+                .history(input.handle, usize::from(input.limit))
+                .await?,
+        })
+    }
+}
+
+impl Handle<RevertBot> for Server {
+    async fn handle(&self, _: &CallCtx, input: RevertBot) -> Result<BotCommit, Error> {
+        self.workspace
+            .bots
+            .revert(input.handle, input.revision)
+            .await
     }
 }

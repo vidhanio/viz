@@ -2,6 +2,7 @@
 //! commands, behind one binary.
 
 mod autostart;
+mod bot;
 mod catalog;
 mod complete;
 mod context;
@@ -103,6 +104,13 @@ enum Command {
         #[command(flatten)]
         options: ClientOptions,
     },
+    /// Manage bots: their repositories, history, and files.
+    Bot {
+        #[command(subcommand)]
+        command: bot::BotCommand,
+        #[command(flatten)]
+        options: ClientOptions,
+    },
     /// List harnesses and their options.
     Harness {
         #[command(subcommand)]
@@ -196,6 +204,9 @@ impl Setup {
                 self.connect(&options, async |context| command.run(context).await)
             }
             Command::Project { command, options } => {
+                self.connect(&options, async |context| command.run(context).await)
+            }
+            Command::Bot { command, options } => {
                 self.connect(&options, async |context| command.run(context).await)
             }
             Command::Harness { command, options } => {

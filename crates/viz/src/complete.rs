@@ -15,7 +15,7 @@ use clap_complete::{
 use serde::{Deserialize, Serialize};
 use viz_client::{
     Client,
-    protocol::{ListEnvironments, ListHarnesses, ListProjects, ListThreads},
+    protocol::{ListBots, ListEnvironments, ListHarnesses, ListProjects, ListThreads},
 };
 
 use crate::{Cli, Setup};
@@ -56,6 +56,7 @@ fn source(id: &str) -> Option<Source> {
     match id {
         "thread" => Some(threads),
         "project" => Some(projects),
+        "handle" => Some(bots),
         "harness" => Some(harnesses),
         "model" => Some(models),
         "environment" | "env" => Some(environments),
@@ -118,6 +119,16 @@ fn environments() -> Vec<CompletionCandidate> {
         Ok(environments
             .into_iter()
             .map(|environment| CompletionCandidate::new(environment.id))
+            .collect())
+    })
+}
+
+fn bots() -> Vec<CompletionCandidate> {
+    query(async |client| {
+        let bots = client.request(&ListBots {}).await?.bots;
+        Ok(bots
+            .into_iter()
+            .map(|bot| candidate(bot.handle.to_string(), &bot.path))
             .collect())
     })
 }
