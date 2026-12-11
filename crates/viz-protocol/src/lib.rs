@@ -33,8 +33,8 @@ mod uri;
 
 pub use binding::{InvalidBinding, ThreadBinding};
 pub use bots::{
-    Bot, BotCommit, BotDefinition, BotHistory, BotList, BotSettings, CreateBot, ListBots,
-    ReadBotHistory, RevertBot, ShowBot,
+    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSettings, CreateBot, ListBots,
+    OpenBotHome, ReadBotHistory, RevertBot, ShowBot,
 };
 pub use catalog::{
     AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
@@ -240,6 +240,7 @@ macro_rules! operations {
                 New: service $crate::CreateBot => "bot.create", Bot, OP, plain;
                 History: service $crate::ReadBotHistory => "bot.history", BotHistory, OP, plain;
                 Revert: service $crate::RevertBot => "bot.revert", BotCommit, OP, plain;
+                Home: service $crate::OpenBotHome => "bot.home", BotHome, OP, plain;
             }
             cli "thread draft" DraftOperation {
                 Read: service $crate::ReadDraft => "draft.read", Option<DraftBody>, OP, plain;

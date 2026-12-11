@@ -45,7 +45,7 @@ use crate::{
     workspace::StoredId,
 };
 
-fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selection> {
+pub(super) fn selection(model: Option<String>, thinking: Option<String>) -> Option<Selection> {
     (model.is_some() || thinking.is_some()).then_some(Selection { model, thinking })
 }
 
@@ -749,6 +749,7 @@ impl LaunchRequest {
                 title: args.title.as_deref(),
                 additional_directories: &args.additional_directories,
                 session,
+                bot: None,
             },
         )
         .await?;
@@ -1350,6 +1351,8 @@ pub(in crate::workspace) struct NewThread<'a> {
     pub(in crate::workspace) title: Option<&'a str>,
     pub(in crate::workspace) additional_directories: &'a [String],
     pub(in crate::workspace) session: SavedSession,
+    /// The bot whose home the thread is.
+    pub(in crate::workspace) bot: Option<&'a viz_protocol::BotHandle>,
 }
 
 pub(in crate::workspace) async fn create_thread_record(
@@ -1366,11 +1369,12 @@ pub(in crate::workspace) async fn create_thread_record(
     let worktree_value = new.checkout.worktree.as_deref();
     let parent_key = new.parent.map(StoredId::stored);
     let parent_environment_value = new.parent_environment;
+    let bot_value = new.bot.map(viz_protocol::BotHandle::as_str);
     let now_value = now();
     sqlx::query!(
         "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree, parent,
-            parent_environment, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            parent_environment, updated_at, bot)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         id_key,
         title_value,
         has_title,
@@ -1381,6 +1385,7 @@ pub(in crate::workspace) async fn create_thread_record(
         parent_key,
         parent_environment_value,
         now_value,
+        bot_value,
     )
     .execute(&mut *db)
     .await?;

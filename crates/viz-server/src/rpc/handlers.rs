@@ -6,20 +6,20 @@ use std::{future::ready, path::Path, time::Duration};
 
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, Bot, BotCommit, BotHistory,
-    BotList, BranchList, BrowseFolders, CancelChild, CancelDelivery, CancelWork, ChildQuestion,
-    ChildThread, ChildThreads, ChildWaited, ConfigureThread, CreateBot, CreateProject, DeleteDraft,
-    DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Empty, EntryContent, EntryPage,
-    EnvironmentList, FileBytes, FileContent, FileList, FileRoot, FolderEntries, ForkThread,
-    GitDiff, GitStatus, HarnessList, HarnessOptions, HarnessOptionsResult, LaunchThread, Launched,
-    ListBots, ListBranches, ListChildren, ListEntries, ListEnvironments, ListHarnesses,
-    ListProjects, ListRequests, ListThreads, ListWorktrees, MoveThread, Moved, ProjectList,
-    ProjectResult, PutBlob, ReadBlob, ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft,
-    ReadEntry, ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody,
-    ReadThreadState, RemoveProject, RemoveWorktree, RenameProject, RequestBody, RequestPage,
-    RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads,
-    SendChild, SendInput, Sent, ShowBot, SpawnChild, StopThread, Stopped, ThreadDeleted,
-    ThreadList, ThreadStateResult, ThreadUpdated, TriageThread, Triaged, UpdateThread, WaitChild,
-    WaitResult, WaitThread, WireBytes, WorktreeList, limits,
+    BotHome, BotList, BranchList, BrowseFolders, CancelChild, CancelDelivery, CancelWork,
+    ChildQuestion, ChildThread, ChildThreads, ChildWaited, ConfigureThread, CreateBot,
+    CreateProject, DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Empty,
+    EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent, FileList, FileRoot,
+    FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList, HarnessOptions,
+    HarnessOptionsResult, LaunchThread, Launched, ListBots, ListBranches, ListChildren,
+    ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListRequests, ListThreads,
+    ListWorktrees, MoveThread, Moved, OpenBotHome, ProjectList, ProjectResult, PutBlob, ReadBlob,
+    ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry, ReadFile, ReadFileBytes,
+    ReadGitDiff, ReadGitStatus, ReadRequestBody, ReadThreadState, RemoveProject, RemoveWorktree,
+    RenameProject, RequestBody, RequestPage, RetrySetup, RevertBot, Revisioned, SaveDraft,
+    SearchFiles, SearchHits, SearchThreads, SendChild, SendInput, Sent, ShowBot, SpawnChild,
+    StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated, TriageThread,
+    Triaged, UpdateThread, WaitChild, WaitResult, WaitThread, WireBytes, WorktreeList, limits,
 };
 
 use super::{CallCtx, Handle, bounded, page_limit, whole};
@@ -584,5 +584,13 @@ impl Handle<RevertBot> for Server {
             .bots
             .revert(input.handle, input.revision)
             .await
+    }
+}
+
+impl Handle<OpenBotHome> for Server {
+    async fn handle(&self, _: &CallCtx, input: OpenBotHome) -> Result<BotHome, Error> {
+        Ok(BotHome {
+            thread: self.workspace.bot_home(input.handle).await?,
+        })
     }
 }

@@ -1796,6 +1796,49 @@ async fn a_bots_history_is_its_undo() -> Result<()> {
     result.context("bot history test timed out")?
 }
 
+/// A bot's home thread is made the first time it is asked for, once, in the
+/// bot's repository. What a run changes in the bot's files is committed
+/// under the run's ID by the time the run is seen to end.
+#[tokio::test]
+async fn a_bot_home_commits_each_run() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        connect(&mut server, &daemon.endpoint()).await?;
+        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let (_, again) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        ensure!(home == again, "a second home was made: {home} then {again}");
+        let home = home["thread"].as_str().context("no home thread")?;
+
+        let (_, sent) = daemon
+            .cli_json(&["thread", "send", "--json", home, "remember likes tea"])
+            .await?;
+        let run = sent["run"].as_str().context("no run")?;
+        daemon.cli(&["thread", "wait", home, "--run", run]).await?;
+        ensure!(
+            fs::read_to_string(repo.join("MEMORY.md"))?.ends_with("likes tea\n"),
+            "the run did not write in the bot's repository"
+        );
+        let (_, history) = daemon
+            .cli_json(&["bot", "history", "--json", "keeper"])
+            .await?;
+        ensure!(
+            history[0]["summary"] == format!("Run {run}"),
+            "the run's edit is not its own commit: {history}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("bot home test timed out")?
+}
+
 /// An SSH authentication failure is permanent and carries OpenSSH's stderr,
 /// whether the gateway or a direct caller dials the peer.
 #[tokio::test]

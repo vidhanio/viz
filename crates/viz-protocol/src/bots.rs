@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::BotHandle;
+use crate::{BotHandle, ThreadId};
 
 /// A bot, as its repository describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,4 +103,17 @@ pub struct RevertBot {
     pub handle: BotHandle,
     /// The commit to undo.
     pub revision: String,
+}
+
+/// A bot's home thread, where it talks with its owner, created on first use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+pub struct OpenBotHome {
+    pub handle: BotHandle,
+}
+
+/// The home thread `bot.home` opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotHome {
+    pub thread: ThreadId,
 }

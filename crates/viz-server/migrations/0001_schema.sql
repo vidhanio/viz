@@ -35,10 +35,16 @@ CREATE TABLE threads (
         'spawn', 'timeout', 'unsupported', 'invalid_option', 'auth', 'unknown'
     )),
     setup_failure_detail TEXT,
-    CHECK ((setup_failure_reason IS NULL) = (setup_failure_detail IS NULL))
+    -- The bot whose home this thread is. A home runs in the bot's own
+    -- repository, so it has no project, worktree or parent.
+    bot TEXT CHECK (length(bot) BETWEEN 1 AND 32),
+    CHECK ((setup_failure_reason IS NULL) = (setup_failure_detail IS NULL)),
+    CHECK (bot IS NULL OR (project IS NULL AND worktree IS NULL AND parent IS NULL))
 ) STRICT;
 
 CREATE INDEX threads_project ON threads(project);
+-- One home per bot.
+CREATE UNIQUE INDEX threads_bot_home ON threads(bot) WHERE bot IS NOT NULL;
 CREATE INDEX threads_parent ON threads(parent) WHERE parent IS NOT NULL;
 
 -- The native harness sessions a thread continued in, in order. The open

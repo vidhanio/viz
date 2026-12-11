@@ -5,14 +5,21 @@
 //! change to a bot's files becomes a commit, so its history is the undo. One
 //! owner task makes every commit, so changes to one checkout never race.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use viz_git::{Repository, Signature};
-use viz_protocol::{Bot, BotCommit, BotDefinition, BotHandle, BotSettings};
+use viz_protocol::{Bot, BotCommit, BotDefinition, BotHandle, BotSettings, RunId, ThreadId};
 
+use super::{
+    StoredId as _, Workspace,
+    threads::{self, Checkout, NewThread, SavedSession},
+};
 use crate::error::Error;
 
 /// The file that makes a directory a bot.
@@ -36,6 +43,12 @@ enum Change {
         handle: BotHandle,
         revision: String,
         reply: oneshot::Sender<Result<BotCommit, Error>>,
+    },
+    /// Commits what changed in the bot's files, with `message`.
+    Commit {
+        handle: BotHandle,
+        message: String,
+        reply: oneshot::Sender<Result<(), Error>>,
     },
     /// Reads the latest `limit` commits, after committing outstanding
     /// edits so the history shows them.
@@ -138,6 +151,16 @@ impl Bots {
         .await
     }
 
+    /// Commits what changed in bot `handle`'s files, with `message`.
+    async fn commit(&self, handle: BotHandle, message: String) -> Result<(), Error> {
+        self.ask(|reply| Change::Commit {
+            handle,
+            message,
+            reply,
+        })
+        .await
+    }
+
     /// Has the owner make `change`, and returns its outcome.
     async fn ask<T>(
         &self,
@@ -204,6 +227,11 @@ impl Owner {
                     revision,
                     reply,
                 }) => drop(reply.send(self.revert(&handle, &revision, &closing).await)),
+                Some(Change::Commit {
+                    handle,
+                    message,
+                    reply,
+                }) => drop(reply.send(self.commit(&handle, &message, &closing).await.map(drop))),
                 Some(Change::History {
                     handle,
                     limit,
@@ -242,13 +270,24 @@ impl Owner {
         handle: &BotHandle,
         cancel: &CancellationToken,
     ) -> Result<Repository, Error> {
+        self.commit(handle, "Save edits", cancel).await
+    }
+
+    /// Commits what changed in bot `handle`'s files with `message`, and
+    /// returns its checkout.
+    async fn commit(
+        &self,
+        handle: &BotHandle,
+        message: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Repository, Error> {
         let path = self.dir.join(handle.as_str());
         if !tokio::fs::try_exists(path.join(SETTINGS)).await? {
             return Err(Error::NoBot(handle.clone()));
         }
         let repository = Repository::discover(&path, cancel).await?;
         repository
-            .commit_all("Save edits", signature(handle), cancel)
+            .commit_all(message, signature(handle), cancel)
             .await?;
         Ok(repository)
     }
@@ -338,5 +377,94 @@ fn commit(commit: viz_git::Commit) -> BotCommit {
         revision: commit.revision,
         summary: commit.summary,
         at: commit.time,
+    }
+}
+
+impl Workspace {
+    /// Bot `handle`'s home thread, created in its repository the first time
+    /// it is asked for.
+    pub(crate) async fn bot_home(&self, handle: BotHandle) -> Result<ThreadId, Error> {
+        let bot = self.bots.show(handle).await?;
+        let settings = match bot.definition {
+            BotDefinition::Valid(settings) => settings,
+            BotDefinition::Invalid { error } => {
+                return Err(Error::invalid(format!(
+                    "bot {}'s bot.toml is invalid: {error}",
+                    bot.handle
+                )));
+            }
+        };
+        let harness = self.harness(settings.harness.as_deref())?.0.to_owned();
+        let handle = bot.handle;
+        let checkout = Checkout {
+            cwd: bot.path,
+            worktree: None,
+        };
+        self.db
+            .write(async move |tx| {
+                let key = handle.as_str();
+                let home = sqlx::query_scalar!("SELECT id FROM threads WHERE bot = ?1", key)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+                if let Some(home) = home {
+                    return ThreadId::from_stored(&home);
+                }
+                let thread = ThreadId::new();
+                threads::create_thread_record(
+                    tx,
+                    &NewThread {
+                        id: thread,
+                        harness: &harness,
+                        checkout: &checkout,
+                        project: None,
+                        parent: None,
+                        parent_environment: None,
+                        title: Some(&settings.name),
+                        additional_directories: &[],
+                        session: SavedSession {
+                            selection: threads::selection(settings.model.clone(), None),
+                            ..SavedSession::default()
+                        },
+                        bot: Some(&handle),
+                    },
+                )
+                .await?;
+                threads::request_preparation(tx, thread).await?;
+                Ok(thread)
+            })
+            .await
+    }
+
+    /// Commits what `thread`'s ending `run` changed in its bot's files, when
+    /// it is a bot's home. A crash before the run settles leaves the commit,
+    /// and startup saves anything a crash before it left uncommitted.
+    pub(super) async fn commit_bot_run(self: &Arc<Self>, thread: ThreadId, run: RunId) {
+        let key = thread.stored();
+        let bot = self
+            .db
+            .read(async move |db| {
+                Ok(
+                    sqlx::query_scalar!("SELECT bot FROM threads WHERE id = ?1", key)
+                        .fetch_optional(&mut *db)
+                        .await?
+                        .flatten(),
+                )
+            })
+            .await;
+        let handle = match bot.map(|bot| bot.map(|text| text.parse::<BotHandle>())) {
+            Ok(Some(Ok(handle))) => handle,
+            Ok(None) => return,
+            Ok(Some(Err(error))) => {
+                tracing::error!(%thread, %error, "a home thread names an invalid bot");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%thread, %error, "reading a thread's bot");
+                return;
+            }
+        };
+        if let Err(error) = self.bots.commit(handle, format!("Run {run}")).await {
+            tracing::warn!(%thread, %run, %error, "committing a bot's run");
+        }
     }
 }

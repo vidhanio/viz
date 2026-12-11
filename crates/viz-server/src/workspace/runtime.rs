@@ -128,6 +128,9 @@ impl Workspace {
             // and queues its continuation. Its last output is kept.
             return self.publish(binding, batches, None).await;
         }
+        // A bot's files are committed before its run settles, so whoever
+        // sees the run settle sees its commit.
+        self.commit_bot_run(thread, run).await;
         let settlement = runs::decide_settle(
             Signals {
                 steered: turn.steer.is_cancelled(),

@@ -38,6 +38,8 @@ subagents_advertised = False
 last_session_id = None
 # The MCP servers each session was opened with, by session id.
 mcp_servers = {}
+# Each session's working directory, by session ID.
+cwds = {}
 # Run after the current response is sent, as output with no prompt running.
 after_response = []
 # Failed prompt invocations seen anywhere under this checkout, so a resend is
@@ -150,6 +152,7 @@ def dispatch(method, params):
             response["sessionId"] = f"echo-{uuid.uuid4().hex}"
             last_session_id = response["sessionId"]
             mcp_servers[last_session_id] = params.get("mcpServers") or []
+            cwds[last_session_id] = params.get("cwd")
             additional_dirs = list(params.get("additionalDirectories") or [])
             system_prompt = "".join(
                 block["text"]
@@ -172,6 +175,11 @@ def dispatch(method, params):
         if prompt.startswith("mcp "):
             name, _, arguments = prompt.removeprefix("mcp ").partition(" ")
             prompt = mcp_call(params["sessionId"], name, json.loads(arguments or "{}"))
+        if prompt.startswith("remember "):
+            # Edits a file in the session's directory, as an agent keeping
+            # notes does.
+            with open(os.path.join(cwds[params["sessionId"]], "MEMORY.md"), "a") as file:
+                file.write(prompt.removeprefix("remember ") + "\n")
         if prompt == "context":
             told = "viz tools" in system_prompt
             inherited = "VIZ_SOCKET" in os.environ

@@ -6,8 +6,8 @@ use clap::Subcommand;
 use viz_client::{
     editor::Editor,
     protocol::{
-        Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotList, CreateBot, ListBots,
-        ReadBotHistory, RevertBot, ShowBot,
+        Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CreateBot,
+        ListBots, OpenBotHome, ReadBotHistory, RevertBot, ShowBot,
     },
 };
 
@@ -146,5 +146,17 @@ impl Leaf for RevertBot {
 
     fn present(_: Self, _: Self, response: BotCommit, context: &Context) -> Result<Exit> {
         context.print(&response, |out| write_commit(out, &response))
+    }
+}
+
+impl Leaf for OpenBotHome {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: BotHome, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| writeln!(out, "{}", response.thread))
     }
 }
