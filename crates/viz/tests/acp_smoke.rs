@@ -21,6 +21,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     process::{Child, Command},
@@ -29,18 +30,17 @@ use tokio::{
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
-        AnswerRequest, Body, ConfigureThread, CreateProject, DelegateThread, DeleteThread, Entry,
+        AnswerRequest, Body, Caller, ConfigureThread, CreateProject, DeleteThread, Entry,
         EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness, HarnessOptions,
         HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey, LaunchThread,
-        Launched, ListChildren, ListEntries, ListEnvironments, ListHarnesses, ListRequests,
-        ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
-        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadChild, ReadThreadState,
-        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
-        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
-        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
-        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread,
-        WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode,
-        limits,
+        Launched, ListEntries, ListEnvironments, ListHarnesses, ListRequests, ListThreads,
+        LiveTurn, Method as _, OptionChange, OptionRole, OptionValue, PROTOCOL_VERSION, Patch,
+        Placement, Prompt, PromptRef, ReadThreadState, RenameProject, RequestAnswer, RequestBody,
+        RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty, RunFailureReason, RunId,
+        RunState, RunStatus, SendInput, SetupFailureReason, StopReason, StopScope, StopThread,
+        ThreadChange, ThreadId, ThreadList, ThreadState, ThreadStatus, ToolCall, TranscriptEntry,
+        UpdateThread, WaitEnd, WaitThread, WaitUntil, WatchGeneration, WatchWorkspace, WireBytes,
+        WorktreeTarget, decode, encode, limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -75,7 +75,6 @@ async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<V
 }
 
 /// `viz` exit statuses the tests branch on, as `viz --help` lists them.
-const EXIT_CANCELLED: i32 = 4;
 const EXIT_QUESTION: i32 = 6;
 const EXIT_TIMED_OUT: i32 = 7;
 const EXIT_NOT_FOUND: i32 = 8;
@@ -1150,7 +1149,7 @@ async fn the_hello_is_the_handshake() -> Result<()> {
             &HelloRequest {
                 protocol: PROTOCOL_VERSION,
                 environment: None,
-                peer: None,
+                caller: Caller::Operator,
             },
         )?)?;
         let list_req = encode(&RequestFrame::new(
@@ -1189,7 +1188,7 @@ async fn the_hello_is_the_handshake() -> Result<()> {
                 &HelloRequest {
                     protocol: version,
                     environment: None,
-                    peer: None,
+                    caller: Caller::Operator,
                 },
             )?)?;
             write_raw_frame(&mut stream, &req).await?;
@@ -1271,7 +1270,7 @@ async fn a_half_closed_connection_drains_its_replies() -> Result<()> {
             &HelloRequest {
                 protocol: PROTOCOL_VERSION,
                 environment: None,
-                peer: None,
+                caller: Caller::Operator,
             },
         )?)?;
         let list_req = encode(&RequestFrame::new(
@@ -1657,12 +1656,12 @@ async fn authentication_failure_is_recorded(client: &TestClient, thread: ThreadI
     Ok(())
 }
 
-/// A harness learns its thread and the `viz` CLI from its system prompt, not
-/// from its environment. Delegating twice through that CLI with one key makes
-/// one task, whose result the parent reads by waiting; nothing is pushed into
-/// the parent's conversation.
+/// A harness learns its thread from its system prompt and gets its viz tools
+/// as an MCP server, not through its environment. Delegating twice through
+/// those tools with one key makes one task, whose result the parent reads by
+/// waiting; nothing is pushed into the parent's conversation.
 #[tokio::test]
-async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
+async fn delegation_through_the_tools_is_read_not_pushed() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
@@ -1675,20 +1674,28 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
             context == format!("echo: thread={parent} told=True inherited=False"),
             "the harness was not told where it runs: {context:?}"
         );
+        let tools = complete(&client, parent, "mcp tools").await?;
+        ensure!(
+            tools
+                == "echo: agent_answer agent_cancel agent_list agent_question agent_show \
+                    agent_spawn agent_wait environments_list harnesses_list",
+            "the harness discovered other tools: {tools:?}"
+        );
         let run = send(&client, parent, "delegate").await?;
         wait_answer(&client, parent, run).await?;
-        let listed = daemon
-            .cli(&["agent", "list", "--json", "--parent", &parent.to_string()])
-            .await?;
-        let listed: serde_json::Value = serde_json::from_str(&listed)?;
-        let [task] = listed.as_array().map(Vec::as_slice).unwrap_or_default() else {
+        let listed = tool(&client, parent, "agent_list", json!({})).await?;
+        let [task] = listed["children"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        else {
             bail!("expected one task: {listed}");
         };
         let task = task["id"].as_str().context("listed task has no id")?;
-        let waited = daemon.cli(&["agent", "wait", task]).await?;
+        let waited = tool(&client, parent, "agent_wait", json!({ "thread": task })).await?;
         ensure!(
-            waited.trim() == "echo: fixture child",
-            "waiting did not print the child's answer: {waited:?}"
+            waited["task"]["result"] == "echo: fixture child",
+            "waiting did not return the child's answer: {waited}"
         );
         let entries = client
             .request(&ListEntries {
@@ -1698,15 +1705,10 @@ async fn delegation_through_the_cli_is_read_not_pushed() -> Result<()> {
             })
             .await?
             .entries;
-        let prompts = entries
-            .iter()
-            .filter(|entry| matches!(entry.data, EntryData::Prompt { .. }))
-            .count();
         ensure!(
-            prompts == 2
-                && !entries
-                    .iter()
-                    .any(|entry| matches!(entry.data, EntryData::TaskResult { .. })),
+            !entries
+                .iter()
+                .any(|entry| matches!(entry.data, EntryData::TaskResult { .. })),
             "something was pushed into the parent: {entries:?}"
         );
         Ok(())
@@ -1829,7 +1831,7 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
             &HelloRequest {
                 protocol: PROTOCOL_VERSION,
                 environment: Some("peer".to_owned()),
-                peer: None,
+                caller: Caller::Operator,
             },
         )?)?;
         let list_req = encode(&RequestFrame::new(
@@ -1948,41 +1950,33 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
     time::timeout(Duration::from_secs(70), async {
         let client = connect(&mut server, &origin.endpoint()).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
-        let delegate = |thread, text: &str, key: &str| -> Result<DelegateThread> {
-            Ok(DelegateThread {
-                parent,
-                title: Some("Remote child".into()),
-                text: text.into(),
-                environment: Some("peer".into()),
-                placement: Placement::default(),
-                thread,
-                attachments: Vec::new(),
-                request_id: Some(IdempotencyKey::try_from(key.to_owned())?),
-            })
-        };
-        let first = delegate(None, "first delivery", "first-delivery")?;
-        let pending = client.request(&first).await?;
-        ensure!(!pending.started && pending.status == RunStatus::Queued);
-        ensure!(client.request(&first).await?.id == pending.id);
+        let first = json!({
+            "text": "first delivery",
+            "title": "Remote child",
+            "environment": "peer",
+            "request_id": "first-delivery",
+        });
+        let pending = tool(&client, parent, "agent_spawn", first.clone()).await?;
+        ensure!(
+            pending["started"] == false && pending["status"] == "queued",
+            "{pending}"
+        );
+        let again = tool(&client, parent, "agent_spawn", first).await?;
+        ensure!(
+            again["id"] == pending["id"],
+            "a key delegated twice: {again}"
+        );
 
         let mut owner = peer.spawn()?;
         let peer_client = connect(&mut owner, &peer.endpoint()).await?;
         fs::write(&up, "")?;
-        let id = pending.id;
-        let waited = origin
-            .cli(&["agent", "wait", "--json", &id.to_string()])
-            .await?;
-        let landed: serde_json::Value = serde_json::from_str(&waited)?;
+        let id: ThreadId = pending["id"].as_str().context("no child id")?.parse()?;
+        let landed = wait_task(&client, parent, id).await?;
         ensure!(
-            landed["thread"] == id.to_string()
-                && landed["outcome"] == "completed"
-                && landed["answer"] == "echo: first delivery",
+            landed["status"] == "completed" && landed["result"] == "echo: first delivery",
             "the remote child did not complete: {landed}"
         );
-        let run: RunId = landed["run"]
-            .as_str()
-            .context("delivery has no run id")?
-            .parse()?;
+        let run: RunId = landed["run"].as_str().context("no run id")?.parse()?;
         let threads = peer_client.request(&ListThreads::default()).await?.threads;
         ensure!(threads.iter().any(|child| {
             child.id == id
@@ -1995,7 +1989,7 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
             id,
             first_run: run,
         };
-        verify_remote_follow_ups(&origin, &client, &peer_client, delivered).await?;
+        verify_remote_follow_ups(&client, &peer_client, delivered).await?;
         stop(&mut owner).await?;
         Ok::<_, anyhow::Error>(())
     })
@@ -2012,7 +2006,6 @@ struct DeliveredChild {
 }
 
 async fn verify_remote_follow_ups(
-    origin: &Daemon,
     client: &TestClient,
     peer_client: &TestClient,
     delivered: DeliveredChild,
@@ -2022,65 +2015,32 @@ async fn verify_remote_follow_ups(
         id,
         first_run,
     } = delivered;
-    let delegate = |text: &str, key: &str, attachments| -> Result<DelegateThread> {
-        Ok(DelegateThread {
-            parent,
-            title: Some("Remote child".into()),
-            text: text.into(),
-            environment: Some("peer".into()),
-            placement: Placement::default(),
-            thread: Some(id),
-            attachments,
-            request_id: Some(IdempotencyKey::try_from(key.to_owned())?),
-        })
-    };
-    // An attachment reaches the peer under its own name and media type.
-    let notes = b"remote notes\n";
-    let stored =
-        viz_client::content::put_blob(&client.requests(), "notes.txt", "text/plain", notes).await?;
-    let second = delegate(
-        "second delivery",
-        "second-delivery",
-        vec![viz_client::protocol::BlobRef {
-            blob: stored.reference.blob.clone(),
-            name: "notes.txt".into(),
-            mime: "text/plain".into(),
-        }],
-    )?;
-    ensure!(client.request(&second).await?.id == id);
-    let task = id.to_string();
-    let waited = origin.cli(&["agent", "wait", &task]).await?;
-    ensure!(
-        waited.trim().starts_with("echo: second delivery") && waited.contains("notes.txt"),
-        "the child's prompt lost the attachment's name: {waited:?}"
-    );
-    let pushed = viz_client::content::read_blob(
-        &peer_client.requests(),
-        &stored.reference.blob,
-        notes.len(),
+    let follow_up = |text: &str, key: &str| json!({ "text": text, "environment": "peer", "thread": id, "request_id": key });
+    let second = tool(
+        client,
+        parent,
+        "agent_spawn",
+        follow_up("second delivery", "second"),
     )
     .await?;
     ensure!(
-        pushed.mime == "text/plain" && pushed.bytes == notes,
-        "the peer stored the attachment as {:?}",
-        pushed.mime
+        second["id"] == id.to_string(),
+        "a follow-up started another child: {second}"
     );
-    let earlier = client
-        .request(&ReadChild {
-            thread: id,
-            run: Some(first_run),
-        })
-        .await?;
-    ensure!(earlier.result.as_deref() == Some("echo: first delivery"));
+    let waited = wait_task(client, parent, id).await?;
+    ensure!(waited["result"] == "echo: second delivery", "{waited}");
+    let earlier = tool(
+        client,
+        parent,
+        "agent_show",
+        json!({ "thread": id, "run": first_run }),
+    )
+    .await?;
+    ensure!(earlier["result"] == "echo: first delivery", "{earlier}");
+    let listed = tool(client, parent, "agent_list", json!({})).await?;
     ensure!(
-        client
-            .request(&ListChildren {
-                parent: Some(parent)
-            })
-            .await?
-            .children
-            .len()
-            == 1
+        listed["children"].as_array().map(Vec::len) == Some(1),
+        "{listed}"
     );
     ensure!(
         peer_client
@@ -2090,25 +2050,34 @@ async fn verify_remote_follow_ups(
             .len()
             == 1
     );
-    client
-        .request(&delegate("big-form", "large-question", Vec::new())?)
-        .await?;
-    let waited = origin.cli_status(&["agent", "wait", &task]).await?;
-    ensure!(
-        String::from_utf8_lossy(&waited.stderr).contains("A large form"),
-        "{waited:?}"
-    );
-    origin
-        .cli(&[
-            "agent",
-            "answer",
-            "--parent",
-            &parent.to_string(),
-            &task,
-            "ok",
-        ])
-        .await?;
-    ensure!(origin.cli(&["agent", "wait", &task]).await?.trim() == "echo: big-form ok");
+
+    // A remote child's question, with a body too large to inline, is read
+    // whole and answered from the parent.
+    tool(
+        client,
+        parent,
+        "agent_spawn",
+        follow_up("big-form", "large-question"),
+    )
+    .await?;
+    let asked = wait_end(client, parent, id).await?;
+    ensure!(asked["end"].get("question").is_some(), "{asked}");
+    let question = tool(client, parent, "agent_question", json!({ "thread": id })).await?;
+    let question = &question["question"];
+    ensure!(question.to_string().contains("A large form"), "{question}");
+    tool(
+        client,
+        parent,
+        "agent_answer",
+        json!({
+            "thread": id,
+            "request": question["id"],
+            "answer": { "accept": { "fields": { "answer": { "text": "ok" } } } },
+        }),
+    )
+    .await?;
+    let answered = wait_task(client, parent, id).await?;
+    ensure!(answered["result"] == "echo: big-form ok", "{answered}");
     Ok(())
 }
 
@@ -2134,59 +2103,43 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
         .env("VIZ_TEST_RESUME", &resume)
         .spawn()?;
 
-    time::timeout(Duration::from_secs(35), async {
+    time::timeout(Duration::from_secs(45), async {
         let peer_client = connect(&mut owner, &peer.endpoint()).await?;
         let client = connect(&mut server, &origin.endpoint()).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
-        let child = client
-            .request(&DelegateThread {
-                parent,
-                text: format!("hold {}", release.display()),
-                title: None,
-                environment: Some("peer".into()),
-                placement: Placement::default(),
-                thread: None,
-                attachments: Vec::new(),
-                request_id: None,
-            })
-            .await?;
-        ensure!(!child.started && child.status == RunStatus::Queued);
-        ensure!(fs::read_to_string(&dropped)? == child.id.to_string());
+        let text = format!("hold {}", release.display());
+        let child = tool(
+            &client,
+            parent,
+            "agent_spawn",
+            json!({ "text": text, "environment": "peer" }),
+        )
+        .await?;
+        ensure!(
+            child["started"] == false && child["status"] == "queued",
+            "{child}"
+        );
+        let child: ThreadId = child["id"].as_str().context("no child id")?.parse()?;
+        ensure!(fs::read_to_string(&dropped)? == child.to_string());
         while !started.exists() {
             time::sleep(Duration::from_millis(10)).await;
         }
-        origin
-            .cli(&["agent", "cancel", &child.id.to_string()])
-            .await?;
+        tool(&client, parent, "agent_cancel", json!({ "thread": child })).await?;
         // Leave the link down past one retry. The origin cannot settle yet.
         time::sleep(Duration::from_millis(1_200)).await;
-        let pending = client
-            .request(&ReadChild {
-                thread: child.id,
-                run: None,
-            })
-            .await?;
-        ensure!(pending.status == RunStatus::Queued);
+        let pending = tool(&client, parent, "agent_show", json!({ "thread": child })).await?;
+        ensure!(pending["status"] == "queued", "{pending}");
         fs::write(&resume, "")?;
         loop {
-            let state = client
-                .request(&ReadChild {
-                    thread: child.id,
-                    run: None,
-                })
-                .await?;
-            if state.started {
+            let state = tool(&client, parent, "agent_show", json!({ "thread": child })).await?;
+            if state["started"] == true {
                 break;
             }
             time::sleep(Duration::from_millis(20)).await;
         }
         fs::write(&release, "")?;
-        let result = origin
-            .cli_status(&["agent", "wait", "--json", &child.id.to_string()])
-            .await?;
-        ensure!(result.status.code() == Some(EXIT_CANCELLED), "{result:?}");
-        let cancelled: serde_json::Value = serde_json::from_slice(&result.stdout)?;
-        ensure!(cancelled["outcome"] == "cancelled", "{cancelled}");
+        let cancelled = wait_task(&client, parent, child).await?;
+        ensure!(cancelled["status"] == "cancelled", "{cancelled}");
         let cancelled_run: RunId = cancelled["run"]
             .as_str()
             .context("the cancelled task has no run")?
@@ -2194,7 +2147,7 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
         let run = peer_client
             .request(&WaitThread {
                 until: WaitUntil::Done,
-                thread: child.id,
+                thread: child,
                 run: Some(cancelled_run),
                 timeout_ms: Some(1_000),
             })
@@ -2209,7 +2162,7 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
 }
 
 /// A child's question ends the parent's wait, and the parent answers it
-/// through its task.
+/// through its task. Another thread can neither see that task nor answer it.
 #[tokio::test]
 async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()> {
     let daemon = Daemon::new()?;
@@ -2218,45 +2171,31 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
         let endpoint = daemon.endpoint();
         let client = connect(&mut server, &endpoint).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
-        let spawned = daemon
-            .cli(&["agent", "spawn", "--parent", &parent.to_string(), "ask"])
-            .await?;
-        let task = spawned
-            .lines()
-            .next()
-            .context("spawn printed nothing")?
-            .to_owned();
-        let waited = daemon.cli_status(&["agent", "wait", &task]).await?;
+        let stranger = client.request(&LaunchThread::default()).await?.thread;
+        let task = spawn_task(&client, parent, "ask").await?;
+        let asked = wait_end(&client, parent, task).await?;
+        let question = &asked["end"]["question"];
+        ensure!(question.to_string().contains("Which color?"), "{asked}");
+        let answer = json!({
+            "thread": task,
+            "request": question["id"],
+            "answer": { "accept": { "fields": { "color": { "text": "teal" } } } },
+        });
+        for (name, arguments) in [
+            ("agent_show", json!({ "thread": task })),
+            ("agent_answer", answer.clone()),
+        ] {
+            let refused = tool(&client, stranger, name, arguments).await;
+            ensure!(
+                refused.is_err(),
+                "a thread that did not delegate the task reached it with {name}"
+            );
+        }
+        tool(&client, parent, "agent_answer", answer).await?;
+        let result = wait_task(&client, parent, task).await?;
         ensure!(
-            waited.status.code() == Some(EXIT_QUESTION)
-                && String::from_utf8_lossy(&waited.stderr).contains("Which color?"),
-            "wait did not stop on the question: {waited:?}"
-        );
-        let shown = daemon
-            .cli(&["agent", "list", "--parent", &parent.to_string()])
-            .await?;
-        ensure!(shown.contains("question"), "list hid the question: {shown}");
-        let answered = daemon
-            .cli_status(&["agent", "answer", "--parent", &task, &task, "teal"])
-            .await?;
-        ensure!(
-            !answered.status.success(),
-            "a thread that did not delegate the task answered it"
-        );
-        daemon
-            .cli(&[
-                "agent",
-                "answer",
-                "--parent",
-                &parent.to_string(),
-                &task,
-                "teal",
-            ])
-            .await?;
-        let result = daemon.cli(&["agent", "wait", &task]).await?;
-        ensure!(
-            result.trim() == "echo: color teal",
-            "the child did not get the answer: {result:?}"
+            result["result"] == "echo: color teal",
+            "the child did not get the answer: {result}"
         );
         Ok(())
     })
@@ -2265,9 +2204,9 @@ async fn a_subagent_question_is_seen_and_answered_from_the_parent() -> Result<()
     result.context("question test timed out")?
 }
 
-/// Cancelling a running subagent through the CLI stops its child.
+/// Cancelling a running subagent stops its child.
 #[tokio::test]
-async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
+async fn cancelling_a_subagent_stops_its_child() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
@@ -2276,32 +2215,15 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
-        let spawned = daemon
-            .cli(&[
-                "agent",
-                "spawn",
-                "--json",
-                "--parent",
-                &parent.to_string(),
-                &format!("hold {}", release.display()),
-            ])
-            .await?;
-        let task: serde_json::Value = serde_json::from_str(&spawned)?;
-        let task = task["id"]
-            .as_str()
-            .context("spawn printed no child thread ID")?
-            .to_owned();
+        let task = spawn_task(&client, parent, &format!("hold {}", release.display())).await?;
         while !started.exists() {
             time::sleep(Duration::from_millis(10)).await;
         }
-        daemon.cli(&["agent", "cancel", &task]).await?;
+        tool(&client, parent, "agent_cancel", json!({ "thread": task })).await?;
         fs::write(&release, "")?;
-        let waited = daemon
-            .cli_status(&["agent", "wait", "--json", &task])
-            .await?;
-        let outcome: serde_json::Value = serde_json::from_slice(&waited.stdout)?;
+        let outcome = wait_task(&client, parent, task).await?;
         ensure!(
-            waited.status.code() == Some(EXIT_CANCELLED) && outcome["outcome"] == "cancelled",
+            outcome["status"] == "cancelled",
             "task did not cancel: {outcome}"
         );
         Ok(())
@@ -2311,10 +2233,10 @@ async fn cancelling_a_subagent_through_the_cli_stops_its_child() -> Result<()> {
     result.context("cancel test timed out")?
 }
 
-/// Stopping everything on the parent reaches a task already being followed:
-/// its child is stopped while its turn still holds, not after it ends.
+/// Stopping everything on the parent reaches its running subagent: its child
+/// is stopped while its turn still holds, not after it ends.
 #[tokio::test]
-async fn stopping_a_parent_stops_a_followed_subagent() -> Result<()> {
+async fn stopping_a_parent_stops_its_subagent() -> Result<()> {
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
@@ -2323,21 +2245,7 @@ async fn stopping_a_parent_stops_a_followed_subagent() -> Result<()> {
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
-        let spawned = daemon
-            .cli(&[
-                "agent",
-                "spawn",
-                "--json",
-                "--parent",
-                &parent.to_string(),
-                &format!("hold {}", release.display()),
-            ])
-            .await?;
-        let task: serde_json::Value = serde_json::from_str(&spawned)?;
-        let child: ThreadId = task["id"]
-            .as_str()
-            .context("spawn printed no child thread ID")?
-            .parse()?;
+        let child = spawn_task(&client, parent, &format!("hold {}", release.display())).await?;
         while !started.exists() {
             time::sleep(Duration::from_millis(10)).await;
         }
@@ -2386,30 +2294,17 @@ async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
         let parent = client.request(&LaunchThread::default()).await?.thread;
         let release = daemon.root.path().join("release");
         let started = daemon.root.path().join("release.started");
-        let spawned = daemon
-            .cli(&[
-                "agent",
-                "spawn",
-                "--json",
-                "--parent",
-                &parent.to_string(),
-                &format!("hold {}", release.display()),
-            ])
-            .await?;
-        let task: serde_json::Value = serde_json::from_str(&spawned)?;
-        let task = task["id"]
-            .as_str()
-            .context("spawn printed no child thread ID")?
-            .to_owned();
+        let task = spawn_task(&client, parent, &format!("hold {}", release.display())).await?;
         while !started.exists() {
             time::sleep(Duration::from_millis(10)).await;
         }
-        daemon.cli(&["thread", "send", &task, "follow up"]).await?;
+        daemon
+            .cli(&["thread", "send", &task.to_string(), "follow up"])
+            .await?;
         fs::write(&release, "")?;
-        let waited = daemon.cli(&["agent", "wait", "--json", &task]).await?;
-        let waited: serde_json::Value = serde_json::from_str(&waited)?;
+        let waited = wait_task(&client, parent, task).await?;
         ensure!(
-            waited["outcome"] == "completed" && waited["answer"] == "echo: follow up",
+            waited["status"] == "completed" && waited["result"] == "echo: follow up",
             "the task did not follow the steering input: {waited}"
         );
         Ok(())
@@ -4192,6 +4087,57 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("late-response stop test timed out")?
+}
+
+/// Calls viz tool `name` as `thread`'s agent does, through its harness's
+/// MCP server, and returns the tool's JSON result.
+async fn tool(
+    client: &TestClient,
+    thread: ThreadId,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let run = send(client, thread, &format!("mcp {name} {arguments}")).await?;
+    let answer = wait_answer(client, thread, run).await?;
+    let text = answer.strip_prefix("echo: ").unwrap_or(&answer);
+    if let Some(error) = text.strip_prefix("error: ") {
+        bail!("{name} failed: {error}");
+    }
+    Ok(serde_json::from_str(text)?)
+}
+
+/// Starts a subagent of `parent` on `text`, through `parent`'s tools.
+async fn spawn_task(client: &TestClient, parent: ThreadId, text: &str) -> Result<ThreadId> {
+    let task = tool(client, parent, "agent_spawn", json!({ "text": text })).await?;
+    Ok(task["id"].as_str().context("no child id")?.parse()?)
+}
+
+/// Waits through `parent`'s tools until its subagent `task` finishes or asks,
+/// and returns how the wait ended.
+async fn wait_end(
+    client: &TestClient,
+    parent: ThreadId,
+    task: ThreadId,
+) -> Result<serde_json::Value> {
+    loop {
+        let arguments = json!({ "thread": task, "timeout_ms": 3_000 });
+        let waited = tool(client, parent, "agent_wait", arguments).await?;
+        if waited["end"] != "timed_out" {
+            return Ok(waited);
+        }
+    }
+}
+
+/// Waits through `parent`'s tools until its subagent `task` finishes, and
+/// returns the finished task.
+async fn wait_task(
+    client: &TestClient,
+    parent: ThreadId,
+    task: ThreadId,
+) -> Result<serde_json::Value> {
+    let waited = wait_end(client, parent, task).await?;
+    ensure!(waited["end"] == "done", "the task asked instead: {waited}");
+    Ok(waited["task"].clone())
 }
 
 async fn send(client: &TestClient, thread: ThreadId, prompt: &str) -> Result<RunId> {

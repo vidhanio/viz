@@ -1,7 +1,6 @@
 //! ACP sessions: open, configure, persist, and agent environment.
 
 use std::{
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -160,13 +159,11 @@ impl Workspace {
         }
         slot.close().await;
         let (_, config) = self.harness(Some(&harness))?;
-        let mut setup = viz_acp::SessionSetup::new(&checkout.cwd);
-        setup.instructions = Some(self.agent.instructions(thread));
+        let mut setup = self.tools.setup(thread, Path::new(&checkout.cwd));
         setup.additional_directories = additional_directories
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        let env = self.agent.env();
         let operation = session
             .restorable
             .as_deref()
@@ -179,7 +176,6 @@ impl Workspace {
                 config,
                 setup,
                 operation,
-                env: &env,
                 events: slot.events.clone(),
             }) => result?,
         };
@@ -732,96 +728,4 @@ fn setup_failure(error: &Error) -> SetupFailure {
         reason,
         detail: viz_rpc::report(error),
     }
-}
-
-/// The server socket the CLI should use.
-const SOCKET_ENV: &str = "VIZ_SOCKET";
-/// The environment the thread runs in.
-const ENVIRONMENT_ENV: &str = "VIZ_ENVIRONMENT";
-
-/// What every harness process of this workspace shares. Nothing in it names
-/// a thread: an agent learns its own thread id from its system prompt and
-/// passes it to the CLI explicitly.
-#[derive(Debug, Clone)]
-pub(super) struct AgentContext {
-    environment: String,
-    socket: PathBuf,
-    /// `PATH` with the running `viz` executable's directory first, so the
-    /// agent's shell finds the same binary as the server.
-    path: Option<OsString>,
-}
-
-impl AgentContext {
-    pub(super) fn new(environment: &str, socket: &Path) -> Self {
-        let dir = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_owned));
-        let path = dir.and_then(|dir| {
-            let rest = std::env::var_os("PATH").unwrap_or_default();
-            std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&rest))).ok()
-        });
-        Self {
-            environment: environment.to_owned(),
-            socket: socket.to_owned(),
-            path,
-        }
-    }
-
-    /// The variables every harness starts with: this environment's socket,
-    /// so the agent's `viz` reaches the server running it, and its name.
-    pub(super) fn env(&self) -> Vec<(String, String)> {
-        let mut env = vec![
-            (ENVIRONMENT_ENV.to_owned(), self.environment.clone()),
-            (
-                SOCKET_ENV.to_owned(),
-                self.socket.to_string_lossy().into_owned(),
-            ),
-        ];
-        if let Some(path) = &self.path {
-            env.push(("PATH".to_owned(), path.to_string_lossy().into_owned()));
-        }
-        env
-    }
-
-    /// System instructions for `thread`, appended to the harness's own.
-    pub(super) fn instructions(&self, thread: ThreadId) -> String {
-        instructions(thread, &self.environment)
-    }
-}
-
-fn instructions(thread: ThreadId, environment: &str) -> String {
-    format!(
-        "\
-You are running inside viz as thread {thread} in environment {environment}. \
-The `viz` command line in your shell talks to environment {environment}'s \
-server, on whichever machine you run. viz never guesses which thread you \
-are: whenever a command acts as you, pass your own thread id, \
-`--parent {thread}`.
-
-Delegate self-contained work to subagents, which run as child threads of \
-yours, possibly with another harness or model, in a new worktree, or on \
-another environment:
-
-- `viz agent spawn --parent {thread} \"<task>\"` starts a subagent and prints \
-its thread id. It sees only the text you give it. Options: `--title`, \
-`--worktree` (isolate its changes), `--harness`, `--model`, `--env \
-<environment>` (run it on another environment), `--to <subagent>` (give an \
-existing subagent another task), `--key <key>` (a retry with the same key \
-never starts it twice), `--wait`.
-- Subagents run while you keep working; nothing about them is sent to you. \
-`viz agent wait <subagent>` blocks until one finishes and prints its result, \
-or stops early if it is waiting on a question. `viz agent list --parent \
-{thread}` shows your subagents with their status and results.
-- `viz agent show <subagent>` shows one, with the question it is waiting on; \
-`viz agent answer --parent {thread} <subagent> <answer>` answers it as you; \
-`viz agent cancel <subagent>` stops it.
-- Environment {environment} records every subagent you start, so these \
-commands reach a subagent by its thread id wherever it runs.
-
-Other commands: `viz thread list | show | read | send | wait`, \
-`viz project list | status | diff`, `viz harness list`, `viz env list`. \
-`--on <environment>` runs a command against a peer environment instead. \
-Every command takes `--json` for machine-readable output, and \
-`viz help <command>` explains it."
-    )
 }

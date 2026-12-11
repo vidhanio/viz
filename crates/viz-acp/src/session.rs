@@ -51,8 +51,6 @@ pub struct SessionLaunch<'a> {
     pub config: &'a HarnessConfig,
     pub setup: SessionSetup,
     pub operation: OpenSession<'a>,
-    /// Extra environment variables for the harness process.
-    pub env: &'a [(String, String)],
     pub events: ClientEvents,
 }
 
@@ -278,11 +276,11 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts the harness in `cwd` with `env` added to its environment and
-    /// opens the thread's session as `operation` says. `events` receives the
-    /// harness's requests. A system prompt the harness cannot take is sent
-    /// ahead of a new session's first prompt. A restore the harness cannot do
-    /// opens a new session, which [`Self::fell_back`] reports.
+    /// Starts the harness in `cwd` and opens the thread's session as
+    /// `operation` says. `events` receives the harness's requests. A system
+    /// prompt the harness cannot take is sent ahead of a new session's first
+    /// prompt. A restore the harness cannot do opens a new session, which
+    /// [`Self::fell_back`] reports.
     ///
     /// Dropping the future stops the harness.
     ///
@@ -294,7 +292,6 @@ impl Session {
             config,
             mut setup,
             operation,
-            env,
             events,
         } = launch;
         let (changes, subscriptions) = watch::channel(());
@@ -304,7 +301,6 @@ impl Session {
             harnesses,
             config,
             cwd: &setup.cwd,
-            env,
             updates: UpdateSink::Ignore,
             session: Some(Box::new(SessionSink::new(changes, updates, notices))),
             events,
@@ -747,6 +743,7 @@ impl Session {
         let request = ResumeSessionRequest::new(self.id.clone(), &self.setup.cwd)
             .additional_directories(self.setup.additional_directories.clone())
             .system_prompt(self.setup.system_prompt())
+            .mcp_servers(self.setup.mcp_servers())
             .replay_from(ReplayFrom::Start(ReplayFromStart::new()));
         let replayed = async {
             self.agent.request(request).await?;

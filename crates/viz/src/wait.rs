@@ -1,10 +1,9 @@
 //! Waiting for work to end, and how each wait ended.
 //!
-//! Three waits follow different things. A run wait (`viz thread wait --run`,
+//! Two waits follow different things. A run wait (`viz thread wait --run`,
 //! `send --wait`) follows one run. An idle wait (`viz thread wait`) lasts
 //! until the thread has no run open and no subagent still owed, so it also
-//! covers the run a steering input became. A subagent wait (`viz agent wait`)
-//! follows a delegated task's run across steering, wherever it runs.
+//! covers the run a steering input became.
 //!
 //! Every wait ends in one [`Outcome`], printed as `{"thread", "run",
 //! "outcome", ...}` with `--json`, and exits with the matching status.
@@ -15,12 +14,10 @@ use clap::Args;
 use serde::Serialize;
 use tokio::time::Instant;
 use viz_client::protocol::{
-    ChildThread, HarnessRequestId, RunId, RunState, RunStatus, ThreadId, WaitChild, WaitEnd,
-    WaitThread, WaitUntil,
+    HarnessRequestId, RunId, RunState, ThreadId, WaitEnd, WaitThread, WaitUntil,
 };
 
 use crate::{
-    agent::Subagent,
     context::{Context, Exit},
     error::Result,
     question::Question,
@@ -68,15 +65,6 @@ impl WaitArgs {
     }
 }
 
-/// Who answers the questions a wait can stop on.
-#[derive(Debug, Clone, Copy)]
-enum Answerer {
-    /// The user, through `viz thread answer`.
-    User,
-    /// The delegating thread's agent, through `viz agent answer`.
-    Parent(ThreadId),
-}
-
 /// How a wait ended.
 #[derive(Debug, Serialize)]
 pub struct Waited {
@@ -85,8 +73,6 @@ pub struct Waited {
     run: Option<RunId>,
     #[serde(flatten)]
     outcome: Outcome,
-    #[serde(skip)]
-    answerer: Answerer,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,56 +140,9 @@ impl Waited {
                 }
                 (WaitEnd::Question(request), _) => {
                     let question = Question::hydrate(&context.client, request).await?;
-                    return Ok(Self::asked(thread, Answerer::User, &question));
+                    return Ok(Self::asked(thread, &question));
                 }
                 (WaitEnd::TimedOut, _) => {}
-            }
-        }
-    }
-
-    /// Waits for subagent `thread`'s task, following its run from `run`
-    /// across steering and server restarts.
-    pub async fn for_subagent(
-        context: &Context,
-        thread: ThreadId,
-        mut run: Option<RunId>,
-        timeout: Timeout,
-    ) -> Result<Self> {
-        let deadline = timeout.deadline();
-        let mut context = context.clone();
-        loop {
-            let Some(slice) = Self::slice(deadline) else {
-                return Ok(Self::new(thread, run, Outcome::TimedOut));
-            };
-            let waited = context
-                .request_across_restart(&WaitChild {
-                    thread,
-                    run,
-                    timeout_ms: Some(slice),
-                })
-                .await
-                .map_err(|error| Subagent::missing(&context, thread, error))?;
-            let task = waited.task;
-            run = task.run;
-            let answerer = Answerer::Parent(task.parent);
-            match waited.end {
-                WaitEnd::Done => {
-                    if let Some(outcome) = Outcome::of_task(&task) {
-                        return Ok(Self {
-                            thread,
-                            run,
-                            outcome,
-                            answerer,
-                        });
-                    }
-                }
-                // The question arrives with its body read in full.
-                WaitEnd::Question(_) => {
-                    if let Some(question) = Subagent::question(&context, &task).await? {
-                        return Ok(Self::asked(thread, answerer, &question));
-                    }
-                }
-                WaitEnd::TimedOut => {}
             }
         }
     }
@@ -268,11 +207,10 @@ impl Waited {
             thread,
             run,
             outcome,
-            answerer: Answerer::User,
         }
     }
 
-    fn asked(thread: ThreadId, answerer: Answerer, question: &Question) -> Self {
+    fn asked(thread: ThreadId, question: &Question) -> Self {
         Self {
             thread,
             run: Some(question.request().run),
@@ -280,7 +218,6 @@ impl Waited {
                 request: question.id(),
                 message: question.message().to_owned(),
             },
-            answerer,
         }
     }
 
@@ -298,15 +235,9 @@ impl Waited {
             }
             Outcome::Interrupted { error: None } => format!("thread {thread} was interrupted"),
             Outcome::Question { request, message } => {
-                let command = match self.answerer {
-                    Answerer::User => format!("viz thread answer {thread} --request {request}"),
-                    Answerer::Parent(parent) => {
-                        format!("viz agent answer --parent {parent} {thread}")
-                    }
-                };
                 format!(
                     "thread {thread} is waiting on question {request}: {message}\n\
-                     Answer it with `{command} <answer>`"
+                     Answer it with `viz thread answer {thread} --request {request} <answer>`"
                 )
             }
             Outcome::TimedOut => format!("thread {thread} is still running"),
@@ -326,23 +257,6 @@ impl Outcome {
             RunState::Interrupted { error } => Some(Self::Interrupted { error }),
             RunState::Cancelled => Some(Self::Cancelled),
             RunState::Queued | RunState::Running => None,
-        }
-    }
-
-    /// How a subagent's task ended, or `None` while it is open.
-    fn of_task(task: &ChildThread) -> Option<Self> {
-        match task.status {
-            RunStatus::Completed => Some(Self::Completed {
-                answer: task.result.clone().unwrap_or_default(),
-            }),
-            RunStatus::Failed => Some(Self::Failed {
-                error: task.error.clone(),
-            }),
-            RunStatus::Interrupted => Some(Self::Interrupted {
-                error: task.error.clone(),
-            }),
-            RunStatus::Cancelled => Some(Self::Cancelled),
-            RunStatus::Queued | RunStatus::Running => None,
         }
     }
 

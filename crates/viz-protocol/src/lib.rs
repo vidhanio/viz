@@ -7,6 +7,7 @@
 //! Each request's params type implements [`Method`], which names the method on
 //! the wire and its result type.
 
+mod binding;
 mod catalog;
 mod connections;
 mod drafts;
@@ -29,6 +30,7 @@ mod tool;
 mod transcript;
 mod uri;
 
+pub use binding::{InvalidBinding, ThreadBinding};
 pub use catalog::{
     AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
 };
@@ -103,7 +105,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -113,12 +115,14 @@ pub const HELLO: &str = "hello";
 pub struct MethodScope(u8);
 
 impl MethodScope {
-    /// A client of this environment: the desktop, the terminal, `viz send`,
-    /// and the agents of this environment's threads through their tools.
+    /// A client of this environment: the desktop, the terminal and the CLI.
     pub const OPERATOR: Self = Self(1 << 0);
     /// Another environment, delegating to this one or reading its threads on
     /// behalf of its agents.
     pub const PEER: Self = Self(1 << 1);
+    /// A thread's agent, through its MCP tools. Operations open to it are
+    /// those tools, and each acts as the calling thread.
+    pub const THREAD: Self = Self(1 << 2);
 
     /// Combines two scopes.
     #[must_use]
@@ -167,6 +171,9 @@ mod private {
 
 const OP: MethodScope = MethodScope::OPERATOR;
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER);
+const THREAD: MethodScope = MethodScope::THREAD;
+const OP_THREAD: MethodScope = MethodScope::OPERATOR.union(MethodScope::THREAD);
+const OP_PEER_THREAD: MethodScope = OP_PEER.union(MethodScope::THREAD);
 
 /// A successful workspace write and the sequence published by that write.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,7 +224,7 @@ macro_rules! operations {
         $callback! {
             $($next)?
             cli "env" EnvOperation {
-                List: service $crate::ListEnvironments => "environments.list", EnvironmentList, OP, plain, Small;
+                List: service $crate::ListEnvironments => "environments.list", EnvironmentList, OP_THREAD, plain, Small;
             }
             cli "thread" ThreadOperation {
                 List: service $crate::ListThreads => "threads.list", ThreadList, OP_PEER, plain, Small;
@@ -232,7 +239,7 @@ macro_rules! operations {
                 Delete: service $crate::DeleteThread => "thread.delete", ThreadDeleted, OP, plain, Small;
             }
             cli "harness" HarnessOperation {
-                List: service $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER, plain, Small;
+                List: service $crate::ListHarnesses => "harnesses.list", HarnessList, OP_PEER_THREAD, plain, Small;
                 Options: service $crate::HarnessOptions => "harnesses.options", HarnessOptionsResult, OP_PEER, plain, Small;
             }
             cli "thread draft" DraftOperation {
@@ -254,14 +261,14 @@ macro_rules! operations {
                 service $crate::ReadFileBytes => "file.read", FileBytes, OP, plain, Bulk;
                 service $crate::ReadEntry => "entry.read", EntryContent, OP_PEER, plain, Bulk;
                 service $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER, plain, Bulk;
-                service $crate::PutBlob => "blob.put", BlobInfo, OP_PEER, plain, Bulk;
-                service $crate::CancelChild => "thread.cancel_child", ChildThread, OP, plain, Small;
-                service $crate::DelegateThread => "thread.delegate", ChildThread, OP, plain, Small;
-                service $crate::ListChildren => "threads.children", ChildThreads, OP, plain, Small;
-                service $crate::ReadChild => "thread.child", ChildThread, OP, plain, Small;
-                service $crate::ReadChildQuestion => "thread.child_question", ChildQuestion, OP, plain, Bulk;
-                service $crate::AnswerChild => "thread.answer_child", AnsweredRequest, OP, plain, Small;
-                service $crate::WaitChild => "thread.child_wait", ChildWaited, OP, plain, Small;
+                service $crate::PutBlob => "blob.put", BlobInfo, OP, plain, Bulk;
+                service $crate::CancelChild => "agent.cancel", ChildThread, OP_THREAD, plain, Small;
+                service $crate::DelegateThread => "agent.spawn", ChildThread, THREAD, plain, Small;
+                service $crate::ListChildren => "agent.list", ChildThreads, THREAD, plain, Small;
+                service $crate::ReadChild => "agent.show", ChildThread, THREAD, plain, Small;
+                service $crate::ReadChildQuestion => "agent.question", ChildQuestion, THREAD, plain, Bulk;
+                service $crate::AnswerChild => "agent.answer", AnsweredRequest, THREAD, plain, Small;
+                service $crate::WaitChild => "agent.wait", ChildWaited, THREAD, plain, Small;
                 service $crate::WaitThread => "thread.wait", WaitResult, OP_PEER, plain, Small;
                 service $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER, plain, Small;
                 service $crate::ListRequests => "requests.list", RequestPage, OP_PEER, plain, Small;
@@ -317,8 +324,20 @@ pub struct HelloRequest {
     /// The environment to reach: this server when absent or equal to it, or a
     /// configured peer the server proxies to.
     pub environment: Option<String>,
-    /// The calling environment when the caller is another viz server.
-    pub peer: Option<PeerHello>,
+    /// Who is calling.
+    pub caller: Caller,
+}
+
+/// Who opens a connection, as its handshake claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Caller {
+    /// A client of this environment's user.
+    Operator,
+    /// Another viz server.
+    Peer(PeerHello),
+    /// A thread's agent reaching its tools through `viz mcp`. Once the
+    /// handshake succeeds, the connection carries newline-delimited MCP.
+    Thread(ThreadBinding),
 }
 
 /// A peer's identity on [`HelloRequest`].

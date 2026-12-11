@@ -31,12 +31,7 @@ impl Desktop {
     /// Cancels a task; its new state arrives with the workspace's deltas.
     pub fn timeline_cancel_child(&mut self, task: ThreadId, tx: &mut Tx) {
         self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-            live.client
-                .request(&CancelChild {
-                    thread: task,
-                    parent: None,
-                })
-                .await
+            live.client.request(&CancelChild { thread: task }).await
         });
         self.finish_mutation(Some(tx), true);
     }

@@ -45,7 +45,7 @@ mod work;
 
 use agent_client_protocol::v2::schema;
 use client::Client;
-pub use client::{ForkedSession, OpenSession, SessionSetup, fork_session};
+pub use client::{ForkedSession, OpenSession, SessionSetup, ToolServer, fork_session};
 pub use connection::Protocol;
 use connection::UpdateSink;
 pub use error::Error;

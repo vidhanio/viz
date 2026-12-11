@@ -26,7 +26,7 @@ Exit status:
   5   a waited run was interrupted
   6   waiting stopped on an open question
   7   waiting timed out
-  8   the thread, subagent, project, question, or environment does not exist
+  8   the thread, project, question, or environment does not exist
   9   the server or environment is unreachable, or a submission is unconfirmed
   10  a draft changed since the revision given
   11  the thread was deleted but its worktree was not removed";
@@ -89,8 +89,6 @@ impl ClientOptions {
 #[derive(Debug, Clone)]
 pub struct Context {
     pub client: Client,
-    /// The environment the connection serves.
-    pub environment: String,
     /// Whether the server shares this machine, so its paths name local files.
     pub same_host: bool,
     pub json: bool,
@@ -110,7 +108,6 @@ impl Context {
     pub fn new(connection: Connection, options: &ClientOptions, endpoint: Endpoint) -> Self {
         Self {
             client: connection.client,
-            environment: connection.hello.environment,
             same_host: connection.same_host,
             json: options.json,
             endpoint,

@@ -53,6 +53,8 @@ pub struct Capabilities {
 
     pub additional_directories: bool,
     pub system_prompt: bool,
+    /// The harness runs MCP servers given as stdio subprocesses.
+    pub mcp_stdio: bool,
     pub image: bool,
     pub audio: bool,
     pub embedded_context: bool,
@@ -75,6 +77,7 @@ impl Capabilities {
             archive: session.archive.is_some(),
             additional_directories: session.additional_directories.is_some(),
             system_prompt: session.system_prompt.is_some(),
+            mcp_stdio: session.mcp.is_some_and(|mcp| mcp.stdio.is_some()),
             image: prompt.image.is_some(),
             audio: prompt.audio.is_some(),
             embedded_context: prompt.embedded_context.is_some(),

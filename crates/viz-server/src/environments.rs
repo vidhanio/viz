@@ -15,7 +15,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{Method, PutBlob, WireBytes};
+use viz_protocol::Method;
 use viz_rpc::{Client, Endpoint, PeerIdentity};
 
 use crate::{
@@ -26,7 +26,6 @@ use crate::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Concurrent requests to one peer, within its server's limit on a
 /// connection's outstanding requests.
 const MAX_PEER_CONCURRENCY: usize = 24;
@@ -231,45 +230,6 @@ impl Peers {
             execute_rpc(&client, params, RPC_TIMEOUT + extra_wait).await,
         )
         .map(Some)
-    }
-
-    /// Uploads a raw blob over the peer's link before a task references it.
-    pub(crate) async fn push_blob(
-        &self,
-        id: &str,
-        reference: &viz_protocol::BlobRef,
-        bytes: Vec<u8>,
-    ) -> Result<(), Error> {
-        let peer = self.require(id)?;
-        let _permit = peer
-            .permits
-            .acquire()
-            .await
-            .map_err(|error| Self::finish_error(id, error.into()))?;
-        let reply = async {
-            let client = peer.connect(false).await?;
-            match timeout(
-                UPLOAD_TIMEOUT,
-                client.request(&PutBlob {
-                    name: reference.name.clone(),
-                    mime: reference.mime.clone(),
-                    data: WireBytes(bytes),
-                }),
-            )
-            .await
-            {
-                Ok(result) => Ok::<_, PeerRpcError>(result?),
-                Err(error) => Err(error.into()),
-            }
-        }
-        .await;
-        let uploaded = Self::finish(id, reply)?;
-        if uploaded.reference.blob != reference.blob {
-            return Err(Error::invalid(format!(
-                "environment {id} returned the wrong uploaded blob digest"
-            )));
-        }
-        Ok(())
     }
 
     fn require(&self, id: &str) -> Result<&Peer, Error> {

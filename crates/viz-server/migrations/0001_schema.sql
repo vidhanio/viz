@@ -613,8 +613,7 @@ CREATE TABLE delegated_runs (
     result TEXT,
     error TEXT,
     dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
-    -- What the task asks of its child, kept until the child exists; its
-    -- attachments are `delegated_run_attachments`.
+    -- What the task asks of its child, kept until the child exists.
     input_text TEXT,
     input_project TEXT,
     input_worktree TEXT CHECK (input_worktree IN ('local', 'new', 'existing')),
@@ -638,24 +637,3 @@ CREATE TABLE delegated_runs (
 CREATE INDEX delegated_runs_child ON delegated_runs(child, seq);
 CREATE INDEX delegated_runs_parent ON delegated_runs(parent, seq);
 
--- The delegating thread's attachments a task's child receives, named as the
--- parent's prompt names them.
-CREATE TABLE delegated_run_attachments (
-    run BLOB NOT NULL REFERENCES delegated_runs(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    blob TEXT NOT NULL REFERENCES blobs(id),
-    name TEXT NOT NULL,
-    mime TEXT NOT NULL,
-    PRIMARY KEY (run, position)
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX delegated_run_attachments_blob ON delegated_run_attachments(blob);
-
--- Attachments belong to a task's input, which is forgotten once the child
--- exists or the task ends.
-CREATE TRIGGER delegated_run_input_cleared
-AFTER UPDATE OF input_text ON delegated_runs
-WHEN new.input_text IS NULL
-BEGIN
-    DELETE FROM delegated_run_attachments WHERE run = new.id;
-END;

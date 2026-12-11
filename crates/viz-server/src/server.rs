@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
-    HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello,
+    Caller, HELLO, Hello, HelloError, HelloRequest, HostId, PROTOCOL_VERSION, PeerHello,
     rpc::{ErrorCode, RequestFrame, RpcError, RpcErrorData},
 };
 use viz_rpc::PeerIdentity;
@@ -158,9 +158,9 @@ impl Server {
             .as_deref()
             .filter(|environment| *environment != self.environment)
         {
-            None => self.local(frames, hello.peer, id).await,
+            None => self.local(frames, hello.caller, id).await,
             Some(target) => {
-                if hello.peer.is_some() {
+                if !matches!(hello.caller, Caller::Operator) {
                     refuse(
                         &mut frames,
                         id,
@@ -182,12 +182,22 @@ impl Server {
     async fn local(
         self: &Arc<Self>,
         mut frames: viz_rpc::Frames<UnixStream>,
-        peer: Option<PeerHello>,
+        caller: Caller,
         id: u64,
     ) -> Result<()> {
-        let ctx = match peer {
-            None => CallCtx::operator(Principal::Local),
-            Some(PeerHello { source, delegation })
+        let ctx = match caller {
+            Caller::Operator => CallCtx::operator(Principal::Local),
+            Caller::Thread(binding) => {
+                if !self.workspace.tools.admits(&binding) {
+                    let error = Error::invalid("invalid thread binding");
+                    reply::<Hello, _>(&mut frames, id, Err(error)).await?;
+                    return Ok(());
+                }
+                reply::<Hello, _>(&mut frames, id, Ok(self.hello())).await?;
+                let ctx = CallCtx::thread(binding.thread);
+                return Ok(crate::mcp::serve(Arc::clone(self), ctx, frames.into_inner()).await?);
+            }
+            Caller::Peer(PeerHello { source, delegation })
                 if config::valid_name(&source) && source != self.environment =>
             {
                 let principal = Principal::Peer(Arc::from(source));
@@ -197,7 +207,7 @@ impl Server {
                     CallCtx::operator(principal)
                 }
             }
-            Some(_) => {
+            Caller::Peer(_) => {
                 let error = Error::invalid("invalid peer identity");
                 reply::<Hello, _>(&mut frames, id, Err(error)).await?;
                 return Ok(());
@@ -240,7 +250,7 @@ impl Server {
                 reply::<Hello, _>(&mut frames, id, Err(error)).await?;
                 return Ok(());
             }
-            result = viz_rpc::dial_peer(&endpoint, &hello) => result,
+            result = viz_rpc::dial(&endpoint, &hello) => result,
         } {
             Ok(connected) => connected,
             Err(error) => {

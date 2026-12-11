@@ -131,6 +131,20 @@ macro_rules! ids {
             }
         }
 
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "string",
+                    "pattern": concat!("^", $prefix),
+                    "description": concat!("A ", $kind, " id: `", $prefix, "` and a UUID."),
+                })
+            }
+        }
+
         /// The prefixed string in JSON; the UUID's 16 bytes in postcard.
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -192,7 +206,7 @@ pub struct BlobDigest(String);
 
 /// Client-supplied idempotency key containing 1–256 non-control Unicode
 /// characters.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String")]
 pub struct IdempotencyKey(String);
 

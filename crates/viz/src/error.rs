@@ -28,6 +28,9 @@ pub enum Error {
     Runtime(#[source] io::Error),
     #[error("reading {0}")]
     Read(&'static str, #[source] io::Error),
+    /// `viz mcp` runs only as a harness viz started runs it.
+    #[error("viz mcp needs the thread binding viz gives the harnesses it runs")]
+    NoBinding,
     #[error("checking {path}")]
     Check {
         path: PathBuf,
@@ -66,16 +69,6 @@ pub enum Error {
 
     #[error("no project matches {0}")]
     NoProject(String),
-    #[error(
-        "environment {environment} has no subagent {thread}; subagents are recorded \
-         on the environment of the thread that delegated them (select it with `--on`)"
-    )]
-    NoSubagent {
-        thread: ThreadId,
-        environment: String,
-    },
-    #[error("subagent {0} has not started")]
-    NotStarted(ThreadId),
     #[error("thread {0} is not waiting on a question")]
     NoQuestion(ThreadId),
     #[error("thread {thread} has no open question {request}")]
@@ -117,7 +110,6 @@ impl Error {
                 | viz_client::Error::Environment { .. },
             )
             | Self::NoProject(_)
-            | Self::NoSubagent { .. }
             | Self::NoQuestion(_)
             | Self::NoRequest { .. } => Exit::NotFound,
             Self::Client(
@@ -142,6 +134,7 @@ impl Error {
             | Self::Server(_)
             | Self::Runtime(_)
             | Self::Read(..)
+            | Self::NoBinding
             | Self::Check { .. }
             | Self::Write { .. }
             | Self::Output(_)
@@ -151,7 +144,6 @@ impl Error {
             | Self::ServerStart { .. }
             | Self::NoEarlierThread
             | Self::Rejected(_)
-            | Self::NotStarted(_)
             | Self::ManyQuestions { .. }
             | Self::NoOption { .. }
             | Self::NotBoolean { .. }

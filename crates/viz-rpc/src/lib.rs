@@ -14,7 +14,7 @@ pub use viz_protocol as protocol;
 pub use viz_protocol::Notification;
 
 pub use crate::{
-    client::{Client, Connection, Io, Notifications, PeerIdentity, dial_peer},
+    client::{Client, Connection, Io, Notifications, PeerIdentity, dial},
     error::{Error, Report, Result, report},
     frame::{Frames, write_frame},
 };

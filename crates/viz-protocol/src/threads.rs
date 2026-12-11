@@ -62,7 +62,7 @@ pub struct ThreadSummary {
 }
 
 /// Project, checkout, and initial runner options for a new thread.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Placement {
     /// Registered project directory, if specified.
     pub project: Option<String>,
@@ -70,7 +70,9 @@ pub struct Placement {
     pub worktree: Option<WorktreeTarget>,
     /// Configured runner. Omit to use the workspace default.
     pub harness: Option<String>,
+    /// Model, as the harness lists it. Omit for the harness's default.
     pub model: Option<String>,
+    /// Thinking level, as the model lists it. Omit for the model's default.
     pub thinking: Option<String>,
 }
 

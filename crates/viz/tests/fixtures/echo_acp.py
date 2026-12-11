@@ -36,6 +36,8 @@ speed = "standard"
 additional_dirs = []
 subagents_advertised = False
 last_session_id = None
+# The MCP servers each session was opened with, by session id.
+mcp_servers = {}
 # Run after the current response is sent, as output with no prompt running.
 after_response = []
 # Failed prompt invocations seen anywhere under this checkout, so a resend is
@@ -121,12 +123,12 @@ def dispatch(method, params):
         if os.environ.get("ECHO_ACP_NO_FORK"):
             raise ValueError("unsupported ACP method: session/fork")
         additional_dirs = list(params.get("additionalDirectories") or [])
-        return {
-            "sessionId": f"fork-{params['sessionId']}-{uuid.uuid4().hex}",
-            "configOptions": config_options(),
-        }
+        forked = f"fork-{params['sessionId']}-{uuid.uuid4().hex}"
+        mcp_servers[forked] = params.get("mcpServers") or []
+        return {"sessionId": forked, "configOptions": config_options()}
     if method == "session/load" and str(params.get("sessionId", "")).startswith("fork-"):
         additional_dirs = list(params.get("additionalDirectories") or [])
+        mcp_servers[params["sessionId"]] = params.get("mcpServers") or []
         return {"configOptions": config_options()}
     if method in ("session/new", "session/set_config_option"):
         if method == "session/set_config_option":
@@ -143,6 +145,7 @@ def dispatch(method, params):
         if method == "session/new":
             response["sessionId"] = f"echo-{uuid.uuid4().hex}"
             last_session_id = response["sessionId"]
+            mcp_servers[last_session_id] = params.get("mcpServers") or []
             additional_dirs = list(params.get("additionalDirectories") or [])
             system_prompt = "".join(
                 block["text"]
@@ -161,10 +164,13 @@ def dispatch(method, params):
         if prompt == "configured":
             prompt = f"{model}/{effort}" if model == "deep" else model
         if prompt == "delegate":
-            delegate()
+            delegate(params["sessionId"])
+        if prompt.startswith("mcp "):
+            name, _, arguments = prompt.removeprefix("mcp ").partition(" ")
+            prompt = mcp_call(params["sessionId"], name, json.loads(arguments or "{}"))
         if prompt == "context":
-            told = "viz agent spawn" in system_prompt
-            inherited = "VIZ_THREAD" in os.environ
+            told = "viz tools" in system_prompt
+            inherited = "VIZ_SOCKET" in os.environ
             prompt = f"thread={own_thread()} told={told} inherited={inherited}"
         if prompt == "auth-required":
             raise AuthRequired("credentials must be renewed")
@@ -306,27 +312,68 @@ def failure_tool(session_id):
 
 
 def own_thread():
-    """The thread id the system prompt tells the agent to pass as --parent."""
-    found = re.search(r"--parent (thr_[0-9A-Za-z_-]+)", system_prompt)
+    """The thread the system prompt says the agent runs as."""
+    found = re.search(r"as thread (thr_[0-9A-Za-z_-]+)", system_prompt)
     return found.group(1) if found else None
 
 
-def delegate():
-    """Delegates the same task twice through the viz CLI on PATH, as the
-    thread the system prompt names; the shared key makes the second call
-    return the first task."""
+def mcp_call(session_id, name, arguments):
+    """Calls viz tool `name` as a harness does: runs the session's `viz` MCP
+    server, initializes it, and calls the tool. Returns the tool's text, led
+    by `error: ` when it failed."""
+    server = next(
+        (server for server in mcp_servers.get(session_id, []) if server.get("name") == "viz"),
+        None,
+    )
+    if server is None:
+        return "error: no viz tools"
+    env = dict(os.environ)
+    env.update({variable["name"]: variable["value"] for variable in server.get("env", [])})
+    process = subprocess.Popen(
+        [server["command"], *server.get("args", [])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env=env,
+        text=True,
+    )
+
+    def message(body):
+        process.stdin.write(json.dumps({"jsonrpc": "2.0", **body}) + "\n")
+        process.stdin.flush()
+
+    def request(id, method, params):
+        message({"id": id, "method": method, "params": params})
+        return json.loads(process.stdout.readline())
+
+    try:
+        request(1, "initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "viz-echo", "version": "1"},
+        })
+        message({"method": "notifications/initialized"})
+        if name == "tools":
+            listed = request(2, "tools/list", {})["result"]["tools"]
+            return " ".join(sorted(tool["name"] for tool in listed))
+        reply = request(2, "tools/call", {"name": name, "arguments": arguments})
+    finally:
+        process.stdin.close()
+        process.wait()
+    if "error" in reply:
+        return f"error: {reply['error']['message']}"
+    text = "".join(block["text"] for block in reply["result"]["content"])
+    return f"error: {text}" if reply["result"].get("isError") else text
+
+
+def delegate(session_id):
+    """Delegates the same task twice through the session's viz tools; the
+    shared key makes the second call return the first task."""
     for _ in range(2):
-        subprocess.run(
-            [
-                "viz", "agent", "spawn",
-                "--parent", own_thread(),
-                "--title", "Fixture child",
-                "--key", "668ebb2f-66a4-4b1a-9aeb-98687394bde8",
-                "fixture child",
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        mcp_call(session_id, "agent_spawn", {
+            "text": "fixture child",
+            "title": "Fixture child",
+            "request_id": "668ebb2f-66a4-4b1a-9aeb-98687394bde8",
+        })
 
 
 def update(session_id, body):

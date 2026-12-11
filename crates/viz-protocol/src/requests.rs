@@ -303,7 +303,9 @@ pub struct RemoveProject {
 }
 
 /// List the harnesses this environment runs, and their options.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 #[expect(
     clippy::empty_structs_with_brackets,

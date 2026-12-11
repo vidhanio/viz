@@ -3,8 +3,8 @@
 //! SQLite is the single source of truth for:
 //! - Content-addressed blobs (`$STATE/<env>/blobs/sha256/<ab>/<hex>`), swept by
 //!   mark-and-sweep GC once older than one hour and unreferenced by
-//!   `entries.payload_blob`, `entry_blobs`, `draft_prompt_refs`,
-//!   `run_prompt_refs`, or `delegated_run_attachments`.
+//!   `entries.payload_blob`, `entry_blobs`, `draft_prompt_refs` or
+//!   `run_prompt_refs`.
 //! - Materialized read-only harness attachment directories
 //!   (`$STATE/<env>/attachments/<thread>`), owned by `threads.id`.
 //! - Projectless scratch directories (`$STATE/<env>/scratch/<thread>`), owned
@@ -86,7 +86,6 @@ impl BlobCandidate {
                AND NOT EXISTS (SELECT 1 FROM entry_blobs WHERE blob = blobs.id)
                AND NOT EXISTS (SELECT 1 FROM draft_prompt_refs WHERE blob_id = blobs.id)
                AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = blobs.id)
-               AND NOT EXISTS (SELECT 1 FROM delegated_run_attachments WHERE blob = blobs.id)
              LIMIT ?2",
             cutoff,
             limit,
@@ -109,10 +108,7 @@ impl BlobCandidate {
                        AND NOT EXISTS (SELECT 1 FROM entries WHERE payload_blob = ?1)
                        AND NOT EXISTS (SELECT 1 FROM entry_blobs WHERE blob = ?1)
                        AND NOT EXISTS (SELECT 1 FROM draft_prompt_refs WHERE blob_id = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = ?1)
-                       AND NOT EXISTS (
-                           SELECT 1 FROM delegated_run_attachments WHERE blob = ?1
-                       )",
+                       AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = ?1)",
                     id,
                     cutoff,
                 )

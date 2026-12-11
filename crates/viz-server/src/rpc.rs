@@ -24,6 +24,9 @@ pub(crate) enum Principal {
     Local,
     /// Peer environment asserted by a caller on the private Unix socket.
     Peer(Arc<str>),
+    /// A thread's agent, through its MCP tools, by a binding this server
+    /// minted.
+    Thread(viz_protocol::ThreadId),
 }
 
 /// Authenticated caller context threaded through every RPC dispatch and
@@ -42,6 +45,28 @@ impl CallCtx {
             principal,
             scope: viz_protocol::MethodScope::OPERATOR,
         }
+    }
+
+    /// Context for a thread's agent: its tools act as `thread`.
+    pub(crate) const fn thread(thread: viz_protocol::ThreadId) -> Self {
+        Self {
+            principal: Principal::Thread(thread),
+            scope: viz_protocol::MethodScope::THREAD,
+        }
+    }
+
+    /// The thread a call acts as: the caller, when a thread's agent calls.
+    pub(crate) const fn caller_thread(&self) -> Option<viz_protocol::ThreadId> {
+        match self.principal {
+            Principal::Thread(thread) => Some(thread),
+            Principal::Local | Principal::Peer(_) => None,
+        }
+    }
+
+    /// The thread a thread-only call acts as.
+    pub(crate) fn require_thread(&self) -> Result<viz_protocol::ThreadId, Error> {
+        self.caller_thread()
+            .ok_or_else(|| Error::invalid("only a thread's agent can call this"))
     }
 
     /// Context for a peer acting as itself: delegating, or reading threads
@@ -76,7 +101,7 @@ impl CallCtx {
             {
                 Some(source)
             }
-            Principal::Peer(_) | Principal::Local => None,
+            Principal::Peer(_) | Principal::Local | Principal::Thread(_) => None,
         }
     }
 

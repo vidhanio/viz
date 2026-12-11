@@ -640,9 +640,9 @@ async fn gc_races_same_digest_put_and_scratch_project_adoption() {
     collector.await.expect("join gc").expect("gc pass");
     let republished = putter.await.expect("join put").expect("republish succeeds");
     assert_eq!(republished.reference.blob.as_str(), digest);
-    let read_back = sim
+    let (read_back, _, _) = sim
         .ws
-        .read_blob(&digest, 1024)
+        .read_blob_content(&republished.reference.blob, 1024)
         .await
         .expect("readable after GC race");
     assert_eq!(read_back, payload);

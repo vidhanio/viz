@@ -37,6 +37,7 @@ mod simulations;
 mod state_dir;
 mod supervisor;
 pub(crate) mod threads;
+mod tools;
 pub(crate) mod transcript;
 
 use std::{
@@ -105,7 +106,7 @@ pub(crate) struct Workspace {
     /// Paths transiently held across filesystem work.
     pub(crate) reservations: reservations::Reservations,
     checks: tokio::sync::mpsc::UnboundedSender<String>,
-    agent: sessions::AgentContext,
+    pub(crate) tools: tools::ThreadTools,
     pub(crate) closing: CancellationToken,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
@@ -256,7 +257,7 @@ impl Workspace {
             catalog,
             reservations,
             checks,
-            agent: sessions::AgentContext::new(&config.environment, &config.socket),
+            tools: tools::ThreadTools::new(&config.environment, &config.socket),
             closing,
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
@@ -476,14 +477,6 @@ impl Workspace {
                 () = Change::next_touching(&mut changes, &watched) => {},
             }
         }
-    }
-
-    pub(crate) async fn read_blob(&self, blob_id: &str, max_bytes: u64) -> Result<Vec<u8>, Error> {
-        self.blobs
-            .open_blob(blob_id)
-            .await?
-            .read(max_bytes.min(viz_protocol::limits::ATTACHMENT_TOTAL_BYTES as u64))
-            .await
     }
 
     /// Stores one whole content-addressed blob and returns its metadata.

@@ -215,7 +215,6 @@ const TABLES: &[(&str, Disposition)] = &[
         ]),
     ),
     // A task's attachments are read once, when its child launches.
-    ("delegated_run_attachments", Unobserved),
 ];
 
 /// `SQLx`'s record of applied migrations.

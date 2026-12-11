@@ -69,7 +69,7 @@ pub enum ThreadCommand {
         command: DraftOperation,
     },
     /// Answer a question a thread is waiting on, as the user. A delegating
-    /// agent answers its subagent with `viz agent answer`.
+    /// agent answers its subagent with its `agent_answer` tool.
     Answer {
         thread: ThreadId,
         /// The question to answer, when several are open.

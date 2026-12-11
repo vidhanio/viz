@@ -1,0 +1,244 @@
+//! A thread's viz tools, over MCP.
+//!
+//! A connection whose handshake presents a thread binding carries
+//! newline-delimited JSON-RPC from then on: the MCP session of that thread's
+//! `viz mcp`. Its tools are the registry's operations open to threads
+//! ([`MethodScope::THREAD`]), each acting as the bound thread. A tool's name
+//! is its operation's, dotted names joined with `_`, and its description and
+//! input schema derive from the operation's params type.
+
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader},
+    sync::{OwnedSemaphorePermit, mpsc},
+    task::JoinSet,
+};
+use viz_protocol::{Method, MethodScope, Payload, flat_operations};
+
+use crate::{
+    error::Error,
+    rpc::{CallCtx, Handle},
+    server::Server,
+};
+
+/// The MCP version this server speaks when the client asks for none it
+/// knows.
+const PROTOCOL: &str = "2025-06-18";
+
+type ToolResult<'a> = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send + 'a>>;
+
+/// One operation, as a tool.
+struct Tool {
+    operation: &'static str,
+    /// Its params type's JSON Schema, description included.
+    schema: fn() -> schemars::Schema,
+    call: for<'a> fn(&'a Server, &'a CallCtx, Value) -> ToolResult<'a>,
+}
+
+impl Tool {
+    fn name(&self) -> String {
+        self.operation.replace('.', "_")
+    }
+
+    /// The tool as `tools/list` describes it.
+    fn describe(&self) -> Value {
+        let mut schema = (self.schema)();
+        let description = schema.remove("description");
+        schema.remove("$schema");
+        schema.remove("title");
+        json!({
+            "name": self.name(),
+            "description": description,
+            "inputSchema": schema,
+        })
+    }
+}
+
+/// The call's input, admitted for `ctx`, with a bulk permit when its payload
+/// needs one, held until it ends.
+fn admit<M: Method>(
+    server: &Server,
+    ctx: &CallCtx,
+    arguments: Value,
+) -> Result<(M, Option<OwnedSemaphorePermit>), Error> {
+    ctx.authorize::<M>()?;
+    let input = serde_json::from_value(arguments)
+        .map_err(|error| Error::invalid(format!("invalid arguments: {error}")))?;
+    let bulk =
+        match M::PAYLOAD {
+            Payload::Small => None,
+            Payload::Bulk => Some(Arc::clone(&server.bulk).try_acquire_owned().map_err(
+                |error| Error::unavailable(format!("too many bulk transfers in flight: {error}")),
+            )?),
+        };
+    Ok((input, bulk))
+}
+
+/// Generates the tool table from the registry: every operation open to
+/// threads. An operation outside the arms below must not be open to them,
+/// so a new thread scope fails to compile until it is listed here.
+macro_rules! tools {
+    // Built for each concrete type, which shows its handler's future `Send`.
+    (@of $params:ty) => {
+        Some(Tool {
+            operation: <$params as Method>::NAME,
+            schema: || schemars::SchemaGenerator::default().into_root_schema_for::<$params>(),
+            call: |server, ctx, arguments| {
+                Box::pin(async move {
+                    let (input, _bulk) = admit::<$params>(server, ctx, arguments)?;
+                    let response = Handle::<$params>::handle(server, ctx, input).await?;
+                    Ok(serde_json::to_value(<$params as Method>::response_value(response))?)
+                })
+            },
+        })
+    };
+    (@tool $params:ty, THREAD) => { tools!(@of $params) };
+    (@tool $params:ty, OP_THREAD) => { tools!(@of $params) };
+    (@tool $params:ty, OP_PEER_THREAD) => { tools!(@of $params) };
+    (@tool $params:ty, $scope:ident) => {{
+        const {
+            assert!(!<$params as Method>::SCOPE.intersects(MethodScope::THREAD));
+        }
+        None
+    }};
+    ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident, $payload:ident;)*) => {
+        fn tools() -> Vec<Tool> {
+            [$(tools!(@tool $params, $scope)),*].into_iter().flatten().collect()
+        }
+    };
+}
+
+viz_protocol::operations!(flat_operations, tools);
+
+/// One JSON-RPC message from the client.
+#[derive(Debug, Deserialize)]
+struct Message {
+    /// Present on a request, absent on a notification.
+    id: Option<Value>,
+    method: Option<String>,
+    #[serde(default)]
+    params: Value,
+}
+
+/// Serves the MCP session of the thread `ctx` acts as on `stream` until the
+/// client closes it. Each request runs on its own, so a long wait leaves the
+/// rest answerable; a cancelled request's reply is dropped.
+pub(crate) async fn serve<S>(server: Arc<Server>, ctx: CallCtx, stream: S) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut lines = BufReader::new(reader).lines();
+    let (finish, mut finished) = mpsc::unbounded_channel::<(String, Value)>();
+    let mut running = JoinSet::new();
+    let mut in_flight = HashMap::new();
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line? else { break };
+                let message = match serde_json::from_str::<Message>(&line) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        let reply = failure(&Value::Null, -32700, &error.to_string());
+                        write(&mut writer, &reply).await?;
+                        continue;
+                    }
+                };
+                match (message.id, message.method.as_deref()) {
+                    (Some(id), Some(_)) => {
+                        let server = Arc::clone(&server);
+                        let ctx = ctx.clone();
+                        let finish = finish.clone();
+                        let key = id.to_string();
+                        let task = running.spawn(async move {
+                            let reply = answer(&server, &ctx, &id, message.method.as_deref(), message.params).await;
+                            drop(finish.send((id.to_string(), reply)));
+                        });
+                        in_flight.insert(key, task);
+                    }
+                    (None, Some("notifications/cancelled")) => {
+                        let cancelled = message.params.get("requestId").map(Value::to_string);
+                        if let Some(task) = cancelled.and_then(|id| in_flight.remove(&id)) {
+                            task.abort();
+                        }
+                    }
+                    // Other notifications, and replies to requests this
+                    // server never sends, need nothing.
+                    _ => {}
+                }
+            }
+            Some((id, reply)) = finished.recv() => {
+                if in_flight.remove(&id).is_some() {
+                    write(&mut writer, &reply).await?;
+                }
+            }
+            Some(_) = running.join_next() => {}
+        }
+    }
+    running.shutdown().await;
+    Ok(())
+}
+
+async fn write<W: AsyncWrite + Unpin>(writer: &mut W, reply: &Value) -> std::io::Result<()> {
+    let mut line = reply.to_string();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await
+}
+
+/// The reply to request `id`.
+async fn answer(
+    server: &Server,
+    ctx: &CallCtx,
+    id: &Value,
+    method: Option<&str>,
+    params: Value,
+) -> Value {
+    let result = match method {
+        Some("initialize") => {
+            let asked = params.get("protocolVersion").and_then(Value::as_str);
+            json!({
+                "protocolVersion": asked.unwrap_or(PROTOCOL),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "viz", "version": env!("CARGO_PKG_VERSION") },
+            })
+        }
+        Some("ping") => json!({}),
+        Some("tools/list") => {
+            json!({ "tools": tools().iter().map(Tool::describe).collect::<Vec<_>>() })
+        }
+        Some("tools/call") => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(tool) = tools().into_iter().find(|tool| tool.name() == name) else {
+                return failure(id, -32602, &format!("unknown tool {name:?}"));
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            // A tool's failure is its result, for the agent to read.
+            match (tool.call)(server, ctx, arguments).await {
+                Ok(value) => json!({
+                    "content": [{ "type": "text", "text": value.to_string() }],
+                    "isError": false,
+                }),
+                Err(error) => json!({
+                    "content": [{ "type": "text", "text": viz_rpc::report(&error) }],
+                    "isError": true,
+                }),
+            }
+        }
+        _ => return failure(id, -32601, "method not found"),
+    };
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn failure(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}

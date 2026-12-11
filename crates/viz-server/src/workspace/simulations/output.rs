@@ -103,7 +103,6 @@ async fn turn(
         config,
         setup: viz_acp::SessionSetup::new(&sim.config.cwd),
         operation: viz_acp::OpenSession::New,
-        env: &[],
         events: viz_acp::ClientEvents {
             requests: None,
             notices: None,

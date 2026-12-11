@@ -17,6 +17,7 @@ agent-client-protocol = "~5.6.1"
 anstyle-parse = "1"
 anyhow = "1"
 base64 = "0.23"
+blake3 = "1"
 bytes = "1"
 clap = "4"
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
@@ -56,6 +57,7 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 rfd = { version = "0.18", default-features = false }
 rustix = "1"
+schemars = "1"
 sd-notify = "0.5"
 secrecy = { version = "0.10", features = ["serde"] }
 serde = "1"

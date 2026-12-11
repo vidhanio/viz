@@ -108,6 +108,8 @@ pub const fn capabilities(initialized: &wire::InitializeResponse) -> Capabilitie
         archive: session.archive.is_some(),
         additional_directories: session.additional_directories.is_some(),
         system_prompt: session.system_prompt.is_some(),
+        // Every v1 harness runs stdio MCP servers.
+        mcp_stdio: true,
         image: prompt.image,
         audio: prompt.audio,
         embedded_context: prompt.embedded_context,

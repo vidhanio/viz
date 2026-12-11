@@ -144,16 +144,6 @@ impl KeyArgs {
     pub fn key(self) -> IdempotencyKey {
         self.key.unwrap_or_else(IdempotencyKey::generate)
     }
-
-    /// A lost reply means the work may have started: retrying under `key`
-    /// is the safe way to find out.
-    pub fn unconfirmed(error: viz_client::Error, key: &IdempotencyKey) -> Error {
-        if let viz_client::Error::Closed(_) = error {
-            Error::Unconfirmed { key: key.clone() }
-        } else {
-            error.into()
-        }
-    }
 }
 
 /// Work the server accepted, and the key that names it: repeating the

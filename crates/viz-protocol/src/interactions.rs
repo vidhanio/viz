@@ -74,7 +74,7 @@ impl RequestBody {
 }
 
 /// A reply to a pending request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestAnswer {
     /// Answer a question with values for its fields.
@@ -84,7 +84,7 @@ pub enum RequestAnswer {
 }
 
 /// A form field's value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FormValue {
     Boolean(bool),

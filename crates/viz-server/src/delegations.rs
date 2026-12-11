@@ -18,9 +18,9 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
     ChildWaited, DelegateThread, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched,
-    ListRequests, Prompt, PromptAttachment, ReadRequestBody, RequestBodyView, RequestState, RunId,
-    RunRequest, RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitEnd,
-    WaitResult, WaitThread, WaitUntil,
+    ListRequests, Prompt, ReadRequestBody, RequestBodyView, RequestState, RunId, RunRequest,
+    RunState, RunStatus, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitResult,
+    WaitThread, WaitUntil,
 };
 
 use crate::{
@@ -141,9 +141,9 @@ impl Delegations {
     /// recorded; one that cannot reach its environment yet is retried.
     pub(crate) async fn delegate(
         self: &Arc<Self>,
+        parent: ThreadId,
         input: DelegateThread,
     ) -> Result<ChildThread, Error> {
-        let parent = input.parent;
         let environment = input
             .environment
             .unwrap_or_else(|| self.peers.local.clone());
@@ -162,7 +162,6 @@ impl Delegations {
             text: input.text,
             placement: input.placement,
             thread: input.thread,
-            attachments: input.attachments,
         };
         let request_id = input.request_id.map(|key| key.as_str().to_owned());
         let (reply, result) = oneshot::channel();
@@ -447,34 +446,6 @@ impl Delegations {
         self.workspace.delegation_finished(id, outcome).await
     }
 
-    /// Prepares the delegated prompt, pushing any attachments to a remote peer.
-    async fn build_prompt(
-        &self,
-        environment: &str,
-        text: String,
-        attachments: Vec<viz_protocol::BlobRef>,
-    ) -> Result<Prompt, Error> {
-        let local = environment == self.peers.local;
-        let mut prompt = Prompt::new(text);
-        for info in self.workspace.attachment_infos(attachments).await? {
-            if !local {
-                let bytes = self
-                    .workspace
-                    .read_blob(info.reference.blob.as_str(), info.size)
-                    .await?;
-                self.peers
-                    .push_blob(environment, &info.reference, bytes)
-                    .await?;
-            }
-            prompt.append_attachment(PromptAttachment {
-                id: info.reference.blob.to_string(),
-                name: info.reference.name,
-                mime: info.reference.mime,
-            });
-        }
-        Ok(prompt)
-    }
-
     /// Launches the task's child, or gives the task to its earlier child.
     async fn launch(&self, task: &DelegatedRun) -> Result<Option<Launched>, Error> {
         let input = task
@@ -482,9 +453,7 @@ impl Delegations {
             .clone()
             .ok_or_else(|| Error::corrupt("an unlaunched task lost its request"))?;
         let local = task.environment == self.peers.local;
-        let prompt = self
-            .build_prompt(&task.environment, input.text, input.attachments)
-            .await?;
+        let prompt = Prompt::new(input.text);
         let key = task.delivery_key()?;
         let prepare = || self.workspace.begin_delivery(task.id);
         if let Some(child) = input.thread {
@@ -560,30 +529,38 @@ impl Delegations {
         }
     }
 
+    /// Task `run` of child `id`, else its latest. A thread `caller` sees only
+    /// the tasks it delegated; the operator sees every task.
+    async fn task(
+        &self,
+        caller: Option<ThreadId>,
+        id: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<DelegatedRun, Error> {
+        self.workspace
+            .child(id, run)
+            .await?
+            .filter(|task| caller.is_none_or(|caller| caller == task.parent))
+            .ok_or(Error::NoChild(id))
+    }
+
     pub(crate) async fn read(
         &self,
+        caller: Option<ThreadId>,
         id: ThreadId,
         run: Option<RunId>,
     ) -> Result<ChildThread, Error> {
-        let delivery = self
-            .workspace
-            .child(id, run)
-            .await?
-            .ok_or(Error::NoChild(id))?;
-        Ok(self.wire(&delivery))
+        Ok(self.wire(&self.task(caller, id, run).await?))
     }
 
-    /// The child's owner, validated against the delegation record.
+    /// A task whose child has started.
     async fn child(
         &self,
+        caller: Option<ThreadId>,
         id: ThreadId,
         run: Option<RunId>,
     ) -> Result<(DelegatedRun, ThreadId), Error> {
-        let task = self
-            .workspace
-            .child(id, run)
-            .await?
-            .ok_or(Error::NoChild(id))?;
+        let task = self.task(caller, id, run).await?;
         if !task.started {
             return Err(Error::invalid(format!("child thread {id} has not started")));
         }
@@ -594,10 +571,11 @@ impl Delegations {
     /// runs, its body inline.
     pub(crate) async fn question(
         &self,
+        caller: Option<ThreadId>,
         id: ThreadId,
         run: Option<RunId>,
     ) -> Result<Option<RunRequest>, Error> {
-        let (task, thread) = self.child(id, run).await?;
+        let (task, thread) = self.child(caller, id, run).await?;
         let Some(mut question) = self.open_question(&task, thread).await? else {
             return Ok(None);
         };
@@ -614,10 +592,12 @@ impl Delegations {
     /// across steering, or for its child to ask a question.
     pub(crate) async fn wait_child(
         &self,
+        caller: Option<ThreadId>,
         thread: ThreadId,
         mut run: Option<RunId>,
         timeout: Duration,
     ) -> Result<ChildWaited, Error> {
+        self.task(caller, thread, run).await?;
         let deadline = time::Instant::now() + timeout;
         let mut changes = self.workspace.subscribe();
         // A local child's questions arrive as its own changes. A remote
@@ -748,13 +728,13 @@ impl Delegations {
         }
     }
 
-    /// Answers the task's child as `input.parent`, which must have delegated
-    /// it.
-    pub(crate) async fn answer(&self, input: AnswerChild) -> Result<AnsweredRequest, Error> {
-        let (task, thread) = self.child(input.thread, None).await?;
-        if task.parent != input.parent {
-            return Err(Error::NoChild(input.thread));
-        }
+    /// Answers the task's child as `parent`, which must have delegated it.
+    pub(crate) async fn answer(
+        &self,
+        parent: ThreadId,
+        input: AnswerChild,
+    ) -> Result<AnsweredRequest, Error> {
+        let (task, thread) = self.child(Some(parent), input.thread, None).await?;
         let answer = AnswerRequest {
             thread,
             request: input.request,

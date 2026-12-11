@@ -72,7 +72,6 @@ impl Default for Harnesses {
 pub struct LaunchRequest<'a> {
     pub config: &'a HarnessConfig,
     pub cwd: &'a Path,
-    pub env: &'a [(String, String)],
     pub actor: Actor,
     pub lines: mpsc::Receiver<String>,
     pub stop: CancellationToken,
@@ -81,7 +80,6 @@ pub struct LaunchRequest<'a> {
 struct Launch {
     config: HarnessConfig,
     cwd: PathBuf,
-    env: Vec<(String, String)>,
     secrets: BTreeMap<String, viz_config::SecretString>,
     actor: Actor,
     lines: mpsc::Receiver<String>,
@@ -98,7 +96,6 @@ impl Harnesses {
         let LaunchRequest {
             config,
             cwd,
-            env,
             actor,
             lines,
             stop,
@@ -115,7 +112,6 @@ impl Harnesses {
             .send(Launch {
                 config: config.clone(),
                 cwd: cwd.to_owned(),
-                env: env.to_vec(),
                 secrets,
                 actor,
                 lines,
@@ -156,7 +152,6 @@ async fn supervisor(
         let Launch {
             config,
             cwd,
-            env,
             secrets,
             actor,
             lines,
@@ -166,7 +161,7 @@ async fn supervisor(
         if reply.is_closed() {
             continue;
         }
-        let result = Harness::spawn(&config, &cwd, &env, &secrets, exits.clone()).map(|harness| {
+        let result = Harness::spawn(&config, &cwd, &secrets, exits.clone()).map(|harness| {
             let dead = CancellationToken::new();
             let live = actors.token();
             let workspace = closing.clone();
@@ -256,12 +251,11 @@ struct Harness {
 }
 
 impl Harness {
-    /// Starts the harness with the runtime environment, `env` (viz's own
-    /// variables, which win over the runtime's), and its configured secrets.
+    /// Starts the harness with the runtime environment and its configured
+    /// secrets.
     fn spawn(
         config: &HarnessConfig,
         cwd: &Path,
-        env: &[(String, String)],
         secrets: &BTreeMap<String, viz_config::SecretString>,
         exits: ExitWatcher,
     ) -> Result<Self> {
@@ -271,8 +265,7 @@ impl Harness {
             .args(&config.args)
             .current_dir(cwd)
             .env_clear()
-            .envs(runtime_env())
-            .envs(env.iter().map(|(name, value)| (name, value)));
+            .envs(runtime_env());
         for (name, value) in secrets {
             command.env(name, viz_config::ExposeSecret::expose_secret(value));
         }

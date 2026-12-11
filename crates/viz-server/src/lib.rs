@@ -12,6 +12,7 @@ mod daemon;
 mod delegations;
 mod environments;
 mod error;
+mod mcp;
 mod rpc;
 mod server;
 mod wire;

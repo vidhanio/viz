@@ -96,42 +96,55 @@ impl Handle<PutBlob> for Server {
 }
 
 impl Handle<CancelChild> for Server {
-    async fn handle(&self, _: &CallCtx, input: CancelChild) -> Result<ChildThread, Error> {
-        self.delegations.cancel(input.thread, input.parent).await
+    async fn handle(&self, ctx: &CallCtx, input: CancelChild) -> Result<ChildThread, Error> {
+        self.delegations
+            .cancel(input.thread, ctx.caller_thread())
+            .await
     }
 }
 
 impl Handle<DelegateThread> for Server {
-    async fn handle(&self, _: &CallCtx, input: DelegateThread) -> Result<ChildThread, Error> {
-        self.delegations.delegate(input).await
+    async fn handle(&self, ctx: &CallCtx, input: DelegateThread) -> Result<ChildThread, Error> {
+        self.delegations
+            .delegate(ctx.require_thread()?, input)
+            .await
     }
 }
 
 impl Handle<ListChildren> for Server {
-    async fn handle(&self, _: &CallCtx, input: ListChildren) -> Result<ChildThreads, Error> {
+    async fn handle(&self, ctx: &CallCtx, _: ListChildren) -> Result<ChildThreads, Error> {
         Ok(ChildThreads {
-            children: self.delegations.list(input.parent).await?,
+            children: self.delegations.list(ctx.caller_thread()).await?,
         })
     }
 }
 
 impl Handle<ReadChild> for Server {
-    async fn handle(&self, _: &CallCtx, input: ReadChild) -> Result<ChildThread, Error> {
-        self.delegations.read(input.thread, input.run).await
+    async fn handle(&self, ctx: &CallCtx, input: ReadChild) -> Result<ChildThread, Error> {
+        self.delegations
+            .read(ctx.caller_thread(), input.thread, input.run)
+            .await
     }
 }
 
 impl Handle<ReadChildQuestion> for Server {
-    async fn handle(&self, _: &CallCtx, input: ReadChildQuestion) -> Result<ChildQuestion, Error> {
+    async fn handle(
+        &self,
+        ctx: &CallCtx,
+        input: ReadChildQuestion,
+    ) -> Result<ChildQuestion, Error> {
         Ok(ChildQuestion {
-            question: self.delegations.question(input.thread, input.run).await?,
+            question: self
+                .delegations
+                .question(ctx.caller_thread(), input.thread, input.run)
+                .await?,
         })
     }
 }
 
 impl Handle<AnswerChild> for Server {
-    async fn handle(&self, _: &CallCtx, input: AnswerChild) -> Result<AnsweredRequest, Error> {
-        self.delegations.answer(input).await
+    async fn handle(&self, ctx: &CallCtx, input: AnswerChild) -> Result<AnsweredRequest, Error> {
+        self.delegations.answer(ctx.require_thread()?, input).await
     }
 }
 
@@ -149,9 +162,10 @@ impl Handle<WaitThread> for Server {
 }
 
 impl Handle<WaitChild> for Server {
-    async fn handle(&self, _: &CallCtx, input: WaitChild) -> Result<ChildWaited, Error> {
+    async fn handle(&self, ctx: &CallCtx, input: WaitChild) -> Result<ChildWaited, Error> {
+        let timeout = wait_timeout(input.timeout_ms)?;
         self.delegations
-            .wait_child(input.thread, input.run, wait_timeout(input.timeout_ms)?)
+            .wait_child(ctx.caller_thread(), input.thread, input.run, timeout)
             .await
     }
 }

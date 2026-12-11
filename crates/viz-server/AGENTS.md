@@ -14,6 +14,6 @@ Follow the root `AGENTS.md` first.
   cargo run -p viz -- tui --config "$config"
   ```
 
-  Always pass `--config`, not `$VIZ_CONFIG`: inside a viz harness, `$VIZ_SOCKET` outranks `$VIZ_CONFIG` and reaches the real daemon. Append real `[server.harnesses.*]` tables to the sandbox config for provider-specific behavior. Reuse a sandbox with `scripts/sandbox <dir>`. Track the server's PID, kill only processes you started, and delete the directory afterward. To test a migration, copy a real state database into the sandbox's `state/<environment>/` rather than opening the original.
+  Always pass `--config`, not `$VIZ_CONFIG`: `$VIZ_SOCKET`, when set, outranks `$VIZ_CONFIG` and reaches the real daemon. Append real `[server.harnesses.*]` tables to the sandbox config for provider-specific behavior. Reuse a sandbox with `scripts/sandbox <dir>`. Track the server's PID, kill only processes you started, and delete the directory afterward. To test a migration, copy a real state database into the sandbox's `state/<environment>/` rather than opening the original.
 
 - **ACP smoke test.** Run `cargo test -p viz --no-default-features --test acp_smoke` in the dev shell; it needs neither the desktop app nor the TUI. It starts the real server with `viz server` on a private temporary socket, drives it through `viz-client`, and checks prompt delivery, replay after reconnect, and automatic permission approval. The fixture is `crates/viz/tests/fixtures/echo_acp.py`.

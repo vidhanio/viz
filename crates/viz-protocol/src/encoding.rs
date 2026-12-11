@@ -111,6 +111,17 @@ impl<'de> Visitor<'de> for BytesVisitor {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Json<T>(pub T);
 
+/// Described as the JSON it carries.
+impl<T: schemars::JsonSchema> schemars::JsonSchema for Json<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        T::json_schema(generator)
+    }
+}
+
 /// Any JSON value.
 pub type JsonValue = Json<serde_json::Value>;
 /// A JSON object.

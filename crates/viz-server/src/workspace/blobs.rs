@@ -21,8 +21,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 use viz_protocol::{
-    BlobDigest, BlobInfo, BlobRef, Body, ContentKind, LiveTurn, Media, MediaBlob, Prompt,
-    PromptRef, limits,
+    BlobDigest, Body, ContentKind, LiveTurn, Media, MediaBlob, Prompt, PromptRef, limits,
 };
 
 use super::{
@@ -201,14 +200,6 @@ impl BlobStore {
             .await?;
         drop(ownership);
         Ok(blob)
-    }
-
-    pub(super) async fn open_blob(&self, id: &str) -> Result<BlobFile, Error> {
-        let blobs = self.clone();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || blobs.open_file(&id))
-            .await
-            .map_err(Error::worker("blob opener"))?
     }
 
     pub(super) fn open_file(&self, id: &str) -> Result<BlobFile, Error> {
@@ -515,26 +506,6 @@ pub(super) async fn validate_prompt(
         )));
     }
     Ok(())
-}
-
-/// The stored size of each blob `references` names. A reference keeps its
-/// own name and media type: the blob stores bytes, which any number of
-/// references may name differently.
-pub(super) async fn infos(
-    db: &mut SqliteConnection,
-    references: Vec<BlobRef>,
-) -> Result<Vec<BlobInfo>, Error> {
-    let mut infos = Vec::with_capacity(references.len());
-    for reference in references {
-        validate_name(&reference.name)?;
-        let size = blob_size(db, reference.blob.as_str())
-            .await?
-            .ok_or_else(|| {
-                Error::invalid(format!("attachment blob {} is not stored", reference.blob))
-            })?;
-        infos.push(BlobInfo { reference, size });
-    }
-    Ok(infos)
 }
 
 async fn blob_size(db: &mut SqliteConnection, blob: &str) -> Result<Option<u64>, Error> {

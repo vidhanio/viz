@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use sqlx::SqliteConnection;
-use viz_protocol::{BlobDigest, ChildThread, Placement, RunId, RunStatus, ThreadId};
+use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId};
 
 use super::{Workspace, columns::PlacementColumns, threads};
 use crate::{error::Error, workspace::StoredId};
@@ -14,9 +14,6 @@ pub(crate) struct Delegation {
     pub(crate) placement: Placement,
     /// An earlier child of the same thread to give the task to.
     pub(crate) thread: Option<ThreadId>,
-    /// Attachments of the delegating thread the child receives, named as
-    /// the parent's prompt names them.
-    pub(crate) attachments: Vec<viz_protocol::BlobRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +116,7 @@ const fn encode(status: RunStatus) -> &'static str {
     }
 }
 
-async fn decode(db: &mut SqliteConnection, row: DelegatedRow) -> Result<DelegatedRun, Error> {
+fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
     let id = RunId::from_stored(&row.id)?;
     let input = match row.input_text {
         Some(text) => Some(Delegation {
@@ -140,7 +137,6 @@ async fn decode(db: &mut SqliteConnection, row: DelegatedRow) -> Result<Delegate
                 .as_deref()
                 .map(ThreadId::from_stored)
                 .transpose()?,
-            attachments: attachments(db, id).await?,
         }),
         None => None,
     };
@@ -299,34 +295,7 @@ async fn select(
             .await?
         }
     };
-    let mut tasks = Vec::with_capacity(rows.len());
-    for row in rows {
-        tasks.push(decode(db, row).await?);
-    }
-    Ok(tasks)
-}
-
-/// The attachments delegated run `run` gives its child, in order.
-async fn attachments(
-    db: &mut SqliteConnection,
-    run: RunId,
-) -> Result<Vec<viz_protocol::BlobRef>, Error> {
-    let run_key = run.stored();
-    sqlx::query!(
-        "SELECT blob, name, mime FROM delegated_run_attachments WHERE run = ?1 ORDER BY position",
-        run_key,
-    )
-    .fetch_all(db)
-    .await?
-    .into_iter()
-    .map(|row| {
-        Ok(viz_protocol::BlobRef {
-            blob: BlobDigest::try_from(row.blob).map_err(Error::corrupt)?,
-            name: row.name,
-            mime: row.mime,
-        })
-    })
-    .collect()
+    rows.into_iter().map(decode).collect()
 }
 
 async fn read(db: &mut SqliteConnection, id: RunId) -> Result<Option<DelegatedRun>, Error> {
@@ -384,31 +353,6 @@ pub(crate) enum RecordedDelegation {
     New(DelegatedRun),
     /// Earlier delegation matched by idempotency key.
     Existing(DelegatedRun),
-}
-
-/// Writes the attachments of newly recorded delegated run `run`.
-async fn save_attachments(
-    db: &mut SqliteConnection,
-    run: RunId,
-    attachments: &[viz_protocol::BlobRef],
-) -> Result<(), Error> {
-    let run_key = run.stored();
-    for (index, attachment) in attachments.iter().enumerate() {
-        let position = i64::try_from(index).map_err(Error::corrupt)?;
-        let blob = attachment.blob.as_str();
-        sqlx::query!(
-            "INSERT INTO delegated_run_attachments (run, position, blob, name, mime)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            run_key,
-            position,
-            blob,
-            attachment.name,
-            attachment.mime,
-        )
-        .execute(&mut *db)
-        .await?;
-    }
-    Ok(())
 }
 
 /// Checks that `child` is an earlier child `parent` delegated to
@@ -493,7 +437,6 @@ impl Workspace {
                 )
                 .execute(&mut **tx)
                 .await?;
-                save_attachments(tx, id, &delegation.attachments).await?;
                 let task = read(tx, id)
                     .await?
                     .ok_or_else(|| Error::corrupt("task vanished"))?;
@@ -706,20 +649,6 @@ impl Workspace {
                     .await?;
                 Ok(())
             })
-            .await
-    }
-
-    /// The stored size of each attachment of a delegated task, keeping the
-    /// name and media type its reference gives.
-    pub(crate) async fn attachment_infos(
-        &self,
-        references: Vec<viz_protocol::BlobRef>,
-    ) -> Result<Vec<viz_protocol::BlobInfo>, Error> {
-        if references.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.db
-            .read(async move |db| super::blobs::infos(db, references).await)
             .await
     }
 

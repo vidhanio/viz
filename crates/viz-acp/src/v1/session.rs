@@ -7,7 +7,7 @@ use viz_protocol::OptionValue;
 use super::{LEGACY_MODE, modes::Modes, wire};
 use crate::{
     Client,
-    client::{OpenSession, OpenedSession, SessionOrigin, SessionSetup},
+    client::{OpenSession, OpenedSession, SessionOrigin, SessionSetup, ToolServer},
     error::Result,
     schema::SessionConfigOption,
 };
@@ -17,6 +17,26 @@ fn system_prompt(setup: &SessionSetup) -> Option<wire::SystemPrompt> {
         .instructions
         .as_ref()
         .map(|text| wire::SystemPrompt::new(vec![wire::ContentBlock::from(text.clone())]))
+}
+
+fn mcp_servers(setup: &SessionSetup) -> Vec<wire::McpServer> {
+    setup
+        .tools
+        .iter()
+        .map(|tools| {
+            wire::McpServer::Stdio(
+                wire::McpServerStdio::new(ToolServer::NAME, &tools.command)
+                    .args(tools.args.clone())
+                    .env(
+                        tools
+                            .env
+                            .iter()
+                            .map(|(name, value)| wire::EnvVariable::new(name, value))
+                            .collect(),
+                    ),
+            )
+        })
+        .collect()
 }
 
 fn opened(
@@ -49,7 +69,8 @@ pub async fn open(
     };
     let request = wire::NewSessionRequest::new(&setup.cwd)
         .additional_directories(setup.additional_directories.clone())
-        .system_prompt(system_prompt(setup));
+        .system_prompt(system_prompt(setup))
+        .mcp_servers(mcp_servers(setup));
     let response = client.request(request).await?;
     Ok(opened(
         &response.session_id,
@@ -67,7 +88,8 @@ async fn reopen(client: &Client, setup: &SessionSetup, id: &str) -> Result<Optio
     if capabilities.resume {
         let request = wire::ResumeSessionRequest::new(id.to_owned(), &setup.cwd)
             .additional_directories(setup.additional_directories.clone())
-            .system_prompt(system_prompt(setup));
+            .system_prompt(system_prompt(setup))
+            .mcp_servers(mcp_servers(setup));
         match client.request(request).await {
             Ok(response) => {
                 return Ok(Some(opened(
@@ -84,7 +106,8 @@ async fn reopen(client: &Client, setup: &SessionSetup, id: &str) -> Result<Optio
     if capabilities.load {
         let request = wire::LoadSessionRequest::new(id.to_owned(), &setup.cwd)
             .additional_directories(setup.additional_directories.clone())
-            .system_prompt(system_prompt(setup));
+            .system_prompt(system_prompt(setup))
+            .mcp_servers(mcp_servers(setup));
         let load = client.connection.v1_load(request);
         match client.with_deadline("session/load".to_owned(), load).await {
             Ok(response) => {
@@ -108,7 +131,8 @@ async fn reopen(client: &Client, setup: &SessionSetup, id: &str) -> Result<Optio
 pub async fn fork(client: &Client, id: &str, setup: &SessionSetup) -> Result<OpenedSession> {
     let request = wire::ForkSessionRequest::new(id.to_owned(), &setup.cwd)
         .additional_directories(setup.additional_directories.clone())
-        .system_prompt(system_prompt(setup));
+        .system_prompt(system_prompt(setup))
+        .mcp_servers(mcp_servers(setup));
     let response = client.request(request).await?;
     Ok(opened(
         &response.session_id,

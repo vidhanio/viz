@@ -1,6 +1,6 @@
 //! Shell completions. Every shell calls back into `viz` (`COMPLETE=<shell>
-//! viz -- <words>`), so ids of threads, subagents, harnesses, environments,
-//! and projects come live from the server.
+//! viz -- <words>`), so ids of threads, harnesses, environments and
+//! projects come live from the server.
 //!
 //! Print a shell's registration with `COMPLETE=<shell> viz`: bash, zsh, fish,
 //! elvish, and powershell come from clap; nushell is [`Nushell`] below.
@@ -15,7 +15,7 @@ use clap_complete::{
 use serde::{Deserialize, Serialize};
 use viz_client::{
     Client,
-    protocol::{ListChildren, ListEnvironments, ListHarnesses, ListProjects, ListThreads},
+    protocol::{ListEnvironments, ListHarnesses, ListProjects, ListThreads},
 };
 
 use crate::{Cli, Setup};
@@ -27,7 +27,7 @@ const SHELLS: Shells<'static> = Shells(&[&Bash, &Elvish, &Fish, &Nushell, &Power
 
 /// Answers a completion request and exits, when the shell made one.
 pub fn handle() {
-    CompleteEnv::with_factory(|| with_candidates(Cli::command(), Scope::Threads))
+    CompleteEnv::with_factory(|| with_candidates(Cli::command()))
         .shells(SHELLS)
         // By name, so the shell finds the same wrapper it runs.
         .bin("viz")
@@ -35,44 +35,30 @@ pub fn handle() {
         .complete();
 }
 
-/// Which threads a bare `thread` argument names in part of the tree.
-#[derive(Debug, Clone, Copy)]
-enum Scope {
-    Threads,
-    /// Under `viz agent`, where threads are subagents.
-    Subagents,
-}
-
 /// Attaches live candidates to every argument by what it names. One table
 /// covers the whole tree, so commands derived from protocol params complete
 /// like hand-written ones.
-fn with_candidates(command: Command, scope: Scope) -> Command {
-    let scope = if command.get_name() == "agent" {
-        Scope::Subagents
-    } else {
-        scope
-    };
+fn with_candidates(command: Command) -> Command {
     // `mut_args` keeps the arguments in order, which fixes positional indices.
     command
-        .mut_args(|arg| match source(arg.get_id().as_str(), scope) {
+        .mut_args(|arg| match source(arg.get_id().as_str()) {
             Some(source) => arg.add(ArgValueCandidates::new(source)),
             None => arg,
         })
-        .mut_subcommands(|subcommand| with_candidates(subcommand, scope))
+        .mut_subcommands(with_candidates)
 }
 
 /// Reads one kind of live value from the server.
 type Source = fn() -> Vec<CompletionCandidate>;
 
 /// The live values of an argument with this ID.
-fn source(id: &str, scope: Scope) -> Option<Source> {
-    match (id, scope) {
-        ("thread", Scope::Subagents) | ("to", _) => Some(subagents),
-        ("thread" | "parent", _) => Some(threads),
-        ("project", _) => Some(projects),
-        ("harness", _) => Some(harnesses),
-        ("model", _) => Some(models),
-        ("environment" | "env", _) => Some(environments),
+fn source(id: &str) -> Option<Source> {
+    match id {
+        "thread" => Some(threads),
+        "project" => Some(projects),
+        "harness" => Some(harnesses),
+        "model" => Some(models),
+        "environment" | "env" => Some(environments),
         _ => None,
     }
 }
@@ -84,17 +70,6 @@ fn threads() -> Vec<CompletionCandidate> {
         Ok(threads
             .into_iter()
             .map(|thread| candidate(thread.id.to_string(), &thread.title))
-            .collect())
-    })
-}
-
-/// Every subagent this environment's threads started.
-fn subagents() -> Vec<CompletionCandidate> {
-    query(async |client| {
-        let tasks = client.request(&ListChildren::default()).await?.children;
-        Ok(tasks
-            .into_iter()
-            .map(|task| candidate(task.id.to_string(), &task.title))
             .collect())
     })
 }
@@ -273,7 +248,7 @@ mod tests {
     /// a panic in that command alone.
     #[test]
     fn the_command_tree_is_consistent() {
-        with_candidates(Cli::command(), Scope::Threads).debug_assert();
+        with_candidates(Cli::command()).debug_assert();
     }
 
     /// Nushell gets JSON records for subcommands and flags, from the same
@@ -284,18 +259,19 @@ mod tests {
         Nushell
             .write_complete(
                 &mut Cli::command(),
-                ["viz", "agent", "sp"].map(OsString::from).to_vec(),
+                ["viz", "thread", "se"].map(OsString::from).to_vec(),
                 None,
                 &mut out,
             )
             .unwrap();
         let records: Vec<Record> = serde_json::from_slice(&out).unwrap();
-        assert_eq!(records[0].value, "spawn");
-        assert!(
-            records[0]
+        let values: Vec<_> = records.iter().map(|record| record.value.as_str()).collect();
+        assert_eq!(values, ["send", "search"]);
+        assert!(records.iter().all(|record| {
+            record
                 .description
                 .as_deref()
                 .is_some_and(|text| !text.is_empty())
-        );
+        }));
     }
 }

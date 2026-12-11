@@ -141,13 +141,7 @@ pub(super) fn cancel_work(app: &mut App, item: WorkItem) {
 }
 
 pub(super) fn cancel_subagent(app: &mut App, task: ThreadId) {
-    app.done_request(
-        "cancel the subagent",
-        CancelChild {
-            thread: task,
-            parent: None,
-        },
-    );
+    app.done_request("cancel the subagent", CancelChild { thread: task });
     app.flash("Cancelling the subagent…");
 }
 

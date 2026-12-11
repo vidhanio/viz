@@ -11,6 +11,7 @@ publish.workspace = true
 viz-rpc.workspace = true
 sqlx = { workspace = true, features = ["sqlite-preupdate-hook"] }
 base64.workspace = true
+blake3.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 infer.workspace = true
 listenfd.workspace = true
@@ -19,6 +20,7 @@ notify.workspace = true
 postcard.workspace = true
 sd-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
+schemars.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true

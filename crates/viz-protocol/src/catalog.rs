@@ -40,7 +40,7 @@ pub struct ThreadWorktree {
 }
 
 /// Where in a project's Git repository a thread runs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum WorktreeTarget {
     /// The project's own checkout.

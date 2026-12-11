@@ -1,13 +1,13 @@
 //! `viz`: the server, the desktop app, the terminal client, and one-shot
 //! commands, behind one binary.
 
-mod agent;
 mod autostart;
 mod catalog;
 mod complete;
 mod context;
 mod error;
 mod launch;
+mod mcp;
 mod operation;
 mod project;
 mod question;
@@ -85,14 +85,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Delegate to subagents and manage them. Agents viz runs use this to
-    /// spawn their own subagents, passing their own thread as `--parent`.
-    Agent {
-        #[command(subcommand)]
-        command: agent::AgentCommand,
-        #[command(flatten)]
-        options: ClientOptions,
-    },
+    /// Serve a thread's viz tools over MCP on stdin and stdout. A harness
+    /// viz runs starts it for its thread.
+    #[command(hide = true)]
+    Mcp,
     /// Start, read, message, wait for, and manage threads.
     Thread {
         #[command(subcommand)]
@@ -192,8 +188,9 @@ impl Setup {
                 let endpoint = self.endpoint()?;
                 Self::runtime()?.block_on(Self::status(&endpoint, json))
             }
-            Command::Agent { command, options } => {
-                self.connect(&options, async |context| command.run(context).await)
+            Command::Mcp => {
+                let endpoint = self.endpoint()?;
+                Self::runtime()?.block_on(mcp::relay(&endpoint))
             }
             Command::Thread { command, options } => {
                 self.connect(&options, async |context| command.run(context).await)
@@ -210,9 +207,9 @@ impl Setup {
         }
     }
 
-    /// The server connection: `$VIZ_SOCKET` inside a harness viz started, so
-    /// an agent reaches the server running it, and otherwise the shared
-    /// `[client]` table.
+    /// The server connection: `$VIZ_SOCKET` in the `viz mcp` a harness viz
+    /// started runs, so it reaches the server running it, and otherwise the
+    /// shared `[client]` table.
     pub fn endpoint(&self) -> Result<Endpoint> {
         if self.config.is_none()
             && let Some(path) = std::env::var_os(SOCKET_ENV)

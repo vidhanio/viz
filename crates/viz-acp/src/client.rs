@@ -33,10 +33,10 @@ use crate::{
     process::{Harnesses, LaunchRequest},
     schema::{
         ArchiveSessionRequest, AvailableCommand, CloseSessionRequest, ContentBlock,
-        DeleteSessionRequest, ForkSessionRequest, Implementation, InitializeRequest,
-        InitializeResponse, NewSessionRequest, PromptRequest, PromptResponse, ResumeSessionRequest,
-        SessionConfigOption, SessionConfigOptionValue, SessionOptionsRequest,
-        SetSessionConfigOptionRequest, SetSessionTitleRequest, SystemPrompt,
+        DeleteSessionRequest, EnvVariable, ForkSessionRequest, Implementation, InitializeRequest,
+        InitializeResponse, McpServer, McpServerStdio, NewSessionRequest, PromptRequest,
+        PromptResponse, ResumeSessionRequest, SessionConfigOption, SessionConfigOptionValue,
+        SessionOptionsRequest, SetSessionConfigOptionRequest, SetSessionTitleRequest, SystemPrompt,
         UnarchiveSessionRequest,
     },
     session::SessionSink,
@@ -51,8 +51,6 @@ pub struct Startup<'a> {
     pub harnesses: &'a Harnesses,
     pub config: &'a HarnessConfig,
     pub cwd: &'a Path,
-    /// Extra environment variables for the harness process.
-    pub env: &'a [(String, String)],
     pub updates: UpdateSink,
     pub session: Option<Box<SessionSink>>,
     pub events: ClientEvents,
@@ -65,6 +63,32 @@ pub struct SessionSetup {
     pub additional_directories: Vec<PathBuf>,
     /// Text appended to the harness's own system instructions.
     pub instructions: Option<String>,
+    /// viz's MCP server for the session's thread.
+    pub tools: Option<ToolServer>,
+}
+
+/// viz's MCP server for one thread, which the harness runs as a stdio
+/// subprocess named `viz`.
+#[derive(Clone)]
+pub struct ToolServer {
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    /// Holds the thread's binding, so it stays out of argv and logs.
+    pub env: Vec<(String, String)>,
+}
+
+impl ToolServer {
+    pub(crate) const NAME: &str = "viz";
+}
+
+/// Leaves out `env`, which holds the binding.
+impl fmt::Debug for ToolServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolServer")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionSetup {
@@ -75,6 +99,7 @@ impl SessionSetup {
             cwd: cwd.into(),
             additional_directories: Vec::new(),
             instructions: None,
+            tools: None,
         }
     }
 
@@ -84,6 +109,9 @@ impl SessionSetup {
     pub(crate) fn fit(&mut self, capabilities: &Capabilities) -> Option<String> {
         if !capabilities.additional_directories {
             self.additional_directories.clear();
+        }
+        if !capabilities.mcp_stdio && self.tools.take().is_some() {
+            tracing::warn!("the harness runs no stdio MCP servers, so its thread has no viz tools");
         }
         if capabilities.system_prompt {
             None
@@ -96,6 +124,25 @@ impl SessionSetup {
         self.instructions
             .as_ref()
             .map(|text| SystemPrompt::new(vec![ContentBlock::from(text.clone())]))
+    }
+
+    pub(crate) fn mcp_servers(&self) -> Vec<McpServer> {
+        self.tools
+            .iter()
+            .map(|tools| {
+                McpServer::Stdio(
+                    McpServerStdio::new(ToolServer::NAME, &tools.command)
+                        .args(tools.args.clone())
+                        .env(
+                            tools
+                                .env
+                                .iter()
+                                .map(|(name, value)| EnvVariable::new(name, value))
+                                .collect(),
+                        ),
+                )
+            })
+            .collect()
     }
 }
 
@@ -175,7 +222,6 @@ impl Client {
             harnesses,
             config,
             cwd,
-            env,
             updates,
             session,
             events,
@@ -198,7 +244,6 @@ impl Client {
             .launch(LaunchRequest {
                 config,
                 cwd,
-                env,
                 actor,
                 lines,
                 stop: stop.clone(),
@@ -352,7 +397,8 @@ impl Client {
                     OpenSession::Restore { id } => {
                         let request = ResumeSessionRequest::new(id.to_owned(), &setup.cwd)
                             .additional_directories(setup.additional_directories.clone())
-                            .system_prompt(setup.system_prompt());
+                            .system_prompt(setup.system_prompt())
+                            .mcp_servers(setup.mcp_servers());
                         match self.request(request).await {
                             Ok(response) => {
                                 return Ok(OpenedSession {
@@ -369,7 +415,8 @@ impl Client {
                 };
                 let request = NewSessionRequest::new(&setup.cwd)
                     .additional_directories(setup.additional_directories.clone())
-                    .system_prompt(setup.system_prompt());
+                    .system_prompt(setup.system_prompt())
+                    .mcp_servers(setup.mcp_servers());
                 let response = self.request(request).await?;
                 Ok(OpenedSession {
                     id: response.session_id.0.to_string(),
@@ -397,7 +444,8 @@ impl Client {
             Protocol::V2 => {
                 let request = ForkSessionRequest::new(session_id.to_owned(), &setup.cwd)
                     .additional_directories(setup.additional_directories.clone())
-                    .system_prompt(setup.system_prompt());
+                    .system_prompt(setup.system_prompt())
+                    .mcp_servers(setup.mcp_servers());
                 let response = self.request(request).await?;
                 Ok(OpenedSession {
                     id: response.session_id.0.to_string(),
@@ -651,13 +699,11 @@ pub async fn fork_session(
     config: &HarnessConfig,
     session_id: &str,
     mut setup: SessionSetup,
-    env: &[(String, String)],
 ) -> Result<Option<ForkedSession>> {
     let startup = Startup {
         harnesses,
         config,
         cwd: &setup.cwd,
-        env,
         updates: UpdateSink::Ignore,
         session: None,
         events: ClientEvents::default(),
@@ -665,12 +711,9 @@ pub async fn fork_session(
     let agent = Client::start(startup).await?;
     let caps = agent.capabilities().clone();
     let result = if caps.fork {
-        if !caps.additional_directories {
-            setup.additional_directories.clear();
-        }
-        if !caps.system_prompt {
-            setup.instructions = None;
-        }
+        // The fork answers no prompt here, so instructions the harness cannot
+        // take as a system prompt have nowhere to go.
+        drop(setup.fit(&caps));
         match agent.fork_session(session_id, &setup).await {
             Ok(opened) => Ok(Some(ForkedSession {
                 session_id: opened.id,
@@ -718,7 +761,6 @@ impl Disposable<'_> {
             harnesses,
             config,
             cwd,
-            env: &[],
             updates,
             session: None,
             events: ClientEvents::default(),

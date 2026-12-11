@@ -75,22 +75,13 @@ impl Workspace {
             && let Some(source_session_id) = source.session.restorable.as_deref()
         {
             let (_, config) = self.harness(Some(&source.harness))?;
-            let mut setup = viz_acp::SessionSetup::new(&source.cwd);
-            setup.instructions = Some(self.agent.instructions(new_thread));
+            let mut setup = self.tools.setup(new_thread, Path::new(&source.cwd));
             setup.additional_directories = source
                 .additional_directories
                 .iter()
                 .map(PathBuf::from)
                 .collect();
-            let env = self.agent.env();
-            acp::fork_session(
-                &self.harness_processes,
-                config,
-                source_session_id,
-                setup,
-                &env,
-            )
-            .await?
+            acp::fork_session(&self.harness_processes, config, source_session_id, setup).await?
         } else {
             None
         };

@@ -82,7 +82,9 @@ pub enum Notification<Thread = ThreadChange, Workspace = WorkspaceChange> {
 }
 
 /// List the configured server's environment and its peers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 #[expect(
     clippy::empty_structs_with_brackets,
@@ -149,13 +151,17 @@ pub enum WaitEnd {
     TimedOut,
 }
 
-/// `thread.child_wait`: wait for subagent `thread`'s task to end, following
-/// it from `run` across steering, or for its child to ask a question.
-/// Answered by the environment that recorded the delegation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Wait for a subagent to finish its task or ask you a question.
+///
+/// Returns whichever comes first, with the task's status and result. Across
+/// later tasks you gave the subagent, the wait follows the newest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WaitChild {
+    /// The subagent.
     pub thread: ThreadId,
+    /// The task to wait for; the subagent's latest when omitted.
     pub run: Option<RunId>,
+    /// How long to wait at most, in milliseconds.
     pub timeout_ms: Option<u64>,
 }
 
@@ -297,81 +303,85 @@ pub enum DeliveryCancelled {
     Accepted { launched: crate::Launched },
 }
 
-/// `thread.cancel_child`: stop a delegated child and its descendants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Stop a subagent's task, and the subagents it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CancelChild {
+    /// The subagent.
     pub thread: ThreadId,
-    /// When given, the thread that must have delegated the task.
-    pub parent: Option<ThreadId>,
 }
 
-/// `thread.delegate`: start a child thread or send a new run to an existing
-/// child. The parent can read the run's outcome through its child record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Start a subagent on a self-contained task, or give one of yours another.
+///
+/// A subagent is a child thread that runs while you keep working,
+/// possibly with another harness or model, in a new worktree, or on another
+/// environment. Nothing about it is sent to you: wait for it or read it to
+/// learn how it went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DelegateThread {
-    /// The delegating thread.
-    pub parent: ThreadId,
-    /// What the child should do. It sees nothing else of the parent.
+    /// The task. The subagent sees nothing else of yours.
     pub text: String,
-    /// A short name for the task and its thread. Defaults to the start of
-    /// `text`.
+    /// A short name for the task and its thread; the start of `text` when
+    /// omitted.
     pub title: Option<String>,
-    /// The environment to run in; this one when omitted.
+    /// The environment to run in; yours when omitted.
     pub environment: Option<String>,
-    /// Where a new child runs; where the parent does when omitted.
+    /// Where a new subagent runs; where you do when omitted.
+    #[serde(default)]
     pub placement: crate::Placement,
-    /// An existing child of `parent` to give the task to.
+    /// One of your subagents to give the task to, instead of starting one.
     pub thread: Option<ThreadId>,
-    /// Attachments of the parent's to hand the child, each as the parent's
-    /// prompt references it: the stored blob with its own name and media
-    /// type, which the child's prompt keeps.
-    pub attachments: Vec<crate::BlobRef>,
-    /// Idempotency key: a retry with the same id returns the same task.
+    /// A key of yours for this task: a retry under the same key returns the
+    /// same task rather than starting another.
     pub request_id: Option<crate::IdempotencyKey>,
 }
 
-/// Reads a child on its delegating server, optionally for a specific run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Read a subagent's task: its status and, once it ends, its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReadChild {
+    /// The subagent.
     pub thread: ThreadId,
+    /// The task; the subagent's latest when omitted.
     pub run: Option<RunId>,
 }
 
-/// `thread.child_question`: the question a task's child is waiting on, wherever
-/// it runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Read the question a subagent is waiting on you to answer, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReadChildQuestion {
+    /// The subagent.
     pub thread: ThreadId,
+    /// The task; the subagent's latest when omitted.
     pub run: Option<RunId>,
 }
 
-/// `thread.child_question` result.
+/// `agent.question` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildQuestion {
     /// The child's pending question, if it has one.
     pub question: Option<crate::RunRequest>,
 }
 
-/// `thread.answer_child`: answer a task's child, as the thread that delegated
-/// it. The answer is attributed to `parent`, and refused unless `parent`
-/// delegated `thread`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Answer the question a subagent is waiting on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AnswerChild {
-    /// The delegating thread answering.
-    pub parent: ThreadId,
+    /// The subagent.
     pub thread: ThreadId,
+    /// The question's id.
     pub request: crate::HarnessRequestId,
     pub answer: crate::RequestAnswer,
 }
 
-/// `threads.children`: the tasks `parent` delegated, or every task.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListChildren {
-    pub parent: Option<ThreadId>,
-}
+/// List your subagents, each with its latest task's status and result.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "empty params read as an empty JSON object"
+)]
+pub struct ListChildren {}
 
-/// `threads.children` result.
+/// `agent.list` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildThreads {
     pub children: Vec<ChildThread>,

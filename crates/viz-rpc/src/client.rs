@@ -16,7 +16,7 @@ use tokio::{
     time::timeout,
 };
 use viz_protocol::{
-    HELLO, Hello, HelloRequest, ListEnvironments, Method, Notification, PROTOCOL_VERSION,
+    Caller, HELLO, Hello, HelloRequest, ListEnvironments, Method, Notification, PROTOCOL_VERSION,
     PeerHello, decode, encode,
     rpc::{RequestFrame, ResponseFrame, ServerFrame},
 };
@@ -51,7 +51,7 @@ impl PeerIdentity<'_> {
         HelloRequest {
             protocol: PROTOCOL_VERSION,
             environment: environment.map(str::to_owned),
-            peer: Some(PeerHello {
+            caller: Caller::Peer(PeerHello {
                 source: self.source.to_owned(),
                 delegation: self.delegation,
             }),
@@ -385,12 +385,13 @@ impl Opened {
 }
 
 /// Dials `endpoint`, sends `hello`, validates the reply, and returns the
-/// buffered stream so bytes read past the handshake are not lost.
+/// buffered stream so bytes read past the handshake are not lost: a peer's
+/// proxied session, or a thread's MCP channel.
 ///
 /// # Errors
 ///
 /// Returns a typed transport, protocol, environment, or SSH handshake error.
-pub async fn dial_peer(
+pub async fn dial(
     endpoint: &Endpoint,
     hello: &HelloRequest,
 ) -> Result<(BufReader<Box<dyn Io>>, Hello)> {
@@ -411,7 +412,7 @@ impl Client {
         let hello = HelloRequest {
             protocol: PROTOCOL_VERSION,
             environment: environment.map(str::to_owned),
-            peer: None,
+            caller: Caller::Operator,
         };
         let mut connection = Self::connect_once(endpoint, &hello, true).await?;
         if environment.is_some() {
@@ -420,7 +421,7 @@ impl Client {
                 &HelloRequest {
                     protocol: PROTOCOL_VERSION,
                     environment: None,
-                    peer: None,
+                    caller: Caller::Operator,
                 },
                 false,
             )
