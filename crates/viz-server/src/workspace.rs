@@ -359,7 +359,6 @@ impl Workspace {
                 let checkouts = Arc::clone(&tx.checkouts);
                 let mut state = threads::state_row(tx, thread, &checkouts).await?;
                 state.live = views.live().snapshot(thread);
-                threads::project(&mut state);
                 Ok(state)
             })
             .await
@@ -461,9 +460,9 @@ impl Workspace {
                     }
                     let question = match until {
                         WaitUntil::Done => None,
-                        WaitUntil::DoneOrQuestion => {
-                            requests::first_pending(db, thread, requested).await?
-                        }
+                        WaitUntil::DoneOrQuestion => requests::first_pending(db, thread, requested)
+                            .await?
+                            .map(threads::request),
                     };
                     Ok((run, question.map(WaitEnd::Question)))
                 })

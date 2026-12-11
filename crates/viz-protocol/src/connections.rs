@@ -370,8 +370,8 @@ pub struct ReadChildQuestion {
 /// `agent.question` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildQuestion {
-    /// The child's pending question, if it has one.
-    pub question: Option<crate::RunRequest>,
+    /// The child's pending question, if it has one, with its whole body.
+    pub question: Option<crate::RunRequest<crate::RequestBody>>,
 }
 
 /// Answer the question a subagent is waiting on.

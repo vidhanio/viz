@@ -18,9 +18,9 @@ use tokio_util::sync::CancellationToken;
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredBy, AnsweredRequest, CancelDelivery, ChildThread,
     ChildWaited, DeliveryCancelled, IdempotencyKey, LaunchThread, Launched, ListRequests, Prompt,
-    ReadRequestBody, RequestBodyView, RequestState, RunId, RunRequest, RunState, RunStatus,
-    SendChild, SendInput, SpawnChild, StopScope, StopThread, ThreadId, WaitEnd, WaitResult,
-    WaitThread, WaitUntil,
+    ReadRequestBody, RequestBody, RequestBodyView, RequestState, RunId, RunRequest, RunState,
+    RunStatus, SendChild, SendInput, SpawnChild, StopScope, StopThread, ThreadId, WaitEnd,
+    WaitResult, WaitThread, WaitUntil,
 };
 
 use crate::{
@@ -617,18 +617,43 @@ impl Delegations {
         caller: Option<ThreadId>,
         id: ThreadId,
         run: Option<RunId>,
-    ) -> Result<Option<RunRequest>, Error> {
+    ) -> Result<Option<RunRequest<RequestBody>>, Error> {
         let (task, thread) = self.child(caller, id, run).await?;
-        let Some(mut question) = self.open_question(&task, thread).await? else {
+        if task.environment == self.peers.local {
+            return self.workspace.delegated_question(thread, task.run).await;
+        }
+        let Some(question) = self.open_question(&task, thread).await? else {
             return Ok(None);
         };
-        if question.body.inline().is_none() {
-            let body = self
-                .read_request_body(&task.environment, thread, question.id)
-                .await?;
-            question.body = RequestBodyView::Inline(body);
-        }
-        Ok(Some(question))
+        let RunRequest {
+            id,
+            thread,
+            run,
+            created_at,
+            state,
+            body,
+        } = question;
+        let body = match body {
+            RequestBodyView::Inline(body) => body,
+            RequestBodyView::Deferred { .. } => {
+                let read = ReadRequestBody {
+                    thread,
+                    request: id,
+                    max_bytes: viz_protocol::limits::REQUEST_BODY_BYTES as u64,
+                };
+                self.peers
+                    .call(&task.environment, &read, Duration::ZERO)
+                    .await?
+            }
+        };
+        Ok(Some(RunRequest {
+            id,
+            thread,
+            run,
+            created_at,
+            state,
+            body,
+        }))
     }
 
     /// Waits for subagent `thread`'s task to end, following it from `run`
@@ -750,24 +775,6 @@ impl Delegations {
                 return Ok(None);
             };
             after = Some(next);
-        }
-    }
-
-    async fn read_request_body(
-        &self,
-        environment: &str,
-        thread: ThreadId,
-        request: viz_protocol::HarnessRequestId,
-    ) -> Result<viz_protocol::RequestBody, Error> {
-        let read = ReadRequestBody {
-            thread,
-            request,
-            max_bytes: viz_protocol::limits::REQUEST_BODY_BYTES as u64,
-        };
-        if environment == self.peers.local {
-            self.workspace.request_body(read).await
-        } else {
-            self.peers.call(environment, &read, Duration::ZERO).await
         }
     }
 

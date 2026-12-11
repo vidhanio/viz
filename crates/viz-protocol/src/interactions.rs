@@ -8,7 +8,7 @@ use crate::{HarnessRequestId, RunId, ThreadId};
 
 /// A durable request issued by a harness while a run is under way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunRequest {
+pub struct RunRequest<Body = RequestBodyView> {
     pub id: HarnessRequestId,
     pub thread: ThreadId,
     pub run: RunId,
@@ -18,7 +18,21 @@ pub struct RunRequest {
     /// The whole body, or a preview when the full form is too large for a
     /// inline reply. A deferred body is not answerable; read the original
     /// over `request.body` before opening the form.
-    pub body: RequestBodyView,
+    pub body: Body,
+}
+
+impl<Body> RunRequest<Body> {
+    /// Transforms the body while preserving the request's identity and state.
+    pub fn map_body<Mapped>(self, map: impl FnOnce(Body) -> Mapped) -> RunRequest<Mapped> {
+        RunRequest {
+            id: self.id,
+            thread: self.thread,
+            run: self.run,
+            created_at: self.created_at,
+            state: self.state,
+            body: map(self.body),
+        }
+    }
 }
 
 /// A request body as delivered on the control plane.

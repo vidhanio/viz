@@ -209,7 +209,6 @@ impl Publication {
         retain_budget(&mut state.options, 256 * limits::KIB);
         retain_budget(&mut state.commands, 128 * limits::KIB);
         retain_budget(&mut state.subagents, 64 * limits::KIB);
-        threads::project(&mut state);
         Ok(state)
     }
 

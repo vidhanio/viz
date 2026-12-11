@@ -28,7 +28,8 @@ use super::{
     deliveries::{self, Cancellation, Delivery, Operation, RequestKey},
     drafts,
     git::{self, Placement},
-    now, projects, requests,
+    now, projects,
+    requests::{self, StoredRequest},
     reservations::Reservation,
     runs::{self, NewRun, Origin},
     segments,
@@ -1485,7 +1486,11 @@ pub(in crate::workspace) async fn state_row(
     let session = record.saved_session();
     let shown = session.shown_options();
     let status = runs::read_status(db, thread, record.setup_failed()).await?;
-    let requests = requests::pending_requests(db, thread).await?;
+    let (requests, requests_next) = request_page(
+        requests::pending_requests(db, thread).await?,
+        usize::MAX,
+        STATE_REQUESTS_BYTES,
+    );
     let worktree = record.worktree(checkouts);
     Ok(ThreadState {
         harness: record.harness,
@@ -1504,7 +1509,7 @@ pub(in crate::workspace) async fn state_row(
         usage: session.usage,
         live: None,
         requests,
-        requests_next: None,
+        requests_next,
         setup_failure: record.setup_failure,
     })
 }
@@ -1941,29 +1946,16 @@ impl<'a> Labels<'a> {
 const REQUEST_BYTES: usize = limits::ENTRY_WIRE_BUDGET;
 /// Room for pending requests in a thread-state notification.
 const STATE_REQUESTS_BYTES: usize = 768 * limits::KIB;
-/// Applies the thread-state projection in place.
-pub(in crate::workspace) fn project(state: &mut ThreadState) {
-    let requests = std::mem::take(&mut state.requests);
-    let (requests, requests_next) = request_page(requests, usize::MAX, STATE_REQUESTS_BYTES);
-    state.requests = requests;
-    state.requests_next = requests_next;
-}
-
 /// Projects one request body to [`REQUEST_BYTES`]. A form that does not fit
 /// becomes a message preview; it is never a fabricated schema that could be
 /// mistaken for one the harness supplied.
-pub(in crate::workspace) fn request(mut request: RunRequest) -> RunRequest {
-    if serialized_len(&request) <= REQUEST_BYTES {
-        return request;
+pub(in crate::workspace) fn request(stored: StoredRequest) -> RunRequest {
+    let message_preview = truncate_owned(stored.body.message(), limits::KIB);
+    let inline = stored.map_body(RequestBodyView::Inline);
+    if serialized_len(&inline) <= REQUEST_BYTES {
+        return inline;
     }
-    let RequestBodyView::Inline(body) = &request.body else {
-        // Requests are stored inline and projected once. A deferred body is
-        // already bounded and never re-enters this projection.
-        return request;
-    };
-    request.body = RequestBodyView::Deferred {
-        message_preview: truncate_owned(body.message(), limits::KIB),
-    };
+    let request = inline.map_body(|_| RequestBodyView::Deferred { message_preview });
     debug_assert!(
         serialized_len(&request) <= REQUEST_BYTES,
         "request projection exceeded {REQUEST_BYTES} bytes"
@@ -1975,7 +1967,7 @@ pub(in crate::workspace) fn request(mut request: RunRequest) -> RunRequest {
 /// row beyond `limit`, so a full page can still expose its continuation
 /// cursor without reading the rest of the queue.
 pub(in crate::workspace) fn request_page(
-    requests: Vec<RunRequest>,
+    requests: Vec<StoredRequest>,
     limit: usize,
     budget: usize,
 ) -> (Vec<RunRequest>, Option<HarnessRequestId>) {
@@ -1996,19 +1988,19 @@ pub(in crate::workspace) fn request_page(
 
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{HarnessRequestId, RequestBody, RunId, ThreadId, ThreadStatus};
+    use viz_protocol::{HarnessRequestId, RequestBody, RunId, ThreadId};
 
     use super::*;
 
     const THREAD: ThreadId = ThreadId::from_u128(1);
 
-    fn request(id: u128, description_bytes: usize) -> RunRequest {
+    fn request(id: u128, description_bytes: usize) -> StoredRequest {
         RunRequest {
             id: HarnessRequestId::from_u128(id),
             thread: THREAD,
             run: RunId::from_u128(id),
             created_at: 0,
-            body: RequestBodyView::Inline(RequestBody::Question {
+            body: RequestBody::Question {
                 message: "answer".into(),
                 fields: vec![viz_protocol::QuestionField {
                     name: "answer".into(),
@@ -2018,72 +2010,43 @@ mod tests {
                     kind: viz_protocol::FieldKind::Text,
                     options: Vec::new(),
                 }],
-            }),
+            },
             state: viz_protocol::RequestState::Pending,
-        }
-    }
-
-    fn state(requests: Vec<RunRequest>) -> ThreadState {
-        ThreadState {
-            status: ThreadStatus::Working,
-            harness: "echo".into(),
-            project: None,
-            worktree: None,
-            cwd: "/tmp".into(),
-            additional_directories: Vec::new(),
-            options: Vec::new(),
-            commands: Vec::new(),
-            attachments: AttachmentCapabilities::default(),
-            can_fork: false,
-            subagents: Vec::new(),
-            background: Vec::new(),
-            cancellable: Vec::new(),
-            live: None,
-            usage: None,
-            requests,
-            requests_next: None,
-            setup_failure: None,
         }
     }
 
     #[test]
     fn a_large_pending_form_is_deferred_without_fabricating_fields() {
-        let original = request(1, 300 * limits::KIB);
-        let mut state = state(vec![original.clone()]);
-        project(&mut state);
+        let (page, next) = request_page(
+            vec![request(1, 300 * limits::KIB)],
+            usize::MAX,
+            STATE_REQUESTS_BYTES,
+        );
 
-        assert_eq!(state.requests.len(), 1);
-        let RequestBodyView::Deferred { message_preview } = &state.requests[0].body else {
+        assert_eq!(page.len(), 1);
+        let RequestBodyView::Deferred { message_preview } = &page[0].body else {
             panic!("the oversized form was not deferred");
         };
         assert_eq!(message_preview, "answer");
-        assert!(serialized_len(&state.requests[0]) <= REQUEST_BYTES);
-        assert_eq!(state.requests_next, None);
-
-        let full = request(1, 300 * limits::KIB);
-        let RequestBodyView::Inline(RequestBody::Question { fields, .. }) = &full.body else {
-            panic!("the stored request lost its full body");
-        };
-        assert!(serialized_len(&full) > REQUEST_BYTES);
-        assert!(fields[0].description.is_some());
-        let deferred = serde_json::to_value(&state.requests[0].body).expect("serialize body");
-        assert!(deferred.get("deferred").is_some(), "got {deferred}");
-        assert!(deferred["deferred"].get("fields").is_none());
-        assert_eq!(original, full);
+        assert!(serialized_len(&page[0]) <= REQUEST_BYTES);
+        assert_eq!(next, None);
+        let deferred = serde_json::to_value(&page[0].body).expect("serialize body");
+        assert!(
+            deferred["deferred"].get("fields").is_none(),
+            "got {deferred}"
+        );
     }
 
     #[test]
     fn requests_beyond_the_state_page_are_reachable_by_cursor() {
         let requests: Vec<_> = (1..=40).map(|id| request(id, 40 * limits::KIB)).collect();
-        let mut state = state(requests.clone());
-        project(&mut state);
+        let (first, mut after) = request_page(requests.clone(), usize::MAX, STATE_REQUESTS_BYTES);
 
-        assert_ne!(state.requests, Vec::new());
-        assert!(state.requests_next.is_some());
-        assert!(state.requests.len() < requests.len());
+        assert_ne!(first, Vec::new());
+        assert!(after.is_some());
+        assert!(first.len() < requests.len());
 
-        let mut seen: Vec<_> = state.requests.iter().map(|request| request.id).collect();
-        let mut after = state.requests_next;
+        let mut seen: Vec<_> = first.iter().map(|request| request.id).collect();
         while let Some(cursor) = after {
             let rows: Vec<_> = requests
                 .iter()

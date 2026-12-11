@@ -13,8 +13,8 @@ use sqlx::SqliteConnection;
 use tokio::{sync::oneshot, time::Instant};
 use viz_protocol::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FieldKind, FieldOption, FormValue,
-    HarnessRequestId, QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestPage,
-    RequestState, RunId, RunRequest, RunStatus, ThreadId, Withdrawal, limits,
+    HarnessRequestId, QuestionField, RequestAnswer, RequestBody, RequestPage, RequestState, RunId,
+    RunRequest, RunStatus, ThreadId, Withdrawal, limits,
 };
 
 use super::{
@@ -23,6 +23,9 @@ use super::{
     transcript::serialized_len,
 };
 use crate::{error::Error, workspace::StoredId};
+
+/// A stored request always carries the complete body.
+pub(super) type StoredRequest = RunRequest<RequestBody>;
 
 /// The flat columns of a `run_requests` row, before its fields and answer
 /// are read.
@@ -45,7 +48,18 @@ struct RequestRow {
 }
 
 impl RequestRow {
-    async fn decode(self, db: &mut SqliteConnection) -> Result<RunRequest, Error> {
+    async fn decode_all(
+        db: &mut SqliteConnection,
+        rows: Vec<Self>,
+    ) -> Result<Vec<StoredRequest>, Error> {
+        let mut requests = Vec::with_capacity(rows.len());
+        for row in rows {
+            requests.push(row.decode(db).await?);
+        }
+        Ok(requests)
+    }
+
+    async fn decode(self, db: &mut SqliteConnection) -> Result<StoredRequest, Error> {
         let id = HarnessRequestId::from_stored(&self.id)?;
         let body = match self.body_kind.as_str() {
             "question" => RequestBody::Question {
@@ -78,21 +92,10 @@ impl RequestRow {
             thread: ThreadId::from_stored(&self.thread)?,
             run: RunId::from_stored(&self.run)?,
             created_at: self.created_at,
-            body: RequestBodyView::Inline(body),
+            body,
             state,
         })
     }
-}
-
-async fn decode_all(
-    db: &mut SqliteConnection,
-    rows: Vec<RequestRow>,
-) -> Result<Vec<RunRequest>, Error> {
-    let mut requests = Vec::with_capacity(rows.len());
-    for row in rows {
-        requests.push(row.decode(db).await?);
-    }
-    Ok(requests)
 }
 
 /// A request's state as its row's columns hold it; an accepted answer's
@@ -202,25 +205,13 @@ async fn fields(
     request: HarnessRequestId,
 ) -> Result<Vec<QuestionField>, Error> {
     let request_key = request.stored();
-    let mut fields = sqlx::query!(
-        "SELECT name, title, description, required, kind FROM run_request_fields
+    let rows = sqlx::query!(
+        "SELECT position, name, title, description, required, kind FROM run_request_fields
          WHERE request = ?1 ORDER BY position",
         request_key,
     )
     .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .map(|row| {
-        Ok(QuestionField {
-            name: row.name,
-            title: row.title,
-            description: row.description,
-            required: row.required != 0,
-            kind: field_kind(&row.kind)?,
-            options: Vec::new(),
-        })
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
+    .await?;
     let options = sqlx::query!(
         "SELECT field_position, value, label, description FROM run_request_field_options
          WHERE request = ?1 ORDER BY field_position, position",
@@ -228,19 +219,31 @@ async fn fields(
     )
     .fetch_all(&mut *db)
     .await?;
+    let mut options_by_position: HashMap<i64, Vec<FieldOption>> = HashMap::new();
     for row in options {
-        usize::try_from(row.field_position)
-            .ok()
-            .and_then(|index| fields.get_mut(index))
-            .ok_or_else(|| Error::corrupt("a field option belongs to no field"))?
-            .options
+        options_by_position
+            .entry(row.field_position)
+            .or_default()
             .push(FieldOption {
                 value: row.value,
                 label: row.label,
                 description: row.description,
             });
     }
-    Ok(fields)
+    rows.into_iter()
+        .map(|row| {
+            Ok(QuestionField {
+                name: row.name,
+                title: row.title,
+                description: row.description,
+                required: row.required != 0,
+                kind: field_kind(&row.kind)?,
+                options: options_by_position
+                    .remove(&row.position)
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 async fn save_fields(
@@ -377,18 +380,11 @@ async fn save_answers(
     Ok(())
 }
 
-fn inline_body(request: &RunRequest) -> Result<&RequestBody, Error> {
-    request
-        .body
-        .inline()
-        .ok_or_else(|| Error::corrupt("a request read from storage is inline"))
-}
-
-pub(in crate::workspace) async fn read_request(
+async fn read_request(
     db: &mut SqliteConnection,
     thread: ThreadId,
     id: HarnessRequestId,
-) -> Result<Option<RunRequest>, Error> {
+) -> Result<Option<StoredRequest>, Error> {
     let id_key = id.stored();
     let thread_key = thread.stored();
     let row = sqlx::query_as!(
@@ -466,75 +462,55 @@ pub(in crate::workspace) async fn withdraw_gone(
     Ok(())
 }
 
-pub(in crate::workspace) async fn pending_requests(
+pub(super) async fn pending_requests(
     db: &mut SqliteConnection,
     thread: ThreadId,
-) -> Result<Vec<RunRequest>, Error> {
-    let thread_key = thread.stored();
-    let rows = sqlx::query_as!(
-        RequestRow,
-        "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
-                answered_by, answered_by_thread, answer_kind, withdrawal_reason, body_url,
-                body_elicitation_id
-         FROM run_requests
-         WHERE thread = ?1 AND state_kind = 'pending' ORDER BY id",
-        thread_key,
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    decode_all(db, rows).await
+) -> Result<Vec<StoredRequest>, Error> {
+    pending_rows(db, thread, None, None, i64::MAX).await
 }
 
-/// The oldest question still open on `thread`, or on its run `run`, as a
-/// page would carry it: a body too large for one frame is deferred.
-pub(in crate::workspace) async fn first_pending(
+/// The oldest question still open on `thread`, optionally restricted to `run`.
+pub(super) async fn first_pending(
     db: &mut SqliteConnection,
     thread: ThreadId,
     run: Option<RunId>,
-) -> Result<Option<RunRequest>, Error> {
-    let open = pending_requests(db, thread)
-        .await?
-        .into_iter()
-        .filter(|request| run.is_none_or(|run| request.run == run));
-    let (mut page, _) = threads::request_page(open.collect(), 1, limits::PAGE_WIRE_BYTES);
-    Ok(page.pop())
+) -> Result<Option<StoredRequest>, Error> {
+    Ok(pending_rows(db, thread, run, None, 1).await?.pop())
 }
 
-/// Reads at most `limit` pending requests after `after`, plus one lookahead
-/// row. The caller stops at its byte budget and keeps the lookahead as the
-/// continuation signal.
-pub(in crate::workspace) async fn pending_requests_after(
+async fn pending_rows(
     db: &mut SqliteConnection,
     thread: ThreadId,
+    run: Option<RunId>,
     after: Option<HarnessRequestId>,
-    limit: usize,
-) -> Result<Vec<RunRequest>, Error> {
-    threads::require_thread(db, thread).await?;
-    let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    limit: i64,
+) -> Result<Vec<StoredRequest>, Error> {
     let thread_key = thread.stored();
+    let run_key = run.map(StoredId::stored);
     let after_key = after.map(StoredId::stored);
-    let limit_value = limit;
     let rows = sqlx::query_as!(
         RequestRow,
         "SELECT id, thread, run, created_at, body_kind, body_message, state_kind, settled_at,
                 answered_by, answered_by_thread, answer_kind, withdrawal_reason, body_url,
                 body_elicitation_id
          FROM run_requests
-         WHERE thread = ?1 AND state_kind = 'pending' AND (?2 IS NULL OR id > ?2)
-         ORDER BY id LIMIT ?3",
+         WHERE thread = ?1 AND state_kind = 'pending'
+           AND (?2 IS NULL OR run = ?2) AND (?3 IS NULL OR id > ?3)
+         ORDER BY id LIMIT ?4",
         thread_key,
+        run_key,
         after_key,
-        limit_value,
+        limit,
     )
     .fetch_all(&mut *db)
     .await?;
-    decode_all(db, rows).await
+    RequestRow::decode_all(db, rows).await
 }
 
 /// Writes the state `request` moved to from pending.
-pub(in crate::workspace) async fn save_request_state(
+async fn save_request_state(
     db: &mut SqliteConnection,
-    request: &RunRequest,
+    request: &StoredRequest,
 ) -> Result<(), Error> {
     let request_key = request.id.stored();
     let (kind, settled_at, answered_by, answered_by_thread, answer, withdrawal) =
@@ -586,21 +562,21 @@ pub(in crate::workspace) async fn save_request_state(
     Ok(())
 }
 
-pub(in crate::workspace) async fn insert_request(
+async fn insert_request(
     db: &mut SqliteConnection,
     thread: ThreadId,
     run: RunId,
     body: RequestBody,
-) -> Result<RunRequest, Error> {
+) -> Result<StoredRequest, Error> {
     let request = RunRequest {
         id: HarnessRequestId::new(),
         thread,
         run,
         created_at: now(),
-        body: RequestBodyView::Inline(body),
+        body,
         state: RequestState::Pending,
     };
-    let (body_kind, message, url, elicitation_id, fields) = match inline_body(&request)? {
+    let (body_kind, message, url, elicitation_id, fields) = match &request.body {
         RequestBody::Question { message, fields } => (
             "question",
             message.as_str(),
@@ -664,14 +640,13 @@ pub(in crate::workspace) async fn withdraw_pending(
     )
     .fetch_all(&mut *db)
     .await?;
-    let pending = decode_all(db, rows).await?;
+    let pending = RequestRow::decode_all(db, rows).await?;
     let at = now();
     let mut threads = Vec::new();
     for mut request in pending {
-        let body = inline_body(&request)?;
         if let Ok(state) = decide(
             &request.state,
-            body,
+            &request.body,
             Asker { parent: None },
             Command::Withdraw(reason),
             at,
@@ -947,12 +922,39 @@ impl Workspace {
         after: Option<HarnessRequestId>,
         limit: usize,
     ) -> Result<RequestPage, Error> {
+        let lookahead = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let requests = self
             .db
-            .read(async move |db| pending_requests_after(db, thread, after, limit).await)
+            .read(async move |db| {
+                threads::require_thread(db, thread).await?;
+                pending_rows(db, thread, None, after, lookahead).await
+            })
             .await?;
         let (requests, next) = threads::request_page(requests, limit, limits::PAGE_WIRE_BYTES);
         Ok(RequestPage { requests, next })
+    }
+
+    /// Reads the oldest local question with its complete body for delegation.
+    pub(crate) async fn delegated_question(
+        &self,
+        thread: ThreadId,
+        run: Option<RunId>,
+    ) -> Result<Option<StoredRequest>, Error> {
+        let question = self
+            .db
+            .read(async move |db| {
+                threads::require_thread(db, thread).await?;
+                first_pending(db, thread, run).await
+            })
+            .await?;
+        if let Some(question) = &question {
+            crate::rpc::whole(
+                "request body",
+                serialized_len(&question.body) as u64,
+                limits::REQUEST_BODY_BYTES,
+            )?;
+        }
+        Ok(question)
     }
 
     /// Reads the complete question on its owning environment within the
@@ -975,7 +977,7 @@ impl Workspace {
                     })
             })
             .await?;
-        let body = inline_body(&request)?.clone();
+        let body = request.body;
         crate::rpc::whole("request body", serialized_len(&body) as u64, limit)?;
         Ok(body)
     }
@@ -1023,10 +1025,9 @@ impl Workspace {
                         .parent
                         .filter(|_| binding.parent_environment == from),
                 };
-                let body = inline_body(&request)?;
                 request.state = decide(
                     &request.state,
-                    body,
+                    &request.body,
                     asker,
                     Command::Answer { by, answer },
                     now(),
