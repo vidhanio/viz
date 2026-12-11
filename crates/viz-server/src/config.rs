@@ -8,7 +8,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use viz_config::{Component, Connection, Paths, default_socket, validate_socket_path};
+use viz_config::{Component, Connection, Paths, SocketPath, default_socket};
 use viz_rpc::{Endpoint, ResolveEndpointError};
 
 #[derive(Debug)]
@@ -16,7 +16,7 @@ pub(crate) struct Config {
     pub(crate) environment: String,
     pub(crate) cwd: PathBuf,
     pub(crate) state_dir: PathBuf,
-    pub(crate) socket: PathBuf,
+    pub(crate) socket: SocketPath,
     pub(crate) default_harness: Option<String>,
     pub(crate) harnesses: BTreeMap<String, HarnessConfig>,
     pub(crate) environments: BTreeMap<String, Endpoint>,
@@ -140,7 +140,7 @@ impl Config {
 
 /// Reads only the listening socket, for clients deciding whether to start
 /// this machine's server.
-pub(crate) fn load_socket(explicit: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn load_socket(explicit: Option<&Path>) -> Result<SocketPath> {
     #[derive(Default, Deserialize)]
     struct SocketSettings {
         socket: Option<PathBuf>,
@@ -150,13 +150,11 @@ pub(crate) fn load_socket(explicit: Option<&Path>) -> Result<PathBuf> {
     resolve_socket(settings.socket)
 }
 
-fn resolve_socket(socket: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = socket {
-        validate_socket_path(&path)?;
-        Ok(path)
-    } else {
-        Ok(default_socket()?)
-    }
+fn resolve_socket(socket: Option<PathBuf>) -> Result<SocketPath> {
+    Ok(match socket {
+        Some(path) => SocketPath::new(path)?,
+        None => default_socket()?,
+    })
 }
 
 fn load_peers(

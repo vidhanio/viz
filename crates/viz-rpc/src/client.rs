@@ -233,7 +233,7 @@ impl Opened {
     async fn connect(endpoint: &Endpoint, request: &HelloRequest) -> Result<(Self, Hello)> {
         let name = endpoint.to_string();
         let (io, ssh): (Box<dyn Io>, _) = match endpoint {
-            Endpoint::Unix { path } => {
+            Endpoint::Unix(path) => {
                 let stream = UnixStream::connect(path)
                     .await
                     .map_err(|source| Error::Connect {
@@ -242,15 +242,12 @@ impl Opened {
                     })?;
                 (Box::new(stream), None)
             }
-            Endpoint::Ssh {
-                destination,
-                remote_socket,
-            } => {
-                let (stream, process) = SshStream::spawn(destination, remote_socket)?;
+            Endpoint::Ssh(ssh) => {
+                let (stream, process) = SshStream::spawn(ssh)?;
                 (
                     Box::new(stream),
                     Some(SshDial {
-                        destination: destination.clone(),
+                        destination: ssh.destination().to_owned(),
                         process,
                     }),
                 )

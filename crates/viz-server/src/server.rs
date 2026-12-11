@@ -97,10 +97,13 @@ impl Server {
     ) -> std::result::Result<(), crate::Failure> {
         tracing::info!(
             environment = %self.environment,
-            socket = %config.socket.display(),
+            socket = %config.socket.as_path().display(),
             "viz listening"
         );
-        crate::daemon::ready(&format!("Listening on unix://{}", config.socket.display()))?;
+        crate::daemon::ready(&format!(
+            "Listening on unix://{}",
+            config.socket.as_path().display()
+        ))?;
         let connections = TaskTracker::new();
         let outcome = loop {
             let stream = tokio::select! {

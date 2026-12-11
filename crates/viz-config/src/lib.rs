@@ -16,9 +16,9 @@ pub use secrecy::{ExposeSecret, SecretString};
 
 pub use crate::{
     connection::{Client, Connection},
-    endpoint::{Endpoint, ResolveEndpointError},
+    endpoint::{Endpoint, ResolveEndpointError, SshEndpoint},
     error::{Error, Result},
     file::{CONFIG_ENV, Component, config_path},
-    paths::{MAX_UNIX_SOCKET_PATH, Paths, default_socket, runtime_dir, validate_socket_path},
+    paths::{MAX_UNIX_SOCKET_PATH, Paths, SocketPath, default_socket, runtime_dir},
     secret::{MAX_SECRET_BYTES, ResolveSecretError, Secret},
 };

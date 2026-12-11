@@ -94,41 +94,72 @@ fn state_dir() -> Result<PathBuf> {
 /// Returns [`Error::NoHome`] if the fallback state directory cannot be located,
 /// or [`Error::InvalidSocket`] if the resolved path exceeds platform socket
 /// path limits.
-pub fn default_socket() -> Result<PathBuf> {
+pub fn default_socket() -> Result<SocketPath> {
     let path = login_runtime_dir().map_or_else(
         || state_dir().map(|dir| dir.join("rpc.sock")),
         |dir| Ok(dir.join("viz").join("rpc.sock")),
     )?;
-    validate_socket_path(&path)?;
-    Ok(path)
+    SocketPath::new(path)
 }
 
-/// Verifies that `path` is an absolute Unix socket path with a parent
-/// directory and within [`MAX_UNIX_SOCKET_PATH`].
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidSocket`] if `path` cannot be bound safely.
-pub fn validate_socket_path(path: &Path) -> Result<()> {
-    if !path.is_absolute() {
-        return Err(Error::InvalidSocket {
-            path: path.to_path_buf(),
-            reason: "socket path must be absolute",
-        });
+/// A path a Unix socket can be bound at: absolute, naming a file in a
+/// directory, UTF-8 (it travels in environment variables and config), with
+/// no NUL, and within the platform's address limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketPath(String);
+
+impl SocketPath {
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidSocket`] if `path` is not a valid Unix socket
+    /// path.
+    pub fn new(path: PathBuf) -> Result<Self> {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let (too_long, nul) = (bytes.len() > MAX_UNIX_SOCKET_PATH, bytes.contains(&0));
+        let reason = if !path.is_absolute() {
+            "socket path must be absolute"
+        } else if path.file_name().is_none() {
+            "socket path must name a file inside a directory"
+        } else if too_long {
+            "socket path exceeds platform sockaddr_un length limit"
+        } else if nul {
+            "socket path must not contain NUL bytes"
+        } else {
+            return match path.into_os_string().into_string() {
+                Ok(text) => Ok(Self(text)),
+                Err(path) => Err(Error::InvalidSocket {
+                    path: path.into(),
+                    reason: "socket path must be UTF-8",
+                }),
+            };
+        };
+        Err(Error::InvalidSocket { path, reason })
     }
-    if path.parent().is_none() || path.file_name().is_none() {
-        return Err(Error::InvalidSocket {
-            path: path.to_path_buf(),
-            reason: "socket path must name a file inside a directory",
-        });
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
     }
-    if path.as_os_str().as_encoded_bytes().len() > MAX_UNIX_SOCKET_PATH {
-        return Err(Error::InvalidSocket {
-            path: path.to_path_buf(),
-            reason: "socket path exceeds platform sockaddr_un length limit",
-        });
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
-    Ok(())
+
+    /// The directory the socket lives in.
+    #[must_use]
+    pub fn directory(&self) -> PathBuf {
+        // A path naming a file pops to its directory.
+        let mut directory = PathBuf::from(&self.0);
+        directory.pop();
+        directory
+    }
+}
+
+impl AsRef<Path> for SocketPath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
 }
 
 pub fn config_dir() -> Result<PathBuf> {

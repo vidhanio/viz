@@ -16,6 +16,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use viz_config::SshEndpoint;
 
 use crate::{Error, Result};
 
@@ -51,8 +52,9 @@ impl SshStream {
     /// # Errors
     ///
     /// Returns [`Error::Ssh`] when the SSH process cannot be started.
-    pub fn spawn(destination: &str, remote_socket: &Path) -> Result<(Self, SshProcess)> {
-        let mut child = Self::command(destination, remote_socket)
+    pub fn spawn(endpoint: &SshEndpoint) -> Result<(Self, SshProcess)> {
+        let destination = endpoint.destination();
+        let mut child = Self::command(destination, endpoint.remote_socket())
             .spawn()
             .map_err(|error| Error::Ssh {
                 message: format!("starting ssh for {destination}: {error}"),

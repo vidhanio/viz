@@ -18,10 +18,7 @@ mod server;
 mod wire;
 mod workspace;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
 
@@ -76,7 +73,7 @@ pub fn serve(config: Option<&Path>) -> Result<(), ServeError> {
 ///
 /// # Errors
 /// Returns configuration errors.
-pub fn socket(config: Option<&Path>) -> Result<PathBuf, ServeError> {
+pub fn socket(config: Option<&Path>) -> Result<viz_config::SocketPath, ServeError> {
     Ok(config::load_socket(config).map_err(Failure::from)?)
 }
 

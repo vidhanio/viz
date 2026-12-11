@@ -39,7 +39,8 @@ async fn concurrent_calls_wait_for_writer_capacity() -> Result<(), Box<dyn std::
         std::future::pending::<()>().await;
         Ok::<(), std::io::Error>(())
     });
-    let connection = Client::connect(&Endpoint::Unix { path }, None).await?;
+    let connection =
+        Client::connect(&Endpoint::Unix(viz_config::SocketPath::new(path)?), None).await?;
     let client = connection.client.clone();
     let mut calls = JoinSet::new();
     for _ in 0..12 {

@@ -86,7 +86,8 @@ impl Sim {
             environment: "test".to_owned(),
             cwd,
             state_dir: state,
-            socket: dir.path().join("viz.sock"),
+            socket: viz_config::SocketPath::new(dir.path().join("viz.sock"))
+                .expect("a socket path"),
             default_harness,
             harnesses,
             environments: BTreeMap::new(),

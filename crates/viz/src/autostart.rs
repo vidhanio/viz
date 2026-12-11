@@ -24,12 +24,13 @@ const STARTUP: Duration = Duration::from_secs(15);
 /// another client is harmless: the state directory admits one, the other
 /// exits, and both clients connect to the survivor.
 pub fn ensure(config: Option<&Path>, endpoint: &Endpoint) -> Result<()> {
-    let Endpoint::Unix { path } = endpoint else {
+    let Endpoint::Unix(path) = endpoint else {
         return Ok(());
     };
-    if answers(path)? || viz_server::socket(config)? != *path {
+    if answers(path.as_path())? || viz_server::socket(config)? != *path {
         return Ok(());
     }
+    let path = path.as_path();
     let log_path = path.with_extension("log");
     let log = File::create(&log_path).map_err(|source| Error::Write {
         path: log_path.clone(),

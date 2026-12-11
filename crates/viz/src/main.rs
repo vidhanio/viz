@@ -214,7 +214,8 @@ impl Setup {
         if self.config.is_none()
             && let Some(path) = std::env::var_os(SOCKET_ENV)
         {
-            return Ok(Endpoint::Unix { path: path.into() });
+            let path = viz_config::SocketPath::new(path.into()).map_err(Error::SocketEnv)?;
+            return Ok(Endpoint::Unix(path));
         }
         let client = Component::Cli.client(self.config.as_deref())?;
         Ok(Endpoint::from_connection(&client.server)?)
@@ -309,13 +310,10 @@ impl Setup {
         writeln!(out, "config: {} ({state})", path.display())?;
         writeln!(out, "\n[client.server]")?;
         match endpoint {
-            Endpoint::Unix { path } => writeln!(out, "socket: {}", path.display())?,
-            Endpoint::Ssh {
-                destination,
-                remote_socket,
-            } => {
-                writeln!(out, "ssh: {destination}")?;
-                writeln!(out, "remote_socket: {}", remote_socket.display())?;
+            Endpoint::Unix(path) => writeln!(out, "socket: {}", path.as_path().display())?,
+            Endpoint::Ssh(ssh) => {
+                writeln!(out, "ssh: {}", ssh.destination())?;
+                writeln!(out, "remote_socket: {}", ssh.remote_socket().display())?;
             }
         }
         Ok(Exit::Success)
@@ -385,11 +383,12 @@ struct ConfigView {
 impl ConfigView {
     fn new(config: PathBuf, exists: bool, endpoint: &Endpoint) -> Self {
         let (socket, ssh, remote_socket) = match endpoint {
-            Endpoint::Unix { path } => (Some(path.clone()), None, None),
-            Endpoint::Ssh {
-                destination,
-                remote_socket,
-            } => (None, Some(destination.clone()), Some(remote_socket.clone())),
+            Endpoint::Unix(path) => (Some(path.as_path().to_owned()), None, None),
+            Endpoint::Ssh(ssh) => (
+                None,
+                Some(ssh.destination().to_owned()),
+                Some(ssh.remote_socket().to_owned()),
+            ),
         };
         Self {
             config,

@@ -15,7 +15,7 @@ pub enum Error {
         /// The XDG variable that was needed, e.g. `XDG_STATE_HOME`.
         var: &'static str,
     },
-    /// A Unix socket path is relative, missing a parent, or exceeds OS limits.
+    /// A Unix socket path is invalid.
     #[error("invalid Unix socket path {path}: {reason}")]
     InvalidSocket {
         /// The rejected socket path.

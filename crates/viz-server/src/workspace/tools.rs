@@ -1,10 +1,11 @@
 //! What a thread's agent gets from viz: a line on its role, and viz's MCP
 //! tools, which act as that thread.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tokio::sync::mpsc;
 use uuid::Uuid;
+use viz_config::SocketPath;
 use viz_protocol::{ThreadBinding, ThreadId};
 
 /// A thread's tool request that reached viz over its ACP connection, for the
@@ -19,9 +20,8 @@ pub(crate) struct ToolCall {
 #[derive(Debug)]
 pub(crate) struct ThreadTools {
     environment: String,
-    socket: PathBuf,
-    /// The running `viz`, which each harness runs as `viz mcp`.
-    executable: Option<PathBuf>,
+    /// `viz mcp` as each harness runs it, before the thread's binding.
+    mcp: Option<viz_acp::ToolServer>,
     /// Drawn at startup and never stored, so bindings lapse with the server.
     key: [u8; 32],
     /// To the server, which answers tool calls made over ACP.
@@ -31,19 +31,23 @@ pub(crate) struct ThreadTools {
 impl ThreadTools {
     pub(super) fn new(
         environment: &str,
-        socket: &Path,
+        socket: &SocketPath,
         calls: mpsc::UnboundedSender<ToolCall>,
     ) -> Self {
-        let executable = std::env::current_exe()
+        let command = std::env::current_exe()
             .inspect_err(|error| tracing::warn!(%error, "threads get no viz tools: no executable"))
             .ok();
+        let mcp = command.map(|command| viz_acp::ToolServer {
+            command,
+            args: vec!["mcp".to_owned()],
+            env: vec![("VIZ_SOCKET".to_owned(), socket.as_str().to_owned())],
+        });
         let mut key = [0; 32];
         key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         Self {
             environment: environment.to_owned(),
-            socket: socket.to_owned(),
-            executable,
+            mcp,
             key,
             calls,
         }
@@ -70,16 +74,11 @@ impl ThreadTools {
              working, and manage them.",
             self.environment
         ));
-        setup.tools = self.executable.as_ref().map(|command| viz_acp::ToolServer {
-            command: command.clone(),
-            args: vec!["mcp".to_owned()],
-            env: vec![
-                (
-                    "VIZ_SOCKET".to_owned(),
-                    self.socket.to_string_lossy().into_owned(),
-                ),
-                (ThreadBinding::ENV.to_owned(), self.bind(thread).to_string()),
-            ],
+        setup.tools = self.mcp.clone().map(|mut server| {
+            server
+                .env
+                .push((ThreadBinding::ENV.to_owned(), self.bind(thread).to_string()));
+            server
         });
         setup
     }

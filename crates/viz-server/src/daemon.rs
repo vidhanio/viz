@@ -17,6 +17,7 @@ use tokio::{
     signal::unix::SignalKind,
 };
 use tokio_util::sync::CancellationToken;
+use viz_config::SocketPath;
 
 /// Why the server cannot take its listening socket or talk to the service
 /// manager.
@@ -26,10 +27,6 @@ pub enum DaemonError {
     ActivationCount(usize),
     #[error("adopting the systemd Unix listener")]
     Adopt(#[source] std::io::Error),
-    #[error(transparent)]
-    SocketPath(#[from] viz_config::Error),
-    #[error("Unix socket path {0} has no parent directory")]
-    NoParent(PathBuf),
     #[error("creating socket directory {path}")]
     CreateDirectory {
         path: PathBuf,
@@ -134,10 +131,7 @@ pub(crate) fn activated_listener() -> Result<Option<StdUnixListener>> {
     Ok(listener)
 }
 
-fn prepare_parent(path: &Path) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| DaemonError::NoParent(path.to_owned()))?;
+fn prepare_parent(parent: &Path) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -196,7 +190,7 @@ fn clear_stale_socket(path: &Path) -> Result<()> {
 /// directory writable only by the server user. Missing directories are created
 /// with `0700`. A connect probe determines whether an existing socket is stale.
 pub(crate) fn unix_listener(
-    path: &Path,
+    socket: &SocketPath,
     activated: Option<StdUnixListener>,
 ) -> Result<BoundListener> {
     if let Some(listener) = activated {
@@ -206,8 +200,8 @@ pub(crate) fn unix_listener(
             entry: None,
         });
     }
-    viz_config::validate_socket_path(path)?;
-    prepare_parent(path)?;
+    let path = socket.as_path();
+    prepare_parent(&socket.directory())?;
     clear_stale_socket(path)?;
     let listener = UnixListener::bind(path).map_err(|source| DaemonError::Bind {
         path: path.to_owned(),

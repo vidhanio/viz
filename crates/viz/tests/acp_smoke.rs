@@ -85,7 +85,7 @@ const EXIT_PARTIAL: i32 = 11;
 struct Daemon {
     root: tempfile::TempDir,
     config: PathBuf,
-    socket: PathBuf,
+    socket: viz_config::SocketPath,
     database: PathBuf,
 }
 
@@ -144,14 +144,14 @@ impl Daemon {
         broken: bool,
     ) -> Result<Self> {
         let root = tempfile::tempdir()?;
-        let socket = root.path().join("viz.sock");
+        let socket = viz_config::SocketPath::new(root.path().join("viz.sock"))?;
         let state = root.path().join("state");
         let database = state.join(environment).join("workspace.sqlite3");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.path().join("config.toml");
         let mut contents = format!(
             "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n{server_extra}",
-            toml_string(&socket)?,
+            toml_string(socket.as_path())?,
             toml_string(&state)?,
             toml_string(root.path())?,
         );
@@ -191,9 +191,7 @@ impl Daemon {
     }
 
     fn endpoint(&self) -> Endpoint {
-        Endpoint::Unix {
-            path: self.socket.clone(),
-        }
+        Endpoint::Unix(self.socket.clone())
     }
 
     /// Runs the `viz` CLI against this daemon, as an agent's shell would,
@@ -230,7 +228,7 @@ impl Daemon {
             .args(args)
             .current_dir(self.root.path())
             .env_clear()
-            .env("VIZ_SOCKET", &self.socket)
+            .env("VIZ_SOCKET", self.socket.as_path())
             .env("HOME", self.root.path())
             .env("XDG_CONFIG_HOME", self.root.path())
             .stdin(Stdio::null())
@@ -700,7 +698,7 @@ impl PageHold {
             }
         });
         Ok(Self {
-            endpoint: Endpoint::Unix { path: listen },
+            endpoint: Endpoint::Unix(viz_config::SocketPath::new(listen)?),
             held,
             release,
         })
@@ -1239,7 +1237,7 @@ async fn an_unreadable_reply_fails_the_call() -> Result<()> {
         write_raw_frame(&mut stream, &[0xff, 0xff, 0xff]).await?;
         Ok::<_, anyhow::Error>(())
     });
-    let endpoint = Endpoint::Unix { path: socket };
+    let endpoint = Endpoint::Unix(viz_config::SocketPath::new(socket)?);
     let connection = Client::connect(&endpoint, None).await?;
     let result = time::timeout(
         Duration::from_secs(5),
@@ -1801,8 +1799,8 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
     let path = origin.fake_ssh(&format!("#!/bin/sh\nexec {}\n", ssh_forward()))?;
-    origin.link_peer("peer", &peer.socket)?;
-    origin.link_peer("alias", &peer.socket)?;
+    origin.link_peer("peer", peer.socket.as_path())?;
+    origin.link_peer("alias", peer.socket.as_path())?;
     let mut owner = peer.spawn()?;
     let mut server = origin.command()?.env("PATH", path).spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
@@ -1902,7 +1900,7 @@ async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
          exec {}\n",
         ssh_forward()
     ))?;
-    origin.link_peer("peer", &peer.socket)?;
+    origin.link_peer("peer", peer.socket.as_path())?;
     let marker = origin.root.path().join("ssh-eof");
     let mut owner = peer.spawn()?;
     let mut server = origin
@@ -1950,7 +1948,7 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
         ssh_forward()
     ))?;
     let up = peer.root.path().join("up");
-    origin.link_peer("peer", &peer.socket)?;
+    origin.link_peer("peer", peer.socket.as_path())?;
     let mut server = origin
         .command()?
         .env("PATH", path)
@@ -2104,7 +2102,7 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
     let release = peer.root.path().join("release");
     let started = peer.root.path().join("release.started");
     let path = origin.fake_ssh("#!/bin/sh\nexec python3 \"$VIZ_TEST_BRIDGE\" \"$@\"\n")?;
-    origin.link_peer("peer", &peer.socket)?;
+    origin.link_peer("peer", peer.socket.as_path())?;
     let mut owner = peer.spawn()?;
     let mut server = origin
         .command()?
@@ -2431,7 +2429,7 @@ async fn completion_offers_live_values_by_argument() -> Result<()> {
                 .args(words)
                 .env_clear()
                 .env("COMPLETE", "nushell")
-                .env("VIZ_SOCKET", &daemon.socket)
+                .env("VIZ_SOCKET", daemon.socket.as_path())
                 .env("HOME", daemon.root.path())
                 .output()
                 .await?;
@@ -4438,7 +4436,7 @@ async fn a_client_starts_the_server() -> Result<()> {
     write!(
         config,
         "[client.server]\nsocket = {}\n",
-        toml_string(&daemon.socket)?
+        toml_string(daemon.socket.as_path())?
     )?;
     fs::write(&daemon.config, config)?;
     let output = Command::new(env!("CARGO_BIN_EXE_viz"))
@@ -5234,7 +5232,7 @@ async fn a_baseline_overflowing_between_pages_reconnects_to_a_fresh_replica() ->
             release,
         } = PageHold::start(
             daemon.root.path().join("paging.sock"),
-            daemon.socket.clone(),
+            daemon.socket.as_path().to_owned(),
         )?;
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let _session = SessionHandle::start(Ok(endpoint), None, move |event| {
@@ -6958,7 +6956,7 @@ async fn tui_diagnostics_go_to_a_log_while_it_owns_the_terminal() -> Result<()> 
     let mut tui = Command::new(env!("CARGO_BIN_EXE_viz"))
         .current_dir(daemon.root.path())
         .env_clear()
-        .env("VIZ_SOCKET", &daemon.socket)
+        .env("VIZ_SOCKET", daemon.socket.as_path())
         .env("HOME", daemon.root.path())
         .env("XDG_CONFIG_HOME", daemon.root.path())
         .env("XDG_STATE_HOME", &state)

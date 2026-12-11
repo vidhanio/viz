@@ -14,6 +14,8 @@ pub enum Error {
     Config(#[from] viz_config::Error),
     #[error(transparent)]
     Endpoint(#[from] viz_client::ResolveEndpointError),
+    #[error("invalid $VIZ_SOCKET: {0}")]
+    SocketEnv(viz_config::Error),
     #[error(transparent)]
     Client(#[from] viz_client::Error),
     #[error(transparent)]
@@ -131,6 +133,7 @@ impl Error {
             )
             | Self::Config(_)
             | Self::Endpoint(_)
+            | Self::SocketEnv(_)
             | Self::Server(_)
             | Self::Runtime(_)
             | Self::Read(..)
