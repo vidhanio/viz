@@ -1,4 +1,4 @@
-//! Pure derivations for child threads and the `viz agent` calls that drive
+//! Pure derivations for child threads and the viz agent tool calls that drive
 //! them.
 
 use viz_client::protocol::{ChildThread, ThreadId, ThreadSummary};
@@ -6,7 +6,7 @@ pub use viz_transcript::present::{AgentStanding, SubagentCall, SubagentUse};
 
 use super::{Model, ToolRow};
 
-/// Classifies a tool call that ran `viz agent`.
+/// Classifies a call to a viz agent tool.
 #[must_use]
 pub fn subagent_call(tool: &ToolRow) -> Option<SubagentCall> {
     SubagentUse::of(&tool.record).map(|use_| use_.call)
@@ -28,7 +28,7 @@ pub fn local_child<'a>(model: &'a Model, task: &ChildThread) -> Option<&'a Threa
         .flatten()
 }
 
-/// The selected thread's child named by a `viz agent` call.
+/// The selected thread's child named by a viz agent tool call.
 #[must_use]
 pub fn delegated_child<'a>(model: &'a Model, tool: &ToolRow) -> Option<&'a ChildThread> {
     let id = SubagentUse::of(&tool.record)?.thread?;

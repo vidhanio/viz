@@ -598,7 +598,7 @@ pub fn subagent_active_heading(count: usize, single: AgentStanding) -> String {
     }
 }
 
-/// How a shell call to `viz agent` relates to the caller's subagents.
+/// How a call to one of viz's agent tools relates to the caller's subagents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubagentCall {
     /// Started a subagent.
@@ -613,8 +613,9 @@ pub enum SubagentCall {
     Cancel,
 }
 
-/// A `viz agent` command an agent ran, and the child thread it names: from its
-/// arguments, or for a spawn the id the command printed.
+/// A call an agent made to one of its viz agent tools, and the child thread
+/// it names: from its arguments, or for a new subagent the id the tool
+/// returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubagentUse {
     pub call: SubagentCall,
@@ -622,61 +623,59 @@ pub struct SubagentUse {
 }
 
 impl SubagentUse {
-    /// Recognizes a shell tool call that ran `viz agent <verb>`.
+    /// Recognizes a call to the viz tool `agent_<verb>`, under whichever
+    /// label its harness reports: `mcp__viz__agent_spawn`,
+    /// `Tool: viz/agent_spawn`, and so on.
     #[must_use]
     pub fn of(tool: &ToolCall) -> Option<Self> {
-        let ToolPayload::Execute {
-            command: Some(command),
-            ..
-        } = &tool.payload
-        else {
-            return None;
-        };
-        let words: Vec<&str> = command
-            .split_whitespace()
-            .map(|word| word.trim_matches(['"', '\'']))
-            .collect();
-        let at = words.windows(2).position(|pair| {
-            (pair[0] == "viz" || pair[0].ends_with("/viz")) && pair[1] == "agent"
-        })?;
-        let (verb, args) = words[at + 2..].split_first()?;
-        let positional = || args.iter().find_map(|word| word.parse().ok());
-        let (call, thread) = match *verb {
-            "spawn" => {
-                let destination = args.iter().enumerate().find_map(|(i, arg)| {
-                    arg.strip_prefix("--to=")
-                        .or_else(|| (*arg == "--to").then(|| args.get(i + 1).copied()).flatten())
-                        .and_then(|id| id.parse().ok())
-                });
-                if let Some(thread) = destination {
-                    return Some(Self {
-                        call: SubagentCall::Message,
-                        thread: Some(thread),
-                    });
-                }
-                let thread = tool.output_text().and_then(|text| {
-                    text.lines()
-                        .next()
-                        .and_then(|line| line.trim().parse().ok())
-                        .or_else(|| {
-                            serde_json::from_str::<serde_json::Value>(&text)
-                                .ok()?
-                                .get("id")?
-                                .as_str()?
-                                .parse()
-                                .ok()
-                        })
-                });
-                (SubagentCall::Spawn, thread)
-            }
-            "answer" => (SubagentCall::Message, positional()),
-            "show" | "wait" => (SubagentCall::Read, positional()),
+        let verb = [tool.name.as_deref(), Some(tool.title.as_str())]
+            .into_iter()
+            .flatten()
+            .find_map(agent_verb)?;
+        let named = tool.raw_input.as_deref().and_then(named_thread);
+        let (call, thread) = match verb {
+            "spawn" if named.is_some() => (SubagentCall::Message, named),
+            "spawn" => (
+                SubagentCall::Spawn,
+                tool.output_text().as_deref().and_then(returned_thread),
+            ),
+            "answer" => (SubagentCall::Message, named),
+            "show" | "question" | "wait" => (SubagentCall::Read, named),
             "list" => (SubagentCall::List, None),
-            "cancel" => (SubagentCall::Cancel, positional()),
+            "cancel" => (SubagentCall::Cancel, named),
             _ => return None,
         };
         Some(Self { call, thread })
     }
+}
+
+/// The verb of a viz agent tool's label: what follows `agent_`, when what
+/// precedes it names the server `viz`.
+fn agent_verb(label: &str) -> Option<&str> {
+    let (server, verb) = label.rsplit_once("agent_")?;
+    server
+        .trim_end_matches(['_', '/', '.', ':'])
+        .ends_with("viz")
+        .then_some(verb)
+}
+
+/// The `thread` argument of a tool call's input, which some harnesses
+/// report bare and others nest under `arguments`.
+fn named_thread(input: &serde_json::Value) -> Option<viz_protocol::ThreadId> {
+    let thread = input
+        .get("thread")
+        .or_else(|| input.get("arguments")?.get("thread"))?;
+    thread.as_str()?.parse().ok()
+}
+
+/// The `id` of the subagent an `agent_spawn` call returned.
+fn returned_thread(output: &str) -> Option<viz_protocol::ThreadId> {
+    serde_json::from_str::<serde_json::Value>(output)
+        .ok()?
+        .get("id")?
+        .as_str()?
+        .parse()
+        .ok()
 }
 
 #[must_use]
@@ -1242,23 +1241,22 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_agent_commands_and_their_child_thread() {
+    fn recognizes_agent_tools_and_their_child_thread() {
         let task = viz_protocol::ThreadId::from_u128(7);
-        let shell = |command: String, output: Option<&str>| {
+        let tool = |label: &str, input: serde_json::Value, output: Option<String>| {
             let mut call = sample_call(
-                ToolPayload::Execute {
-                    command: Some(command),
-                    timeout_ms: None,
-                },
+                ToolPayload::Mcp { summary: None },
                 ToolCallStatus::Completed,
             );
-            call.display_output = output.map(str::to_owned);
+            call.title = label.to_owned();
+            call.raw_input = Some(input.into());
+            call.display_output = output;
             SubagentUse::of(&call)
         };
-        let parent = viz_protocol::ThreadId::from_u128(1);
-        let spawned = shell(
-            format!("cd /repo && viz agent spawn --parent {parent} --worktree 'fix the parser'"),
-            Some(&format!("{task}\nstarted: fix the parser")),
+        let spawned = tool(
+            "mcp__viz__agent_spawn",
+            serde_json::json!({ "text": "fix the parser" }),
+            Some(serde_json::json!({ "id": task, "title": "fix the parser" }).to_string()),
         );
         assert_eq!(
             spawned,
@@ -1267,7 +1265,11 @@ mod tests {
                 thread: Some(task)
             })
         );
-        let follow_up = shell(format!("viz agent spawn --to {task} \"also tests\""), None);
+        let follow_up = tool(
+            "Tool: viz/agent_spawn",
+            serde_json::json!({ "arguments": { "text": "also tests", "thread": task } }),
+            None,
+        );
         assert_eq!(
             follow_up,
             Some(SubagentUse {
@@ -1275,9 +1277,19 @@ mod tests {
                 thread: Some(task)
             })
         );
-        let waited = shell(format!("/usr/bin/viz agent wait {task} --json"), None);
+        let waited = tool(
+            "viz.agent_wait",
+            serde_json::json!({ "thread": task }),
+            None,
+        );
         assert_eq!(waited.and_then(|use_| use_.thread), Some(task));
-        assert_eq!(shell("viz thread list".into(), None), None);
-        assert_eq!(shell("echo viz agent".into(), None), None);
+        assert_eq!(
+            tool("mcp__other__agent_spawn", serde_json::json!({}), None),
+            None
+        );
+        assert_eq!(
+            tool("mcp__viz__thread_list", serde_json::json!({}), None),
+            None
+        );
     }
 }
