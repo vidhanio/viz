@@ -81,7 +81,7 @@ impl Submission {
                         launch.placement.project = Some(project.project.path);
                     }
                     launch.identity = LaunchIdentity::keyed(id);
-                    if let Some(prompt) = &mut launch.prompt {
+                    if let Some(prompt) = &launch.prompt {
                         upload_prompt_attachments(client, attachments, prompt).await?;
                     }
                     Ok(SubmissionOutcome::Created(
@@ -93,7 +93,7 @@ impl Submission {
             Self::Send(mut input) => {
                 async {
                     input.request_id = Some(id);
-                    if let Some(prompt) = &mut input.prompt {
+                    if let Some(prompt) = &input.prompt {
                         upload_prompt_attachments(client, attachments, prompt).await?;
                     }
                     Ok(SubmissionOutcome::Sent(client.request(&input).await?))
@@ -144,8 +144,7 @@ pub fn submission_id(
     id
 }
 
-/// Hash the local wire parameters before staging attachments, while their
-/// reference IDs are still those of the editor snapshot.
+/// Hashes the wire parameters, including the digests of referenced attachments.
 ///
 /// # Panics
 ///

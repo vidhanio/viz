@@ -11,9 +11,9 @@
 //! open.
 
 use viz_client::{
-    draft::{decode, encode},
+    draft::{RefId, decode, encode},
     placement::LaunchSettings,
-    protocol::{BlobDigest, DraftId, DraftLaunch, DraftTarget, Prompt, PromptRef},
+    protocol::{DraftId, DraftLaunch, DraftTarget, Prompt},
 };
 
 use super::{DraftData, Model, NewThread};
@@ -28,10 +28,9 @@ pub fn wire_prompt(draft: &DraftData) -> Prompt {
         pills: draft.pills.clone(),
         ..DraftData::default()
     };
-    shared.pills.retain(|pill| {
-        !matches!(&pill.reference.target,
-            PromptRef::Attachment { id, .. } if !BlobDigest::is_valid(id))
-    });
+    shared
+        .pills
+        .retain(|pill| !matches!(pill.reference.id, RefId::LocalAttachment(_)));
     encode(&shared)
 }
 

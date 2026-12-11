@@ -233,7 +233,7 @@ fn push_media(
         let Some(bytes) = bytes else {
             continue;
         };
-        if !emitted.insert(attachment.id.as_str()) {
+        if !emitted.insert(&attachment.id) {
             continue;
         }
         if capabilities.image && attachment.mime.starts_with("image/") {
@@ -264,7 +264,7 @@ async fn load_attachments(
     for attachment in attachments {
         let inline = (capabilities.image && attachment.mime.starts_with("image/"))
             || (capabilities.audio && attachment.mime.starts_with("audio/"));
-        if inline && loaded.insert(attachment.id.as_str()) {
+        if inline && loaded.insert(&attachment.id) {
             let data = tokio::fs::read(&attachment.path)
                 .await
                 .map_err(|source| Error::Io {
@@ -285,7 +285,7 @@ async fn load_attachments(
 /// A stored file available to attach to a prompt.
 #[derive(Debug, Clone)]
 pub struct StoredAttachment {
-    pub id: String,
+    pub id: viz_protocol::BlobDigest,
     pub name: String,
     pub mime: String,
     pub path: std::path::PathBuf,

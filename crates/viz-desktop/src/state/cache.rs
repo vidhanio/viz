@@ -40,7 +40,7 @@ pub struct OpenThread {
     ///
     /// Decoded GPU textures live outside the pure model in `ShellWidgets`,
     /// strictly scoped to the active open thread.
-    pub media_slots: HashMap<String, AsyncSlot<()>>,
+    pub media_slots: HashMap<viz_protocol::BlobDigest, AsyncSlot<()>>,
 }
 
 impl OpenThread {

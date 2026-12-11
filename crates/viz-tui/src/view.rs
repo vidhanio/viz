@@ -396,7 +396,7 @@ fn attachments_strip(app: &App, width: u16) -> Vec<Line<'static>> {
             format!(
                 "📎 {} ({})",
                 att.name,
-                present::format_bytes(att.bytes.len() as u64)
+                present::format_bytes(att.bytes().len() as u64)
             )
         })
         .collect();

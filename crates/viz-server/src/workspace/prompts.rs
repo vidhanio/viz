@@ -2,7 +2,7 @@
 //! reference in `run_prompt_refs` or `draft_prompt_refs`, in `ref:N` order.
 
 use sqlx::SqliteConnection;
-use viz_protocol::{DraftId, Prompt, PromptRef, RunId, ThreadId};
+use viz_protocol::{BlobDigest, DraftId, Prompt, PromptRef, RunId, ThreadId};
 
 use super::StoredId;
 use crate::error::Error;
@@ -38,7 +38,8 @@ impl RefRow {
                 directory: self.directory.ok_or_else(malformed)? != 0,
             },
             "attachment" => PromptRef::Attachment {
-                id: self.blob_id.ok_or_else(malformed)?,
+                id: BlobDigest::try_from(self.blob_id.ok_or_else(malformed)?)
+                    .map_err(Error::corrupt)?,
                 name: self.name.ok_or_else(malformed)?,
                 mime: self.mime.ok_or_else(malformed)?,
             },
@@ -97,7 +98,7 @@ impl<'a> RefColumns<'a> {
             PromptRef::Attachment { id, name, mime } => (
                 "attachment",
                 Self {
-                    blob_id: Some(id),
+                    blob_id: Some(id.as_str()),
                     name: Some(name),
                     mime: Some(mime),
                     ..Self::default()

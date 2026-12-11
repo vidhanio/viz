@@ -17,7 +17,6 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 use viz_protocol::{
@@ -147,7 +146,7 @@ impl BlobStore {
     /// Staging happens first, outside any reservation; publication then runs
     /// to completion on its own task even if the caller stops waiting.
     pub(super) async fn put(&self, bytes: Vec<u8>, mime: &str) -> Result<StoredBlob, Error> {
-        let id = BlobDigest::try_from(sha256_hex(&bytes))?;
+        let id = BlobDigest::of_bytes(&bytes);
         let size = bytes.len() as u64;
         let temp_path = self.root.join("uploads").join(Uuid::new_v4().to_string());
         let staged = tokio::task::spawn_blocking(move || StagedUpload::write(temp_path, &bytes))
@@ -174,7 +173,7 @@ impl BlobStore {
         let Ok(stored_size) = i64::try_from(blob.size) else {
             return Err(too_large());
         };
-        let final_path = blob_path(&self.root, blob.id.as_str())?;
+        let final_path = blob_path(&self.root, &blob.id);
         let ownership = self.reservations.acquire(final_path.clone()).await?;
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || staged.publish(&root, &final_path))
@@ -202,9 +201,9 @@ impl BlobStore {
         Ok(blob)
     }
 
-    pub(super) fn open_file(&self, id: &str) -> Result<BlobFile, Error> {
-        let file = RegularFile::open(&blob_path(&self.root, id)?)
-            .map_err(|error| blob_error(id, error))?;
+    pub(super) fn open_file(&self, id: &BlobDigest) -> Result<BlobFile, Error> {
+        let file =
+            RegularFile::open(&blob_path(&self.root, id)).map_err(|error| blob_error(id, error))?;
         Ok(BlobFile {
             id: id.to_owned(),
             file: Arc::new(file),
@@ -218,15 +217,16 @@ impl BlobStore {
         blob: &BlobDigest,
         limit: usize,
     ) -> Result<(Vec<u8>, u64, String), Error> {
-        let id = blob.as_str().to_owned();
+        let id = blob.clone();
         let blobs = self.clone();
         let (file, mime) = self
             .db
             .read(async move |db| {
-                let mime: String = sqlx::query_scalar!("SELECT mime FROM blobs WHERE id = ?1", id)
-                    .fetch_optional(&mut *db)
-                    .await?
-                    .ok_or_else(|| Error::MissingBlob(id.clone()))?;
+                let mime: String =
+                    sqlx::query_scalar!("SELECT mime FROM blobs WHERE id = ?1", id.as_str())
+                        .fetch_optional(&mut *db)
+                        .await?
+                        .ok_or_else(|| Error::MissingBlob(id.clone()))?;
                 Ok((blobs.open_file(&id)?, mime))
             })
             .await?;
@@ -281,7 +281,7 @@ impl BlobStore {
         let stored = self.put(bytes, &mime).await?;
         strip_inline_media_data(media);
         media.blob = Some(MediaBlob {
-            id: stored.id.to_string(),
+            id: stored.id,
             mime,
             size: stored.size,
         });
@@ -318,7 +318,7 @@ impl BlobStore {
         let mut saved = Vec::with_capacity(resolved.len());
         for (PromptAttachment { id, name, mime }, blob, size) in resolved {
             validate_name(&name)?;
-            let directory = dest_root.join(&id);
+            let directory = dest_root.join(id.as_str());
             let path = if written.insert((id.clone(), name.clone())) {
                 blob.materialize_copy(&directory, &name, size.min(TOTAL_LIMIT as u64))
                     .await?
@@ -336,23 +336,13 @@ impl BlobStore {
     }
 }
 
-/// Computes the canonical lowercase 64-character SHA-256 hex digest of `bytes`.
-#[must_use]
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// Maps a validated SHA-256 hex digest to its `sha256/<ab>/<hex>` path inside
-/// `root`.
-pub(crate) fn blob_path(root: &Path, blob_id: &str) -> Result<PathBuf, Error> {
-    if !BlobDigest::is_valid(blob_id) {
-        return Err(Error::invalid("invalid blob identifier"));
-    }
-    Ok(root.join("sha256").join(&blob_id[..2]).join(blob_id))
+/// The digest's canonical path inside the blob store.
+pub(crate) fn blob_path(root: &Path, id: &BlobDigest) -> PathBuf {
+    root.join("sha256").join(id.shard()).join(id.as_str())
 }
 
 pub(super) struct BlobFile {
-    id: String,
+    id: BlobDigest,
     file: Arc<RegularFile>,
 }
 
@@ -404,7 +394,7 @@ impl BlobFile {
     }
 }
 
-fn blob_error(blob: &str, error: FileError) -> Error {
+fn blob_error(blob: &BlobDigest, error: FileError) -> Error {
     match error {
         FileError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
             Error::MissingBlob(blob.to_owned())
@@ -485,10 +475,9 @@ pub(super) async fn validate_prompt(
             && seen.insert(anchor.index)
         {
             validate_name(name)?;
-            let digest = BlobDigest::try_from(id.clone())?;
-            let size = blob_size(db, digest.as_str())
+            let size = blob_size(db, id)
                 .await?
-                .ok_or_else(|| Error::invalid(format!("attachment blob {digest} is not stored")))?;
+                .ok_or_else(|| Error::invalid(format!("attachment blob {id} is not stored")))?;
             let Ok(size) = usize::try_from(size) else {
                 return Err(too_large());
             };
@@ -508,10 +497,11 @@ pub(super) async fn validate_prompt(
     Ok(())
 }
 
-async fn blob_size(db: &mut SqliteConnection, blob: &str) -> Result<Option<u64>, Error> {
-    let size: Option<i64> = sqlx::query_scalar!("SELECT size FROM blobs WHERE id = ?1", blob)
-        .fetch_optional(db)
-        .await?;
+async fn blob_size(db: &mut SqliteConnection, blob: &BlobDigest) -> Result<Option<u64>, Error> {
+    let size: Option<i64> =
+        sqlx::query_scalar!("SELECT size FROM blobs WHERE id = ?1", blob.as_str())
+            .fetch_optional(db)
+            .await?;
     size.map(|size| u64::try_from(size).map_err(Error::corrupt))
         .transpose()
 }

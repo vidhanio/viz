@@ -1325,7 +1325,7 @@ async fn transfer_attachment(driver: &TestClient, thread: ThreadId) -> Result<()
     prompt.append_reference(
         "fixture.txt",
         PromptRef::Attachment {
-            id: digest.to_string(),
+            id: digest.clone(),
             name: "fixture.txt".into(),
             mime: "text/plain".into(),
         },
@@ -1410,7 +1410,7 @@ async fn a_put_blob_round_trips_through_a_prompt_across_restart() -> Result<()> 
         prompt.append_reference(
             "note.txt",
             PromptRef::Attachment {
-                id: digest.to_string(),
+                id: digest.clone(),
                 name: blob.reference.name,
                 mime: blob.reference.mime,
             },
@@ -1460,7 +1460,7 @@ async fn reconcile_gc_sweeps_old_unreferenced_blobs_and_keeps_referenced_ones() 
         prompt.append_reference(
             "kept.txt",
             PromptRef::Attachment {
-                id: kept.reference.blob.to_string(),
+                id: kept.reference.blob.clone(),
                 name: kept.reference.name.clone(),
                 mime: kept.reference.mime.clone(),
             },
@@ -6057,7 +6057,7 @@ async fn embedded_context_embeds_small_files_and_attachments_and_falls_back_when
         prompt.append_reference(
             "note.txt",
             PromptRef::Attachment {
-                id: small_txt_blob.reference.blob.as_str().to_owned(),
+                id: small_txt_blob.reference.blob,
                 name: "note.txt".into(),
                 mime: "text/plain".into(),
             },
@@ -6065,7 +6065,7 @@ async fn embedded_context_embeds_small_files_and_attachments_and_falls_back_when
         prompt.append_reference(
             "data.bin",
             PromptRef::Attachment {
-                id: small_bin_blob.reference.blob.as_str().to_owned(),
+                id: small_bin_blob.reference.blob,
                 name: "data.bin".into(),
                 mime: "application/octet-stream".into(),
             },
@@ -6073,7 +6073,7 @@ async fn embedded_context_embeds_small_files_and_attachments_and_falls_back_when
         prompt.append_reference(
             "huge.txt",
             PromptRef::Attachment {
-                id: large_txt_blob.reference.blob.as_str().to_owned(),
+                id: large_txt_blob.reference.blob,
                 name: "huge.txt".into(),
                 mime: "text/plain".into(),
             },
@@ -6081,7 +6081,7 @@ async fn embedded_context_embeds_small_files_and_attachments_and_falls_back_when
         prompt.append_reference(
             "clip.wav",
             PromptRef::Attachment {
-                id: audio_blob.reference.blob.as_str().to_owned(),
+                id: audio_blob.reference.blob,
                 name: "clip.wav".into(),
                 mime: "audio/wav".into(),
             },

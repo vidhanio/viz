@@ -104,11 +104,11 @@ impl DraftImages {
 }
 
 fn decode(attachment: &DraftAttachment, decoder: &mut Option<ImageCache>) -> Option<Image> {
-    if !attachment.mime.starts_with("image/") || attachment.bytes.is_empty() {
+    if !attachment.mime.starts_with("image/") || attachment.bytes().is_empty() {
         return None;
     }
     let decoder = decoder.as_mut()?;
-    Some(decoder.load_mime(attachment.bytes.to_vec(), &attachment.mime, 256.0, 2.0))
+    Some(decoder.load_mime(attachment.bytes().to_vec(), &attachment.mime, 256.0, 2.0))
 }
 
 /// Drops a failed thumbnail and asks the decoder to try again.

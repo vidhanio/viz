@@ -73,12 +73,12 @@ pub(crate) enum Error {
     /// A stored blob could not be read.
     #[error("reading blob {blob}")]
     Blob {
-        blob: String,
+        blob: viz_protocol::BlobDigest,
         #[source]
         source: FileError,
     },
     #[error("blob {0} is missing from disk")]
-    MissingBlob(String),
+    MissingBlob(viz_protocol::BlobDigest),
     #[error("blob exceeds its {0}-byte limit")]
     BlobTooLarge(u64),
     /// An entry's spilled payload could not be read.

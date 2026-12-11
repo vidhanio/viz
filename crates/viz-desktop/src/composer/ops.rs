@@ -136,11 +136,7 @@ impl Desktop {
             *open -= 1;
         }
         let mut draft = self.take_open_draft();
-        let id = file.id.to_string();
-        viz_client::draft::remove(
-            &mut draft,
-            |target| matches!(target, PromptRef::Attachment { id: target_id, .. } if *target_id == id),
-        );
+        viz_client::draft::remove(&mut draft, file.id);
         let text = mem::take(&mut draft.text);
         let pills = mem::take(&mut draft.pills);
         self.model.composer.draft = draft;
@@ -714,13 +710,13 @@ impl Desktop {
             let (is_active, draft) = self.resolve_attachment_target_draft(target);
             let existing = &mut draft.attachments;
             let prior_len = existing.len();
-            let mut size: usize = existing.iter().map(|file| file.bytes.len()).sum();
+            let mut size: usize = existing.iter().map(|file| file.bytes().len()).sum();
             for file in loaded.attachments {
                 if let Some(reason) = caps.and_then(|caps| {
                     viz_client::attachments::unsupported_media_reason(caps, &file.mime)
                 }) {
                     errors.push(format!("{}: {reason}", file.name));
-                } else if size + file.bytes.len()
+                } else if size + file.bytes().len()
                     > viz_client::protocol::limits::ATTACHMENT_TOTAL_BYTES
                 {
                     errors.push(format!(
@@ -728,7 +724,7 @@ impl Desktop {
                         file.name
                     ));
                 } else {
-                    size += file.bytes.len();
+                    size += file.bytes().len();
                     existing.push(file);
                 }
             }

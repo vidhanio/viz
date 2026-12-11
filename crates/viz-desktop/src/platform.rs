@@ -46,12 +46,11 @@ pub fn load_attachments(source: AttachmentSource) -> LoadedAttachments {
                 };
             }
             return LoadedAttachments {
-                attachments: vec![DraftAttachment {
-                    id: viz_client::draft::RefId::new(),
-                    name: "Clipboard.png".into(),
-                    mime: "image/png".into(),
-                    bytes: png.into(),
-                }],
+                attachments: vec![DraftAttachment::new(
+                    "Clipboard.png".into(),
+                    "image/png".into(),
+                    png.into(),
+                )],
                 errors: Vec::new(),
             };
         }

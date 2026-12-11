@@ -94,9 +94,8 @@ pub struct Segment {
 /// On-disk content-addressed media payload extracted at server ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaBlob {
-    /// Content-addressed blob identifier (canonical SHA-256 hex digest)
-    /// readable via `blob.read`.
-    pub id: String,
+    /// The stored blob, readable via `blob.read`.
+    pub id: crate::BlobDigest,
     /// Media MIME type.
     pub mime: String,
     /// Decoded byte length stored on disk.

@@ -158,8 +158,8 @@ fn arb_viz_uri() -> impl Strategy<Value = VizUri> {
                 )
             }),
         });
-    let attachment =
-        (arb_thread_id(), arb_segment()).prop_map(|(thread, id)| VizUri::Attachment { thread, id });
+    let attachment = (arb_thread_id(), arb_blob_digest())
+        .prop_map(|(thread, id)| VizUri::Attachment { thread, id });
     let model = (
         prop::option::of(arb_segment().prop_filter("not wildcard", |seg| seg != "_")),
         arb_segment(),
@@ -324,7 +324,7 @@ proptest! {
     ) {
         let mut prompt = Prompt::new("hello world");
         prompt.append_attachment(PromptAttachment {
-            id: digest.to_string(),
+            id: digest,
             name: "note.txt".to_owned(),
             mime: "text/plain".to_owned(),
         });

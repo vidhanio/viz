@@ -142,7 +142,7 @@ pub struct TaskOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PromptAttachment {
-    pub id: String,
+    pub id: crate::BlobDigest,
     pub name: String,
     pub mime: String,
 }

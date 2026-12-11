@@ -54,7 +54,7 @@ pub(in crate::workspace) struct PreparedEntry {
     search_text: Option<String>,
     payload: Option<SpilledPayload>,
     /// The blobs the full entry names, for `entry_blobs`.
-    blobs: Vec<String>,
+    blobs: Vec<viz_protocol::BlobDigest>,
 }
 
 impl PreparedEntry {
@@ -155,6 +155,7 @@ impl PreparedEntry {
             .execute(&mut *db)
             .await?;
         for blob in &self.blobs {
+            let blob = blob.as_str();
             sqlx::query!(
                 "INSERT OR IGNORE INTO entry_blobs (entry, blob) VALUES (?1, ?2)",
                 id_key,
@@ -237,7 +238,7 @@ pub(in crate::workspace) async fn clone_entries(
 /// its revision.
 pub(super) struct EntryPayload {
     pub(super) data: String,
-    pub(super) blob: Option<String>,
+    pub(super) blob: Option<viz_protocol::BlobDigest>,
     pub(super) size: Option<u64>,
     pub(super) rev: u64,
 }
@@ -245,7 +246,7 @@ pub(super) struct EntryPayload {
 impl EntryPayload {
     pub(super) fn open(&self, blobs: &BlobStore) -> Result<Option<BlobFile>, Error> {
         self.blob
-            .as_deref()
+            .as_ref()
             .map(|id| blobs.open_file(id))
             .transpose()
             .map_err(|error| Error::EntryPayload(Box::new(error)))
@@ -285,7 +286,11 @@ pub(super) async fn entry_payload(
     .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
     Ok(EntryPayload {
         data: row.data,
-        blob: row.payload_blob,
+        blob: row
+            .payload_blob
+            .map(viz_protocol::BlobDigest::try_from)
+            .transpose()
+            .map_err(Error::corrupt)?,
         size: row
             .payload_bytes
             .map(|size| u64::try_from(size).map_err(Error::corrupt))
@@ -468,7 +473,11 @@ async fn stored_tool(
                 .map(|row| {
                     let payload = EntryPayload {
                         data: row.data,
-                        blob: row.payload_blob,
+                        blob: row
+                            .payload_blob
+                            .map(viz_protocol::BlobDigest::try_from)
+                            .transpose()
+                            .map_err(Error::corrupt)?,
                         size: row
                             .payload_bytes
                             .map(|size| u64::try_from(size).map_err(Error::corrupt))
@@ -1170,7 +1179,7 @@ fn minimal_body(body: &Body) -> Body {
                 payload: Value::Object(serde_json::Map::new()).into(),
             },
             blob: media.blob.as_ref().map(|blob| viz_protocol::MediaBlob {
-                id: truncate_owned(&blob.id, 256),
+                id: blob.id.clone(),
                 mime: truncate_owned(&blob.mime, 256),
                 size: blob.size,
             }),
@@ -1367,7 +1376,6 @@ fn media_preview(media: &mut Media, budget: usize) -> bool {
     }
     let mut changed = cap_json_strings(&mut media.block.payload, TEXT_CAP);
     if let Some(blob) = &mut media.blob {
-        changed |= truncate_head(&mut blob.id, 256);
         changed |= truncate_head(&mut blob.mime, 256);
     }
     changed

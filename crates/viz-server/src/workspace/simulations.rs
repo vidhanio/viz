@@ -613,7 +613,7 @@ async fn gc_races_same_digest_put_and_scratch_project_adoption() {
         .await
         .expect("initial put");
     let digest = info.reference.blob.as_str().to_owned();
-    let path = blobs::blob_path(sim.ws.blobs.root(), &digest).expect("blob path");
+    let path = blobs::blob_path(sim.ws.blobs.root(), &info.reference.blob);
 
     // Age blob row and file past GC window.
     sim.ws

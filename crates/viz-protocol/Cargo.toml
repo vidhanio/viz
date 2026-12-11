@@ -14,12 +14,14 @@ cli = ["dep:clap"]
 [dependencies]
 base64.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
+hex.workspace = true
 percent-encoding.workspace = true
 postcard.workspace = true
 pulldown-cmark.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 similar.workspace = true
 thiserror.workspace = true
 url.workspace = true

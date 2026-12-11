@@ -41,7 +41,10 @@ pub enum VizUri {
         lines: Option<(NonZeroU32, NonZeroU32)>,
     },
     /// `viz://attachment/<thr_…>/<id>`.
-    Attachment { thread: ThreadId, id: String },
+    Attachment {
+        thread: ThreadId,
+        id: crate::BlobDigest,
+    },
     /// `viz://model/<harness-or-_>/<model>`, optionally with
     /// `?thinking=<level>`.
     Model {
@@ -108,16 +111,9 @@ impl VizUri {
             return None;
         }
         let (thread, id) = rest.split_once('/')?;
-        if id.contains('/') {
-            return None;
-        }
-        let id = decode(id)?;
-        if id.is_empty() || id.chars().any(char::is_control) {
-            return None;
-        }
         Some(Self::Attachment {
             thread: thread.parse().ok()?,
-            id,
+            id: crate::BlobDigest::try_from(id.to_owned()).ok()?,
         })
     }
 
@@ -268,10 +264,7 @@ impl fmt::Display for VizUri {
                 }
                 Ok(())
             }
-            Self::Attachment { thread, id } => {
-                write!(f, "attachment/{thread}/")?;
-                encode(f, id)
-            }
+            Self::Attachment { thread, id } => write!(f, "attachment/{thread}/{id}"),
             Self::Model {
                 harness,
                 model,

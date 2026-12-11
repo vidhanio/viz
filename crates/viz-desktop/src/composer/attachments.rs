@@ -163,7 +163,7 @@ fn insert_reference(index: usize, name: &str, theme: &Theme) -> El {
 }
 
 fn file_row(index: usize, attachment: &DraftAttachment, theme: &Theme) -> El {
-    let bytes = attachment.bytes.len();
+    let bytes = attachment.bytes().len();
     let size_label = (bytes > 0).then(|| viz_transcript::present::format_bytes(bytes as u64));
     let glyph = ui::file_icon(&attachment.name);
 

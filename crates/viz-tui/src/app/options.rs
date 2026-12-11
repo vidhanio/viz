@@ -702,7 +702,7 @@ pub fn open_detach(app: &mut App) {
             detail: format!(
                 "{} · {}",
                 att.mime,
-                present::format_bytes(att.bytes.len() as u64)
+                present::format_bytes(att.bytes().len() as u64)
             ),
             current: false,
             value: Choice::Detach(Some(index)),

@@ -17,10 +17,10 @@ use viz_client::{
         EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch,
         FormValue, GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey,
         Launched, ListBranches, ListEntries, ListEnvironments, ListHarnesses, ListWorktrees,
-        Method, OptionValue, PromptAttachment, PromptRef, RemoveWorktree, RequestBody,
-        RequestBodyView, RequestState, RunRequest, SearchFiles, SearchHit, SearchThreads,
-        SendInput, StopScope, StopThread, ThreadChange, ThreadId, ThreadState, ThreadStatus,
-        ThreadSummary, UsageCost, WorkspaceChange, Worktree, WorktreeTarget, limits,
+        Method, OptionValue, PromptRef, RemoveWorktree, RequestBody, RequestBodyView, RequestState,
+        RunRequest, SearchFiles, SearchHit, SearchThreads, SendInput, StopScope, StopThread,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost,
+        WorkspaceChange, Worktree, WorktreeTarget, limits,
     },
     submission_id,
     workspace::WorkspaceReplica,
@@ -1187,7 +1187,7 @@ impl App {
     }
 
     pub fn remaining_attachment_bytes(&self) -> usize {
-        let used: usize = self.attachments.iter().map(|att| att.bytes.len()).sum();
+        let used: usize = self.attachments.iter().map(|att| att.bytes().len()).sum();
         limits::ATTACHMENT_TOTAL_BYTES.saturating_sub(used)
     }
 
@@ -1224,7 +1224,7 @@ impl App {
             added.push(format!(
                 "{} ({})",
                 att.name,
-                present::format_bytes(att.bytes.len() as u64)
+                present::format_bytes(att.bytes().len() as u64)
             ));
             self.attachments.push(att);
         }
@@ -1784,11 +1784,7 @@ impl App {
     ) -> (viz_client::protocol::Prompt, String) {
         let mut prompt = encode(draft);
         for attachment in attachments {
-            prompt.append_attachment(PromptAttachment {
-                id: attachment.id.to_string(),
-                name: attachment.name.clone(),
-                mime: attachment.mime.clone(),
-            });
+            prompt.append_attachment(attachment.reference());
         }
         let display = if draft.text.trim().is_empty() && !attachments.is_empty() {
             attachments

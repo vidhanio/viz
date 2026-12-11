@@ -33,21 +33,24 @@ use std::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use viz_protocol::{
-    DeleteDraft, Draft, DraftBody, DraftId, DraftTarget, DraftWritten, IdempotencyKey, Prompt,
-    PromptRef, SaveDraft,
+    BlobDigest, DeleteDraft, Draft, DraftBody, DraftId, DraftTarget, DraftWritten, IdempotencyKey,
+    Prompt, PromptAttachment, PromptRef, SaveDraft,
 };
 
 use crate::{Ticket, workspace::WorkspaceReplica};
 
 /// Stable identity for a reference throughout editor changes and draft merges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RefId(uuid::Uuid);
+pub enum RefId {
+    Reference(uuid::Uuid),
+    LocalAttachment(uuid::Uuid),
+}
 
 impl RefId {
     /// Generates a new random reference identity.
     #[must_use]
     pub fn new() -> Self {
-        Self(uuid::Uuid::new_v4())
+        Self::Reference(uuid::Uuid::new_v4())
     }
 }
 
@@ -59,7 +62,9 @@ impl Default for RefId {
 
 impl std::fmt::Display for RefId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        match self {
+            Self::Reference(id) | Self::LocalAttachment(id) => id.fmt(f),
+        }
     }
 }
 
@@ -111,39 +116,91 @@ pub struct DraftPill {
 
 /// Local unsent or fetched raw-byte attachment held in memory without base64
 /// encoding.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftAttachment {
     pub id: RefId,
     /// Display filename.
     pub name: String,
     /// MIME media type.
     pub mime: String,
-    /// Raw unencoded file bytes.
-    pub bytes: Bytes,
+    pub content: Content,
+}
+
+/// An attachment's bytes and the digest that names them, computed together
+/// so the digest is always theirs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Content {
+    bytes: Bytes,
+    digest: BlobDigest,
+}
+
+impl Content {
+    #[must_use]
+    pub fn new(bytes: Bytes) -> Self {
+        Self {
+            digest: BlobDigest::of_bytes(&bytes),
+            bytes,
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    /// The blob these bytes are stored as.
+    #[must_use]
+    pub const fn digest(&self) -> &BlobDigest {
+        &self.digest
+    }
+}
+
+/// Leaves out the bytes themselves.
+impl std::fmt::Debug for Content {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Content")
+            .field("digest", &self.digest)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
 }
 
 impl DraftAttachment {
-    /// References a local attachment until its bytes have been staged, with
-    /// its label.
+    /// A new local attachment of `bytes`.
+    #[must_use]
+    pub fn new(name: String, mime: String, bytes: Bytes) -> Self {
+        Self {
+            id: RefId::LocalAttachment(uuid::Uuid::new_v4()),
+            name,
+            mime,
+            content: Content::new(bytes),
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> &Bytes {
+        self.content.bytes()
+    }
+
+    /// Metadata for a prompt referring to these bytes.
+    #[must_use]
+    pub fn reference(&self) -> PromptAttachment {
+        PromptAttachment {
+            id: self.content.digest().clone(),
+            name: self.name.clone(),
+            mime: self.mime.clone(),
+        }
+    }
+
+    /// References a local attachment in the editor.
     #[must_use]
     pub fn pill(&self) -> (PillRef, String) {
         let target = PromptRef::Attachment {
-            id: self.id.to_string(),
+            id: self.content.digest().clone(),
             name: self.name.clone(),
             mime: self.mime.clone(),
         };
         (PillRef::with_id(self.id, target), self.name.clone())
-    }
-}
-
-impl std::fmt::Debug for DraftAttachment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DraftAttachment")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("mime", &self.mime)
-            .field("bytes_len", &self.bytes.len())
-            .finish()
     }
 }
 
@@ -280,7 +337,7 @@ pub fn decode(prompt: &Prompt) -> DraftData {
 }
 
 /// Removes matching marks and shifts the remaining byte ranges.
-pub fn remove(draft: &mut DraftData, mut matches: impl FnMut(&PromptRef) -> bool) {
+pub fn remove(draft: &mut DraftData, id: RefId) {
     draft.pills.sort_by_key(|pill| pill.range.start);
     let mut text = String::with_capacity(draft.text.len());
     let mut end = 0;
@@ -297,7 +354,7 @@ pub fn remove(draft: &mut DraftData, mut matches: impl FnMut(&PromptRef) -> bool
         };
         text.push_str(before);
         end = range.end;
-        if matches(&pill.reference.target) {
+        if pill.reference.id == id {
             false
         } else {
             let start = text.len();
@@ -354,6 +411,8 @@ pub struct DraftWrite {
     /// The revision this write replaces; `None` when the server holds no
     /// copy this client knows of.
     pub expected: Option<u64>,
+    /// Attachments `draft` names that this client has not stored yet.
+    pub upload: Vec<BlobDigest>,
 }
 
 /// A server copy of a draft as this client last knew it.
@@ -427,28 +486,21 @@ enum WriteState {
 }
 
 impl Pending {
-    /// Sends the newest content, replacing `base`. Local attachments already
-    /// `staged` are named by their blobs, so their bytes upload only once.
-    fn dispatch(&mut self, id: DraftId, staged: &HashMap<String, String>) -> DraftWrite {
-        let draft = self.draft.clone().map(|mut draft| {
-            for target in &mut draft.prompt.refs {
-                if let PromptRef::Attachment { id, .. } = target
-                    && let Some(blob) = staged.get(id)
-                {
-                    id.clone_from(blob);
-                }
-            }
-            draft
-        });
+    /// Sends the newest content, replacing `base`. Attachments already
+    /// `staged` are not uploaded again.
+    fn dispatch(&mut self, id: DraftId, staged: &HashSet<BlobDigest>) -> DraftWrite {
+        let draft = self.draft.clone();
         self.state = WriteState::Sending {
             ticket: self.ticket,
             draft: draft.clone(),
         };
+        let upload = unstaged(draft.as_ref(), staged);
         DraftWrite {
             id,
             ticket: self.ticket,
             draft,
             expected: self.base.revision,
+            upload,
         }
     }
 
@@ -490,7 +542,7 @@ impl Pending {
     }
 
     /// The write in flight, to send again on a new connection.
-    fn in_flight(&self, id: DraftId) -> Option<DraftWrite> {
+    fn in_flight(&self, id: DraftId, staged: &HashSet<BlobDigest>) -> Option<DraftWrite> {
         let WriteState::Sending { ticket, draft } = &self.state else {
             return None;
         };
@@ -499,6 +551,7 @@ impl Pending {
             ticket: *ticket,
             draft: draft.clone(),
             expected: self.base.revision,
+            upload: unstaged(draft.as_ref(), staged),
         })
     }
 }
@@ -521,9 +574,10 @@ struct Open {
 pub struct DraftSync {
     open: Option<Open>,
     writes: BTreeMap<DraftId, Pending>,
-    /// The blob each local attachment id was uploaded as. A local id names
-    /// fixed bytes, so an entry never goes stale while its blob is stored.
-    staged: HashMap<String, String>,
+    /// The attachments this client stored. A digest names fixed bytes, so
+    /// an entry stays true until its blob is collected, which a failed save
+    /// reveals.
+    staged: HashSet<BlobDigest>,
     tickets: Ticket,
 }
 
@@ -786,10 +840,13 @@ impl DraftSync {
         if let Some(open) = &mut self.open {
             open.reading = false;
         }
+        let staged = &self.staged;
         self.writes
             .iter()
-            .filter_map(|(id, pending)| match pending.state {
-                WriteState::Sending { .. } => pending.in_flight(*id).map(DraftAction::Write),
+            .filter_map(move |(id, pending)| match pending.state {
+                WriteState::Sending { .. } => {
+                    pending.in_flight(*id, staged).map(DraftAction::Write)
+                }
                 WriteState::Reconciling => Some(DraftAction::Read(*id)),
                 WriteState::Failed => None,
             })
@@ -881,19 +938,27 @@ impl DraftSync {
     }
 }
 
+/// The attachments `draft` names that are not `staged`.
+fn unstaged(draft: Option<&Draft>, staged: &HashSet<BlobDigest>) -> Vec<BlobDigest> {
+    draft
+        .into_iter()
+        .flat_map(|draft| draft.prompt.attachments())
+        .map(|attachment| attachment.id)
+        .filter(|digest| !staged.contains(digest))
+        .collect()
+}
+
 /// What the server did with a [`DraftWrite`], for [`DraftSync::saved`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftReply {
     pub written: DraftWritten,
-    /// Each local attachment id uploaded for the write, and its blob.
-    pub staged: Vec<(String, String)>,
+    /// The attachments uploaded for the write.
+    pub staged: Vec<BlobDigest>,
 }
 
-/// Sends `write` and returns what the server did.
-///
-/// The local `attachments` a saved prompt references are uploaded first, and
-/// the prompt names their blobs instead, so the saved draft never depends on
-/// this client's memory.
+/// Sends `write` and returns what the server did. The attachments in
+/// `write.upload` are stored first, from `attachments`, so the saved draft
+/// never depends on this client's memory.
 ///
 /// # Errors
 ///
@@ -903,7 +968,7 @@ pub async fn write_draft(
     write: DraftWrite,
     attachments: &[DraftAttachment],
 ) -> crate::Result<DraftReply> {
-    let Some(mut draft) = write.draft else {
+    let Some(draft) = write.draft else {
         let Some(expected_revision) = write.expected else {
             // The server never held it.
             return Ok(DraftReply {
@@ -923,7 +988,7 @@ pub async fn write_draft(
             staged: Vec::new(),
         });
     };
-    let staged = upload_prompt_attachments(client, attachments, &mut draft.prompt).await?;
+    let staged = upload(client, attachments, write.upload).await?;
     let written = client
         .request_revisioned(&SaveDraft {
             draft,
@@ -934,36 +999,37 @@ pub async fn write_draft(
     Ok(DraftReply { written, staged })
 }
 
-/// Uploads the local attachments `prompt` references via `blob.put` and
-/// replaces their local ids with the stored blobs' digests. Returns each
-/// local id uploaded and its blob.
+/// Stores the bytes of each attachment `prompt` names.
 ///
 /// # Errors
 ///
-/// Returns a transport error or the server's rejection of a blob upload.
+/// Returns transport errors or a rejected upload.
 pub async fn upload_prompt_attachments(
     client: &crate::Client,
     attachments: &[DraftAttachment],
-    prompt: &mut Prompt,
-) -> crate::Result<Vec<(String, String)>> {
+    prompt: &Prompt,
+) -> crate::Result<()> {
+    let named = prompt.attachments().map(|attachment| attachment.id);
+    upload(client, attachments, named).await?;
+    Ok(())
+}
+
+/// Stores each of `digests` held in `attachments`, once, and returns those
+/// it stored.
+async fn upload(
+    client: &crate::Client,
+    attachments: &[DraftAttachment],
+    digests: impl IntoIterator<Item = BlobDigest>,
+) -> crate::Result<Vec<BlobDigest>> {
+    let digests: HashSet<BlobDigest> = digests.into_iter().collect();
     let mut staged = Vec::new();
-    for file in attachments {
-        let local_id = file.id.to_string();
-        let mut matching = prompt.refs.iter_mut().filter_map(|target| {
-            let PromptRef::Attachment { id, .. } = target else {
-                return None;
-            };
-            (*id == local_id).then_some(id)
-        });
-        if let Some(first) = matching.next() {
-            let info =
-                crate::content::put_blob(client, &file.name, &file.mime, &file.bytes).await?;
-            let blob = info.reference.blob.to_string();
-            first.clone_from(&blob);
-            for id in matching {
-                id.clone_from(&blob);
-            }
-            staged.push((local_id, blob));
+    for digest in digests {
+        if let Some(file) = attachments
+            .iter()
+            .find(|file| *file.content.digest() == digest)
+        {
+            crate::content::put_blob(client, &file.name, &file.mime, file.bytes()).await?;
+            staged.push(digest);
         }
     }
     Ok(staged)

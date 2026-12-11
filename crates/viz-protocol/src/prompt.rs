@@ -5,7 +5,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
-use crate::{PromptAttachment, ThreadId};
+use crate::{BlobDigest, PromptAttachment, ThreadId};
 
 /// Markdown with inline links into an ordered list of typed targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -23,7 +23,7 @@ pub enum PromptRef {
         directory: bool,
     },
     Attachment {
-        id: String,
+        id: BlobDigest,
         name: String,
         mime: String,
     },

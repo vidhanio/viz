@@ -9,7 +9,7 @@ use std::{
 use bytes::Bytes;
 use viz_protocol::AttachmentCapabilities;
 
-use crate::draft::{DraftAttachment, RefId};
+use crate::draft::DraftAttachment;
 
 /// Explains why `mime` cannot be sent to a thread whose harness advertised
 /// `capabilities`, or `None` when the attachment is supported.
@@ -60,12 +60,7 @@ fn load_file(path: &Path, max_bytes: usize) -> Result<DraftAttachment, String> {
         .to_string_lossy()
         .into_owned();
     let mime = detect_mime(path, &bytes);
-    Ok(DraftAttachment {
-        id: RefId::new(),
-        name,
-        mime,
-        bytes: Bytes::from(bytes),
-    })
+    Ok(DraftAttachment::new(name, mime, Bytes::from(bytes)))
 }
 
 /// Loads a batch of file paths within `remaining_bytes`, returning loaded
@@ -80,7 +75,7 @@ pub fn load_files(
     for path in paths {
         match load_file(path, remaining_bytes) {
             Ok(file) => {
-                remaining_bytes = remaining_bytes.saturating_sub(file.bytes.len());
+                remaining_bytes = remaining_bytes.saturating_sub(file.bytes().len());
                 loaded.push(file);
             }
             Err(error) => errors.push(error),

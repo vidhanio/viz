@@ -50,15 +50,15 @@ const BLOBS_PER_PASS: usize = 128;
 /// A blob that a reader found collectable.
 enum BlobCandidate {
     /// An old `blobs` row nothing referenced.
-    Row(String),
+    Row(BlobDigest),
     /// A stale digest file with no `blobs` row.
-    File(String),
+    File(BlobDigest),
 }
 
 impl BlobCandidate {
-    const fn id(&self) -> &str {
+    const fn id(&self) -> &BlobDigest {
         match self {
-            Self::Row(id) | Self::File(id) => id.as_str(),
+            Self::Row(id) | Self::File(id) => id,
         }
     }
 
@@ -76,7 +76,7 @@ impl BlobCandidate {
             .collect();
         let mut candidates: Vec<Self> = on_disk
             .iter()
-            .filter(|disk| disk.stale && !rows.contains(&disk.id))
+            .filter(|disk| disk.stale && !rows.contains(disk.id.as_str()))
             .map(|disk| Self::File(disk.id.clone()))
             .collect();
         let limit = i64::try_from(BLOBS_PER_PASS).map_err(Error::corrupt)?;
@@ -92,7 +92,9 @@ impl BlobCandidate {
         )
         .fetch_all(&mut *db)
         .await?;
-        candidates.extend(unreferenced.into_iter().map(Self::Row));
+        for id in unreferenced {
+            candidates.push(Self::Row(BlobDigest::try_from(id).map_err(Error::corrupt)?));
+        }
         candidates.truncate(BLOBS_PER_PASS);
         Ok(candidates)
     }
@@ -109,7 +111,7 @@ impl BlobCandidate {
                        AND NOT EXISTS (SELECT 1 FROM entry_blobs WHERE blob = ?1)
                        AND NOT EXISTS (SELECT 1 FROM draft_prompt_refs WHERE blob_id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM run_prompt_refs WHERE blob_id = ?1)",
-                    id,
+                    id.as_str(),
                     cutoff,
                 )
                 .execute(&mut *db)
@@ -119,7 +121,7 @@ impl BlobCandidate {
             }
             Self::File(id) => Ok(sqlx::query_scalar!(
                 "SELECT NOT EXISTS (SELECT 1 FROM blobs WHERE id = ?1)",
-                id,
+                id.as_str(),
             )
             .fetch_one(&mut *db)
             .await?
@@ -160,7 +162,7 @@ impl References {
 
 /// One well-formed digest file found under `blobs/sha256/`.
 struct DiskBlob {
-    id: String,
+    id: BlobDigest,
     /// Whether the file's modification time is older than [`BLOB_GC_AGE`].
     stale: bool,
 }
@@ -226,7 +228,9 @@ impl OnDisk {
         orphans: &mut Vec<PathBuf>,
     ) -> io::Result<()> {
         for (id, path) in list_child_entries(shard)? {
-            if BlobDigest::is_valid(&id) && prefix == &id[..2] {
+            if let Ok(id) = BlobDigest::try_from(id)
+                && prefix == id.shard()
+            {
                 let stale = is_older_than(&path, blob_cutoff)?;
                 blobs.push(DiskBlob { id, stale });
             } else {
@@ -366,7 +370,7 @@ impl Collection<'_> {
         let mut checks = Vec::with_capacity(candidates.len());
         let mut held = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            let path = blob_path(self.blobs.root(), candidate.id())?;
+            let path = blob_path(self.blobs.root(), candidate.id());
             match self.reservations.try_acquire(path.clone()).await {
                 Ok(reservation) => {
                     checks.push((candidate, path));
@@ -570,8 +574,8 @@ mod tests {
                 .expect("age the blob rows");
         }
 
-        async fn row_exists(&self, id: &str) -> bool {
-            let id = id.to_owned();
+        async fn row_exists(&self, id: &BlobDigest) -> bool {
+            let id = id.as_str().to_owned();
             self.db
                 .read(async move |db| {
                     Ok(sqlx::query("SELECT 1 FROM blobs WHERE id = ?1")
@@ -604,8 +608,8 @@ mod tests {
             .put(bytes.clone(), "text/plain")
             .await
             .expect("upload the blob");
-        let id = stored.id.as_str().to_owned();
-        let path = blob_path(fixture.blobs.root(), &id).expect("a digest path");
+        let id = stored.id.clone();
+        let path = blob_path(fixture.blobs.root(), &id);
         fixture.age_blobs().await;
         age(&path);
         let cutoff = super::super::now() - BLOB_GC_AGE_MS;

@@ -394,7 +394,7 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
                 None => truncate_label(short, MAX_PILL_LABEL_CHARS),
             }
         }
-        VizUri::Attachment { id, .. } => truncate_label(id, MAX_PILL_LABEL_CHARS),
+        VizUri::Attachment { id, .. } => truncate_label(id.as_str(), MAX_PILL_LABEL_CHARS),
         VizUri::Run { run } => run.short(),
         VizUri::Request { request } => request.short(),
     }

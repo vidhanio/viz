@@ -218,8 +218,7 @@ pub struct EntryFetch {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MediaFetch {
     pub thread: ThreadId,
-    /// The attachment's blob digest.
-    pub id: String,
+    pub id: viz_protocol::BlobDigest,
     /// The media type the prompt's reference gives the attachment. A blob
     /// keeps the type it was first stored with, which another reference to
     /// the same bytes may not share.
@@ -659,7 +658,7 @@ mod tests {
         let hidden = ThreadId::from_u128(2);
         let mut fetch = |thread, id: &str| MediaFetch {
             thread,
-            id: id.to_owned(),
+            id: viz_protocol::BlobDigest::of_bytes(id.as_bytes()),
             mime: "image/png".to_owned(),
             ticket: tickets.next(),
         };

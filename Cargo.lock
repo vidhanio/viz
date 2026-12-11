@@ -6442,6 +6442,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
+ "hex",
  "percent-encoding",
  "postcard",
  "proptest",
@@ -6449,6 +6450,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2",
  "similar 3.2.1",
  "thiserror 2.0.21",
  "url",
@@ -6475,7 +6477,6 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "futures-util",
- "hex",
  "infer",
  "listenfd",
  "mime_guess",

@@ -8,9 +8,9 @@ use viz_client::{
     Client,
     content::DownloadedContent,
     protocol::{
-        CancelChild, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent, FileRoot,
-        LineWindow, ListEntries, PromptAttachment, ReadFile, SendInput, ThreadId, VizUri, WorkItem,
-        limits,
+        BlobDigest, CancelChild, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent,
+        FileRoot, LineWindow, ListEntries, PromptAttachment, ReadFile, SendInput, ThreadId, VizUri,
+        WorkItem, limits,
     },
 };
 
@@ -632,7 +632,7 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
-    pub fn timeline_open_attachment_preview(&mut self, id: String, name: String, tx: &mut Tx) {
+    pub fn timeline_open_attachment_preview(&mut self, id: BlobDigest, name: String, tx: &mut Tx) {
         let request = self.model.tickets.next();
         self.widgets.preview_image = None;
         self.widgets.file_preview = Some(FilePreview {
@@ -1102,13 +1102,11 @@ impl Desktop {
         }
     }
 
-    fn spawn_read_attachment(&mut self, id: String, read: AttachmentRead) {
+    fn spawn_read_attachment(&mut self, id: BlobDigest, read: AttachmentRead) {
         let on_done = read.clone();
         let sent = self.spawn_rpc(
             move |live| async move {
-                let blob = viz_client::protocol::BlobDigest::try_from(id)
-                    .map_err(|error| error.to_string())?;
-                viz_client::content::read_blob(&live.client, &blob, limits::ATTACHMENT_TOTAL_BYTES)
+                viz_client::content::read_blob(&live.client, &id, limits::ATTACHMENT_TOTAL_BYTES)
                     .await
                     .map_err(|error| viz_client::report(&error))
             },
@@ -1379,21 +1377,21 @@ fn active_preview_file(desktop: &Desktop, request: Ticket) -> Option<&FilePrevie
 
 /// An attachment's file name from the open transcript, or its id when the
 /// prompt that carried it is not loaded.
-fn attachment_name(model: &Model, thread: ThreadId, id: &str) -> String {
+fn attachment_name(model: &Model, thread: ThreadId, id: &BlobDigest) -> String {
     let Some(open) = model.cache.open_thread(thread) else {
-        return id.to_owned();
+        return id.to_string();
     };
     for item in &open.transcript.items {
         if let TimelineItem::User(user) = item
             && let Some(attachment) = user
                 .prompt
                 .attachments()
-                .find(|attachment| attachment.id == id)
+                .find(|attachment| attachment.id == *id)
         {
             return attachment.name;
         }
     }
-    id.to_owned()
+    id.to_string()
 }
 
 async fn save_file(content: &Client, root: Option<FileRoot>, path: &str) -> Result<(), String> {

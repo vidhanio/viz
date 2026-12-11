@@ -6,7 +6,10 @@ use std::{collections::HashMap, time::Duration};
 
 use rune::{AppHandle, ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
-use viz_client::{LiveConnection, SessionHandle, protocol::ThreadId};
+use viz_client::{
+    LiveConnection, SessionHandle,
+    protocol::{BlobDigest, ThreadId},
+};
 
 use crate::{
     composer::markdown::DraftOutline,
@@ -54,9 +57,9 @@ const MAX_DECODED_IMAGES: usize = 32;
 pub struct OpenThreadMedia {
     env: String,
     thread: Option<ThreadId>,
-    images: HashMap<String, Image>,
+    images: HashMap<BlobDigest, Image>,
     /// Decoded attachment ids, least recently visible first.
-    recency: std::collections::VecDeque<String>,
+    recency: std::collections::VecDeque<BlobDigest>,
 }
 
 impl OpenThreadMedia {
@@ -73,7 +76,7 @@ impl OpenThreadMedia {
 
     /// Marks decoded image `id` as just seen in the viewport, returning
     /// whether it is decoded.
-    pub fn touch(&mut self, id: &str) -> bool {
+    pub fn touch(&mut self, id: &BlobDigest) -> bool {
         let Some(index) = self.recency.iter().position(|seen| seen == id) else {
             return false;
         };
@@ -83,7 +86,7 @@ impl OpenThreadMedia {
         true
     }
 
-    fn insert(&mut self, id: String, image: Image) {
+    fn insert(&mut self, id: BlobDigest, image: Image) {
         if self.images.insert(id.clone(), image).is_none() {
             self.recency.push_back(id);
         } else {
@@ -614,7 +617,7 @@ impl Desktop {
     /// Returns the decoded image for a stored thread attachment in the active
     /// open thread, if decoded.
     #[must_use]
-    pub fn thread_attachment_image(&self, thread: ThreadId, id: &str) -> Option<&Image> {
+    pub fn thread_attachment_image(&self, thread: ThreadId, id: &BlobDigest) -> Option<&Image> {
         (self.widgets.open_thread_media.env == self.model.active_env_key()
             && self.widgets.open_thread_media.thread == Some(thread))
         .then(|| self.widgets.open_thread_media.images.get(id))
@@ -631,7 +634,7 @@ impl Desktop {
         &mut self,
         environment: &str,
         thread: ThreadId,
-        id: String,
+        id: BlobDigest,
         media_type: &str,
         bytes: Vec<u8>,
     ) {

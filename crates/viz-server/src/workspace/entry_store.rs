@@ -27,7 +27,7 @@ pub(super) fn decode(json: &[u8]) -> Result<wire::EntryData, Error> {
 
 /// The blobs `data` names: its prompt's attachments, or the agent media
 /// extracted from it.
-pub(super) fn blobs(data: &wire::EntryData) -> Vec<String> {
+pub(super) fn blobs(data: &wire::EntryData) -> Vec<wire::BlobDigest> {
     match data {
         wire::EntryData::Prompt { prompt } => prompt
             .attachments()
@@ -245,7 +245,7 @@ enum PromptRef {
         directory: bool,
     },
     Attachment {
-        blob: String,
+        blob: wire::BlobDigest,
         name: String,
         mime: String,
     },
@@ -488,7 +488,7 @@ impl From<Media> for wire::Media {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct MediaBlob {
-    id: String,
+    id: wire::BlobDigest,
     mime: String,
     size: u64,
 }

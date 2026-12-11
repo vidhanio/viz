@@ -226,9 +226,21 @@ fn valid_bounded_key(value: &str) -> bool {
 }
 
 impl BlobDigest {
-    /// Checks whether a string is in canonical SHA-256 form.
+    /// Computes the canonical digest of these bytes.
     #[must_use]
-    pub fn is_valid(value: &str) -> bool {
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        use sha2::{Digest as _, Sha256};
+
+        Self(hex::encode(Sha256::digest(bytes)))
+    }
+
+    /// The first byte of the digest in hexadecimal, used as its shard.
+    #[must_use]
+    pub fn shard(&self) -> &str {
+        &self.0[..2]
+    }
+
+    fn is_valid(value: &str) -> bool {
         value.len() == 64
             && value
                 .bytes()
