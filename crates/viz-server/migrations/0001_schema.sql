@@ -266,8 +266,9 @@ CREATE TABLE runs (
     steers BLOB CHECK (length(steers) = 16),
     -- The interrupted prompt run a resume retries first: on a harness that
     -- deduplicates prompts, it is resent under its original turn and only
-    -- continued if it already ran.
-    retries BLOB CHECK (length(retries) = 16) REFERENCES runs(id) ON DELETE SET NULL,
+    -- continued if it already ran. It is a run of the same thread, so the
+    -- two leave together when the thread is deleted, the only way a run is.
+    retries BLOB CHECK (length(retries) = 16),
     -- How many of its turn's numbered output batches are committed. The turn
     -- holds a batch until its commit is acknowledged, so a batch numbered at
     -- or below this is one whose acknowledgement was lost.
@@ -284,6 +285,7 @@ CREATE TABLE runs (
     CHECK ((accepted_session IS NULL) = (accepted_message IS NULL)),
     CHECK (segment IS NOT NULL OR model IS NULL),
     FOREIGN KEY (segment, thread) REFERENCES segments(id, thread),
+    FOREIGN KEY (retries, thread) REFERENCES runs(id, thread),
     CHECK (retries IS NULL OR kind = 'resume'),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
@@ -319,6 +321,24 @@ WHEN new.published <> old.published
  AND (old.status <> 'running' OR new.published < old.published)
 BEGIN
     SELECT RAISE(ABORT, 'output commits only forward to a running run');
+END;
+
+-- A resume retries only a prompt that was interrupted, and keeps the link it
+-- was queued with.
+CREATE TRIGGER runs_retry_an_interrupted_prompt
+BEFORE INSERT ON runs
+WHEN new.retries IS NOT NULL
+ AND NOT EXISTS (SELECT 1 FROM runs
+                 WHERE id = new.retries AND kind = 'prompt' AND status = 'interrupted')
+BEGIN
+    SELECT RAISE(ABORT, 'a resume retries an interrupted prompt');
+END;
+
+CREATE TRIGGER runs_retry_link_is_fixed
+BEFORE UPDATE OF retries ON runs
+WHEN new.retries IS NOT old.retries
+BEGIN
+    SELECT RAISE(ABORT, 'a run keeps the prompt it retries');
 END;
 
 CREATE TRIGGER runs_terminal_is_final

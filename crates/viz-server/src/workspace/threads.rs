@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use viz_protocol::{
     CancelDelivery, ConfigOption, DeliveryCancelled, ForkThread, HarnessRequestId, LaunchThread,
-    Launched, Lifecycle, OptionChange, OptionRole, Patch, Prompt, RequestBodyView, RunId,
-    RunRequest, RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped, SubagentInfo,
+    Launched, Lifecycle, OptionChange, OptionRole, Patch, RequestBodyView, RunId, RunRequest,
+    RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped, SubagentInfo,
     ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
     ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
 };
@@ -31,7 +31,7 @@ use super::{
     now, projects,
     requests::{self, StoredRequest},
     reservations::Reservation,
-    runs::{self, NewRun, Origin},
+    runs::{self, NewRun},
     segments,
     session_store::{self, SessionColumns},
     supervisor::{ThreadMsg, supervisor_closed},
@@ -356,17 +356,7 @@ impl Workspace {
                     blobs::validate_prompt(tx, prompt).await?;
                     runs::enqueue_user_input(tx, thread, prompt, steer).await?
                 } else {
-                    let resume = Prompt::new(runs::RESUME_PROMPT);
-                    runs::enqueue(
-                        tx,
-                        thread,
-                        NewRun {
-                            origin: Origin::Resume,
-                            steers: steer,
-                            ..NewRun::new(&resume)
-                        },
-                    )
-                    .await?
+                    runs::enqueue_resume(tx, thread, steer).await?
                 };
                 if let Some(delivery) = &delivery {
                     delivery.accept(tx, Sent { run }).await?;

@@ -225,17 +225,19 @@ pub(crate) async fn require_run(
     row.ok_or(Error::NoRun { thread, run })?.into_run(thread)
 }
 
-/// A run to queue.
+/// A run to queue. Only recovery links a resume to the interrupted prompt
+/// it retries, so the link is set here and nowhere else.
 #[derive(Clone, Copy)]
 pub(super) struct NewRun<'a> {
-    pub(super) prompt: &'a Prompt,
-    pub(super) origin: Origin,
-    pub(super) steers: Option<RunId>,
-    /// The interrupted prompt run a resume retries first.
-    pub(super) retries: Option<RunId>,
+    prompt: &'a Prompt,
+    origin: Origin,
+    steers: Option<RunId>,
+    /// The interrupted prompt run of the same thread a resume retries first.
+    retries: Option<RunId>,
 }
 
 impl<'a> NewRun<'a> {
+    /// A user's prompt.
     pub(super) const fn new(prompt: &'a Prompt) -> Self {
         Self {
             prompt,
@@ -244,6 +246,26 @@ impl<'a> NewRun<'a> {
             retries: None,
         }
     }
+}
+
+/// Queues a resume, asking the agent to continue where it stopped; it steers
+/// `steers` when that run is still going.
+pub(super) async fn enqueue_resume(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    steers: Option<RunId>,
+) -> Result<RunId, Error> {
+    let resume = Prompt::new(RESUME_PROMPT);
+    enqueue(
+        db,
+        thread,
+        NewRun {
+            origin: Origin::Resume,
+            steers,
+            ..NewRun::new(&resume)
+        },
+    )
+    .await
 }
 
 /// Records user input on `thread`: appends to its single pending user input
