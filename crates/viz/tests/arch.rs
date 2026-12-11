@@ -231,6 +231,46 @@ fn wire_types_write_every_field() {
     );
 }
 
+/// A `CHECK` that compares a nullable column with `=` passes when the column
+/// is NULL: the comparison is NULL, not false, and SQLite only rejects false.
+/// Nullable columns are compared with `IS`.
+#[test]
+fn checks_compare_nullable_columns_with_is() {
+    let schema =
+        fs::read_to_string(workspace_root().join("crates/viz-server/migrations/0001_schema.sql"))
+            .expect("read the schema");
+    let mut violations = Vec::new();
+    for table in schema.split("CREATE TABLE ").skip(1) {
+        let body = table.split(") STRICT;").next().unwrap_or(table);
+        let nullable: Vec<&str> = body
+            .lines()
+            .filter(|line| !line.contains("NOT NULL") && !line.contains("PRIMARY KEY"))
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let column = words.next()?;
+                let kind = words.next()?.trim_end_matches(',');
+                matches!(kind, "TEXT" | "INTEGER" | "BLOB" | "REAL" | "ANY").then_some(column)
+            })
+            .collect();
+        for line in body.lines().filter(|line| line.contains("CHECK (")) {
+            let compared = nullable.iter().any(|column| {
+                ["=", "!=", "<>"].iter().any(|op| {
+                    line.contains(&format!(" {column} {op} "))
+                        || line.contains(&format!("({column} {op} "))
+                })
+            });
+            if compared {
+                violations.push(line.trim().to_owned());
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "a CHECK compares a nullable column with `=`; use `IS`:\n{}",
+        violations.join("\n")
+    );
+}
+
 /// Every workspace crate inherits `[lints] workspace = true`.
 #[test]
 fn every_crate_uses_workspace_lints() {

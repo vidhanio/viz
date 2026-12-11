@@ -480,12 +480,8 @@ fn subagent_state(
     kind: Option<&str>,
     stop_reason: Option<&str>,
 ) -> Result<Option<SubagentState>, Error> {
+    // The schema keeps a stop reason to idle states.
     let Some(kind) = kind else {
-        if stop_reason.is_some() {
-            return Err(Error::corrupt(
-                "a stored subagent stop_reason lacks its state_kind",
-            ));
-        }
         return Ok(None);
     };
     let state = match kind {

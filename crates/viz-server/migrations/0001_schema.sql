@@ -103,7 +103,8 @@ CREATE TABLE thread_subagents (
     can_cancel INTEGER NOT NULL DEFAULT 0 CHECK (can_cancel IN (0, 1)),
     cwd TEXT,
     PRIMARY KEY (thread, session_id),
-    CHECK (stop_reason IS NULL OR state_kind = 'idle')
+    -- `IS`, not `=`: a NULL state_kind must fail the check, not pass it.
+    CHECK (stop_reason IS NULL OR state_kind IS 'idle')
 ) STRICT;
 
 -- The live session's work as the harness last reported it: what runs in the
