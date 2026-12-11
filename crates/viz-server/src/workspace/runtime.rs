@@ -152,7 +152,7 @@ impl Workspace {
                         super::requests::withdraw_gone(tx, thread, id, false).await?;
                     }
                     let watched = tx.is_watched(thread);
-                    runs::settle_run(tx, thread, run, settlement, &natural_end, watched).await?;
+                    runs::settle_run(tx, thread, run, settlement, natural_end, watched).await?;
                 }
                 tx.set_live(thread, None)?;
                 Ok(())
@@ -381,7 +381,7 @@ impl Unpublished {
         if let Some(message) = &self.accepted {
             runs::record_acceptance(tx, self.run, &self.session, message).await?;
         }
-        for publication in &self.publications {
+        for publication in self.publications {
             publication.publish(tx, self.thread, &self.session).await?;
         }
         Ok(true)
@@ -585,10 +585,10 @@ mod tests {
                 .db
                 .write(async move |tx| {
                     let natural_end = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
-                    for publication in &publications {
+                    for publication in publications {
                         publication.publish(tx, thread, "session").await?;
                     }
-                    runs::settle_run(tx, thread, run, natural, &natural_end, false).await
+                    runs::settle_run(tx, thread, run, natural, natural_end, false).await
                 })
                 .await
         }

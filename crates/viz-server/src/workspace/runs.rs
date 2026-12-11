@@ -17,13 +17,12 @@ use super::{
     columns::UsageColumns,
     prompts, requests,
     threads::{self, StoredThread},
-    transcript,
     transcript::PreparedEntry,
 };
 use crate::{
     error::Error,
     wire::{EntryId, NewEntry, Run, RunKind},
-    workspace::StoredId,
+    workspace::{StoredId, blobs::BlobStore},
 };
 
 /// Who queued a run, as stored in `runs.kind`.
@@ -439,12 +438,25 @@ pub(super) struct Retried {
 }
 
 /// The run at the head of a thread's queue, and the entry it starts with.
-pub(super) struct Head {
+pub(super) struct Head<Start = QueuedStart> {
     id: RunId,
     prompt: Prompt,
-    /// The entry to append when it starts, if it has none yet.
-    start: Option<NewEntry>,
+    start: Start,
     retry: Option<Retried>,
+}
+
+/// A queued run's start entry, as the queue read found it.
+pub(super) enum QueuedStart {
+    /// Appended when the run was queued.
+    Existing(EntryId),
+    /// Appended when the run starts, once staged outside the transaction.
+    NeedsStaging(Box<NewEntry>),
+}
+
+/// A run's start entry, ready to claim it within one transaction.
+pub(super) enum StagedStart {
+    Existing(EntryId),
+    Prepared(PreparedEntry),
 }
 
 /// The prompt run `run` retries, if it started before it was interrupted.
@@ -513,11 +525,11 @@ pub(super) async fn next(
                 .map(EntryId::from_stored)
                 .transpose()?;
             let start = match (entry, Origin::parse(&row.kind)?) {
-                (Some(_), _) => None,
-                (None, Origin::Resume) => Some(NewEntry::Resumed),
-                (None, _) => Some(NewEntry::Prompt {
+                (Some(entry), _) => QueuedStart::Existing(entry),
+                (None, Origin::Resume) => QueuedStart::NeedsStaging(Box::new(NewEntry::Resumed)),
+                (None, _) => QueuedStart::NeedsStaging(Box::new(NewEntry::Prompt {
                     prompt: prompt.clone(),
-                }),
+                })),
             };
             Some(Head {
                 id: RunId::from_stored(&row.id)?,
@@ -531,10 +543,25 @@ pub(super) async fn next(
 }
 
 impl Head {
-    pub(super) const fn start_entry(&self) -> Option<&NewEntry> {
-        self.start.as_ref()
+    /// Stages the start entry, spilling a large one to a blob before the
+    /// claiming transaction.
+    pub(super) async fn stage(self, blobs: &BlobStore) -> Result<Head<StagedStart>, Error> {
+        let start = match self.start {
+            QueuedStart::Existing(entry) => StagedStart::Existing(entry),
+            QueuedStart::NeedsStaging(data) => {
+                StagedStart::Prepared(PreparedEntry::stage(blobs, &data).await?)
+            }
+        };
+        Ok(Head {
+            id: self.id,
+            prompt: self.prompt,
+            start,
+            retry: self.retry,
+        })
     }
+}
 
+impl Head<StagedStart> {
     /// Starts this run, if it still heads an idle thread's pending work with
     /// the same prompt that was staged. If another send appended to the prompt
     /// while staging ran, returns `None` so the worker re-stages and claims
@@ -543,7 +570,6 @@ impl Head {
         self,
         db: &mut SqliteConnection,
         thread: ThreadId,
-        staged: Option<&PreparedEntry>,
     ) -> Result<Option<Claimed>, Error> {
         let (claim, head) = next(db, thread).await?;
         let Some(current) = head else {
@@ -552,23 +578,9 @@ impl Head {
         if claim != Claim::Start(self.id) || current.prompt != self.prompt {
             return Ok(None);
         }
-        let entry = match (&self.start, staged) {
-            (Some(data), Some(staged)) => {
-                transcript::append_entry(db, thread, data, staged).await?
-            }
-            (None, _) => {
-                let run_key = self.id.stored();
-                let entry: Option<Vec<u8>> =
-                    sqlx::query_scalar!("SELECT prompt_entry FROM runs WHERE id = ?1", run_key,)
-                        .fetch_one(&mut *db)
-                        .await?;
-                entry
-                    .as_deref()
-                    .map(EntryId::from_stored)
-                    .transpose()?
-                    .ok_or_else(|| Error::corrupt("queued run lost its entry"))?
-            }
-            (Some(_), None) => return Err(Error::corrupt("start entry was not staged")),
+        let entry = match self.start {
+            StagedStart::Existing(entry) => entry,
+            StagedStart::Prepared(entry) => entry.insert(db, thread, None).await?,
         };
         let id_key = self.id.stored();
         let entry_key = entry.stored();
@@ -593,8 +605,9 @@ pub(super) async fn begin_unprompted(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<(RunId, EntryId), Error> {
-    let data = NewEntry::Continued;
-    let entry = transcript::append_entry(db, thread, &data, &PreparedEntry::inline(&data)?).await?;
+    let entry = PreparedEntry::inline(&NewEntry::Continued)?
+        .insert(db, thread, None)
+        .await?;
     let run = RunId::new();
     let run_key = run.stored();
     let thread_key = thread.stored();
@@ -856,12 +869,12 @@ pub(super) async fn settle_run(
     thread: ThreadId,
     run: RunId,
     natural: Settlement,
-    natural_end: &PreparedEntry,
+    natural_end: PreparedEntry,
     watched: bool,
 ) -> Result<(), Error> {
     if let Some(settlement) = committed_stop(db, run).await? {
         let prepared = PreparedEntry::inline(&NewEntry::Run(settlement.end.clone()))?;
-        settle(db, thread, run, settlement, &prepared, watched).await
+        settle(db, thread, run, settlement, prepared, watched).await
     } else {
         settle(db, thread, run, natural, natural_end, watched).await
     }
@@ -876,7 +889,7 @@ pub(super) async fn settle_simple(
     watched: bool,
 ) -> Result<(), Error> {
     let prepared = PreparedEntry::inline(&NewEntry::Run(natural.end.clone()))?;
-    settle_run(db, thread, run, natural, &prepared, watched).await
+    settle_run(db, thread, run, natural, prepared, watched).await
 }
 
 #[expect(
@@ -888,12 +901,12 @@ async fn settle(
     thread: ThreadId,
     run: RunId,
     settlement: Settlement,
-    prepared: &PreparedEntry,
+    prepared: PreparedEntry,
     watched: bool,
 ) -> Result<(), Error> {
     let Settlement { status, end } = settlement;
     let ended: RunStatus = status.into();
-    let entry = transcript::append_entry(db, thread, &NewEntry::Run(end.clone()), prepared).await?;
+    let entry = prepared.insert(db, thread, None).await?;
     let failure = end.failure.as_ref();
     let run_key = run.stored();
     let ended_status = encode_status(ended);

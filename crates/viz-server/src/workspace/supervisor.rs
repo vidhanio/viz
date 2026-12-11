@@ -25,7 +25,6 @@ use super::{
     sessions::{self, SessionSlot},
     threads,
     threads::Configuration,
-    transcript::PreparedEntry,
 };
 use crate::{
     acp::Housekeeping,
@@ -838,17 +837,14 @@ impl Workspace {
         head: runs::Head,
         lifetime: &CancellationToken,
     ) -> Result<Option<runs::Claimed>, Error> {
-        let staged = match head.start_entry() {
-            Some(data) => Some(PreparedEntry::stage(&self.blobs, data).await?),
-            None => None,
-        };
+        let head = head.stage(&self.blobs).await?;
         let lifetime = lifetime.clone();
         self.db
             .write(async move |tx| {
                 if lifetime.is_cancelled() {
                     return Ok(None);
                 }
-                head.start(tx, thread, staged.as_ref()).await
+                head.start(tx, thread).await
             })
             .await
     }

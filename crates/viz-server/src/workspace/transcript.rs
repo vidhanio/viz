@@ -49,6 +49,9 @@ struct SpilledPayload {
 /// An entry's stored form, with its spilled payload blob already committed.
 pub(in crate::workspace) struct PreparedEntry {
     data: String,
+    kind: &'static str,
+    tool_call: Option<String>,
+    search_text: Option<String>,
     payload: Option<SpilledPayload>,
     /// The blobs the full entry names, for `entry_blobs`.
     blobs: Vec<String>,
@@ -56,8 +59,24 @@ pub(in crate::workspace) struct PreparedEntry {
 
 impl PreparedEntry {
     pub(in crate::workspace) fn inline(data: &NewEntry) -> Result<Self, Error> {
+        let tool_call = match data {
+            NewEntry::Transcript(TranscriptEntry {
+                body: Body::Tool(call),
+                ..
+            }) => Some(call.id.clone()),
+            NewEntry::Transcript(_)
+            | NewEntry::Prompt { .. }
+            | NewEntry::ToolUpdate { .. }
+            | NewEntry::Run(_)
+            | NewEntry::Continued
+            | NewEntry::Resumed
+            | NewEntry::TaskResult { .. } => None,
+        };
         Ok(Self {
             data: entry_store::encode(data)?,
+            kind: kind(data),
+            tool_call,
+            search_text: indexed_text(data).map(str::to_owned),
             payload: None,
             blobs: entry_store::blobs(data),
         })
@@ -67,27 +86,21 @@ impl PreparedEntry {
         blobs: &BlobStore,
         data: &NewEntry,
     ) -> Result<Self, Error> {
-        let full = entry_store::encode(data)?;
-        let named = entry_store::blobs(data);
-        if full.len() <= limits::ENTRY_WIRE_BUDGET {
-            return Ok(Self {
-                data: full,
-                payload: None,
-                blobs: named,
-            });
-        }
-        let mut projected = data.clone();
-        project_data(&mut projected, limits::ENTRY_WIRE_BUDGET);
-        let stored = blobs.put(full.into_bytes(), "application/json").await?;
-        let bytes = i64::try_from(stored.size).map_err(Error::corrupt)?;
-        Ok(Self {
-            data: entry_store::encode(&projected)?,
-            payload: Some(SpilledPayload {
+        let mut prepared = Self::inline(data)?;
+        if prepared.data.len() > limits::ENTRY_WIRE_BUDGET {
+            let mut projected = data.clone();
+            project_data(&mut projected, limits::ENTRY_WIRE_BUDGET);
+            let stored = blobs
+                .put(prepared.data.into_bytes(), "application/json")
+                .await?;
+            let bytes = i64::try_from(stored.size).map_err(Error::corrupt)?;
+            prepared.data = entry_store::encode(&projected)?;
+            prepared.payload = Some(SpilledPayload {
                 id: stored.id,
                 bytes,
-            }),
-            blobs: named,
-        })
+            });
+        }
+        Ok(prepared)
     }
 
     fn payload_id(&self) -> Option<&str> {
@@ -96,6 +109,42 @@ impl PreparedEntry {
 
     fn payload_bytes(&self) -> Option<i64> {
         self.payload.as_ref().map(|payload| payload.bytes)
+    }
+
+    /// Appends the entry to `thread`; a tool call is keyed by `session` too.
+    pub(super) async fn insert(
+        self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        session: Option<&str>,
+    ) -> Result<EntryId, Error> {
+        let id = EntryId::new();
+        let id_key = id.stored();
+        let thread_key = thread.stored();
+        let blob = self.payload_id();
+        let size = self.payload_bytes();
+        let tool_session = session.filter(|_| self.tool_call.is_some());
+        let seq = sqlx::query_scalar!(
+            "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
+                payload_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             RETURNING seq AS \"seq!: i64\"",
+            id_key,
+            thread_key,
+            self.data,
+            self.kind,
+            tool_session,
+            self.tool_call,
+            blob,
+            size,
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        self.name_blobs(db, id).await?;
+        if let Some(text) = self.search_text {
+            index(db, seq, &text).await?;
+        }
+        Ok(id)
     }
 
     /// Records the blobs this entry names against stored entry `id`,
@@ -182,75 +231,6 @@ pub(in crate::workspace) async fn clone_entries(
         map.insert(old_id, new_id);
     }
     Ok(map)
-}
-
-pub(in crate::workspace) async fn append_entry(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    data: &NewEntry,
-    prepared: &PreparedEntry,
-) -> Result<EntryId, Error> {
-    let id = EntryId::new();
-    let seq = insert(db, thread, id, data, prepared, None).await?;
-    if let Some(text) = indexed_text(data) {
-        index(db, seq, text).await?;
-    }
-    Ok(id)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the entry row carries its prepared payload, kind, and session key"
-)]
-async fn insert(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    id: EntryId,
-    data: &NewEntry,
-    prepared: &PreparedEntry,
-    session: Option<&str>,
-) -> Result<i64, Error> {
-    let blob = prepared.payload_id();
-    let size = prepared.payload_bytes();
-    let tool = match data {
-        NewEntry::Transcript(TranscriptEntry {
-            body: Body::Tool(call),
-            ..
-        }) => Some(call.id.as_str()),
-        NewEntry::Transcript(_)
-        | NewEntry::Prompt { .. }
-        | NewEntry::ToolUpdate { .. }
-        | NewEntry::Run(_)
-        | NewEntry::Continued
-        | NewEntry::Resumed
-        | NewEntry::TaskResult { .. } => None,
-    };
-    let id_key = id.stored();
-    let thread_key = thread.stored();
-    let prepared_data = prepared.data.as_str();
-    let kind_value = kind(data);
-    let tool_session = session.filter(|_| tool.is_some());
-    let tool_value = tool;
-    let blob_value = blob;
-    let size_value = size;
-    let seq = sqlx::query_scalar!(
-        "INSERT INTO entries (id, thread, data, kind, tool_session, tool_call, payload_blob,
-            payload_bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         RETURNING seq AS \"seq!: i64\"",
-        id_key,
-        thread_key,
-        prepared_data,
-        kind_value,
-        tool_session,
-        tool_value,
-        blob_value,
-        size_value,
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    prepared.name_blobs(db, id).await?;
-    Ok(seq)
 }
 
 /// One stored entry: its inline encoding, where its full payload lives, and
@@ -521,7 +501,7 @@ async fn stored_tool(
 
 impl Publication {
     pub(in crate::workspace) async fn publish(
-        &self,
+        self,
         db: &mut SqliteConnection,
         thread: ThreadId,
         session: &str,
@@ -556,19 +536,8 @@ impl Publication {
                 index(db, seq, title).await?;
             }
         }
-        if let Some(entry) = &self.entry {
-            let seq = insert(
-                db,
-                thread,
-                EntryId::new(),
-                &entry.data,
-                &entry.prepared,
-                Some(session),
-            )
-            .await?;
-            if let Some(text) = indexed_text(&entry.data) {
-                index(db, seq, text).await?;
-            }
+        if let Some(entry) = self.entry {
+            entry.prepared.insert(db, thread, Some(session)).await?;
         }
         Ok(())
     }
