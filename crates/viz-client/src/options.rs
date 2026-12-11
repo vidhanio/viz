@@ -4,14 +4,14 @@
 use std::borrow::Cow;
 
 pub use viz_protocol::OptionRole;
-use viz_protocol::{ConfigOption, DependentOption, OptionChoice, OptionKind, OptionValue};
+use viz_protocol::{ConfigOption, DependentOption, OptionChoice};
 
 /// The select option of `role` in a harness or thread catalog.
 #[must_use]
 pub fn select_option(options: &[ConfigOption], role: OptionRole) -> Option<&ConfigOption> {
     options
         .iter()
-        .find(|option| option.role() == role && option.kind == OptionKind::Select)
+        .find(|option| option.role() == role && option.select_value().is_some())
 }
 
 /// A model's thinking levels: the catalog's own option for its current model,
@@ -46,12 +46,12 @@ impl<'a> ModelLevels<'a> {
     /// Available `(value, name)` pairs.
     pub fn choices(self) -> impl ExactSizeIterator<Item = (&'a str, &'a str)> {
         let len = match self {
-            Self::Current(option) => option.choices.len(),
+            Self::Current(option) => option.choices().len(),
             Self::Model(option) => option.choices.len(),
         };
         (0..len).map(move |index| match self {
             Self::Current(option) => {
-                let choice = &option.choices[index];
+                let choice = &option.choices()[index];
                 (choice.value.as_str(), choice.name.as_str())
             }
             Self::Model(option) => {
@@ -89,12 +89,8 @@ impl<'a> ModelLevels<'a> {
     #[must_use]
     pub fn value(self, chosen: Option<&'a str>) -> Option<&'a str> {
         let own = match self {
-            Self::Current(option) => &option.value,
-            Self::Model(option) => &option.value,
-        };
-        let own = match own {
-            OptionValue::Select(value) => Some(value.as_str()),
-            OptionValue::Boolean(_) => None,
+            Self::Current(option) => option.select_value(),
+            Self::Model(option) => Some(option.value.as_str()),
         };
         [chosen, own]
             .into_iter()

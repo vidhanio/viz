@@ -11,7 +11,7 @@ use viz_client::{
         AnswerRequest, Body, CancelWork, ConfigureThread, DeleteDraft, DeleteThread, Draft,
         DraftBody, DraftId, DraftTarget, DraftWritten, Empty, Entry, EntryAnchor, EntryData,
         EntryPage, ForkThread, HarnessRequestId, Launched, ListEntries, ListHarnesses, ListThreads,
-        MoveThread, Moved, OptionChange, OptionKind, OptionValue, Patch, Prompt, ReadDraft,
+        MoveThread, Moved, OptionChange, OptionControl, OptionValue, Patch, Prompt, ReadDraft,
         ReadThreadState, RetrySetup, RunId, SaveDraft, SearchHits, SearchThreads, SendInput,
         StopScope, StopThread, Stopped, ThreadDeleted, ThreadId, ThreadList, ThreadState,
         ThreadUpdated, TriageAction, TriageThread, UpdateThread, WorkItem, WorktreeTarget,
@@ -390,14 +390,19 @@ impl WriteText for Shown {
         }
         for option in &state.options {
             let choices: Vec<_> = option
-                .choices
+                .choices()
                 .iter()
                 .map(|choice| choice.value.as_str())
                 .collect();
-            write!(out, "option:   {}={}", option.id, option.value.wire_name())?;
-            match option.kind {
-                OptionKind::Select => writeln!(out, "  ({})", choices.join(", "))?,
-                OptionKind::Boolean => writeln!(out, "  (true, false)")?,
+            write!(
+                out,
+                "option:   {}={}",
+                option.id,
+                option.value().wire_name()
+            )?;
+            match &option.control {
+                OptionControl::Select { .. } => writeln!(out, "  ({})", choices.join(", "))?,
+                OptionControl::Boolean { .. } => writeln!(out, "  (true, false)")?,
             }
         }
         for subagent in &state.subagents {
@@ -783,9 +788,9 @@ impl Leaf for ConfigureThread {
                     available: available.join(", "),
                 });
             };
-            let value = match option.kind {
-                OptionKind::Select => OptionValue::Select(value),
-                OptionKind::Boolean => match value.parse() {
+            let value = match &option.control {
+                OptionControl::Select { .. } => OptionValue::Select(value),
+                OptionControl::Boolean { .. } => match value.parse() {
                     Ok(on) => OptionValue::Boolean(on),
                     Err(_) => {
                         return Err(Error::NotBoolean {

@@ -98,7 +98,7 @@ fn models() -> Vec<CompletionCandidate> {
                         option.id == "model" || option.category.as_deref() == Some("model")
                     })
                     .flat_map(move |option| {
-                        option.choices.iter().map(move |choice| {
+                        option.choices().iter().map(move |choice| {
                             candidate(
                                 choice.value.clone(),
                                 &format!("{} ({})", choice.name, harness.name),

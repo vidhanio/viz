@@ -5,8 +5,7 @@ use viz_client::{
     completion::{HarnessModels, ThreadMentionKind, rank_models, rank_threads},
     options::OptionRole,
     protocol::{
-        ConfigOption, FileSearchKind, FileSearchMatch, Harness, OptionValue, PromptRef,
-        SlashCommand, ThreadId,
+        ConfigOption, FileSearchKind, FileSearchMatch, Harness, PromptRef, SlashCommand, ThreadId,
     },
     workspace::WorkspaceReplica,
 };
@@ -265,9 +264,6 @@ pub fn active_model_value<'a>(
         options
             .iter()
             .find(|opt| opt.role() == OptionRole::Model)
-            .and_then(|opt| match &opt.value {
-                OptionValue::Select(value) => Some(value.as_str()),
-                OptionValue::Boolean(_) => None,
-            })
+            .and_then(ConfigOption::select_value)
     })
 }

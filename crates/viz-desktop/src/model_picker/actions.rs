@@ -415,7 +415,7 @@ impl Desktop {
             let switching_model = scope
                 .options
                 .iter()
-                .any(|option| option.id == id && option.value != chosen);
+                .any(|option| option.id == id && option.value() != chosen);
             let changes: Vec<_> = switching_model
                 .then_some(OptionChange {
                     option: id,

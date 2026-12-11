@@ -32,7 +32,7 @@ impl<'a> OptionTarget<'a> {
     #[must_use]
     pub fn value(self, option: &'a ConfigOption) -> Cow<'a, OptionValue> {
         match self {
-            Self::Home | Self::Thread(_) => Cow::Borrowed(&option.value),
+            Self::Home | Self::Thread(_) => Cow::Owned(option.value()),
             Self::Draft(thread) => thread.launch.value(option),
         }
     }
@@ -93,10 +93,7 @@ impl<'a> ModelPicker<'a> {
             OptionTarget::Draft(thread) => thread.launch.model.as_deref(),
             OptionTarget::Home | OptionTarget::Thread(_) => None,
         }
-        .or(match &model.value {
-            OptionValue::Select(value) => Some(value),
-            OptionValue::Boolean(_) => None,
-        })
+        .or_else(|| model.select_value())
     }
 
     /// Currently selected model display name.
@@ -104,7 +101,7 @@ impl<'a> ModelPicker<'a> {
     pub fn model_label(&self) -> Option<&'a str> {
         self.model.zip(self.model_value()).map(|(model, value)| {
             model
-                .choices
+                .choices()
                 .iter()
                 .find(|choice| choice.value == value)
                 .map_or(value, model_name)

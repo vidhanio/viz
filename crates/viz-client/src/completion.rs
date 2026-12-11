@@ -2,8 +2,8 @@
 //! `^` models & thinking levels, and `&` threads shared across viz clients.
 
 use viz_protocol::{
-    ConfigOption, FileSearchMatch, OptionChoice, OptionKind, OptionValue, PromptRef, RunStatus,
-    ThreadId, ThreadStatus, ThreadSummary,
+    ConfigOption, FileSearchMatch, OptionChoice, PromptRef, RunStatus, ThreadId, ThreadStatus,
+    ThreadSummary,
 };
 
 use crate::{
@@ -346,27 +346,22 @@ impl HarnessModels<'_> {
         let Some(model_option) = self
             .options
             .iter()
-            .find(|option| option.role() == OptionRole::Model && option.kind == OptionKind::Select)
+            .find(|option| option.role() == OptionRole::Model && option.select_value().is_some())
         else {
             return;
         };
         let shared_thinking = self
             .options
             .iter()
-            .find(|option| {
-                option.role() == OptionRole::Thinking && option.kind == OptionKind::Select
-            })
-            .filter(|option| option.choices.len() > 1);
-        let current_harness_model = match &model_option.value {
-            OptionValue::Select(value) => Some(value.as_str()),
-            OptionValue::Boolean(_) => None,
-        };
+            .find(|option| option.role() == OptionRole::Thinking && option.select_value().is_some())
+            .filter(|option| option.choices().len() > 1);
+        let current_harness_model = model_option.select_value();
         let any_per_model_thinking = model_option
-            .choices
+            .choices()
             .iter()
             .any(|choice| choice.thinking.is_some());
 
-        for choice in &model_option.choices {
+        for choice in model_option.choices() {
             let label = model_name(choice);
             let is_current = active_model.is_some_and(|(harness_id, value)| {
                 harness_id == self.id && value == choice.value.as_str()
@@ -485,7 +480,7 @@ fn resolve_thinking_levels(
         return Vec::new();
     };
     shared
-        .choices
+        .choices()
         .iter()
         .map(|level| ModelThinkingChoice {
             value: level.value.clone(),

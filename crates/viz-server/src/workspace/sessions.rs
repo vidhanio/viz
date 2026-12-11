@@ -484,14 +484,13 @@ fn project_option(options: &mut Vec<ConfigOption>, change: &OptionChange) -> boo
     let Some(option) = options.iter_mut().find(|option| option.id == change.option) else {
         return false;
     };
-    if !option.accepts(&change.value) {
+    let model_changed = option.role() == OptionRole::Model && !option.holds(&change.value);
+    if option.set_value(&change.value).is_err() {
         return false;
     }
-    let model_changed = option.role() == OptionRole::Model && option.value != change.value;
-    option.value = change.value.clone();
     if model_changed && let OptionValue::Select(model) = &change.value {
         let thinking = option
-            .choices
+            .choices()
             .iter()
             .find(|choice| choice.value == *model)
             .and_then(|choice| choice.thinking.as_ref())

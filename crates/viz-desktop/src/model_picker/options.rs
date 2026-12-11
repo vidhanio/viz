@@ -306,7 +306,7 @@ pub(super) fn submenu(
         .padding(ui::MENU_INSET)
         .gap(S2)
         .instant_changes();
-    for (index, choice) in option.choices.iter().enumerate() {
+    for (index, choice) in option.choices().iter().enumerate() {
         let checked = value == Some(choice);
         let id = option.id.clone();
         let picked = choice.value.clone();

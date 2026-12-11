@@ -5,8 +5,8 @@ use viz_client::{
     options::{ModelLevels, OptionRole, model_name, select_option},
     protocol::{
         ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness, HarnessOptions,
-        MoveThread, OptionChange, OptionChoice, OptionKind, OptionValue, RemoveWorktree, SearchHit,
-        ThreadDeleted, ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
+        MoveThread, OptionChange, OptionChoice, OptionControl, OptionValue, RemoveWorktree,
+        SearchHit, ThreadDeleted, ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
     },
     triage::{Attention, Shelf, ThreadTriage as _},
 };
@@ -53,23 +53,24 @@ pub fn option(app: &App, wanted: OptionRole) -> Option<ConfigOption> {
                 name: levels.name.clone(),
                 description: levels.description.clone(),
                 category: Some("thought_level".to_owned()),
-                kind: OptionKind::Select,
-                value: app
-                    .settings
-                    .thinking
-                    .clone()
-                    .map_or_else(|| levels.value.clone(), OptionValue::Select),
-                choices: levels
-                    .choices
-                    .iter()
-                    .map(|choice| OptionChoice {
-                        value: choice.value.clone(),
-                        name: choice.name.clone(),
-                        description: choice.description.clone(),
-                        group: None,
-                        thinking: None,
-                    })
-                    .collect(),
+                control: OptionControl::Select {
+                    value: app
+                        .settings
+                        .thinking
+                        .clone()
+                        .unwrap_or_else(|| levels.value.clone()),
+                    choices: levels
+                        .choices
+                        .iter()
+                        .map(|choice| OptionChoice {
+                            value: choice.value.clone(),
+                            name: choice.name.clone(),
+                            description: choice.description.clone(),
+                            group: None,
+                            thinking: None,
+                        })
+                        .collect(),
+                },
             }),
         };
     }
@@ -93,11 +94,11 @@ pub fn options(app: &App) -> Vec<ConfigOption> {
     })
 }
 
+/// `option` at the value chosen for the launch, when it offers it.
 pub(super) fn chosen(app: &App, option: &ConfigOption) -> ConfigOption {
-    ConfigOption {
-        value: app.settings.value(option).into_owned(),
-        ..option.clone()
-    }
+    option
+        .with_value(&app.settings.value(option))
+        .unwrap_or_else(|| option.clone())
 }
 
 pub(super) fn catalog(app: &App) -> Vec<ConfigOption> {
@@ -163,19 +164,16 @@ pub const fn next_harness_generation(app: &mut App) -> u64 {
 }
 
 pub(super) fn cycle(app: &mut App, role: OptionRole, label: &str) {
-    let Some(option) = option(app, role).filter(|option| !option.choices.is_empty()) else {
+    let Some(option) = option(app, role).filter(has_choices) else {
         app.flash(format!("This harness has no {label} to choose"));
         return;
     };
-    let current = match &option.value {
-        OptionValue::Select(value) => option
-            .choices
-            .iter()
-            .position(|choice| choice.value == *value),
-        OptionValue::Boolean(_) => None,
-    };
-    let next = current.map_or(0, |index| (index + 1) % option.choices.len());
-    let choice = option.choices[next].clone();
+    let choices = option.choices();
+    let current = option
+        .select_value()
+        .and_then(|value| choices.iter().position(|choice| choice.value == value));
+    let next = current.map_or(0, |index| (index + 1) % choices.len());
+    let choice = choices[next].clone();
     app.flash(format!("{}: {}", option.name, choice.name));
     set_option(
         app,
@@ -201,7 +199,7 @@ pub fn open_models(app: &mut App) {
                     || "Model".to_owned(),
                     |harness| format!("Model ({}; /new to change harness)", harness.name),
                 );
-                app.pick = Some(choices_picker(&title, option));
+                app.pick = Some(choices_picker(&title, &option));
             }
             None => app.flash("This harness has no models to choose"),
         }
@@ -231,10 +229,8 @@ pub(super) fn open_harness_model_picker(app: &mut App) {
 
 pub(super) fn harness_model_items(app: &App, tab: usize) -> Vec<Item<Choice>> {
     let current_harness = app.harness().map(|harness| harness.id.as_str());
-    let current_model = option(app, OptionRole::Model).and_then(|opt| match opt.value {
-        OptionValue::Select(val) => Some(val),
-        OptionValue::Boolean(_) => None,
-    });
+    let current_model =
+        option(app, OptionRole::Model).and_then(|opt| opt.select_value().map(str::to_owned));
     let harnesses = if tab == 0 {
         app.harnesses.iter().collect::<Vec<_>>()
     } else {
@@ -251,7 +247,7 @@ pub(super) fn harness_model_items(app: &App, tab: usize) -> Vec<Item<Choice>> {
             items.push(harness_item(harness, own));
             continue;
         };
-        for choice in &option.choices {
+        for choice in option.choices() {
             let label = if tab == 0 {
                 format!("{} · {}", harness.name, model_name(choice))
             } else {
@@ -335,7 +331,7 @@ fn choose_harness_model(
 
 pub fn open_thinking(app: &mut App) {
     match option(app, OptionRole::Thinking).filter(has_choices) {
-        Some(option) => app.pick = Some(choices_picker("Thinking", option)),
+        Some(option) => app.pick = Some(choices_picker("Thinking", &option)),
         None => app.flash("This model has no thinking levels"),
     }
 }
@@ -366,9 +362,9 @@ pub(super) fn open_setting(app: &mut App, id: &str) {
     let Some(option) = options(app).into_iter().find(|option| option.id == id) else {
         return;
     };
-    match (option.kind, &option.value) {
-        (OptionKind::Boolean, OptionValue::Boolean(on)) => {
-            let on = !on;
+    match &option.control {
+        OptionControl::Boolean { value } => {
+            let on = !value;
             app.flash(format!(
                 "{}: {}",
                 option.name,
@@ -381,11 +377,10 @@ pub(super) fn open_setting(app: &mut App, id: &str) {
                 OptionValue::Boolean(on),
             );
         }
-        _ if has_choices(&option) => {
-            let title = option.name.clone();
-            app.pick = Some(choices_picker(&title, option));
+        OptionControl::Select { .. } if has_choices(&option) => {
+            app.pick = Some(choices_picker(&option.name, &option));
         }
-        _ => app.flash(format!("{} has no choices", option.name)),
+        OptionControl::Select { .. } => app.flash(format!("{} has no choices", option.name)),
     }
 }
 
@@ -1074,29 +1069,26 @@ fn thread_badge(thread: &ThreadSummary) -> (&'static str, Option<&'static str>) 
 }
 
 const fn has_choices(option: &ConfigOption) -> bool {
-    !option.choices.is_empty()
+    !option.choices().is_empty()
 }
 
-fn choices_picker(title: &str, option: ConfigOption) -> Pick {
-    let current = match &option.value {
-        OptionValue::Select(value) => Some(value.clone()),
-        OptionValue::Boolean(_) => None,
-    };
+fn choices_picker(title: &str, option: &ConfigOption) -> Pick {
+    let current = option.select_value();
     let items = option
-        .choices
-        .into_iter()
+        .choices()
+        .iter()
         .map(|choice| Item {
-            current: current.as_deref() == Some(choice.value.as_str()),
-            detail: [choice.group, choice.description]
+            current: current == Some(choice.value.as_str()),
+            detail: [choice.group.as_deref(), choice.description.as_deref()]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · "),
-            label: choice.name,
+            label: choice.name.clone(),
             value: Choice::Option {
                 id: option.id.clone(),
                 category: option.category.clone(),
-                value: OptionValue::Select(choice.value),
+                value: OptionValue::Select(choice.value.clone()),
             },
         })
         .collect();
@@ -1104,11 +1096,10 @@ fn choices_picker(title: &str, option: ConfigOption) -> Pick {
 }
 
 fn value_name(option: &ConfigOption) -> String {
-    match &option.value {
-        OptionValue::Boolean(true) => "On".to_owned(),
-        OptionValue::Boolean(false) => "Off".to_owned(),
-        OptionValue::Select(value) => option
-            .choices
+    match &option.control {
+        OptionControl::Boolean { value: true } => "On".to_owned(),
+        OptionControl::Boolean { value: false } => "Off".to_owned(),
+        OptionControl::Select { value, choices } => choices
             .iter()
             .find(|choice| choice.value == *value)
             .map_or_else(|| value.clone(), |choice| choice.name.clone()),

@@ -139,10 +139,12 @@ CREATE TABLE thread_options (
     name TEXT NOT NULL,
     description TEXT,
     category TEXT,
-    kind TEXT NOT NULL CHECK (kind IN ('select', 'boolean')),
     value_select TEXT,
     value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
+    -- Lets choices reference only a select option.
+    is_select INTEGER GENERATED ALWAYS AS (value_select IS NOT NULL),
     CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
+    UNIQUE (thread, position, is_select),
     PRIMARY KEY (thread, position)
 ) STRICT, WITHOUT ROWID;
 
@@ -155,21 +157,23 @@ CREATE TABLE thread_option_choices (
     name TEXT NOT NULL,
     description TEXT,
     group_label TEXT,
-    thinking_id TEXT,
-    thinking_name TEXT,
-    thinking_description TEXT,
-    thinking_value_select TEXT,
-    thinking_value_boolean INTEGER CHECK (thinking_value_boolean IN (0, 1)),
+    is_select INTEGER GENERATED ALWAYS AS (1),
     PRIMARY KEY (thread, option_position, position),
-    FOREIGN KEY (thread, option_position)
-        REFERENCES thread_options(thread, position) ON DELETE CASCADE,
-    CHECK ((thinking_id IS NULL) = (thinking_name IS NULL)),
-    CHECK (
-        (thinking_id IS NULL AND thinking_description IS NULL
-            AND thinking_value_select IS NULL AND thinking_value_boolean IS NULL)
-        OR (thinking_id IS NOT NULL
-            AND (thinking_value_select IS NULL) <> (thinking_value_boolean IS NULL))
-    )
+    FOREIGN KEY (thread, option_position, is_select)
+        REFERENCES thread_options(thread, position, is_select) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE thread_option_thinking (
+    thread BLOB NOT NULL,
+    option_position INTEGER NOT NULL,
+    choice_position INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    value TEXT NOT NULL,
+    PRIMARY KEY (thread, option_position, choice_position),
+    FOREIGN KEY (thread, option_position, choice_position)
+        REFERENCES thread_option_choices(thread, option_position, position) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE thread_option_thinking_choices (
@@ -182,7 +186,7 @@ CREATE TABLE thread_option_thinking_choices (
     description TEXT,
     PRIMARY KEY (thread, option_position, choice_position, position),
     FOREIGN KEY (thread, option_position, choice_position)
-        REFERENCES thread_option_choices(thread, option_position, position) ON DELETE CASCADE
+        REFERENCES thread_option_thinking(thread, option_position, choice_position) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
 -- The slash commands the session last offered, in its order.
@@ -192,7 +196,6 @@ CREATE TABLE thread_commands (
     name TEXT NOT NULL,
     description TEXT NOT NULL,
     hint TEXT,
-    source TEXT NOT NULL CHECK (source IN ('command', 'mcp')),
     PRIMARY KEY (thread, position)
 ) STRICT, WITHOUT ROWID;
 

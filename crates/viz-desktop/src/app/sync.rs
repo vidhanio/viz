@@ -874,10 +874,7 @@ mod tests {
 
     #[test]
     fn harness_stop_is_available_while_the_builtin_is_idle() {
-        use viz_client::{
-            commands::CommandId,
-            protocol::{CommandSource, SlashCommand},
-        };
+        use viz_client::{commands::CommandId, protocol::SlashCommand};
 
         let mut desktop = Desktop::detached();
         let mut event = connected(1, Some(THREAD));
@@ -892,7 +889,6 @@ mod tests {
                 name: "stop".into(),
                 description: "Stop the dev server".into(),
                 hint: None,
-                source: CommandSource::Command,
             });
         }
         desktop.handle_session_event(event, None);

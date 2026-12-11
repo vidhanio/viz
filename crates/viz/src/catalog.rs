@@ -86,14 +86,14 @@ impl WriteText for Harness {
         writeln!(out, "{default}")?;
         for option in &self.options {
             let choices: Vec<_> = option
-                .choices
+                .choices()
                 .iter()
                 .map(|choice| choice.value.as_str())
                 .collect();
             if !choices.is_empty() {
                 writeln!(out, "    {}: {}", option.id, choices.join(", "))?;
             }
-            for choice in &option.choices {
+            for choice in option.choices() {
                 if let Some(levels) = &choice.thinking {
                     let values: Vec<_> = levels
                         .choices

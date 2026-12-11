@@ -9,7 +9,7 @@ use rune::{LinkPaint, Span, Tx};
 use rune_kit::Markdown;
 use viz_client::{
     pill::Pill,
-    protocol::{EntityRef, OptionKind, VizUri},
+    protocol::{EntityRef, VizUri},
 };
 
 use super::file_preview;
@@ -408,8 +408,8 @@ fn resolve_model_display<'a>(model: &'a Model, harness: Option<&str>, value: &'a
         if let Some(opt) = candidate
             .options
             .iter()
-            .find(|opt| opt.role() == OptionRole::Model && opt.kind == OptionKind::Select)
-            && let Some(choice) = opt.choices.iter().find(|choice| choice.value == value)
+            .find(|opt| opt.role() == OptionRole::Model && opt.select_value().is_some())
+            && let Some(choice) = opt.choices().iter().find(|choice| choice.value == value)
         {
             return model_name(choice);
         }

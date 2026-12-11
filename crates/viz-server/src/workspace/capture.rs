@@ -143,6 +143,10 @@ const TABLES: &[(&str, Disposition)] = &[
         Projected(&[("thread", Names::State)]),
     ),
     (
+        "thread_option_thinking",
+        Projected(&[("thread", Names::State)]),
+    ),
+    (
         "thread_option_thinking_choices",
         Projected(&[("thread", Names::State)]),
     ),

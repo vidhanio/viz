@@ -182,7 +182,7 @@ pub fn picker_list<'a>(model: &'a Model) -> Option<PickerList<'a>> {
                 .and_then(|catalog| {
                     let option = catalog.model_option()?;
                     let choice = option
-                        .choices
+                        .choices()
                         .iter()
                         .find(|choice| choice.value == wanted.value)?;
                     Some(row(catalog, choice))
@@ -225,7 +225,7 @@ fn grouped<'a>(
     items: &mut Vec<ListItem<'a>>,
 ) {
     let mut groups: Vec<ModelGroup<'_>> = Vec::new();
-    for choice in &option.choices {
+    for choice in option.choices() {
         let label = choice_group(choice);
         match groups.iter_mut().find(|group| group.label == label) {
             Some(group) => group.choices.push(choice),
@@ -282,7 +282,7 @@ fn searched<'a>(
             continue;
         };
         let mut scored: Vec<_> = option
-            .choices
+            .choices()
             .iter()
             .filter_map(|choice| {
                 let group = choice_group(choice).unwrap_or_default();

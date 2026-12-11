@@ -3,11 +3,13 @@
 //! for its options, commands, desired values, and pending configuration
 //! batches.
 
+use std::collections::HashMap;
+
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 use viz_protocol::{
-    CommandSource, ConfigOption, ContextUsage, DependentChoice, DependentOption, OptionChange,
-    OptionChoice, OptionKind, RunId, SetupFailure, SetupFailureReason, SlashCommand, StopReason,
+    ConfigOption, ContextUsage, DependentChoice, DependentOption, OptionChange, OptionChoice,
+    OptionControl, OptionValue, RunId, SetupFailure, SetupFailureReason, SlashCommand, StopReason,
     SubagentInfo, SubagentState, ThreadId, WorkItem,
 };
 
@@ -187,130 +189,118 @@ fn position(index: usize) -> Result<i64, Error> {
     i64::try_from(index).map_err(Error::corrupt)
 }
 
-/// The element at stored `position` of `items`.
-fn at<T>(items: &mut [T], position: i64) -> Result<&mut T, Error> {
-    usize::try_from(position)
-        .ok()
-        .and_then(|index| items.get_mut(index))
-        .ok_or_else(|| Error::corrupt("a session row names a missing parent"))
-}
-
-fn option_kind(kind: &str) -> Result<OptionKind, Error> {
-    match kind {
-        "select" => Ok(OptionKind::Select),
-        "boolean" => Ok(OptionKind::Boolean),
-        other => Err(Error::corrupt(format_args!("unknown option kind {other}"))),
-    }
-}
-
-const fn option_kind_name(kind: OptionKind) -> &'static str {
-    match kind {
-        OptionKind::Select => "select",
-        OptionKind::Boolean => "boolean",
-    }
-}
-
+/// The session's options as stored, each select option with its choices.
 async fn options(db: &mut SqliteConnection, thread: ThreadId) -> Result<Vec<ConfigOption>, Error> {
     let thread_key = thread.stored();
-    let mut options = sqlx::query!(
-        "SELECT id, name, description, category, kind, value_select, value_boolean
+    let option_rows = sqlx::query!(
+        "SELECT position, id, name, description, category, value_select, value_boolean
          FROM thread_options WHERE thread = ?1 ORDER BY position",
         thread_key,
     )
     .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .map(|row| {
-        Ok(ConfigOption {
-            id: row.id,
-            name: row.name,
-            description: row.description,
-            category: row.category,
-            kind: option_kind(&row.kind)?,
-            value: OptionValueColumns::decode(row.value_select, row.value_boolean)?,
-            choices: Vec::new(),
+    .await?;
+    if option_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut choices = option_choices(db, thread).await?;
+    option_rows
+        .into_iter()
+        .map(|row| {
+            let control = match OptionValueColumns::decode(row.value_select, row.value_boolean)? {
+                OptionValue::Select(value) => OptionControl::Select {
+                    value,
+                    choices: choices.remove(&row.position).unwrap_or_default(),
+                },
+                OptionValue::Boolean(value) => OptionControl::Boolean { value },
+            };
+            Ok(ConfigOption {
+                id: row.id,
+                name: row.name,
+                description: row.description,
+                category: row.category,
+                control,
+            })
         })
-    })
-    .collect::<Result<Vec<_>, Error>>()?;
-    attach_choices(db, thread, &mut options).await?;
-    attach_thinking_levels(db, thread, &mut options).await?;
-    Ok(options)
+        .collect()
 }
 
-/// Adds each stored choice of `thread`'s options to the option it belongs to.
-async fn attach_choices(
+/// Each select option's choices in order, by the option's stored position.
+async fn option_choices(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    options: &mut [ConfigOption],
-) -> Result<(), Error> {
+) -> Result<HashMap<i64, Vec<OptionChoice>>, Error> {
     let thread_key = thread.stored();
-    let choices = sqlx::query!(
-        "SELECT option_position, value, name, description, group_label, thinking_id,
-                thinking_name, thinking_description, thinking_value_select,
-                thinking_value_boolean
+    let mut thinking = choice_thinking(db, thread).await?;
+    let rows = sqlx::query!(
+        "SELECT option_position, position, value, name, description, group_label
          FROM thread_option_choices WHERE thread = ?1 ORDER BY option_position, position",
         thread_key,
     )
-    .fetch_all(&mut *db)
+    .fetch_all(db)
     .await?;
-    for row in choices {
-        let thinking = match (row.thinking_id, row.thinking_name) {
-            (None, None) => None,
-            (Some(id), Some(name)) => Some(DependentOption {
-                id,
-                name,
-                description: row.thinking_description,
-                value: OptionValueColumns::decode(
-                    row.thinking_value_select,
-                    row.thinking_value_boolean,
-                )?,
-                choices: Vec::new(),
-            }),
-            _ => return Err(Error::corrupt("a choice's thinking setting lacks its name")),
-        };
-        at(options, row.option_position)?
-            .choices
+    let mut choices = HashMap::<_, Vec<_>>::new();
+    for row in rows {
+        choices
+            .entry(row.option_position)
+            .or_default()
             .push(OptionChoice {
                 value: row.value,
                 name: row.name,
                 description: row.description,
                 group: row.group_label,
-                thinking,
+                thinking: thinking.remove(&(row.option_position, row.position)),
             });
     }
-    Ok(())
+    Ok(choices)
 }
 
-/// Adds each stored thinking level of `thread`'s choices to the choice's
-/// thinking setting.
-async fn attach_thinking_levels(
+/// The thinking setting a choice carries, by the choice's stored
+/// `(option, choice)` position, with its levels in order.
+async fn choice_thinking(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    options: &mut [ConfigOption],
-) -> Result<(), Error> {
+) -> Result<HashMap<(i64, i64), DependentOption>, Error> {
     let thread_key = thread.stored();
-    let levels = sqlx::query!(
+    let mut levels = HashMap::<_, Vec<_>>::new();
+    for row in sqlx::query!(
         "SELECT option_position, choice_position, value, name, description
          FROM thread_option_thinking_choices WHERE thread = ?1
          ORDER BY option_position, choice_position, position",
         thread_key,
     )
     .fetch_all(&mut *db)
-    .await?;
-    for row in levels {
-        let option = at(options, row.option_position)?;
-        let choice = at(&mut option.choices, row.choice_position)?;
-        let thinking = choice
-            .thinking
-            .as_mut()
-            .ok_or_else(|| Error::corrupt("a thinking level belongs to no thinking setting"))?;
-        thinking.choices.push(DependentChoice {
-            value: row.value,
-            name: row.name,
-            description: row.description,
-        });
+    .await?
+    {
+        levels
+            .entry((row.option_position, row.choice_position))
+            .or_default()
+            .push(DependentChoice {
+                value: row.value,
+                name: row.name,
+                description: row.description,
+            });
     }
-    Ok(())
+    let rows = sqlx::query!(
+        "SELECT option_position, choice_position, id, name, description, value
+         FROM thread_option_thinking WHERE thread = ?1",
+        thread_key,
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let key = (row.option_position, row.choice_position);
+            let thinking = DependentOption {
+                id: row.id,
+                name: row.name,
+                description: row.description,
+                value: row.value,
+                choices: levels.remove(&key).unwrap_or_default(),
+            };
+            (key, thinking)
+        })
+        .collect())
 }
 
 async fn save_options(
@@ -324,25 +314,24 @@ async fn save_options(
         .await?;
     for (option_index, option) in options.iter().enumerate() {
         let option_position = position(option_index)?;
-        let kind = option_kind_name(option.kind);
-        let value = OptionValueColumns::of(&option.value);
+        let current = option.value();
+        let value = OptionValueColumns::of(&current);
         sqlx::query!(
-            "INSERT INTO thread_options (thread, position, id, name, description, category, kind,
+            "INSERT INTO thread_options (thread, position, id, name, description, category,
                 value_select, value_boolean)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             thread_key,
             option_position,
             option.id,
             option.name,
             option.description,
             option.category,
-            kind,
             value.select,
             value.boolean,
         )
         .execute(&mut *db)
         .await?;
-        for (choice_index, choice) in option.choices.iter().enumerate() {
+        for (choice_index, choice) in option.choices().iter().enumerate() {
             save_choice(db, thread, option_position, position(choice_index)?, choice).await?;
         }
     }
@@ -357,20 +346,9 @@ async fn save_choice(
     choice: &OptionChoice,
 ) -> Result<(), Error> {
     let thread_key = thread.stored();
-    let thinking = choice.thinking.as_ref();
-    let thinking_value = thinking.map(|thinking| OptionValueColumns::of(&thinking.value));
-    let thinking_id = thinking.map(|thinking| thinking.id.as_str());
-    let thinking_name = thinking.map(|thinking| thinking.name.as_str());
-    let thinking_description = thinking.and_then(|thinking| thinking.description.as_deref());
-    let thinking_select = thinking_value
-        .as_ref()
-        .and_then(|value| value.select.as_deref());
-    let thinking_boolean = thinking_value.as_ref().and_then(|value| value.boolean);
     sqlx::query!(
         "INSERT INTO thread_option_choices (thread, option_position, position, value, name,
-            description, group_label, thinking_id, thinking_name, thinking_description,
-            thinking_value_select, thinking_value_boolean)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            description, group_label) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         thread_key,
         option_position,
         choice_position,
@@ -378,19 +356,26 @@ async fn save_choice(
         choice.name,
         choice.description,
         choice.group,
-        thinking_id,
-        thinking_name,
-        thinking_description,
-        thinking_select,
-        thinking_boolean,
     )
     .execute(&mut *db)
     .await?;
-    for (index, level) in thinking
-        .into_iter()
-        .flat_map(|thinking| &thinking.choices)
-        .enumerate()
-    {
+    let Some(thinking) = &choice.thinking else {
+        return Ok(());
+    };
+    sqlx::query!(
+        "INSERT INTO thread_option_thinking (thread, option_position, choice_position, id,
+            name, description, value) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        thread_key,
+        option_position,
+        choice_position,
+        thinking.id,
+        thinking.name,
+        thinking.description,
+        thinking.value,
+    )
+    .execute(&mut *db)
+    .await?;
+    for (index, level) in thinking.choices.iter().enumerate() {
         let level_position = position(index)?;
         sqlx::query!(
             "INSERT INTO thread_option_thinking_choices (thread, option_position,
@@ -410,42 +395,22 @@ async fn save_choice(
     Ok(())
 }
 
-fn command_source(source: &str) -> Result<CommandSource, Error> {
-    match source {
-        "command" => Ok(CommandSource::Command),
-        "mcp" => Ok(CommandSource::Mcp),
-        other => Err(Error::corrupt(format_args!(
-            "unknown command source {other}"
-        ))),
-    }
-}
-
-const fn command_source_name(source: CommandSource) -> &'static str {
-    match source {
-        CommandSource::Command => "command",
-        CommandSource::Mcp => "mcp",
-    }
-}
-
 async fn commands(db: &mut SqliteConnection, thread: ThreadId) -> Result<Vec<SlashCommand>, Error> {
     let thread_key = thread.stored();
-    sqlx::query!(
-        "SELECT name, description, hint, source FROM thread_commands
+    Ok(sqlx::query!(
+        "SELECT name, description, hint FROM thread_commands
          WHERE thread = ?1 ORDER BY position",
         thread_key,
     )
     .fetch_all(db)
     .await?
     .into_iter()
-    .map(|row| {
-        Ok(SlashCommand {
-            name: row.name,
-            description: row.description,
-            hint: row.hint,
-            source: command_source(&row.source)?,
-        })
+    .map(|row| SlashCommand {
+        name: row.name,
+        description: row.description,
+        hint: row.hint,
     })
-    .collect()
+    .collect())
 }
 
 async fn save_commands(
@@ -459,16 +424,14 @@ async fn save_commands(
         .await?;
     for (index, command) in commands.iter().enumerate() {
         let command_position = position(index)?;
-        let source = command_source_name(command.source);
         sqlx::query!(
-            "INSERT INTO thread_commands (thread, position, name, description, hint, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO thread_commands (thread, position, name, description, hint)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             thread_key,
             command_position,
             command.name,
             command.description,
             command.hint,
-            source,
         )
         .execute(&mut *db)
         .await?;

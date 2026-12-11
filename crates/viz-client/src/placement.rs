@@ -142,10 +142,11 @@ impl LaunchSettings {
             OptionRole::Thinking => self.thinking.as_ref(),
             OptionRole::Mode | OptionRole::Speed | OptionRole::Other => None,
         };
-        chosen.map_or_else(
-            || Cow::Borrowed(self.options.get(&option.id).unwrap_or(&option.value)),
-            |value| Cow::Owned(OptionValue::Select(value.clone())),
-        )
+        match (chosen, self.options.get(&option.id)) {
+            (Some(value), _) => Cow::Owned(OptionValue::Select(value.clone())),
+            (None, Some(value)) => Cow::Borrowed(value),
+            (None, None) => Cow::Owned(option.value()),
+        }
     }
 
     /// The thinking levels of the model this launches with. `None` when a
@@ -158,9 +159,9 @@ impl LaunchSettings {
             return current;
         };
         match &self.model {
-            Some(chosen) if !matches!(&model.value, OptionValue::Select(value) if value == chosen) => {
+            Some(chosen) if !matches!(&model.value(), OptionValue::Select(value) if value == chosen) => {
                 model
-                    .choices
+                    .choices()
                     .iter()
                     .find(|choice| choice.value == *chosen)
                     .and_then(|choice| choice.thinking.as_ref())
@@ -186,7 +187,7 @@ impl LaunchSettings {
             .or_else(|| {
                 catalog
                     .iter()
-                    .flat_map(|option| &option.choices)
+                    .flat_map(ConfigOption::choices)
                     .filter_map(|choice| choice.thinking.as_ref())
                     .any(|levels| levels.id == id)
                     .then_some(OptionRole::Thinking)
@@ -214,9 +215,9 @@ impl LaunchSettings {
     pub fn unseen_levels(&self, harness: &Harness) -> Option<&str> {
         let chosen = self.model.as_deref()?;
         let model = select_option(&harness.options, OptionRole::Model)?;
-        let current = matches!(&model.value, OptionValue::Select(value) if value == chosen);
+        let current = matches!(&model.value(), OptionValue::Select(value) if value == chosen);
         let known = model
-            .choices
+            .choices()
             .iter()
             .any(|choice| choice.value == chosen && choice.thinking.is_some());
         (!current && !known).then_some(chosen)
@@ -309,7 +310,7 @@ fn git_root(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use viz_protocol::{DependentChoice, DependentOption, OptionChoice, OptionKind};
+    use viz_protocol::{DependentChoice, DependentOption, OptionChoice, OptionControl};
 
     use super::*;
 
@@ -319,9 +320,10 @@ mod tests {
             name: id.into(),
             description: None,
             category: Some(category.into()),
-            kind: OptionKind::Select,
-            value: OptionValue::Select(value.into()),
-            choices,
+            control: OptionControl::Select {
+                value: value.into(),
+                choices,
+            },
         }
     }
 
@@ -335,7 +337,7 @@ mod tests {
                 id: "effort".into(),
                 name: "Effort".into(),
                 description: None,
-                value: OptionValue::Select(levels[0].into()),
+                value: levels[0].into(),
                 choices: levels
                     .iter()
                     .map(|level| DependentChoice {

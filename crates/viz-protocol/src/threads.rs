@@ -209,15 +209,25 @@ pub enum OptionValue {
     Boolean(bool),
 }
 
-/// The control used for a configuration option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OptionKind {
+/// An option's current value and the control that can change it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionControl {
     /// A choice among values.
-    Select,
+    Select {
+        /// Current value.
+        value: String,
+        /// Values offered by the harness.
+        choices: Vec<OptionChoice>,
+    },
     /// A boolean toggle.
-    Boolean,
+    Boolean { value: bool },
 }
+
+/// An option does not offer the value asked of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the option does not offer this value")]
+pub struct NotOffered;
 
 /// A choice offered by a select option.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -244,7 +254,7 @@ pub struct DependentOption {
     /// Optional explanation.
     pub description: Option<String>,
     /// Default or current value, depending on the surrounding catalog.
-    pub value: OptionValue,
+    pub value: String,
     /// Available choices.
     pub choices: Vec<DependentChoice>,
 }
@@ -258,19 +268,20 @@ impl DependentOption {
             name: self.name.clone(),
             description: self.description.clone(),
             category: Some("thought_level".to_owned()),
-            kind: OptionKind::Select,
-            value: self.value.clone(),
-            choices: self
-                .choices
-                .iter()
-                .map(|choice| OptionChoice {
-                    value: choice.value.clone(),
-                    name: choice.name.clone(),
-                    description: choice.description.clone(),
-                    group: None,
-                    thinking: None,
-                })
-                .collect(),
+            control: OptionControl::Select {
+                value: self.value.clone(),
+                choices: self
+                    .choices
+                    .iter()
+                    .map(|choice| OptionChoice {
+                        value: choice.value.clone(),
+                        name: choice.name.clone(),
+                        description: choice.description.clone(),
+                        group: None,
+                        thinking: None,
+                    })
+                    .collect(),
+            },
         }
     }
 }
@@ -287,8 +298,6 @@ pub struct DependentChoice {
 }
 
 /// A setting offered by the server or ACP session.
-///
-/// `kind` selects how `value` and `choices` are interpreted.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ConfigOption {
     /// Identifier for `thread.configure`.
@@ -299,13 +308,8 @@ pub struct ConfigOption {
     pub description: Option<String>,
     /// Semantic category supplied by the runner.
     pub category: Option<String>,
-    /// Type of control.
-    #[serde(rename = "type")]
-    pub kind: OptionKind,
-    /// Current value.
-    pub value: OptionValue,
-    /// Available choices, empty for a boolean.
-    pub choices: Vec<OptionChoice>,
+    /// Current value and available choices.
+    pub control: OptionControl,
 }
 
 /// What an option controls, from its ACP category. viz-acp writes canonical
@@ -349,26 +353,98 @@ impl ConfigOption {
     /// for a boolean option.
     #[must_use]
     pub fn accepts(&self, value: &OptionValue) -> bool {
-        match (self.kind, value) {
-            (OptionKind::Boolean, OptionValue::Boolean(_)) => true,
-            (OptionKind::Select, OptionValue::Select(value)) => {
-                self.choices.iter().any(|choice| choice.value == *value)
+        match (&self.control, value) {
+            (OptionControl::Boolean { .. }, OptionValue::Boolean(_)) => true,
+            (OptionControl::Select { choices, .. }, OptionValue::Select(value)) => {
+                choices.iter().any(|choice| choice.value == *value)
             }
             _ => false,
         }
     }
 
-    /// The display name of the selected choice, else its raw value.
+    /// Current value in the same form as a configuration request.
+    #[must_use]
+    pub fn value(&self) -> OptionValue {
+        match &self.control {
+            OptionControl::Select { value, .. } => OptionValue::Select(value.clone()),
+            OptionControl::Boolean { value } => OptionValue::Boolean(*value),
+        }
+    }
+
+    /// Whether `value` is the option's current value.
+    #[must_use]
+    pub fn holds(&self, value: &OptionValue) -> bool {
+        match (&self.control, value) {
+            (OptionControl::Select { value: current, .. }, OptionValue::Select(value)) => {
+                current == value
+            }
+            (OptionControl::Boolean { value: current }, OptionValue::Boolean(value)) => {
+                current == value
+            }
+            (OptionControl::Select { .. }, OptionValue::Boolean(_))
+            | (OptionControl::Boolean { .. }, OptionValue::Select(_)) => false,
+        }
+    }
+
+    /// Current value of a select option.
+    #[must_use]
+    pub fn select_value(&self) -> Option<&str> {
+        match &self.control {
+            OptionControl::Select { value, .. } => Some(value),
+            OptionControl::Boolean { .. } => None,
+        }
+    }
+
+    /// Choices offered by a select option.
+    #[must_use]
+    pub const fn choices(&self) -> &[OptionChoice] {
+        match &self.control {
+            OptionControl::Select { choices, .. } => choices.as_slice(),
+            OptionControl::Boolean { .. } => &[],
+        }
+    }
+
+    /// Makes `value` the option's value.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a value the option does not offer, leaving it unchanged.
+    pub fn set_value(&mut self, value: &OptionValue) -> Result<(), NotOffered> {
+        match (&mut self.control, value) {
+            (OptionControl::Boolean { value: current }, OptionValue::Boolean(value)) => {
+                *current = *value;
+            }
+            (
+                OptionControl::Select {
+                    value: current,
+                    choices,
+                },
+                OptionValue::Select(value),
+            ) if choices.iter().any(|choice| choice.value == *value) => {
+                current.clone_from(value);
+            }
+            _ => return Err(NotOffered),
+        }
+        Ok(())
+    }
+
+    /// This option holding `value`, when it offers it.
+    #[must_use]
+    pub fn with_value(&self, value: &OptionValue) -> Option<Self> {
+        let mut option = self.clone();
+        option.set_value(value).ok()?;
+        Some(option)
+    }
+
+    /// The display name of the selected choice, falling back to its raw value.
     #[must_use]
     pub fn selected_label(&self) -> Option<&str> {
-        let OptionValue::Select(value) = &self.value else {
-            return None;
-        };
+        let value = self.select_value()?;
         Some(
-            self.choices
+            self.choices()
                 .iter()
-                .find(|choice| &choice.value == value)
-                .map_or(value.as_str(), |choice| choice.name.as_str()),
+                .find(|choice| choice.value == value)
+                .map_or(value, |choice| choice.name.as_str()),
         )
     }
 }
@@ -382,18 +458,6 @@ pub struct SlashCommand {
     pub description: String,
     /// Optional argument hint.
     pub hint: Option<String>,
-    pub source: CommandSource,
-}
-
-/// What a slash command runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandSource {
-    /// One of the harness's own commands, or one it does not say more about.
-    #[default]
-    Command,
-    /// A prompt from an MCP server.
-    Mcp,
 }
 
 /// Why opening a thread's ACP session failed, as far as the server can tell.

@@ -19,9 +19,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    AgentInfo, CommandSource, ConfigOption, ContextUsage, Exit, NoticeSeverity, OptionChange,
-    OptionValue, SessionNotice, SlashCommand, StopReason, SubagentInfo, SubagentState, Terminal,
-    TurnTokens, TurnUsage, UsageCost, WorkItem,
+    AgentInfo, ConfigOption, ContextUsage, Exit, NoticeSeverity, OptionChange, OptionValue,
+    SessionNotice, SlashCommand, StopReason, SubagentInfo, SubagentState, Terminal, TurnTokens,
+    TurnUsage, UsageCost, WorkItem,
 };
 
 use crate::{
@@ -488,7 +488,7 @@ impl Session {
         }
         if let Some(model) = model {
             let retained = model_option(&self.options().await?)
-                .is_some_and(|option| option.value == OptionValue::Select(model.to_owned()));
+                .is_some_and(|option| option.value() == OptionValue::Select(model.to_owned()));
             if !retained {
                 return Err(Error::Selection(format!("model {model:?}")));
             }
@@ -570,7 +570,7 @@ impl Session {
             .await?
             .iter()
             .find(|option| option.id == id)
-            .is_none_or(|option| option.value == *value || !option.accepts(value));
+            .is_none_or(|option| option.value() == *value || !option.accepts(value));
         if unchanged {
             return Ok(());
         }
@@ -591,7 +591,7 @@ impl Session {
         self.set_option(&id, &wanted).await?;
         let options = self.options().await?;
         match find(&options) {
-            Some(applied) if applied.value == wanted => Ok(applied.id.clone()),
+            Some(applied) if applied.holds(&wanted) => Ok(applied.id.clone()),
             _ => Err(Error::Selection(format!(
                 "{} {value:?}",
                 label.to_lowercase()
@@ -2143,7 +2143,7 @@ impl State {
         self.opened.get_or_insert_with(|| {
             options
                 .iter()
-                .map(|option| (option.id.clone(), option.value.clone()))
+                .map(|option| (option.id.clone(), option.value()))
                 .collect()
         });
         self.options = options;
@@ -2241,16 +2241,10 @@ fn command(command: &AvailableCommand) -> SlashCommand {
         },
         _ => None,
     };
-    let source = if command.name().starts_with("mcp:") {
-        CommandSource::Mcp
-    } else {
-        CommandSource::Command
-    };
     SlashCommand {
         name: command.name().to_owned(),
         description: command.description().to_owned(),
         hint,
-        source,
     }
 }
 

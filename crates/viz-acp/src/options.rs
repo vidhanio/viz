@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 use serde::{Deserialize, Serialize};
 use viz_config::Secret;
 use viz_protocol::{
-    AgentInfo, ConfigOption, DependentChoice, DependentOption, OptionChoice, OptionKind,
+    AgentInfo, ConfigOption, DependentChoice, DependentOption, OptionChoice, OptionControl,
     OptionRole, OptionValue,
 };
 
@@ -181,18 +181,12 @@ impl Catalog {
             .map(|option| {
                 let baseline = previous
                     .and_then(|catalog| catalog.options.iter().find(|known| known.id == option.id))
-                    .map(|known| &known.value)
+                    .map(ConfigOption::value)
                     .filter(|value| option.accepts(value))
-                    .or_else(|| opened.get(&option.id));
-                match baseline {
-                    Some(value) if option.value != *value && option.accepts(value) => {
-                        ConfigOption {
-                            value: value.clone(),
-                            ..option.clone()
-                        }
-                    }
-                    _ => option.clone(),
-                }
+                    .or_else(|| opened.get(&option.id).cloned());
+                baseline
+                    .and_then(|value| option.with_value(&value))
+                    .unwrap_or_else(|| option.clone())
             })
             .collect();
         let Some(previous) = previous else {
@@ -268,7 +262,7 @@ impl Catalog {
             .map(|value| OptionValue::Select(value.to_owned()));
         let value = match (model, requested) {
             (Some(model), Some(requested)) if model.accepts(&requested) => Some(requested),
-            (model, _) => model.map(|model| model.value.clone()),
+            (model, _) => model.map(ConfigOption::value),
         };
         let profile = match &value {
             Some(OptionValue::Select(value)) => {
@@ -282,10 +276,9 @@ impl Catalog {
             .iter()
             .filter(|option| profile.is_none() || option.role() != OptionRole::Thinking)
             .map(|option| match &value {
-                Some(value) if Some(option.id.as_str()) == model_id => ConfigOption {
-                    value: value.clone(),
-                    ..option.clone()
-                },
+                Some(value) if Some(option.id.as_str()) == model_id => {
+                    option.with_value(value).unwrap_or_else(|| option.clone())
+                }
                 _ => option.clone(),
             })
             .collect();
@@ -297,9 +290,11 @@ impl Catalog {
         let preferred = config.defaults(&options);
         for option in &mut options {
             if option.category.as_deref() != Some(MODEL)
-                && let Some(value) = preferred.get(&option.id)
+                && let Some(preferred) = preferred
+                    .get(&option.id)
+                    .and_then(|value| option.with_value(value))
             {
-                option.value = value.clone();
+                *option = preferred;
             }
         }
         with_model_profiles(options, &self.profiles, config.effort.as_deref())
@@ -313,9 +308,10 @@ pub fn model_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
 }
 
 pub fn thinking_option(options: &[ConfigOption]) -> Option<&ConfigOption> {
-    options
-        .iter()
-        .find(|option| option.role() == OptionRole::Thinking && option.kind == OptionKind::Select)
+    options.iter().find(|option| {
+        option.role() == OptionRole::Thinking
+            && matches!(option.control, OptionControl::Select { .. })
+    })
 }
 
 impl HarnessConfig {
@@ -347,8 +343,8 @@ impl HarnessConfig {
 pub fn reconcile(options: &[ConfigOption], requested: &Desired) -> Desired {
     options
         .iter()
-        .filter(|option| requested.contains_key(&option.id) && option.accepts(&option.value))
-        .map(|option| (option.id.clone(), option.value.clone()))
+        .filter(|option| requested.contains_key(&option.id) && option.accepts(&option.value()))
+        .map(|option| (option.id.clone(), option.value()))
         .collect()
 }
 
@@ -362,10 +358,10 @@ pub fn normalize(options: Vec<SessionConfigOption>) -> Vec<ConfigOption> {
     };
     let duplicate = |option: &ConfigOption| {
         option.role() == OptionRole::Mode
-            && option.kind == OptionKind::Select
-            && option.choices.len() == thinking.choices.len()
+            && matches!(option.control, OptionControl::Select { .. })
+            && option.choices().len() == thinking.choices().len()
             && option
-                .choices
+                .choices()
                 .iter()
                 .all(|choice| thinking.accepts(&OptionValue::Select(choice.value.clone())))
     };
@@ -401,7 +397,7 @@ fn option_category(
 fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
     let id = option.config_id.0.to_string();
     let category = option_category(&id, option.category);
-    let (kind, value, choices) = match option.kind {
+    let control = match option.kind {
         SessionConfigKind::Select(select) => {
             let display = |item: SessionConfigSelectOption, group: Option<&str>| {
                 choice(item, group, category.as_deref(), &option.name)
@@ -423,17 +419,14 @@ fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
                     .collect(),
                 _ => Vec::new(),
             };
-            (
-                OptionKind::Select,
-                OptionValue::Select(select.current_value.0.to_string()),
+            OptionControl::Select {
+                value: select.current_value.0.to_string(),
                 choices,
-            )
+            }
         }
-        SessionConfigKind::Boolean(boolean) => (
-            OptionKind::Boolean,
-            OptionValue::Boolean(boolean.current_value),
-            Vec::new(),
-        ),
+        SessionConfigKind::Boolean(boolean) => OptionControl::Boolean {
+            value: boolean.current_value,
+        },
         SessionConfigKind::Other(_) | _ => return None,
     };
     Some(ConfigOption {
@@ -441,9 +434,7 @@ fn convert(option: SessionConfigOption) -> Option<ConfigOption> {
         name: option.name,
         description: option.description,
         category,
-        kind,
-        value,
-        choices,
+        control,
     })
 }
 
@@ -497,30 +488,31 @@ impl ModelProfile {
     /// The current model's thinking levels; a value learned on first
     /// observation is kept unless the runner no longer allows it.
     fn from_options(options: &[ConfigOption], previous: &[Self]) -> Option<Self> {
-        let OptionValue::Select(model) = &model_option(options)?.value else {
-            return None;
-        };
-        let Some(option) = thinking_option(options) else {
+        let model = model_option(options)?.select_value()?;
+        let thinking = thinking_option(options).and_then(|option| match &option.control {
+            OptionControl::Select { value, choices } => Some((option, value, choices)),
+            OptionControl::Boolean { .. } => None,
+        });
+        let Some((option, current, choices)) = thinking else {
             return Some(Self {
-                model: model.clone(),
+                model: model.to_owned(),
                 thinking: None,
             });
         };
         let prior = previous
             .iter()
-            .find(|profile| profile.model == *model)
+            .find(|profile| profile.model == model)
             .and_then(|profile| profile.thinking.as_ref())
             .map(|thinking| &thinking.value)
-            .filter(|value| option.accepts(value));
+            .filter(|value| choices.iter().any(|choice| choice.value == **value));
         Some(Self {
-            model: model.clone(),
+            model: model.to_owned(),
             thinking: Some(DependentOption {
                 id: option.id.clone(),
                 name: option.name.clone(),
                 description: option.description.clone(),
-                value: prior.unwrap_or(&option.value).clone(),
-                choices: option
-                    .choices
+                value: prior.unwrap_or(current).clone(),
+                choices: choices
                     .iter()
                     .map(|choice| DependentChoice {
                         value: choice.value.clone(),
@@ -549,7 +541,10 @@ fn with_model_profiles(
             if option.category.as_deref() != Some(MODEL) {
                 return option;
             }
-            for choice in &mut option.choices {
+            let OptionControl::Select { choices, .. } = &mut option.control else {
+                return option;
+            };
+            for choice in choices {
                 let thinking = profiles
                     .iter()
                     .find(|profile| profile.model == choice.value)
@@ -559,7 +554,7 @@ fn with_model_profiles(
                 if let Some(effort) = configured_effort
                     && thinking.choices.iter().any(|choice| choice.value == effort)
                 {
-                    thinking.value = OptionValue::Select(effort.to_owned());
+                    effort.clone_into(&mut thinking.value);
                 }
                 choice.thinking = Some(thinking);
             }
@@ -732,7 +727,7 @@ impl Client {
         };
         let wanted = OptionValue::Select(model.to_owned());
         let setting = model_option(&options);
-        if setting.is_some_and(|setting| setting.value == wanted) {
+        if setting.is_some_and(|setting| setting.holds(&wanted)) {
             return Ok(changed);
         }
         let id = setting

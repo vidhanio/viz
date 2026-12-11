@@ -30,8 +30,8 @@ use tokio::{
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
-        AnswerRequest, Body, Caller, ConfigureThread, CreateProject, DeleteThread, Entry,
-        EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness, HarnessOptions,
+        AnswerRequest, Body, Caller, ConfigOption, ConfigureThread, CreateProject, DeleteThread,
+        Entry, EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness, HarnessOptions,
         HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey, LaunchIdentity,
         LaunchThread, Launched, ListEntries, ListEnvironments, ListHarnesses, ListRequests,
         ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
@@ -3258,7 +3258,7 @@ async fn a_model_probe_returns_the_listed_harness() -> Result<()> {
                 .options
                 .iter()
                 .filter(|option| option.role() == OptionRole::Model)
-                .flat_map(|option| &option.choices)
+                .flat_map(ConfigOption::choices)
                 .find(|choice| choice.value == "deep")
                 .and_then(|choice| choice.thinking.as_ref())
                 .map(|thinking| {
@@ -3327,7 +3327,7 @@ async fn check_model_configuration(client: &TestClient, root: &Path) -> Result<(
     for (id, value) in [("model", "deep"), ("effort", "low")] {
         ensure!(
             state.options.iter().any(|option| {
-                option.id == id && option.value == OptionValue::Select(value.to_owned())
+                option.id == id && option.value() == OptionValue::Select(value.to_owned())
             }),
             "the committed batch did not show {id}={value}"
         );
@@ -5777,7 +5777,7 @@ async fn audio_capability_speed_option_and_agent_info_exposed() -> Result<()> {
             .context("missing Speed config option")?;
         ensure!(
             speed_option.id == "speed"
-                && speed_option.value == OptionValue::Select("standard".into()),
+                && speed_option.value() == OptionValue::Select("standard".into()),
             "unexpected speed option: {speed_option:?}"
         );
 
@@ -5802,7 +5802,7 @@ async fn audio_capability_speed_option_and_agent_info_exposed() -> Result<()> {
                 .options
                 .iter()
                 .find(|option| option.role() == OptionRole::Speed)
-                .is_some_and(|option| option.value == OptionValue::Select("fast".into())),
+                .is_some_and(|option| option.value() == OptionValue::Select("fast".into())),
             "speed option did not update to fast"
         );
 

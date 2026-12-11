@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use viz_client::protocol::{ConfigOption, OptionChoice, OptionKind, OptionValue};
+use viz_client::protocol::{ConfigOption, OptionChoice, OptionControl, OptionValue};
 
 use super::{
     Model, ModelLevels, ModelMenuState, ModelRef, OptionRole, PickerList, PickerScope, RailTab,
@@ -88,27 +88,18 @@ fn is_speed(option: &ConfigOption) -> bool {
         .any(|needle| id.contains(needle))
 }
 
-const fn select_value(value: &OptionValue) -> Option<&str> {
-    match value {
-        OptionValue::Select(value) => Some(value.as_str()),
-        OptionValue::Boolean(_) => None,
-    }
-}
-
 fn catalog_default_thinking<'a>(
     list: &PickerList<'a>,
     model: &ModelRef,
 ) -> Option<&'a ConfigOption> {
     let catalog = list.catalog(&model.harness)?;
     let model_opt = catalog.model_option()?;
-    let is_default = matches!(
-        &model_opt.value,
-        OptionValue::Select(value) if value == &model.value
-    );
+    let is_default = model_opt.select_value() == Some(model.value.as_str());
     is_default.then(|| {
-        catalog.options.iter().find(|option| {
-            option.role() == OptionRole::Thinking && option.kind == OptionKind::Select
-        })
+        catalog
+            .options
+            .iter()
+            .find(|option| option.role() == OptionRole::Thinking && option.select_value().is_some())
     })?
 }
 
@@ -143,8 +134,8 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
         .filter(|_| dependent.is_none())
         .and_then(|row| catalog_default_thinking(list, &row.model));
     let default = dependent
-        .and_then(|levels| select_value(&levels.value))
-        .or_else(|| catalog_thinking.and_then(|option| select_value(&option.value)));
+        .map(|levels| levels.value.as_str())
+        .or_else(|| catalog_thinking.and_then(ConfigOption::select_value));
     let levels = if preview.is_none_or(|row| row.selected) {
         current
             .as_ref()
@@ -176,19 +167,21 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
             .options
             .iter()
             .filter(|option| option.role() == OptionRole::Other && !is_speed(option))
-            .map(|option| match (option.kind, scope.target.value(option)) {
-                (OptionKind::Boolean, value) => ExtraOption::Toggle {
-                    option,
-                    on: *value == OptionValue::Boolean(true),
+            .map(
+                |option| match (&option.control, scope.target.value(option)) {
+                    (OptionControl::Boolean { .. }, value) => ExtraOption::Toggle {
+                        option,
+                        on: *value == OptionValue::Boolean(true),
+                    },
+                    (OptionControl::Select { .. }, value) => ExtraOption::Select {
+                        option,
+                        value: option
+                            .choices()
+                            .iter()
+                            .find(|choice| OptionValue::Select(choice.value.clone()) == *value),
+                    },
                 },
-                (OptionKind::Select, value) => ExtraOption::Select {
-                    option,
-                    value: option
-                        .choices
-                        .iter()
-                        .find(|choice| OptionValue::Select(choice.value.clone()) == *value),
-                },
-            })
+            )
             .collect()
     } else {
         Vec::new()
@@ -228,15 +221,15 @@ pub struct Speed<'a> {
 pub fn speed<'a>(scope: &PickerScope<'a>) -> Option<Speed<'a>> {
     let option = scope.options.iter().find(|option| is_speed(option))?;
     let value = scope.target.value(option);
-    let (standard, fast) = match option.kind {
-        OptionKind::Boolean => (OptionValue::Boolean(false), OptionValue::Boolean(true)),
-        OptionKind::Select => {
+    let (standard, fast) = match &option.control {
+        OptionControl::Boolean { .. } => (OptionValue::Boolean(false), OptionValue::Boolean(true)),
+        OptionControl::Select { .. } => {
             let is_fast = |choice: &&OptionChoice| {
                 let text = format!("{} {}", choice.value, choice.name).to_ascii_lowercase();
                 text.contains("fast") || text.contains("priority")
             };
-            let fast = option.choices.iter().find(is_fast)?;
-            let standard = option.choices.iter().find(|choice| !is_fast(choice))?;
+            let fast = option.choices().iter().find(is_fast)?;
+            let standard = option.choices().iter().find(|choice| !is_fast(choice))?;
             (
                 OptionValue::Select(standard.value.clone()),
                 OptionValue::Select(fast.value.clone()),
@@ -255,14 +248,14 @@ pub fn speed<'a>(scope: &PickerScope<'a>) -> Option<Speed<'a>> {
 #[must_use]
 pub fn context_badge<'a>(scope: &PickerScope<'a>) -> Option<&'a str> {
     let option = scope.options.iter().find(|option| {
-        option.kind == OptionKind::Select
+        option.select_value().is_some()
             && (option.id.to_ascii_lowercase().contains("context")
                 || option.category.as_deref() == Some("context"))
     })?;
-    let first = option.choices.first()?;
+    let first = option.choices().first()?;
     match &*scope.target.value(option) {
         OptionValue::Select(value) if *value != first.value => option
-            .choices
+            .choices()
             .iter()
             .find(|choice| choice.value == *value)
             .map(|choice| choice.name.as_str()),
@@ -357,12 +350,12 @@ pub fn picker_nav(model: &Model) -> Option<PickerNav> {
             ExtraOption::Select { option, value } => ExtraNav::Select {
                 option: option.id.clone(),
                 choices: option
-                    .choices
+                    .choices()
                     .iter()
                     .map(|choice| choice.value.clone())
                     .collect(),
                 current: value
-                    .and_then(|value| option.choices.iter().position(|choice| choice == value))
+                    .and_then(|value| option.choices().iter().position(|choice| choice == value))
                     .unwrap_or_default(),
             },
         })
