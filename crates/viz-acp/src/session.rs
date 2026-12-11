@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
-    future::{Future, Ready},
+    future::{Future, pending},
     mem,
     pin::Pin,
     sync::Arc,
@@ -242,19 +242,11 @@ pub struct Follow {
 }
 
 /// How [`Session::run_turn`] ended, with what the end of the turn produced.
-struct Ran {
-    ended: Ended,
+struct Ran<E> {
+    ended: Result<E>,
     /// `session/cancel` was sent.
     cancelling: bool,
     saw_update: bool,
-}
-
-enum Ended {
-    /// The prompt's turn went idle, or failed to.
-    Prompt(PromptEnd),
-    Follow(FollowEnd),
-    /// A publish failed, or a cancelled prompt did not settle in time.
-    Failed(Error),
 }
 
 pub struct Session {
@@ -787,33 +779,18 @@ impl Session {
             Protocol::V1 => Close::Quiet(Quiet::new(Instant::now())),
             Protocol::V2 => Close::Signalled,
         };
-        let turn = Turn::follow(Instant::now(), !pending.is_empty(), end);
+        let turn = Turn::new(end, Instant::now(), !pending.is_empty());
         let mut transcript = Transcript::new(input.turn).with_usage(usage);
-        let ran = self
-            .run_turn(
-                turn,
-                &mut transcript,
-                QueueKind::Idle,
-                pending,
-                None::<Pin<&mut Ready<PromptEnd>>>,
-                (&input.cancel, &input.steer),
-                &mut outbox,
-            )
-            .await;
+        let output = TurnOutput::new(&mut transcript, pending, &input.cancel, &mut outbox);
+        let ran = self.run_turn(turn, output, &input.steer).await;
         let stop_reason = match ran.ended {
-            Ended::Follow(FollowEnd::Settled) => Ok(StopReason::EndTurn),
-            Ended::Follow(FollowEnd::Cancelled) => Ok(StopReason::Cancelled),
-            Ended::Follow(FollowEnd::ToolDeadline) => {
-                Err(Error::Timeout("autonomous turn tools".to_owned()))
-            }
-            Ended::Follow(FollowEnd::TransportLost) => Err(Error::Closed(
+            Ok(FollowEnd::Settled) => Ok(StopReason::EndTurn),
+            Ok(FollowEnd::Cancelled) => Ok(StopReason::Cancelled),
+            Ok(FollowEnd::ToolDeadline) => Err(Error::Timeout("autonomous turn tools".to_owned())),
+            Ok(FollowEnd::TransportLost) => Err(Error::Closed(
                 "the harness closed during an autonomous turn".to_owned(),
             )),
-            Ended::Failed(error) => Err(error),
-            // A followed turn has no prompt to end.
-            Ended::Prompt(_) => Err(Error::Closed(
-                "the harness ended a prompt during an autonomous turn".to_owned(),
-            )),
+            Err(error) => Err(error),
         };
         if !matches!(stop_reason, Ok(StopReason::EndTurn)) {
             self.disconnect().await;
@@ -851,7 +828,7 @@ impl Session {
         Ok(StartedPrompt {
             transcript,
             queued,
-            response,
+            turn: Turn::new(Prompted(response), Instant::now(), !pending.is_empty()),
             pending,
         })
     }
@@ -871,19 +848,18 @@ impl Session {
             id: &self.id,
             settled: false,
         };
-        let mut started = match self
+        let started = match self
             .start_prompt(input.turn.clone(), attempt, replayed)
             .await
         {
             Ok(started) => started,
             Err(error) => return Turned::Finished(Err(error), false),
         };
-        let (turn, pending) = started.begin(Instant::now());
         let StartedPrompt {
             mut transcript,
             queued,
-            mut response,
-            ..
+            turn,
+            pending,
         } = started;
         let Ran {
             ended,
@@ -892,28 +868,28 @@ impl Session {
         } = self
             .run_turn(
                 turn,
-                &mut transcript,
-                QueueKind::Prompt,
-                pending,
-                Some(response.as_mut()),
-                (&input.cancel, &input.steer),
-                outbox,
+                TurnOutput::new(&mut transcript, pending, &input.cancel, outbox),
+                &input.steer,
             )
             .await;
-        let (result, settled) = prompt_ending(ended);
-        guard.settled = settled;
+        let result = match ended {
+            Ok(PromptReply::Ended(end)) => end,
+            Ok(PromptReply::Delivered) => {
+                guard.settled = true;
+                drop(guard);
+                return match self.end_prompt().await {
+                    Ok(_) => Turned::Continue,
+                    Err(error) => Turned::Finished(Err(error), false),
+                };
+            }
+            Err(error) => PromptEnd::Unaccepted(error),
+        };
+        guard.settled = result.settled();
         drop(guard);
-        if matches!(result, PromptEnd::Delivered) {
-            return match self.end_prompt().await {
-                Ok(_) => Turned::Continue,
-                Err(error) => Turned::Finished(Err(error), false),
-            };
-        }
         self.prompted |= saw_update || matches!(result, PromptEnd::Idle(_));
         let (outcome, settled) = self
             .finish_prompt(PromptFinish {
                 result,
-                settled,
                 cancelling,
                 transcript: &transcript,
                 queued,
@@ -925,11 +901,11 @@ impl Session {
     async fn finish_prompt(&self, finish: PromptFinish<'_>) -> (Result<Outcome>, bool) {
         let PromptFinish {
             result,
-            settled,
             cancelling,
             transcript,
             mut queued,
         } = finish;
+        let settled = result.settled();
         let usage = match self.end_prompt().await {
             Ok(usage) => usage,
             Err(error) => return (Err(error), false),
@@ -942,10 +918,6 @@ impl Session {
             }
             PromptEnd::Rejected(error) => (error, PromptProgress::Rejected),
             PromptEnd::Lost(error) => (error, PromptProgress::Accepted),
-            PromptEnd::Delivered => (
-                Error::Closed("the retried prompt had already run".to_owned()),
-                PromptProgress::Accepted,
-            ),
             PromptEnd::Unaccepted(error) => {
                 let progress = if queued.try_recv().is_ok() {
                     PromptProgress::Sent
@@ -968,100 +940,60 @@ impl Session {
         (outcome, settled)
     }
 
-    /// The one turn loop. Folds `source`'s updates into `transcript` and
-    /// publishes them in batches, with terminal output filled in, until the
-    /// prompt's `response` arrives or, for an idle turn (no `response`), the
-    /// [`Turn`] decides it is over. Then it publishes what is left.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the loop's inputs differ only in where prompt and idle turns get them"
-    )]
-    async fn run_turn<P: Publish, R>(
+    /// Folds and publishes updates until this mode ends the turn, then seals
+    /// the remaining output for settlement.
+    async fn run_turn<P: Publish, M: TurnMode>(
         &self,
-        mut turn: Turn,
-        transcript: &mut Transcript,
-        source: QueueKind,
-        mut pending: Vec<ObservedUpdate>,
-        mut response: Option<Pin<&mut R>>,
-        (cancel, steer): (&CancellationToken, &CancellationToken),
-        outbox: &mut Outbox<'_, P>,
-    ) -> Ran
-    where
-        R: Future<Output = PromptEnd> + ?Sized,
-    {
+        mut turn: Turn<M>,
+        mut output: TurnOutput<'_, '_, P>,
+        steer: &CancellationToken,
+    ) -> Ran<M::End> {
+        let cancel = output.cancel;
         let mut ready = self.updates.clone();
         let mut changes = self.watch();
-        // Calls an earlier turn opened that this turn reported on and that are
-        // still open.
-        let mut reopened = HashSet::new();
-        let mut saw_update = false;
         let ended = loop {
+            let quiet = turn.mode.quiet_end();
+            let cancelling = turn.cancelling();
+            let accepts_steer = turn.accepts_steer();
+            let cancel_expires = wait_until(turn.cancel_deadline());
+            let cancel_retries = wait_until(turn.cancel_retry_deadline());
+            let batch_ready = wait_until(turn.batch_deadline());
             let signal = tokio::select! {
                 biased;
-                end = answer(&mut response) => break Ended::Prompt(end),
-                () = cancel.cancelled(), if !turn.cancelling() => Signal::Cancel,
-                () = wait_until(turn.cancel_deadline()) => Signal::CancelExpired,
-                () = wait_until(turn.cancel_retry_deadline()) => Signal::CancelRetry,
-                () = steer.cancelled(), if turn.accepts_steer() => Signal::Steer,
-                () = wait_until(turn.batch_deadline()) => Signal::BatchReady,
-                () = wait_until(turn.quiet_deadline()) => Signal::QuietExpired,
-                Ok(()) = ready.changed() => match self.update_signal(source, &mut pending).await {
-                    Ok(Some(signal)) => {
-                        saw_update = true;
-                        signal
-                    }
+                end = turn.mode.response() => break Ok(end),
+                () = cancel.cancelled(), if !cancelling => Signal::Cancel,
+                () = cancel_expires => Signal::CancelExpired,
+                () = cancel_retries => Signal::CancelRetry,
+                () = steer.cancelled(), if accepts_steer => Signal::Steer,
+                () = batch_ready => Signal::BatchReady,
+                end = quiet => break Ok(end),
+                Ok(()) = ready.changed() => match self.update_signal(M::QUEUE, &mut output).await {
+                    Ok(Some(signal)) => signal,
                     Ok(None) => continue,
-                    Err(error) => break Ended::Failed(error),
+                    Err(error) => break Err(error),
                 },
                 Ok(()) = changes.changed() => Signal::Update,
-                _ = self.agent.closed(), if matches!(source, QueueKind::Idle) => Signal::Closed,
+                end = M::transport_end(&self.agent) => break Ok(end),
             };
-            let (action, published) = match turn.advance(signal, Instant::now()) {
-                Action::Publish => {
-                    let publish = TurnPublish {
-                        transcript,
-                        pending: &mut pending,
-                        reopened: &mut reopened,
-                        source,
-                        cancel,
-                        outbox,
-                    };
-                    match self.publish(publish, &mut turn).await {
-                        Ok(result) => result,
-                        Err(error) => break Ended::Failed(error),
-                    }
-                }
+            let action = match turn.advance(signal, Instant::now()) {
+                Action::Publish => match self.publish(&mut output, &mut turn).await {
+                    Ok(action) => action,
+                    Err(error) => break Err(error),
+                },
                 action @ (Action::Wait | Action::Cancel | Action::Timeout | Action::End(_)) => {
-                    (action, false)
+                    action
                 }
             };
-            saw_update |= published;
-            if let Some(end) = self.apply_action(action).await {
-                break end;
+            match action {
+                Action::Wait | Action::Publish => {}
+                Action::Cancel => self.cancel_prompt().await,
+                Action::Timeout => break Err(Error::CancelTimeout),
+                Action::End(end) => break Ok(end),
             }
         };
-        let left = TurnPublish {
-            transcript,
-            pending: &mut pending,
-            reopened: &mut reopened,
-            source,
-            cancel,
-            outbox,
-        };
-        self.finish_turn(ended, &turn, saw_update, left).await
-    }
-
-    /// Carries out a turn action, returning the end it decides.
-    async fn apply_action(&self, action: Action) -> Option<Ended> {
-        match action {
-            Action::Wait | Action::Publish => None,
-            Action::Cancel => {
-                self.cancel_prompt().await;
-                None
-            }
-            Action::Timeout => Some(Ended::Failed(Error::CancelTimeout)),
-            Action::End(end) => Some(Ended::Follow(end)),
-        }
+        let cancelling = turn.cancelling();
+        drop(turn);
+        self.finish_turn::<P, M>(ended, cancelling, output).await
     }
 
     /// Drains updates queued since the last wake and how urgently they should
@@ -1069,14 +1001,15 @@ impl Session {
     async fn update_signal(
         &self,
         source: QueueKind,
-        pending: &mut Vec<ObservedUpdate>,
+        output: &mut TurnOutput<'_, '_, impl Publish>,
     ) -> Result<Option<Signal>> {
         let updates = self.drain(source).await?;
         if updates.is_empty() {
             return Ok(None);
         }
-        pending.extend(updates);
-        Ok(Some(if pending.len() >= UPDATE_CAPACITY {
+        output.saw_update = true;
+        output.pending.extend(updates);
+        Ok(Some(if output.pending.len() >= UPDATE_CAPACITY {
             Signal::BatchReady
         } else {
             Signal::Update
@@ -1085,83 +1018,75 @@ impl Session {
 
     /// Ends the turn with the output left after its loop. A connection actor
     /// that stopped fails the turn.
-    async fn finish_turn<P: Publish>(
+    async fn finish_turn<P: Publish, M: TurnMode>(
         &self,
-        ended: Ended,
-        turn: &Turn,
-        saw_update: bool,
-        left: TurnPublish<'_, '_, P>,
-    ) -> Ran {
-        let mut ran = Ran {
-            ended,
-            cancelling: turn.cancelling(),
-            saw_update,
-        };
-        let TurnPublish {
+        mut ended: Result<M::End>,
+        cancelling: bool,
+        output: TurnOutput<'_, '_, P>,
+    ) -> Ran<M::End> {
+        let TurnOutput {
             transcript,
-            pending,
+            mut pending,
             reopened,
-            source,
+            mut saw_update,
             outbox,
             ..
-        } = left;
+        } = output;
         let finished = async {
             let before = pending.len();
-            pending.extend(self.drain(source).await?);
-            ran.saw_update |= pending.len() > before;
-            let mut entries = transcript.apply(mem::take(pending));
+            pending.extend(self.drain(M::QUEUE).await?);
+            saw_update |= pending.len() > before;
+            let mut entries = transcript.apply(pending);
             entries.extend(transcript.finish());
-            self.prepare(entries, None, mem::take(reopened)).await
+            self.prepare(entries, None, reopened).await
         };
         match finished.await {
             Ok(batch) => outbox.seal(batch),
-            Err(error) => ran.ended = Ended::Failed(error),
+            Err(error) => ended = Err(error),
         }
-        ran
+        Ran {
+            ended,
+            cancelling,
+            saw_update,
+        }
     }
 
     /// Publishes the batch a turn has ready, keeping cancellation ordered
     /// ahead of the output it races with.
-    async fn publish<P: Publish>(
+    async fn publish<P: Publish, M: TurnMode>(
         &self,
-        publish: TurnPublish<'_, '_, P>,
-        turn: &mut Turn,
-    ) -> Result<(Action, bool)> {
-        let TurnPublish {
-            transcript,
-            pending,
-            reopened,
-            source,
-            cancel,
-            outbox,
-        } = publish;
-        let follow = matches!(source, QueueKind::Idle);
-        let before = pending.len();
-        pending.extend(self.drain(source).await?);
-        let saw_update = pending.len() > before;
-        let had_pending = !pending.is_empty();
+        output: &mut TurnOutput<'_, '_, P>,
+        turn: &mut Turn<M>,
+    ) -> Result<Action<M::End>> {
+        let before = output.pending.len();
+        output.pending.extend(self.drain(M::QUEUE).await?);
+        output.saw_update |= output.pending.len() > before;
+        let had_pending = !output.pending.is_empty();
         let entries = if had_pending {
-            transcript.apply(mem::take(pending))
+            output.transcript.apply(mem::take(&mut output.pending))
         } else {
             Vec::new()
         };
         let mut batch = self
-            .prepare(entries, Some(transcript.live()), mem::take(reopened))
+            .prepare(
+                entries,
+                Some(output.transcript.live()),
+                mem::take(&mut output.reopened),
+            )
             .await?;
-        *reopened = mem::take(&mut batch.reopened);
+        output.reopened = mem::take(&mut batch.reopened);
         let foreground = batch.foreground;
         if had_pending || batch.snapshot.is_some() || batch.accepted.is_some() {
             let live = batch.live.take();
-            outbox.seal(batch);
-            self.publish_during_turn(outbox.flush(live), cancel, turn, follow)
+            output.outbox.seal(batch);
+            self.publish_during_turn(output.outbox.flush(live), output.cancel, turn)
                 .await?;
         }
-        let action = turn.after_publish(
-            transcript.has_open_tools() || !reopened.is_empty(),
+        Ok(turn.after_publish(
+            output.transcript.has_open_tools() || !output.reopened.is_empty(),
             foreground,
             Instant::now(),
-        );
-        Ok((action, saw_update))
+        ))
     }
 
     async fn begin(&self, begin: Begin) -> Result<BeginTurn> {
@@ -1209,17 +1134,16 @@ impl Session {
     /// Keeps the publication ordered while delivering a prompt's cancellation
     /// to the harness. A followed turn has no prompt to cancel; its loop ends
     /// on the cancellation instead.
-    async fn publish_during_turn(
+    async fn publish_during_turn<M: TurnMode>(
         &self,
         publishing: impl Future<Output = Result<()>>,
         cancel: &CancellationToken,
-        turn: &mut Turn,
-        follow: bool,
+        turn: &mut Turn<M>,
     ) -> Result<()> {
         tokio::pin!(publishing);
         tokio::select! {
             biased;
-            () = cancel.cancelled(), if !follow && !turn.cancelling() => {
+            () = cancel.cancelled(), if matches!(M::QUEUE, QueueKind::Prompt) && !turn.cancelling() => {
                 turn.advance(Signal::Cancel, Instant::now());
                 self.cancel_prompt().await;
                 publishing.await
@@ -2348,7 +2272,6 @@ struct ActivePrompt<'a> {
 /// The inputs for finishing a prompted turn.
 struct PromptFinish<'a> {
     result: PromptEnd,
-    settled: bool,
     cancelling: bool,
     transcript: &'a Transcript,
     queued: oneshot::Receiver<()>,
@@ -2364,9 +2287,14 @@ enum PromptEnd {
     Unaccepted(Error),
     /// The harness accepted the prompt, then the session failed.
     Lost(Error),
-    /// The harness answered a retried prompt with a message it already
-    /// held: the prompt ran before, and nothing more comes of it.
+}
+
+/// What the harness made of a prompt.
+enum PromptReply {
+    /// It answered a retried prompt with a message it already held: the
+    /// prompt ran before, and nothing more comes of it.
     Delivered,
+    Ended(PromptEnd),
 }
 
 /// One prompt to send: its idempotency key and content.
@@ -2385,34 +2313,47 @@ enum Turned {
 }
 
 /// The request a prompted turn resolves with.
-type PromptResponseFuture = Pin<Box<dyn Future<Output = PromptEnd> + Send>>;
+type PromptResponseFuture = Pin<Box<dyn Future<Output = PromptReply> + Send>>;
 
 /// A prompted turn's transcript and the request that resolves with its answer.
 struct StartedPrompt {
     transcript: Transcript,
     queued: oneshot::Receiver<()>,
-    response: PromptResponseFuture,
+    turn: Turn<Prompted>,
     /// Idle output drained when the turn started; it belongs to this turn.
     pending: Vec<ObservedUpdate>,
 }
 
-impl StartedPrompt {
-    /// Takes the turn's starting state together, so buffered updates cannot be
-    /// left behind while the turn is built.
-    fn begin(&mut self, now: Instant) -> (Turn, Vec<ObservedUpdate>) {
-        let pending = mem::take(&mut self.pending);
-        (Turn::prompt(now, !pending.is_empty()), pending)
-    }
-}
-
-/// One batch's state inside the turn loop.
-struct TurnPublish<'a, 'p, P> {
+/// A turn's output between its batches: the transcript it folds into, the
+/// updates not folded yet, and where sealed batches go.
+struct TurnOutput<'a, 'p, P> {
     transcript: &'a mut Transcript,
-    pending: &'a mut Vec<ObservedUpdate>,
-    reopened: &'a mut HashSet<String>,
-    source: QueueKind,
+    pending: Vec<ObservedUpdate>,
+    /// Calls an earlier turn opened that this turn reported on and that are
+    /// still open.
+    reopened: HashSet<String>,
+    /// Whether any update reached this turn.
+    saw_update: bool,
     cancel: &'a CancellationToken,
     outbox: &'a mut Outbox<'p, P>,
+}
+
+impl<'a, 'p, P> TurnOutput<'a, 'p, P> {
+    fn new(
+        transcript: &'a mut Transcript,
+        pending: Vec<ObservedUpdate>,
+        cancel: &'a CancellationToken,
+        outbox: &'a mut Outbox<'p, P>,
+    ) -> Self {
+        Self {
+            transcript,
+            pending,
+            reopened: HashSet::new(),
+            saw_update: false,
+            cancel,
+            outbox,
+        }
+    }
 }
 
 impl Drop for ActivePrompt<'_> {
@@ -2423,22 +2364,12 @@ impl Drop for ActivePrompt<'_> {
     }
 }
 
-/// How a prompt turn's loop ending ends its prompt, and whether the prompt
-/// settled.
-fn prompt_ending(ended: Ended) -> (PromptEnd, bool) {
-    match ended {
-        Ended::Prompt(
-            end @ (PromptEnd::Idle(_) | PromptEnd::Rejected(_) | PromptEnd::Delivered),
-        ) => (end, true),
-        Ended::Prompt(end @ (PromptEnd::Unaccepted(_) | PromptEnd::Lost(_))) => (end, false),
-        Ended::Failed(error) => (PromptEnd::Unaccepted(error), false),
-        // A prompt turn ends with its prompt.
-        Ended::Follow(_) => (
-            PromptEnd::Lost(Error::Closed(
-                "the prompt turn ended without its prompt".to_owned(),
-            )),
-            false,
-        ),
+impl PromptEnd {
+    const fn settled(&self) -> bool {
+        match self {
+            Self::Idle(_) | Self::Rejected(_) => true,
+            Self::Unaccepted(_) | Self::Lost(_) => false,
+        }
     }
 }
 
@@ -2448,14 +2379,14 @@ async fn prompt_end(
     accepted: impl Future<Output = Result<Option<PromptResponse>>>,
     idle: oneshot::Receiver<IdleStateUpdate>,
     replayed: Option<HashSet<String>>,
-) -> PromptEnd {
-    match accepted.await {
+) -> PromptReply {
+    PromptReply::Ended(match accepted.await {
         Ok(Some(response))
             if replayed
                 .as_ref()
                 .is_some_and(|replayed| replayed.contains(response.message_id.0.as_ref())) =>
         {
-            PromptEnd::Delivered
+            return PromptReply::Delivered;
         }
         Ok(_) => idle.await.map_or_else(
             |_| {
@@ -2486,21 +2417,13 @@ async fn prompt_end(
             | Error::CancelTimeout
             | Error::Publish(_)),
         ) => PromptEnd::Unaccepted(error),
-    }
-}
-
-/// The prompt's end, or never for a followed turn.
-async fn answer<R: Future + Unpin>(response: &mut Option<R>) -> R::Output {
-    match response {
-        Some(response) => response.await,
-        None => std::future::pending().await,
-    }
+    })
 }
 
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => sleep_until(deadline.into()).await,
-        None => std::future::pending().await,
+        None => pending().await,
     }
 }
 
@@ -2563,21 +2486,16 @@ pub enum Signal {
     /// Re-deliver the cancellation; the harness has not ended yet.
     CancelRetry,
     CancelExpired,
-    /// A v1 followed turn's quiet deadline passed.
-    QuietExpired,
-    /// The harness's transport closed during a followed turn.
-    Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
+#[derive(Debug, Clone, Copy)]
+enum Action<E> {
     Wait,
     Publish,
     /// Send `session/cancel` to the harness.
     Cancel,
     Timeout,
-    /// End a followed turn.
-    End(FollowEnd),
+    End(E),
 }
 
 /// How a followed turn ended.
@@ -2601,29 +2519,136 @@ pub enum Close {
     Quiet(Quiet),
 }
 
-#[derive(Debug)]
-pub struct Turn {
-    phase: Phase,
-    batch: Option<Instant>,
-    /// Present for a followed turn.
-    follow: Option<Close>,
+/// Supplies the queue and endings for one turn mode.
+trait TurnMode: Send + Sized {
+    type End: Send;
+
+    const QUEUE: QueueKind;
+
+    fn response(&mut self) -> impl Future<Output = Self::End> + Send {
+        pending()
+    }
+
+    fn quiet_end(&self) -> impl Future<Output = Self::End> + Send + use<Self> {
+        pending()
+    }
+
+    fn transport_end(agent: &Client) -> impl Future<Output = Self::End> + Send {
+        let _ = agent;
+        pending()
+    }
+
+    fn cancel(phase: &mut Phase, now: Instant) -> Action<Self::End>;
+
+    fn after_publish(
+        &mut self,
+        phase: &mut Phase,
+        has_open_tools: bool,
+        foreground: Foreground,
+        now: Instant,
+    ) -> Action<Self::End>;
 }
 
-impl Turn {
-    /// A prompt turn, which ends when the harness reports its prompt idle.
-    pub fn prompt(now: Instant, has_updates: bool) -> Self {
-        Self {
-            phase: Phase::Running,
-            batch: has_updates.then(|| now + BATCH),
-            follow: None,
+struct Prompted(PromptResponseFuture);
+
+impl TurnMode for Prompted {
+    type End = PromptReply;
+
+    const QUEUE: QueueKind = QueueKind::Prompt;
+
+    fn response(&mut self) -> impl Future<Output = PromptReply> + Send {
+        self.0.as_mut()
+    }
+
+    fn cancel(phase: &mut Phase, now: Instant) -> Action<PromptReply> {
+        *phase = Phase::Cancelling {
+            deadline: now + CANCEL_GRACE,
+            retry: now + CANCEL_RETRY,
+        };
+        Action::Cancel
+    }
+
+    fn after_publish(
+        &mut self,
+        phase: &mut Phase,
+        has_open_tools: bool,
+        _foreground: Foreground,
+        now: Instant,
+    ) -> Action<PromptReply> {
+        if matches!(phase, Phase::Steering) && !has_open_tools {
+            Self::cancel(phase, now)
+        } else {
+            Action::Wait
+        }
+    }
+}
+
+impl TurnMode for Close {
+    type End = FollowEnd;
+
+    const QUEUE: QueueKind = QueueKind::Idle;
+
+    fn quiet_end(&self) -> impl Future<Output = FollowEnd> + Send + use<> {
+        let close = *self;
+        async move {
+            match close {
+                Self::Quiet(quiet) => {
+                    sleep_until(quiet.deadline().into()).await;
+                    match quiet.expired() {
+                        Expired::Tools => FollowEnd::ToolDeadline,
+                        Expired::Quiet => FollowEnd::Settled,
+                    }
+                }
+                Self::Signalled => pending().await,
+            }
         }
     }
 
-    /// A turn over output the harness sent on its own.
-    pub fn follow(now: Instant, has_updates: bool, close: Close) -> Self {
+    async fn transport_end(agent: &Client) -> FollowEnd {
+        let _ = agent.closed().await;
+        FollowEnd::TransportLost
+    }
+
+    fn cancel(_phase: &mut Phase, _now: Instant) -> Action<FollowEnd> {
+        Action::End(FollowEnd::Cancelled)
+    }
+
+    fn after_publish(
+        &mut self,
+        phase: &mut Phase,
+        has_open_tools: bool,
+        foreground: Foreground,
+        now: Instant,
+    ) -> Action<FollowEnd> {
+        let steering = matches!(phase, Phase::Steering);
+        let settled = match self {
+            Self::Quiet(quiet) => {
+                quiet.published(has_open_tools, now);
+                steering && !has_open_tools
+            }
+            // The harness takes waiting input as a new prompt while it works.
+            Self::Signalled => steering || !foreground.busy(),
+        };
+        if settled {
+            Action::End(FollowEnd::Settled)
+        } else {
+            Action::Wait
+        }
+    }
+}
+
+struct Turn<M> {
+    mode: M,
+    phase: Phase,
+    batch: Option<Instant>,
+}
+
+impl<M: TurnMode> Turn<M> {
+    fn new(mode: M, now: Instant, has_updates: bool) -> Self {
         Self {
-            follow: Some(close),
-            ..Self::prompt(now, has_updates)
+            mode,
+            phase: Phase::Running,
+            batch: has_updates.then(|| now + BATCH),
         }
     }
 
@@ -2645,13 +2670,6 @@ impl Turn {
         }
     }
 
-    pub const fn quiet_deadline(&self) -> Option<Instant> {
-        match &self.follow {
-            Some(Close::Quiet(quiet)) => Some(quiet.deadline()),
-            Some(Close::Signalled) | None => None,
-        }
-    }
-
     pub const fn accepts_steer(&self) -> bool {
         matches!(self.phase, Phase::Running)
     }
@@ -2660,7 +2678,7 @@ impl Turn {
         matches!(self.phase, Phase::Cancelling { .. })
     }
 
-    pub fn advance(&mut self, signal: Signal, now: Instant) -> Action {
+    pub fn advance(&mut self, signal: Signal, now: Instant) -> Action<M::End> {
         match signal {
             Signal::Update if !matches!(self.phase, Phase::Steering) => {
                 self.batch.get_or_insert(now + BATCH);
@@ -2675,26 +2693,13 @@ impl Turn {
                 self.batch = None;
                 Action::Publish
             }
-            // No prompt is running for the harness to cancel.
-            Signal::Cancel if self.follow.is_some() => Action::End(FollowEnd::Cancelled),
-            Signal::Cancel => {
-                self.cancel(now);
-                Action::Cancel
-            }
+            Signal::Cancel => M::cancel(&mut self.phase, now),
             Signal::CancelRetry if self.cancelling() => {
                 self.retry(now);
                 Action::Cancel
             }
             Signal::CancelRetry => Action::Wait,
             Signal::CancelExpired => Action::Timeout,
-            Signal::QuietExpired => match &self.follow {
-                Some(Close::Quiet(quiet)) => match quiet.expired() {
-                    Expired::Tools => Action::End(FollowEnd::ToolDeadline),
-                    Expired::Quiet => Action::End(FollowEnd::Settled),
-                },
-                Some(Close::Signalled) | None => Action::Wait,
-            },
-            Signal::Closed => Action::End(FollowEnd::TransportLost),
         }
     }
 
@@ -2706,34 +2711,9 @@ impl Turn {
         has_open_tools: bool,
         foreground: Foreground,
         now: Instant,
-    ) -> Action {
-        let steering = matches!(self.phase, Phase::Steering);
-        match &mut self.follow {
-            Some(Close::Quiet(quiet)) => {
-                quiet.published(has_open_tools, now);
-                if steering && !has_open_tools {
-                    return Action::End(FollowEnd::Settled);
-                }
-                Action::Wait
-            }
-            // Waiting input goes in as a new prompt, which the harness takes
-            // while it works.
-            Some(Close::Signalled) if steering || !foreground.busy() => {
-                Action::End(FollowEnd::Settled)
-            }
-            None if steering && !has_open_tools => {
-                self.cancel(now);
-                Action::Cancel
-            }
-            Some(Close::Signalled) | None => Action::Wait,
-        }
-    }
-
-    fn cancel(&mut self, now: Instant) {
-        self.phase = Phase::Cancelling {
-            deadline: now + CANCEL_GRACE,
-            retry: now + CANCEL_RETRY,
-        };
+    ) -> Action<M::End> {
+        self.mode
+            .after_publish(&mut self.phase, has_open_tools, foreground, now)
     }
 
     fn retry(&mut self, now: Instant) {
@@ -2760,19 +2740,20 @@ mod tests {
             observed_at: 1,
             sighting: Sighting::Known,
         });
-        let (_accepted, queued) = oneshot::channel();
         let (ended, _idle) = oneshot::channel();
-        let mut started = StartedPrompt {
-            transcript: Transcript::new("turn".to_owned()),
-            queued,
-            response: Box::pin(async { PromptEnd::Lost(Error::Closed("test".to_owned())) }),
-            pending: state.begin(Begin::Prompt(ended)).updates,
-        };
-
+        let pending = state.begin(Begin::Prompt(ended)).updates;
         let now = Instant::now();
-        let (turn, pending) = started.begin(now);
+        let turn = Turn::new(
+            Prompted(Box::pin(pending_response())),
+            now,
+            !pending.is_empty(),
+        );
         assert_eq!(pending.len(), 1);
         assert_eq!(turn.batch_deadline(), Some(now + BATCH));
+    }
+
+    fn pending_response() -> impl Future<Output = PromptReply> + Send {
+        pending()
     }
 
     /// Pending steering input ends a followed turn only once its tools
@@ -2782,38 +2763,44 @@ mod tests {
     #[test]
     fn pending_input_yields_after_tools_close() {
         let now = Instant::now();
-        let mut quiet = Turn::follow(now, false, Close::Quiet(Quiet::new(now)));
-        assert_eq!(quiet.advance(Signal::Steer, now), Action::Publish);
-        assert_eq!(
+        let mut quiet = Turn::new(Close::Quiet(Quiet::new(now)), now, false);
+        assert!(matches!(quiet.advance(Signal::Steer, now), Action::Publish));
+        assert!(matches!(
             quiet.after_publish(true, Foreground::Unknown, now),
             Action::Wait
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             quiet.after_publish(false, Foreground::Unknown, now),
             Action::End(FollowEnd::Settled)
-        );
+        ));
 
-        let mut signalled = Turn::follow(now, false, Close::Signalled);
-        assert_eq!(
+        let mut signalled = Turn::new(Close::Signalled, now, false);
+        assert!(matches!(
             signalled.after_publish(true, Foreground::Running, now),
             Action::Wait
-        );
-        assert_eq!(signalled.advance(Signal::Steer, now), Action::Publish);
-        assert_eq!(
+        ));
+        assert!(matches!(
+            signalled.advance(Signal::Steer, now),
+            Action::Publish
+        ));
+        assert!(matches!(
             signalled.after_publish(true, Foreground::Running, now),
             Action::End(FollowEnd::Settled)
-        );
+        ));
 
-        let mut prompt = Turn::prompt(now, false);
-        assert_eq!(prompt.advance(Signal::Steer, now), Action::Publish);
-        assert_eq!(
+        let mut prompt = Turn::new(Prompted(Box::pin(pending_response())), now, false);
+        assert!(matches!(
+            prompt.advance(Signal::Steer, now),
+            Action::Publish
+        ));
+        assert!(matches!(
             prompt.after_publish(false, Foreground::Running, now),
             Action::Cancel
-        );
-        assert_eq!(
-            Turn::follow(now, false, Close::Signalled).advance(Signal::Cancel, now),
+        ));
+        assert!(matches!(
+            Turn::new(Close::Signalled, now, false).advance(Signal::Cancel, now),
             Action::End(FollowEnd::Cancelled)
-        );
+        ));
     }
 
     /// A cancellation is re-delivered until the grace expires, because ACP's
@@ -2821,16 +2808,19 @@ mod tests {
     #[test]
     fn cancellation_is_redelivered_before_the_grace_expires() {
         let now = Instant::now();
-        let mut turn = Turn::prompt(now, false);
-        assert_eq!(turn.advance(Signal::Cancel, now), Action::Cancel);
+        let mut turn = Turn::new(Prompted(Box::pin(pending_response())), now, false);
+        assert!(matches!(turn.advance(Signal::Cancel, now), Action::Cancel));
         assert_eq!(turn.cancel_retry_deadline(), Some(now + CANCEL_RETRY));
 
         let retry = now + CANCEL_RETRY;
-        assert_eq!(turn.advance(Signal::CancelRetry, retry), Action::Cancel);
+        assert!(matches!(
+            turn.advance(Signal::CancelRetry, retry),
+            Action::Cancel
+        ));
         assert_eq!(turn.cancel_retry_deadline(), Some(retry + CANCEL_RETRY));
-        assert_eq!(
+        assert!(matches!(
             turn.advance(Signal::CancelExpired, now + CANCEL_GRACE),
             Action::Timeout
-        );
+        ));
     }
 }
