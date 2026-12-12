@@ -489,7 +489,8 @@ END;
 -- DM in order. `attempted` is when the first send began, recorded before
 -- it: a send cut short or lost is sent again with the same nonce while
 -- Discord still deduplicates it, and is `uncertain` after. `failed` is a
--- send Discord refused. `sent` is Discord's ID for it.
+-- send Discord refused. `sent` is Discord's ID for it. A notice for a run
+-- that never started says no entry.
 CREATE TABLE discord_outbox (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     bot TEXT NOT NULL,
@@ -502,6 +503,8 @@ CREATE TABLE discord_outbox (
     attempted INTEGER,
     sent TEXT CHECK (length(sent) BETWEEN 1 AND 32),
     error TEXT,
+    -- The entry it says, which a reaction to it lands on: its run's end.
+    entry BLOB REFERENCES entries(id) ON DELETE SET NULL,
     UNIQUE (bot, answers, part),
     FOREIGN KEY (bot, answers) REFERENCES discord_messages(bot, message),
     CHECK ((state = 'sent') = (sent IS NOT NULL)),
@@ -526,6 +529,54 @@ BEFORE UPDATE OF state ON discord_outbox
 WHEN old.state IN ('sent', 'uncertain', 'failed') AND new.state IS NOT old.state
 BEGIN
     SELECT RAISE(ABORT, 'a settled outbox part stays settled');
+END;
+
+-- The emoji reactions on an entry, a set per author: the owner's, from
+-- Discord, and the bot's, from its `react` tool or the echo of its own.
+-- `told` is the run whose context first told the bot of its owner's.
+CREATE TABLE reactions (
+    entry BLOB NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    author TEXT NOT NULL CHECK (author IN ('owner', 'bot')),
+    emoji TEXT NOT NULL CHECK (length(emoji) BETWEEN 1 AND 64),
+    told BLOB REFERENCES runs(id) ON DELETE SET NULL,
+    PRIMARY KEY (entry, author, emoji),
+    CHECK (author = 'owner' OR told IS NULL)
+) STRICT;
+
+CREATE TRIGGER reactions_are_told_once
+BEFORE UPDATE ON reactions
+WHEN new.entry IS NOT old.entry OR new.author IS NOT old.author OR new.emoji IS NOT old.emoji
+  OR (old.told IS NOT NULL AND new.told IS NOT NULL AND new.told IS NOT old.told)
+BEGIN
+    SELECT RAISE(ABORT, 'a reaction is fixed once told');
+END;
+
+-- A bot's reaction to add on Discord, decided with the reaction itself, on
+-- the message its entry came from. Adding a reaction twice changes
+-- nothing, so it is retried until Discord has it (`applied`) or refuses.
+CREATE TABLE discord_reactions (
+    entry BLOB NOT NULL,
+    author TEXT NOT NULL DEFAULT 'bot' CHECK (author = 'bot'),
+    emoji TEXT NOT NULL,
+    bot TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK (length(channel) BETWEEN 1 AND 32),
+    message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 32),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'applied', 'refused')),
+    error TEXT,
+    PRIMARY KEY (entry, author, emoji),
+    FOREIGN KEY (entry, author, emoji) REFERENCES reactions(entry, author, emoji)
+        ON DELETE CASCADE,
+    CHECK ((state = 'refused') = (error IS NOT NULL))
+) STRICT;
+
+CREATE INDEX discord_reactions_pending ON discord_reactions(bot) WHERE state = 'pending';
+
+CREATE TRIGGER discord_reactions_settle_once
+BEFORE UPDATE ON discord_reactions
+WHEN old.state <> 'pending' OR new.entry IS NOT old.entry OR new.emoji IS NOT old.emoji
+  OR new.bot IS NOT old.bot OR new.channel IS NOT old.channel OR new.message IS NOT old.message
+BEGIN
+    SELECT RAISE(ABORT, 'a Discord reaction settles once');
 END;
 
 -- A bot's dream: a thread working in a worktree of the bot's repository,

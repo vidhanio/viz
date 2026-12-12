@@ -319,6 +319,12 @@ impl Workspace {
             ReportKind::Event(Event::Message(message)) => {
                 self.receive_direct_message(&report.bot, message).await;
             }
+            ReportKind::Event(Event::Reaction(reaction)) => {
+                let message = reaction.message.clone();
+                if let Err(error) = self.receive_reaction(&report.bot, reaction).await {
+                    tracing::warn!(%error, bot = %report.bot, %message, "receiving a reaction");
+                }
+            }
         }
     }
 }

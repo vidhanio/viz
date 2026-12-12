@@ -17,7 +17,10 @@ use uuid::Uuid;
 use viz_platform::{ChannelId, Command, MessageId, SendError};
 use viz_protocol::{BotHandle, RunId, UnsentPart, UnsentState};
 
-use super::super::{Change, StoredId as _, Work, Workspace};
+use super::{
+    super::{Change, StoredId as _, Work, Workspace},
+    reactions::Applied,
+};
 use crate::error::Error;
 
 /// How long after a part's first send Discord still deduplicates its nonce;
@@ -65,8 +68,9 @@ pub(in crate::workspace) async fn queue_answer(
     let answer = answer.text();
     let run_key = run.stored();
     let destination = sqlx::query!(
-        "SELECT d.bot, d.message, m.channel FROM discord_destinations d
+        "SELECT d.bot, d.message, m.channel, r.end_entry FROM discord_destinations d
          JOIN discord_messages m ON m.bot = d.bot AND m.message = d.message
+         JOIN runs r ON r.id = d.run
          WHERE d.run = ?1",
         run_key
     )
@@ -80,15 +84,16 @@ pub(in crate::workspace) async fn queue_answer(
         let id_key = id.as_bytes().as_slice();
         let part = i64::try_from(part).map_err(Error::corrupt)?;
         sqlx::query!(
-            "INSERT INTO discord_outbox (id, bot, answers, part, channel, text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, entry)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (bot, answers, part) DO NOTHING",
             id_key,
             destination.bot,
             destination.message,
             part,
             destination.channel,
-            text
+            text,
+            destination.end_entry
         )
         .execute(&mut *db)
         .await?;
@@ -145,6 +150,17 @@ enum Delivered {
 /// The connection a bot's deliveries go through, while it has one.
 pub(super) type Current = watch::Receiver<Option<mpsc::UnboundedSender<Command>>>;
 
+/// The bot's connection, once it has one.
+pub(super) async fn connected(
+    current: &mut Current,
+) -> Result<Option<mpsc::UnboundedSender<Command>>, Error> {
+    Ok(current
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_closed| Error::unavailable("the connection stopped"))?
+        .clone())
+}
+
 impl Workspace {
     /// Sends `bot`'s outbox in order, through its current connection, until
     /// `stop`. `changes` is subscribed before the first look.
@@ -183,13 +199,18 @@ impl Workspace {
         }
     }
 
-    /// Settles `bot`'s next unsent part, waiting for a connection to send
-    /// it through.
+    /// Settles `bot`'s next pending reaction, else its next unsent part,
+    /// waiting for a connection to send it through.
     async fn deliver_next(
         &self,
         bot: &BotHandle,
         current: &mut Current,
     ) -> Result<Delivered, Error> {
+        match self.apply_next_reaction(bot, current).await? {
+            Applied::One => return Ok(Delivered::One),
+            Applied::Unanswered => return Ok(Delivered::Unanswered),
+            Applied::Nothing => {}
+        }
         let Some(part) = self.next_part(bot).await? else {
             return Ok(Delivered::Nothing);
         };
@@ -206,12 +227,7 @@ impl Workspace {
             Some(attempted) => attempted,
             None => now,
         };
-        let connection = current
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_closed| Error::unavailable("the connection stopped"))?
-            .clone();
-        let Some(connection) = connection else {
+        let Some(connection) = connected(current).await? else {
             return Ok(Delivered::Unanswered);
         };
         self.attempt_part(part.id, attempted).await?;

@@ -14,7 +14,7 @@ use viz_protocol::{
     HarnessOptionsResult, LaunchThread, Launched, ListBots, ListBranches, ListChildren, ListDreams,
     ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListReminders, ListRequests,
     ListThreads, ListWorktrees, MoveThread, Moved, OpenBotHome, ProjectList, ProjectResult,
-    PutBlob, ReadBlob, ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry,
+    PutBlob, React, ReadBlob, ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry,
     ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody, ReadThreadState,
     Reminder, ReminderList, RemoveProject, RemoveWorktree, RenameProject, RequestBody, RequestPage,
     RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads,
@@ -592,6 +592,16 @@ impl Handle<SetReminder> for Server {
     async fn handle(&self, ctx: &CallCtx, input: SetReminder) -> Result<Reminder, Error> {
         let bot = ctx.require_bot()?.clone();
         self.workspace.set_reminder(bot, input.at, input.text).await
+    }
+}
+
+impl Handle<React> for Server {
+    async fn handle(&self, ctx: &CallCtx, input: React) -> Result<Empty, Error> {
+        let bot = ctx.require_bot()?.clone();
+        self.workspace
+            .react(bot, input.message, input.emoji)
+            .await?;
+        Ok(Empty {})
     }
 }
 

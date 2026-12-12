@@ -1,8 +1,9 @@
 //! Bots' chat platforms.
 //!
 //! Each bot account connects as one task, which hands its owner's direct
-//! messages to the server and ignores everything else: servers, other
-//! people, and its own messages. The server owns what happens to them.
+//! messages, and reactions in that conversation, to the server and ignores
+//! everything else: servers, other people, and its own messages. The
+//! server owns what happens to them.
 
 pub mod discord;
 
@@ -51,6 +52,31 @@ pub struct DirectMessage {
     pub text: String,
 }
 
+/// A reaction added to or removed from a message in a direct-message
+/// conversation, by the owner or the bot itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub message: MessageId,
+    pub emoji: String,
+    pub by: Reactor,
+    pub change: ReactionChange,
+}
+
+/// Who reacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reactor {
+    Owner,
+    /// The bot itself: the echo of its own reaction.
+    Bot,
+}
+
+/// Whether a reaction was added or removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReactionChange {
+    Added,
+    Removed,
+}
+
 /// What a connection reports to the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -58,6 +84,8 @@ pub enum Event {
     Connected,
     /// The owner wrote to the bot.
     Message(DirectMessage),
+    /// The owner, or the bot, reacted to a message in their conversation.
+    Reaction(Reaction),
 }
 
 /// What the server asks a connection to do.
@@ -73,6 +101,14 @@ pub enum Command {
     },
     /// Shows the bot typing in `channel` for the next few seconds.
     Typing { channel: ChannelId },
+    /// Adds the bot's `emoji` reaction to `message` in `channel`. Adding
+    /// one already there changes nothing, so it may be repeated.
+    React {
+        channel: ChannelId,
+        message: MessageId,
+        emoji: String,
+        done: oneshot::Sender<Result<(), SendError>>,
+    },
 }
 
 /// Why a message may not have been sent.

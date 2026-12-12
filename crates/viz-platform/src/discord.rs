@@ -1,19 +1,26 @@
 //! Discord, through serenity: one gateway connection per bot application.
 
-use std::{str::FromStr, sync::Arc};
+use std::{
+    str::FromStr,
+    sync::{Arc, OnceLock},
+};
 
 use secrecy::{ExposeSecret as _, SecretString};
 use serenity::{
     all::{
         ChannelId as DiscordChannel, Context, CreateMessage, EventHandler, GatewayIntents, Http,
-        HttpError, Message, Nonce, Ready, UserId,
+        HttpError, Message, MessageId as DiscordMessage, Nonce, Reaction as DiscordReaction,
+        ReactionType, Ready, UserId,
     },
     async_trait,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{ChannelId, Command, DirectMessage, Event, MessageId, SendError};
+use crate::{
+    ChannelId, Command, DirectMessage, Event, MessageId, Reaction, ReactionChange, Reactor,
+    SendError,
+};
 
 /// The Discord user whose direct messages a bot accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +88,15 @@ pub async fn connect(
     commands: mpsc::UnboundedReceiver<Command>,
     closing: CancellationToken,
 ) -> Result<(), Error> {
-    let intents = GatewayIntents::DIRECT_MESSAGES | GatewayIntents::MESSAGE_CONTENT;
+    let intents = GatewayIntents::DIRECT_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGE_REACTIONS
+        | GatewayIntents::MESSAGE_CONTENT;
     let mut client = serenity::Client::builder(token.expose_secret(), intents)
-        .event_handler(Handler { owner, events })
+        .event_handler(Handler {
+            owner,
+            me: OnceLock::new(),
+            events,
+        })
         .await?;
     let shards = Arc::clone(&client.shard_manager);
     let http = Arc::clone(&client.http);
@@ -117,6 +130,17 @@ async fn serve(http: &Http, mut commands: mpsc::UnboundedReceiver<Command>) {
                     tracing::debug!(%error, "showing typing");
                 }
             }
+            Command::React {
+                channel,
+                message,
+                emoji,
+                done,
+            } => {
+                let result = react(http, &channel, &message, &emoji).await;
+                if done.send(result).is_err() {
+                    tracing::debug!("a reaction's outcome arrived after its asker left");
+                }
+            }
         }
     }
 }
@@ -137,6 +161,41 @@ async fn typing(http: &Http, channel: &ChannelId) -> Result<(), SendError> {
         .map_err(|error| SendError::Unanswered(error.to_string()))
 }
 
+async fn react(
+    http: &Http,
+    channel: &ChannelId,
+    message: &MessageId,
+    emoji: &str,
+) -> Result<(), SendError> {
+    let channel = discord_channel(channel)?;
+    let message = message
+        .as_str()
+        .parse()
+        .map(DiscordMessage::new)
+        .map_err(|_bad| SendError::Refused(format!("message {message} is not a Discord ID")))?;
+    let emoji = ReactionType::try_from(emoji)
+        .map_err(|_bad| SendError::Refused(format!("{emoji:?} is not an emoji")))?;
+    channel
+        .create_reaction(http, message, emoji)
+        .await
+        .map_err(|error| failure(&error))
+}
+
+/// Whether a failed request was refused, so retrying it cannot help, or
+/// went unanswered.
+fn failure(error: &serenity::Error) -> SendError {
+    let refused = matches!(
+        error,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.is_client_error()
+    );
+    if refused {
+        SendError::Refused(error.to_string())
+    } else {
+        SendError::Unanswered(error.to_string())
+    }
+}
+
 async fn send(
     http: &Http,
     channel: &ChannelId,
@@ -152,23 +211,15 @@ async fn send(
         .send_message(http, message)
         .await
         .map(|sent| MessageId::new(sent.id.to_string()))
-        .map_err(|error| {
-            let refused = matches!(
-                &error,
-                serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
-                    if response.status_code.is_client_error()
-            );
-            if refused {
-                SendError::Refused(error.to_string())
-            } else {
-                SendError::Unanswered(error.to_string())
-            }
-        })
+        .map_err(|error| failure(&error))
 }
 
-/// Passes the owner's direct messages on, and nothing else.
+/// Passes the owner's direct messages, and reactions in direct messages by
+/// the owner or the bot, on, and nothing else.
 struct Handler {
     owner: Owner,
+    /// The bot's own user, once the connection is ready.
+    me: OnceLock<UserId>,
     events: mpsc::UnboundedSender<Event>,
 }
 
@@ -178,12 +229,41 @@ impl Handler {
             tracing::debug!("a Discord event arrived after its server stopped listening");
         }
     }
+
+    fn react(&self, reaction: &DiscordReaction, change: ReactionChange) {
+        if reaction.guild_id.is_some() {
+            return;
+        }
+        let by = match reaction.user_id {
+            Some(user) if user == self.owner.0 => Reactor::Owner,
+            Some(user) if self.me.get() == Some(&user) => Reactor::Bot,
+            Some(_) | None => return,
+        };
+        self.send(Event::Reaction(Reaction {
+            message: MessageId::new(reaction.message_id.to_string()),
+            emoji: reaction.emoji.to_string(),
+            by,
+            change,
+        }));
+    }
 }
 
 #[async_trait]
 impl EventHandler for Handler {
-    async fn ready(&self, _: Context, _: Ready) {
+    async fn ready(&self, _: Context, data_about_bot: Ready) {
+        let me = data_about_bot.user.id;
+        if self.me.set(me).is_err() && self.me.get() != Some(&me) {
+            tracing::warn!("the bot's Discord user changed while connected");
+        }
         self.send(Event::Connected);
+    }
+
+    async fn reaction_add(&self, _: Context, add_reaction: DiscordReaction) {
+        self.react(&add_reaction, ReactionChange::Added);
+    }
+
+    async fn reaction_remove(&self, _: Context, removed_reaction: DiscordReaction) {
+        self.react(&removed_reaction, ReactionChange::Removed);
     }
 
     async fn message(&self, _: Context, new_message: Message) {

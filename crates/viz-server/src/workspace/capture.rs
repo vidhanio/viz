@@ -204,6 +204,8 @@ const TABLES: &[(&str, Disposition)] = &[
     ("discord_messages", Unobserved),
     ("discord_destinations", Unobserved),
     ("discord_outbox", Projected(&[("bot", Names::Outbox)])),
+    ("reactions", Projected(&[("entry", Names::Entry)])),
+    ("discord_reactions", Projected(&[("bot", Names::Outbox)])),
     ("dreams", Projected(&[("id", Names::Dream)])),
     (
         "run_requests",

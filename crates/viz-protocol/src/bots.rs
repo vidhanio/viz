@@ -240,6 +240,81 @@ pub struct SetReminder {
     pub text: String,
 }
 
+/// React to a message with an emoji, as in a chat. On Discord the reaction
+/// shows on the message itself. Reacting again with the same emoji changes
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct React {
+    /// The message, by the reference it was introduced with, such as
+    /// `[m42]`; the latest message you were sent when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub message: Option<MessageRef>,
+    /// One emoji, such as `👍`.
+    pub emoji: String,
+}
+
+/// A short name for a message in a bot's home, written `[m42]`, by which
+/// the bot's tools refer to it. `m42` is read too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct MessageRef(u64);
+
+impl MessageRef {
+    #[must_use]
+    pub const fn new(seq: u64) -> Self {
+        Self(seq)
+    }
+
+    /// The sequence number of the message's entry.
+    #[must_use]
+    pub const fn seq(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for MessageRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[m{}]", self.0)
+    }
+}
+
+/// A message reference that does not read as `[m42]` or `m42`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a message reference such as [m42]")]
+pub struct InvalidMessageRef(String);
+
+impl std::str::FromStr for MessageRef {
+    type Err = InvalidMessageRef;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bare = text
+            .trim()
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or_else(|| text.trim());
+        bare.strip_prefix('m')
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse().ok())
+            .map(Self)
+            .ok_or_else(|| InvalidMessageRef(text.to_owned()))
+    }
+}
+
+impl TryFrom<String> for MessageRef {
+    type Error = InvalidMessageRef;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<MessageRef> for String {
+    fn from(reference: MessageRef) -> Self {
+        reference.to_string()
+    }
+}
+
 /// Cancel a reminder that has not come due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]

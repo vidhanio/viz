@@ -4,17 +4,22 @@
 //! A segment's first run sends all of it. Each later run compares the bot's
 //! revision, and the shared profile's digest, with what the last run the
 //! harness took was sent, and sends again only the parts that changed,
-//! saying so for a part that was removed. The text a run sends is kept with
-//! it, so a retry sends the same bytes.
+//! saying so for a part that was removed. Then come the owner's reactions
+//! it has not been told of, and the reference of the message the run
+//! brings. The text a run sends is kept with it, so a retry sends the same
+//! bytes.
 
 use sqlx::SqliteConnection;
 use tokio_util::sync::CancellationToken;
 use viz_git::Repository;
-use viz_protocol::{BlobDigest, BotHandle, EntryId, RunId};
+use viz_protocol::{BlobDigest, BotHandle, EntryId, MessageRef, RunId};
 
-use super::super::{
-    StoredId as _, Workspace,
-    runs::{self, Origin},
+use super::{
+    super::{
+        StoredId as _, Workspace,
+        runs::{self, Origin},
+    },
+    reactions,
 };
 use crate::error::Error;
 
@@ -240,32 +245,28 @@ impl Workspace {
                 now.changes_since(&then, (profile.digest != seen.profile).then_some(&profile))
             }
         };
-        let message = self
-            .db
-            .read(async move |db| introduce_message(db, run, prompt).await)
-            .await?;
-        let context = [files, message]
-            .into_iter()
-            .flatten()
-            .reduce(|files, message| format!("{files}\n\n{message}"));
-        let run_key = run.stored();
-        let kept = context.clone();
         self.db
             .write(async move |tx| {
+                let reactions = reactions::tell(tx, run).await?;
+                let message = introduce_message(tx, run, prompt).await?;
+                let context = [files, reactions, message]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|before, part| format!("{before}\n\n{part}"));
+                let run_key = run.stored();
                 sqlx::query!(
                     "INSERT INTO run_bot_context (run, revision, profile, context)
                      VALUES (?1, ?2, ?3, ?4)",
                     run_key,
                     revision,
                     profile.digest,
-                    kept
+                    context
                 )
                 .execute(&mut **tx)
                 .await?;
-                Ok(())
+                Ok(context)
             })
-            .await?;
-        Ok(context)
+            .await
     }
 }
 
@@ -290,19 +291,8 @@ async fn introduce_message(
         .await?;
     Ok(Some(format!(
         "The message below is {}, {source}.",
-        MessageRef(seq)
+        MessageRef::new(u64::try_from(seq).map_err(Error::corrupt)?)
     )))
-}
-
-/// A short name for a message in a bot's home, such as `[m42]`, by which
-/// the bot's tools refer to it: the sequence number of its entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::workspace) struct MessageRef(pub(in crate::workspace) i64);
-
-impl std::fmt::Display for MessageRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[m{}]", self.0)
-    }
 }
 
 /// A skill's one-line summary: its front matter's `description`, else its

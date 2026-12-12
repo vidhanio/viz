@@ -5,7 +5,10 @@ use std::{fs, sync::Arc, time::Duration};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use viz_platform::{ChannelId, Command, DirectMessage, Event, MessageId, SendError};
+use viz_platform::{
+    ChannelId, Command, DirectMessage, Event, MessageId, Reaction, ReactionChange, Reactor,
+    SendError,
+};
 use viz_protocol::{BotHandle, DiscordConnection, EntryAnchor, EntryData, PromptCause, ThreadId};
 
 use super::{RUN_TIMEOUT, Sim, StoredId as _};
@@ -32,6 +35,14 @@ struct Send {
     text: String,
     nonce: String,
     sent: oneshot::Sender<Result<MessageId, SendError>>,
+}
+
+/// A reaction the server asked the fake Discord to add, its outcome owed.
+struct React {
+    channel: ChannelId,
+    message: MessageId,
+    emoji: String,
+    done: oneshot::Sender<Result<(), SendError>>,
 }
 
 impl Connector for FakeDiscord {
@@ -89,6 +100,30 @@ impl FakeConnection {
                     };
                 }
                 Command::Typing { channel } => self.typed.push(channel),
+                Command::React { emoji, .. } => panic!("reacted {emoji} before sending"),
+            }
+        }
+    }
+
+    /// The next reaction the server adds, noting typing on the way.
+    async fn next_reaction(&mut self) -> React {
+        loop {
+            match self.next_command().await {
+                Command::React {
+                    channel,
+                    message,
+                    emoji,
+                    done,
+                } => {
+                    return React {
+                        channel,
+                        message,
+                        emoji,
+                        done,
+                    };
+                }
+                Command::Typing { channel } => self.typed.push(channel),
+                Command::Send { text, .. } => panic!("sent {text:?} before reacting"),
             }
         }
     }
@@ -98,7 +133,17 @@ impl FakeConnection {
         match self.next_command().await {
             Command::Typing { channel } => channel,
             Command::Send { text, .. } => panic!("sent {text:?} before typing"),
+            Command::React { emoji, .. } => panic!("reacted {emoji} before typing"),
         }
+    }
+
+    fn reaction(&self, message: &str, emoji: &str, by: Reactor, change: ReactionChange) {
+        self.send(Event::Reaction(Reaction {
+            message: MessageId::new(message.to_owned()),
+            emoji: emoji.to_owned(),
+            by,
+            change,
+        }));
     }
 
     fn message(&self, id: &str, text: &str) {
@@ -490,5 +535,114 @@ async fn stopping_a_bots_home_tells_each_waiting_dm_once() {
         answered,
         ["1", "2", "3"],
         "a DM was told twice, or not at all"
+    );
+}
+
+/// The context a bot's home was sent with the run answering `message`.
+async fn context_for(sim: &Sim, message: &str) -> String {
+    let message = message.to_owned();
+    sim.ws
+        .db
+        .read(async move |db| {
+            Ok(sqlx::query_scalar!(
+                "SELECT c.context AS \"context!\" FROM run_bot_context c
+                 JOIN discord_destinations d ON d.run = c.run
+                 WHERE d.message = ?1",
+                message
+            )
+            .fetch_one(&mut *db)
+            .await?)
+        })
+        .await
+        .expect("read the run's context")
+}
+
+/// A bot reacts to its owner's message mid-run, once however often it
+/// asks, and on Discord. Its owner's reactions, to that message and to the
+/// bot's answer, are told to the bot once, in its next run, except one the
+/// owner took back; the echo of the bot's own reaction changes nothing.
+#[tokio::test]
+async fn reactions_reach_discord_and_the_bots_next_run_once() {
+    let (sim, mut opened, keeper, home) = connected().await;
+    let mut discord = opened.recv().await.expect("a connection");
+    discord.send(Event::Connected);
+    let release = sim.dir.path().join("release");
+    discord.message("1", &format!("hold {}", release.display()));
+    assert_eq!(discord.next_typing().await.as_str(), "dm");
+
+    for _ in 0..2 {
+        sim.ws
+            .react(keeper.clone(), None, "👀".to_owned())
+            .await
+            .expect("react to the message being answered");
+    }
+    let reaction = discord.next_reaction().await;
+    assert_eq!(
+        (
+            reaction.channel.as_str(),
+            reaction.message.as_str(),
+            reaction.emoji.as_str()
+        ),
+        ("dm", "1", "👀")
+    );
+    reaction.done.send(Ok(())).expect("reacted");
+    fs::write(&release, "").expect("release the turn");
+    let answer = discord.next_send().await;
+    answer
+        .sent
+        .send(Ok(MessageId::new("900".to_owned())))
+        .expect("sent");
+    sim.settle(home).await;
+
+    discord.reaction("1", "👀", Reactor::Bot, ReactionChange::Added);
+    discord.reaction("900", "❤️", Reactor::Owner, ReactionChange::Added);
+    discord.reaction("1", "🙏", Reactor::Owner, ReactionChange::Added);
+    discord.reaction("1", "😐", Reactor::Owner, ReactionChange::Added);
+    discord.reaction("1", "😐", Reactor::Owner, ReactionChange::Removed);
+    discord.message("2", "hello");
+    discord
+        .next_send()
+        .await
+        .sent
+        .send(Ok(MessageId::new("901".to_owned())))
+        .expect("sent");
+    discord.message("3", "again");
+    discord
+        .next_send()
+        .await
+        .sent
+        .send(Ok(MessageId::new("902".to_owned())))
+        .expect("sent");
+    sim.settle(home).await;
+
+    let told = context_for(&sim, "2").await;
+    assert!(
+        told.contains("- Your owner reacted ❤️ to your answer [m")
+            && told.contains("- Your owner reacted 🙏 to [m")
+            && !told.contains('😐')
+            && !told.contains('👀'),
+        "the next run was not told its owner's reactions: {told:?}"
+    );
+    let again = context_for(&sim, "3").await;
+    assert!(
+        !again.contains("reacted"),
+        "a reaction was told twice: {again:?}"
+    );
+    let applied = sim
+        .ws
+        .db
+        .read(async |db| {
+            Ok(
+                sqlx::query_scalar!("SELECT emoji || ':' || state FROM discord_reactions")
+                    .fetch_all(&mut *db)
+                    .await?,
+            )
+        })
+        .await
+        .expect("read Discord reactions");
+    assert_eq!(
+        applied,
+        ["👀:applied"],
+        "the bot's reaction was not added once"
     );
 }
