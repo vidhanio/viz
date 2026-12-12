@@ -1203,3 +1203,98 @@ async fn recovery_stops_after_three_silent_interruptions() {
     sim.settle(thread).await;
     assert!(matches!(sim.executed().as_slice(), [prompt] if prompt.ends_with("try again")));
 }
+
+#[tokio::test]
+async fn interrupted_placement_retries_with_one_checkout() {
+    let sim = Sim::echo().await;
+    let repo = sim.dir.path().join("placement-project");
+    fs::create_dir(&repo).expect("project");
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Sim",
+            "-c",
+            "user.email=sim@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .expect("git")
+                .success()
+        );
+    }
+    let project = repo.to_str().expect("project path");
+    let thread = ThreadId::new();
+    let target = viz_protocol::WorktreeTarget::New {
+        base: None,
+        branch: None,
+    };
+    let first = sim
+        .ws
+        .place(
+            super::git::PlacementOwner {
+                thread,
+                title: "retry",
+            },
+            project,
+            &repo,
+            &target,
+        )
+        .await
+        .expect("create checkout");
+    let checkout = first.checkout.clone();
+    drop(first);
+    let (sim, _) = sim.restart().await;
+    assert_eq!(
+        super::git::list(&repo).await.expect("after restart").len(),
+        1
+    );
+    let registered = project.to_owned();
+    sim.ws
+        .db
+        .write(async move |tx| {
+            super::projects::StoredProject::insert(tx, &registered, "demo").await?;
+            Ok(())
+        })
+        .await
+        .expect("register");
+    let request = LaunchThread {
+        identity: LaunchIdentity::Preallocated {
+            child: thread,
+            parent: ThreadId::new(),
+            request_id: IdempotencyKey::generate(),
+        },
+        title: Some("retry".to_owned()),
+        placement: viz_protocol::Placement {
+            project: Some(project.to_owned()),
+            worktree: Some(target),
+            ..Default::default()
+        },
+        ..LaunchThread::default()
+    };
+    let peer = CallCtx::peer(Principal::Peer(Arc::from("origin")));
+    let launched = sim
+        .ws
+        .launch(peer.clone(), request.clone())
+        .await
+        .expect("retry");
+    assert_eq!(launched.thread, thread);
+    let (sim, _) = sim.restart().await;
+    let replay = sim.ws.launch(peer, request).await.expect("replay");
+    assert_eq!(replay.thread, thread);
+    let entries = super::git::list(&repo).await.expect("after replay");
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| Some(&entry.path) == checkout.worktree.as_ref())
+    );
+}

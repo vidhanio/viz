@@ -25,7 +25,7 @@ use viz_protocol::{
 
 use super::{
     Workspace, projects,
-    reservations::{Reservation, ReservationError, Reservations},
+    reservations::Reservation,
     runs, segments,
     supervisor::{ThreadMsg, supervisor_closed},
     threads::{self, Checkout, Placed, Site, StoredThread},
@@ -408,58 +408,107 @@ enum Hold {
     /// A worktree this placement created on a path it reserved first. Only
     /// its holder can discard it.
     Created {
-        /// The checkout whose repository the worktree and branch belong to.
-        source: PathBuf,
-        branch: String,
-        reservation: Reservation,
+        thread: ThreadId,
+        _reservation: Reservation,
     },
 }
 
+pub(super) struct PlacementOwner<'a> {
+    pub(super) thread: ThreadId,
+    pub(super) title: &'a str,
+}
+
 impl Placement {
-    /// Undoes a placement whose binding did not commit. A worktree it created
-    /// is force-removed with its branch while still reserved, so no other
-    /// launch can have adopted it; an existing checkout is only released.
-    pub(super) async fn discard(self, root: &Path) {
-        let Hold::Created {
-            source,
-            branch,
-            reservation,
+    pub(super) async fn discard(self, workspace: &Workspace) {
+        if let Hold::Created {
+            thread,
+            _reservation,
         } = self.hold
-        else {
-            return;
-        };
-        let Some(path) = &self.checkout.worktree else {
-            return;
-        };
+        {
+            workspace.rollback_placement(thread).await;
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) async fn recover_placements(&self) -> Result<(), Error> {
+        let pending = self
+            .db
+            .read(async |db| {
+                Ok(sqlx::query_scalar!("SELECT thread FROM placements")
+                    .fetch_all(db)
+                    .await?)
+            })
+            .await?;
+        for key in pending {
+            self.rollback_placement(ThreadId::from_stored(&key)?).await;
+        }
+        Ok(())
+    }
+
+    async fn rollback_placement(&self, thread: ThreadId) {
+        if let Err(error) = self.undo_placement(thread).await {
+            tracing::warn!(%thread, %error, "placement cleanup pending");
+        }
+    }
+
+    async fn finish_placement(&self, thread: ThreadId) -> Result<(), Error> {
+        self.db
+            .write(async move |tx| {
+                let key = thread.stored();
+                sqlx::query!("DELETE FROM placements WHERE thread = ?", key)
+                    .execute(&mut **tx)
+                    .await?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn undo_placement(&self, thread: ThreadId) -> Result<(), Error> {
+        let intent = self
+            .db
+            .read(async move |db| {
+                let key = thread.stored();
+                Ok(sqlx::query!(
+                    "SELECT source, path, branch FROM placements WHERE thread = ?",
+                    key
+                )
+                .fetch_one(db)
+                .await?)
+            })
+            .await?;
+        let path = Path::new(&intent.path);
+        if !path.starts_with(&self.worktrees) {
+            return Err(Error::invalid("placement outside the managed root"));
+        }
         let cancel = CancellationToken::new();
-        let repo = discover(&source, &cancel).await;
-        // The branch can be discarded independently: a worktree removal can
-        // fail while the branch's own checkout is already gone, and a branch
-        // deletion can fail while the worktree directory still needs to go.
-        if let Err(error) = remove(root, path, true).await {
-            tracing::warn!(
-                %path,
-                error = &error as &dyn std::error::Error,
-                "removing a worktree while rolling back"
-            );
-        }
-        match repo {
-            Ok(repo) => {
-                if let Err(error) = repo.discard_branch(&branch, &cancel).await {
-                    tracing::warn!(
-                        %branch,
-                        error = &error as &dyn std::error::Error,
-                        "discarding a branch while rolling back"
-                    );
-                }
+        let repo = discover(Path::new(&intent.source), &cancel).await?;
+        let entries = repo.worktrees(&cancel).await?;
+        let registered = entries.iter().find(|entry| entry.path == path);
+        if let Some(entry) = registered {
+            // Git may have registered the checkout before we wrote its marker.
+            if entry.main || entry.branch.as_ref() != Some(&intent.branch) {
+                return Err(Error::invalid("unfinished checkout changed identity"));
             }
-            Err(error) => tracing::warn!(
-                %path,
-                error = &error as &dyn std::error::Error,
-                "discovering a checked-out repository while rolling back"
-            ),
+            repo.remove_worktree_with(path, WorktreeRemoval::Clean, &cancel)
+                .await?;
         }
-        drop(reservation);
+        // A crash can separate the branch claim, directory reservation,
+        // checkout registration and either half of their rollback.
+        if repo
+            .branches(&cancel)
+            .await?
+            .entries
+            .iter()
+            .any(|branch| !branch.remote && branch.name == intent.branch)
+            && repo.owns_claim(path, &intent.branch, &cancel).await?
+        {
+            if registered.is_none() && exists(path).await? {
+                tokio::fs::remove_dir(path).await?;
+            }
+            repo.discard_branch(&intent.branch, &cancel).await?;
+        }
+        self.finish_placement(thread).await
     }
 }
 
@@ -530,32 +579,6 @@ async fn worktree_cwd(root: &Path, prefix: &Path) -> Result<PathBuf, Error> {
         return Err(Error::invalid("directory is outside the target worktree"));
     }
     Ok(cwd)
-}
-
-/// Picks the first numbered directory for `branch` that neither exists nor
-/// is reserved by another creator, and reserves it.
-async fn vacant(
-    reservations: &Reservations,
-    parent: &Path,
-    branch: &str,
-) -> Result<(PathBuf, Reservation), Error> {
-    let stem = threads::worktree_stem(branch);
-    for suffix in 1.. {
-        let path = parent.join(threads::numbered(&stem, suffix));
-        if exists(&path).await? {
-            continue;
-        }
-        let reservation = match reservations.try_acquire(path.clone()).await {
-            Ok(reservation) => reservation,
-            Err(ReservationError::Busy(_)) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        // An earlier holder may have created it before releasing.
-        if !exists(&path).await? {
-            return Ok((path, reservation));
-        }
-    }
-    Err(Error::invalid("no available worktree path"))
 }
 
 async fn exists(path: &Path) -> Result<bool, Error> {
@@ -660,10 +683,10 @@ impl Workspace {
     /// names its branch.
     pub(super) async fn place(
         &self,
+        owner: PlacementOwner<'_>,
         project: &str,
         source: &Path,
         target: &WorktreeTarget,
-        title: &str,
     ) -> Result<Placement, Error> {
         match target {
             WorktreeTarget::Local => {
@@ -684,7 +707,7 @@ impl Workspace {
                 Ok(placement)
             }
             WorktreeTarget::New { base, branch } => {
-                self.create_worktree(source, base.as_deref(), branch.as_deref(), title)
+                self.create_worktree(owner, source, base.as_deref(), branch.as_deref())
                     .await
             }
         }
@@ -698,11 +721,12 @@ impl Workspace {
     )]
     async fn create_worktree(
         &self,
+        owner: PlacementOwner<'_>,
         source: &Path,
         base: Option<&str>,
         branch: Option<&str>,
-        title: &str,
     ) -> Result<Placement, Error> {
+        let PlacementOwner { thread, title } = owner;
         let root = &self.worktrees;
         let cancel = CancellationToken::new();
         let source = projects::directory(source).await?;
@@ -735,10 +759,42 @@ impl Workspace {
                 .filter(|branch| !branch.remote)
                 .map(|branch| branch.name.as_str()),
         );
-        let (path, reservation) = vacant(&self.reservations, &parent, &branch).await?;
+        let digest = blake3::hash(branch.as_bytes()).to_hex();
+        let path = parent.join(format!(
+            "{}-{thread}-{}",
+            threads::worktree_stem(&branch),
+            &digest[..12]
+        ));
+        let reservation = self.reservations.try_acquire(path.clone()).await?;
+        if exists(&path).await? {
+            return Err(Error::invalid("worktree path already exists"));
+        }
         let path_text = projects::path_text(&path)?.to_owned();
-        repo.add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
+        let source_text = projects::path_text(&source)?.to_owned();
+        let destination = path_text.clone();
+        let name = branch.clone();
+        self.db
+            .write(async move |tx| {
+                let key = thread.stored();
+                sqlx::query!(
+                    "INSERT INTO placements(thread, source, path, branch) VALUES (?, ?, ?, ?)",
+                    key,
+                    source_text,
+                    destination,
+                    name
+                )
+                .execute(&mut **tx)
+                .await?;
+                Ok(())
+            })
             .await?;
+        if let Err(error) = repo
+            .add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
+            .await
+        {
+            self.finish_placement(thread).await?;
+            return Err(error.into());
+        }
         let prepared = async {
             let cwd = worktree_cwd(&path, prefix).await?;
             let cwd = projects::path_text(&cwd)?.to_owned();
@@ -749,23 +805,7 @@ impl Workspace {
         let cwd = match prepared {
             Ok(cwd) => cwd,
             Err(error) => {
-                if let Err(rollback) = repo
-                    .remove_worktree_with(&path, WorktreeRemoval::Discard, &cancel)
-                    .await
-                {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = &rollback as &dyn std::error::Error,
-                        "discarding a failed worktree"
-                    );
-                }
-                if let Err(rollback) = repo.discard_branch(&branch, &cancel).await {
-                    tracing::warn!(
-                        %branch,
-                        error = &rollback as &dyn std::error::Error,
-                        "discarding a failed worktree's branch"
-                    );
-                }
+                self.rollback_placement(thread).await;
                 return Err(error);
             }
         };
@@ -775,9 +815,8 @@ impl Workspace {
                 worktree: Some(path_text),
             },
             hold: Hold::Created {
-                source,
-                branch,
-                reservation,
+                thread,
+                _reservation: reservation,
             },
         })
     }
@@ -950,7 +989,15 @@ impl Workspace {
         self.jobs
             .spawn(async move {
                 let placement = workspace
-                    .place(&project, Path::new(&source), &args.worktree, &title)
+                    .place(
+                        PlacementOwner {
+                            thread,
+                            title: &title,
+                        },
+                        &project,
+                        Path::new(&source),
+                        &args.worktree,
+                    )
                     .await?;
                 if placement.checkout == binding.checkout {
                     return workspace.moved(thread).await;
@@ -959,7 +1006,7 @@ impl Workspace {
                     .rebind(thread, binding, placement.checkout.clone())
                     .await;
                 if let Err(error) = rebound {
-                    placement.discard(&workspace.worktrees).await;
+                    placement.discard(&workspace).await;
                     return Err(error);
                 }
                 drop(placement);

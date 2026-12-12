@@ -276,6 +276,10 @@ impl Workspace {
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
+        workspace
+            .recover_placements()
+            .await
+            .map_err(OpenError::Recover)?;
         workspace.jobs.spawn(bots_owner);
         let changes = workspace.subscribe();
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);

@@ -124,7 +124,7 @@ impl Repository {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let claimed = self.claim_branch(branch, &base_oid).await?;
+        let claimed = self.claim_branch(path, branch, &base_oid).await?;
         if cancel.is_cancelled() {
             if claimed {
                 self.rollback_claim(branch, &base_oid).await;
@@ -148,6 +148,30 @@ impl Repository {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// A claim is written atomically with branch creation. A subsequent
+    /// commit or reset supersedes it, so rollback must leave that ref alone.
+    ///
+    /// # Errors
+    /// Returns an error if Git cannot read the local branch's reflog.
+    pub async fn owns_claim(
+        &self,
+        path: &Path,
+        branch: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool, Error> {
+        let mut git = command(self.open_path());
+        git.args([
+            "reflog",
+            "show",
+            "-1",
+            "--format=%gs",
+            &branch_ref(branch),
+            "--",
+        ]);
+        let message = run(git, cancel).await?;
+        Ok(trim_newline(&message) == claim_message(path).as_bytes())
     }
 
     /// Delete a local branch that is not checked out in any worktree.
@@ -207,11 +231,14 @@ impl Repository {
 
     // Claiming runs without cancellation so a completed update can be rolled
     // back by reference value instead of being left behind as unconfirmed work.
-    async fn claim_branch(&self, branch: &str, base_oid: &str) -> Result<bool, Error> {
+    async fn claim_branch(&self, path: &Path, branch: &str, base_oid: &str) -> Result<bool, Error> {
         let mut git = command(self.open_path());
         git.args([
             "update-ref",
             "--no-deref",
+            "--create-reflog",
+            "-m",
+            &claim_message(path),
             &branch_ref(branch),
             base_oid,
             "",
@@ -304,6 +331,10 @@ impl Repository {
         let name = String::from_utf8_lossy(trim_newline(&output)).into_owned();
         Ok((!name.is_empty()).then_some(name))
     }
+}
+
+fn claim_message(path: &Path) -> String {
+    format!("viz worktree {}", path.display())
 }
 
 fn branch_ref(branch: &str) -> String {

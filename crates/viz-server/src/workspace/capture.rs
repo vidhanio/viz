@@ -136,6 +136,8 @@ use Disposition::{Projected, Unobserved};
 /// Every application table, by name. A new table needs a row here; opening
 /// the database fails until it has one.
 const TABLES: &[(&str, Disposition)] = &[
+    // Startup reconciles unfinished checkouts before accepting requests.
+    ("placements", Unobserved),
     (
         "projects",
         Projected(&[("path", Names::Project), ("path", Names::Checkout)]),

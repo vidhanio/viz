@@ -251,8 +251,16 @@ impl Workspace {
             });
             let target = args.placement.checkout();
             LaunchSite::Checkout(
-                self.place(&project, Path::new(&source), &target, &title)
-                    .await?,
+                self.place(
+                    git::PlacementOwner {
+                        thread,
+                        title: &title,
+                    },
+                    &project,
+                    Path::new(&source),
+                    &target,
+                )
+                .await?,
             )
         };
         self.launch_in(request, thread, site).await
@@ -313,13 +321,13 @@ impl Workspace {
                 Ok(launched)
             }
             (Ok(Recorded::Replayed(launched)), LaunchSite::Checkout(placement)) => {
-                placement.discard(&self.worktrees).await;
+                placement.discard(self).await;
                 Ok(launched)
             }
             // The earlier launch's thread runs in this same directory.
             (Ok(Recorded::Replayed(launched)), LaunchSite::Scratch(_)) => Ok(launched),
             (Err(error), LaunchSite::Checkout(placement)) => {
-                placement.discard(&self.worktrees).await;
+                placement.discard(self).await;
                 Err(error)
             }
             (Err(error), LaunchSite::Scratch(scratch)) => {
