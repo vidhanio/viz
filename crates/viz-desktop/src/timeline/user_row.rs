@@ -9,7 +9,7 @@ use std::{collections::HashMap, fmt::Write as _, path::Path};
 use rune::{El, Image, TextStyle, Transition, Tx, col, icon, row, text};
 use rune_kit::{Markdown, MarkdownStyle};
 use viz_client::protocol::{Prompt, PromptCause, PromptRef, ThreadId, VizUri};
-use viz_transcript::EntryProvenance;
+use viz_transcript::{EntryProvenance, present};
 
 use super::{file_preview, markdown as timeline_md};
 use crate::{
@@ -93,27 +93,14 @@ pub(super) fn continue_prompt(desktop: &Desktop, boundary: &str, theme: &Theme) 
 /// What sent the prompt, above it, when someone other than the user did or
 /// it steered a running turn.
 fn cause_header(user: &User, theme: &Theme) -> Option<El> {
-    Some(match &user.cause {
-        PromptCause::Reminder { .. } => {
-            header("reminder-header", &ui::TIMER, "Reminder".into(), theme)
-        }
-        PromptCause::Schedule { name, .. } => header(
-            "schedule-header",
-            &ui::TIMER,
-            format!("Schedule · {name}"),
-            theme,
-        ),
-        PromptCause::Discord { .. } => header(
-            "discord-header",
-            &ui::DIRECT_MESSAGE,
-            "Discord".into(),
-            theme,
-        ),
-        PromptCause::User if user.steered => {
-            header("steer-header", &ui::REDO2, "Steer".into(), theme)
-        }
-        PromptCause::User => return None,
-    })
+    let label = present::prompt_cause_label(user)?;
+    let (key, icon) = match &user.cause {
+        PromptCause::Reminder { .. } => ("reminder-header", &ui::TIMER),
+        PromptCause::Schedule { .. } => ("schedule-header", &ui::TIMER),
+        PromptCause::Discord { .. } => ("discord-header", &ui::DIRECT_MESSAGE),
+        PromptCause::User => ("steer-header", &ui::REDO2),
+    };
+    Some(header(key, icon, label, theme))
 }
 
 /// Renders one right-aligned fit-content user prompt bubble with full Markdown,

@@ -5,11 +5,23 @@
 //! frontends without pulling UI toolkit dependencies into `viz-client`.
 
 use viz_protocol::{
-    Body, CompactionStatus, FileChange, FileOperation, Location, RunFailure, RunFailureCertainty,
-    RunFailureReason, SessionMessageRecord, SetupFailureReason, StopReason, SubagentInfo,
-    SubagentState, ThreadState, ToolCall, ToolCallStatus, ToolContent, ToolPayload, UsageCost,
-    WorkItem,
+    Body, CompactionStatus, FileChange, FileOperation, Location, PromptCause, RunFailure,
+    RunFailureCertainty, RunFailureReason, SessionMessageRecord, SetupFailureReason, StopReason,
+    SubagentInfo, SubagentState, ThreadState, ToolCall, ToolCallStatus, ToolContent, ToolPayload,
+    UsageCost, WorkItem,
 };
+
+/// Header above a prompt, omitted for ordinary user messages.
+#[must_use]
+pub fn prompt_cause_label(user: &crate::User) -> Option<String> {
+    match &user.cause {
+        PromptCause::Reminder { .. } => Some("Reminder".into()),
+        PromptCause::Schedule { name, .. } => Some(format!("Schedule · {name}")),
+        PromptCause::Discord { .. } => Some("Discord".into()),
+        PromptCause::User if user.steered => Some("Steer".into()),
+        PromptCause::User => None,
+    }
+}
 
 /// Describes a trimmed entry's full size.
 #[must_use]

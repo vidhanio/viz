@@ -55,7 +55,12 @@ fn body(
                 .attachments()
                 .map(|att| (att.name, att.mime))
                 .collect();
-            prompt_lines_with_attachments(&user.prompt.display_text(), &attachments)
+            let mut lines =
+                prompt_lines_with_attachments(&user.prompt.display_text(), &attachments);
+            if let Some(label) = present::prompt_cause_label(user) {
+                lines.insert(0, Line::styled(format!("  {label}"), theme::dim()));
+            }
+            lines
         }
         TimelineItem::Text { text, .. } => markdown::render(text, Style::new(), width),
         TimelineItem::Thinking { text, .. } => thought(text, options.thinking, width),
