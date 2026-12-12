@@ -80,8 +80,9 @@ impl Model {
     pub fn waiting_launches(&self) -> Vec<WaitingLaunch> {
         let cache = &self.cache;
         let open = self.selection.new_thread().map(|thread| thread.id);
-        let listed = cache
-            .workspace
+        let listed = self
+            .core
+            .workspace()
             .draft_summaries()
             .filter(|summary| cache.local.sync.local_draft(summary.id).is_none())
             .map(|summary| (summary.id, &summary.target, summary.preview.clone()));

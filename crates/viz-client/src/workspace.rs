@@ -113,47 +113,61 @@ impl WorkspaceReplica {
     /// Builds a replica from a full [`WorkspaceSnapshot`] at revision `rev`.
     #[must_use]
     pub fn from_snapshot(rev: u64, snapshot: WorkspaceSnapshot) -> Self {
-        let mut replica = Self::default();
-        replica.apply_snapshot(rev, snapshot);
+        let mut replica = Self {
+            rev,
+            delegated: snapshot.delegated,
+            draft_summaries: snapshot
+                .draft_summaries
+                .into_iter()
+                .map(|draft| (draft.id, draft))
+                .collect(),
+            ..Self::default()
+        };
+        replica.project_order.reserve(snapshot.projects.len());
+        for project in snapshot.projects {
+            let path = project.path.clone();
+            if replica.projects.insert(path.clone(), project).is_none() {
+                replica.project_order.push(path);
+            }
+        }
+        replica.thread_order.reserve(snapshot.threads.len());
+        for thread in snapshot.threads {
+            let id = thread.id;
+            if replica.threads.insert(id, thread).is_none() {
+                replica.thread_order.push(id);
+            }
+        }
         replica
     }
 
-    /// Replaces server-owned collections from `snapshot` and advances
-    /// optimistic edits to `rev`.
-    pub fn apply_snapshot(&mut self, rev: u64, snapshot: WorkspaceSnapshot) {
-        self.advance_rev(rev);
-        self.set_projects(snapshot.projects);
-        self.set_threads(snapshot.threads);
-        self.draft_summaries = snapshot
-            .draft_summaries
-            .into_iter()
-            .map(|draft| (draft.id, draft))
-            .collect();
-        self.delegated = snapshot.delegated;
-    }
-
     /// Advances the applied revision and expires reconciled optimistic edits.
-    pub fn advance_rev(&mut self, rev: u64) {
+    pub(crate) fn advance_rev(&mut self, rev: u64) {
         self.rev = rev;
         self.edits.advance(rev);
     }
 
     /// Applies one incremental [`WorkspaceChange`] delta.
-    pub fn apply_change(&mut self, change: WorkspaceChange) {
+    pub(crate) fn apply_change(&mut self, change: WorkspaceChange) {
         match change {
             WorkspaceChange::ThreadUpsert { thread } => self.upsert_thread(*thread),
             WorkspaceChange::ThreadRemoved { thread } => {
-                self.remove_thread(thread);
+                // A deletion also invalidates any optimistic edit.
+                self.edits.threads.remove(&thread);
+                self.threads.remove(&thread);
+                self.thread_order.retain(|id| *id != thread);
             }
             WorkspaceChange::ProjectUpsert { project } => self.upsert_project(*project),
             WorkspaceChange::ProjectRemoved { project } => {
-                self.remove_project(&project);
+                self.projects.remove(&project);
+                self.project_order.retain(|path| *path != project);
             }
             WorkspaceChange::DraftRemoved { draft } => {
-                self.remove_draft(draft);
+                self.draft_summaries.remove(&draft);
             }
             WorkspaceChange::ChildUpsert { child: task } => self.upsert_child(*task),
-            WorkspaceChange::ChildRemoved { thread: task } => self.remove_child(task),
+            WorkspaceChange::ChildRemoved { thread: task } => {
+                self.delegated.retain(|child| child.id != task);
+            }
             WorkspaceChange::DraftSummaryUpsert { draft } => {
                 self.draft_summaries.insert(draft.id, *draft);
             }
@@ -180,44 +194,9 @@ impl WorkspaceReplica {
         self.advance_rev(rev);
     }
 
-    /// Clears all server-synchronized collections and optimistic edits.
-    pub fn clear(&mut self) {
-        self.rev = 0;
-        self.edits.clear();
-        self.projects.clear();
-        self.project_order.clear();
-        self.threads.clear();
-        self.thread_order.clear();
-        self.draft_summaries.clear();
-        self.delegated.clear();
-    }
-
-    // ----- Projects ----------------------------------------------------
-
-    /// Replaces cached projects while preserving caller order.
-    pub fn set_projects(&mut self, projects: Vec<Project>) {
-        self.projects.clear();
-        self.project_order.clear();
-        self.project_order.reserve(projects.len());
-        for project in projects {
-            let path = project.path.clone();
-            if self.projects.insert(path.clone(), project).is_none() {
-                self.project_order.push(path);
-            }
-        }
-    }
-
-    /// Appends a project at the end of display order (e.g. scene fixtures).
-    pub fn push_project(&mut self, project: Project) {
-        let path = project.path.clone();
-        if self.projects.insert(path.clone(), project).is_none() {
-            self.project_order.push(path);
-        }
-    }
-
     /// Inserts or replaces a project and keeps display order sorted by
     /// `(name, path)`.
-    pub fn upsert_project(&mut self, project: Project) {
+    fn upsert_project(&mut self, project: Project) {
         let path = project.path.clone();
         if self.projects.insert(path.clone(), project).is_none() {
             self.project_order.push(path);
@@ -234,26 +213,6 @@ impl WorkspaceReplica {
                     _ => left_path.cmp(right_path),
                 }
             });
-    }
-
-    /// Removes a project and returns its prior position and value for rollback.
-    pub fn remove_project(&mut self, path: &str) -> Option<(usize, Project)> {
-        let project = self.projects.remove(path)?;
-        let index = self
-            .project_order
-            .iter()
-            .position(|known| known == path)
-            .unwrap_or_default();
-        if index < self.project_order.len() && self.project_order[index] == path {
-            self.project_order.remove(index);
-        }
-        Some((index, project))
-    }
-
-    /// Removes all cached projects.
-    pub fn clear_projects(&mut self) {
-        self.projects.clear();
-        self.project_order.clear();
     }
 
     /// Looks up a project by its absolute path.
@@ -277,48 +236,13 @@ impl WorkspaceReplica {
 
     // ----- Threads -----------------------------------------------------
 
-    /// Replaces cached thread summaries while preserving caller order.
-    pub fn set_threads(&mut self, threads: Vec<ThreadSummary>) {
-        self.threads.clear();
-        self.thread_order.clear();
-        self.thread_order.reserve(threads.len());
-        for thread in threads {
-            let id = thread.id;
-            if self.threads.insert(id, thread).is_none() {
-                self.thread_order.push(id);
-            }
-        }
-    }
-
     /// Inserts or updates a single thread summary in place (newest first on
     /// insert).
-    pub fn upsert_thread(&mut self, thread: ThreadSummary) {
+    fn upsert_thread(&mut self, thread: ThreadSummary) {
         let id = thread.id;
         if self.threads.insert(id, thread).is_none() {
             self.thread_order.insert(0, id);
         }
-    }
-
-    /// Removes one thread summary by id.
-    pub fn remove_thread(&mut self, id: ThreadId) -> Option<ThreadSummary> {
-        // A deletion is authoritative even when this replica projected a
-        // pending edit over the row, so the optimistic value must go with it.
-        self.edits.threads.remove(&id);
-        let removed = self.threads.remove(&id)?;
-        self.thread_order.retain(|known| *known != id);
-        Some(removed)
-    }
-
-    /// Retains only thread summaries matching `predicate`.
-    pub fn retain_threads(&mut self, mut predicate: impl FnMut(&ThreadSummary) -> bool) {
-        self.threads.retain(|_, thread| predicate(thread));
-        self.thread_order.retain(|id| self.threads.contains_key(id));
-    }
-
-    /// Clears all cached thread summaries.
-    pub fn clear_threads(&mut self) {
-        self.threads.clear();
-        self.thread_order.clear();
     }
 
     /// Looks up a thread summary by id, preferring a pending optimistic edit.
@@ -376,16 +300,21 @@ impl WorkspaceReplica {
         thread: &ThreadSummary,
         environment: Option<&str>,
     ) -> Option<&ThreadSummary> {
-        thread
-            .parent
-            .filter(|_| {
-                thread
-                    .parent_environment
-                    .as_deref()
-                    .is_none_or(|origin| Some(origin) == environment)
-            })
+        Self::local_parent(thread, environment)
             .and_then(|parent| self.summary(parent))
             .filter(|parent| !parent.lifecycle.archived)
+    }
+
+    pub(crate) fn local_parent(
+        thread: &ThreadSummary,
+        environment: Option<&str>,
+    ) -> Option<ThreadId> {
+        thread.parent.filter(|_| {
+            thread
+                .parent_environment
+                .as_deref()
+                .is_none_or(|origin| Some(origin) == environment)
+        })
     }
 
     /// The threads `query` lists, in its order. `environment` is the one this
@@ -515,11 +444,6 @@ impl WorkspaceReplica {
 
     // ----- Drafts ------------------------------------------------------
 
-    /// Removes one draft by id.
-    pub fn remove_draft(&mut self, id: DraftId) {
-        self.draft_summaries.remove(&id);
-    }
-
     /// One saved draft's directory entry.
     #[must_use]
     pub fn draft_summary(&self, id: DraftId) -> Option<&viz_protocol::DraftSummary> {
@@ -533,13 +457,8 @@ impl WorkspaceReplica {
 
     // ----- Tasks -------------------------------------------------------
 
-    /// Replaces cached delegated tasks.
-    pub fn set_children(&mut self, delegated: Vec<ChildThread>) {
-        self.delegated = delegated;
-    }
-
     /// Inserts or updates one delegated task (newest first on insert).
-    pub fn upsert_child(&mut self, task: ChildThread) {
+    fn upsert_child(&mut self, task: ChildThread) {
         if let Some(existing) = self.delegated.iter_mut().find(|item| item.id == task.id) {
             *existing = task;
         } else {
@@ -547,20 +466,10 @@ impl WorkspaceReplica {
         }
     }
 
-    /// Removes a delegated task by id.
-    pub fn remove_child(&mut self, id: ThreadId) {
-        self.delegated.retain(|task| task.id != id);
-    }
-
     /// Cached delegated tasks.
     #[must_use]
     pub fn delegated(&self) -> &[ChildThread] {
         &self.delegated
-    }
-
-    /// Mutable access to cached delegated tasks.
-    pub const fn children_mut(&mut self) -> &mut Vec<ChildThread> {
-        &mut self.delegated
     }
 }
 

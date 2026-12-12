@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use viz_client::{
     WatchId,
     placement::LaunchSettings,
-    protocol::{DraftId, EntryId, Environment, Project, ThreadId},
+    protocol::{DraftId, EntryId, Project, ThreadId},
 };
 
 use super::{
@@ -18,7 +18,7 @@ use super::{
 
 /// The window's default size on launch, in points; headless renders use it too.
 pub const WINDOW_SIZE: (f32, f32) = (1240.0, 760.0);
-pub use viz_client::{SessionId, Status};
+pub use viz_client::{SessionId, core::Link};
 
 /// The thread watch requested and the one whose baseline is installed.
 ///
@@ -249,10 +249,6 @@ pub struct LiveSession {
     /// The request whose harness list the cache holds. A model probe issued
     /// before it is older than that list and must not replace its entry.
     pub harnesses_listed: super::Ticket,
-    /// Active connection session id (`SessionId(0)` when disconnected).
-    pub id: SessionId,
-    /// Whether the local desktop shares the active server's machine.
-    pub local_host: bool,
     /// In-flight content-plane entry hydrations keyed by `(thread, entry)`.
     pub pending_entries: HashMap<(ThreadId, EntryId), super::Ticket>,
     /// Queued entry hydrations waiting for a concurrency slot.
@@ -268,15 +264,6 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
-    /// Constructs a clean live session for `id`.
-    #[must_use]
-    pub fn for_session(id: SessionId) -> Self {
-        Self {
-            id,
-            ..Self::default()
-        }
-    }
-
     /// Returns whether `(thread, entry)` is already pending or queued.
     #[must_use]
     pub fn has_entry_fetch(&self, thread: ThreadId, entry: EntryId) -> bool {
@@ -373,42 +360,19 @@ impl LiveSession {
 }
 
 /// Connection metadata shared across the desktop session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConnectionState {
     /// Per-connection ephemeral tracking cleared atomically on disconnect or
     /// environment switch.
     pub live: LiveSession,
-    /// Live connection status.
-    pub status: Status,
-    /// Display endpoint string, once desktop config is read.
-    pub endpoint: Option<String>,
-    /// Active environment identifier, once `hello` completes or an environment
-    /// switch starts.
-    pub environment: Option<String>,
-    /// Known environments advertised by the server.
-    pub environments: Vec<Environment>,
     /// Monotonic counter incremented on environment switches to discard stale
     /// background attachment reads.
     pub epoch: u64,
 }
 
-impl Default for ConnectionState {
-    fn default() -> Self {
-        Self {
-            live: LiveSession::default(),
-            status: Status::Connecting,
-            endpoint: None,
-            environment: None,
-            environments: Vec::new(),
-            epoch: 0,
-        }
-    }
-}
-
 impl ConnectionState {
-    /// Resets connection-ephemeral session state to `id`.
-    pub fn reset_session(&mut self, id: SessionId) {
-        self.live = LiveSession::for_session(id);
+    pub fn reset_session(&mut self) {
+        self.live = LiveSession::default();
     }
 }
 

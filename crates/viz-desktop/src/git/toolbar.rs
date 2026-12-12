@@ -28,7 +28,7 @@ pub fn thread(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> 
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| model.cache.project(path))?;
+        .and_then(|path| model.core.workspace().project(path))?;
     let head = thread
         .worktree
         .as_ref()

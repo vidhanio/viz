@@ -109,7 +109,7 @@ fn rule(width: u16, style: Style) -> Line<'static> {
 
 fn status(app: &App, width: u16) -> Vec<Line<'static>> {
     let spinner = SPINNER[app.frame % SPINNER.len()];
-    let line = if let Some(reason) = &app.offline {
+    let line = if let Some(reason) = app.core.failure() {
         Line::from(vec![
             Span::styled(format!("{spinner} "), theme::warning()),
             Span::styled(format!("Reconnecting · {reason}"), theme::warning()),
@@ -522,11 +522,11 @@ fn short_directory(app: &App) -> String {
         .as_ref()
         .map(|state| state.cwd.clone())
         .or_else(|| app.settings.project.clone())
-        .unwrap_or_else(|| app.ctx.cwd.display().to_string());
+        .unwrap_or_else(|| app.cwd.display().to_string());
     let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
         return directory;
     };
-    if !app.ctx.same_host {
+    if !app.core.same_host() {
         return directory;
     }
     let Ok(relative) = std::path::Path::new(&directory).strip_prefix(home) else {
@@ -545,7 +545,7 @@ fn git_branch(app: &App) -> Option<String> {
         .as_ref()
         .and_then(|state| state.project.as_ref())
         .or(app.settings.project.as_ref())
-        .and_then(|path| app.workspace.as_ref()?.project(path));
+        .and_then(|path| app.core.workspace().project(path));
     let head = app
         .state
         .as_ref()
@@ -606,8 +606,8 @@ fn footer_status(app: &App) -> Vec<Span<'static>> {
         .summary()
         .is_some_and(|summary| summary.parent.is_some());
     let harness = app.harness().map(|harness| harness.name.clone());
-    let env = (app.environments.len() > 1 || !app.ctx.same_host)
-        .then(|| format!("@{}", app.ctx.environment));
+    let env = (app.core.environments().len() > 1 || !app.core.same_host())
+        .then(|| format!("@{}", app.environment()));
     let parts: Vec<String> = [
         child.then(|| "subagent (/parent)".to_owned()),
         env,

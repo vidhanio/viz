@@ -246,7 +246,7 @@ pub(super) fn rename(app: &mut App, title: &str) {
 }
 
 pub(super) fn describe(app: &mut App) {
-    let mut rows: Vec<(&'static str, String)> = vec![("environment", app.ctx.environment.clone())];
+    let mut rows: Vec<(&'static str, String)> = vec![("environment", app.environment().to_owned())];
     if let Some(thread) = app.thread {
         rows.push(("thread", thread.to_string()));
     }
@@ -274,11 +274,11 @@ fn describe_parent(app: &App) -> Option<(&'static str, String)> {
     let local = summary
         .parent_environment
         .as_deref()
-        .is_none_or(|environment| environment == app.ctx.environment);
+        .is_none_or(|environment| environment == app.environment());
     let label = if local {
-        app.workspace
-            .as_ref()
-            .and_then(|workspace| workspace.summary(parent))
+        app.core
+            .workspace()
+            .summary(parent)
             .map_or_else(|| parent.short(), |thread| thread.title.clone())
     } else {
         format!(

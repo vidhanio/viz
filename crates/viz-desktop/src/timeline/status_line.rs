@@ -11,7 +11,7 @@ use viz_transcript::present::{relative_ago, setup_failure_heading};
 
 use crate::{
     app::Desktop,
-    state::Status,
+    state::Link,
     theme::{ICON_MD, ICON_SMALL, S4, S6, S16, S20, Size, Theme},
     ui,
 };
@@ -22,7 +22,7 @@ pub fn has_timeline_status(model: &crate::state::Model) -> bool {
     let Some(selected) = model.selection.selected() else {
         return false;
     };
-    if !matches!(model.connection.status, Status::Connected { .. }) {
+    if !matches!(model.core.link(), Link::Online(_)) {
         return true;
     }
     if model
@@ -42,9 +42,9 @@ pub fn has_timeline_status(model: &crate::state::Model) -> bool {
     }
     crate::state::requests::pending(model).next().is_none()
         && model
-            .cache
-            .workspace
-            .children(selected, model.connection.environment.as_deref())
+            .core
+            .workspace()
+            .children(selected, model.core.environment())
             .any(|thread| matches!(thread.attention(), Some(Attention::Question)))
 }
 
@@ -93,9 +93,9 @@ fn attention_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Optio
         return None;
     }
     let waiting: Vec<&ThreadSummary> = model
-        .cache
-        .workspace
-        .children(selected, model.connection.environment.as_deref())
+        .core
+        .workspace()
+        .children(selected, model.core.environment())
         .filter(|thread| matches!(thread.attention(), Some(Attention::Question)))
         .collect();
     let first = *waiting.first()?;
@@ -175,9 +175,9 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
         return None;
     }
     let active: Vec<_> = model
-        .cache
-        .workspace
-        .subagents(selected, model.connection.environment.as_deref())
+        .core
+        .workspace()
+        .subagents(selected, model.core.environment())
         .into_iter()
         .filter_map(|child| {
             child
@@ -241,9 +241,9 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
 }
 
 fn sync_line(desktop: &Desktop, theme: &Theme) -> Option<El> {
-    match &desktop.model.connection.status {
-        Status::Connected { .. } => None,
-        Status::Connecting => Some(status_line(
+    match desktop.model.core.link() {
+        Link::Online(_) => None,
+        Link::Connecting => Some(status_line(
             "status-sync",
             Some("status"),
             icon_box(icon(&ui::REFRESH_CW, ICON_MD).color(theme.muted)),
@@ -252,13 +252,13 @@ fn sync_line(desktop: &Desktop, theme: &Theme) -> Option<El> {
             Vec::new(),
             theme,
         )),
-        Status::Error(reason) | Status::Incompatible(reason) => {
+        Link::Failed(reason) | Link::Incompatible(reason) => {
             let detail = reason.trim();
             Some(status_line(
                 "status-sync",
                 Some("alert"),
                 icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(theme.warning)),
-                if matches!(desktop.model.connection.status, Status::Incompatible(_)) {
+                if matches!(desktop.model.core.link(), Link::Incompatible(_)) {
                     "Incompatible protocol"
                 } else {
                     "Offline"

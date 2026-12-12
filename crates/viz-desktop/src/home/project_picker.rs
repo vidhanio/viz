@@ -54,9 +54,8 @@ pub(super) fn popover(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
 
     let current_path = model.project_path();
     let remote_env = model
-        .connection
-        .environment
-        .as_deref()
+        .core
+        .environment()
         .filter(|env| !model.is_local_env(env));
 
     let paths: Rc<[Option<String>]> = options.iter().map(|option| option.path()).collect();

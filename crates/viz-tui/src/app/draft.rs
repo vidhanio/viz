@@ -87,10 +87,7 @@ pub(super) fn clear_launch_draft(app: &mut App) {
     if app.thread.is_none()
         && let Some(id) = app.draft.sync.open_id()
     {
-        let write = app
-            .workspace
-            .as_ref()
-            .and_then(|workspace| app.draft.sync.write(id, None, workspace));
+        let write = app.draft.sync.write(id, None, app.core.workspace());
         app.draft.sync.close();
         app.draft.due = None;
         app.draft.inherited = DraftLaunch::default();
@@ -105,6 +102,10 @@ pub(super) fn leave_draft(app: &mut App) {
         return;
     }
     flush_draft(app);
+    close_draft(app);
+}
+
+pub(super) fn close_draft(app: &mut App) {
     app.draft.sync.close();
     app.draft.due = None;
     app.draft.inherited = DraftLaunch::default();
@@ -126,9 +127,9 @@ pub(super) fn load_launch_draft(app: &mut App) {
     }
     let project = app.settings.project.as_deref();
     let newest = app
-        .workspace
-        .iter()
-        .flat_map(viz_client::workspace::WorkspaceReplica::draft_summaries)
+        .core
+        .workspace()
+        .draft_summaries()
         .filter_map(|summary| {
             let DraftTarget::Launch(launch) = &summary.target else {
                 return None;
@@ -151,9 +152,7 @@ pub(super) fn on_directory(app: &mut App) {
         load_launch_draft(app);
         return;
     }
-    let Some(workspace) = &app.workspace else {
-        return;
-    };
+    let workspace = app.core.workspace();
     let action = app.draft.sync.directory(workspace, &draft_prompt(app));
     act(app, action);
 }
@@ -190,9 +189,7 @@ pub(super) fn retry_draft_writes(app: &mut App) {
 }
 
 pub(super) fn open_draft(app: &mut App, id: DraftId) {
-    let Some(workspace) = &app.workspace else {
-        return;
-    };
+    let workspace = app.core.workspace();
     let action = app.draft.sync.open(id, workspace, &draft_prompt(app));
     act(app, action);
 }
@@ -207,7 +204,7 @@ pub(super) fn act(app: &mut App, action: Option<DraftAction>) {
                     .draft
                     .sync
                     .open_id()
-                    .and_then(|id| app.workspace.as_ref()?.draft_summary(id))
+                    .and_then(|id| app.core.workspace().draft_summary(id))
                     .map(|summary| summary.target.clone())
             {
                 adopt_launch(app, *launch);

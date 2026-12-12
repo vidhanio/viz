@@ -9,7 +9,7 @@ use viz_client::protocol::EnvironmentStatus;
 use crate::{
     app::Desktop,
     keymap::Bind,
-    state::{FooterMenu, Status},
+    state::{FooterMenu, Link},
     theme::{HAIRLINE, ICON_SMALL, RADIUS_CONTROL, S4, S6, S8, S12, Size, Theme},
     ui,
 };
@@ -20,12 +20,12 @@ const FOOTER_HEIGHT: f32 = 40.0;
 /// Clean `40px` footer bar anchored below the Settled drawer.
 pub(super) fn footer(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
-    let multi = model.connection.environments.len() > 1;
+    let multi = model.core.environments().len() > 1;
     let transcript = model.transcript();
     let main_has_retry = transcript
         .is_none_or(|thread| thread.items.is_empty() && thread.before.is_none())
         && !model.busy();
-    let show_retry = matches!(model.connection.status, Status::Error(_)) && !main_has_retry;
+    let show_retry = matches!(model.core.link(), Link::Failed(_)) && !main_has_retry;
 
     let mut bar = row()
         .key("sidebar-footer-bar")
@@ -76,8 +76,8 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
     let current = model.active_env_key();
     let display = if model.connected() { current } else { label };
     let machine = match model
-        .connection
-        .environments
+        .core
+        .environments()
         .iter()
         .find(|env| env.id == current)
         .map(|env| env.status)
@@ -135,7 +135,7 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
             .checked(true);
         item = item.description(detail);
         menu = menu.item(item);
-        if matches!(model.connection.status, Status::Error(_)) {
+        if matches!(model.core.link(), Link::Failed(_)) {
             menu = menu.separator().item(
                 MenuItem::new("Reconnect")
                     .icon(&ui::REFRESH_CW)
@@ -157,35 +157,24 @@ fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -
     let model = &desktop.model;
     let open = model.sidebar.footer_menu == Some(FooterMenu::Environments);
     let current = model
-        .connection
-        .environment
-        .as_deref()
-        .or_else(|| {
-            model
-                .connection
-                .environments
-                .first()
-                .map(|env| env.id.as_str())
-        })
+        .core
+        .environment()
+        .or_else(|| model.core.environments().first().map(|env| env.id.as_str()))
         .unwrap_or_else(|| model.active_env_key());
     let active_env = model
-        .connection
-        .environments
+        .core
+        .environments()
         .iter()
         .find(|env| env.id == current);
-    let (color, note, help) = match &model.connection.status {
-        Status::Connecting => (
+    let (color, note, help) = match model.core.link() {
+        Link::Connecting => (
             theme.warning,
             Some("Connecting…"),
-            model
-                .connection
-                .endpoint
-                .as_deref()
-                .unwrap_or("Connecting…"),
+            model.core.endpoint().unwrap_or("Connecting…"),
         ),
-        Status::Incompatible(message) => (theme.danger, Some("Incompatible"), message.as_str()),
-        Status::Error(message) => (theme.danger, Some("Offline"), message.as_str()),
-        Status::Connected { .. } => match active_env.map(|env| env.status) {
+        Link::Incompatible(message) => (theme.danger, Some("Incompatible"), message.as_str()),
+        Link::Failed(message) => (theme.danger, Some("Offline"), message.as_str()),
+        Link::Online(_) => match active_env.map(|env| env.status) {
             Some(EnvironmentStatus::Unreachable) => (
                 theme.faint,
                 Some("Unreachable"),
@@ -278,9 +267,9 @@ fn environment_items<'a>(
     theme: &'a Theme,
 ) -> impl Iterator<Item = MenuItem> + 'a {
     let model = &desktop.model;
-    model.connection.environments.iter().map(move |env| {
+    model.core.environments().iter().map(move |env| {
         let id = env.id.clone();
-        let selected = model.connection.environment.as_deref() == Some(env.id.as_str());
+        let selected = model.core.environment() == Some(env.id.as_str());
         let offline = env.status == EnvironmentStatus::Unreachable;
         let (status_label, dot_color) = match env.status {
             EnvironmentStatus::Local => ("Local", theme.success),
@@ -364,26 +353,18 @@ fn connection_summary<'a>(
     theme: &Theme,
 ) -> (rune::Color, &'static str, &'a str) {
     let model = &desktop.model;
-    match &model.connection.status {
-        Status::Connecting => (
+    match model.core.link() {
+        Link::Connecting => (
             theme.warning,
             "Connecting…",
-            model
-                .connection
-                .endpoint
-                .as_deref()
-                .unwrap_or("Connecting…"),
+            model.core.endpoint().unwrap_or("Connecting…"),
         ),
-        Status::Connected { version } => (
+        Link::Online(online) => (
             theme.success,
             "Connected",
-            model
-                .connection
-                .endpoint
-                .as_deref()
-                .unwrap_or(version.as_str()),
+            model.core.endpoint().unwrap_or(online.version.as_str()),
         ),
-        Status::Incompatible(message) => (theme.danger, "Incompatible", message.as_str()),
-        Status::Error(message) => (theme.danger, "Offline", message.as_str()),
+        Link::Incompatible(message) => (theme.danger, "Incompatible", message.as_str()),
+        Link::Failed(message) => (theme.danger, "Offline", message.as_str()),
     }
 }

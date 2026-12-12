@@ -898,7 +898,7 @@ fn render_version(desktop: &Desktop, theme: &Theme) -> u64 {
         key.hash(&mut hasher);
     }
     desktop.widgets.open_thread_media.len().hash(&mut hasher);
-    std::mem::discriminant(&model.connection.status).hash(&mut hasher);
+    std::mem::discriminant(model.core.link()).hash(&mut hasher);
     if let Some(selected) = model.selection.selected() {
         if let Some(summary) = model.summary(selected) {
             std::mem::discriminant(&summary.shelf()).hash(&mut hasher);
@@ -912,7 +912,7 @@ fn render_version(desktop: &Desktop, theme: &Theme) -> u64 {
                 task.open_thread().hash(&mut hasher);
             }
         }
-        for thread in model.cache.threads() {
+        for thread in model.core.workspace().threads() {
             if thread.parent == Some(selected) && thread.attention() == Some(Attention::Question) {
                 thread.id.hash(&mut hasher);
             }

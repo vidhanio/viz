@@ -47,7 +47,7 @@ pub fn thread_preview(desktop: &Desktop, thread: &ThreadSummary, theme: &Theme) 
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| desktop.model.cache.project(path));
+        .and_then(|path| desktop.model.core.workspace().project(path));
     let standing = match thread.status {
         ThreadStatus::Working => Some(("Working", theme.accent)),
         ThreadStatus::Failed => Some(("Failed", theme.danger)),
@@ -99,8 +99,8 @@ fn hover_metadata(
         .as_deref()
         .is_some_and(|env| env != model.active_env_key())
         || model
-            .connection
-            .environments
+            .core
+            .environments()
             .iter()
             .find(|env| env.id == env_name)
             .is_some_and(|env| env.status != viz_client::protocol::EnvironmentStatus::Local);

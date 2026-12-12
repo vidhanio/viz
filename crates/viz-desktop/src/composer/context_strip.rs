@@ -58,11 +58,10 @@ pub fn home_strip(desktop: &Desktop, compact_width: f32, theme: &Theme, layer: &
 
 fn should_show_env(desktop: &Desktop) -> bool {
     let model = &desktop.model;
-    model.connection.environments.len() >= 2
+    model.core.environments().len() >= 2
         || model
-            .connection
-            .environment
-            .as_deref()
+            .core
+            .environment()
             .is_some_and(|env| !model.is_local_env(env))
 }
 
@@ -176,7 +175,7 @@ fn env_selector(desktop: &Desktop, compact: bool, theme: &Theme, layer: &mut Vec
     .on_press(|desktop: &mut Desktop| {
         desktop.composer_toggle_picker(Picker::HomeEnv, None);
     });
-    let items = model.connection.environments.iter().map(|env| {
+    let items = model.core.environments().iter().map(|env| {
         let offline = env.status == EnvironmentStatus::Unreachable;
         let name = if env.status == EnvironmentStatus::Local {
             "This device"

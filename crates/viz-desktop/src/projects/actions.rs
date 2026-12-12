@@ -39,7 +39,7 @@ impl Desktop {
         if !self.model.connected() {
             return;
         }
-        if self.model.connection.live.local_host {
+        if self.model.core.same_host() {
             if self.model.palette.open {
                 self.palette_close(Some(tx));
             }
@@ -148,7 +148,7 @@ impl Desktop {
                 self.apply_picked_folder(path, tx);
             }
             ProjectAction::Activate(path) => {
-                if let Some(project) = self.model.cache.project(&path).cloned() {
+                if let Some(project) = self.model.core.workspace().project(&path).cloned() {
                     self.open_project(&project, tx);
                 }
             }
@@ -199,7 +199,7 @@ impl Desktop {
     }
 
     fn apply_picked_folder(&mut self, path: String, tx: &mut Tx) {
-        if let Some(project) = self.model.cache.project(&path).cloned() {
+        if let Some(project) = self.model.core.workspace().project(&path).cloned() {
             self.open_project(&project, tx);
         } else {
             self.send_project_request(ProjectRequest::Add(path), tx);
@@ -226,7 +226,7 @@ impl Desktop {
                 (env, res)
             },
             move |desktop, tx, (env, res)| {
-                if desktop.model.connection.environment.as_deref() == Some(env.as_str()) {
+                if desktop.model.core.environment() == Some(env.as_str()) {
                     desktop.on_project_reply(ticket, res, tx);
                 }
             },
@@ -294,7 +294,8 @@ impl Desktop {
         }
         let thread = self
             .model
-            .cache
+            .core
+            .workspace()
             .threads()
             .find(|thread| {
                 thread.project.as_deref() == Some(project.path.as_str())

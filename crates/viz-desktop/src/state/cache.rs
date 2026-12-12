@@ -1,14 +1,9 @@
-//! One workspace replica and local editor state retained across environment
-//! changes.
+//! Open thread, checkout, harness and local editor state.
 
 use std::collections::{BTreeMap, HashMap};
 
-use viz_client::{
-    protocol::{
-        Entry, EntryAnchor, EntryId, GitBranch, Harness, Project, ThreadId, ThreadState,
-        ThreadSummary, Worktree,
-    },
-    workspace::WorkspaceReplica,
+use viz_client::protocol::{
+    Entry, EntryAnchor, EntryId, GitBranch, Harness, ThreadId, ThreadState, Worktree,
 };
 
 use super::{AsyncSlot, Ticket, composer_state::DraftData, transcript::Transcript};
@@ -138,9 +133,6 @@ pub(super) const MAX_HISTORY_PER_THREAD: usize = 50;
 /// Disposable server-synchronized state for the active environment.
 #[derive(Debug, Clone, Default)]
 pub struct EnvState {
-    /// Indexed server workspace replica (`projects`, `threads`, `tasks`,
-    /// `drafts`, and optimistic `edits`).
-    pub workspace: WorkspaceReplica,
     /// Active open transcript and live state (at most one thread at a time).
     pub open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
@@ -166,23 +158,6 @@ pub struct EnvironmentView {
 }
 
 impl EnvState {
-    /// Looks up a project by its absolute path.
-    #[must_use]
-    pub fn project(&self, path: &str) -> Option<&Project> {
-        self.workspace.project(path)
-    }
-
-    /// Projects in display order.
-    pub fn projects(&self) -> impl Iterator<Item = &Project> {
-        self.workspace.projects()
-    }
-
-    /// Whether any projects are cached.
-    #[must_use]
-    pub fn has_projects(&self) -> bool {
-        self.workspace.has_projects()
-    }
-
     pub fn forget_thread_view(&mut self, id: ThreadId) {
         self.local.folds.remove(&id);
         self.local.prompt_history.remove(&id);
@@ -232,23 +207,6 @@ impl EnvState {
                 history.drain(..excess);
             }
         }
-    }
-
-    /// Looks up a thread summary by id.
-    #[must_use]
-    pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
-        self.workspace.summary(id)
-    }
-
-    /// Thread summaries in display order.
-    pub fn threads(&self) -> impl Iterator<Item = &ThreadSummary> {
-        self.workspace.threads()
-    }
-
-    /// Number of cached threads.
-    #[must_use]
-    pub fn thread_count(&self) -> usize {
-        self.workspace.thread_count()
     }
 
     /// Drops superseded watches once a new transcript snapshot arrives.

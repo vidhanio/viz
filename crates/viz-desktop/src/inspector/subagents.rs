@@ -34,9 +34,9 @@ pub(super) fn section(
     let mut active_count = 0usize;
 
     for child in model
-        .cache
-        .workspace
-        .subagents(id, model.connection.environment.as_deref())
+        .core
+        .workspace()
+        .subagents(id, model.core.environment())
     {
         let standing = AgentStanding::for_subagent(child.delivery, child.summary);
         active_count += usize::from(standing.active());
@@ -118,7 +118,7 @@ impl SubagentRow<'_> {
     fn subtitle_text(&self, desktop: &Desktop) -> Option<String> {
         let remote_env = self
             .environment
-            .filter(|env| Some(*env) != desktop.model.connection.environment.as_deref());
+            .filter(|env| Some(*env) != desktop.model.core.environment());
         let branch = self.child.and_then(|child| {
             child
                 .worktree
@@ -127,7 +127,8 @@ impl SubagentRow<'_> {
                 .or_else(|| {
                     desktop
                         .model
-                        .cache
+                        .core
+                        .workspace()
                         .project(child.project.as_deref()?)?
                         .head
                         .branch()

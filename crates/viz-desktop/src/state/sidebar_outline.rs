@@ -10,7 +10,6 @@ use viz_client::{
 
 use super::{
     Model, NewThread,
-    cache::EnvState,
     filter::{FuzzyRanker, cmp_ignore_case},
     sidebar::ProjectFilter,
     timeline::first_non_empty_line,
@@ -101,8 +100,8 @@ impl SidebarOutline {
             drafts: derive_drafts(model, text, filter),
             ..Self::default()
         };
-        for thread in model.cache.workspace.list_threads(
-            model.connection.environment.as_deref(),
+        for thread in model.core.workspace().list_threads(
+            model.core.environment(),
             ThreadQuery::Triage { filter, open },
         ) {
             match thread.shelf() {
@@ -178,7 +177,7 @@ fn derive_drafts(model: &Model, text: &str, filter: &ProjectFilter) -> Vec<Draft
         .into_iter()
         .chain(waiting)
         .filter(|(thread, ..)| {
-            filter.accepts(thread.launch.project.as_deref(), &model.cache.workspace)
+            filter.accepts(thread.launch.project.as_deref(), model.core.workspace())
         })
         .map(|(thread, text, attachments, open)| {
             draft_preview(model, thread, text, attachments, open)
@@ -200,7 +199,7 @@ fn draft_preview(
         .launch
         .project
         .as_deref()
-        .and_then(|path| cache.project(path));
+        .and_then(|path| model.core.workspace().project(path));
     let title = first_non_empty_line(text).map_or_else(
         || match attachments {
             0 => "New thread".to_owned(),
@@ -247,13 +246,13 @@ fn draft_preview(
 /// projects"`, registered projects alphabetically, and `"No project"`.
 #[must_use]
 pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
-    let cache = &model.cache;
+    let cache = model.core.workspace();
     let mut total = 0usize;
     let mut no_project = 0usize;
     let mut by_project: HashMap<&str, usize> = HashMap::new();
-    let environment = model.connection.environment.as_deref();
+    let environment = model.core.environment();
     for thread in cache.threads() {
-        if !cache.workspace.is_top_level(thread, environment) {
+        if !cache.is_top_level(thread, environment) {
             continue;
         }
         if matches!(thread.shelf(), Shelf::Archived | Shelf::Settled) {
@@ -263,7 +262,7 @@ pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
         match thread
             .project
             .as_deref()
-            .filter(|project| cache.workspace.project(project).is_some())
+            .filter(|project| cache.project(project).is_some())
         {
             Some(path) => *by_project.entry(path).or_default() += 1,
             None => no_project += 1,
@@ -302,7 +301,11 @@ pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
 
 /// The topmost parent available in this environment.
 #[must_use]
-pub fn top_level(cache: &EnvState, id: ThreadId, environment: Option<&str>) -> ThreadId {
+pub fn top_level(
+    cache: &viz_client::workspace::WorkspaceReplica,
+    id: ThreadId,
+    environment: Option<&str>,
+) -> ThreadId {
     let mut top = id;
     while let Some(parent) = cache
         .summary(top)

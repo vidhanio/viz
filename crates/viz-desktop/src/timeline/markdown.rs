@@ -364,7 +364,8 @@ fn resolve_entity_label(uri: &VizUri, model: &Model) -> String {
         }
         VizUri::Entry { entry } => entry.short(),
         VizUri::Project { project } => model
-            .cache
+            .core
+            .workspace()
             .projects()
             .find(|item| item.id == *project)
             .map_or_else(
@@ -441,7 +442,8 @@ fn resolve_viz_tooltip(uri: &VizUri, model: &Model) -> String {
         }
         VizUri::Entry { entry } => format!("Jump to message {}", entry.short()),
         VizUri::Project { project } => model
-            .cache
+            .core
+            .workspace()
             .projects()
             .find(|item| item.id == *project)
             .map_or_else(

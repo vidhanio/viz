@@ -23,12 +23,14 @@ use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt as _;
 use tokio::sync::mpsc;
 use viz_client::{
-    ConnectedThread, Endpoint, Error, SessionEvent, SessionHandle, placement, protocol::ThreadId,
+    Endpoint, Error, SessionEvent, SessionHandle,
+    core::{Effect, Msg},
+    protocol::ThreadId,
 };
 
 pub use self::app::Settings;
 use self::{
-    app::{Action, App, Context, Screen, Update},
+    app::{Action, App, Screen, Update},
     terminal::{Frame, Terminal},
 };
 
@@ -89,46 +91,33 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
             tracing::warn!(%error, "dropping session event after the TUI stopped");
         }
     });
-    let connected = initial_connection(&mut events).await?;
-    let mut settings = start.settings;
-    let (project, register) = placement::resolve(
-        &connected.workspace.state.projects,
-        &start.cwd,
-        settings.project.as_deref(),
-        connected.same_host,
-    );
-    settings.project = project;
-    settings.register = register;
-    let thread = start.thread.or_else(|| {
-        start
-            .resume_latest
-            .then(|| {
-                placement::latest(
-                    &connected.workspace.state.threads,
-                    settings.project.as_deref(),
-                )
-            })
-            .flatten()
-    });
-    let context = Context {
-        same_host: connected.same_host,
-        environment: connected.environment,
-        cwd: start.cwd,
-    };
     let (updates, updates_rx) = mpsc::unbounded_channel();
-    let mut app = App::new(context, settings, handle, updates);
+    let mut app = App::new(start.cwd, start.settings, handle, updates);
     app.editor.load_history(history::load());
-    app.begin(
-        app::Connect {
-            session: connected.session,
-            environments: connected.environments,
-            harnesses: connected.harnesses,
-            workspace: connected.workspace,
-            watched: connected.watched,
-        },
-        start.resume_latest,
-    );
-    app.open(thread, start.pick);
+    let thread = 'handshake: loop {
+        let event = events
+            .recv()
+            .await
+            .ok_or_else(|| Error::Closed("the session ended".into()))?;
+        for effect in app.core.update(Msg::Session(Box::new(event))) {
+            match effect {
+                Effect::Connected { harnesses, thread } => {
+                    break 'handshake app.begin(harnesses, thread, start.resume_latest);
+                }
+                Effect::Lost { error, .. } if error.is_permanent() => return Err(error.into()),
+                Effect::Fatal(detail) => return Err(TuiError::Fatal(detail)),
+                Effect::Endpoint
+                | Effect::Finished(_)
+                | Effect::Lost { .. }
+                | Effect::Directory { .. }
+                | Effect::Watched(_)
+                | Effect::WatchThreadFailed { .. }
+                | Effect::WatchGitFailed { .. }
+                | Effect::Harnesses => app.apply_effect(effect),
+            }
+        }
+    };
+    app.open(start.thread.or(thread), start.pick);
     Ok(Running {
         app,
         events,
@@ -164,54 +153,6 @@ pub async fn run(start: Start) -> Result<(), TuiError> {
     let final_rows = view::final_transcript(&mut app, terminal.width());
     terminal.leave(final_rows, &[])?;
     result
-}
-
-struct Handshake {
-    session: viz_client::SessionId,
-    environment: String,
-    same_host: bool,
-    environments: Vec<viz_client::protocol::Environment>,
-    harnesses: Vec<viz_client::protocol::Harness>,
-    workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    watched: Option<ConnectedThread>,
-}
-
-async fn initial_connection(
-    events: &mut mpsc::UnboundedReceiver<SessionEvent>,
-) -> Result<Handshake, TuiError> {
-    while let Some(event) = events.recv().await {
-        match event {
-            SessionEvent::Connected {
-                session,
-                hello,
-                same_host,
-                environments,
-                harnesses,
-                workspace,
-                thread,
-            } => {
-                return Ok(Handshake {
-                    session,
-                    environment: hello.environment,
-                    same_host,
-                    environments,
-                    harnesses,
-                    workspace,
-                    watched: thread,
-                });
-            }
-            SessionEvent::Disconnected { error, .. } if error.is_permanent() => {
-                return Err(error.into());
-            }
-            SessionEvent::Fatal(detail) => return Err(TuiError::Fatal(detail)),
-            SessionEvent::Disconnected { .. }
-            | SessionEvent::Endpoint(_)
-            | SessionEvent::Change { .. }
-            | SessionEvent::WatchThreadFailed { .. }
-            | SessionEvent::WatchGitFailed { .. } => {}
-        }
-    }
-    Err(Error::Closed("the session ended".into()).into())
 }
 
 struct Session<'a> {
@@ -286,7 +227,8 @@ impl Session<'_> {
             Action::PasteClipboard => {
                 drop(input);
                 let remaining = self.app.remaining_attachment_bytes();
-                let content = attachments::read_clipboard(remaining, self.app.ctx.same_host).await;
+                let content =
+                    attachments::read_clipboard(remaining, self.app.core.same_host()).await;
                 self.app.on_clipboard(content);
                 app::draft::track_draft(self.app);
                 Ok(EventStream::new())

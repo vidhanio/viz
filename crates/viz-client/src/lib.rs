@@ -15,6 +15,7 @@ pub mod attachments;
 pub mod commands;
 pub mod completion;
 pub mod content;
+pub mod core;
 pub mod draft;
 pub mod editor;
 pub mod filter;
@@ -48,10 +49,6 @@ pub use crate::{
 };
 
 /// Monotonic identity for one live connection.
-///
-/// [`SessionId::default`] (`0`) is the inactive sentinel used while
-/// disconnected or switching environments, so late replies from a prior
-/// connection are dropped at the reducer boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
 
@@ -77,31 +74,5 @@ impl Ticket {
     pub const fn next(&mut self) -> Self {
         self.0 = self.0.checked_add(1).expect("client ticket exhausted");
         *self
-    }
-}
-
-/// Connection status shared by clients that present failures.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Status {
-    /// A dial or handshake is in progress.
-    Connecting,
-    /// A live session completed its handshake.
-    Connected {
-        /// The server's protocol version.
-        version: String,
-    },
-    /// The server speaks an incompatible protocol or identity.
-    Incompatible(String),
-    /// The connection failed for another reason.
-    Error(String),
-}
-
-impl From<&Error> for Status {
-    fn from(error: &Error) -> Self {
-        if matches!(error, Error::Protocol { .. }) {
-            Self::Incompatible(report(error))
-        } else {
-            Self::Error(report(error))
-        }
     }
 }

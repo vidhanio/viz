@@ -80,8 +80,8 @@ mod tests {
                 let selected_thread = selected_id.and_then(|thread_id| {
                     desktop
                         .model
-                        .cache
-                        .workspace
+                        .core
+                        .workspace()
                         .summary(thread_id)
                         .map(|summary| summary.title.clone())
                 });

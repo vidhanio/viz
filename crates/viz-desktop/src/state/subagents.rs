@@ -23,7 +23,7 @@ pub fn child_link(task: &ChildThread) -> Option<(ThreadId, &str)> {
 #[must_use]
 pub fn local_child<'a>(model: &'a Model, task: &ChildThread) -> Option<&'a ThreadSummary> {
     let (child, environment) = child_link(task)?;
-    (model.connection.environment.as_deref() == Some(environment))
+    (model.core.environment() == Some(environment))
         .then(|| model.summary(child))
         .flatten()
 }

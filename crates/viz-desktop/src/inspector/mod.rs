@@ -366,7 +366,7 @@ fn workspace(desktop: &Desktop, theme: &Theme) -> Option<El> {
         })
         .build(theme);
 
-    let trailing = desktop.model.connection.live.local_host.then(|| {
+    let trailing = desktop.model.core.same_host().then(|| {
         let open_path = path.clone();
         rune_kit::IconButton::new(&ui::EXTERNAL_LINK)
             .help("Open folder")

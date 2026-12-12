@@ -113,7 +113,7 @@ pub fn list() -> Vec<ThreadSummary> {
         .collect()
 }
 /// Empty page for a watched thread.
-pub(super) const fn empty_page() -> EntryPage {
+pub const fn empty_page() -> EntryPage {
     EntryPage {
         entries: Vec::new(),
         before: None,
@@ -122,7 +122,7 @@ pub(super) const fn empty_page() -> EntryPage {
 }
 
 /// Current application state of the selected preview thread.
-pub(super) fn thread_state() -> ThreadState {
+pub fn thread_state() -> ThreadState {
     ThreadState {
         status: ThreadStatus::Idle,
         harness: "claude".into(),
@@ -183,7 +183,7 @@ pub(super) fn seed_workspace(desktop: &mut Desktop) {
 }
 
 /// Seeds the zero-project first-launch state.
-pub(super) fn seed_empty(desktop: &mut Desktop) {
+pub fn seed_empty(desktop: &mut Desktop) {
     connect(desktop, Vec::new(), Vec::new(), None);
 }
 
@@ -194,40 +194,46 @@ fn connect(
     thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
 ) {
     desktop.model.disclosure.tool_clock = NOW;
-    desktop.handle_session_event(
-        SessionEvent::Connected {
-            session: SessionId(1),
-            hello: Hello {
-                protocol: PROTOCOL_VERSION,
-                version: "preview".into(),
-                environment: "local".into(),
-                host: "preview".parse().expect("scene host"),
-            },
-            same_host: true,
-            environments: vec![Environment {
-                id: "local".into(),
-                url: None,
-                status: EnvironmentStatus::Local,
-            }],
-            harnesses: Vec::new(),
-            workspace: Snapshot {
-                stream: WatchGeneration(1),
-                seq: 1,
-                state: WorkspaceSnapshot {
-                    draft_summaries: Vec::new(),
-                    projects,
-                    threads,
-                    delegated: Vec::new(),
-                },
-            },
-            thread: thread.map(|(thread, state)| viz_client::ConnectedThread {
-                request: viz_client::WatchId::default(),
-                thread,
-                state,
-            }),
+    desktop.handle_session_event(connected(SessionId(1), projects, threads, thread), None);
+}
+
+pub fn connected(
+    session: SessionId,
+    projects: Vec<Project>,
+    threads: Vec<ThreadSummary>,
+    thread: Option<(ThreadId, Box<ThreadSnapshot>)>,
+) -> SessionEvent {
+    SessionEvent::Connected {
+        session,
+        hello: Hello {
+            protocol: PROTOCOL_VERSION,
+            version: "preview".into(),
+            environment: "local".into(),
+            host: "preview".parse().expect("scene host"),
         },
-        None,
-    );
+        same_host: true,
+        environments: vec![Environment {
+            id: "local".into(),
+            url: None,
+            status: EnvironmentStatus::Local,
+        }],
+        harnesses: Vec::new(),
+        workspace: Snapshot {
+            stream: WatchGeneration(1),
+            seq: 1,
+            state: WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
+                projects,
+                threads,
+                delegated: Vec::new(),
+            },
+        },
+        thread: thread.map(|(thread, state)| viz_client::ConnectedThread {
+            request: viz_client::WatchId::default(),
+            thread,
+            state,
+        }),
+    }
 }
 
 /// Builds a committed transcript from ordered entry data.

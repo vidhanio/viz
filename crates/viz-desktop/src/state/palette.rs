@@ -22,9 +22,9 @@ pub fn command_context(model: &Model) -> CommandContext<'_> {
         drafting: model.selection.new_thread().is_some(),
         thread: selected.and_then(|id| model.summary(id)),
         busy: model.busy(),
-        has_projects: model.cache.has_projects(),
+        has_projects: model.core.workspace().has_projects(),
         can_pick_model: super::picker_scope(model).is_some(),
-        environments: model.connection.environments.len(),
+        environments: model.core.environments().len(),
     }
 }
 
@@ -93,7 +93,8 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
     let mut rows: Vec<_> = commands.into_iter().map(|(_, row)| row).collect();
     if model.connected() && !actions_only {
         let mut threads: Vec<_> = model
-            .cache
+            .core
+            .workspace()
             .threads()
             // Recent threads is a list, so nested children stay under their
             // parent there; a query searches every thread.
@@ -101,14 +102,14 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                 !recent
                     || !thread.lifecycle.archived
                         && model
-                            .cache
-                            .workspace
-                            .is_top_level(thread, model.connection.environment.as_deref())
+                            .core
+                            .workspace()
+                            .is_top_level(thread, model.core.environment())
             })
             .filter_map(|thread| {
                 let title = thread_title(thread);
                 let path = thread.project.as_deref().unwrap_or_default();
-                let project = model.cache.project(path);
+                let project = model.core.workspace().project(path);
                 let name = project.map_or("", |project| project.name.as_str());
                 let branch = thread
                     .worktree
@@ -137,7 +138,8 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                 .map(|(_, row)| row),
         );
         let mut projects: Vec<_> = model
-            .cache
+            .core
+            .workspace()
             .projects()
             .enumerate()
             .filter_map(|(index, project)| {

@@ -802,7 +802,8 @@ impl Desktop {
     fn open_viz_project_uri(&mut self, project: viz_client::protocol::ProjectId, tx: &mut Tx) {
         let found = self
             .model
-            .cache
+            .core
+            .workspace()
             .projects()
             .find(|item| item.id == project)
             .map(|item| item.path.clone());
@@ -1335,9 +1336,7 @@ fn entry_preview_text(entry: &EntryData) -> Option<String> {
 }
 
 fn resolve_preview_file(model: &Model, path: &str) -> Result<(String, PreviewFile), &'static str> {
-    if !model.connected() {
-        return Err("Server is offline.");
-    }
+    let online = model.core.online().ok_or("Server is offline.")?;
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("File path is empty.");
@@ -1358,8 +1357,8 @@ fn resolve_preview_file(model: &Model, path: &str) -> Result<(String, PreviewFil
         trimmed.to_owned(),
         PreviewFile {
             root,
-            session: model.connection.live.id,
-            local: model.connection.live.local_host,
+            session: online.session,
+            local: model.core.same_host(),
         },
     ))
 }
@@ -1372,7 +1371,7 @@ fn active_preview_file(desktop: &Desktop, request: Ticket) -> Option<&FilePrevie
             && preview
                 .source
                 .as_ref()
-                .is_some_and(|file| file.session == model.connection.live.id)
+                .is_some_and(|file| model.core.is_current(file.session))
     })
 }
 
@@ -1490,7 +1489,7 @@ mod tests {
     #[test]
     fn a_page_delivered_after_a_live_revision_keeps_the_revision() {
         let mut desktop = Desktop::detached();
-        desktop.model.connection.live.id = SessionId(1);
+        crate::scenes::fixtures::seed_empty(&mut desktop);
         desktop.model.selection.target = ActiveTarget::Thread(THREAD);
         desktop.model.selection.watch = WatchState::Live {
             request: viz_client::WatchId::default(),
@@ -1535,7 +1534,7 @@ mod tests {
     #[test]
     fn a_session_change_cancels_an_outstanding_history_page() {
         let mut desktop = Desktop::detached();
-        desktop.model.connection.live.id = SessionId(1);
+        crate::scenes::fixtures::seed_empty(&mut desktop);
         desktop.model.selection.target = ActiveTarget::Thread(THREAD);
         desktop.model.selection.watch = WatchState::Live {
             request: viz_client::WatchId::default(),
@@ -1561,7 +1560,7 @@ mod tests {
     #[test]
     fn a_page_keeps_a_revision_for_an_entry_it_had_not_referenced() {
         let mut desktop = Desktop::detached();
-        desktop.model.connection.live.id = SessionId(1);
+        crate::scenes::fixtures::seed_empty(&mut desktop);
         desktop.model.selection.target = ActiveTarget::Thread(THREAD);
         desktop.model.selection.watch = WatchState::Live {
             request: viz_client::WatchId::default(),

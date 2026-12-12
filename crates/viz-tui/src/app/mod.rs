@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use viz_client::{
     Change, Client, ConnectedThread, Error, LiveConnection, SessionEvent, SessionHandle,
     Submission, SubmissionOutcome, WatchId, content,
+    core::{Core, Effect, Msg},
     draft::{DraftAttachment, DraftData, encode},
     fingerprint, placement,
     protocol::{
@@ -19,11 +20,10 @@ use viz_client::{
         Launched, ListBranches, ListEntries, ListEnvironments, ListHarnesses, ListWorktrees,
         Method, OptionValue, PromptRef, RemoveWorktree, RequestBody, RequestBodyView, RequestState,
         RunRequest, SearchFiles, SearchHit, SearchThreads, SendInput, StopScope, StopThread,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost,
-        WorkspaceChange, Worktree, WorktreeTarget, limits,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree,
+        WorktreeTarget, limits,
     },
     submission_id,
-    workspace::WorkspaceReplica,
 };
 use viz_transcript::present;
 
@@ -54,13 +54,6 @@ use super::{
 pub const THREADS: &str = "Threads";
 const QUIT_WINDOW: Duration = Duration::from_secs(1);
 pub const FILE_LIMIT: u16 = 12;
-
-#[derive(Debug, Clone)]
-pub struct Context {
-    pub same_host: bool,
-    pub environment: String,
-    pub cwd: PathBuf,
-}
 
 pub use viz_client::placement::LaunchSettings as Settings;
 
@@ -193,29 +186,11 @@ pub struct Answering {
     pub error: Option<String>,
 }
 
-pub struct Connect {
-    pub session: viz_client::SessionId,
-    pub environments: Vec<Environment>,
-    pub harnesses: Vec<Harness>,
-    pub workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    pub watched: Option<ConnectedThread>,
-}
-
-struct Connection {
-    session: viz_client::SessionId,
-    same_host: bool,
-    environments: Vec<Environment>,
-    harnesses: Vec<Harness>,
-    workspace: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    thread: Option<ConnectedThread>,
-}
-
 pub struct App {
-    pub ctx: Context,
+    pub cwd: PathBuf,
+    pub core: Core,
     pub settings: Settings,
-    pub workspace: Option<WorkspaceReplica>,
     pub harnesses: Vec<Harness>,
-    pub environments: Vec<Environment>,
     pub thread: Option<ThreadId>,
     pub state: Option<ThreadState>,
     pub transcript: Transcript,
@@ -243,7 +218,6 @@ pub struct App {
     pub pending_prompt: Option<String>,
     pub quit_armed: Option<Instant>,
     pub focused: bool,
-    pub offline: Option<String>,
     pub run_started: Option<Instant>,
     pub frame: usize,
     pub last_answer: Option<String>,
@@ -253,7 +227,6 @@ pub struct App {
     pub editor_width: u16,
     pub draft: draft::DraftState,
     pub handle: SessionHandle,
-    pub session: Option<viz_client::SessionId>,
     /// The thread whose watch is installed or was last requested.
     pub watch: Option<ThreadId>,
     pub updates: mpsc::UnboundedSender<(viz_client::SessionId, Update)>,
@@ -283,18 +256,16 @@ pub enum Waiting {
 
 impl App {
     pub fn new(
-        ctx: Context,
+        cwd: PathBuf,
         settings: Settings,
         handle: SessionHandle,
         updates: mpsc::UnboundedSender<(viz_client::SessionId, Update)>,
     ) -> Self {
-        let session = handle.live().map(|live| live.session);
         Self {
-            ctx,
+            cwd,
+            core: Core::default(),
             settings,
-            workspace: None,
             harnesses: Vec::new(),
-            environments: Vec::new(),
             thread: None,
             state: None,
             transcript: Transcript::default(),
@@ -325,7 +296,6 @@ impl App {
             pending_prompt: None,
             quit_armed: None,
             focused: true,
-            offline: None,
             run_started: None,
             frame: 0,
             last_answer: None,
@@ -335,17 +305,22 @@ impl App {
             editor_width: 80,
             draft: draft::DraftState::default(),
             handle,
-            session,
             watch: None,
             updates,
             quit: Quit::Running,
         }
     }
 
+    pub fn environment(&self) -> &str {
+        self.core
+            .environment()
+            .expect("the TUI starts after the handshake")
+    }
+
     pub fn animating(&self) -> bool {
         self.working()
             || self.launching
-            || self.offline.is_some()
+            || self.core.failure().is_some()
             || agents::active_agents(self) > 0
     }
 
@@ -357,7 +332,7 @@ impl App {
 
     pub fn summary(&self) -> Option<&ThreadSummary> {
         let thread = self.thread?;
-        self.workspace.as_ref()?.summary(thread)
+        self.core.workspace().summary(thread)
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -397,48 +372,8 @@ impl App {
         }
     }
 
-    fn apply_workspace(
-        &mut self,
-        snapshot: viz_client::protocol::Snapshot<viz_client::protocol::WorkspaceSnapshot>,
-    ) {
-        let missing = self.thread.is_some_and(|thread| {
-            !snapshot
-                .state
-                .threads
-                .iter()
-                .any(|summary| summary.id == thread)
-        });
-        self.workspace = Some(WorkspaceReplica::from_snapshot(
-            snapshot.seq,
-            snapshot.state,
-        ));
-        if missing {
-            self.clear_thread();
-        }
-        draft::on_directory(self);
-        if self
-            .pick
-            .as_ref()
-            .is_some_and(|picker| picker.mode == TabMode::Threads)
-        {
-            options::open_threads(self);
-        }
-    }
-
-    pub fn on_change(&mut self, change: Change) {
+    fn on_change(&mut self, change: Change) {
         match change {
-            Change::Workspace { seq, changes } => {
-                let removed = changes.iter().any(|change| {
-                    matches!(change, WorkspaceChange::ThreadRemoved { thread } if Some(thread) == self.thread.as_ref())
-                });
-                if let Some(workspace) = &mut self.workspace {
-                    workspace.apply_batch(seq, changes);
-                }
-                if removed {
-                    self.clear_thread();
-                }
-                draft::on_directory(self);
-            }
             Change::ThreadSnapshot {
                 request,
                 thread,
@@ -480,8 +415,11 @@ impl App {
                     }
                 };
             }
-            Change::Harnesses => self.reload_harnesses(),
-            Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
+            Change::Workspace { .. }
+            | Change::Harnesses
+            | Change::ThreadSnapshot { .. }
+            | Change::Thread { .. }
+            | Change::Git { .. } => {}
         }
     }
 
@@ -501,54 +439,56 @@ impl App {
     }
 
     pub fn session_event(&mut self, event: SessionEvent) {
-        match event {
-            SessionEvent::Connected {
-                session,
-                hello,
-                same_host,
-                environments,
-                harnesses,
-                workspace,
-                thread,
-            } if self.ctx.environment == hello.environment => {
-                self.connected(Connection {
-                    session,
-                    same_host,
-                    environments,
-                    harnesses,
-                    workspace,
-                    thread,
-                });
+        for effect in self.core.update(Msg::Session(Box::new(event))) {
+            self.apply_effect(effect);
+        }
+    }
+
+    pub fn apply_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::Connected { harnesses, thread } => self.connected(harnesses, thread),
+            Effect::Watched(change) => self.on_change(change),
+            Effect::Directory { removed } => {
+                if removed.iter().any(|old| Some(old.thread) == self.thread) {
+                    self.clear_thread();
+                }
+                draft::on_directory(self);
             }
-            SessionEvent::Change { session, change } if self.session == Some(session) => {
-                self.on_change(change);
-            }
-            SessionEvent::WatchThreadFailed {
-                session,
+            Effect::Harnesses => self.reload_harnesses(),
+            Effect::WatchThreadFailed {
                 request,
                 thread,
                 previous,
                 error,
-            } if self.session == Some(session) => {
-                self.watch_failed(request, thread, previous, &error);
-            }
-            SessionEvent::WatchGitFailed {
-                session,
+            } => self.watch_failed(request, thread, previous, &error),
+            Effect::WatchGitFailed {
                 request,
                 thread,
                 error,
-            } if self.session == Some(session) => {
-                self.git_watch_failed(request, thread, &error);
+            } => self.git_watch_failed(request, thread, &error),
+            Effect::Lost {
+                was_connected: true,
+                ..
             }
-            SessionEvent::Disconnected { error, .. } => {
-                self.offline = Some(viz_client::report(&error));
-            }
-            SessionEvent::Fatal(detail) => self.offline = Some(detail),
-            SessionEvent::Endpoint(_)
-            | SessionEvent::Connected { .. }
-            | SessionEvent::Change { .. }
-            | SessionEvent::WatchThreadFailed { .. }
-            | SessionEvent::WatchGitFailed { .. } => {}
+            | Effect::Fatal(_) => self.disconnected(),
+            Effect::Endpoint
+            | Effect::Finished(_)
+            | Effect::Lost {
+                was_connected: false,
+                ..
+            } => {}
+        }
+    }
+
+    fn disconnected(&mut self) {
+        self.loading_request = None;
+        self.pending_prompt = None;
+        self.watch = None;
+        self.watch_id = None;
+        self.git_watch = None;
+        self.launching = false;
+        for (id, submitted) in std::mem::take(&mut self.submissions) {
+            self.restore_submission(submitted, Some(id));
         }
     }
 
@@ -568,28 +508,67 @@ impl App {
         }
     }
 
-    fn connected(&mut self, connection: Connection) {
-        self.session = Some(connection.session);
-        self.offline = None;
-        self.ctx.same_host = connection.same_host;
-        self.watch = connection.thread.as_ref().map(|baseline| baseline.thread);
-        self.watch_id = connection.thread.as_ref().map(|baseline| baseline.request);
-        if self.thread.is_none() && self.settings.project.is_none() {
-            let (project, register) = placement::resolve(
-                &connection.workspace.state.projects,
-                &self.ctx.cwd,
-                None,
-                connection.same_host,
+    pub fn begin(
+        &mut self,
+        harnesses: Vec<Harness>,
+        watched: Option<ConnectedThread>,
+        resume_latest: bool,
+    ) -> Option<ThreadId> {
+        // Adopt the handshake watch before opening a draft or requesting a
+        // watch.
+        self.thread = watched.as_ref().map(|baseline| baseline.thread);
+        self.resolve_project();
+        let mut target = self.thread;
+        if resume_latest && target.is_none() {
+            target = placement::latest(
+                self.core.workspace().threads(),
+                self.settings.project.as_deref(),
             );
-            self.settings.project = project;
-            self.settings.register = register;
+            if target.is_none() {
+                self.say(Line::styled(
+                    "No earlier thread here; starting a new one",
+                    theme::dim(),
+                ));
+            }
+        }
+        self.connected(harnesses, watched);
+        target
+    }
+
+    fn resolve_project(&mut self) {
+        (self.settings.project, self.settings.register) = placement::resolve(
+            self.core.workspace().projects(),
+            &self.cwd,
+            self.settings.project.as_deref(),
+            self.core.same_host(),
+        );
+    }
+
+    fn connected(&mut self, harnesses: Vec<Harness>, watched: Option<ConnectedThread>) {
+        self.watch = watched.as_ref().map(|baseline| baseline.thread);
+        self.watch_id = watched.as_ref().map(|baseline| baseline.request);
+        if self.thread.is_none() && self.settings.project.is_none() {
+            self.resolve_project();
         }
         draft::retry_draft_writes(self);
-        self.apply_workspace(connection.workspace);
+        if self
+            .thread
+            .is_some_and(|id| self.core.workspace().summary(id).is_none())
+        {
+            self.clear_thread();
+        }
+        draft::on_directory(self);
+        if self
+            .pick
+            .as_ref()
+            .is_some_and(|picker| picker.mode == TabMode::Threads)
+        {
+            options::open_threads(self);
+        }
         let generation = options::next_harness_generation(self);
-        self.on_harnesses(generation, connection.harnesses);
-        self.on_environments(connection.environments);
-        if let Some(baseline) = connection.thread {
+        self.on_harnesses(generation, harnesses);
+        self.environments_ready();
+        if let Some(baseline) = watched {
             self.on_change(Change::ThreadSnapshot {
                 request: baseline.request,
                 thread: baseline.thread,
@@ -601,43 +580,6 @@ impl App {
         } else if self.watch.is_some() {
             self.watch = None;
             self.handle.unwatch_thread();
-        }
-    }
-
-    pub fn begin(&mut self, connect: Connect, resume_latest: bool) {
-        let Connect {
-            session,
-            environments,
-            harnesses,
-            workspace,
-            watched,
-        } = connect;
-        self.session = Some(session);
-        self.apply_workspace(workspace);
-        let generation = options::next_harness_generation(self);
-        self.on_harnesses(generation, harnesses);
-        self.on_environments(environments);
-        if let Some(baseline) = watched {
-            // The handshake already installed this watch; adopt its baseline
-            // instead of asking for a second one.
-            self.thread = Some(baseline.thread);
-            self.watch = Some(baseline.thread);
-            self.watch_id = Some(baseline.request);
-            self.on_change(Change::ThreadSnapshot {
-                request: baseline.request,
-                thread: baseline.thread,
-                state: baseline.state,
-            });
-            // Adopting the handshake baseline still needs checkout status for
-            // this thread; the connection task only restores watches it owns.
-            self.git = None;
-            self.git_watch = Some(self.handle.watch_git(baseline.thread));
-        }
-        if resume_latest && self.thread.is_none() {
-            self.say(Line::styled(
-                "No earlier thread here; starting a new one",
-                theme::dim(),
-            ));
         }
     }
 
@@ -663,12 +605,15 @@ impl App {
 
     /// Reconnects to `environment`, opening `thread` there.
     pub fn reset_for_environment(&mut self, environment: &str, thread: Option<ThreadId>) {
-        environment.clone_into(&mut self.ctx.environment);
-        self.ctx.same_host = false;
+        self.submissions.clear();
+        self.retry = None;
+        self.disconnected();
+        for effect in self.core.update(Msg::Switch(environment.to_owned())) {
+            self.apply_effect(effect);
+        }
         self.settings = Settings::default();
         self.thread = thread;
         self.state = None;
-        self.workspace = None;
         self.harnesses.clear();
         self.answering = None;
         self.pick = None;
@@ -676,18 +621,12 @@ impl App {
         self.editor.clear_references();
         self.attachments.clear();
         self.git = None;
-        self.watch_id = None;
-        self.git_watch = None;
         self.run_started = None;
         self.cost = None;
         self.last_answer = None;
-        self.pending_prompt = None;
-        self.launching = false;
         self.draft = draft::DraftState::default();
         self.transcript.reset();
         self.screen = Screen::Reset;
-        self.session = None;
-        self.watch = None;
         self.handle
             .switch_environment(environment.to_owned(), thread);
         self.say(Line::styled(
@@ -697,7 +636,7 @@ impl App {
     }
 
     pub fn on_update(&mut self, session: viz_client::SessionId, update: Update) {
-        if self.session != Some(session) {
+        if !self.core.is_current(session) {
             return;
         }
         match update {
@@ -717,7 +656,10 @@ impl App {
                 generation,
                 harness,
             } => self.on_harness_options(generation, harness),
-            Update::Environments(environments) => self.on_environments(environments),
+            Update::Environments(environments) => {
+                self.core.refresh_environments(environments);
+                self.environments_ready();
+            }
             Update::Files { generation, files } => self.on_files(generation, files),
             Update::RequestBody {
                 watch,
@@ -784,10 +726,9 @@ impl App {
         }
     }
 
-    fn on_environments(&mut self, environments: Vec<Environment>) {
+    fn environments_ready(&mut self) {
         let open = self.waiting == Waiting::Environments;
         self.waiting = Waiting::None;
-        self.environments = environments;
         if open {
             options::open_environments(self);
         }
@@ -966,7 +907,7 @@ impl App {
     pub fn live(&self) -> Option<LiveConnection> {
         self.handle
             .live()
-            .filter(|live| self.session == Some(live.session))
+            .filter(|live| self.core.is_current(live.session))
     }
 
     pub fn fetch<F>(&mut self, action: &'static str, start: impl FnOnce(Client) -> F)
@@ -1185,6 +1126,11 @@ impl App {
     }
 
     fn clear_thread(&mut self) {
+        self.handle.unwatch_thread();
+        self.handle.unwatch_git();
+        self.watch = None;
+        self.answering = None;
+        draft::close_draft(self);
         self.thread = None;
         self.state = None;
         self.transcript = Transcript::default();
@@ -1216,7 +1162,7 @@ impl App {
         let words = shlex::split(trimmed).unwrap_or_else(|| vec![trimmed.to_owned()]);
         let paths: Vec<PathBuf> = words
             .iter()
-            .map(|word| attachments::resolve_path(word, &self.ctx.cwd))
+            .map(|word| attachments::resolve_path(word, &self.cwd))
             .collect();
         self.attach_files(&paths);
     }
@@ -1270,7 +1216,7 @@ impl App {
             pick.set_query(query);
             return;
         }
-        if let Some(paths) = attachments::parse_pasted_paths(text, &self.ctx.cwd) {
+        if let Some(paths) = attachments::parse_pasted_paths(text, &self.cwd) {
             self.attach_files(&paths);
             return;
         }
@@ -1672,7 +1618,7 @@ impl App {
                 self.completion = Completion::new(Trigger::Model, range, items);
             }
             Trigger::Thread => {
-                let items = completion::match_threads(&query, self.workspace.as_ref(), self.thread);
+                let items = completion::match_threads(&query, self.core.workspace(), self.thread);
                 self.completion = Completion::new(Trigger::Thread, range, items);
             }
             Trigger::File => {
@@ -1737,6 +1683,10 @@ impl App {
             self.flash("Starting the thread…");
             return;
         }
+        if self.live().is_none() {
+            self.on_failed("submit", "not connected");
+            return;
+        }
         let draft = self.editor.submit_draft();
         let submitted = draft.clone();
         if !draft.text.trim().is_empty() {
@@ -1770,7 +1720,7 @@ impl App {
         prompt: viz_client::protocol::Prompt,
         pending_display: String,
     ) -> (Submission, [u8; 32]) {
-        let environment = self.ctx.environment.clone();
+        let environment = self.environment().to_owned();
         if let Some(thread) = self.thread {
             if !self.working() {
                 self.pending_prompt = Some(pending_display);

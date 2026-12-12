@@ -457,7 +457,7 @@ fn header(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> El {
 fn file_action(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> Option<El> {
     let file = preview.source.as_ref()?;
     if !desktop.model.connected()
-        || file.session != desktop.model.connection.live.id
+        || !desktop.model.core.is_current(file.session)
         || matches!(
             preview.body,
             FilePreviewBody::Loading | FilePreviewBody::Error(_)

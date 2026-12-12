@@ -4,16 +4,15 @@
 use rune::Tx;
 use viz_client::{
     Change, ConnectedThread, SessionEvent, WatchId,
+    core::{Effect, Msg, Removed},
     protocol::{
-        Entry, EntryId, Environment, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId,
-        ThreadState, ThreadStatus, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
+        Entry, EntryId, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState,
+        ThreadStatus, ThreadSummary,
     },
 };
 
 use super::Desktop;
-use crate::state::{
-    Model, PaneSwitch, SessionId, Status, Transcript, requests::pending_ids, thread_title,
-};
+use crate::state::{PaneSwitch, Transcript, requests::pending_ids, thread_title};
 
 impl Desktop {
     /// Handles a sequenced event emitted by [`viz_client::SessionHandle`].
@@ -21,21 +20,36 @@ impl Desktop {
         self.handle_session_event(event, Some(tx));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive dispatch over SessionEvent keeps every replica mutation in event order"
-    )]
-    pub(crate) fn handle_session_event(&mut self, event: SessionEvent, mut tx: Option<&mut Tx>) {
-        match event {
-            SessionEvent::Endpoint(endpoint) => {
-                self.model.connection.endpoint = Some(endpoint);
-                self.finish_mutation(tx, true);
+    pub(crate) fn handle_session_event(&mut self, event: SessionEvent, tx: Option<&mut Tx>) {
+        self.update_core(Msg::Session(Box::new(event)), tx);
+    }
+
+    pub(super) fn update_core(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
+        let previous = match &msg {
+            Msg::Switch(_) => Some(self.model.active_env_key().to_owned()),
+            Msg::Session(event) if matches!(**event, SessionEvent::Connected { .. }) => {
+                Some(self.model.active_env_key().to_owned())
             }
-            SessionEvent::Fatal(detail) => {
-                self.apply_status_changed(Status::Error(detail));
+            Msg::Retry | Msg::Session(_) => None,
+        };
+        let effects = self.model.core.update(msg);
+        if let Some(previous) = previous {
+            self.model.swap_environment_view(&previous);
+        }
+        for effect in effects {
+            self.apply_effect(effect, tx.as_deref_mut());
+        }
+    }
+
+    fn apply_effect(&mut self, effect: Effect, mut tx: Option<&mut Tx>) {
+        match effect {
+            Effect::Endpoint => self.finish_mutation(tx, true),
+            Effect::Finished(thread) => self.notify_thread_finished(&thread),
+            Effect::Fatal(_) => {
+                self.disconnected();
                 self.finish_mutation(tx, false);
             }
-            SessionEvent::Disconnected {
+            Effect::Lost {
                 error,
                 was_connected,
             } => {
@@ -47,70 +61,37 @@ impl Desktop {
                         crate::ui::Tone::Warning,
                     );
                 }
-                self.apply_status_changed(Status::from(&error));
+                self.disconnected();
                 self.finish_mutation(tx, false);
             }
-            SessionEvent::Connected {
-                session,
-                hello,
-                same_host,
-                environments,
-                harnesses,
-                workspace,
-                thread,
-            } => {
-                let watched = thread
-                    .as_ref()
-                    .map(|baseline| (baseline.request, baseline.thread));
-                self.handle_connected(
-                    ConnectedPayload {
-                        session,
-                        version: hello.version,
-                        environment: hello.environment,
-                        local_host: same_host,
-                        rev: workspace.seq,
-                        environments,
-                        harnesses,
-                        workspace: workspace.state,
-                        watched,
-                    },
-                    thread,
-                    tx,
-                );
+            Effect::Connected { harnesses, thread } => {
+                self.handle_connected(harnesses, thread, tx);
             }
-            SessionEvent::Change { session, change } => {
-                self.on_session_change(session, change, tx);
+            Effect::Directory { removed } => {
+                self.directory(removed, tx.as_deref_mut());
+                self.finish_mutation(tx, false);
             }
-            SessionEvent::WatchThreadFailed {
-                session,
+            Effect::Harnesses => {
+                self.load_harnesses();
+                self.finish_mutation(tx, true);
+            }
+            Effect::Watched(change) => self.on_session_change(change, tx),
+            Effect::WatchThreadFailed {
                 request,
                 thread,
                 previous,
                 error,
             } => {
-                if self.model.connection.live.id != session {
-                    return;
+                if self.model.selection.watch.fail(request) {
+                    self.apply_select_failed(thread, previous, &error, tx.as_deref_mut());
                 }
-                self.apply_select_failed(
-                    FailedWatch {
-                        request,
-                        thread,
-                        previous,
-                        error: viz_client::report(&error),
-                    },
-                    tx.as_deref_mut(),
-                );
                 self.finish_mutation(tx, false);
             }
-            SessionEvent::WatchGitFailed {
-                session,
+            Effect::WatchGitFailed {
                 request,
                 thread,
                 error,
             } => {
-                if self.model.connection.live.id != session {
-                    return;
-                }
                 self.apply_git_failed(request, thread, &error, tx.as_deref_mut());
                 self.finish_mutation(tx, true);
             }
@@ -119,15 +100,33 @@ impl Desktop {
 
     fn handle_connected(
         &mut self,
-        payload: ConnectedPayload,
+        harnesses: Vec<Harness>,
         thread: Option<ConnectedThread>,
         mut tx: Option<&mut Tx>,
     ) {
-        let session = payload.session;
-        self.apply_connected(payload, tx.as_deref_mut());
+        self.model.connection.reset_session();
+        self.model.cache.cancel_pending_history();
+        self.model.selection.watch.close();
+        let ticket = self.model.tickets.next();
+        crate::model_picker::refresh_harnesses(&mut self.model, ticket, harnesses);
+        if self.model.selection.new_thread().is_none() {
+            if let Some(baseline) = &thread {
+                self.show_thread(baseline.thread, true, tx.as_deref_mut());
+                self.model
+                    .selection
+                    .watch
+                    .begin(baseline.request, baseline.thread);
+                if let Some(tx) = tx.as_deref_mut() {
+                    tx.focus("draft", false);
+                }
+            } else {
+                self.clear_selection();
+            }
+        }
+        self.follow_draft_directory();
+        self.resend_pending_drafts();
         if let Some(baseline) = thread {
             self.on_session_change(
-                session,
                 Change::ThreadSnapshot {
                     request: baseline.request,
                     thread: baseline.thread,
@@ -139,27 +138,9 @@ impl Desktop {
         self.finish_mutation(tx, false);
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive dispatch over Change keeps workspace and thread application in revision order"
-    )]
-    fn on_session_change(&mut self, session: SessionId, change: Change, mut tx: Option<&mut Tx>) {
-        if self.model.connection.live.id != session {
-            return;
-        }
-        let env = self.model.active_env_key().to_owned();
+    fn on_session_change(&mut self, change: Change, mut tx: Option<&mut Tx>) {
         match change {
-            Change::Workspace { seq, changes } => {
-                if is_active_env(&self.model, &env) {
-                    self.model.connection.environment.get_or_insert(env);
-                    self.apply_workspace_delta(seq, changes, tx.as_deref_mut());
-                }
-                self.finish_mutation(tx, false);
-            }
-            Change::Harnesses => {
-                self.load_harnesses();
-                self.finish_mutation(tx, true);
-            }
+            Change::Workspace { .. } | Change::Harnesses => {}
             Change::ThreadSnapshot {
                 request,
                 thread,
@@ -187,41 +168,7 @@ impl Desktop {
                 if !self.accept_watch(request, thread, false, tx.as_deref_mut()) {
                     return;
                 }
-                let hot = match change {
-                    ThreadChange::Reset => false,
-                    ThreadChange::State(state) => {
-                        self.apply_thread_state(thread, *state, false, tx.as_deref_mut());
-                        false
-                    }
-                    ThreadChange::Live(delta) => {
-                        self.apply_thread_live(thread, delta);
-                        true
-                    }
-                    ThreadChange::Notice(notice) => {
-                        if let Some(tx) = tx.as_deref_mut() {
-                            let tone = notice_tone(notice.severity);
-                            self.show_toast(tx, notice.title, notice.description, tone);
-                        }
-                        false
-                    }
-                    ThreadChange::Upsert(entries) => {
-                        if self.model.selection.selected() == Some(thread)
-                            && self.model.timeline.far_from_bottom
-                        {
-                            self.model.timeline.unseen_activity = true;
-                        }
-                        self.apply_thread_view(
-                            thread,
-                            ThreadPage {
-                                entries: &entries,
-                                before: None,
-                                reset: false,
-                            },
-                            tx.as_deref_mut(),
-                        );
-                        true
-                    }
-                };
+                let hot = self.thread_change(thread, change, tx.as_deref_mut());
                 self.finish_mutation(tx, hot);
             }
             Change::Git {
@@ -232,6 +179,49 @@ impl Desktop {
                 if let Some(tx) = tx {
                     self.on_git_status(request, thread, status, tx);
                 }
+            }
+        }
+    }
+
+    fn thread_change(
+        &mut self,
+        thread: ThreadId,
+        change: ThreadChange,
+        tx: Option<&mut Tx>,
+    ) -> bool {
+        match change {
+            ThreadChange::Reset => false,
+            ThreadChange::State(state) => {
+                self.apply_thread_state(thread, *state, false, tx);
+                false
+            }
+            ThreadChange::Live(delta) => {
+                self.apply_thread_live(thread, delta);
+                true
+            }
+            ThreadChange::Notice(notice) => {
+                if let Some(tx) = tx {
+                    let tone = notice_tone(notice.severity);
+                    self.show_toast(tx, notice.title, notice.description, tone);
+                }
+                false
+            }
+            ThreadChange::Upsert(entries) => {
+                if self.model.selection.selected() == Some(thread)
+                    && self.model.timeline.far_from_bottom
+                {
+                    self.model.timeline.unseen_activity = true;
+                }
+                self.apply_thread_view(
+                    thread,
+                    ThreadPage {
+                        entries: &entries,
+                        before: None,
+                        reset: false,
+                    },
+                    tx,
+                );
+                true
             }
         }
     }
@@ -251,181 +241,50 @@ impl Desktop {
         live && self.model.selection.selected() == Some(thread)
     }
 
-    fn apply_status_changed(&mut self, status: Status) {
-        if matches!(status, Status::Error(_) | Status::Incompatible(_)) {
-            self.recover_submissions_direct();
-            self.model.timeline.entry_actions.clear();
-            self.model.palette.invalidate();
-            self.model.palette.pages.request = None;
-            for page in &mut self.model.palette.pages.stack {
-                use crate::state::projects::PagePhase;
-                if !matches!(page.phase, PagePhase::Idle) {
-                    page.phase = PagePhase::Idle;
-                    page.error = Some("Server disconnected".into());
-                }
+    fn disconnected(&mut self) {
+        self.recover_submissions_direct();
+        self.model.timeline.entry_actions.clear();
+        self.model.palette.invalidate();
+        self.model.palette.pages.request = None;
+        for page in &mut self.model.palette.pages.stack {
+            use crate::state::projects::PagePhase;
+            if !matches!(page.phase, PagePhase::Idle) {
+                page.phase = PagePhase::Idle;
+                page.error = Some("Server disconnected".into());
             }
-            if let Some(preview) = &mut self.widgets.file_preview
-                && matches!(
-                    preview.body,
-                    crate::timeline::file_preview::FilePreviewBody::Loading
-                )
-            {
-                preview.body = crate::timeline::file_preview::FilePreviewBody::Error(
-                    "Server disconnected".into(),
-                );
-            }
-            self.model.cache.workspace.clear_thread_edits();
-            self.model.composer.model_menu.loading_levels = None;
-            self.abort_draft_writes();
-            self.model.connection.reset_session(SessionId(0));
-            self.model.cache.cancel_pending_history();
-            self.model.selection.watch.close();
         }
-        self.model.connection.status = status;
-    }
-
-    fn apply_connected(&mut self, payload: ConnectedPayload, mut tx: Option<&mut Tx>) {
-        if self
-            .model
-            .connection
-            .environment
-            .as_deref()
-            .is_some_and(|expected| expected != payload.environment)
+        if let Some(preview) = &mut self.widgets.file_preview
+            && matches!(
+                preview.body,
+                crate::timeline::file_preview::FilePreviewBody::Loading
+            )
         {
-            return;
+            preview.body =
+                crate::timeline::file_preview::FilePreviewBody::Error("Server disconnected".into());
         }
-        self.model.connection.reset_session(payload.session);
+        self.model.core.workspace_mut().clear_thread_edits();
+        self.model.composer.model_menu.loading_levels = None;
+        self.abort_draft_writes();
+        self.model.connection.reset_session();
         self.model.cache.cancel_pending_history();
         self.model.selection.watch.close();
-        self.model.connection.live.local_host = payload.local_host;
-        self.model.connection.status = Status::Connected {
-            version: payload.version,
-        };
-        self.model.set_workspace_environment(payload.environment);
-        self.model.connection.environments = payload.environments;
-        let ticket = self.model.tickets.next();
-        crate::model_picker::refresh_harnesses(&mut self.model, ticket, payload.harnesses);
-        if self.model.selection.new_thread().is_none() {
-            if let Some((request, thread)) = payload.watched {
-                self.show_thread(thread, true, tx.as_deref_mut());
-                self.model.selection.watch.begin(request, thread);
-                if let Some(tx) = tx.as_deref_mut() {
-                    tx.focus("draft", false);
-                }
-            } else {
-                self.clear_selection();
-            }
-        }
-        self.apply_workspace_sync(payload.rev, payload.workspace, tx);
-        self.resend_pending_drafts();
     }
 
-    fn apply_workspace_sync(
-        &mut self,
-        rev: u64,
-        mut workspace: WorkspaceSnapshot,
-        tx: Option<&mut Tx>,
-    ) {
-        for thread in &workspace.threads {
-            self.maybe_notify_thread_finished(thread);
+    fn directory(&mut self, removed: Vec<Removed>, tx: Option<&mut Tx>) {
+        let selected = self.model.selection.selected();
+        let fallback = removed
+            .iter()
+            .find(|old| Some(old.thread) == selected)
+            .map(|old| old.parent);
+        for Removed { thread, .. } in removed {
+            self.model.selection.watch.remove(thread);
+            self.model.cache.forget_thread_view(thread);
         }
-        let fallback = self
-            .model
-            .selection
-            .selected()
-            .and_then(|id| self.model.summary(id))
-            .filter(|thread| {
-                !workspace
-                    .threads
-                    .iter()
-                    .any(|current| current.id == thread.id)
-            })
-            .and_then(|old| {
-                let mut ancestor = old.parent.filter(|_| {
-                    old.parent_environment
-                        .as_ref()
-                        .is_none_or(|env| Some(env) == self.model.connection.environment.as_ref())
-                });
-                while let Some(id) = ancestor {
-                    if workspace.threads.iter().any(|current| current.id == id) {
-                        return Some(id);
-                    }
-                    ancestor = self.model.summary(id).and_then(|parent| parent.parent);
-                }
-                None
-            });
-        workspace.projects.sort_unstable_by(|left, right| {
-            left.name.cmp(&right.name).then(left.path.cmp(&right.path))
-        });
-        self.model.cache.workspace.apply_snapshot(rev, workspace);
         self.follow_draft_directory();
-        if self.model.connected()
+        if let Some(fallback) = fallback
+            && self.model.selection.watch.requested().is_none()
+            && selected.is_some_and(|id| self.model.summary(id).is_none())
             && self.model.selection.new_thread().is_none()
-            && self
-                .model
-                .selection
-                .selected()
-                .is_some_and(|id| self.model.summary(id).is_none())
-        {
-            if let Some(id) = fallback {
-                self.select_thread(id, tx);
-            } else {
-                self.clear_selection();
-                self.session().unwatch_thread();
-            }
-        }
-    }
-
-    fn apply_workspace_delta(
-        &mut self,
-        rev: u64,
-        changes: Vec<WorkspaceChange>,
-        tx: Option<&mut Tx>,
-    ) {
-        let mut selected_removed = false;
-        let mut fallback = None;
-        for change in changes {
-            match change {
-                WorkspaceChange::ThreadUpsert { thread } => {
-                    self.maybe_notify_thread_finished(&thread);
-                    self.model
-                        .cache
-                        .workspace
-                        .apply_change(WorkspaceChange::ThreadUpsert { thread });
-                }
-                WorkspaceChange::ThreadRemoved { thread } => {
-                    self.model.selection.watch.remove(thread);
-                    if self.model.selection.selected() == Some(thread) {
-                        selected_removed = true;
-                        fallback = ancestor_fallback(&self.model, thread);
-                    }
-                    self.model
-                        .cache
-                        .workspace
-                        .apply_change(WorkspaceChange::ThreadRemoved { thread });
-                    self.model.cache.forget_thread_view(thread);
-                }
-                change @ (WorkspaceChange::ProjectUpsert { .. }
-                | WorkspaceChange::ProjectRemoved { .. }
-                | WorkspaceChange::DraftSummaryUpsert { .. }
-                | WorkspaceChange::DraftRemoved { .. }
-                | WorkspaceChange::ChildUpsert { .. }
-                | WorkspaceChange::ChildRemoved { .. }
-                | WorkspaceChange::Resync) => {
-                    self.model.cache.workspace.apply_change(change);
-                }
-            }
-        }
-        self.model.cache.workspace.advance_rev(rev);
-        self.follow_draft_directory();
-        if selected_removed
-            && self.model.connected()
-            && self.model.selection.new_thread().is_none()
-            && self
-                .model
-                .selection
-                .selected()
-                .is_some_and(|id| self.model.summary(id).is_none())
         {
             if let Some(id) = fallback.filter(|id| self.model.summary(*id).is_some()) {
                 self.select_thread(id, tx);
@@ -607,16 +466,13 @@ impl Desktop {
         }
     }
 
-    fn apply_select_failed(&mut self, failure: FailedWatch, mut tx: Option<&mut Tx>) {
-        let FailedWatch {
-            request,
-            thread,
-            previous,
-            error,
-        } = failure;
-        if !self.model.selection.watch.fail(request) {
-            return;
-        }
+    fn apply_select_failed(
+        &mut self,
+        thread: ThreadId,
+        previous: Option<ThreadId>,
+        error: &viz_client::Error,
+        mut tx: Option<&mut Tx>,
+    ) {
         match previous {
             Some(previous) if self.model.selection.watch.live() == Some(previous) => {
                 self.show_thread(previous, false, tx.as_deref_mut());
@@ -635,7 +491,12 @@ impl Desktop {
             }
         }
         if let Some(tx) = tx {
-            self.show_toast(tx, "Request failed", Some(error), crate::ui::Tone::Danger);
+            self.show_toast(
+                tx,
+                "Request failed",
+                Some(viz_client::report(error)),
+                crate::ui::Tone::Danger,
+            );
         }
     }
 
@@ -647,22 +508,14 @@ impl Desktop {
         }
     }
 
-    fn maybe_notify_thread_finished(&self, thread: &ThreadSummary) {
-        use ThreadStatus::{Failed, Idle, Working};
-
-        let Some(before) = self.model.summary(thread.id).map(|old| old.status) else {
-            return;
-        };
-        let ran = before == Working;
-        let watched =
-            self.model.disclosure.focused && self.model.selection.selected() == Some(thread.id);
-        if before == thread.status || watched || thread.parent.is_some() {
+    fn notify_thread_finished(&self, thread: &ThreadSummary) {
+        if self.model.disclosure.focused && self.model.selection.selected() == Some(thread.id) {
             return;
         }
         let body = match thread.status {
-            Idle if ran => "Finished",
-            Failed if ran => "Failed",
-            Idle | Working | Failed => return,
+            ThreadStatus::Idle => "Finished",
+            ThreadStatus::Failed => "Failed",
+            ThreadStatus::Working => return,
         };
         if let Some(rt) = self.session().runtime() {
             crate::platform::spawn_notify(&rt, thread.id, thread_title(thread), body);
@@ -676,53 +529,6 @@ struct ThreadPage<'a> {
     entries: &'a [Entry],
     before: Option<EntryId>,
     reset: bool,
-}
-
-/// A failed watch request and the selection it should fall back to.
-struct FailedWatch {
-    request: WatchId,
-    thread: ThreadId,
-    previous: Option<ThreadId>,
-    error: String,
-}
-
-struct ConnectedPayload {
-    session: SessionId,
-    version: String,
-    environment: String,
-    local_host: bool,
-    rev: u64,
-    environments: Vec<Environment>,
-    harnesses: Vec<Harness>,
-    workspace: WorkspaceSnapshot,
-    watched: Option<(WatchId, ThreadId)>,
-}
-
-fn is_active_env(model: &Model, env: &str) -> bool {
-    model
-        .connection
-        .environment
-        .as_deref()
-        .is_none_or(|active| active == env)
-}
-
-fn ancestor_fallback(model: &Model, removed: ThreadId) -> Option<ThreadId> {
-    let old = model.summary(removed)?;
-    let mut ancestor = old.parent.filter(|_| {
-        old.parent_environment
-            .as_ref()
-            .is_none_or(|env| Some(env) == model.connection.environment.as_ref())
-    });
-    // A removed ancestor's summary is gone too, so the walk can only step past
-    // threads still in the replica; a missing one ends the chain.
-    while let Some(id) = ancestor {
-        let summary = model.summary(id)?;
-        if id != removed {
-            return Some(id);
-        }
-        ancestor = summary.parent;
-    }
-    None
 }
 
 const fn notice_tone(severity: viz_client::protocol::NoticeSeverity) -> crate::ui::Tone {
@@ -740,77 +546,30 @@ mod tests {
     //! and reports `thread: None` when the server no longer has it.
 
     use viz_client::{
-        Change, ConnectedThread, SessionEvent, WatchId,
-        protocol::{
-            AttachmentCapabilities, EntryPage, Hello, PROTOCOL_VERSION, Snapshot, ThreadId,
-            ThreadSnapshot, ThreadState, ThreadStatus, WatchGeneration, WorkspaceSnapshot,
-        },
+        Change, ConnectedThread, SessionEvent,
+        protocol::{ThreadId, ThreadSnapshot, ThreadStatus},
     };
 
     use crate::{
         app::Desktop,
-        scenes::fixtures::{THREAD, list},
+        scenes::fixtures::{self, THREAD},
         state::SessionId,
     };
 
-    fn connected(session: u64, watched: Option<ThreadId>) -> SessionEvent {
-        SessionEvent::Connected {
-            session: SessionId(session),
-            hello: Hello {
-                protocol: PROTOCOL_VERSION,
-                version: "test".into(),
-                environment: "local".into(),
-                host: "test-host".parse().expect("valid host id"),
-            },
-            same_host: true,
-            environments: Vec::new(),
-            harnesses: Vec::new(),
-            workspace: Snapshot {
-                stream: WatchGeneration(1),
-                seq: 1,
-                state: WorkspaceSnapshot {
-                    draft_summaries: Vec::new(),
-                    projects: Vec::new(),
-                    threads: list(),
-                    delegated: Vec::new(),
-                },
-            },
-            thread: watched.map(|thread| ConnectedThread {
-                request: WatchId::default(),
-                thread,
-                state: snapshot(),
-            }),
-        }
-    }
-
     fn snapshot() -> Box<ThreadSnapshot> {
         Box::new(ThreadSnapshot {
-            page: EntryPage {
-                entries: Vec::new(),
-                before: None,
-                after: None,
-            },
-            state: ThreadState {
-                status: ThreadStatus::Idle,
-                harness: "claude".into(),
-                project: None,
-                worktree: None,
-                cwd: String::new(),
-                additional_directories: Vec::new(),
-                options: Vec::new(),
-                commands: Vec::new(),
-                attachments: AttachmentCapabilities::default(),
-                can_fork: false,
-                subagents: Vec::new(),
-                background: Vec::new(),
-                cancellable: Vec::new(),
-                live: None,
-                usage: None,
-                requests: Vec::new(),
-                requests_next: None,
-                setup_failure: None,
-            },
+            page: fixtures::empty_page(),
+            state: fixtures::thread_state(),
         })
+    }
+
+    fn connected(session: u64, watched: Option<ThreadId>) -> SessionEvent {
+        fixtures::connected(
+            SessionId(session),
+            Vec::new(),
+            fixtures::list(),
+            watched.map(|id| (id, snapshot())),
+        )
     }
 
     /// A live session with `THREAD` selected, then lost.
@@ -829,7 +588,7 @@ mod tests {
         let mut desktop = lost_with_selection();
         desktop.handle_session_event(connected(2, Some(THREAD)), None);
         assert!(desktop.model.connected());
-        assert_eq!(desktop.model.connection.live.id, SessionId(2));
+        assert!(desktop.model.core.is_current(SessionId(2)));
         assert_eq!(desktop.model.selection.selected(), Some(THREAD));
         assert_eq!(desktop.model.selection.watch.live(), Some(THREAD));
     }

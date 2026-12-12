@@ -185,8 +185,7 @@ fn title(desktop: &Desktop, theme: &Theme) -> El {
                 .map(|parent| (parent, thread.parent_environment.as_deref()))
         })
         .filter(|(parent, env)| {
-            *parent != id
-                || env.is_some_and(|env| Some(env) != model.connection.environment.as_deref())
+            *parent != id || env.is_some_and(|env| Some(env) != model.core.environment())
         })
     else {
         return with_menu(group.children(mark).child(harness).child(title));
@@ -210,7 +209,7 @@ fn title(desktop: &Desktop, theme: &Theme) -> El {
 /// parent's environment name when it runs elsewhere.
 fn breadcrumb(desktop: &Desktop, parent: ThreadId, environment: Option<&str>, theme: &Theme) -> El {
     let model = &desktop.model;
-    let remote = environment.filter(|env| Some(*env) != model.connection.environment.as_deref());
+    let remote = environment.filter(|env| Some(*env) != model.core.environment());
     let label = remote.unwrap_or_else(|| model.title(parent)).to_owned();
     let mark = remote.is_none().then(|| {
         ui::harness_mark(

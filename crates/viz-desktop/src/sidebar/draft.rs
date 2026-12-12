@@ -5,7 +5,7 @@ use rune_kit::IconButtonVariant;
 
 use crate::{
     app::Desktop,
-    state::{DraftPreview, ProjectFilter, Status},
+    state::{DraftPreview, Link, ProjectFilter},
     theme::{HAIRLINE, ICON_MD, ICON_SMALL, RADIUS_CARD, S4, S6, S8, S10, S16, Size, Theme},
     ui,
 };
@@ -20,7 +20,7 @@ pub(super) fn draft_card(desktop: &Desktop, draft: &DraftPreview, theme: &Theme)
     let project = draft
         .project_path
         .as_deref()
-        .and_then(|path| desktop.model.cache.project(path));
+        .and_then(|path| desktop.model.core.workspace().project(path));
     let project_name = project.map_or("No project", |project| project.name.as_str());
     let id = draft.id;
     let mut card = col()
@@ -131,7 +131,7 @@ pub(super) fn draft_card(desktop: &Desktop, draft: &DraftPreview, theme: &Theme)
 )]
 pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
     let model = &desktop.model;
-    if matches!(model.connection.status, Status::Connecting) && model.cache.thread_count() == 0 {
+    if matches!(model.core.link(), Link::Connecting) && model.core.workspace().thread_count() == 0 {
         return col()
             .key("sidebar-loading")
             .w_full()
@@ -139,7 +139,7 @@ pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
             .py(S8)
             .child(ui::skeleton_rows("sidebar-skeleton", 4, 56.0, theme));
     }
-    if matches!(model.connection.status, Status::Error(_)) && model.cache.thread_count() == 0 {
+    if matches!(model.core.link(), Link::Failed(_)) && model.core.workspace().thread_count() == 0 {
         return col()
             .key("sidebar-offline")
             .role("status")
@@ -173,7 +173,8 @@ pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
         ),
         ProjectFilter::Project(path) => {
             let name = model
-                .cache
+                .core
+                .workspace()
                 .project(path)
                 .map_or(path.as_str(), |project| project.name.as_str());
             (

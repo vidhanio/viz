@@ -15,7 +15,7 @@ use viz_client::{
 use super::Desktop;
 use crate::{
     state::{
-        DraftData, NewThread, PaneSwitch, Picker, SessionId, Status, draft_branch_options,
+        DraftData, NewThread, PaneSwitch, Picker, draft_branch_options,
         drafts::wire_prompt,
         home_project_options,
         shell::ActiveTarget,
@@ -420,7 +420,7 @@ impl Desktop {
         tx: Option<&mut Tx>,
     ) {
         self.model.sidebar.footer_menu = None;
-        if self.model.connection.environment.as_deref() == Some(environment.as_str()) {
+        if self.model.core.environment() == Some(environment.as_str()) {
             if let Some(thread) = thread {
                 self.select_thread(thread, tx);
             } else {
@@ -431,10 +431,9 @@ impl Desktop {
         self.recover_submissions_direct();
         self.leave_draft();
         self.abort_draft_writes();
-        self.model.connection.reset_session(SessionId(0));
+        self.model.connection.reset_session();
         self.model.cache.cancel_pending_history();
-        self.model.connection.status = Status::Connecting;
-        self.model.set_workspace_environment(environment.clone());
+        self.update_core(viz_client::core::Msg::Switch(environment.clone()), None);
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
         self.model.selection.switch = PaneSwitch::Cut;
         self.model.selection.watch.close();
@@ -455,7 +454,7 @@ impl Desktop {
     /// Retries connecting to the server immediately.
     pub fn reconnect(&mut self, tx: &mut Tx) {
         self.model.cache.cancel_pending_history();
-        self.model.connection.status = Status::Connecting;
+        self.update_core(viz_client::core::Msg::Retry, None);
         self.session().reconnect();
         self.finish_mutation(Some(tx), false);
     }
@@ -510,7 +509,10 @@ impl Desktop {
         let mut summary = self.model.summary(thread).cloned()?;
         mutate(&mut summary);
         let ticket = self.model.tickets.next();
-        self.model.cache.workspace.hold_thread_edit(ticket, summary);
+        self.model
+            .core
+            .workspace_mut()
+            .hold_thread_edit(ticket, summary);
         Some(ticket)
     }
 
@@ -526,7 +528,11 @@ impl Desktop {
             move |desktop, tx, res| {
                 if desktop.model.selection.watch != watch {
                     if let Some(ticket) = op_id {
-                        desktop.model.cache.workspace.finish_thread_edit(ticket);
+                        desktop
+                            .model
+                            .core
+                            .workspace_mut()
+                            .finish_thread_edit(ticket);
                     }
                     return;
                 }
@@ -535,15 +541,15 @@ impl Desktop {
                         if let Some(op_id) = op_id {
                             desktop
                                 .model
-                                .cache
-                                .workspace
+                                .core
+                                .workspace_mut()
                                 .acknowledge_thread_edit(op_id, reply.rev);
                         }
                     }
                     Err(viz_client::Error::Closed(_)) => {}
                     Err(err) => {
                         if let Some(op_id) = op_id {
-                            desktop.model.cache.workspace.finish_thread_edit(op_id);
+                            desktop.model.core.workspace_mut().finish_thread_edit(op_id);
                         }
                         desktop.show_toast(
                             tx,
@@ -557,7 +563,7 @@ impl Desktop {
         );
         if !sent {
             if let Some(op_id) = op_id {
-                self.model.cache.workspace.finish_thread_edit(op_id);
+                self.model.core.workspace_mut().finish_thread_edit(op_id);
             }
             self.show_toast(
                 tx,
@@ -641,7 +647,7 @@ impl Desktop {
         self.model.composer.home_project.highlighted = 0;
         self.widgets.home_project_query.clear();
         let project = path
-            .and_then(|path| self.model.cache.project(path))
+            .and_then(|path| self.model.core.workspace().project(path))
             .cloned();
         if let Some(thread) = self.model.editable_launch() {
             thread.set_project(project.as_ref());

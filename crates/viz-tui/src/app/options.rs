@@ -645,7 +645,7 @@ fn choose_worktree(app: &mut App, target: WorktreeTarget) {
 }
 
 pub fn open_environments(app: &mut App) {
-    if app.environments.is_empty() {
+    if app.core.environments().is_empty() {
         app.waiting = Waiting::Environments;
         app.fetch_environments();
         app.flash("Loading environments…");
@@ -653,7 +653,8 @@ pub fn open_environments(app: &mut App) {
     }
     app.waiting = Waiting::None;
     let items: Vec<Item<Choice>> = app
-        .environments
+        .core
+        .environments()
         .iter()
         .map(|env| {
             let status = match env.status {
@@ -665,7 +666,7 @@ pub fn open_environments(app: &mut App) {
             Item {
                 label: env.id.clone(),
                 detail: status,
-                current: env.id == app.ctx.environment,
+                current: env.id == app.environment(),
                 value: Choice::Environment(env.id.clone()),
             }
         })
@@ -711,9 +712,9 @@ pub fn pick_search(app: &mut App, query: &str, hits: Vec<SearchHit>) {
         .filter(|hit| seen.insert(hit.thread))
         .map(|hit| Item {
             label: app
-                .workspace
-                .as_ref()
-                .and_then(|workspace| workspace.summary(hit.thread))
+                .core
+                .workspace()
+                .summary(hit.thread)
                 .map_or_else(|| hit.thread.short(), |thread| thread.title.clone()),
             detail: truncate(hit.snippet.trim(), 120),
             current: Some(hit.thread) == app.thread,
@@ -766,7 +767,7 @@ pub(super) fn resume_views(app: &App) -> Vec<ResumeView> {
 }
 
 pub fn open_threads(app: &mut App) {
-    if app.workspace.is_none() {
+    if matches!(app.core.link(), viz_client::core::Link::Connecting) {
         app.flash("Loading threads…");
         return;
     }
@@ -785,11 +786,9 @@ pub fn open_threads(app: &mut App) {
 }
 
 pub(super) fn resume_items(app: &App, view: ResumeView) -> Vec<Item<Choice>> {
-    let Some(workspace) = &app.workspace else {
-        return Vec::new();
-    };
+    let workspace = app.core.workspace();
     let threads = workspace.list_threads(
-        Some(&app.ctx.environment),
+        app.core.environment(),
         ThreadQuery::Resume {
             view,
             here: app.settings.project.as_deref(),
@@ -924,7 +923,7 @@ fn choose_remove_worktree(app: &mut App, path: String, force: bool) {
 }
 
 fn choose_environment(app: &mut App, environment: &str) {
-    if environment == app.ctx.environment {
+    if environment == app.environment() {
         app.flash(format!("Already on {environment}"));
     } else {
         super::draft::leave_draft(app);

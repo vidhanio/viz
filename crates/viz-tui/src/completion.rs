@@ -207,12 +207,9 @@ pub fn match_models(
 
 pub fn match_threads(
     query: &str,
-    workspace: Option<&WorkspaceReplica>,
+    workspace: &WorkspaceReplica,
     current_thread: Option<ThreadId>,
 ) -> Vec<Suggestion> {
-    let Some(workspace) = workspace else {
-        return Vec::new();
-    };
     rank_threads(workspace, current_thread, query, MAX_THREADS)
         .into_iter()
         .map(|entry| {

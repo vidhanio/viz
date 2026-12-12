@@ -446,7 +446,7 @@ impl Desktop {
                 .placement
                 .project
                 .as_deref()
-                .is_some_and(|path| self.model.cache.project(path).is_none());
+                .is_some_and(|path| self.model.core.workspace().project(path).is_none());
             let identity = submission::fingerprint(&environment, &params);
             let target = SubmissionTarget::Launch(Box::new(thread.clone()));
             (

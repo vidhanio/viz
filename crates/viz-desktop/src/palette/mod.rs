@@ -129,7 +129,7 @@ fn result_row(result: PaletteRow<'_>, active: bool, desktop: &Desktop, theme: &T
         && let Some(project) = thread
             .project
             .as_deref()
-            .and_then(|id| model.cache.project(id))
+            .and_then(|id| model.core.workspace().project(id))
     {
         item = item.detail(&project.name);
     }

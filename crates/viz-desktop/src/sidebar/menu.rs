@@ -76,7 +76,7 @@ pub(super) fn thread_context_menu(
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| model.cache.project(path));
+        .and_then(|path| model.core.workspace().project(path));
     let branch = thread
         .worktree
         .as_ref()
@@ -166,11 +166,12 @@ pub(super) fn thread_context_menu(
         MenuEntry::Separator,
     ];
 
-    if model.cache.has_projects() || thread.project.is_some() {
+    if model.core.workspace().has_projects() || thread.project.is_some() {
         let destinations = std::iter::once(destination(thread, None))
             .chain(
                 model
-                    .cache
+                    .core
+                    .workspace()
                     .projects()
                     .map(|project| destination(thread, Some(project))),
             )
@@ -262,7 +263,7 @@ pub(super) fn thread_context_menu(
 /// up front.
 fn shares_worktree(model: &crate::state::Model, thread: ThreadId, path: &str) -> bool {
     let path = std::path::Path::new(path);
-    model.cache.threads().any(|other| {
+    model.core.workspace().threads().any(|other| {
         other.id != thread
             && other
                 .worktree

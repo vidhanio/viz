@@ -99,7 +99,8 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
     let mut options = match &page.view {
         View::Folders => folder_options(page),
         View::Projects => model
-            .cache
+            .core
+            .workspace()
             .projects()
             .map(|project| {
                 OptionRow::new(
@@ -111,8 +112,8 @@ pub fn options(model: &Model, page: &ProjectPage) -> Vec<OptionRow> {
             })
             .collect(),
         View::Environments => model
-            .connection
-            .environments
+            .core
+            .environments()
             .iter()
             .map(|env| {
                 OptionRow::new(&env.id, &ui::FOLDER_TREE, Action::Switch(env.id.clone()))

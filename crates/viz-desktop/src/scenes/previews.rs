@@ -47,7 +47,7 @@ pub(super) fn home_empty(desktop: &mut Desktop) {
 pub(super) fn home_project(desktop: &mut Desktop) {
     seed_workspace(desktop);
     desktop.model.cache.harnesses = vec![home_harness()];
-    let project = desktop.model.cache.project(PROJECT).cloned();
+    let project = desktop.model.core.workspace().project(PROJECT).cloned();
     let draft = NewThread::new(project.as_ref());
     desktop.model.selection.target = ActiveTarget::Draft(Box::new(draft));
     desktop.widgets.draft.focused = true;
@@ -151,7 +151,7 @@ pub(super) fn timeline_working(desktop: &mut Desktop) {
         }];
         state.background = vec![WorkItem::Terminal { id: "watch".into() }];
     }
-    if let Some(summary) = desktop.model.cache.workspace.summary_mut(THREAD) {
+    if let Some(summary) = desktop.model.core.workspace_mut().summary_mut(THREAD) {
         summary.status = ThreadStatus::Working;
     }
     finish_scene(desktop);

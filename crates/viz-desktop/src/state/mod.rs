@@ -76,8 +76,8 @@ pub use self::{
     prefs::Prefs,
     shell::{
         ConnectionState, ContextMenu, ContextMenuTarget, DisclosureState, EntryFetch, FooterMenu,
-        MediaFetch, NewThread, PaneSwitch, SelectionState, SessionId, SidebarEdit, SidebarState,
-        Status, WINDOW_SIZE,
+        Link, MediaFetch, NewThread, PaneSwitch, SelectionState, SessionId, SidebarEdit,
+        SidebarState, WINDOW_SIZE,
     },
     sidebar::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED, UndoTriage,
@@ -132,6 +132,7 @@ pub struct Model {
     pub submissions:
         std::collections::HashMap<submission::SubmissionKey, submission::PendingSubmission>,
     /// Connection status, endpoint, active session, and environment roster.
+    pub core: viz_client::core::Core,
     pub connection: ConnectionState,
     /// The active environment's replica and open thread.
     pub cache: EnvState,
@@ -169,6 +170,7 @@ impl Model {
             git: git::GitState::default(),
             tickets: Ticket::default(),
             submissions: std::collections::HashMap::new(),
+            core: viz_client::core::Core::default(),
             connection: ConnectionState::default(),
             cache: EnvState::default(),
             inactive_views: BTreeMap::new(),
@@ -191,10 +193,10 @@ impl Model {
     #[must_use]
     pub fn draft_here(&self) -> NewThread {
         let (project, register) = viz_client::placement::resolve(
-            self.cache.projects(),
+            self.core.workspace().projects(),
             &self.launch_dir,
             None,
-            self.connection.live.local_host,
+            self.core.same_host(),
         );
         let mut draft = NewThread::new(None);
         draft.launch.set_project(project, register);
@@ -204,18 +206,15 @@ impl Model {
     /// Identity used for local editor state and pending submissions.
     #[must_use]
     pub fn active_env_key(&self) -> &str {
-        self.connection
-            .environment
-            .as_deref()
-            .unwrap_or(DEFAULT_ENV_KEY)
+        self.core.environment().unwrap_or(DEFAULT_ENV_KEY)
     }
 
     /// Whether `env_id` refers to the local server environment advertised in
     /// `hello` (or the default fallback before `hello` arrives).
     #[must_use]
     pub fn is_local_env(&self, env_id: &str) -> bool {
-        self.connection
-            .environments
+        self.core
+            .environments()
             .iter()
             .find(|env| env.id == env_id)
             .map_or_else(
@@ -283,10 +282,10 @@ impl Model {
         }
     }
 
-    /// Drops the old replica when leaving an environment, keeping its editor
-    /// state.
-    pub fn set_workspace_environment(&mut self, environment: String) {
-        let previous = self.active_env_key();
+    /// Park the previous environment's editor state when the core changes
+    /// focus.
+    pub fn swap_environment_view(&mut self, previous: &str) {
+        let environment = self.active_env_key().to_owned();
         if previous != environment {
             let previous = previous.to_owned();
             let local = self.inactive_views.remove(&environment).unwrap_or_default();
@@ -295,19 +294,18 @@ impl Model {
             self.cache = EnvState::default();
             self.cache.local = local;
         }
-        self.connection.environment = Some(environment);
     }
 
     /// Whether the client is connected to a server.
     #[must_use]
     pub const fn connected(&self) -> bool {
-        matches!(self.connection.status, Status::Connected { .. })
+        matches!(self.core.link(), Link::Online(_))
     }
 
     /// Delegated tasks in the active environment.
     #[must_use]
     pub fn delegated(&self) -> &[ChildThread] {
-        self.cache.workspace.delegated()
+        self.core.workspace().delegated()
     }
 
     /// Harnesses advertised by the active environment.
@@ -382,7 +380,7 @@ impl Model {
     /// Summary of `thread` in the active environment, once listed.
     #[must_use]
     pub fn summary(&self, thread: ThreadId) -> Option<&ThreadSummary> {
-        self.cache.summary(thread)
+        self.core.workspace().summary(thread)
     }
 
     /// Display title for `thread` in the sidebar and header.
@@ -411,7 +409,7 @@ impl Model {
     #[must_use]
     pub fn project(&self) -> Option<&Project> {
         let path = self.project_path()?;
-        self.cache.project(path)
+        self.core.workspace().project(path)
     }
 
     /// Whether the currently selected thread has an active running turn.
@@ -503,7 +501,7 @@ impl Model {
             self.can_attach()
         } else {
             self.connected()
-                && self.cache.has_projects()
+                && self.core.workspace().has_projects()
                 && self.connection.live.harness_request.is_none()
                 && self.resolve_launch_harness(None).is_some()
         };
@@ -527,7 +525,8 @@ impl Model {
     /// Whether any non-archived thread in the active environment is unread.
     #[must_use]
     pub fn has_unread(&self) -> bool {
-        self.cache
+        self.core
+            .workspace()
             .threads()
             .any(|thread| thread.lifecycle.unread && !thread.lifecycle.archived)
     }
@@ -536,12 +535,12 @@ impl Model {
     #[must_use]
     pub fn window_title(&self) -> &'static str {
         match (
-            &self.connection.status,
+            self.core.link(),
             self.thread_state().map(|thread| thread.status),
         ) {
-            (Status::Incompatible(_), _) => "viz — Incompatible",
-            (Status::Error(_), _) => "viz — Offline",
-            (Status::Connecting, _) => "viz — Connecting",
+            (Link::Incompatible(_), _) => "viz — Incompatible",
+            (Link::Failed(_), _) => "viz — Offline",
+            (Link::Connecting, _) => "viz — Connecting",
             (_, Some(ThreadStatus::Working)) => "viz — Working",
             (_, Some(ThreadStatus::Failed)) => "viz — Failed",
             _ => "viz",
@@ -552,7 +551,7 @@ impl Model {
     #[must_use]
     pub fn descends(&self, thread: ThreadId, ancestor: ThreadId) -> bool {
         let mut seen = 0;
-        let limit = self.cache.thread_count();
+        let limit = self.core.workspace().thread_count();
         let mut at = self.summary(thread).and_then(|summary| summary.parent);
         while let Some(parent) = at {
             if parent == ancestor {
@@ -582,9 +581,9 @@ impl Model {
         if self.descends(from, to) {
             return PaneSwitch::Out;
         }
-        let environment = self.connection.environment.as_deref();
-        let from = top_level(&self.cache, from, environment);
-        let to = top_level(&self.cache, to, environment);
+        let environment = self.core.environment();
+        let from = top_level(self.core.workspace(), from, environment);
+        let to = top_level(self.core.workspace(), to, environment);
         match outline.positions(from, to) {
             (Some(previous), Some(next)) if next > previous => PaneSwitch::Down,
             (Some(previous), Some(next)) if next < previous => PaneSwitch::Up,

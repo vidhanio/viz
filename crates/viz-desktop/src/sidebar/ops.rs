@@ -35,7 +35,9 @@ impl Desktop {
     /// current thread's project, else placed where the desktop started.
     pub fn sidebar_new_thread(&mut self, tx: &mut Tx) {
         let draft = match &self.model.sidebar.project_filter {
-            ProjectFilter::Project(path) => NewThread::new(self.model.cache.project(path)),
+            ProjectFilter::Project(path) => {
+                NewThread::new(self.model.core.workspace().project(path))
+            }
             ProjectFilter::NoProject => NewThread::new(None),
             ProjectFilter::All => self.model.project().map_or_else(
                 || self.model.draft_here(),
@@ -55,7 +57,7 @@ impl Desktop {
     ) {
         self.model.sidebar.menu = None;
         let resolved = project
-            .and_then(|path| self.model.cache.project(path))
+            .and_then(|path| self.model.core.workspace().project(path))
             .cloned();
         let mut draft = NewThread::new(resolved.as_ref());
         if let (Some(project), Some(branch)) = (&resolved, branch)
@@ -336,7 +338,7 @@ impl Desktop {
             .model
             .sidebar
             .project_filter
-            .accepts(summary.project.as_deref(), &self.model.cache.workspace)
+            .accepts(summary.project.as_deref(), self.model.core.workspace())
         {
             self.model.sidebar.project_filter = ProjectFilter::All;
         }
@@ -346,7 +348,7 @@ impl Desktop {
             }
             Shelf::Settled => {
                 self.model.sidebar.collapsed_shelves.remove("settled");
-                let total = self.model.cache.threads().count();
+                let total = self.model.core.workspace().threads().count();
                 self.model.sidebar.settled_limit = self.model.sidebar.settled_limit.max(total);
             }
             Shelf::Active | Shelf::Archived => {}

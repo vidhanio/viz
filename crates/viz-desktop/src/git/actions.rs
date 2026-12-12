@@ -331,7 +331,7 @@ impl Desktop {
                 (env, res)
             },
             move |desktop, tx, (env, res)| {
-                if desktop.model.connection.environment.as_deref() != Some(env.as_str()) {
+                if desktop.model.core.environment() != Some(env.as_str()) {
                     return;
                 }
                 if desktop

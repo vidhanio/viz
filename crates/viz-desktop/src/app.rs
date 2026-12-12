@@ -285,7 +285,10 @@ impl Desktop {
         F: FnOnce(&mut Self, &mut Tx, T) + Send + 'static,
     {
         let handle = self.session();
-        let Some(live) = handle.live() else {
+        let Some(live) = handle
+            .live()
+            .filter(|live| self.model.core.is_current(live.session))
+        else {
             return false;
         };
         let Some(rt) = handle.runtime() else {
@@ -299,7 +302,7 @@ impl Desktop {
         rt.spawn(async move {
             let result = fut.await;
             ui.update(move |desktop, tx| {
-                if desktop.model.connection.live.id == session_id {
+                if desktop.model.core.is_current(session_id) {
                     on_done(desktop, tx, result);
                     desktop.finish_mutation(Some(tx), false);
                 }
@@ -531,7 +534,7 @@ impl Desktop {
     /// Opens a local workspace directory in the OS file manager on the
     /// blocking pool.
     pub fn inspector_open_local_dir(&mut self, path: String, tx: &mut Tx) {
-        if !self.model.connection.live.local_host {
+        if !self.model.core.same_host() {
             return;
         }
         let started = self.spawn_blocking(
@@ -695,7 +698,10 @@ impl Desktop {
         let current = self.open_draft_prompt();
         let cache = &mut self.model.cache;
         let action = if let Some(id) = id {
-            cache.local.sync.open(id, &cache.workspace, &current)
+            cache
+                .local
+                .sync
+                .open(id, self.model.core.workspace(), &current)
         } else {
             cache.local.sync.close();
             None
@@ -707,7 +713,10 @@ impl Desktop {
     pub(crate) fn follow_draft_directory(&mut self) {
         let current = self.open_draft_prompt();
         let cache = &mut self.model.cache;
-        let action = cache.local.sync.directory(&cache.workspace, &current);
+        let action = cache
+            .local
+            .sync
+            .directory(self.model.core.workspace(), &current);
         self.draft_action(action);
     }
 
@@ -756,8 +765,8 @@ impl Desktop {
         if let Some(thread) = self.model.selection.new_thread()
             && let Some(viz_client::protocol::DraftTarget::Launch(launch)) = self
                 .model
-                .cache
-                .workspace
+                .core
+                .workspace()
                 .draft_summary(thread.id)
                 .map(|summary| summary.target.clone())
         {
@@ -813,7 +822,11 @@ impl Desktop {
         draft: Option<viz_client::protocol::Draft>,
     ) {
         let cache = &mut self.model.cache;
-        if let Some(write) = cache.local.sync.write(id, draft, &cache.workspace) {
+        if let Some(write) = cache
+            .local
+            .sync
+            .write(id, draft, self.model.core.workspace())
+        {
             self.spawn_write_draft(write, Duration::ZERO);
         }
     }
@@ -836,7 +849,10 @@ impl Desktop {
             previous.abort();
         }
         let handle = self.session();
-        let Some(live) = handle.live() else {
+        let Some(live) = handle
+            .live()
+            .filter(|live| self.model.core.is_current(live.session))
+        else {
             return;
         };
         let Some(rt) = handle.runtime() else {
@@ -855,7 +871,7 @@ impl Desktop {
             // `wire_prompt`), so there is nothing to upload.
             let res = viz_client::draft::write_draft(&live.client, write, &[]).await;
             ui.update(move |desktop, tx| {
-                if desktop.model.connection.live.id != session_id {
+                if !desktop.model.core.is_current(session_id) {
                     return;
                 }
                 desktop.draft_write_tasks.remove(&id);

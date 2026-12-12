@@ -290,9 +290,12 @@ pub fn resolve<'a>(
 
 /// The most recently updated top-level thread in `project`.
 #[must_use]
-pub fn latest(threads: &[ThreadSummary], project: Option<&str>) -> Option<ThreadId> {
+pub fn latest<'a>(
+    threads: impl IntoIterator<Item = &'a ThreadSummary>,
+    project: Option<&str>,
+) -> Option<ThreadId> {
     threads
-        .iter()
+        .into_iter()
         .filter(|thread| {
             thread.parent.is_none()
                 && !thread.lifecycle.archived

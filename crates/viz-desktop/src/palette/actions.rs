@@ -177,7 +177,7 @@ impl Desktop {
         }
         match choice {
             PaletteChoice::Project(index) => {
-                let project = self.model.cache.projects().nth(index).cloned();
+                let project = self.model.core.workspace().projects().nth(index).cloned();
                 if let Some(project) = project {
                     self.open_project(&project, tx);
                 }
