@@ -7682,6 +7682,7 @@ impl Pty {
         use rustix::{pty, termios};
 
         let master = pty::openpt(pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY)?;
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
         pty::grantpt(&master)?;
         pty::unlockpt(&master)?;
         let slave = PathBuf::from(std::ffi::OsString::from_vec(
@@ -7795,5 +7796,57 @@ async fn tui_diagnostics_go_to_a_log_while_it_owns_the_terminal() -> Result<()> 
         log.contains("connected to viz server"),
         "the log lacks the connection diagnostic: {log}"
     );
+    stop(&mut server).await
+}
+
+/// Hang up only the display after a frame. The input terminal stays open
+/// so we can inspect its line discipline after the failed redraw.
+#[cfg(feature = "tui")]
+#[tokio::test]
+async fn tui_restores_input_after_display_write_failure() -> Result<()> {
+    use std::io::Read as _;
+
+    use rustix::termios::tcgetattr;
+
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    connect(&mut server, &daemon.endpoint()).await?;
+    let input = Pty::open(100, 30)?;
+    let display = Pty::open(100, 30)?;
+    let original = tcgetattr(&input.master)?;
+    let mut tui = Command::new(env!("CARGO_BIN_EXE_viz"))
+        .current_dir(daemon.root.path())
+        .env_clear()
+        .env("VIZ_SOCKET", daemon.socket.as_path())
+        .env("HOME", daemon.root.path())
+        .env("TERM", "xterm-256color")
+        .stdin(input.terminal()?)
+        .stdout(display.terminal()?)
+        .stderr(input.terminal()?)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut screen = input.screen()?;
+    let frame = tokio::task::spawn_blocking(move || -> Result<fs::File> {
+        let mut master = display.master;
+        let mut seen = Vec::new();
+        let mut buf = [0; 4096];
+        while !String::from_utf8_lossy(&seen).contains("Ask anything") {
+            let n = master.read(&mut buf)?;
+            ensure!(n > 0);
+            seen.extend_from_slice(&buf[..n]);
+        }
+        Ok(master)
+    });
+    let master = time::timeout(Duration::from_secs(15), frame).await???;
+    ensure!(tcgetattr(&input.master)?.local_modes != original.local_modes);
+    drop(master);
+    input.type_keys(b"x")?;
+    let status = time::timeout(Duration::from_secs(10), tui.wait()).await??;
+    ensure!(!status.success());
+    ensure!(
+        tcgetattr(&input.master)?.local_modes == original.local_modes,
+        "raw mode leaked"
+    );
+    until_shown(&mut screen, &mut Vec::new(), "\x1b[?25h").await?;
     stop(&mut server).await
 }

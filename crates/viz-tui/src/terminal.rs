@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    io::{self, Write as _},
+    io::{self, IsTerminal as _, Write as _},
 };
 
 use crossterm::{
@@ -49,10 +49,57 @@ pub struct Frame {
 }
 
 #[derive(Debug)]
+enum Modes {
+    Suspended,
+    Raw,
+    Enhanced,
+}
+
+impl Modes {
+    fn reset(&self, mut out: impl io::Write) -> io::Result<()> {
+        queue!(
+            out,
+            EndSynchronizedUpdate,
+            Show,
+            DisableFocusChange,
+            DisableBracketedPaste
+        )?;
+        if matches!(self, Self::Enhanced) {
+            queue!(out, PopKeyboardEnhancementFlags)?;
+        }
+        out.flush()
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        if matches!(self, Self::Suspended) {
+            return Ok(());
+        }
+        // A broken display must never strand the input terminal in raw mode.
+        disable_raw_mode()?;
+
+        let modes = std::mem::replace(self, Self::Suspended);
+        let result = modes.reset(io::stdout().lock());
+        if result.is_err() && io::stderr().is_terminal() {
+            modes.reset(io::stderr().lock())?;
+        }
+        result
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if let Err(error) = self.modes.restore() {
+            tracing::error!(%error, "restoring terminal");
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Terminal {
     width: u16,
     height: u16,
     keyboard: bool,
+    modes: Modes,
     previous_lines: Vec<RenderedRow>,
     hardware_cursor_row: usize,
     max_lines_rendered: usize,
@@ -63,11 +110,12 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
         install_panic_hook();
-        let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
         let (width, height) = terminal::size()?;
-        let terminal = Self {
+        enable_raw_mode()?;
+        let keyboard = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        let mut terminal = Self {
+            modes: Modes::Raw,
             width,
             height,
             keyboard,
@@ -119,7 +167,7 @@ impl Terminal {
             self.out.extend_from_slice(sequence.as_bytes());
         }
         write_stdout(&self.out)?;
-        self.disable_modes()
+        self.modes.restore()
     }
 
     pub fn suspend(&mut self) -> io::Result<()> {
@@ -132,11 +180,12 @@ impl Terminal {
         }
         queue!(self.out, Show)?;
         write_stdout(&self.out)?;
-        self.disable_modes()
+        self.modes.restore()
     }
 
     pub fn resume(&mut self) -> io::Result<()> {
         enable_raw_mode()?;
+        self.modes = Modes::Raw;
         self.enable_modes()?;
         let (width, height) = terminal::size()?;
         self.resize(width, height);
@@ -271,27 +320,17 @@ impl Terminal {
         Ok(())
     }
 
-    fn enable_modes(&self) -> io::Result<()> {
+    fn enable_modes(&mut self) -> io::Result<()> {
         let mut out = io::stdout().lock();
         queue!(out, EnableBracketedPaste, EnableFocusChange)?;
         if self.keyboard {
+            self.modes = Modes::Enhanced;
             queue!(
                 out,
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
         }
         out.flush()
-    }
-
-    fn disable_modes(&self) -> io::Result<()> {
-        let mut out = io::stdout().lock();
-        if self.keyboard {
-            queue!(out, PopKeyboardEnhancementFlags)?;
-        }
-        queue!(out, DisableFocusChange, DisableBracketedPaste)?;
-        out.flush()?;
-        drop(out);
-        disable_raw_mode()
     }
 }
 
@@ -370,17 +409,9 @@ fn write_stdout(out: &[u8]) -> io::Result<()> {
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let mut out = io::stdout();
-        drop(queue!(
-            out,
-            PopKeyboardEnhancementFlags,
-            DisableFocusChange,
-            DisableBracketedPaste,
-            Show
-        ));
-        drop(out.write_all(b"\r\n"));
-        drop(out.flush());
-        drop(disable_raw_mode());
+        if let Err(error) = Modes::Enhanced.restore() {
+            tracing::error!(%error, "restoring terminal after panic");
+        }
         previous(info);
     }));
 }
