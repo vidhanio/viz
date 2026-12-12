@@ -979,7 +979,9 @@ mod tests {
         let registered = root.join("registered");
         let unregistered = root.join("unregistered");
         std::fs::create_dir_all(registered.join("nested")).expect("project folder");
-        std::fs::create_dir(&unregistered).expect("plain folder");
+        // A checkout of its own, so the folder is its Git root whatever lies
+        // above the temporary directory.
+        std::fs::create_dir_all(unregistered.join(".git")).expect("plain checkout");
         let project = Project {
             id: ProjectId::new(),
             name: "registered".into(),
