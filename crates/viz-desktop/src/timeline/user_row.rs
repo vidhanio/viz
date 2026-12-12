@@ -105,12 +105,21 @@ pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) ->
 
     let mut column = col().w_full().min_w(0.0).items_end().gap(S4);
 
-    match user.cause {
+    match &user.cause {
         PromptCause::Reminder { .. } => {
-            column = column.child(header("reminder-header", &ui::TIMER, "Reminder", theme));
+            column = column.child(header(
+                "reminder-header",
+                &ui::TIMER,
+                "Reminder".into(),
+                theme,
+            ));
+        }
+        PromptCause::Schedule { name, .. } => {
+            let label = format!("Schedule · {name}");
+            column = column.child(header("schedule-header", &ui::TIMER, label, theme));
         }
         PromptCause::User if user.steered => {
-            column = column.child(header("steer-header", &ui::REDO2, "Steer", theme));
+            column = column.child(header("steer-header", &ui::REDO2, "Steer".into(), theme));
         }
         PromptCause::User => {}
     }
@@ -158,7 +167,7 @@ pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) ->
 
 /// The line above a prompt that says what sent it, when not plainly the
 /// user.
-fn header(key: &'static str, glyph: &'static rune::Icon, label: &'static str, theme: &Theme) -> El {
+fn header(key: &'static str, glyph: &'static rune::Icon, label: String, theme: &Theme) -> El {
     row()
         .key(key)
         .gap(S4)

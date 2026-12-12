@@ -8,7 +8,7 @@ use viz_client::{
     protocol::{
         Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CancelReminder,
         CreateBot, ListBots, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
-        ReminderState, RevertBot, ShowBot,
+        ReminderState, RevertBot, ScheduleTiming, ShowBot,
     },
 };
 
@@ -67,7 +67,21 @@ impl BotCommand {
 fn write_bot(out: &mut dyn io::Write, bot: &Bot) -> io::Result<()> {
     match &bot.definition {
         BotDefinition::Valid(settings) => {
-            writeln!(out, "{:<20} {:<24} {}", bot.handle, settings.name, bot.path)
+            writeln!(out, "{:<20} {:<24} {}", bot.handle, settings.name, bot.path)?;
+            settings
+                .schedules
+                .iter()
+                .try_for_each(|schedule| match &schedule.timing {
+                    ScheduleTiming::Cron { cron, tz } => writeln!(
+                        out,
+                        "  schedule {}: {cron} {}",
+                        schedule.name,
+                        tz.as_deref().unwrap_or("(server time)")
+                    ),
+                    ScheduleTiming::Invalid { error } => {
+                        writeln!(out, "  schedule {}: invalid: {error}", schedule.name)
+                    }
+                })
         }
         BotDefinition::Invalid { error } => writeln!(
             out,

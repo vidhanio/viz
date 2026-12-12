@@ -2,26 +2,19 @@
 //!
 //! A reminder is a row until it settles. When it comes due, one transaction
 //! queues its run in the bot's home and marks it fired; a cancel commits
-//! first or not at all, so the first of the two wins. The task that fires
-//! them keeps nothing but when to look next: it reads the due rows again
-//! after every wake, so a reminder that came due while the server was down
-//! fires once it is back.
+//! first or not at all, so the first of the two wins. The timer task reads
+//! the due rows again after every wake, so a reminder that came due while
+//! the server was down fires once it is back.
 
-use std::{sync::Arc, time::Duration};
-
+use jiff::Timestamp;
 use sqlx::SqliteConnection;
-use tokio::sync::mpsc;
 use viz_protocol::{BotHandle, Prompt, Reminder, ReminderId, ReminderState, RunId};
 
-use super::super::{StoredId as _, Workspace, now, runs};
+use super::super::{StoredId as _, Workspace, runs};
 use crate::error::Error;
 
 /// The most a reminder's text holds, in bytes.
 const TEXT_BYTES: usize = 4096;
-
-/// How long a reminder that could not fire waits before it is tried again,
-/// in milliseconds.
-const RETRY_MS: i64 = 60_000;
 
 /// A `reminders` row.
 struct Row {
@@ -48,7 +41,7 @@ impl Row {
         Ok(Reminder {
             id: ReminderId::from_stored(&self.id)?,
             bot: self.bot.parse().map_err(Error::corrupt)?,
-            due: jiff::Timestamp::from_millisecond(self.due).map_err(Error::corrupt)?,
+            due: Timestamp::from_millisecond(self.due).map_err(Error::corrupt)?,
             text: self.text,
             state,
         })
@@ -66,29 +59,12 @@ impl Row {
     }
 }
 
-/// Wakes the reminder task to look again, after a reminder is set.
-#[derive(Debug, Clone)]
-pub(crate) struct Wake(mpsc::UnboundedSender<()>);
-
-impl Wake {
-    pub(in crate::workspace) fn new() -> (Self, mpsc::UnboundedReceiver<()>) {
-        let (wake, woken) = mpsc::unbounded_channel();
-        (Self(wake), woken)
-    }
-
-    fn send(&self) {
-        if self.0.send(()).is_err() {
-            tracing::debug!("no reminder task to wake: the server is closing");
-        }
-    }
-}
-
 impl Workspace {
     /// Sets `bot` a reminder of `text`, due `at`.
     pub(crate) async fn set_reminder(
         &self,
         bot: BotHandle,
-        at: jiff::Timestamp,
+        at: Timestamp,
         text: String,
     ) -> Result<Reminder, Error> {
         let text = text.trim().to_owned();
@@ -122,7 +98,6 @@ impl Workspace {
                 Ok(())
             })
             .await?;
-        self.reminders.send();
         Ok(reminder)
     }
 
@@ -177,59 +152,31 @@ impl Workspace {
             .await
     }
 
-    /// Fires reminders as they come due until the server closes, waking
-    /// early when one is set.
-    pub(in crate::workspace) async fn remind(
-        self: Arc<Self>,
-        mut woken: mpsc::UnboundedReceiver<()>,
-    ) {
-        loop {
-            let next = match self.fire_due().await {
-                Ok(next) => next,
-                Err(error) => {
-                    tracing::warn!(%error, "firing due reminders");
-                    Some(now().saturating_add(RETRY_MS))
-                }
-            };
-            let sleep = async {
-                match next {
-                    Some(at) => {
-                        let wait = u64::try_from(at.saturating_sub(now())).unwrap_or_default();
-                        tokio::time::sleep(Duration::from_millis(wait)).await;
-                    }
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                () = self.closing.cancelled() => return,
-                woke = woken.recv() => if woke.is_none() { return },
-                () = sleep => {}
-            }
-        }
-    }
-
-    /// Fires every reminder due by now, and returns when to look next, in
-    /// Unix milliseconds: when the next comes due, or sooner to try again
-    /// one that could not fire.
-    async fn fire_due(&self) -> Result<Option<i64>, Error> {
-        let started = now();
+    /// Fires every reminder due by `now`, and returns when to look next:
+    /// when the next comes due, or `retry` when one could not fire.
+    pub(super) async fn fire_reminders(
+        &self,
+        now: Timestamp,
+        retry: Timestamp,
+    ) -> Result<Option<Timestamp>, Error> {
+        let now = now.as_millisecond();
         let due = self
             .db
             .read(async move |db| {
                 Ok(sqlx::query!(
                     "SELECT id, bot FROM reminders WHERE state = 'pending' AND due <= ?1
                      ORDER BY due, id",
-                    started
+                    now
                 )
                 .fetch_all(&mut *db)
                 .await?)
             })
             .await?;
-        let mut retry = None;
+        let mut failed = None;
         for row in due {
             if let Err(error) = self.fire(&row.id, &row.bot).await {
                 tracing::warn!(%error, bot = row.bot, "firing a reminder");
-                retry = Some(started.saturating_add(RETRY_MS));
+                failed = Some(retry);
             }
         }
         let later = self
@@ -238,13 +185,16 @@ impl Workspace {
                 Ok(sqlx::query_scalar!(
                     "SELECT min(due) AS \"due: i64\" FROM reminders
                      WHERE state = 'pending' AND due > ?1",
-                    started
+                    now
                 )
                 .fetch_one(&mut *db)
                 .await?)
             })
-            .await?;
-        Ok(later.into_iter().chain(retry).min())
+            .await?
+            .map(Timestamp::from_millisecond)
+            .transpose()
+            .map_err(Error::corrupt)?;
+        Ok(later.into_iter().chain(failed).min())
     }
 
     /// Queues the run of reminder `id` in `bot`'s home, unless it was

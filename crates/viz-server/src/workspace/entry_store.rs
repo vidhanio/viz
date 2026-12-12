@@ -139,19 +139,24 @@ unit_enum!(RunStatus {
 });
 
 /// What sent a stored prompt.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PromptCause {
     User,
     Reminder { reminder: Uuid },
+    Schedule { name: String, at: jiff::Timestamp },
 }
 
-impl From<wire::PromptCause> for PromptCause {
-    fn from(cause: wire::PromptCause) -> Self {
+impl From<&wire::PromptCause> for PromptCause {
+    fn from(cause: &wire::PromptCause) -> Self {
         match cause {
             wire::PromptCause::User => Self::User,
             wire::PromptCause::Reminder { reminder } => Self::Reminder {
                 reminder: reminder.as_uuid(),
+            },
+            wire::PromptCause::Schedule { name, at } => Self::Schedule {
+                name: name.clone(),
+                at: *at,
             },
         }
     }
@@ -164,6 +169,7 @@ impl From<PromptCause> for wire::PromptCause {
             PromptCause::Reminder { reminder } => Self::Reminder {
                 reminder: wire::ReminderId::from_uuid(reminder),
             },
+            PromptCause::Schedule { name, at } => Self::Schedule { name, at },
         }
     }
 }
@@ -195,7 +201,7 @@ impl From<&wire::EntryData> for EntryData {
         match data {
             wire::EntryData::Prompt { prompt, cause } => Self::Prompt {
                 prompt: prompt.into(),
-                cause: (*cause).into(),
+                cause: cause.into(),
             },
             wire::EntryData::Transcript(entry) => Self::Transcript(entry.into()),
             wire::EntryData::ToolUpdate { entry, record } => Self::ToolUpdate {

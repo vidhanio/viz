@@ -923,7 +923,7 @@ impl Transcript {
         let Entry { id, full, data, .. } = entry;
         let mutated_existing = match data {
             EntryData::Prompt { prompt, cause } => {
-                self.fold_prompt(*id, *full, prompt, *cause);
+                self.fold_prompt(*id, *full, prompt, cause.clone());
                 false
             }
             EntryData::Continued | EntryData::Resumed => {

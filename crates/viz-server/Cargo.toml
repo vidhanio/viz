@@ -15,6 +15,7 @@ blake3.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 infer.workspace = true
 jiff.workspace = true
+croner.workspace = true
 listenfd.workspace = true
 mime_guess.workspace = true
 notify.workspace = true

@@ -33,9 +33,9 @@ mod uri;
 
 pub use binding::{InvalidBinding, ThreadBinding};
 pub use bots::{
-    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSettings, CancelReminder,
-    CreateBot, ListBots, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
-    ReminderState, RevertBot, SetReminder, ShowBot,
+    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSchedule, BotSettings,
+    CancelReminder, CreateBot, ListBots, ListReminders, OpenBotHome, ReadBotHistory, Reminder,
+    ReminderList, ReminderState, RevertBot, ScheduleTiming, SetReminder, ShowBot,
 };
 pub use catalog::{
     AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
@@ -111,7 +111,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 44;
+pub const PROTOCOL_VERSION: u32 = 45;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";

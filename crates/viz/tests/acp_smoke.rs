@@ -2157,6 +2157,104 @@ async fn a_bots_reminder_fires_once_in_its_home_unless_cancelled_first() -> Resu
     result.context("reminder test timed out")?
 }
 
+/// A bot's schedule lives in its `bot.toml`: an unreadable one is reported
+/// and skipped, and a readable one fires into the bot's home, each
+/// occurrence once. After downtime only the latest missed occurrence fires.
+#[tokio::test]
+async fn a_bots_schedule_fires_each_occurrence_once_and_only_the_latest_missed() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        connect(&mut server, &endpoint).await?;
+        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "clock"]).await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        fs::write(
+            repo.join("bot.toml"),
+            "name = \"Clock\"\n\n\
+             [[schedule]]\nname = \"tick\"\ncron = \"* * * * * *\"\ntz = \"UTC\"\nprompt = \"tick\"\n\n\
+             [[schedule]]\nname = \"broken\"\ncron = \"not a cron\"\nprompt = \"never\"\n",
+        )?;
+        let (_, shown) = daemon.cli_json(&["bot", "show", "--json", "clock"]).await?;
+        let schedules = &shown["definition"]["valid"]["schedules"];
+        ensure!(
+            schedules[0]["timing"]["cron"]["cron"] == "* * * * * *"
+                && schedules[1]["timing"]["invalid"]["error"].is_string(),
+            "the schedules were not read as written: {shown}"
+        );
+        // The timer task reads schedules when it starts.
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, home) = daemon.cli_json(&["bot", "home", "--json", "clock"]).await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        while occurrences(&client, home).await?.len() < 2 {
+            time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let stopped = jiff::Timestamp::now();
+        stop(&mut server).await?;
+        time::sleep(Duration::from_secs(4)).await;
+        let restarted = jiff::Timestamp::now();
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        // Wait until the schedule has caught up with the restart.
+        let fired = loop {
+            let fired = occurrences(&client, home).await?;
+            if fired.iter().any(|instant| *instant >= restarted) {
+                break fired;
+            }
+            time::sleep(Duration::from_millis(100)).await;
+        };
+        let distinct: std::collections::BTreeSet<_> = fired.iter().collect();
+        ensure!(
+            distinct.len() == fired.len(),
+            "an occurrence fired twice: {fired:?}"
+        );
+        let missed = fired
+            .iter()
+            .filter(|instant| (stopped..restarted).contains(instant))
+            .count();
+        ensure!(
+            missed <= 2,
+            "{missed} occurrences of the downtime fired: {fired:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("schedule test timed out")?
+}
+
+/// The occurrences of schedule `tick` whose prompts started in `home`, in
+/// order.
+async fn occurrences(client: &TestClient, home: ThreadId) -> Result<Vec<jiff::Timestamp>> {
+    let entries = client
+        .request(&ListEntries {
+            thread: home,
+            anchor: EntryAnchor::Latest,
+            limit: Some(200),
+        })
+        .await?
+        .entries;
+    Ok(entries
+        .iter()
+        .filter_map(|entry| match &entry.data {
+            EntryData::Prompt {
+                cause: PromptCause::Schedule { name, at },
+                ..
+            } if name == "tick" => Some(*at),
+            EntryData::Prompt { .. }
+            | EntryData::Transcript(_)
+            | EntryData::ToolUpdate { .. }
+            | EntryData::Run(_)
+            | EntryData::Continued
+            | EntryData::Resumed
+            | EntryData::TaskResult { .. } => None,
+        })
+        .collect())
+}
+
 /// Waits until bot `keeper`'s `reminder` fires, and returns its run.
 async fn fired(daemon: &Daemon, reminder: &str) -> Result<String> {
     loop {

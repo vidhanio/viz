@@ -244,7 +244,7 @@ CREATE TABLE thread_configuration_changes (
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'unprompted', 'reminder')),
+    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'unprompted', 'reminder', 'schedule')),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
     -- The prompt's Markdown; its references are `run_prompt_refs`.
     prompt_text TEXT NOT NULL,
@@ -345,7 +345,7 @@ CREATE TRIGGER runs_retry_an_interrupted_prompt
 BEFORE INSERT ON runs
 WHEN new.retries IS NOT NULL
  AND NOT EXISTS (SELECT 1 FROM runs
-                 WHERE id = new.retries AND kind IN ('prompt', 'reminder')
+                 WHERE id = new.retries AND kind IN ('prompt', 'reminder', 'schedule')
                    AND status = 'interrupted')
 BEGIN
     SELECT RAISE(ABORT, 'a resume retries an interrupted prompt');
@@ -415,6 +415,33 @@ WHEN new.run IS NOT NULL
  AND NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind = 'reminder')
 BEGIN
     SELECT RAISE(ABORT, 'a reminder fires a reminder run');
+END;
+
+-- Each occurrence of a bot's schedule that fired, at most once: the
+-- schedules themselves live only in the bot's `bot.toml`. `scheduled` is
+-- the occurrence (Unix milliseconds), and the latest one per schedule is
+-- where the next is counted from. Its run is gone once its thread is.
+CREATE TABLE schedule_firings (
+    bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
+    scheduled INTEGER NOT NULL,
+    run BLOB UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
+    PRIMARY KEY (bot, name, scheduled)
+) STRICT;
+
+CREATE TRIGGER schedule_firings_fire_a_schedule_run
+BEFORE INSERT ON schedule_firings
+WHEN NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind = 'schedule')
+BEGIN
+    SELECT RAISE(ABORT, 'a firing queues a schedule run');
+END;
+
+CREATE TRIGGER schedule_firings_are_fixed
+BEFORE UPDATE ON schedule_firings
+WHEN new.bot IS NOT old.bot OR new.name IS NOT old.name
+  OR new.scheduled IS NOT old.scheduled OR new.run IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'a firing only loses its run');
 END;
 
 CREATE TABLE run_prompt_refs (

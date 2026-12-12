@@ -1127,7 +1127,7 @@ fn minimal_data(data: &EntryData) -> EntryData {
     match data {
         EntryData::Prompt { cause, .. } => EntryData::Prompt {
             prompt: viz_protocol::Prompt::new(String::new()),
-            cause: *cause,
+            cause: cause.clone(),
         },
         EntryData::Transcript(segment) => EntryData::Transcript(minimal_segment(segment)),
         EntryData::ToolUpdate { entry, record } => EntryData::ToolUpdate {

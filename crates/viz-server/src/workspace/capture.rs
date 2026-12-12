@@ -54,6 +54,9 @@ pub(crate) enum Work {
     Thread(ThreadId),
     /// A delegated task changed. Its driver rechecks it.
     Delegation(RunId),
+    /// A reminder was set or settled. The timer task rechecks when the
+    /// next comes due.
+    Reminders,
 }
 
 /// What a captured column's value names.
@@ -80,6 +83,8 @@ enum Names {
     Work,
     /// A delegated task's ID, whose driver the row is work for.
     Delegation,
+    /// A reminder's ID: the row is work for the timer task.
+    Reminder,
     /// A checkout path. Changing the value changes checkout membership.
     Checkout,
 }
@@ -98,7 +103,8 @@ impl Names {
             | Self::Configuration
             | Self::Delegator
             | Self::Work
-            | Self::Delegation => "BLOB",
+            | Self::Delegation
+            | Self::Reminder => "BLOB",
         }
     }
 }
@@ -173,9 +179,11 @@ const TABLES: &[(&str, Disposition)] = &[
     ("run_prompt_refs", Unobserved),
     // The thread's task reads it when it sends the run's prompt.
     ("run_bot_context", Unobserved),
-    // The reminder task reads them, and a fired one reaches clients as its
-    // run's entry.
-    ("reminders", Unobserved),
+    // A fired one reaches clients as its run's entry.
+    ("reminders", Projected(&[("id", Names::Reminder)])),
+    // The timer task reads them, and a firing reaches clients as its run's
+    // entry. Schedules themselves live in bots' files, which it rereads.
+    ("schedule_firings", Unobserved),
     (
         "run_requests",
         Projected(&[
@@ -380,6 +388,7 @@ impl Names {
             Self::Delegator => Touched::Delegator(value),
             Self::Work => Touched::Work(Work::Thread(ThreadId::from_stored(&value)?)),
             Self::Delegation => Touched::Work(Work::Delegation(RunId::from_stored(&value)?)),
+            Self::Reminder => Touched::Work(Work::Reminders),
             Self::Checkout => Touched::Key(Key::CheckoutPaths),
         })
     }

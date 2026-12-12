@@ -35,6 +35,29 @@ pub struct BotSettings {
     pub harness: Option<String>,
     /// The model it runs, or the harness's default.
     pub model: Option<String>,
+    /// Its `[[schedule]]` tables, in order.
+    pub schedules: Vec<BotSchedule>,
+}
+
+/// A prompt a bot's home gets on a schedule, from a `[[schedule]]` table of
+/// its `bot.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSchedule {
+    /// Unique within the bot; its firings are kept under it.
+    pub name: String,
+    pub prompt: String,
+    pub timing: ScheduleTiming,
+}
+
+/// When a schedule fires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTiming {
+    /// At each occurrence of `cron` in time zone `tz`, the server's own
+    /// when unset.
+    Cron { cron: String, tz: Option<String> },
+    /// Never: the table cannot be read as a schedule.
+    Invalid { error: String },
 }
 
 /// One commit in a bot's history.

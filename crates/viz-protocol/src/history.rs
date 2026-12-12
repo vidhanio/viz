@@ -132,13 +132,15 @@ pub enum EntryData {
 }
 
 /// What sent a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptCause {
     /// Someone wrote it.
     User,
     /// A bot's reminder came due.
     Reminder { reminder: crate::ReminderId },
+    /// A bot's schedule `name` came due for `at`.
+    Schedule { name: String, at: jiff::Timestamp },
 }
 
 /// How a delegated task ended, and where it ran.

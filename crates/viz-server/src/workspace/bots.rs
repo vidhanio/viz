@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use viz_git::{Repository, Signature};
 use viz_protocol::{Bot, BotCommit, BotDefinition, BotHandle, BotSettings, RunId, ThreadId};
 
+use self::schedules::{Schedule, ScheduleFile};
 use super::{
     StoredId as _, Workspace,
     threads::{self, Checkout, NewThread, SavedSession},
@@ -24,6 +25,8 @@ use crate::{error::Error, rpc::CallCtx};
 
 pub(super) mod context;
 pub(crate) mod reminders;
+mod schedules;
+mod timers;
 
 /// The file that makes a directory a bot.
 const SETTINGS: &str = "bot.toml";
@@ -77,6 +80,43 @@ struct SettingsFile {
     name: Option<String>,
     harness: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    schedule: Vec<ScheduleFile>,
+}
+
+/// A bot's `bot.toml`, read.
+struct Definition {
+    handle: BotHandle,
+    path: PathBuf,
+    settings: Result<Settings, toml::de::Error>,
+}
+
+/// A bot's settings, its schedules read.
+struct Settings {
+    name: String,
+    harness: Option<String>,
+    model: Option<String>,
+    schedules: Vec<Schedule>,
+}
+
+impl Definition {
+    fn wire(&self) -> Bot {
+        Bot {
+            handle: self.handle.clone(),
+            path: self.path.display().to_string(),
+            definition: match &self.settings {
+                Ok(settings) => BotDefinition::Valid(BotSettings {
+                    name: settings.name.clone(),
+                    harness: settings.harness.clone(),
+                    model: settings.model.clone(),
+                    schedules: settings.schedules.iter().map(Schedule::wire).collect(),
+                }),
+                Err(error) => BotDefinition::Invalid {
+                    error: error.to_string(),
+                },
+            },
+        }
+    }
 }
 
 impl Bots {
@@ -102,25 +142,12 @@ impl Bots {
 
     /// Every bot, by handle.
     pub(crate) async fn list(&self) -> Result<Vec<Bot>, Error> {
-        let mut entries = match tokio::fs::read_dir(&self.dir).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
         let mut bots = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            let Some(handle) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse().ok())
-            else {
-                continue;
-            };
+        for handle in self.handles().await? {
             if let Some(bot) = self.read(handle).await? {
                 bots.push(bot);
             }
         }
-        bots.sort_by(|left, right| left.handle.cmp(&right.handle));
         Ok(bots)
     }
 
@@ -210,26 +237,68 @@ impl Bots {
 
     /// The bot `handle`, when its directory holds a `bot.toml`.
     async fn read(&self, handle: BotHandle) -> Result<Option<Bot>, Error> {
+        Ok(self
+            .definition(handle)
+            .await?
+            .as_ref()
+            .map(Definition::wire))
+    }
+
+    /// Every bot's schedules, read now; a bot whose `bot.toml` cannot be
+    /// read has none.
+    async fn schedules(&self) -> Result<Vec<(BotHandle, Vec<Schedule>)>, Error> {
+        let mut schedules = Vec::new();
+        for handle in self.handles().await? {
+            if let Some(Definition {
+                settings: Ok(settings),
+                ..
+            }) = self.definition(handle.clone()).await?
+            {
+                schedules.push((handle, settings.schedules));
+            }
+        }
+        Ok(schedules)
+    }
+
+    /// The handles of the directories under the bots' directory.
+    async fn handles(&self) -> Result<Vec<BotHandle>, Error> {
+        let mut entries = match tokio::fs::read_dir(&self.dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut handles = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if let Some(handle) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+            {
+                handles.push(handle);
+            }
+        }
+        handles.sort();
+        Ok(handles)
+    }
+
+    /// Bot `handle`'s `bot.toml`, read, when its directory holds one.
+    async fn definition(&self, handle: BotHandle) -> Result<Option<Definition>, Error> {
         let path = self.dir.join(handle.as_str());
         let text = match tokio::fs::read_to_string(path.join(SETTINGS)).await {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let definition = match toml::from_str::<SettingsFile>(&text) {
-            Ok(file) => BotDefinition::Valid(BotSettings {
-                name: file.name.unwrap_or_else(|| handle.to_string()),
-                harness: file.harness,
-                model: file.model,
-            }),
-            Err(error) => BotDefinition::Invalid {
-                error: error.to_string(),
-            },
-        };
-        Ok(Some(Bot {
+        let settings = toml::from_str::<SettingsFile>(&text).map(|file| Settings {
+            name: file.name.unwrap_or_else(|| handle.to_string()),
+            harness: file.harness,
+            model: file.model,
+            schedules: Schedule::read_all(file.schedule),
+        });
+        Ok(Some(Definition {
             handle,
-            path: path.display().to_string(),
-            definition,
+            path,
+            settings,
         }))
     }
 }
@@ -356,7 +425,14 @@ impl Owner {
                     "name = {name_line}\n\
                      # The harness and model it runs on; the server's defaults when unset.\n\
                      # harness = \"claude\"\n\
-                     # model = \"claude-opus-5-5\"\n"
+                     # model = \"claude-opus-5-5\"\n\
+                     \n\
+                     # A prompt your home gets on a schedule. `tz` is the server's when unset.\n\
+                     # [[schedule]]\n\
+                     # name = \"morning\"\n\
+                     # cron = \"0 9 * * 1-5\"\n\
+                     # tz = \"America/Toronto\"\n\
+                     # prompt = \"Check what needs me today.\"\n"
                 ),
             ),
             (

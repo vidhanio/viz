@@ -1,0 +1,55 @@
+//! The task that fires bots' reminders and schedules.
+//!
+//! It keeps nothing a restart must remember: each time it wakes it reads
+//! the due reminders and every bot's schedules again, fires what is due,
+//! and sleeps until the soonest next one. A commit that sets or settles a
+//! reminder wakes it early, and it looks at least every [`POLL`] for edited
+//! schedules.
+
+use std::{sync::Arc, time::Duration};
+
+use jiff::{SignedDuration, Timestamp};
+use tokio::sync::broadcast;
+
+use super::{
+    super::{Change, Work, Workspace},
+    schedules::FirstSeen,
+};
+
+/// The longest the task sleeps, so an edit to a schedule takes effect.
+const POLL: SignedDuration = SignedDuration::from_mins(1);
+
+/// How long a timer that could not fire waits before it is tried again.
+const RETRY: SignedDuration = SignedDuration::from_mins(1);
+
+impl Workspace {
+    /// Fires reminders and schedules as they come due until the server
+    /// closes. `changes` is subscribed before the first look.
+    pub(in crate::workspace) async fn run_timers(
+        self: Arc<Self>,
+        mut changes: broadcast::Receiver<Change>,
+    ) {
+        let mut first_seen = FirstSeen::new();
+        loop {
+            let now = Timestamp::now();
+            let later = |by: SignedDuration| now.checked_add(by).unwrap_or(Timestamp::MAX);
+            let retry = later(RETRY);
+            let mut next = later(POLL);
+            match self.fire_reminders(now, retry).await {
+                Ok(reminder) => next = next.min(reminder.unwrap_or(next)),
+                Err(error) => tracing::warn!(%error, "firing due reminders"),
+            }
+            match self.fire_schedules(now, retry, &mut first_seen).await {
+                Ok(schedule) => next = next.min(schedule.unwrap_or(next)),
+                Err(error) => tracing::warn!(%error, "firing due schedules"),
+            }
+            let wait =
+                Duration::try_from(next.duration_since(Timestamp::now())).unwrap_or_default();
+            tokio::select! {
+                () = self.closing.cancelled() => return,
+                () = Change::next_touching(&mut changes, &[Work::Reminders]) => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+}
