@@ -19,8 +19,9 @@ use viz_protocol::{
     Reminder, ReminderList, RemoveProject, RemoveWorktree, RenameProject, Reply, RequestBody,
     RequestPage, RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits,
     SearchThreads, SendChild, SendInput, Sent, SetReminder, ShowBot, SpawnChild, StartDream,
-    StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated, TriageThread,
-    Triaged, UpdateThread, WaitChild, WaitResult, WaitThread, WireBytes, WorktreeList, limits,
+    StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated,
+    ThreadsWaited, TriageThread, Triaged, UpdateThread, WaitChild, WaitResult, WaitThread,
+    WaitThreads, WireBytes, WorktreeList, limits,
 };
 
 use super::{CallCtx, Handle, bounded, page_limit, whole};
@@ -164,6 +165,20 @@ impl Handle<WaitThread> for Server {
                 wait_timeout(input.timeout_ms)?,
             )
             .await
+    }
+}
+
+impl Handle<WaitThreads> for Server {
+    async fn handle(&self, _: &CallCtx, input: WaitThreads) -> Result<ThreadsWaited, Error> {
+        if input.waits.len() > limits::MAX_THREAD_WAITS {
+            return Err(Error::invalid(format!(
+                "at most {} waits fit in one call",
+                limits::MAX_THREAD_WAITS
+            )));
+        }
+        let timeout = wait_timeout(Some(input.timeout_ms))?;
+        let ended = self.workspace.wait_runs(input.waits, timeout).await;
+        Ok(ThreadsWaited { ended })
     }
 }
 

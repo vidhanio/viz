@@ -7,7 +7,11 @@
 //! returns the delivery accepted first; the stop then addresses exactly the
 //! run that delivery queued.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
@@ -20,7 +24,8 @@ use viz_protocol::{
     ChildWaited, DeliveryCancelled, IdempotencyKey, LaunchIdentity, LaunchThread, Launched,
     ListRequests, Prompt, ReadRequestBody, RequestBody, RequestBodyView, RequestState, RunId,
     RunRequest, RunState, RunStatus, SendChild, SendInput, SpawnChild, StopScope, StopThread,
-    ThreadId, WaitEnd, WaitResult, WaitThread, WaitUntil,
+    ThreadId, ThreadWait, ThreadWaitEnd, ThreadWaited, ThreadsWaited, WaitEnd, WaitResult,
+    WaitThread, WaitThreads, WaitUntil, limits,
 };
 
 use crate::{
@@ -37,6 +42,9 @@ use crate::{
 const SCAN: Duration = Duration::from_secs(30);
 /// How long one wait for a child lasts before it is repeated.
 const WAIT: Duration = Duration::from_secs(25);
+/// How long one wait for all of a peer's children lasts. A child newly
+/// followed joins the next, so this bounds how late its end can be seen.
+const ROUND: Duration = Duration::from_secs(2);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -48,11 +56,94 @@ pub(crate) struct DispatchRequest {
     reply: oneshot::Sender<Result<ChildThread, Error>>,
 }
 
+/// A wait for a remote child, answered by its peer's waiter once it ends.
+struct Registration {
+    wait: ThreadWait,
+    reply: oneshot::Sender<Result<WaitResult, Error>>,
+}
+
+/// The waits a peer's waiter owes answers to, in the order they take turns.
+#[derive(Default)]
+struct Waiting(Vec<Registration>);
+
+/// One `threads.wait` call's share of a peer's waits.
+struct Round {
+    /// The distinct waits the call carries.
+    waits: Vec<ThreadWait>,
+    /// How many registrations, from the front, those waits cover.
+    covered: usize,
+}
+
+impl Waiting {
+    const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn push(&mut self, registration: Registration) {
+        self.0.push(registration);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Drops waits whose follower gave up and takes the next call's share,
+    /// or `None` when no wait is left.
+    fn round(&mut self) -> Option<Round> {
+        self.0
+            .retain(|registration| !registration.reply.is_closed());
+        let mut waits: Vec<ThreadWait> = Vec::new();
+        let mut covered = 0;
+        for registration in &self.0 {
+            let new = !waits.contains(&registration.wait);
+            if new && waits.len() == limits::MAX_THREAD_WAITS {
+                break;
+            }
+            if new {
+                waits.push(registration.wait);
+            }
+            covered += 1;
+        }
+        (!waits.is_empty()).then_some(Round { waits, covered })
+    }
+
+    /// Answers the registrations whose waits `ended`, then moves the rest of
+    /// `round` behind the waits it left out, so those take the next turn.
+    fn answer(&mut self, ended: Vec<ThreadWaited>, round: &Round) {
+        let mut covered = round.covered;
+        for ThreadWaited { wait, end } in ended {
+            let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.0)
+                .into_iter()
+                .enumerate()
+                .partition(|(_, registration)| registration.wait == wait);
+            covered -= done.iter().filter(|(index, _)| *index < covered).count();
+            self.0 = rest
+                .into_iter()
+                .map(|(_, registration)| registration)
+                .collect();
+            for (_, registration) in done {
+                registration.answer(&end);
+            }
+        }
+        let left = self.0.len();
+        self.0.rotate_left(covered.min(left));
+    }
+}
+
+/// The receiving ends of the owners [`Delegations::resume`] starts.
+pub(crate) struct Inboxes {
+    dispatch: mpsc::UnboundedReceiver<DispatchRequest>,
+    waits: Vec<(String, mpsc::UnboundedReceiver<Registration>)>,
+}
+
 pub(crate) struct Delegations {
     workspace: Arc<Workspace>,
     peers: Arc<Peers>,
     shutdown: CancellationToken,
     dispatch: mpsc::UnboundedSender<DispatchRequest>,
+    /// Each remote environment's waiter, which follows all of its children
+    /// with one request.
+    waiters: BTreeMap<String, mpsc::UnboundedSender<Registration>>,
 }
 
 impl std::fmt::Debug for Delegations {
@@ -62,33 +153,42 @@ impl std::fmt::Debug for Delegations {
 }
 
 impl Delegations {
-    pub(crate) fn new(
-        workspace: Arc<Workspace>,
-        peers: Arc<Peers>,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<DispatchRequest>) {
+    pub(crate) fn new(workspace: Arc<Workspace>, peers: Arc<Peers>) -> (Arc<Self>, Inboxes) {
         let (dispatch, inbox) = mpsc::unbounded_channel();
+        let mut waiters = BTreeMap::new();
+        let mut waits = Vec::new();
+        for (environment, _) in peers.links() {
+            let (waiter, inbox) = mpsc::unbounded_channel();
+            waiters.insert(environment.to_owned(), waiter);
+            waits.push((environment.to_owned(), inbox));
+        }
         (
             Arc::new(Self {
                 workspace,
                 peers,
                 shutdown: CancellationToken::new(),
                 dispatch,
+                waiters,
             }),
-            inbox,
+            Inboxes {
+                dispatch: inbox,
+                waits,
+            },
         )
     }
 
-    pub(crate) fn resume(
-        self: &Arc<Self>,
-        inbox: mpsc::UnboundedReceiver<DispatchRequest>,
-    ) -> JoinHandle<()> {
+    pub(crate) fn resume(self: &Arc<Self>, inboxes: Inboxes) -> JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
+            let Inboxes { dispatch, waits } = inboxes;
             let mut links = JoinSet::new();
             for (environment, link) in service.peers.links() {
                 links.spawn(Arc::clone(&service).follow_link(environment.to_owned(), link));
             }
-            service.supervise(inbox).await;
+            for (environment, inbox) in waits {
+                links.spawn(Arc::clone(&service).follow_peer(environment, inbox));
+            }
+            service.supervise(dispatch).await;
             while let Some(result) = links.join_next().await {
                 result.expect("delegation link task panicked");
             }
@@ -116,6 +216,50 @@ impl Delegations {
             reachable = now;
             if let Err(error) = self.workspace.link_changed(environment.clone(), now).await {
                 tracing::warn!(%environment, error = &error as &dyn std::error::Error, "republishing delegations after a link change");
+            }
+        }
+    }
+
+    /// Follows every child on `environment` with one `threads.wait` at a
+    /// time, answering each registration once its wait ends. A registration
+    /// whose follower gave up is dropped at the next round.
+    async fn follow_peer(
+        self: Arc<Self>,
+        environment: String,
+        mut inbox: mpsc::UnboundedReceiver<Registration>,
+    ) {
+        let mut waiting = Waiting::default();
+        loop {
+            if waiting.is_empty() {
+                tokio::select! {
+                    () = self.shutdown.cancelled() => return,
+                    registration = inbox.recv() => match registration {
+                        Some(registration) => waiting.push(registration),
+                        None => return,
+                    },
+                }
+            }
+            while let Ok(registration) = inbox.try_recv() {
+                waiting.push(registration);
+            }
+            let Some(round) = waiting.round() else {
+                continue;
+            };
+            let call = WaitThreads {
+                waits: round.waits.clone(),
+                timeout_ms: millis(ROUND),
+            };
+            let waited = tokio::select! {
+                () = self.shutdown.cancelled() => return,
+                waited = self.peers.call(&environment, &call, ROUND) => waited,
+            };
+            match waited {
+                Ok(ThreadsWaited { ended }) => waiting.answer(ended, &round),
+                Err(error) => {
+                    // Each follower retries on its own backoff.
+                    tracing::debug!(%environment, error = %viz_rpc::Report(&error), "following children failed");
+                    waiting.clear();
+                }
             }
         }
     }
@@ -564,13 +708,18 @@ impl Delegations {
                 .wait_run(thread, run, WaitUntil::Done, WAIT)
                 .await
         } else {
-            let wait = WaitThread {
-                thread,
-                run,
-                until: WaitUntil::Done,
-                timeout_ms: Some(millis(WAIT)),
-            };
-            self.peers.call(environment, &wait, WAIT).await
+            let waiter = self
+                .waiters
+                .get(environment)
+                .ok_or_else(|| Error::unavailable(format!("unknown environment {environment}")))?;
+            let (reply, ended) = oneshot::channel();
+            let wait = ThreadWait { thread, run };
+            waiter
+                .send(Registration { wait, reply })
+                .map_err(|_closed| Error::unavailable("delegations are shutting down"))?;
+            ended.await.map_err(|_dropped| {
+                Error::unavailable(format!("following children on {environment} failed"))
+            })?
         }
     }
 
@@ -641,7 +790,7 @@ impl Delegations {
                 let read = ReadRequestBody {
                     thread,
                     request: id,
-                    max_bytes: viz_protocol::limits::REQUEST_BODY_BYTES as u64,
+                    max_bytes: limits::REQUEST_BODY_BYTES as u64,
                 };
                 self.peers
                     .call(&task.environment, &read, Duration::ZERO)
@@ -853,6 +1002,23 @@ impl DelegatedRun {
     fn delivery_key(&self) -> Result<IdempotencyKey, Error> {
         IdempotencyKey::try_from(self.id.to_string())
             .map_err(|error| Error::corrupt(error.to_string()))
+    }
+}
+
+impl Registration {
+    /// Answers the follower with how its wait ended on the peer.
+    fn answer(self, end: &ThreadWaitEnd) {
+        let result = match end {
+            ThreadWaitEnd::Done(run) => Ok(WaitResult {
+                run: run.clone(),
+                end: WaitEnd::Done,
+            }),
+            ThreadWaitEnd::Failed(error) => {
+                Err(crate::wire::peer_error(error.code, &error.message))
+            }
+        };
+        // A follower that stopped waiting no longer needs the answer.
+        drop(self.reply.send(result));
     }
 }
 

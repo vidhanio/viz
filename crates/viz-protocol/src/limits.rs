@@ -77,3 +77,6 @@ pub const DEFAULT_FILE_WINDOW_LINES: u32 = 600;
 
 /// Maximum line window size accepted by `files.read`.
 pub const MAX_FILE_WINDOW_LINES: u32 = 2_000;
+
+/// Maximum waits in one `threads.wait`.
+pub const MAX_THREAD_WAITS: usize = 256;

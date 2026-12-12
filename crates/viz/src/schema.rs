@@ -38,6 +38,7 @@ fn kebab(verb: &str) -> String {
 
 macro_rules! schema_rows {
     (@scope OP) => { &["operator"] };
+    (@scope PEER) => { &["peer"] };
     (@scope OP_PEER) => { &["operator", "peer"] };
     (@scope THREAD) => { &["thread"] };
     (@scope OP_THREAD) => { &["operator", "thread"] };

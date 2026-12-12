@@ -2764,6 +2764,73 @@ exec {}\n",
     result.context("shared link test timed out")?
 }
 
+/// A peer's children are followed together, holding none of the requests
+/// the peer takes at once: more children than that all launch and run side
+/// by side, and each one's end is seen promptly.
+#[tokio::test]
+async fn many_remote_children_are_followed_without_holding_the_peer() -> Result<()> {
+    /// More than the origin sends a peer at once.
+    const CHILDREN: usize = 30;
+    /// Well under the 25 seconds a child holding a request would block the
+    /// rest for.
+    const PROMPTLY: Duration = Duration::from_secs(15);
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    let path = origin.fake_ssh(&format!("#!/bin/sh\nexec {}\n", ssh_forward()))?;
+    origin.link_peer("peer", peer.socket.as_path())?;
+    let mut owner = peer.spawn()?;
+    let mut server = origin.command()?.env("PATH", path).spawn()?;
+    let result = time::timeout(Duration::from_secs(120), async {
+        drop(connect(&mut owner, &peer.endpoint()).await?);
+        let client = connect(&mut server, &origin.endpoint()).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let mut children = Vec::new();
+        for index in 0..CHILDREN {
+            let release = origin.root.path().join(format!("release-{index}"));
+            let arguments = json!({
+                "text": format!("hold {}", release.display()),
+                "title": format!("Child {index}"),
+                "environment": "peer",
+                "request_id": format!("child-{index}"),
+            });
+            let spawned = tool(&client, parent, "agent_spawn", arguments).await?;
+            let id: ThreadId = spawned["id"].as_str().context("no child id")?.parse()?;
+            children.push((id, release));
+        }
+
+        time::timeout(PROMPTLY, async {
+            for (_, release) in &children {
+                wait_file(&release.with_extension("started")).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("children waited on each other to launch")??;
+
+        for (_, release) in &children {
+            fs::write(release, "")?;
+        }
+        time::timeout(PROMPTLY, async {
+            for (id, release) in &children {
+                let ended = wait_task(&client, parent, *id).await?;
+                let expected = format!("echo: hold {}", release.display());
+                ensure!(
+                    ended["status"] == "completed" && ended["result"] == expected.as_str(),
+                    "{ended}"
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("children's ends were seen late")??;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    stop(&mut owner).await?;
+    result.context("many remote children test timed out")?
+}
+
 /// The child ID returned while the peer host is unreachable is the ID the
 /// peer eventually stores. A follow-up reuses it while the earlier run remains
 /// readable.

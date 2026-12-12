@@ -123,6 +123,48 @@ pub struct WaitThread {
     pub timeout_ms: Option<u64>,
 }
 
+/// `threads.wait`: wait for any of `waits` to end.
+///
+/// Each wait ends as `thread.wait` with `until: done` would. The call returns
+/// as soon as any ends, with every one ended by then, or with none at the
+/// timeout. One call follows all of a peer's children, so following them
+/// holds one request whatever their number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitThreads {
+    /// At most [`limits::MAX_THREAD_WAITS`](crate::limits::MAX_THREAD_WAITS).
+    pub waits: Vec<ThreadWait>,
+    pub timeout_ms: u64,
+}
+
+/// One wait in a [`WaitThreads`]: for run `run` to end, or without one for
+/// the thread to go idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ThreadWait {
+    pub thread: ThreadId,
+    pub run: Option<RunId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadsWaited {
+    pub ended: Vec<ThreadWaited>,
+}
+
+/// A wait of a [`WaitThreads`] that ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadWaited {
+    pub wait: ThreadWait,
+    pub end: ThreadWaitEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadWaitEnd {
+    /// The work ended; `run` is the run waited for, or the thread's latest.
+    Done(Option<Run>),
+    /// The wait failed, as `thread.wait` would have.
+    Failed(crate::rpc::RpcError),
+}
+
 /// What ends a wait before its timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

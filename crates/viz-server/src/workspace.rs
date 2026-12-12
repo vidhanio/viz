@@ -49,9 +49,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use tokio::time;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{EntryId, RunId, ThreadId};
+use viz_protocol::{EntryId, RunId, ThreadId, ThreadWait, ThreadWaitEnd, ThreadWaited};
 
 pub(crate) use self::{
     broadcast::{Change, WatchLease},
@@ -484,6 +485,48 @@ impl Workspace {
                 () = Change::next_touching(&mut changes, &watched) => {},
             }
         }
+    }
+
+    /// Waits for each of `waits` to end, as [`Self::wait_run`] would, and
+    /// returns once any has: with every wait ended by then, or with none at
+    /// the timeout.
+    pub(crate) async fn wait_runs(
+        &self,
+        waits: Vec<ThreadWait>,
+        timeout: Duration,
+    ) -> Vec<ThreadWaited> {
+        let mut pending: FuturesUnordered<_> = waits
+            .into_iter()
+            .map(|wait| async move {
+                let end = match self
+                    .wait_run(wait.thread, wait.run, WaitUntil::Done, timeout)
+                    .await
+                {
+                    Ok(WaitResult {
+                        end: WaitEnd::TimedOut | WaitEnd::Question(_),
+                        ..
+                    }) => None,
+                    Ok(WaitResult {
+                        run,
+                        end: WaitEnd::Done,
+                    }) => Some(ThreadWaitEnd::Done(run)),
+                    Err(error) => Some(ThreadWaitEnd::Failed(crate::wire::rpc_error(&error))),
+                };
+                end.map(|end| ThreadWaited { wait, end })
+            })
+            .collect();
+        let mut ended = Vec::new();
+        while let Some(end) = pending.next().await {
+            ended.extend(end);
+            if !ended.is_empty() {
+                break;
+            }
+        }
+        // Waits that ended alongside the first are returned with it.
+        while let Some(Some(end)) = pending.next().now_or_never() {
+            ended.extend(end);
+        }
+        ended
     }
 
     /// Stores one whole content-addressed blob and returns its metadata.

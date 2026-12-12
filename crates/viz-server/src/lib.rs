@@ -95,7 +95,7 @@ async fn run(
     let peers = Arc::new(Peers::new(&config));
     let (tool_calls, calls) = tokio::sync::mpsc::unbounded_channel();
     let (workspace, thread_supervisor) = Workspace::open(&config, tool_calls).await?;
-    let (delegations, dispatch) = Delegations::new(Arc::clone(&workspace), Arc::clone(&peers));
+    let (delegations, inboxes) = Delegations::new(Arc::clone(&workspace), Arc::clone(&peers));
     let server = Arc::new(Server::new(
         &config,
         host,
@@ -109,7 +109,7 @@ async fn run(
     let result = async {
         peer_links = Some(peers.resume(&stop));
         workspace.resume(thread_supervisor);
-        supervisor = Some(delegations.resume(dispatch));
+        supervisor = Some(delegations.resume(inboxes));
         tokio::spawn(mcp::host(Arc::clone(&server), calls));
         server.run(&config, unix).await
     }

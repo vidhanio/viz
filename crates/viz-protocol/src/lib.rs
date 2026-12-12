@@ -47,8 +47,9 @@ pub use connections::{
     AnswerChild, CancelChild, CancelDelivery, ChildQuestion, ChildThread, ChildThreads,
     ChildWaited, DeliveryCancelled, Environment, EnvironmentList, EnvironmentStatus, ListChildren,
     ListEnvironments, Notification, ReadChild, ReadChildQuestion, ReadThreadState, Run, RunKind,
-    RunState, RunStatus, SendChild, SpawnChild, ThreadStateResult, Unwatch, WaitChild, WaitEnd,
-    WaitResult, WaitThread, WaitUntil, Watch, WorkspaceChange,
+    RunState, RunStatus, SendChild, SpawnChild, ThreadStateResult, ThreadWait, ThreadWaitEnd,
+    ThreadWaited, ThreadsWaited, Unwatch, WaitChild, WaitEnd, WaitResult, WaitThread, WaitThreads,
+    WaitUntil, Watch, WorkspaceChange,
 };
 pub use drafts::{
     DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSummary, DraftTarget, DraftWritten, ReadDraft,
@@ -114,7 +115,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 53;
+pub const PROTOCOL_VERSION: u32 = 54;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -169,6 +170,7 @@ mod private {
 }
 
 const OP: MethodScope = MethodScope::OPERATOR;
+const PEER: MethodScope = MethodScope::PEER;
 const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER);
 const THREAD: MethodScope = MethodScope::THREAD;
 const OP_THREAD: MethodScope = MethodScope::OPERATOR.union(MethodScope::THREAD);
@@ -286,6 +288,7 @@ macro_rules! operations {
                 service $crate::AnswerChild => "agent.answer", AnsweredRequest, THREAD, plain;
                 service $crate::WaitChild => "agent.wait", ChildWaited, THREAD, plain;
                 service $crate::WaitThread => "thread.wait", WaitResult, OP_PEER, plain;
+                service $crate::WaitThreads => "threads.wait", ThreadsWaited, PEER, plain;
                 service $crate::ReadThreadState => "thread.state", ThreadStateResult, OP_PEER, plain;
                 service $crate::ListRequests => "requests.list", RequestPage, OP_PEER, plain;
                 service $crate::TriageThread => "thread.triage", Triaged, OP_PEER, revisioned;
