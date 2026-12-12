@@ -112,8 +112,29 @@ async fn serve(http: &Http, mut commands: mpsc::UnboundedReceiver<Command>) {
                     tracing::debug!("a send's outcome arrived after its asker left");
                 }
             }
+            Command::Typing { channel } => {
+                if let Err(error) = typing(http, &channel).await {
+                    tracing::debug!(%error, "showing typing");
+                }
+            }
         }
     }
+}
+
+/// Discord's ID for `channel`.
+fn discord_channel(channel: &ChannelId) -> Result<DiscordChannel, SendError> {
+    channel
+        .as_str()
+        .parse()
+        .map(DiscordChannel::new)
+        .map_err(|_bad| SendError::Refused(format!("channel {channel} is not a Discord ID")))
+}
+
+async fn typing(http: &Http, channel: &ChannelId) -> Result<(), SendError> {
+    discord_channel(channel)?
+        .broadcast_typing(http)
+        .await
+        .map_err(|error| SendError::Unanswered(error.to_string()))
 }
 
 async fn send(
@@ -122,15 +143,12 @@ async fn send(
     text: String,
     nonce: String,
 ) -> Result<MessageId, SendError> {
-    let channel: u64 = channel
-        .as_str()
-        .parse()
-        .map_err(|_bad| SendError::Refused(format!("channel {channel} is not a Discord ID")))?;
+    let channel = discord_channel(channel)?;
     let message = CreateMessage::new()
         .content(text)
         .nonce(Nonce::String(nonce))
         .enforce_nonce(true);
-    DiscordChannel::new(channel)
+    channel
         .send_message(http, message)
         .await
         .map(|sent| MessageId::new(sent.id.to_string()))

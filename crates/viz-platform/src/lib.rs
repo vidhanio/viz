@@ -71,6 +71,8 @@ pub enum Command {
         nonce: String,
         sent: oneshot::Sender<Result<MessageId, SendError>>,
     },
+    /// Shows the bot typing in `channel` for the next few seconds.
+    Typing { channel: ChannelId },
 }
 
 /// Why a message may not have been sent.

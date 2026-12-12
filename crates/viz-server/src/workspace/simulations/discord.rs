@@ -22,6 +22,8 @@ struct FakeConnection {
     account: Account,
     events: mpsc::UnboundedSender<Event>,
     commands: mpsc::UnboundedReceiver<Command>,
+    /// The DMs the bot showed itself typing in, in order.
+    typed: Vec<ChannelId>,
 }
 
 /// A send the server asked the fake Discord for, its outcome still owed.
@@ -44,6 +46,7 @@ impl Connector for FakeDiscord {
             account,
             events,
             commands,
+            typed: Vec::new(),
         });
         Box::pin(async move {
             if opened.is_err() {
@@ -60,24 +63,41 @@ impl FakeConnection {
         self.events.send(event).expect("the server listens");
     }
 
-    /// The next send the server asks for.
-    async fn next_send(&mut self) -> Send {
-        let command = tokio::time::timeout(RUN_TIMEOUT, self.commands.recv())
+    /// The next command the server gives.
+    async fn next_command(&mut self) -> Command {
+        tokio::time::timeout(RUN_TIMEOUT, self.commands.recv())
             .await
-            .expect("a send in time")
-            .expect("the connection is open");
-        match command {
-            Command::Send {
-                channel,
-                text,
-                nonce,
-                sent,
-            } => Send {
-                channel,
-                text,
-                nonce,
-                sent,
-            },
+            .expect("a command in time")
+            .expect("the connection is open")
+    }
+
+    /// The next send the server asks for, noting typing on the way.
+    async fn next_send(&mut self) -> Send {
+        loop {
+            match self.next_command().await {
+                Command::Send {
+                    channel,
+                    text,
+                    nonce,
+                    sent,
+                } => {
+                    return Send {
+                        channel,
+                        text,
+                        nonce,
+                        sent,
+                    };
+                }
+                Command::Typing { channel } => self.typed.push(channel),
+            }
+        }
+    }
+
+    /// Waits for the bot to show itself typing in a DM, and returns it.
+    async fn next_typing(&mut self) -> ChannelId {
+        match self.next_command().await {
+            Command::Typing { channel } => channel,
+            Command::Send { text, .. } => panic!("sent {text:?} before typing"),
         }
     }
 
@@ -342,10 +362,12 @@ async fn a_bots_answer_reaches_its_dm_once_across_a_lost_reply() {
         .await
         .expect("send from viz");
     sim.settle(home).await;
-    assert!(
-        discord.commands.try_recv().is_err(),
-        "an answer to viz, or an uncertain part, was sent to Discord"
-    );
+    while let Ok(command) = discord.commands.try_recv() {
+        assert!(
+            matches!(command, Command::Typing { .. }),
+            "an answer to viz, or an uncertain part, was sent to Discord: {command:?}"
+        );
+    }
     assert_eq!(outbox(&sim).await, ["sent", "uncertain"]);
     let shown = sim.ws.show_bot(keeper).await.expect("show the bot");
     assert!(
@@ -358,5 +380,34 @@ async fn a_bots_answer_reaches_its_dm_once_across_a_lost_reply() {
         ),
         "the uncertain part is not shown: {:?}",
         shown.unsent
+    );
+}
+
+/// While a bot's home works on answering a direct message, the bot shows
+/// itself typing in that DM; working for the viz user shows nothing there.
+#[tokio::test]
+async fn a_bot_types_in_the_dm_it_is_answering() {
+    let (sim, mut opened, _keeper, _home) = connected().await;
+    let mut discord = opened.recv().await.expect("a connection");
+    discord.send(Event::Connected);
+    // The home's first prompt carries its files; later ones are the
+    // fixture's commands alone.
+    discord.message("1", "hello");
+    discord
+        .next_send()
+        .await
+        .sent
+        .send(Ok(MessageId::new("900".to_owned())))
+        .expect("sent");
+
+    let release = sim.dir.path().join("release");
+    discord.message("2", &format!("hold {}", release.display()));
+    assert_eq!(discord.next_typing().await.as_str(), "dm");
+    fs::write(&release, "").expect("release the turn");
+    let answer = discord.next_send().await;
+    assert!(
+        answer.text.contains("hold"),
+        "the held turn's answer: {}",
+        answer.text
     );
 }

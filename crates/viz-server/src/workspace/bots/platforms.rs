@@ -11,13 +11,16 @@ use std::{collections::BTreeMap, fmt, future::Future, pin::Pin, sync::Arc, time:
 
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use viz_config::Secret;
-use viz_platform::{Command, DirectMessage, Event, discord::Owner};
-use viz_protocol::{BotHandle, DiscordConnection, DiscordSettings, Prompt, TokenSource};
+use viz_platform::{ChannelId, Command, DirectMessage, Event, discord::Owner};
+use viz_protocol::{BotHandle, DiscordConnection, DiscordSettings, Prompt, ThreadId, TokenSource};
 
-use super::super::{StoredId as _, Workspace, runs};
+use super::{
+    super::{Change, StoredId, Work, Workspace, runs},
+    outbox::Current,
+};
 use crate::error::Error;
 
 /// The longest the owner goes without rereading bots' settings.
@@ -25,6 +28,10 @@ const POLL: Duration = Duration::from_secs(60);
 
 /// The pause after a connection first fails; each failure after doubles it.
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
+
+/// How often the bot shows itself typing while it answers; Discord shows
+/// it for ten seconds.
+const TYPING: Duration = Duration::from_secs(8);
 
 /// The longest pause between attempts to connect.
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
@@ -284,7 +291,7 @@ impl Workspace {
             reports: links.reports.clone(),
             stop: stop.clone(),
         };
-        let changes = self.subscribe();
+        let changes = [self.subscribe(), self.subscribe()];
         self.jobs.spawn(task.run(changes));
         Link::Running {
             account,
@@ -328,14 +335,19 @@ struct LinkTask {
 }
 
 impl LinkTask {
-    /// Keeps the connection and sends the bot's outbox through it, until
-    /// `stop`. `changes` is subscribed before the outbox is first read.
-    async fn run(self, changes: tokio::sync::broadcast::Receiver<super::super::Change>) {
+    /// Keeps the connection, sends the bot's outbox through it, and shows the
+    /// bot typing while it answers, until `stop`. Each of `changes` is
+    /// subscribed before what it wakes is first read.
+    async fn run(self, changes: [broadcast::Receiver<Change>; 2]) {
+        let [delivery_changes, typing_changes] = changes;
         let (current, deliveries) = watch::channel(None);
+        let typing = deliveries.clone();
         tokio::join!(
             self.connect(&current),
             self.workspace
-                .deliver(&self.bot, changes, deliveries, &self.stop),
+                .deliver(&self.bot, delivery_changes, deliveries, &self.stop),
+            self.workspace
+                .keep_typing(&self.bot, typing_changes, typing, &self.stop),
         );
     }
 
@@ -447,5 +459,102 @@ impl Workspace {
                 Ok(())
             })
             .await
+    }
+}
+
+/// Whether a bot's home is answering a direct message.
+enum Answering {
+    /// It has no home yet.
+    Homeless,
+    /// Its home is not running a message's work.
+    Idle { home: ThreadId },
+    /// Its home is running work that answers a message in `channel`.
+    In { home: ThreadId, channel: String },
+}
+
+impl Workspace {
+    /// Shows `bot` typing in a DM while its home works on answering it,
+    /// until `stop`. `changes` is subscribed before the first look.
+    async fn keep_typing(
+        &self,
+        bot: &BotHandle,
+        mut changes: broadcast::Receiver<Change>,
+        current: Current,
+        stop: &CancellationToken,
+    ) {
+        loop {
+            let answering = match self.answering(bot).await {
+                Ok(answering) => answering,
+                Err(error) => {
+                    tracing::warn!(%error, %bot, "reading whether a bot is answering");
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = tokio::time::sleep(TYPING) => continue,
+                    }
+                }
+            };
+            let (wake, refresh) = match answering {
+                Answering::Homeless => (Work::Dreams, None),
+                Answering::Idle { home } => (Work::Thread(home), None),
+                Answering::In { home, channel } => {
+                    show_typing(&current, bot, channel);
+                    (Work::Thread(home), Some(TYPING))
+                }
+            };
+            let wakes = [wake];
+            let refreshed = async {
+                match refresh {
+                    Some(pause) => tokio::time::sleep(pause).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = Change::next_touching(&mut changes, &wakes) => {}
+                () = refreshed => {}
+            }
+        }
+    }
+
+    async fn answering(&self, bot: &BotHandle) -> Result<Answering, Error> {
+        let bot = bot.to_string();
+        let row = self
+            .db
+            .read(async move |db| {
+                Ok(sqlx::query!(
+                    "SELECT t.id AS home,
+                            (SELECT m.channel FROM runs r
+                             JOIN discord_destinations d ON d.run = r.id
+                             JOIN discord_messages m ON m.bot = d.bot AND m.message = d.message
+                             WHERE r.thread = t.id AND r.status = 'running'
+                             LIMIT 1) AS \"channel?: String\"
+                     FROM threads t WHERE t.bot = ?1",
+                    bot
+                )
+                .fetch_optional(&mut *db)
+                .await?)
+            })
+            .await?;
+        let Some(row) = row else {
+            return Ok(Answering::Homeless);
+        };
+        let home = ThreadId::from_stored(&row.home)?;
+        Ok(row
+            .channel
+            .map_or(Answering::Idle { home }, |channel| Answering::In {
+                home,
+                channel,
+            }))
+    }
+}
+
+/// Shows `bot` typing in `channel` through its connection, if it has one.
+fn show_typing(current: &Current, bot: &BotHandle, channel: String) {
+    let Some(connection) = current.borrow().clone() else {
+        return;
+    };
+    let channel = ChannelId::new(channel);
+    if connection.send(Command::Typing { channel }).is_err() {
+        tracing::debug!(%bot, "typing after the connection ended");
     }
 }
