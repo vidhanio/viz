@@ -816,6 +816,46 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     sim.ws.shutdown().await;
 }
 
+#[tokio::test]
+async fn restart_applies_an_idle_harness_switch_without_input() {
+    let sim = Sim::echo().await;
+    let thread = sim
+        .seed_thread("echo", threads::SavedSession::default())
+        .await;
+    let batch = threads::Configuration {
+        id: uuid::Uuid::new_v4(),
+        harness: Some("relay".to_owned()),
+        changes: Vec::new(),
+        after: None,
+    };
+    sim.ws
+        .db
+        .write(async move |tx| super::sessions::stage_configuration(tx, thread, batch).await)
+        .await
+        .expect("commit switch without a supervisor");
+
+    let (sim, supervisor) = sim.restart().await;
+    let mut changes = sim.ws.subscribe();
+    sim.ws.resume(supervisor);
+    tokio::time::timeout(RUN_TIMEOUT, async {
+        loop {
+            let harness = sim
+                .ws
+                .db
+                .read(async move |db| Ok(threads::StoredThread::require(db, thread).await?.harness))
+                .await
+                .expect("read harness");
+            if harness == "relay" {
+                break;
+            }
+            Change::next_touching(&mut changes, &[Work::Thread(thread)]).await;
+        }
+    })
+    .await
+    .expect("idle switch never applied");
+    sim.ws.shutdown().await;
+}
+
 /// 6. Late remote delivery after cancel is fenced (execution count = 0), while
 /// cancel after accepted delivery returns that exact delivery and stops it.
 #[tokio::test]

@@ -3,9 +3,7 @@
 //! sqlx drives SQLite from Tokio without blocking the runtime:
 //!
 //! - Writes run one at a time, in submission order, on one writer task, each in
-//!   a transaction. A write's [`Tx::after`] hooks run on that task right after
-//!   its commit, so what they publish leaves in commit order and before the
-//!   next write starts. A write whose caller stops waiting still runs to
+//!   a transaction. A write whose caller stops waiting still runs to
 //!   completion.
 //! - Reads run on a pool of `query_only` WAL connections, each inside one
 //!   transaction so its statements share a snapshot.
@@ -71,13 +69,13 @@ pub(crate) struct Database {
     path: PathBuf,
 }
 
-/// A write transaction. It derefs to the connection for queries; work that
-/// must happen only once it commits goes in [`Tx::after`].
+/// A write transaction dereferences to its connection for queries.
 pub(crate) struct Tx<'a> {
     connection: &'a mut SqliteConnection,
     after: Vec<Hook>,
     views: &'a mut Views,
     live_change: Option<Record>,
+    pub(super) work: BTreeSet<Work>,
     pub(super) keys: BTreeSet<Key>,
     pub(super) checkouts: Arc<Checkouts>,
     pub(super) peers: Arc<HashSet<String>>,
@@ -165,12 +163,8 @@ impl Tx<'_> {
         Ok(true)
     }
 
-    /// Runs `hook` on the writer task once this transaction commits, before
-    /// any later write begins. Nothing runs if it rolls back.
-    pub(crate) fn after(&mut self, hook: impl FnOnce() + Send + 'static) {
-        self.after_views(move |_| hook());
-    }
-
+    /// Install previews and open or remove watches in commit order so the
+    /// next transaction sees exactly the views belonging to its baseline.
     pub(super) fn after_views(&mut self, hook: impl FnOnce(&mut Views) + Send + 'static) {
         self.after.push(Box::new(hook));
     }
@@ -528,6 +522,7 @@ where
     let mut tx = Tx {
         connection: &mut transaction,
         after: Vec::new(),
+        work: BTreeSet::new(),
         keys: BTreeSet::new(),
         live_change: None,
         checkouts: Arc::clone(&broadcast.checkouts.borrow()),
@@ -540,7 +535,7 @@ where
         touched.extend(rows?);
     }
     let mut keys = std::mem::take(&mut tx.keys);
-    let mut work = BTreeSet::new();
+    let mut work = std::mem::take(&mut tx.work);
     Touched::resolve(&mut tx, touched, &mut keys, &mut work).await?;
     let paths_changed = keys.contains(&Key::CheckoutPaths) && tx.reconcile_membership().await?;
     let mut changes = broadcast.records(&mut tx, keys).await?;

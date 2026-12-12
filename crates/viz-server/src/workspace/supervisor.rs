@@ -35,14 +35,11 @@ use crate::{
 pub(super) enum ThreadMsg {
     /// Durable work for the thread may be ready: reread it.
     Wake,
-    /// Batch `id` was accepted with no input to wait for: apply it now.
-    Configure(Requested),
     Rebind {
         before: Box<threads::Binding>,
         after: threads::Checkout,
         reply: oneshot::Sender<Result<(), Error>>,
     },
-    Title(String),
     CancelWork {
         item: WorkItem,
         reply: oneshot::Sender<Result<(), Error>>,
@@ -51,17 +48,32 @@ pub(super) enum ThreadMsg {
     Close(oneshot::Sender<()>),
 }
 
-/// A configuration batch whose acceptance asked for it to apply now.
-pub(super) struct Requested {
-    pub(super) id: Uuid,
-    /// The caller awaiting its outcome; none for a batch a restart found.
-    pub(super) reply: Option<oneshot::Sender<Result<(), Error>>>,
+type ConfigurationReply = oneshot::Sender<Result<(), Error>>;
+
+/// A cancelled caller or failed write must release its reply channel even
+/// when there will be no configuration outcome.
+struct ConfigurationWaiter<'a> {
+    workspace: &'a Workspace,
+    id: Uuid,
+}
+
+impl Drop for ConfigurationWaiter<'_> {
+    fn drop(&mut self) {
+        drop(
+            self.workspace
+                .supervisor
+                .send(SupervisorMsg::ForgetConfiguration(self.id)),
+        );
+    }
 }
 
 type Inbox = mpsc::UnboundedReceiver<ThreadMsg>;
 type Sender = mpsc::UnboundedSender<ThreadMsg>;
 
 pub(super) enum SupervisorMsg {
+    AwaitConfiguration(ThreadId, Uuid, ConfigurationReply),
+    ForgetConfiguration(Uuid),
+    Configured(Uuid, Result<(), Error>),
     Forward(ThreadId, ThreadMsg),
     Exited(ThreadId, Inbox, Option<oneshot::Sender<()>>),
     Shutdown,
@@ -189,8 +201,8 @@ impl ThreadInbox {
         let mut wake = turn.is_some();
         tokio::pin!(effect);
         loop {
-            if std::mem::take(&mut wake)
-                && let Some(turn) = turn
+            if let Some(turn) = turn
+                && std::mem::take(&mut wake)
                 && let Err(error) = Self::apply_controls(ws, thread, turn, &mut replies).await
             {
                 tracing::error!(%thread, error = %viz_rpc::Report(&error), "applying thread effects");
@@ -200,9 +212,13 @@ impl ThreadInbox {
             tokio::select! {
                 biased;
                 message = self.inbox.recv(), if !self.lifetime.is_cancelled() => {
-                    self.handle_drive_message(ws, turn.is_some(), message, &mut wake);
+                    self.handle_drive_message(ws, message, &mut wake);
                 }
                 result = &mut effect => {
+                    // A wake during an idle effect may supersede its snapshot.
+                    if wake {
+                        self.deferred.push_back(ThreadMsg::Wake);
+                    }
                     return (result, replies.into_ids());
                 }
                 Some(request) = self.events.recv() => {
@@ -233,7 +249,6 @@ impl ThreadInbox {
     fn handle_drive_message(
         &mut self,
         ws: &Workspace,
-        in_turn: bool,
         message: Option<ThreadMsg>,
         wake: &mut bool,
     ) {
@@ -247,17 +262,7 @@ impl ThreadInbox {
                     drop(reply.send(result));
                 });
             }
-            Some(mut message) => {
-                // The claim may have won the race with an idle
-                // configuration. Its intent is already durable.
-                if in_turn
-                    && let ThreadMsg::Configure(Requested { reply, .. }) = &mut message
-                    && let Some(reply) = reply.take()
-                {
-                    drop(reply.send(Ok(())));
-                }
-                self.deferred.push_back(message);
-            }
+            Some(message) => self.deferred.push_back(message),
             None => self.lifetime.cancel(),
         }
     }
@@ -352,6 +357,7 @@ impl Workspace {
         let mut supervisor = Supervisor {
             tasks: HashMap::new(),
         };
+        let mut callers = HashMap::new();
         let mut scan = Some(Instant::now());
         loop {
             tokio::select! {
@@ -360,7 +366,25 @@ impl Workspace {
                     let (Some(message), Some(ws)) = (message, workspace.upgrade()) else { break };
                     match message {
                         SupervisorMsg::Shutdown => break,
-                        SupervisorMsg::Forward(thread, message) => supervisor.forward(&ws, thread, message),
+                        SupervisorMsg::AwaitConfiguration(thread, id, reply) => {
+                            callers.insert(id, (thread, reply));
+                        }
+                        SupervisorMsg::ForgetConfiguration(id) => {
+                            callers.remove(&id);
+                        }
+                        SupervisorMsg::Configured(id, result) => {
+                            if let Some((_, reply)) = callers.remove(&id) {
+                                drop(reply.send(result));
+                            } else if let Err(error) = result {
+                                tracing::warn!(%id, error = %viz_rpc::Report(&error), "applying a configuration");
+                            }
+                        }
+                        SupervisorMsg::Forward(thread, message) => {
+                            if matches!(message, ThreadMsg::Close(_)) {
+                                callers.retain(|_, (owner, _)| *owner != thread);
+                            }
+                            supervisor.forward(&ws, thread, message);
+                        }
                         SupervisorMsg::Exited(thread, inbox, closed) => {
                             supervisor.exited(&ws, thread, inbox, closed);
                         }
@@ -444,10 +468,21 @@ impl Workspace {
             }
             None => {}
         }
-        let ws = Arc::clone(self);
         let id = Uuid::new_v4();
         let (reply, result) = oneshot::channel();
-        self.db
+        // Register before staging so even an already awake actor can reply.
+        self.supervisor
+            .send(SupervisorMsg::AwaitConfiguration(thread, id, reply))
+            .map_err(|error| {
+                tracing::debug!(%error, "the thread supervisor stopped before configuration");
+                supervisor_closed()
+            })?;
+        let _waiter = ConfigurationWaiter {
+            workspace: self,
+            id,
+        };
+        let after = self
+            .db
             .write(async move |tx| {
                 // Earlier input runs first: a batch accepted behind it is
                 // acknowledged now and applied once that input ends.
@@ -459,20 +494,12 @@ impl Workspace {
                     after,
                 };
                 sessions::stage_configuration(tx, thread, batch).await?;
-                tx.after(move || {
-                    if after.is_some() {
-                        drop(reply.send(Ok(())));
-                    } else {
-                        let requested = Requested {
-                            id,
-                            reply: Some(reply),
-                        };
-                        ws.post(thread, ThreadMsg::Configure(requested));
-                    }
-                });
-                Ok(())
+                Ok(after)
             })
             .await?;
+        if after.is_some() {
+            return Ok(());
+        }
         result.await.map_err(|error| {
             tracing::debug!(%error, "the thread supervisor stopped before acknowledging configuration");
             supervisor_closed()
@@ -599,14 +626,6 @@ impl Workspace {
         message: ThreadMsg,
     ) -> bool {
         match message {
-            ThreadMsg::Configure(requested) => {
-                let applied = self
-                    .apply_configurations(thread, mailbox, slot, Some(requested))
-                    .await;
-                if let Err(error) = applied {
-                    tracing::error!(%thread, error = %viz_rpc::Report(&error), "reading thread configuration");
-                }
-            }
             ThreadMsg::Rebind {
                 before,
                 after,
@@ -621,11 +640,6 @@ impl Workspace {
                     drop(reply.send(result));
                     return changed;
                 }
-            }
-            ThreadMsg::Title(title) => {
-                mailbox
-                    .drive(self, thread, None, self.title_session(thread, slot, &title))
-                    .await;
             }
             ThreadMsg::CancelWork { item, reply } => {
                 let control = slot.current.as_ref().map(viz_acp::Session::control);
@@ -677,39 +691,26 @@ impl Workspace {
         result
     }
 
-    /// Applies `thread`'s configuration batches in acceptance order, each
-    /// once it is ready: it waited for input that has since ended, or it is
-    /// `requested`. This is the only place batches apply. Returns whether it
-    /// applied any.
+    /// Applies committed batches in acceptance order once earlier input
+    /// settles.
     async fn apply_configurations(
         self: &Arc<Self>,
         thread: ThreadId,
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
-        mut requested: Option<Requested>,
     ) -> Result<bool, Error> {
         let mut applied = false;
         while !mailbox.lifetime.is_cancelled() {
-            let requested_id = requested.as_ref().map(|requested| requested.id);
             let Some(id) = self
                 .db
-                .read(async move |db| sessions::ready_configuration(db, thread, requested_id).await)
+                .read(async move |db| sessions::ready_configuration(db, thread).await)
                 .await?
             else {
                 break;
             };
             let result = self.apply_configuration(thread, mailbox, slot, id).await;
             applied = true;
-            match requested.take_if(|requested| requested.id == id) {
-                Some(Requested {
-                    reply: Some(reply), ..
-                }) => drop(reply.send(result)),
-                Some(Requested { reply: None, .. }) | None => {
-                    if let Err(error) = result {
-                        tracing::warn!(%thread, error = %viz_rpc::Report(&error), "applying a configuration");
-                    }
-                }
-            }
+            drop(self.supervisor.send(SupervisorMsg::Configured(id, result)));
         }
         Ok(applied)
     }
@@ -733,10 +734,11 @@ impl Workspace {
         if mailbox.lifetime.is_cancelled() {
             return Ok(false);
         }
-        if self
-            .apply_configurations(thread, mailbox, slot, None)
-            .await?
-        {
+        mailbox
+            .drive(self, thread, None, self.title_session(thread, slot))
+            .await
+            .0?;
+        if self.apply_configurations(thread, mailbox, slot).await? {
             return Ok(true);
         }
         let (claim, head) = self

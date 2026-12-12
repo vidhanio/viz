@@ -31,6 +31,7 @@ use crate::{
 
 pub(super) struct SessionSlot {
     pub(super) current: Option<Session>,
+    sent_title: Option<String>,
     updates: Option<watch::Receiver<()>>,
     control: watch::Sender<Option<viz_acp::SessionControl>>,
     events: viz_acp::ClientEvents,
@@ -44,6 +45,7 @@ impl SessionSlot {
         (
             Self {
                 current: None,
+                sent_title: None,
                 updates: None,
                 control,
                 events,
@@ -54,6 +56,7 @@ impl SessionSlot {
 
     /// Releases the session, telling the harness it is closed here.
     pub(super) async fn close(&mut self) {
+        self.sent_title = None;
         self.updates.take();
         self.control.send_replace(None);
         if let Some(session) = self.current.take() {
@@ -212,7 +215,9 @@ impl Workspace {
         };
         slot.updates = Some(updates);
         slot.control.send_replace(Some(running.control()));
-        let session_ref = slot.current.insert(running);
+        slot.current = Some(running);
+        self.title_session(thread, slot).await?;
+        let session_ref = slot.current.as_mut().expect("installed session");
         Ok(Bound {
             session: session_ref,
             harness,
@@ -427,13 +432,36 @@ impl Workspace {
     }
 
     /// Names the thread's open session after the user's title.
-    pub(super) async fn title_session(&self, thread: ThreadId, slot: &SessionSlot, title: &str) {
+    pub(super) async fn title_session(
+        &self,
+        thread: ThreadId,
+        slot: &mut SessionSlot,
+    ) -> Result<(), Error> {
         let Some(session) = slot.current.as_ref().filter(|session| session.is_alive()) else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = session.set_title(title).await {
-            tracing::warn!(%thread, error = &error as &dyn std::error::Error, "naming the ACP session");
+        let title = self
+            .db
+            .read(async move |db| {
+                let id = thread.stored();
+                Ok(sqlx::query_scalar!(
+                    "SELECT title FROM threads WHERE id = ?1 AND user_title = 1",
+                    id
+                )
+                .fetch_optional(db)
+                .await?)
+            })
+            .await?;
+        if title != slot.sent_title {
+            if let Some(title) = &title
+                && let Err(error) = session.set_title(title).await
+            {
+                tracing::warn!(%thread, error = &error as &dyn std::error::Error, "naming the ACP session");
+                return Ok(());
+            }
+            slot.sent_title = title;
         }
+        Ok(())
     }
 }
 
@@ -553,27 +581,20 @@ async fn write_configuration_queue(
     threads::save_session(db, record.id, session).await
 }
 
-/// `thread`'s oldest pending batch, when it may apply: it waited for input
-/// that has since ended, or it is `requested`, a batch accepted with nothing
-/// to wait for. A later batch never applies before an earlier one.
+/// The oldest batch is ready once all input preceding it has settled.
 pub(super) async fn ready_configuration(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    requested: Option<Uuid>,
 ) -> Result<Option<Uuid>, Error> {
     let thread_key = thread.stored();
-    let requested_key = requested.map(|id| id.as_bytes().to_vec());
     sqlx::query_scalar!(
         "SELECT id FROM thread_configurations c
          WHERE thread = ?1
            AND seq = (SELECT min(seq) FROM thread_configurations WHERE thread = ?1)
-           AND (id = ?2
-                OR (after_run IS NOT NULL
-                    AND NOT EXISTS (SELECT 1 FROM runs r
-                                    WHERE r.thread = c.thread AND r.id <= c.after_run
-                                      AND r.status IN ('queued', 'running'))))",
-        thread_key,
-        requested_key
+           AND NOT EXISTS (SELECT 1 FROM runs r
+                           WHERE r.thread = c.thread AND r.id <= c.after_run
+                             AND r.status IN ('queued', 'running'))",
+        thread_key
     )
     .fetch_optional(db)
     .await?
@@ -623,7 +644,10 @@ async fn save_snapshot(
     let title = observed(
         record.title.clone(),
         record.user_title,
-        snapshot.title.as_deref(),
+        snapshot
+            .title
+            .as_deref()
+            .filter(|_| snapshot.title != session.title),
     );
     session.options = match catalogs.catalog(&record.harness) {
         Some(catalog) => catalog.annotate(snapshot.options),

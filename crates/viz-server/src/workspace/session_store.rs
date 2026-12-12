@@ -166,8 +166,7 @@ pub(super) async fn save_additional_directories(
     Ok(())
 }
 
-/// Every pending batch accepted with no earlier input to wait for, in
-/// acceptance order: each waits for the `Configure` message that applies it.
+#[cfg(test)]
 pub(super) async fn pending_configurations(
     db: &mut SqliteConnection,
 ) -> Result<Vec<(ThreadId, Uuid)>, Error> {

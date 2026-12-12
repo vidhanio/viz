@@ -467,7 +467,6 @@ impl Workspace {
             project,
         } = args;
         let changes = Changes { title, project };
-        let ws = Arc::clone(self);
         self.db
             .write_revisioned(async move |tx| {
                 let record = StoredThread::require(tx, thread).await?;
@@ -476,7 +475,12 @@ impl Workspace {
                 if let Patch::Set(project) = &changes.project {
                     projects::StoredProject::require(tx, project).await?;
                 }
-                let harness = record.saved_session().title;
+                // A harness can echo the explicit title we just sent. Clearing
+                // that title must not immediately derive it from the echo.
+                let harness = record
+                    .saved_session()
+                    .title
+                    .filter(|title| !matches!(&current.title, Title::User(user) if user == title));
                 let prompt = match changes.title {
                     Patch::Clear => runs::latest_prompt(tx, thread).await?,
                     Patch::Keep | Patch::Set(_) => None,
@@ -491,12 +495,8 @@ impl Workspace {
                     },
                 )?;
                 save_metadata(tx, thread, &updated).await?;
-                let title = match &updated.title {
-                    Title::User(title) if updated.title != current.title => Some(title.clone()),
-                    Title::User(_) | Title::Derived(_) => None,
-                };
-                if let Some(title) = title {
-                    tx.after(move || ws.post(thread, ThreadMsg::Title(title)));
+                if updated.title != current.title {
+                    tx.work.insert(super::Work::Thread(thread));
                 }
                 Ok(thread_updated(&current, &updated))
             })
@@ -606,8 +606,6 @@ impl Workspace {
         thread: ThreadId,
         worktree: Option<&str>,
     ) -> Result<Binding, Error> {
-        let (reply, closed) = oneshot::channel();
-        let ws = Arc::clone(self);
         let worktree = worktree.map(str::to_owned);
         let binding = self
             .db
@@ -629,13 +627,12 @@ impl Workspace {
                     .execute(&mut **tx)
                     .await?;
                 tx.after_views(move |views| {
-                    ws.post(thread, ThreadMsg::Close(reply));
                     views.remove(thread);
                 });
                 Ok(binding)
             })
             .await?;
-        thread_closed(closed).await?;
+        self.close_thread(thread).await?;
         Ok(binding)
     }
 }
@@ -1123,6 +1120,7 @@ impl StoredThread {
     }
 }
 
+#[cfg(test)]
 pub(in crate::workspace) async fn pending_configurations(
     db: &mut SqliteConnection,
 ) -> Result<Vec<(ThreadId, Uuid)>, Error> {
@@ -2038,13 +2036,15 @@ mod tests {
 }
 
 impl Workspace {
+    /// Archive housekeeping is best effort. A crash after commit can leave
+    /// the saved ACP session out of sync with the thread's archive state.
     pub(crate) async fn triage(
         self: &Arc<Self>,
         request: TriageThread,
     ) -> Result<viz_protocol::Revisioned<Triaged>, Error> {
         let TriageThread { thread, action } = request;
-        let ws = Arc::clone(self);
-        self.db
+        let committed = self
+            .db
             .write_revisioned(async move |tx| {
                 let (prior, activity) = lifecycle(tx, thread).await?;
                 let lifecycle = triage(&prior, action, activity.working, now())?;
@@ -2060,12 +2060,17 @@ impl Workspace {
                     };
                     Some(ThreadMsg::Housekeep(Box::new(binding), command))
                 };
-                if let Some(message) = housekeeping {
-                    tx.after(move || ws.post(thread, message));
-                }
-                Ok(Triaged { prior, lifecycle })
+                Ok((Triaged { prior, lifecycle }, housekeeping))
             })
-            .await
+            .await?;
+        let (value, housekeeping) = committed.value;
+        if let Some(message) = housekeeping {
+            self.post(thread, message);
+        }
+        Ok(viz_protocol::Revisioned {
+            rev: committed.rev,
+            value,
+        })
     }
 }
 

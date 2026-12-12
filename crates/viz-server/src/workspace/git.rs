@@ -986,24 +986,18 @@ impl Workspace {
         before: threads::Binding,
         after: Checkout,
     ) -> Result<(), Error> {
-        let ws = Arc::clone(self);
         let (reply, result) = oneshot::channel();
         self.db
-            .write(async move |tx| {
-                threads::require_thread(tx, thread).await?;
-                tx.after(move || {
-                    ws.post(
-                        thread,
-                        ThreadMsg::Rebind {
-                            before: Box::new(before),
-                            after,
-                            reply,
-                        },
-                    );
-                });
-                Ok(())
-            })
+            .write(async move |tx| threads::require_thread(tx, thread).await)
             .await?;
+        self.post(
+            thread,
+            ThreadMsg::Rebind {
+                before: Box::new(before),
+                after,
+                reply,
+            },
+        );
         result.await.map_err(|error| {
             tracing::debug!(%error, "the thread supervisor stopped before rebinding");
             supervisor_closed()

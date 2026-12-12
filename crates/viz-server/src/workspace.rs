@@ -275,15 +275,6 @@ impl Workspace {
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
         });
-        let configurations = workspace
-            .db
-            .read(async |db| threads::pending_configurations(db).await)
-            .await
-            .map_err(OpenError::Recover)?;
-        for (thread, id) in configurations {
-            let requested = supervisor::Requested { id, reply: None };
-            workspace.post(thread, supervisor::ThreadMsg::Configure(requested));
-        }
         workspace.jobs.spawn(bots_owner);
         let changes = workspace.subscribe();
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);
