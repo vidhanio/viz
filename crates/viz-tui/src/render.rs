@@ -154,7 +154,7 @@ fn task_lines(result: &viz_transcript::TaskResultRow, width: u16) -> Vec<Line<'s
     lines
 }
 
-const fn stop_style(stop_reason: &StopReason) -> Style {
+fn stop_style(stop_reason: &StopReason) -> Style {
     match stop_reason {
         StopReason::EndTurn
         | StopReason::MaxTokens

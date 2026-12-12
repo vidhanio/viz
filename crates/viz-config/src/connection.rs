@@ -26,4 +26,6 @@ pub struct Connection {
 pub struct Client {
     /// The server every client connects to.
     pub server: Connection,
+    /// The base16 schemes the desktop and terminal clients paint with.
+    pub theme: crate::theme::ThemeConfig,
 }

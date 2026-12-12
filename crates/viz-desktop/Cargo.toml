@@ -17,11 +17,9 @@ rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit = { workspace = true, features = ["markdown", "mermaid"] }
 rune-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde-saphyr.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
-toml.workspace = true
 tracing.workspace = true
 viz-client.workspace = true
 viz-draft-markdown.workspace = true

@@ -1,8 +1,8 @@
 //! Locating and loading viz's single TOML configuration file.
 //!
 //! Every component reads the same file and deserializes only its own top-level
-//! table (`[server]`, `[desktop]`). Clients also read the shared
-//! `[client]` table. The file location is, in order: an
+//! table: `[server]`, or the `[client]` table every client shares. The file
+//! location is, in order: an
 //! explicit `--config` path, [`CONFIG_ENV`] (`$VIZ_CONFIG`), then
 //! `$XDG_CONFIG_HOME/viz/config.toml` (default `~/.config/viz/config.toml`).
 //! A missing default file or missing table yields defaults; an explicit
@@ -17,7 +17,7 @@ use std::{
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Client, Error, Result,
+    Error, Result,
     paths::{config_dir, var},
 };
 
@@ -29,11 +29,9 @@ pub const CONFIG_ENV: &str = "VIZ_CONFIG";
 pub enum Component {
     /// `viz server`, table `[server]`.
     Server,
-    /// `viz desktop`, table `[desktop]`.
-    Desktop,
-    /// The terminal client and one-shot commands, which have no table of
-    /// their own.
-    Cli,
+    /// The desktop app, the terminal client, and one-shot commands, which
+    /// share the table `[client]`.
+    Client,
 }
 
 enum ConfigPath {
@@ -134,14 +132,12 @@ impl ConfigPath {
 }
 
 impl Component {
-    /// The top-level table this component reads, or `None` when it has none of
-    /// its own.
+    /// The top-level table this component reads.
     #[must_use]
-    pub const fn table(self) -> Option<&'static str> {
+    pub const fn table(self) -> &'static str {
         match self {
-            Self::Server => Some("server"),
-            Self::Desktop => Some("desktop"),
-            Self::Cli => None,
+            Self::Server => "server",
+            Self::Client => "client",
         }
     }
 
@@ -155,39 +151,7 @@ impl Component {
     pub fn load<T: DeserializeOwned + Default>(self, explicit: Option<&Path>) -> Result<T> {
         let config_path = ConfigPath::resolve(explicit)?;
         let mut file = config_path.read()?;
-        self.table().map_or_else(
-            || Ok(T::default()),
-            |table| config_path.take(&mut file, table),
-        )
-    }
-
-    /// Loads only the shared `[client]` table.
-    ///
-    /// # Errors
-    /// As [`Component::load`].
-    pub fn client(self, explicit: Option<&Path>) -> Result<Client> {
-        let config_path = ConfigPath::resolve(explicit)?;
-        let mut file = config_path.read()?;
-        config_path.take(&mut file, "client")
-    }
-
-    /// Loads the shared `[client]` table together with this component's own
-    /// table, for programs that connect to a server.
-    ///
-    /// # Errors
-    /// As [`Component::load`].
-    pub fn load_client<T: DeserializeOwned + Default>(
-        self,
-        explicit: Option<&Path>,
-    ) -> Result<(Client, T)> {
-        let config_path = ConfigPath::resolve(explicit)?;
-        let mut file = config_path.read()?;
-        let client = config_path.take(&mut file, "client")?;
-        let own = self.table().map_or_else(
-            || Ok(T::default()),
-            |table| config_path.take(&mut file, table),
-        )?;
-        Ok((client, own))
+        config_path.take(&mut file, self.table())
     }
 }
 

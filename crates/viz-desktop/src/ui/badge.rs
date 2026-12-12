@@ -39,7 +39,7 @@ impl Tone {
 
     /// Resolves foreground ink from `theme`.
     #[must_use]
-    pub const fn color(self, theme: &Theme) -> Color {
+    pub fn color(self, theme: &Theme) -> Color {
         match self {
             Self::Neutral => theme.muted,
             Self::Danger => theme.danger,

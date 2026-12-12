@@ -6,7 +6,7 @@ use viz_protocol::Project;
 use super::icons::MESSAGE_SQUARE_DASHED;
 use crate::theme::{Theme, squircle_radius};
 
-/// Stable hash mapping a project name onto one of the nine `project_palette`
+/// Stable hash mapping a project name onto one of the nine `project`
 /// slots (`(h * 31 + cp) % 9`).
 fn project_color_index(name: &str) -> usize {
     name.chars().fold(0usize, |acc, ch| {
@@ -16,7 +16,7 @@ fn project_color_index(name: &str) -> usize {
 
 /// A project's accent color, derived from its name.
 fn project_color(name: &str, theme: &Theme) -> Color {
-    theme.project_palette[project_color_index(name)]
+    theme.project[project_color_index(name)]
 }
 
 /// Extracts one or two lowercase monogram initials from a project name.

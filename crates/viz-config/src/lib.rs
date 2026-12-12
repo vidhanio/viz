@@ -11,6 +11,7 @@ mod paths;
 
 pub use host::local_host_fingerprint;
 mod secret;
+pub mod theme;
 
 pub use secrecy::{ExposeSecret, SecretString};
 

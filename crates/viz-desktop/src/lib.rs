@@ -27,7 +27,6 @@
 mod app;
 mod attachments;
 mod composer;
-mod config;
 mod git;
 mod header;
 mod home;
@@ -60,11 +59,10 @@ use std::{
 use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
 use viz_client::{Endpoint, SessionHandle};
-use viz_config::Component;
+use viz_config::{Component, theme::ThemeConfig};
 
 use crate::{
     app::Desktop,
-    config::DesktopConfig,
     shell::ShellSlots,
     state::{PaletteSearch, WINDOW_SIZE},
     theme::Theme,
@@ -336,20 +334,20 @@ pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
         .then(|| std::env::var("VIZ_SCENE_THEME").ok())
         .flatten();
     let (theme_error, endpoint) = if preview {
-        let _ = theme::install(&DesktopConfig::default().theme, scene_theme.as_deref());
+        let _ = theme::install(&ThemeConfig::default(), scene_theme.as_deref());
         (None, Err(String::new()))
     } else {
-        match Component::Desktop.load_client::<DesktopConfig>(config) {
-            Ok((client, config)) => {
+        match Component::Client.load::<viz_config::Client>(config) {
+            Ok(client) => {
                 let endpoint =
                     Endpoint::from_connection(&client.server).map_err(|error| error.to_string());
                 (
-                    theme::install(&config.theme, scene_theme.as_deref()),
+                    theme::install(&client.theme, scene_theme.as_deref()),
                     endpoint,
                 )
             }
             Err(error) => {
-                let _ = theme::install(&DesktopConfig::default().theme, scene_theme.as_deref());
+                let _ = theme::install(&ThemeConfig::default(), scene_theme.as_deref());
                 let detail = viz_client::report(&error);
                 (Some(detail.clone()), Err(detail))
             }

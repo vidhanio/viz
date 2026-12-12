@@ -6387,9 +6387,11 @@ name = "viz-config"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "proptest",
  "rustix 1.1.6",
  "secrecy",
  "serde",
+ "serde-saphyr",
  "sha2",
  "thiserror 2.0.21",
  "toml",
@@ -6410,11 +6412,9 @@ dependencies = [
  "rune-kit",
  "rune-notify",
  "serde",
- "serde-saphyr",
  "serde_json",
  "tempfile",
  "tokio",
- "toml",
  "tracing",
  "viz-client",
  "viz-config",

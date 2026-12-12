@@ -169,7 +169,7 @@ fn model_row(
             icon(ui::harness_icon(&model.model.harness), ICON).color(if mixed {
                 theme.text
             } else {
-                theme.icon_muted
+                theme.faint
             }),
         )
         .selected(model.selected)

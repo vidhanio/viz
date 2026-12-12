@@ -44,6 +44,7 @@ pub struct Start {
     pub pick: bool,
     pub prompt: Option<String>,
     pub cwd: PathBuf,
+    pub theme: viz_config::theme::ThemeConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,13 +142,13 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
 /// # Errors
 /// Returns an error when the terminal cannot be driven or the session fails.
 pub async fn run(start: Start) -> Result<(), TuiError> {
+    theme::install(&start.theme).map_err(TuiError::Fatal)?;
     let Running {
         mut app,
         events,
         updates,
         prompt,
     } = setup(start).await?;
-    theme::detect();
     let mut terminal = Terminal::enter()?;
     if let Some(prompt) = prompt {
         app.submit_text(&prompt);

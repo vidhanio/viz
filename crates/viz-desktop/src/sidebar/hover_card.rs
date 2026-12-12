@@ -128,7 +128,7 @@ fn hover_metadata(
     );
     meta = meta.child(meta_row(
         if is_remote { &ui::SERVER } else { &ui::MONITOR },
-        if is_remote { theme.remote } else { theme.faint },
+        if is_remote { theme.info } else { theme.faint },
         env_name,
         theme,
     ));

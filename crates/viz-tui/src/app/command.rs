@@ -344,7 +344,7 @@ fn describe_state(app: &App) -> Vec<(&'static str, String)> {
     rows
 }
 
-const fn file_mark(kind: GitFileKind) -> (&'static str, Style) {
+fn file_mark(kind: GitFileKind) -> (&'static str, Style) {
     match kind {
         GitFileKind::Added => ("A", theme::added()),
         GitFileKind::Untracked => ("?", theme::added()),

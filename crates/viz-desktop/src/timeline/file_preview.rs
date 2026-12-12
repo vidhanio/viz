@@ -600,7 +600,7 @@ fn code_line(
             ),
         )
         .children(line.map(|line| {
-            rich(&line.text, theme.syntax.spans(&line.highlights, 0))
+            rich(&line.text, theme.highlight.spans(&line.highlights, 0))
                 .font(theme.mono_small)
                 .py(2.0)
                 .color(theme.text)

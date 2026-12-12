@@ -337,7 +337,7 @@ impl ListRow {
         let icon_color = if self.emphasis.is_active() {
             theme.text
         } else {
-            theme.icon_muted
+            theme.faint
         };
         let leading = self.leading.take().or_else(|| {
             self.leading_icon.map(|glyph| {

@@ -107,7 +107,7 @@ fn single_env_status(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
         .child(ui::dot(dot_color))
         .child(
             icon(machine, ICON_SMALL + 1.0)
-                .color(if open { theme.text } else { theme.icon_muted })
+                .color(if open { theme.text } else { theme.faint })
                 .group_color(theme.text)
                 .a11y_hidden(),
         )

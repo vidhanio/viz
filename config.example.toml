@@ -23,6 +23,21 @@
 # ssh = "user@workstation"
 # remote_socket = "/run/user/1000/viz/rpc.sock"
 
+[client.theme]
+# The desktop app and the terminal client paint with one base16 scheme per
+# appearance: the desktop follows the system's, the terminal client the
+# terminal background's. Pick a built-in scheme for each side.
+# Defaults: dark = "github-dark", light = "github".
+dark = "tokyo-night-dark"
+light = "tokyo-night-light"
+
+# For a custom side, remove its built-in key above. Set `file` under
+# [client.theme.dark] or [client.theme.light] to load tinted-theming YAML, or
+# supply a nested [client.theme.dark.colors] or [client.theme.light.colors]
+# table with all 16 keys base00 through base0F, each a "#RRGGBB" string.
+# [client.theme.dark]
+# file = "~/.config/viz/themes/mine.yaml"
+
 [server]
 # Local clients connect over a private 0600 Unix socket by default
 # (same runtime-directory fallbacks as [client.server]).
@@ -69,16 +84,3 @@
 # name = "Oh My Pi"
 # command = "omp"
 # args = ["acp"]
-
-[desktop.theme]
-# Follows the system appearance. Pick a built-in base16 scheme for each side.
-# Defaults: dark = "github-dark", light = "github".
-dark = "tokyo-night-dark"
-light = "tokyo-night-light"
-
-# For a custom side, remove its built-in key above. Set `file` under
-# [desktop.theme.dark] or [desktop.theme.light] to load tinted-theming YAML, or
-# supply a nested [desktop.theme.dark.colors] or [desktop.theme.light.colors]
-# table with all 16 keys base00 through base0F, each a "#RRGGBB" string.
-# [desktop.theme.dark]
-# file = "~/.config/viz/themes/mine.yaml"

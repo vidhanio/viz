@@ -551,7 +551,7 @@ fn file_row(
     )
 }
 
-const fn status_mark(kind: GitFileKind, theme: &Theme) -> (&'static str, Color) {
+fn status_mark(kind: GitFileKind, theme: &Theme) -> (&'static str, Color) {
     match kind {
         GitFileKind::Added => ("A", theme.success),
         GitFileKind::Untracked => ("U", theme.success),

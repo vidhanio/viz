@@ -228,8 +228,12 @@ impl Setup {
             let path = viz_config::SocketPath::new(path.into()).map_err(Error::SocketEnv)?;
             return Ok(Endpoint::Unix(path));
         }
-        let client = Component::Cli.client(self.config.as_deref())?;
-        Ok(Endpoint::from_connection(&client.server)?)
+        Ok(Endpoint::from_connection(&self.client_config()?.server)?)
+    }
+
+    /// The shared `[client]` table.
+    fn client_config(&self) -> Result<viz_config::Client> {
+        Ok(Component::Client.load(self.config.as_deref())?)
     }
 
     /// A single-threaded runtime for clients, which wait on one connection.
@@ -298,6 +302,7 @@ impl Setup {
             prompt: (!prompt.trim().is_empty()).then_some(prompt),
             cwd: std::env::current_dir()
                 .map_err(|source| Error::Read("the current directory", source))?,
+            theme: self.client_config()?.theme,
         };
         Self::runtime()?.block_on(viz_tui::run(start))?;
         Ok(Exit::Success)

@@ -1,12 +1,10 @@
-//! Typography scale and syntax highlighting theme derivation for [`Theme`].
+//! Typography scale and syntax highlighting for [`Theme`](super::Theme).
 
 use rune::{Color, TextStyle};
 use rune_kit::{
     Kit,
     syntax::{Syntax, SyntaxTheme},
 };
-
-use super::{palette::legible, scheme::Scheme};
 
 /// Complete 14-slot typography scale.
 pub(super) struct Typography {
@@ -26,50 +24,28 @@ pub(super) struct Typography {
     pub(super) mono_micro: TextStyle,
 }
 
-/// Theme inks that syntax highlighting has to stay legible against.
-pub(super) struct SyntaxInks {
-    pub(super) text: Color,
-    pub(super) muted: Color,
-    pub(super) faint: Color,
-    pub(super) success: Color,
-    pub(super) danger: Color,
-}
-
 impl Typography {
-    /// Builds the syntax highlighting palette from `scheme`'s accents,
-    /// verifying `>= 4.5:1` contrast against code surfaces and diff word-change
-    /// washes.
-    pub(super) fn syntax(
-        kit: &Kit,
-        scheme: &Scheme,
-        surfaces: &[Color],
-        dark: bool,
-        inks: &SyntaxInks,
-    ) -> SyntaxTheme {
-        let base = scheme.base;
-        let code = |ink: Color| legible(ink, surfaces, dark, 4.5);
-        let blue = code(base[0xD]);
-        let orange = code(base[0x9]);
-        let neutral = code(inks.text);
-        let punctuation = code(inks.muted);
+    /// Maps the scheme's syntax roles onto every token kind `rune-kit`
+    /// highlights.
+    pub(super) fn highlight(kit: &Kit, syntax: &viz_config::theme::Syntax<Color>) -> SyntaxTheme {
         [
-            (Syntax::Keyword, code(base[0xE])),
-            (Syntax::String, code(base[0xB])),
-            (Syntax::Number, orange),
-            (Syntax::Comment, code(inks.faint)),
-            (Syntax::Type, code(base[0xA])),
-            (Syntax::Function, blue),
-            (Syntax::Property, code(base[0x8])),
-            (Syntax::Punctuation, punctuation),
-            (Syntax::Inserted, code(inks.success)),
-            (Syntax::Deleted, code(inks.danger)),
-            (Syntax::Parameter, neutral),
-            (Syntax::Heading, blue),
-            (Syntax::Link, blue),
-            (Syntax::Operator, punctuation),
-            (Syntax::Regex, code(base[0xC])),
-            (Syntax::Attribute, orange),
-            (Syntax::Variable, neutral),
+            (Syntax::Keyword, syntax.keyword),
+            (Syntax::String, syntax.string),
+            (Syntax::Number, syntax.constant),
+            (Syntax::Comment, syntax.comment),
+            (Syntax::Type, syntax.type_name),
+            (Syntax::Function, syntax.function),
+            (Syntax::Property, syntax.property),
+            (Syntax::Punctuation, syntax.punctuation),
+            (Syntax::Inserted, syntax.inserted),
+            (Syntax::Deleted, syntax.deleted),
+            (Syntax::Parameter, syntax.plain),
+            (Syntax::Heading, syntax.function),
+            (Syntax::Link, syntax.function),
+            (Syntax::Operator, syntax.punctuation),
+            (Syntax::Regex, syntax.regex),
+            (Syntax::Attribute, syntax.constant),
+            (Syntax::Variable, syntax.plain),
         ]
         .into_iter()
         .fold(SyntaxTheme::from_kit(kit), |theme, (kind, color)| {

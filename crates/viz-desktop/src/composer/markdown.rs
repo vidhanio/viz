@@ -68,7 +68,7 @@ impl DraftOutline {
                 let syntax = highlight(fence.info.split_whitespace().next(), body);
                 decorations.spans.extend(
                     theme
-                        .syntax
+                        .highlight
                         .spans(&syntax, fence.body.start)
                         .into_iter()
                         .map(Span::mono),

@@ -86,7 +86,7 @@
               (craneLib.fileset.commonCargoSources ./.)
               ./.cargo/config.toml
               ./clippy.toml
-              ./crates/viz-desktop/themes
+              ./crates/viz-config/themes
               ./crates/viz-desktop/icons
               ./crates/viz-server/migrations
             ];

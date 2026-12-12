@@ -58,11 +58,7 @@ pub(super) fn metadata_row(
     right = right.child(
         icon(ui::harness_icon(&thread.harness), ICON_MD)
             .key("harness")
-            .color(if selected {
-                theme.text
-            } else {
-                theme.icon_muted
-            })
+            .color(if selected { theme.text } else { theme.faint })
             .group_color(theme.text)
             .help(&thread.harness_name),
     );

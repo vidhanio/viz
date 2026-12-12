@@ -73,7 +73,7 @@ nix run .#viz -- desktop
 nix run .#viz
 ```
 
-One file configures everything: see [`config.example.toml`](config.example.toml). `viz server` reads `[server]`; every client reads the shared `[client]`, and `viz desktop` also reads `[desktop]`. Override the path with `--config` or `VIZ_CONFIG`.
+One file configures everything: see [`config.example.toml`](config.example.toml). `viz server` reads `[server]`; every client reads the shared `[client]`, including the base16 theme the desktop app and terminal client share. Override the path with `--config` or `VIZ_CONFIG`.
 
 Clients default to a private Unix socket. To connect across hosts, configure an OpenSSH destination and the remote server's socket path (`ssh` and `remote_socket`); `sshd` forwards the connection straight to that socket (`ssh -W`) with no remote shell or `viz` process, so the remote server must already be running or socket-activated. Link peer environments in both directions in their server configs.
 

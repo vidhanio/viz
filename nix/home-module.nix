@@ -18,20 +18,20 @@ let
 
   tomlFormat = pkgs.formats.toml { };
   settings = lib.recursiveUpdate cfg.settings (
-    lib.optionalAttrs applyStylix { desktop.theme = desktopTheme; }
+    lib.optionalAttrs applyStylix { client.theme = stylixTheme; }
   );
   generatedSettings = tomlFormat.generate "viz-settings.toml" settings;
 
   stylixColors = config.lib.stylix.colors or null;
   stylixPolarity = config.stylix.polarity or "either";
-  applyStylix = cfg.desktop.stylix.enable && stylixColors != null;
+  applyStylix = cfg.stylix.enable && stylixColors != null;
   base16 = lib.genAttrs (map (suffix: "base0${suffix}") (lib.stringToCharacters "0123456789ABCDEF")) (
     key: "#${stylixColors.${key}}"
   );
-  desktopTheme =
+  stylixTheme =
     lib.optionalAttrs (stylixPolarity != "light") { dark.colors = base16; }
     // lib.optionalAttrs (stylixPolarity != "dark") { light.colors = base16; }
-    // (cfg.settings.desktop.theme or { });
+    // (cfg.settings.client.theme or { });
   settingsSource = pkgs.runCommand "viz-config.toml" { } ''
     settings="$(${lib.getExe pkgs.jaq} --from toml --to toml '.' ${generatedSettings})"
     printf '%s\n' "$settings" > "$out"
@@ -66,13 +66,13 @@ in
             command = "claude-agent-acp";
             env.ANTHROPIC_API_KEY.env = "ANTHROPIC_API_KEY";
           };
-          desktop.theme.dark = "tokyo-night-dark";
+          client.theme.dark = "tokyo-night-dark";
         }
       '';
       description = ''
         Configuration written to {file}`$XDG_CONFIG_HOME/viz/config.toml`, shared by
-        every viz command: `[server]`, `[client]` and `[desktop]` tables, each read only
-        by the part of viz that uses it. See `config.example.toml` for keys and defaults.
+        every viz command: the `[server]` and `[client]` tables, each read only by the
+        part of viz that uses it. See `config.example.toml` for keys and defaults.
         Reference secrets by file or environment variable so the values stay out of
         the Nix store.
       '';
@@ -113,18 +113,17 @@ in
       };
     };
 
-    desktop = {
-      enable = mkEnableOption "a launcher entry for the viz desktop app (`viz desktop`)";
-      stylix.enable = mkOption {
-        type = types.bool;
-        default = config.stylix.enable or false;
-        defaultText = lib.literalExpression "config.stylix.enable or false";
-        description = ''
-          Default to the Stylix base16 palette for the configured appearance
-          (`dark`, `light`, or both for `either`). An explicit desktop theme
-          for that appearance takes precedence.
-        '';
-      };
+    desktop.enable = mkEnableOption "a launcher entry for the viz desktop app (`viz desktop`)";
+
+    stylix.enable = mkOption {
+      type = types.bool;
+      default = config.stylix.enable or false;
+      defaultText = lib.literalExpression "config.stylix.enable or false";
+      description = ''
+        Theme the desktop app and terminal client with the Stylix base16 palette for
+        the configured appearance (`dark`, `light`, or both for `either`). An
+        explicit `client.theme` scheme for that appearance takes precedence.
+      '';
     };
   };
 
