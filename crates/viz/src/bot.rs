@@ -7,9 +7,9 @@ use viz_client::{
     editor::Editor,
     protocol::{
         Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CancelReminder,
-        CreateBot, Dream, DreamList, DreamState, ListBots, ListDreams, ListReminders, OpenBotHome,
-        ReadBotHistory, Reminder, ReminderList, ReminderState, RevertBot, ScheduleTiming, ShowBot,
-        StartDream,
+        CreateBot, Dream, DreamIdle, DreamList, DreamState, ListBots, ListDreams, ListReminders,
+        OpenBotHome, ReadBotHistory, Reminder, ReminderList, ReminderState, RevertBot,
+        ScheduleTiming, ShowBot, StartDream,
     },
 };
 
@@ -69,26 +69,41 @@ fn write_bot(out: &mut dyn io::Write, bot: &Bot) -> io::Result<()> {
     match &bot.definition {
         BotDefinition::Valid(settings) => {
             writeln!(out, "{:<20} {:<24} {}", bot.handle, settings.name, bot.path)?;
-            settings
-                .schedules
-                .iter()
-                .try_for_each(|schedule| match &schedule.timing {
-                    ScheduleTiming::Cron { cron, tz } => writeln!(
-                        out,
-                        "  schedule {}: {cron} {}",
-                        schedule.name,
-                        tz.as_deref().unwrap_or("(server time)")
-                    ),
-                    ScheduleTiming::Invalid { error } => {
-                        writeln!(out, "  schedule {}: invalid: {error}", schedule.name)
-                    }
-                })
+            for schedule in &settings.schedules {
+                write_timing(
+                    out,
+                    &format!("schedule {}", schedule.name),
+                    &schedule.timing,
+                )?;
+            }
+            match &settings.dreams.idle {
+                DreamIdle::After { after } => writeln!(out, "  dreams after idle: {after:#}")?,
+                DreamIdle::Never => writeln!(out, "  dreams after idle: never")?,
+                DreamIdle::Invalid { error } => {
+                    writeln!(out, "  dreams after idle: invalid: {error}")?;
+                }
+            }
+            if let Some(timing) = &settings.dreams.schedule {
+                write_timing(out, "dreams", timing)?;
+            }
+            Ok(())
         }
         BotDefinition::Invalid { error } => writeln!(
             out,
             "{:<20} {:<24} {}\n  invalid bot.toml: {error}",
             bot.handle, "?", bot.path
         ),
+    }
+}
+
+fn write_timing(out: &mut dyn io::Write, what: &str, timing: &ScheduleTiming) -> io::Result<()> {
+    match timing {
+        ScheduleTiming::Cron { cron, tz } => writeln!(
+            out,
+            "  {what}: {cron} {}",
+            tz.as_deref().unwrap_or("(server time)")
+        ),
+        ScheduleTiming::Invalid { error } => writeln!(out, "  {what}: invalid: {error}"),
     }
 }
 

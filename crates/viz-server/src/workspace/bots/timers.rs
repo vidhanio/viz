@@ -1,12 +1,12 @@
-//! The task that fires bots' reminders and schedules, and moves their
-//! dreams on.
+//! The task that fires bots' reminders, schedules and dreams, and moves
+//! their dreams on.
 //!
 //! It keeps nothing a restart must remember: each time it wakes it reads
-//! the due reminders, every bot's schedules and the unsettled dreams again,
-//! does what is due, and sleeps until the soonest next one. A commit that
-//! sets or settles a reminder, changes a dream, or touches a dreaming
-//! thread's work wakes it early, and it looks at least every [`POLL`] for
-//! edited schedules.
+//! the due reminders, every bot's schedules and dream settings, and the
+//! unsettled dreams again, does what is due, and sleeps until the soonest
+//! next one. A commit that sets or settles a reminder, changes a dream, or
+//! touches the work of a dreaming thread or of a home that may dream wakes
+//! it early, and it looks at least every [`POLL`] for edited settings.
 
 use std::{sync::Arc, time::Duration};
 
@@ -46,6 +46,13 @@ impl Workspace {
                 Err(error) => tracing::warn!(%error, "firing due schedules"),
             }
             let mut wakes = vec![Work::Reminders, Work::Dreams];
+            match self
+                .start_due_dreams(now, retry, &mut first_seen, &mut wakes)
+                .await
+            {
+                Ok(dream) => next = next.min(dream.unwrap_or(next)),
+                Err(error) => tracing::warn!(%error, "starting due dreams"),
+            }
             match self.advance_dreams().await {
                 Ok(dreaming) => wakes.extend(dreaming),
                 Err(error) => {

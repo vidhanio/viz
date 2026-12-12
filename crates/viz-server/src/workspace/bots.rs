@@ -16,7 +16,10 @@ use tokio_util::sync::CancellationToken;
 use viz_git::{Repository, Signature};
 use viz_protocol::{Bot, BotCommit, BotDefinition, BotHandle, BotSettings, RunId, ThreadId};
 
-use self::schedules::{Schedule, ScheduleFile};
+use self::{
+    dreams::{DreamFile, Dreaming},
+    schedules::{Schedule, ScheduleFile},
+};
 use super::{
     StoredId as _, Workspace,
     threads::{self, Checkout, NewThread, SavedSession},
@@ -84,6 +87,8 @@ struct SettingsFile {
     model: Option<String>,
     #[serde(default)]
     schedule: Vec<ScheduleFile>,
+    #[serde(default)]
+    dream: DreamFile,
 }
 
 /// A bot's `bot.toml`, read.
@@ -99,6 +104,7 @@ struct Settings {
     harness: Option<String>,
     model: Option<String>,
     schedules: Vec<Schedule>,
+    dreams: Dreaming,
 }
 
 impl Definition {
@@ -112,6 +118,7 @@ impl Definition {
                     harness: settings.harness.clone(),
                     model: settings.model.clone(),
                     schedules: settings.schedules.iter().map(Schedule::wire).collect(),
+                    dreams: settings.dreams.wire(),
                 }),
                 Err(error) => BotDefinition::Invalid {
                     error: error.to_string(),
@@ -252,20 +259,20 @@ impl Bots {
             .map(Definition::wire))
     }
 
-    /// Every bot's schedules, read now; a bot whose `bot.toml` cannot be
-    /// read has none.
-    async fn schedules(&self) -> Result<Vec<(BotHandle, Vec<Schedule>)>, Error> {
-        let mut schedules = Vec::new();
+    /// Every bot's settings, read now; a bot whose `bot.toml` cannot be
+    /// read is left out.
+    async fn settings(&self) -> Result<Vec<(BotHandle, Settings)>, Error> {
+        let mut all = Vec::new();
         for handle in self.handles().await? {
             if let Some(Definition {
                 settings: Ok(settings),
                 ..
             }) = self.definition(handle.clone()).await?
             {
-                schedules.push((handle, settings.schedules));
+                all.push((handle, settings));
             }
         }
-        Ok(schedules)
+        Ok(all)
     }
 
     /// The handles of the directories under the bots' directory.
@@ -302,6 +309,7 @@ impl Bots {
             harness: file.harness,
             model: file.model,
             schedules: Schedule::read_all(file.schedule),
+            dreams: Dreaming::read(file.dream),
         });
         Ok(Some(Definition {
             handle,
@@ -469,7 +477,15 @@ impl Owner {
                      # name = \"morning\"\n\
                      # cron = \"0 9 * * 1-5\"\n\
                      # tz = \"America/Toronto\"\n\
-                     # prompt = \"Check what needs me today.\"\n"
+                     # prompt = \"Check what needs me today.\"\n\
+                     \n\
+                     # When you dream: tidy your memory in a worktree that is merged back.\n\
+                     # You dream once your home is idle this long after new activity\n\
+                     # (\"never\" to turn it off), and at each occurrence of `cron`.\n\
+                     # [dream]\n\
+                     # after_idle = \"2h\"\n\
+                     # cron = \"0 4 * * *\"\n\
+                     # tz = \"America/Toronto\"\n"
                 ),
             ),
             (

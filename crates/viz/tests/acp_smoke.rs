@@ -2396,6 +2396,90 @@ async fn a_conflicting_dream_keeps_both_sides_and_notes_it() -> Result<()> {
     result.context("dream conflict test timed out")?
 }
 
+/// A bot dreams on its own: once its home has been idle long enough after
+/// activity no dream was told of, and at each occurrence of its dream cron.
+#[tokio::test]
+async fn a_bot_dreams_after_untold_activity_and_on_its_cron() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
+        settings.push_str("\n[dream]\nafter_idle = \"1s\"\n");
+        fs::write(repo.join("bot.toml"), settings)?;
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        complete(&client, home, "hello").await?;
+        settled_dreams(&daemon, "keeper", 1).await?;
+        // New activity that a dream is told of before the home is idle long
+        // enough needs no idle dream of its own.
+        complete(&client, home, "remember again").await?;
+        let told = dream(&daemon).await?;
+        settled_dream(&daemon, &told).await?;
+        // Long enough for either to dream again, were it to.
+        time::sleep(Duration::from_secs(2)).await;
+        let (_, listed) = daemon
+            .cli_json(&["bot", "dreams", "--json", "keeper"])
+            .await?;
+        ensure!(
+            listed.as_array().map(Vec::len) == Some(2),
+            "activity a dream was told of dreamt again: {listed}"
+        );
+
+        let (_, created) = daemon
+            .cli_json(&["bot", "new", "--json", "sleeper"])
+            .await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
+        settings
+            .push_str("\n[dream]\nafter_idle = \"never\"\ncron = \"* * * * * *\"\ntz = \"UTC\"\n");
+        fs::write(repo.join("bot.toml"), settings)?;
+        // Settings are read when the timer task looks: within a minute, or
+        // at once when a commit wakes it, as a new home does.
+        daemon.cli(&["bot", "home", "sleeper"]).await?;
+        let scheduled = settled_dreams(&daemon, "sleeper", 2).await?;
+        ensure!(
+            scheduled
+                .iter()
+                .all(|state| state["integrated"].is_object()),
+            "a scheduled dream was not merged: {scheduled:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("dream trigger test timed out")?
+}
+
+/// The states of `bot`'s dreams once at least `count` have settled, oldest
+/// first.
+async fn settled_dreams(
+    daemon: &Daemon,
+    bot: &str,
+    count: usize,
+) -> Result<Vec<serde_json::Value>> {
+    loop {
+        let (_, listed) = daemon.cli_json(&["bot", "dreams", "--json", bot]).await?;
+        let settled: Vec<_> = listed
+            .as_array()
+            .context("dreams are not a list")?
+            .iter()
+            .rev()
+            .map(|dream| dream["state"].clone())
+            .filter(|state| *state != "preparing" && state.get("dreaming").is_none())
+            .collect();
+        if settled.len() >= count {
+            return Ok(settled);
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Starts a dream of `keeper`'s, and returns its ID.
 async fn dream(daemon: &Daemon) -> Result<String> {
     let (_, started) = daemon

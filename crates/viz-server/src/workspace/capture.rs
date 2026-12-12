@@ -57,7 +57,8 @@ pub(crate) enum Work {
     /// A reminder was set or settled. The timer task rechecks when the
     /// next comes due.
     Reminders,
-    /// A dream started or moved on. The timer task rechecks it.
+    /// A dream started or moved on, or a bot's home appeared or went. The
+    /// timer task rechecks bots' dreams.
     Dreams,
 }
 
@@ -91,13 +92,16 @@ enum Names {
     Dream,
     /// A checkout path. Changing the value changes checkout membership.
     Checkout,
+    /// A bot's handle, whose home the row is. Its home appearing or going is
+    /// work for the timer task, which watches homes for idle dreams.
+    Home,
 }
 
 impl Names {
     /// The declared column type the value is read as.
     const fn column_type(self) -> &'static str {
         match self {
-            Self::Project | Self::Checkout => "TEXT",
+            Self::Project | Self::Checkout | Self::Home => "TEXT",
             Self::Summary
             | Self::State
             | Self::Entry
@@ -138,6 +142,7 @@ const TABLES: &[(&str, Disposition)] = &[
             ("id", Names::State),
             ("id", Names::Delegator),
             ("worktree", Names::Checkout),
+            ("bot", Names::Home),
         ]),
     ),
     ("segments", Projected(&[("thread", Names::State)])),
@@ -354,11 +359,32 @@ impl Capture {
         for &Column { cid, names } in columns {
             let old = if old { image(row, cid, true)? } else { None };
             let new = if new { image(row, cid, false)? } else { None };
-            if names == Names::Checkout {
-                if old != new {
-                    touched.push(Touched::Key(Key::CheckoutPaths));
+            match names {
+                Names::Checkout => {
+                    if old != new {
+                        touched.push(Touched::Key(Key::CheckoutPaths));
+                    }
+                    continue;
                 }
-                continue;
+                Names::Home => {
+                    if old != new {
+                        touched.push(Touched::Work(Work::Dreams));
+                    }
+                    continue;
+                }
+                Names::Project
+                | Names::Summary
+                | Names::State
+                | Names::Entry
+                | Names::Draft
+                | Names::Child
+                | Names::Request
+                | Names::Configuration
+                | Names::Delegator
+                | Names::Work
+                | Names::Delegation
+                | Names::Reminder
+                | Names::Dream => {}
             }
             for value in [old, new].into_iter().flatten() {
                 touched.push(names.touched(value)?);
@@ -395,7 +421,7 @@ impl Names {
             Self::Work => Touched::Work(Work::Thread(ThreadId::from_stored(&value)?)),
             Self::Delegation => Touched::Work(Work::Delegation(RunId::from_stored(&value)?)),
             Self::Reminder => Touched::Work(Work::Reminders),
-            Self::Dream => Touched::Work(Work::Dreams),
+            Self::Dream | Self::Home => Touched::Work(Work::Dreams),
             Self::Checkout => Touched::Key(Key::CheckoutPaths),
         })
     }

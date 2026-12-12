@@ -37,6 +37,29 @@ pub struct BotSettings {
     pub model: Option<String>,
     /// Its `[[schedule]]` tables, in order.
     pub schedules: Vec<BotSchedule>,
+    /// Its `[dream]` table.
+    pub dreams: DreamSettings,
+}
+
+/// When a bot dreams on its own, from the `[dream]` table of its
+/// `bot.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamSettings {
+    pub idle: DreamIdle,
+    /// Its `cron` and `tz`, when it has a cron.
+    pub schedule: Option<ScheduleTiming>,
+}
+
+/// Whether a bot dreams once its home is idle after new activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DreamIdle {
+    /// Once its home has been idle for `after`.
+    After { after: jiff::SignedDuration },
+    /// Never on its own: `after_idle = "never"`.
+    Never,
+    /// Never: `after_idle` is neither a duration nor `"never"`.
+    Invalid { error: String },
 }
 
 /// A prompt a bot's home gets on a schedule, from a `[[schedule]]` table of

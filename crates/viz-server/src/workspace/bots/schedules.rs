@@ -36,9 +36,9 @@ pub(super) struct Schedule {
     timing: Timing,
 }
 
-/// When a schedule fires.
+/// When a schedule, or a bot's dreaming, fires.
 #[derive(Debug)]
-enum Timing {
+pub(super) enum Timing {
     Cron {
         cron: Box<croner::Cron>,
         zone: TimeZone,
@@ -71,15 +71,7 @@ impl Schedule {
         BotSchedule {
             name: self.file.name.clone(),
             prompt: self.file.prompt.clone(),
-            timing: match &self.timing {
-                Timing::Cron { .. } => ScheduleTiming::Cron {
-                    cron: self.file.cron.clone(),
-                    tz: self.file.tz.clone(),
-                },
-                Timing::Invalid { error } => ScheduleTiming::Invalid {
-                    error: error.clone(),
-                },
-            },
+            timing: self.timing.wire(&self.file.cron, self.file.tz.as_deref()),
         }
     }
 }
@@ -97,15 +89,22 @@ impl Timing {
                 error: "a schedule's prompt is empty".to_owned(),
             };
         }
-        let cron = match file.cron.parse::<croner::Cron>() {
+        Self::parse(&file.cron, file.tz.as_deref())
+    }
+
+    /// The occurrences of `cron` in time zone `tz`, the server's own when
+    /// unset.
+    pub(super) fn parse(cron: &str, tz: Option<&str>) -> Self {
+        let cron_text = cron;
+        let cron = match cron_text.parse::<croner::Cron>() {
             Ok(cron) => cron,
             Err(error) => {
                 return Self::Invalid {
-                    error: format!("cron {:?}: {error}", file.cron),
+                    error: format!("cron {cron_text:?}: {error}"),
                 };
             }
         };
-        let zone = match &file.tz {
+        let zone = match tz {
             None => TimeZone::system(),
             Some(name) => match TimeZone::get(name) {
                 Ok(zone) => zone,
@@ -121,10 +120,31 @@ impl Timing {
             zone,
         }
     }
+
+    /// The timing as clients see it, read from `cron` and `tz`.
+    pub(super) fn wire(&self, cron: &str, tz: Option<&str>) -> ScheduleTiming {
+        match self {
+            Self::Cron { .. } => ScheduleTiming::Cron {
+                cron: cron.to_owned(),
+                tz: tz.map(str::to_owned),
+            },
+            Self::Invalid { error } => ScheduleTiming::Invalid {
+                error: error.clone(),
+            },
+        }
+    }
+
+    /// Its occurrences after `since`, unless it never fires.
+    pub(super) fn after(&self, since: Timestamp) -> Option<Occurrences<'_>> {
+        match self {
+            Self::Cron { cron, zone } => Some(Occurrences { cron, zone, since }),
+            Self::Invalid { .. } => None,
+        }
+    }
 }
 
-/// One schedule's occurrences, from where it counts.
-struct Occurrences<'a> {
+/// One timing's occurrences, from where it counts.
+pub(super) struct Occurrences<'a> {
     cron: &'a croner::Cron,
     zone: &'a TimeZone,
     /// Its latest firing, or when the timer task first saw it.
@@ -133,7 +153,7 @@ struct Occurrences<'a> {
 
 impl Occurrences<'_> {
     /// The latest occurrence after `since` and no later than `now`.
-    fn due(&self, now: Timestamp) -> Option<Timestamp> {
+    pub(super) fn due(&self, now: Timestamp) -> Option<Timestamp> {
         let latest = self
             .cron
             .find_previous_occurrence(&ZonedDateTime::new(now, self.zone.clone()), true)
@@ -143,7 +163,7 @@ impl Occurrences<'_> {
     }
 
     /// The first occurrence after `now`.
-    fn next(&self, now: Timestamp) -> Option<Timestamp> {
+    pub(super) fn next(&self, now: Timestamp) -> Option<Timestamp> {
         self.cron
             .find_next_occurrence(&ZonedDateTime::new(now, self.zone.clone()), false)
             .ok()
@@ -151,9 +171,18 @@ impl Occurrences<'_> {
     }
 }
 
-/// When the timer task first saw each schedule that has never fired, by bot
-/// and name: such a schedule starts at its next occurrence from then.
-pub(super) type FirstSeen = BTreeMap<(BotHandle, String), Timestamp>;
+/// When the timer task first saw each timer that has never fired, by bot:
+/// such a timer starts at its next occurrence from then.
+pub(super) type FirstSeen = BTreeMap<(BotHandle, Timer), Timestamp>;
+
+/// One of a bot's timers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Timer {
+    /// The `[[schedule]]` with this name.
+    Schedule(String),
+    /// The `cron` of its `[dream]` table.
+    Dream,
+}
 
 impl Workspace {
     /// Fires each bot's schedule whose occurrence is due by `now`, and
@@ -166,16 +195,17 @@ impl Workspace {
         first_seen: &mut FirstSeen,
     ) -> Result<Option<Timestamp>, Error> {
         let mut next: Option<Timestamp> = None;
-        for (bot, schedules) in self.bots.schedules().await? {
-            for schedule in schedules {
-                let Timing::Cron { cron, zone } = &schedule.timing else {
-                    continue;
-                };
+        for (bot, settings) in self.bots.settings().await? {
+            for schedule in settings.schedules {
                 let name = &schedule.file.name;
                 let since = self.last_firing(&bot, name).await?.unwrap_or_else(|| {
-                    *first_seen.entry((bot.clone(), name.clone())).or_insert(now)
+                    *first_seen
+                        .entry((bot.clone(), Timer::Schedule(name.clone())))
+                        .or_insert(now)
                 });
-                let occurrences = Occurrences { cron, zone, since };
+                let Some(occurrences) = schedule.timing.after(since) else {
+                    continue;
+                };
                 let fired = match occurrences.due(now) {
                     Some(due) => self.fire_schedule(&bot, &schedule, due).await,
                     None => Ok(()),

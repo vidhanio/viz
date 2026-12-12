@@ -20,29 +20,124 @@
 
 use std::path::{Path, PathBuf};
 
+use jiff::{SignedDuration, Timestamp};
+use serde::Deserialize;
 use sqlx::SqliteConnection;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use viz_git::{Merge, Repository, WorktreeRemoval};
-use viz_protocol::{BotHandle, Dream, DreamId, DreamState, EntryId, Prompt, ThreadId};
+use viz_protocol::{
+    BotHandle, Dream, DreamId, DreamIdle, DreamSettings, DreamState, EntryId, Prompt, ThreadId,
+};
 
 use super::{
     super::{StoredId, Work, Workspace, runs, threads, transcript},
-    Change, Owner, signature,
+    Change, Owner,
+    schedules::{FirstSeen, Timer, Timing},
+    signature,
 };
 use crate::error::Error;
 
-/// What started a dream.
+/// How long a bot's home stays idle after new activity before it dreams,
+/// unless its `bot.toml` says otherwise.
+const AFTER_IDLE: SignedDuration = SignedDuration::from_hours(2);
+
+/// A `[dream]` table as the bot's files spell it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DreamFile {
+    after_idle: Option<String>,
+    cron: Option<String>,
+    tz: Option<String>,
+}
+
+/// When a bot dreams on its own, read from its `[dream]` table.
+#[derive(Debug)]
+pub(super) struct Dreaming {
+    file: DreamFile,
+    idle: DreamIdle,
+    timing: Option<Timing>,
+}
+
+impl Dreaming {
+    pub(super) fn read(file: DreamFile) -> Self {
+        let idle = match file.after_idle.as_deref() {
+            None => DreamIdle::After { after: AFTER_IDLE },
+            Some("never") => DreamIdle::Never,
+            Some(text) => match text.parse::<SignedDuration>() {
+                Ok(after) if after.is_positive() => DreamIdle::After { after },
+                Ok(_) => DreamIdle::Invalid {
+                    error: format!("after_idle {text:?} is not after anything"),
+                },
+                Err(error) => DreamIdle::Invalid {
+                    error: format!("after_idle {text:?}: {error}"),
+                },
+            },
+        };
+        let timing = match (&file.cron, &file.tz) {
+            (Some(cron), tz) => Some(Timing::parse(cron, tz.as_deref())),
+            (None, Some(_)) => Some(Timing::Invalid {
+                error: "tz is set without a cron".to_owned(),
+            }),
+            (None, None) => None,
+        };
+        Self { file, idle, timing }
+    }
+
+    pub(super) fn wire(&self) -> DreamSettings {
+        DreamSettings {
+            idle: self.idle.clone(),
+            schedule: self.timing.as_ref().map(|timing| {
+                timing.wire(
+                    self.file.cron.as_deref().unwrap_or_default(),
+                    self.file.tz.as_deref(),
+                )
+            }),
+        }
+    }
+}
+
+/// Whether a trigger starts a dream now.
+enum Due {
+    Now(Trigger),
+    Later(Timestamp),
+    Never,
+}
+
+impl Due {
+    const fn later(&self) -> Option<Timestamp> {
+        match self {
+            Self::Later(at) => Some(*at),
+            Self::Now(_) | Self::Never => None,
+        }
+    }
+}
+
+/// What started a dream; each starts at most one.
 #[derive(Debug, Clone)]
-pub(in crate::workspace) enum Trigger {
+enum Trigger {
     /// The owner asked; each request is its own dream.
-    Manual,
+    Manual { request: DreamId },
+    /// The bot's home was idle long enough after this, its newest entry.
+    Idle { after: EntryId },
+    /// The bot's dream cron had this occurrence.
+    Schedule { at: Timestamp },
 }
 
 impl Trigger {
     const fn name(&self) -> &'static str {
         match self {
-            Self::Manual => "manual",
+            Self::Manual { .. } => "manual",
+            Self::Idle { .. } => "idle",
+            Self::Schedule { .. } => "schedule",
+        }
+    }
+
+    fn key(&self) -> String {
+        match self {
+            Self::Manual { request } => request.to_string(),
+            Self::Idle { after } => after.to_string(),
+            Self::Schedule { at } => at.to_string(),
         }
     }
 }
@@ -251,6 +346,14 @@ impl super::Bots {
     }
 }
 
+/// A bot's home, as its idle dreams see it.
+struct HomeActivity {
+    thread: ThreadId,
+    /// Its newest entry, and when it was written, when no dream was told of
+    /// it and the home has nothing queued or running.
+    untold: Option<(EntryId, Timestamp)>,
+}
+
 /// A `dreams` row the timer task moves on.
 struct Row {
     id: Vec<u8>,
@@ -289,38 +392,182 @@ impl Workspace {
     /// Starts a dream of `bot`'s, unless it is dreaming already.
     pub(crate) async fn start_dream(&self, bot: BotHandle) -> Result<Dream, Error> {
         self.bots.show(bot.clone()).await?;
+        let request = DreamId::new();
+        self.begin_dream(bot.clone(), Trigger::Manual { request })
+            .await?
+            .ok_or_else(|| Error::invalid(format!("bot {bot} is dreaming already")))
+    }
+
+    /// Starts each bot's dream that is due by `now`: at its dream cron's
+    /// occurrence, or once its home was idle long enough after activity no
+    /// dream was told of. Returns when to look next: the soonest of those
+    /// still to come, or `retry` when one could not start. Adds to `watch`
+    /// the homes whose activity may start one.
+    pub(super) async fn start_due_dreams(
+        &self,
+        now: Timestamp,
+        retry: Timestamp,
+        first_seen: &mut FirstSeen,
+        watch: &mut Vec<Work>,
+    ) -> Result<Option<Timestamp>, Error> {
+        let mut next: Option<Timestamp> = None;
+        for (bot, settings) in self.bots.settings().await? {
+            let dreaming = settings.dreams;
+            let scheduled = match &dreaming.timing {
+                Some(timing) => self.scheduled_dream(&bot, timing, now, first_seen).await?,
+                None => Due::Never,
+            };
+            let idle = match dreaming.idle {
+                DreamIdle::After { after } => self.idle_dream(&bot, after, now, watch).await?,
+                DreamIdle::Never | DreamIdle::Invalid { .. } => Due::Never,
+            };
+            match (scheduled, idle) {
+                (Due::Now(trigger), _) | (_, Due::Now(trigger)) => {
+                    if let Err(error) = self.begin_dream(bot.clone(), trigger).await {
+                        tracing::warn!(%error, %bot, "starting a due dream");
+                        next = next.into_iter().chain([retry]).min();
+                    }
+                }
+                (scheduled, idle) => {
+                    next = next
+                        .into_iter()
+                        .chain(scheduled.later())
+                        .chain(idle.later())
+                        .min();
+                }
+            }
+        }
+        Ok(next)
+    }
+
+    /// Whether `bot`'s dream cron, with `timing`, has an occurrence due.
+    async fn scheduled_dream(
+        &self,
+        bot: &BotHandle,
+        timing: &Timing,
+        now: Timestamp,
+        first_seen: &mut FirstSeen,
+    ) -> Result<Due, Error> {
+        let since = self
+            .last_scheduled_dream(bot)
+            .await?
+            .unwrap_or_else(|| *first_seen.entry((bot.clone(), Timer::Dream)).or_insert(now));
+        let Some(occurrences) = timing.after(since) else {
+            return Ok(Due::Never);
+        };
+        Ok(match (occurrences.due(now), occurrences.next(now)) {
+            (Some(at), _) => Due::Now(Trigger::Schedule { at }),
+            (None, Some(next)) => Due::Later(next),
+            (None, None) => Due::Never,
+        })
+    }
+
+    /// Whether `bot`'s home has been idle for `after` since activity no
+    /// dream was told of. Adds its home to `watch`, since its runs may make
+    /// it so.
+    async fn idle_dream(
+        &self,
+        bot: &BotHandle,
+        after: SignedDuration,
+        now: Timestamp,
+        watch: &mut Vec<Work>,
+    ) -> Result<Due, Error> {
+        let Some(home) = self.home_activity(bot).await? else {
+            return Ok(Due::Never);
+        };
+        watch.push(Work::Thread(home.thread));
+        let Some((entry, at)) = home.untold else {
+            return Ok(Due::Never);
+        };
+        let ready = at.checked_add(after).unwrap_or(Timestamp::MAX);
+        Ok(if ready <= now {
+            Due::Now(Trigger::Idle { after: entry })
+        } else {
+            Due::Later(ready)
+        })
+    }
+
+    /// Records `trigger`'s dream of `bot`'s, unless `bot` is dreaming
+    /// already or `trigger` started one before.
+    async fn begin_dream(&self, bot: BotHandle, trigger: Trigger) -> Result<Option<Dream>, Error> {
         let id = DreamId::new();
-        let trigger = Trigger::Manual;
         self.db
             .write(async move |tx| {
-                let handle = bot.as_str();
-                let active = sqlx::query_scalar!(
-                    "SELECT 1 AS \"active: i64\" FROM dreams
-                     WHERE bot = ?1 AND state IN ('preparing', 'dreaming')",
-                    handle
-                )
-                .fetch_optional(&mut **tx)
-                .await?;
-                if active.is_some() {
-                    return Err(Error::invalid(format!("bot {bot} is dreaming already")));
-                }
                 let key = id.stored();
+                let handle = bot.as_str();
                 let trigger_name = trigger.name();
-                let trigger_key = id.to_string();
-                sqlx::query!(
-                    "INSERT INTO dreams (id, bot, trigger, key) VALUES (?1, ?2, ?3, ?4)",
+                let trigger_key = trigger.key();
+                // Neither one at a time nor once per trigger is an error here.
+                let started = sqlx::query!(
+                    "INSERT INTO dreams (id, bot, trigger, key) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT DO NOTHING",
                     key,
                     handle,
                     trigger_name,
                     trigger_key
                 )
                 .execute(&mut **tx)
-                .await?;
-                Ok(Dream {
+                .await?
+                .rows_affected();
+                Ok((started == 1).then_some(Dream {
                     id,
                     bot,
                     state: DreamState::Preparing,
-                })
+                }))
+            })
+            .await
+    }
+
+    /// The occurrence `bot`'s latest dream by its cron was for.
+    async fn last_scheduled_dream(&self, bot: &BotHandle) -> Result<Option<Timestamp>, Error> {
+        let bot = bot.to_string();
+        let key = self
+            .db
+            .read(async move |db| {
+                Ok(sqlx::query_scalar!(
+                    "SELECT key FROM dreams WHERE bot = ?1 AND trigger = 'schedule'
+                     ORDER BY id DESC LIMIT 1",
+                    bot
+                )
+                .fetch_optional(&mut *db)
+                .await?)
+            })
+            .await?;
+        key.map(|key| key.parse().map_err(Error::corrupt))
+            .transpose()
+    }
+
+    /// `bot`'s home, once it has one, with its activity no dream was told
+    /// of yet.
+    async fn home_activity(&self, bot: &BotHandle) -> Result<Option<HomeActivity>, Error> {
+        let bot = bot.clone();
+        self.db
+            .read(async move |db| {
+                let Some(thread) = home_of(db, &bot).await? else {
+                    return Ok(None);
+                };
+                let thread_key = thread.stored();
+                let handle = bot.as_str();
+                let newest = sqlx::query_scalar!(
+                    "SELECT e.id FROM entries e
+                     WHERE e.thread = ?1
+                       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread = ?1
+                                       AND r.status IN ('queued', 'running'))
+                       AND e.id > coalesce((SELECT max(through) FROM dreams WHERE bot = ?2), x'')
+                     ORDER BY e.id DESC LIMIT 1",
+                    thread_key,
+                    handle
+                )
+                .fetch_optional(&mut *db)
+                .await?;
+                let untold = match newest {
+                    Some(newest) => {
+                        let entry = EntryId::from_stored(&newest)?;
+                        minted(entry).map(|at| (entry, at))
+                    }
+                    None => None,
+                };
+                Ok(Some(HomeActivity { thread, untold }))
             })
             .await
     }
@@ -580,6 +827,12 @@ async fn retell(
     )
     .await?;
     Ok((seed.map(|seed| seed.text), newest))
+}
+
+/// When `entry` was written, from its time-ordered ID.
+fn minted(entry: EntryId) -> Option<Timestamp> {
+    let (seconds, nanos) = entry.as_uuid().get_timestamp()?.to_unix();
+    Timestamp::new(i64::try_from(seconds).ok()?, i32::try_from(nanos).ok()?).ok()
 }
 
 /// What a dream's thread is asked to do.
