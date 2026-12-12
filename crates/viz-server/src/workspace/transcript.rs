@@ -625,22 +625,33 @@ impl SizedRow {
     }
 }
 
-/// A seed of `thread`'s history before entry `before`, under `header`, read
-/// back a page at a time until it is full.
+/// The entries a seed may tell: those after `after` and before `before`,
+/// each bound open when absent.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::workspace) struct Span {
+    pub(in crate::workspace) after: Option<EntryId>,
+    pub(in crate::workspace) before: Option<EntryId>,
+}
+
+/// A seed of `thread`'s history within `span`, under `header`, read back a
+/// page at a time from its newest entry until it is full.
 pub(in crate::workspace) async fn seed(
     db: &mut SqliteConnection,
     thread: ThreadId,
-    before: EntryId,
+    span: Span,
     header: &str,
 ) -> Result<Option<Seed>, Error> {
     const PAGE: usize = 64;
     let mut builder = Seed::builder(header, Seed::MAX_BYTES);
-    let mut anchor = before;
+    let mut anchor = span.before;
     loop {
-        let page = visible(&mut *db, thread, Some(anchor), Direction::Back, false, PAGE).await?;
+        let page = visible(&mut *db, thread, anchor, Direction::Back, false, PAGE).await?;
         let full = page.len() < PAGE;
         for (entry, _) in page {
-            anchor = entry.id;
+            if span.after.is_some_and(|after| entry.id <= after) {
+                return Ok(builder.finish());
+            }
+            anchor = Some(entry.id);
             if !builder.push(entry) {
                 return Ok(builder.finish());
             }

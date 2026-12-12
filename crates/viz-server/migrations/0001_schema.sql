@@ -444,6 +444,51 @@ BEGIN
     SELECT RAISE(ABORT, 'a firing only loses its run');
 END;
 
+-- A bot's dream: a thread working in a worktree of the bot's repository,
+-- merged back when it finishes. `trigger` and `key` say what started it,
+-- once. `base` is the bot's revision it started from, once its worktree
+-- exists; `through` is the newest home entry it was told of, where the
+-- next dream starts. Whether its thread finished is read from its runs.
+-- `result` is its branch's final commit once settled with its changes.
+CREATE TABLE dreams (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
+    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'idle', 'schedule')),
+    key TEXT NOT NULL CHECK (length(key) BETWEEN 1 AND 128),
+    base TEXT CHECK (length(base) BETWEEN 40 AND 64),
+    through BLOB CHECK (length(through) = 16),
+    thread BLOB UNIQUE REFERENCES threads(id) ON DELETE SET NULL,
+    state TEXT NOT NULL DEFAULT 'preparing'
+        CHECK (state IN ('preparing', 'dreaming', 'integrated', 'conflicted', 'discarded')),
+    result TEXT CHECK (length(result) BETWEEN 40 AND 64),
+    UNIQUE (bot, trigger, key),
+    CHECK ((state = 'preparing') = (base IS NULL)),
+    CHECK ((state IN ('integrated', 'conflicted')) = (result IS NOT NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX dreams_one_at_a_time ON dreams(bot)
+    WHERE state IN ('preparing', 'dreaming');
+
+CREATE TRIGGER dreams_move_forward
+BEFORE UPDATE OF state ON dreams
+WHEN NOT (
+    (old.state = 'preparing' AND new.state = 'dreaming')
+    OR (old.state = 'dreaming' AND new.state IN ('integrated', 'conflicted', 'discarded'))
+    OR old.state = new.state
+)
+BEGIN
+    SELECT RAISE(ABORT, 'a dream only moves forward');
+END;
+
+CREATE TRIGGER dreams_keep_what_started_them
+BEFORE UPDATE ON dreams
+WHEN new.id IS NOT old.id OR new.bot IS NOT old.bot OR new.trigger IS NOT old.trigger
+  OR new.key IS NOT old.key OR (old.base IS NOT NULL AND new.base IS NOT old.base)
+  OR (old.through IS NOT NULL AND new.through IS NOT old.through)
+BEGIN
+    SELECT RAISE(ABORT, 'a dream keeps what started it');
+END;
+
 CREATE TABLE run_prompt_refs (
     run BLOB NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK (position >= 0),

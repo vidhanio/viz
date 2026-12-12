@@ -184,6 +184,8 @@ ids! {
     DraftId => "drf_", "draft";
     /// A bot's reminder's id.
     ReminderId => "rem_", "reminder";
+    /// A bot's dream's id.
+    DreamId => "drm_", "dream";
 }
 
 impl DraftId {

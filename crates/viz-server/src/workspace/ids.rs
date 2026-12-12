@@ -1,7 +1,9 @@
 //! Protocol ids as the 16-byte blobs SQLite stores and reads.
 
 use uuid::Uuid;
-use viz_protocol::{DraftId, EntryId, HarnessRequestId, ProjectId, ReminderId, RunId, ThreadId};
+use viz_protocol::{
+    DraftId, DreamId, EntryId, HarnessRequestId, ProjectId, ReminderId, RunId, ThreadId,
+};
 
 use crate::error::Error;
 
@@ -40,4 +42,5 @@ stored_ids!(
     ProjectId,
     DraftId,
     ReminderId,
+    DreamId,
 );

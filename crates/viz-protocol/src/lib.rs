@@ -34,8 +34,9 @@ mod uri;
 pub use binding::{InvalidBinding, ThreadBinding};
 pub use bots::{
     Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSchedule, BotSettings,
-    CancelReminder, CreateBot, ListBots, ListReminders, OpenBotHome, ReadBotHistory, Reminder,
-    ReminderList, ReminderState, RevertBot, ScheduleTiming, SetReminder, ShowBot,
+    CancelReminder, CreateBot, Dream, DreamList, DreamState, ListBots, ListDreams, ListReminders,
+    OpenBotHome, ReadBotHistory, Reminder, ReminderList, ReminderState, RevertBot, ScheduleTiming,
+    SetReminder, ShowBot, StartDream,
 };
 pub use catalog::{
     AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
@@ -69,7 +70,7 @@ pub use history::{
     StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
-    BlobDigest, BotHandle, DraftId, EntryId, HarnessRequestId, HostId, IdParseError,
+    BlobDigest, BotHandle, DraftId, DreamId, EntryId, HarnessRequestId, HostId, IdParseError,
     IdempotencyKey, InvalidKey, ProjectId, ReminderId, RunId, ThreadId,
 };
 pub use interactions::{
@@ -111,7 +112,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 45;
+pub const PROTOCOL_VERSION: u32 = 46;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -248,6 +249,8 @@ macro_rules! operations {
                 Home: service $crate::OpenBotHome => "bot.home", BotHome, OP, plain;
                 Reminders: service $crate::ListReminders => "reminders.list", ReminderList, OP, plain;
                 CancelReminder: service $crate::CancelReminder => "reminders.cancel", Reminder, OP_BOT, plain;
+                Dream: service $crate::StartDream => "bot.dream", Dream, OP, plain;
+                Dreams: service $crate::ListDreams => "bot.dreams", DreamList, OP, plain;
             }
             cli "thread draft" DraftOperation {
                 Read: service $crate::ReadDraft => "draft.read", Option<DraftBody>, OP, plain;

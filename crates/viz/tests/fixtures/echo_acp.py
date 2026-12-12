@@ -180,6 +180,16 @@ def dispatch(method, params):
             # notes does.
             with open(os.path.join(cwds[params["sessionId"]], "MEMORY.md"), "a") as file:
                 file.write(prompt.removeprefix("remember ") + "\n")
+        if prompt.startswith("You are dreaming"):
+            # Tidies the bot's memory in the dream's worktree. A home that
+            # was told `dream-hold <path>` holds its dream on that path
+            # first, so a test can edit the bot meanwhile.
+            held = re.search(r"dream-hold (\S+)", prompt)
+            if held:
+                hold(held.group(1))
+            with open(os.path.join(cwds[params["sessionId"]], "MEMORY.md"), "a") as file:
+                file.write("dreamt\n")
+            prompt = "dreamt"
         if prompt.startswith("mcp-cancel-wait "):
             prompt = mcp_cancel_wait(params["sessionId"], prompt.removeprefix("mcp-cancel-wait "))
         if prompt == "binding":

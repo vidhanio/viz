@@ -153,7 +153,15 @@ pub(super) async fn owed_seed(
         Some(format!("The {what} has since changed from {from} to {to}."))
     }));
     let header = header.join("\n");
-    Ok(transcript::seed(db, thread, prompt, &header)
-        .await?
-        .map(|seed| seed.text))
+    Ok(transcript::seed(
+        db,
+        thread,
+        transcript::Span {
+            after: None,
+            before: Some(prompt),
+        },
+        &header,
+    )
+    .await?
+    .map(|seed| seed.text))
 }

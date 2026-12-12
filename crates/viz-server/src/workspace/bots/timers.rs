@@ -1,10 +1,12 @@
-//! The task that fires bots' reminders and schedules.
+//! The task that fires bots' reminders and schedules, and moves their
+//! dreams on.
 //!
 //! It keeps nothing a restart must remember: each time it wakes it reads
-//! the due reminders and every bot's schedules again, fires what is due,
-//! and sleeps until the soonest next one. A commit that sets or settles a
-//! reminder wakes it early, and it looks at least every [`POLL`] for edited
-//! schedules.
+//! the due reminders, every bot's schedules and the unsettled dreams again,
+//! does what is due, and sleeps until the soonest next one. A commit that
+//! sets or settles a reminder, changes a dream, or touches a dreaming
+//! thread's work wakes it early, and it looks at least every [`POLL`] for
+//! edited schedules.
 
 use std::{sync::Arc, time::Duration};
 
@@ -43,11 +45,19 @@ impl Workspace {
                 Ok(schedule) => next = next.min(schedule.unwrap_or(next)),
                 Err(error) => tracing::warn!(%error, "firing due schedules"),
             }
+            let mut wakes = vec![Work::Reminders, Work::Dreams];
+            match self.advance_dreams().await {
+                Ok(dreaming) => wakes.extend(dreaming),
+                Err(error) => {
+                    tracing::warn!(%error, "moving dreams on");
+                    next = next.min(retry);
+                }
+            }
             let wait =
                 Duration::try_from(next.duration_since(Timestamp::now())).unwrap_or_default();
             tokio::select! {
                 () = self.closing.cancelled() => return,
-                () = Change::next_touching(&mut changes, &[Work::Reminders]) => {}
+                () = Change::next_touching(&mut changes, &wakes) => {}
                 () = tokio::time::sleep(wait) => {}
             }
         }

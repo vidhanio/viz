@@ -9,6 +9,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Error, Repository, command, output, run, trim_newline};
 
+/// How merging a branch into the checkout ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Merge {
+    /// The branch is in the checkout's history, by this merge or before it.
+    Merged,
+    /// Both sides changed the same lines of these files. The checkout is as
+    /// it was before the merge.
+    Conflicted { paths: Vec<String> },
+}
+
 /// Who a commit is by.
 #[derive(Debug, Clone, Copy)]
 pub struct Signature<'a> {
@@ -195,6 +205,78 @@ impl Repository {
             .status
             .success()
             .then(|| String::from_utf8_lossy(trim_newline(&output.stdout)).into_owned()))
+    }
+
+    /// Merges `branch` into the checked-out branch with a merge commit by
+    /// `author`, or reports the files it conflicts on and leaves the
+    /// checkout as it was. A branch already in its history is merged.
+    ///
+    /// # Errors
+    /// Returns an error when `branch` names no commit or Git fails.
+    pub async fn merge(
+        &self,
+        branch: &str,
+        message: &str,
+        author: Signature<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Merge, Error> {
+        let checkout = self.checkout_path()?;
+        let mut git = command(checkout);
+        git.args([
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            branch,
+            "HEAD",
+        ]);
+        match output(&mut git, cancel).await?.status.code() {
+            Some(0) => return Ok(Merge::Merged),
+            Some(1) => {}
+            _ => return Err(Error::Invalid("branch")),
+        }
+        let mut git = signed(checkout, author);
+        git.args([
+            "merge",
+            "--no-ff",
+            "--no-verify",
+            "-m",
+            message,
+            "--end-of-options",
+            branch,
+        ]);
+        if output(&mut git, cancel).await?.status.success() {
+            return Ok(Merge::Merged);
+        }
+        let mut git = command(checkout);
+        git.args(["diff", "--name-only", "-z", "--diff-filter=U"]);
+        let paths = run(git, cancel)
+            .await?
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect();
+        let mut abort = command(checkout);
+        abort.args(["merge", "--abort"]);
+        run(abort, &CancellationToken::new()).await?;
+        Ok(Merge::Conflicted { paths })
+    }
+
+    /// The commit `revision` names.
+    ///
+    /// # Errors
+    /// Returns an error when it names none or Git fails.
+    pub async fn resolve(
+        &self,
+        revision: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, Error> {
+        let mut git = command(self.open_path());
+        git.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+            .arg(format!("{revision}^{{commit}}"));
+        let output = run(git, cancel)
+            .await
+            .map_err(|_unknown| Error::Invalid("revision"))?;
+        Ok(String::from_utf8_lossy(trim_newline(&output)).into_owned())
     }
 
     async fn last(&self, cancel: &CancellationToken) -> Result<Commit, Error> {

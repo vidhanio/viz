@@ -2256,6 +2256,172 @@ async fn occurrences(client: &TestClient, home: ThreadId) -> Result<Vec<jiff::Ti
 }
 
 /// Waits until bot `keeper`'s `reminder` fires, and returns its run.
+/// A dream works in a worktree of its bot and is merged back once, as one
+/// commit of the bot's history, and its worktree is released. Each dream is
+/// told what the home did since the last dream that was merged, not before.
+#[tokio::test]
+async fn a_bots_dream_merges_back_and_retells_only_what_is_new() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let log = logs.path().join("prompts");
+    let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
+    let daemon = Daemon::configured("local", "", &harness)?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        // The home's first prompt carries the bot's files; later ones are
+        // the fixture's commands alone.
+        complete(&client, home, "hello").await?;
+        complete(&client, home, "remember first").await?;
+
+        let first = dream(&daemon).await?;
+        let state = settled_dream(&daemon, &first).await?;
+        ensure!(
+            state["integrated"]["revision"].is_string(),
+            "the dream was not merged: {state}"
+        );
+        let memory = fs::read_to_string(repo.join("MEMORY.md"))?;
+        ensure!(
+            memory.contains("first") && memory.contains("dreamt"),
+            "the dream's edit did not reach the bot: {memory:?}"
+        );
+        let (_, history) = daemon
+            .cli_json(&["bot", "history", "--json", "keeper"])
+            .await?;
+        let merges = history
+            .as_array()
+            .context("history is not a list")?
+            .iter()
+            .filter(|commit| commit["summary"] == format!("Integrate dream {first}"))
+            .count();
+        ensure!(merges == 1, "the dream was not merged once: {history}");
+        let worktree = repo
+            .parent()
+            .context("no bots directory")?
+            .join(".dreams/keeper")
+            .join(&first);
+        ensure!(!worktree.exists(), "the merged dream's worktree remains");
+
+        complete(&client, home, "remember second").await?;
+        let second = dream(&daemon).await?;
+        let state = settled_dream(&daemon, &second).await?;
+        ensure!(
+            state["integrated"]["revision"].is_string(),
+            "the second dream was not merged: {state}"
+        );
+        let told: Vec<String> = fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .filter_map(|line| line.ok()?["prompt"].as_str().map(str::to_owned))
+            .filter(|prompt| prompt.starts_with("You are dreaming"))
+            .collect();
+        ensure!(told.len() == 2, "{} dream prompts were sent", told.len());
+        ensure!(
+            told[0].contains("remember first"),
+            "the first dream was not told the home's work: {:?}",
+            told[0]
+        );
+        ensure!(
+            told[1].contains("remember second") && !told[1].contains("remember first"),
+            "the second dream was not told only what is new: {:?}",
+            told[1]
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("dream merge test timed out")?
+}
+
+/// A bot dreams one dream at a time. A dream that conflicts with what the
+/// bot changed while it dreamt leaves the bot's edit in place, keeps its own
+/// work on its branch, and says so once in `DREAMS.md`.
+#[tokio::test]
+async fn a_conflicting_dream_keeps_both_sides_and_notes_it() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        let release = daemon.root.path().join("release");
+        let started = daemon.root.path().join("release.started");
+        complete(&client, home, "hello").await?;
+        complete(&client, home, &format!("dream-hold {}", release.display())).await?;
+
+        let held = dream(&daemon).await?;
+        while !started.exists() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let again = daemon.cli_status(&["bot", "dream", "keeper"]).await?;
+        ensure!(
+            !again.status.success(),
+            "a second dream started beside the first"
+        );
+        complete(&client, home, "remember mine").await?;
+        fs::write(&release, "")?;
+
+        let state = settled_dream(&daemon, &held).await?;
+        let kept = state["conflicted"]["path"]
+            .as_str()
+            .with_context(|| format!("the dream did not conflict: {state}"))?;
+        let memory = fs::read_to_string(repo.join("MEMORY.md"))?;
+        ensure!(
+            memory.contains("mine") && !memory.contains("dreamt"),
+            "the bot's own edit did not win: {memory:?}"
+        );
+        let dreamt = fs::read_to_string(Path::new(kept).join("MEMORY.md"))?;
+        ensure!(dreamt.contains("dreamt"), "the dream's work was not kept");
+        let diary = fs::read_to_string(repo.join("DREAMS.md"))?;
+        let marker = format!("<!-- viz:dream {held} -->");
+        ensure!(
+            diary.matches(&marker).count() == 1,
+            "the conflict is not noted once: {diary:?}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("dream conflict test timed out")?
+}
+
+/// Starts a dream of `keeper`'s, and returns its ID.
+async fn dream(daemon: &Daemon) -> Result<String> {
+    let (_, started) = daemon
+        .cli_json(&["bot", "dream", "--json", "keeper"])
+        .await?;
+    Ok(started["id"].as_str().context("no dream id")?.to_owned())
+}
+
+/// The state `keeper`'s dream `id` settles in.
+async fn settled_dream(daemon: &Daemon, id: &str) -> Result<serde_json::Value> {
+    loop {
+        let (_, listed) = daemon
+            .cli_json(&["bot", "dreams", "--json", "keeper"])
+            .await?;
+        let state = listed
+            .as_array()
+            .and_then(|listed| listed.iter().find(|listed| listed["id"] == id))
+            .map(|listed| listed["state"].clone())
+            .with_context(|| format!("dream {id} is not listed: {listed}"))?;
+        if state != "preparing" && state.get("dreaming").is_none() {
+            return Ok(state);
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn fired(daemon: &Daemon, reminder: &str) -> Result<String> {
     loop {
         let (_, listed) = daemon

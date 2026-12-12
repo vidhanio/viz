@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BotHandle, ReminderId, RunId, ThreadId};
+use crate::{BotHandle, DreamId, ReminderId, RunId, ThreadId};
 
 /// A bot, as its repository describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,4 +194,51 @@ pub enum ReminderState {
         run: RunId,
     },
     Cancelled,
+}
+
+/// Start a dream: a thread that tidies the bot's memory in a worktree of
+/// its repository, from what its home did since its last dream, and is
+/// merged back when it finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+pub struct StartDream {
+    pub handle: BotHandle,
+}
+
+/// List a bot's dreams, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+pub struct ListDreams {
+    pub handle: BotHandle,
+}
+
+/// Dreams returned by `bot.dreams`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamList {
+    pub dreams: Vec<Dream>,
+}
+
+/// A bot's dream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dream {
+    pub id: DreamId,
+    pub bot: BotHandle,
+    pub state: DreamState,
+}
+
+/// Where a dream stands. A bot dreams one dream at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DreamState {
+    /// Its worktree and thread are being made.
+    Preparing,
+    /// Its thread is working.
+    Dreaming { thread: ThreadId },
+    /// Its changes are in the bot, as of `revision`.
+    Integrated { revision: String },
+    /// Its changes conflicted with the bot's own since it started. They are
+    /// kept on `branch`, checked out at `path`, and `DREAMS.md` says so.
+    Conflicted { branch: String, path: String },
+    /// Its thread did not finish, so nothing of it was kept.
+    Discarded,
 }

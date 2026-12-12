@@ -57,6 +57,8 @@ pub(crate) enum Work {
     /// A reminder was set or settled. The timer task rechecks when the
     /// next comes due.
     Reminders,
+    /// A dream started or moved on. The timer task rechecks it.
+    Dreams,
 }
 
 /// What a captured column's value names.
@@ -85,6 +87,8 @@ enum Names {
     Delegation,
     /// A reminder's ID: the row is work for the timer task.
     Reminder,
+    /// A dream's ID: the row is work for the timer task.
+    Dream,
     /// A checkout path. Changing the value changes checkout membership.
     Checkout,
 }
@@ -104,7 +108,8 @@ impl Names {
             | Self::Delegator
             | Self::Work
             | Self::Delegation
-            | Self::Reminder => "BLOB",
+            | Self::Reminder
+            | Self::Dream => "BLOB",
         }
     }
 }
@@ -184,6 +189,7 @@ const TABLES: &[(&str, Disposition)] = &[
     // The timer task reads them, and a firing reaches clients as its run's
     // entry. Schedules themselves live in bots' files, which it rereads.
     ("schedule_firings", Unobserved),
+    ("dreams", Projected(&[("id", Names::Dream)])),
     (
         "run_requests",
         Projected(&[
@@ -389,6 +395,7 @@ impl Names {
             Self::Work => Touched::Work(Work::Thread(ThreadId::from_stored(&value)?)),
             Self::Delegation => Touched::Work(Work::Delegation(RunId::from_stored(&value)?)),
             Self::Reminder => Touched::Work(Work::Reminders),
+            Self::Dream => Touched::Work(Work::Dreams),
             Self::Checkout => Touched::Key(Key::CheckoutPaths),
         })
     }

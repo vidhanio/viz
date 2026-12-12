@@ -8,17 +8,17 @@ use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, Bot, BotCommit, BotHistory,
     BotHome, BotList, BranchList, BrowseFolders, CancelChild, CancelDelivery, CancelReminder,
     CancelWork, ChildQuestion, ChildThread, ChildThreads, ChildWaited, ConfigureThread, CreateBot,
-    CreateProject, DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Empty,
-    EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent, FileList, FileRoot,
-    FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList, HarnessOptions,
-    HarnessOptionsResult, LaunchThread, Launched, ListBots, ListBranches, ListChildren,
+    CreateProject, DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Dream,
+    DreamList, Empty, EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent, FileList,
+    FileRoot, FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList, HarnessOptions,
+    HarnessOptionsResult, LaunchThread, Launched, ListBots, ListBranches, ListChildren, ListDreams,
     ListEntries, ListEnvironments, ListHarnesses, ListProjects, ListReminders, ListRequests,
     ListThreads, ListWorktrees, MoveThread, Moved, OpenBotHome, ProjectList, ProjectResult,
     PutBlob, ReadBlob, ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry,
     ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody, ReadThreadState,
     Reminder, ReminderList, RemoveProject, RemoveWorktree, RenameProject, RequestBody, RequestPage,
     RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads,
-    SendChild, SendInput, Sent, SetReminder, ShowBot, SpawnChild, StopThread, Stopped,
+    SendChild, SendInput, Sent, SetReminder, ShowBot, SpawnChild, StartDream, StopThread, Stopped,
     ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated, TriageThread, Triaged,
     UpdateThread, WaitChild, WaitResult, WaitThread, WireBytes, WorktreeList, limits,
 };
@@ -607,6 +607,20 @@ impl Handle<ListReminders> for Server {
     async fn handle(&self, _: &CallCtx, input: ListReminders) -> Result<ReminderList, Error> {
         Ok(ReminderList {
             reminders: self.workspace.list_reminders(input.handle).await?,
+        })
+    }
+}
+
+impl Handle<StartDream> for Server {
+    async fn handle(&self, _: &CallCtx, input: StartDream) -> Result<Dream, Error> {
+        self.workspace.start_dream(input.handle).await
+    }
+}
+
+impl Handle<ListDreams> for Server {
+    async fn handle(&self, _: &CallCtx, input: ListDreams) -> Result<DreamList, Error> {
+        Ok(DreamList {
+            dreams: self.workspace.list_dreams(input.handle).await?,
         })
     }
 }

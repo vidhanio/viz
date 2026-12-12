@@ -7,8 +7,9 @@ use viz_client::{
     editor::Editor,
     protocol::{
         Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CancelReminder,
-        CreateBot, ListBots, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
-        ReminderState, RevertBot, ScheduleTiming, ShowBot,
+        CreateBot, Dream, DreamList, DreamState, ListBots, ListDreams, ListReminders, OpenBotHome,
+        ReadBotHistory, Reminder, ReminderList, ReminderState, RevertBot, ScheduleTiming, ShowBot,
+        StartDream,
     },
 };
 
@@ -107,6 +108,19 @@ fn write_reminder(out: &mut dyn io::Write, reminder: &Reminder) -> io::Result<()
         "{}  {}  {state}\n  {}",
         reminder.id, reminder.due, reminder.text
     )
+}
+
+fn write_dream(out: &mut dyn io::Write, dream: &Dream) -> io::Result<()> {
+    let state = match &dream.state {
+        DreamState::Preparing => "preparing".to_owned(),
+        DreamState::Dreaming { thread } => format!("dreaming in {thread}"),
+        DreamState::Integrated { revision } => format!("integrated at {revision}"),
+        DreamState::Conflicted { branch, path } => {
+            format!("conflicted; kept on {branch} at {path}")
+        }
+        DreamState::Discarded => "discarded".to_owned(),
+    };
+    writeln!(out, "{}  {state}", dream.id)
 }
 
 impl Leaf for ListBots {
@@ -215,5 +229,32 @@ impl Leaf for CancelReminder {
 
     fn present(_: Self, _: Self, response: Reminder, context: &Context) -> Result<Exit> {
         context.print(&response, |out| write_reminder(out, &response))
+    }
+}
+
+impl Leaf for StartDream {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: Dream, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| write_dream(out, &response))
+    }
+}
+
+impl Leaf for ListDreams {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: DreamList, context: &Context) -> Result<Exit> {
+        let dreams = response.dreams;
+        context.print(&dreams, |out| {
+            dreams.iter().try_for_each(|dream| write_dream(out, dream))
+        })
     }
 }

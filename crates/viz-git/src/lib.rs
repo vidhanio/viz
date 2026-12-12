@@ -29,7 +29,7 @@ pub use changes::{
     HunkHeader, LineStats,
 };
 pub use files::{FileMatch, PathKind, find_files};
-pub use history::{Commit, Signature};
+pub use history::{Commit, Merge, Signature};
 pub use repository::{Identity, Repository, fast_head_branch, head_path};
 pub use watch::StatusWatch;
 

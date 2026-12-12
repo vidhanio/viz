@@ -24,6 +24,7 @@ use super::{
 use crate::{error::Error, rpc::CallCtx};
 
 pub(super) mod context;
+mod dreams;
 pub(crate) mod reminders;
 mod schedules;
 mod timers;
@@ -71,6 +72,7 @@ enum Change {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<BotCommit>, Error>>,
     },
+    Dream(dreams::DreamChange),
 }
 
 /// `bot.toml` as the bot's files spell it.
@@ -217,6 +219,12 @@ impl Bots {
         self.dir.join(handle.as_str())
     }
 
+    /// Where bots' dreams are checked out, beside the bots: its name starts
+    /// with `.`, which no bot's does.
+    fn dreams(&self) -> PathBuf {
+        self.dir.join(".dreams")
+    }
+
     /// The owner's profile, `USER.md`.
     pub(super) fn profile(&self) -> PathBuf {
         self.profile.clone()
@@ -303,6 +311,34 @@ impl Bots {
     }
 }
 
+/// How a bot runs, from its `bot.toml`.
+pub(super) struct Runner {
+    handle: BotHandle,
+    name: String,
+    /// The bot's repository.
+    path: String,
+    harness: String,
+    session: SavedSession,
+}
+
+impl Runner {
+    /// A new thread of this bot's, `id`, in `checkout`.
+    fn thread<'a>(&'a self, id: ThreadId, checkout: &'a Checkout, title: &'a str) -> NewThread<'a> {
+        NewThread {
+            id,
+            harness: &self.harness,
+            checkout,
+            project: None,
+            parent: None,
+            parent_environment: None,
+            title: Some(title),
+            additional_directories: &[],
+            session: self.session.clone(),
+            bot: None,
+        }
+    }
+}
+
 /// The task that makes every change to bots' files.
 struct Owner {
     dir: PathBuf,
@@ -343,6 +379,7 @@ impl Owner {
                     limit,
                     reply,
                 }) => drop(reply.send(self.history(&handle, limit, &closing).await)),
+                Some(Change::Dream(change)) => self.dream(change, &closing).await,
             }
         }
     }
@@ -522,9 +559,8 @@ impl Workspace {
         Ok(CallCtx::agent(thread, bot))
     }
 
-    /// Bot `handle`'s home thread, created in its repository the first time
-    /// it is asked for.
-    pub(crate) async fn bot_home(&self, handle: BotHandle) -> Result<ThreadId, Error> {
+    /// How bot `handle` runs, from its `bot.toml`.
+    pub(super) async fn bot_runner(&self, handle: BotHandle) -> Result<Runner, Error> {
         let bot = self.bots.show(handle).await?;
         let settings = match bot.definition {
             BotDefinition::Valid(settings) => settings,
@@ -535,15 +571,25 @@ impl Workspace {
                 )));
             }
         };
-        let harness = self.harness(settings.harness.as_deref())?.0.to_owned();
-        let handle = bot.handle;
-        let checkout = Checkout {
-            cwd: bot.path,
-            worktree: None,
-        };
+        Ok(Runner {
+            harness: self.harness(settings.harness.as_deref())?.0.to_owned(),
+            session: SavedSession {
+                selection: threads::selection(settings.model, None),
+                ..SavedSession::default()
+            },
+            name: settings.name,
+            handle: bot.handle,
+            path: bot.path,
+        })
+    }
+
+    /// Bot `handle`'s home thread, created in its repository the first time
+    /// it is asked for.
+    pub(crate) async fn bot_home(&self, handle: BotHandle) -> Result<ThreadId, Error> {
+        let runner = self.bot_runner(handle).await?;
         self.db
             .write(async move |tx| {
-                let key = handle.as_str();
+                let key = runner.handle.as_str();
                 let home = sqlx::query_scalar!("SELECT id FROM threads WHERE bot = ?1", key)
                     .fetch_optional(&mut **tx)
                     .await?;
@@ -551,22 +597,15 @@ impl Workspace {
                     return ThreadId::from_stored(&home);
                 }
                 let thread = ThreadId::new();
+                let checkout = Checkout {
+                    cwd: runner.path.clone(),
+                    worktree: None,
+                };
                 threads::create_thread_record(
                     tx,
                     &NewThread {
-                        id: thread,
-                        harness: &harness,
-                        checkout: &checkout,
-                        project: None,
-                        parent: None,
-                        parent_environment: None,
-                        title: Some(&settings.name),
-                        additional_directories: &[],
-                        session: SavedSession {
-                            selection: threads::selection(settings.model.clone(), None),
-                            ..SavedSession::default()
-                        },
-                        bot: Some(&handle),
+                        bot: Some(&runner.handle),
+                        ..runner.thread(thread, &checkout, &runner.name)
                     },
                 )
                 .await?;
