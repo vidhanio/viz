@@ -48,6 +48,8 @@ viz-git.workspace = true
 viz-protocol.workspace = true
 viz-transcript.workspace = true
 viz-config.workspace = true
+viz-platform.workspace = true
+secrecy.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }

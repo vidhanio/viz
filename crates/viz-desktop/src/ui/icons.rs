@@ -71,6 +71,8 @@ lucide! {
     CHEVRONS_UP_DOWN = ChevronsUpDown;
     /// Thread / conversation icon.
     THREAD = MessageSquare;
+    /// A direct message from a chat platform.
+    DIRECT_MESSAGE = MessageCircle;
     /// No-project / unassigned conversation icon.
     MESSAGE_SQUARE_DASHED = MessageSquareDashed;
     /// Stop active run.

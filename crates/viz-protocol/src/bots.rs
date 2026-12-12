@@ -13,6 +13,20 @@ pub struct Bot {
     /// The bot's repository on its server.
     pub path: String,
     pub definition: BotDefinition,
+    /// Its Discord connection, when its `bot.toml` has a `[discord]` table.
+    pub discord: Option<DiscordConnection>,
+}
+
+/// How a bot's Discord connection is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscordConnection {
+    Connecting,
+    Connected,
+    /// It failed, and is retried; `error` says why.
+    Failed {
+        error: String,
+    },
 }
 
 /// What a bot's `bot.toml` says, read when asked.
@@ -39,6 +53,27 @@ pub struct BotSettings {
     pub schedules: Vec<BotSchedule>,
     /// Its `[dream]` table.
     pub dreams: DreamSettings,
+    /// Its `[discord]` table, when it has one.
+    pub discord: Option<DiscordSettings>,
+}
+
+/// The Discord application a bot speaks through, from the `[discord]` table
+/// of its `bot.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscordSettings {
+    /// The Discord user whose direct messages it accepts.
+    pub owner: String,
+    pub token: TokenSource,
+}
+
+/// Where a bot's token is read from. An inline token is readable by anyone
+/// who can read the bot's repository and its history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenSource {
+    Inline,
+    File { path: String },
+    Env { name: String },
 }
 
 /// When a bot dreams on its own, from the `[dream]` table of its

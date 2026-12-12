@@ -244,7 +244,8 @@ CREATE TABLE thread_configuration_changes (
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'unprompted', 'reminder', 'schedule')),
+    kind TEXT NOT NULL
+        CHECK (kind IN ('prompt', 'resume', 'unprompted', 'reminder', 'schedule', 'message')),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
     -- The prompt's Markdown; its references are `run_prompt_refs`.
     prompt_text TEXT NOT NULL,
@@ -345,7 +346,7 @@ CREATE TRIGGER runs_retry_an_interrupted_prompt
 BEFORE INSERT ON runs
 WHEN new.retries IS NOT NULL
  AND NOT EXISTS (SELECT 1 FROM runs
-                 WHERE id = new.retries AND kind IN ('prompt', 'reminder', 'schedule')
+                 WHERE id = new.retries AND kind IN ('prompt', 'reminder', 'schedule', 'message')
                    AND status = 'interrupted')
 BEGIN
     SELECT RAISE(ABORT, 'a resume retries an interrupted prompt');
@@ -442,6 +443,32 @@ WHEN new.bot IS NOT old.bot OR new.name IS NOT old.name
   OR new.scheduled IS NOT old.scheduled OR new.run IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'a firing only loses its run');
+END;
+
+-- A Discord direct message a bot received from its owner, by Discord's ID,
+-- so a repeated gateway event queues it once. `channel` is the DM it came
+-- in. Its run is gone once its thread is.
+CREATE TABLE discord_messages (
+    bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
+    message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 32),
+    channel TEXT NOT NULL CHECK (length(channel) BETWEEN 1 AND 32),
+    run BLOB UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
+    PRIMARY KEY (bot, message)
+) STRICT;
+
+CREATE TRIGGER discord_messages_queue_a_message_run
+BEFORE INSERT ON discord_messages
+WHEN NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind = 'message')
+BEGIN
+    SELECT RAISE(ABORT, 'a received message queues a message run');
+END;
+
+CREATE TRIGGER discord_messages_are_fixed
+BEFORE UPDATE ON discord_messages
+WHEN new.bot IS NOT old.bot OR new.message IS NOT old.message
+  OR new.channel IS NOT old.channel OR new.run IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'a received message only loses its run');
 END;
 
 -- A bot's dream: a thread working in a worktree of the bot's repository,

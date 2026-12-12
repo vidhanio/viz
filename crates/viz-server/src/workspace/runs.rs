@@ -38,6 +38,8 @@ pub(super) enum Origin {
     Reminder,
     /// A bot's schedule, come due in its home.
     Schedule,
+    /// A direct message from a bot's owner, received in its home.
+    Message,
 }
 
 impl Origin {
@@ -48,6 +50,7 @@ impl Origin {
             Self::Unprompted => "unprompted",
             Self::Reminder => "reminder",
             Self::Schedule => "schedule",
+            Self::Message => "message",
         }
     }
 
@@ -58,13 +61,16 @@ impl Origin {
             "unprompted" => Self::Unprompted,
             "reminder" => Self::Reminder,
             "schedule" => Self::Schedule,
+            "message" => Self::Message,
             _ => return Err(Error::corrupt(format_args!("unknown run kind {value}"))),
         })
     }
 
     const fn wire(self) -> RunKind {
         match self {
-            Self::Prompt | Self::Resume | Self::Reminder | Self::Schedule => RunKind::Prompt,
+            Self::Prompt | Self::Resume | Self::Reminder | Self::Schedule | Self::Message => {
+                RunKind::Prompt
+            }
             Self::Unprompted => RunKind::Unprompted,
         }
     }
@@ -306,6 +312,24 @@ pub(super) async fn enqueue_schedule(
         thread,
         NewRun {
             origin: Origin::Schedule,
+            ..NewRun::new(prompt)
+        },
+    )
+    .await
+}
+
+/// Queues `prompt` in a bot's home `thread` for a direct message from its
+/// owner, like a reminder: each message is its own run.
+pub(super) async fn enqueue_message(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    prompt: &Prompt,
+) -> Result<RunId, Error> {
+    enqueue(
+        db,
+        thread,
+        NewRun {
+            origin: Origin::Message,
             ..NewRun::new(prompt)
         },
     )
@@ -555,23 +579,39 @@ async fn retried(
     }))
 }
 
-/// What sent a queued run's prompt, from the timer that fired it, if any.
-fn cause(
-    reminder: Option<&[u8]>,
+/// The rows that queued a run, joined to it: at most the one its origin
+/// names.
+struct Sources {
+    reminder: Option<Vec<u8>>,
     schedule: Option<String>,
     scheduled: Option<i64>,
-) -> Result<PromptCause, Error> {
-    Ok(match (reminder, schedule, scheduled) {
-        (None, None, None) => PromptCause::User,
-        (Some(reminder), None, None) => PromptCause::Reminder {
-            reminder: ReminderId::from_stored(reminder)?,
-        },
-        (None, Some(name), Some(at)) => PromptCause::Schedule {
-            name,
-            at: jiff::Timestamp::from_millisecond(at).map_err(Error::corrupt)?,
-        },
-        _ => return Err(Error::corrupt("a run fired by two timers")),
-    })
+    message: Option<String>,
+}
+
+impl Sources {
+    /// What sent a run of `origin`'s prompt.
+    fn cause(self, origin: Origin) -> Result<PromptCause, Error> {
+        let missing = || {
+            Error::corrupt(format_args!(
+                "a {} run lost what queued it",
+                origin.as_str()
+            ))
+        };
+        Ok(match origin {
+            Origin::Prompt | Origin::Resume | Origin::Unprompted => PromptCause::User,
+            Origin::Reminder => PromptCause::Reminder {
+                reminder: ReminderId::from_stored(&self.reminder.ok_or_else(missing)?)?,
+            },
+            Origin::Schedule => PromptCause::Schedule {
+                name: self.schedule.ok_or_else(missing)?,
+                at: jiff::Timestamp::from_millisecond(self.scheduled.ok_or_else(missing)?)
+                    .map_err(Error::corrupt)?,
+            },
+            Origin::Message => PromptCause::Discord {
+                message: self.message.ok_or_else(missing)?,
+            },
+        })
+    }
 }
 
 /// What an idle worker should do: the next runnable queued run, or an orphaned
@@ -584,10 +624,12 @@ pub(super) async fn next(
     let thread_key = thread.stored();
     let head = sqlx::query!(
         "SELECT r.id, r.kind, r.prompt_text, r.prompt_entry, r.retries,
-                rem.id AS reminder, f.name AS \"schedule?\", f.scheduled AS \"scheduled?\"
+                rem.id AS reminder, f.name AS \"schedule?\", f.scheduled AS \"scheduled?\",
+                m.message AS \"message?\"
          FROM runs r
          LEFT JOIN reminders rem ON rem.run = r.id
          LEFT JOIN schedule_firings f ON f.run = r.id
+         LEFT JOIN discord_messages m ON m.run = r.id
          WHERE r.thread = ?1 AND r.status = 'queued'
            AND NOT EXISTS (SELECT 1 FROM thread_configurations c
                            WHERE c.thread = r.thread
@@ -612,12 +654,18 @@ pub(super) async fn next(
                 .as_deref()
                 .map(EntryId::from_stored)
                 .transpose()?;
+            let sources = Sources {
+                reminder: row.reminder,
+                schedule: row.schedule,
+                scheduled: row.scheduled,
+                message: row.message,
+            };
             let start = match (entry, Origin::parse(&row.kind)?) {
                 (Some(entry), _) => QueuedStart::Existing(entry),
                 (None, Origin::Resume) => QueuedStart::NeedsStaging(Box::new(NewEntry::Resumed)),
-                (None, _) => QueuedStart::NeedsStaging(Box::new(NewEntry::Prompt {
+                (None, origin) => QueuedStart::NeedsStaging(Box::new(NewEntry::Prompt {
                     prompt: prompt.clone(),
-                    cause: cause(row.reminder.as_deref(), row.schedule, row.scheduled)?,
+                    cause: sources.cause(origin)?,
                 })),
             };
             Some(Head {
@@ -1120,7 +1168,11 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
         // only continues it. Otherwise it may not have reached the harness,
         // and a resume that was itself retrying one keeps retrying it.
         let retries = match Origin::parse(&row.kind)? {
-            Origin::Prompt | Origin::Reminder | Origin::Schedule if !row.accepted => Some(run),
+            Origin::Prompt | Origin::Reminder | Origin::Schedule | Origin::Message
+                if !row.accepted =>
+            {
+                Some(run)
+            }
             Origin::Resume if !row.accepted => {
                 row.retries.as_deref().map(RunId::from_stored).transpose()?
             }
@@ -1128,7 +1180,8 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
             | Origin::Resume
             | Origin::Unprompted
             | Origin::Reminder
-            | Origin::Schedule => None,
+            | Origin::Schedule
+            | Origin::Message => None,
         };
         if row.stopped == 0 {
             enqueue(

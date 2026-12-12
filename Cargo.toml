@@ -61,6 +61,7 @@ rustix = "1"
 schemars = "1"
 sd-notify = "0.5"
 secrecy = { version = "0.10", features = ["serde"] }
+serenity = { version = "0.12", default-features = false }
 serde = "1"
 serde-saphyr = { version = "3", default-features = false, features = [
   "deserialize",
@@ -90,6 +91,7 @@ viz-config = { path = "crates/viz-config" }
 viz-desktop = { path = "crates/viz-desktop" }
 viz-draft-markdown = { path = "crates/viz-draft-markdown" }
 viz-git = { path = "crates/viz-git" }
+viz-platform = { path = "crates/viz-platform" }
 viz-protocol = { path = "crates/viz-protocol" }
 viz-rpc = { path = "crates/viz-rpc" }
 viz-server = { path = "crates/viz-server" }

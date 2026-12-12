@@ -5,11 +5,14 @@ use std::{
     collections::BTreeMap,
     env,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::Deserialize;
 use viz_config::{Component, Connection, Paths, SocketPath, default_socket};
 use viz_rpc::{Endpoint, ResolveEndpointError};
+
+use crate::workspace::bots::platforms::{Connector, Discord};
 
 #[derive(Debug)]
 pub(crate) struct Config {
@@ -22,6 +25,8 @@ pub(crate) struct Config {
     pub(crate) default_harness: Option<String>,
     pub(crate) harnesses: BTreeMap<String, HarnessConfig>,
     pub(crate) environments: BTreeMap<String, Endpoint>,
+    /// How bots' Discord accounts connect.
+    pub(crate) connector: Arc<dyn Connector>,
 }
 
 pub(crate) use viz_acp::HarnessConfig;
@@ -138,6 +143,7 @@ impl Config {
             default_harness,
             harnesses: server.harnesses,
             environments,
+            connector: Arc::new(Discord),
         })
     }
 }

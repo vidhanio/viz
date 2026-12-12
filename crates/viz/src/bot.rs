@@ -7,9 +7,9 @@ use viz_client::{
     editor::Editor,
     protocol::{
         Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CancelReminder,
-        CreateBot, Dream, DreamIdle, DreamList, DreamState, ListBots, ListDreams, ListReminders,
-        OpenBotHome, ReadBotHistory, Reminder, ReminderList, ReminderState, RevertBot,
-        ScheduleTiming, ShowBot, StartDream,
+        CreateBot, DiscordConnection, Dream, DreamIdle, DreamList, DreamState, ListBots,
+        ListDreams, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
+        ReminderState, RevertBot, ScheduleTiming, ShowBot, StartDream, TokenSource,
     },
 };
 
@@ -85,6 +85,26 @@ fn write_bot(out: &mut dyn io::Write, bot: &Bot) -> io::Result<()> {
             }
             if let Some(timing) = &settings.dreams.schedule {
                 write_timing(out, "dreams", timing)?;
+            }
+            if let Some(discord) = &settings.discord {
+                let token = match &discord.token {
+                    TokenSource::Inline => {
+                        "inline (readable by anyone who can read this repository)".to_owned()
+                    }
+                    TokenSource::File { path } => format!("from {path}"),
+                    TokenSource::Env { name } => format!("from ${name}"),
+                };
+                let connection = match &bot.discord {
+                    None => "not connected".to_owned(),
+                    Some(DiscordConnection::Connecting) => "connecting".to_owned(),
+                    Some(DiscordConnection::Connected) => "connected".to_owned(),
+                    Some(DiscordConnection::Failed { error }) => format!("failed: {error}"),
+                };
+                writeln!(
+                    out,
+                    "  discord: owner {}, token {token}, {connection}",
+                    discord.owner
+                )?;
             }
             Ok(())
         }

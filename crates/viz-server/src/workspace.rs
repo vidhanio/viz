@@ -112,6 +112,7 @@ pub(crate) struct Workspace {
     checks: tokio::sync::mpsc::UnboundedSender<String>,
     pub(crate) tools: tools::ThreadTools,
     pub(crate) bots: bots::Bots,
+    pub(crate) platforms: bots::platforms::Platforms,
     pub(crate) closing: CancellationToken,
     jobs: TaskTracker,
     harness_processes: Arc<viz_acp::Harnesses>,
@@ -247,6 +248,7 @@ impl Workspace {
         .await
         .map_err(OpenError::Recover)?;
         let (bots, bots_owner) = bots::Bots::new(&config.data_dir, closing.clone());
+        let (platforms, platform_asks) = bots::platforms::Platforms::new();
         let (supervisor, inbox) = tokio::sync::mpsc::unbounded_channel();
         let (checks, check_inbox) = tokio::sync::mpsc::unbounded_channel();
         let workspace = Arc::new(Self {
@@ -268,6 +270,7 @@ impl Workspace {
             checks,
             tools: tools::ThreadTools::new(&config.environment, &config.socket, tool_calls),
             bots,
+            platforms,
             closing,
             jobs: TaskTracker::new(),
             harness_processes: Arc::default(),
@@ -286,8 +289,10 @@ impl Workspace {
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);
         let catalog = Arc::clone(&workspace).catalog(catalog_owner, check_inbox);
         let timers = Arc::clone(&workspace).run_timers(workspace.subscribe());
+        let platforms =
+            Arc::clone(&workspace).run_platforms(Arc::clone(&config.connector), platform_asks);
         let supervisor = async move {
-            tokio::join!(supervisor, catalog, timers);
+            tokio::join!(supervisor, catalog, timers, platforms);
         };
         Ok((workspace, supervisor))
     }

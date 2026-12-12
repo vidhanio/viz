@@ -18,6 +18,7 @@ use viz_protocol::{Bot, BotCommit, BotDefinition, BotHandle, BotSettings, RunId,
 
 use self::{
     dreams::{DreamFile, Dreaming},
+    platforms::DiscordFile,
     schedules::{Schedule, ScheduleFile},
 };
 use super::{
@@ -28,6 +29,7 @@ use crate::{error::Error, rpc::CallCtx};
 
 pub(super) mod context;
 mod dreams;
+pub(crate) mod platforms;
 pub(crate) mod reminders;
 mod schedules;
 mod timers;
@@ -89,6 +91,7 @@ struct SettingsFile {
     schedule: Vec<ScheduleFile>,
     #[serde(default)]
     dream: DreamFile,
+    discord: Option<DiscordFile>,
 }
 
 /// A bot's `bot.toml`, read.
@@ -105,6 +108,7 @@ struct Settings {
     model: Option<String>,
     schedules: Vec<Schedule>,
     dreams: Dreaming,
+    discord: Option<DiscordFile>,
 }
 
 impl Definition {
@@ -119,11 +123,13 @@ impl Definition {
                     model: settings.model.clone(),
                     schedules: settings.schedules.iter().map(Schedule::wire).collect(),
                     dreams: settings.dreams.wire(),
+                    discord: settings.discord.as_ref().map(DiscordFile::wire),
                 }),
                 Err(error) => BotDefinition::Invalid {
                     error: error.to_string(),
                 },
             },
+            discord: None,
         }
     }
 }
@@ -310,6 +316,7 @@ impl Bots {
             model: file.model,
             schedules: Schedule::read_all(file.schedule),
             dreams: Dreaming::read(file.dream),
+            discord: file.discord,
         });
         Ok(Some(Definition {
             handle,
@@ -485,7 +492,13 @@ impl Owner {
                      # [dream]\n\
                      # after_idle = \"2h\"\n\
                      # cron = \"0 4 * * *\"\n\
-                     # tz = \"America/Toronto\"\n"
+                     # tz = \"America/Toronto\"\n\
+                     \n\
+                     # Your own Discord application, which takes direct messages from `owner`\n\
+                     # (a Discord user ID) only. Keep the token out of this repository.\n\
+                     # [discord]\n\
+                     # token = {{ file = \"/run/secrets/discord-bot\" }}\n\
+                     # owner = \"123456789012345678\"\n"
                 ),
             ),
             (
@@ -555,6 +568,23 @@ fn commit(commit: viz_git::Commit) -> BotCommit {
 }
 
 impl Workspace {
+    /// Every bot, by handle, with how its connection is doing.
+    pub(crate) async fn list_bots(&self) -> Result<Vec<Bot>, Error> {
+        let mut bots = self.bots.list().await?;
+        let mut connections = self.platforms.connections().await;
+        for bot in &mut bots {
+            bot.discord = connections.remove(&bot.handle);
+        }
+        Ok(bots)
+    }
+
+    /// The bot `handle`, with how its connection is doing.
+    pub(crate) async fn show_bot(&self, handle: BotHandle) -> Result<Bot, Error> {
+        let mut bot = self.bots.show(handle).await?;
+        bot.discord = self.platforms.connections().await.remove(&bot.handle);
+        Ok(bot)
+    }
+
     /// The context `thread`'s agent calls its tools in: a bot's, when the
     /// thread is a bot's home.
     pub(crate) async fn agent(&self, thread: ThreadId) -> Result<CallCtx, Error> {

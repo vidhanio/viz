@@ -194,6 +194,9 @@ const TABLES: &[(&str, Disposition)] = &[
     // The timer task reads them, and a firing reaches clients as its run's
     // entry. Schedules themselves live in bots' files, which it rereads.
     ("schedule_firings", Unobserved),
+    // A thread's task reads one for its run's cause; the run's entry reaches
+    // clients.
+    ("discord_messages", Unobserved),
     ("dreams", Projected(&[("id", Names::Dream)])),
     (
         "run_requests",

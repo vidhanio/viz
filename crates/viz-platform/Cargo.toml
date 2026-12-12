@@ -1,0 +1,25 @@
+[package]
+name = "viz-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+secrecy.workspace = true
+serenity = { workspace = true, default-features = false, features = [
+  "builder",
+  "client",
+  "gateway",
+  "http",
+  "model",
+  "rustls_backend",
+] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-util.workspace = true
+tracing.workspace = true

@@ -549,14 +549,14 @@ impl Handle<MoveThread> for Server {
 impl Handle<ListBots> for Server {
     async fn handle(&self, _: &CallCtx, _: ListBots) -> Result<BotList, Error> {
         Ok(BotList {
-            bots: self.workspace.bots.list().await?,
+            bots: self.workspace.list_bots().await?,
         })
     }
 }
 
 impl Handle<ShowBot> for Server {
     async fn handle(&self, _: &CallCtx, input: ShowBot) -> Result<Bot, Error> {
-        self.workspace.bots.show(input.handle).await
+        self.workspace.show_bot(input.handle).await
     }
 }
 

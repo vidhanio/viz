@@ -86,6 +86,7 @@ fn crate_dependency_dag_matches_architecture() {
         ("viz-protocol", &[]),
         ("viz-config", &[]),
         ("viz-git", &[]),
+        ("viz-platform", &[]),
         ("viz-draft-markdown", &[]),
         ("xtask", &[]),
         // Protocol-only dependents.

@@ -141,6 +141,9 @@ pub enum PromptCause {
     Reminder { reminder: crate::ReminderId },
     /// A bot's schedule `name` came due for `at`.
     Schedule { name: String, at: jiff::Timestamp },
+    /// The bot's owner sent it as a Discord direct message, Discord's
+    /// `message`.
+    Discord { message: String },
 }
 
 /// How a delegated task ended, and where it ran.

@@ -90,6 +90,32 @@ pub(super) fn continue_prompt(desktop: &Desktop, boundary: &str, theme: &Theme) 
     user_row(desktop, &user, StackPos::Single, theme)
 }
 
+/// What sent the prompt, above it, when someone other than the user did or
+/// it steered a running turn.
+fn cause_header(user: &User, theme: &Theme) -> Option<El> {
+    Some(match &user.cause {
+        PromptCause::Reminder { .. } => {
+            header("reminder-header", &ui::TIMER, "Reminder".into(), theme)
+        }
+        PromptCause::Schedule { name, .. } => header(
+            "schedule-header",
+            &ui::TIMER,
+            format!("Schedule · {name}"),
+            theme,
+        ),
+        PromptCause::Discord { .. } => header(
+            "discord-header",
+            &ui::DIRECT_MESSAGE,
+            "Discord".into(),
+            theme,
+        ),
+        PromptCause::User if user.steered => {
+            header("steer-header", &ui::REDO2, "Steer".into(), theme)
+        }
+        PromptCause::User => return None,
+    })
+}
+
 /// Renders one right-aligned fit-content user prompt bubble with full Markdown,
 /// inline `@file` and attachment rendering, long-message collapse, and hover
 /// actions.
@@ -105,24 +131,7 @@ pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) ->
 
     let mut column = col().w_full().min_w(0.0).items_end().gap(S4);
 
-    match &user.cause {
-        PromptCause::Reminder { .. } => {
-            column = column.child(header(
-                "reminder-header",
-                &ui::TIMER,
-                "Reminder".into(),
-                theme,
-            ));
-        }
-        PromptCause::Schedule { name, .. } => {
-            let label = format!("Schedule · {name}");
-            column = column.child(header("schedule-header", &ui::TIMER, label, theme));
-        }
-        PromptCause::User if user.steered => {
-            column = column.child(header("steer-header", &ui::REDO2, "Steer".into(), theme));
-        }
-        PromptCause::User => {}
-    }
+    column = column.children(cause_header(user, theme));
 
     if !user.prompt.text.is_empty() {
         let card = bubble(desktop, user, pos, collapsible, expanded, &fold_key, theme);

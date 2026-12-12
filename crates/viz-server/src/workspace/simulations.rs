@@ -11,6 +11,7 @@
     reason = "multi-step deterministic concurrency simulations read top to bottom"
 )]
 
+mod discord;
 mod fold;
 mod machine;
 mod output;
@@ -77,6 +78,18 @@ impl Sim {
     }
 
     async fn open_with(harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>) -> Self {
+        Self::open_connected(
+            harnesses,
+            Arc::new(crate::workspace::bots::platforms::Discord),
+        )
+        .await
+    }
+
+    /// A simulation whose bots connect through `connector`.
+    async fn open_connected(
+        harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>,
+        connector: Arc<dyn crate::workspace::bots::platforms::Connector>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = dir.path().join("state");
         let cwd = dir.path().join("cwd");
@@ -93,6 +106,7 @@ impl Sim {
             default_harness,
             harnesses,
             environments: BTreeMap::new(),
+            connector,
         };
         let (ws, _supervisor) = Workspace::open(&config, tokio::sync::mpsc::unbounded_channel().0)
             .await

@@ -199,6 +199,7 @@ fn item_body<'a>(
                 PromptCause::User => "user",
                 PromptCause::Reminder { .. } => "reminder",
                 PromptCause::Schedule { .. } => "schedule",
+                PromptCause::Discord { .. } => "discord",
             },
             Cow::Borrowed(prompt.text.as_str()),
         ),
