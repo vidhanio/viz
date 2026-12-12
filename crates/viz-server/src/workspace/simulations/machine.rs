@@ -1,13 +1,15 @@
 //! The queue, steering and stop state machine under generated input.
 //!
 //! One thread runs on the real echo harness under the real supervisor.
-//! Generated steps send prompts (some hold the harness until released), repeat
-//! a send under its key, switch the model, relaunch under a harness (a new
-//! session, seeded with the thread's history), stop with every scope, release
-//! held prompts, and restart the server. `Promises` records what each committed
-//! reply promised: the run a key accepted, the model its input was sent under,
-//! and the runs a stop found running. After every step the folded records agree
-//! with a fresh baseline. Once everything drains:
+//! Generated steps send prompts (some hold the harness until released), send
+//! one key twice at once, repeat a send under its key, switch the model,
+//! relaunch under a harness (a new session, seeded with the thread's
+//! history), stop with every scope, release held prompts, and restart the
+//! server. A step runs one to three actions at once, so their commits race in
+//! the writer and the supervisor. `Promises` records what each committed reply
+//! promised: the run a key accepted, the models its input may have been sent
+//! under, and the runs a stop found running. After every step the folded
+//! records agree with a fresh baseline. Once everything drains:
 //!
 //! - a stop that found its run running ended it cancelled, whatever the harness
 //!   did after (stop wins in commit order);
@@ -20,10 +22,12 @@
 //!   starts without context);
 //! - every run started with the model of the last switch or relaunch accepted
 //!   before its input (a switch waits for earlier input, and later input waits
-//!   for it); a model switch behind a pending relaunch is refused.
+//!   for it), which for input racing a switch is either model; a model switch
+//!   behind a pending relaunch is refused.
 
 use std::{collections::BTreeSet, fs, path::Path};
 
+use futures_util::future::join_all;
 use proptest::prelude::*;
 use viz_protocol::{
     DraftId, IdempotencyKey, OptionChange, OptionValue, Prompt, RunId, RunStatus, SendInput,
@@ -39,17 +43,20 @@ use crate::{
 
 #[derive(Debug, Clone)]
 enum Step {
-    Act(Action),
+    /// Runs one to three actions at once.
+    Act(Vec<Action>),
     Restart,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum Action {
     /// Sends a new text, steering a busy thread. A held text blocks the
     /// harness until released and ignores cancellation meanwhile.
     Send {
         hold: bool,
     },
+    /// Sends a new text twice at once under one key.
+    SendTwice,
     /// Sends the latest text again under its key.
     Resend,
     /// Switches the model, to `deep` or back to `echo`.
@@ -75,16 +82,24 @@ enum Scope {
     Latest,
 }
 
+fn action() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        4 => any::<bool>().prop_map(|hold| Action::Send { hold }),
+        1 => Just(Action::SendTwice),
+        1 => Just(Action::Resend),
+        2 => any::<bool>().prop_map(|deep| Action::Switch { deep }),
+        1 => any::<(bool, bool)>().prop_map(|(relay, deep)| Action::Relaunch { relay, deep }),
+        1 => Just(Action::Stop(Scope::Turn)),
+        1 => Just(Action::Stop(Scope::All)),
+        1 => Just(Action::Stop(Scope::Latest)),
+        2 => Just(Action::Release),
+    ]
+}
+
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        4 => any::<bool>().prop_map(|hold| Step::Act(Action::Send { hold })),
-        1 => Just(Step::Act(Action::Resend)),
-        2 => any::<bool>().prop_map(|deep| Step::Act(Action::Switch { deep })),
-        1 => any::<(bool, bool)>().prop_map(|(relay, deep)| Step::Act(Action::Relaunch { relay, deep })),
-        1 => Just(Step::Act(Action::Stop(Scope::Turn))),
-        1 => Just(Step::Act(Action::Stop(Scope::All))),
-        1 => Just(Step::Act(Action::Stop(Scope::Latest))),
-        2 => Just(Step::Act(Action::Release)),
+        8 => proptest::collection::vec(action(), 1..=1).prop_map(Step::Act),
+        4 => proptest::collection::vec(action(), 2..=3).prop_map(Step::Act),
         1 => Just(Step::Restart),
     ]
 }
@@ -94,8 +109,9 @@ struct Accepted {
     input: SendInput,
     token: String,
     run: RunId,
-    /// The model label of the last switch accepted before it.
-    model: Option<&'static str>,
+    /// The model labels its run may start with: the last switch accepted
+    /// before it, or one racing it. Empty when no switch was accepted.
+    models: BTreeSet<&'static str>,
 }
 
 /// What committed replies promised.
@@ -104,11 +120,14 @@ struct Promises {
     accepted: Vec<Accepted>,
     /// Runs a stop found running: each must end cancelled.
     stopped_running: BTreeSet<RunId>,
-    /// The model label the last accepted switch or relaunch selects.
-    model: Option<&'static str>,
+    /// The model labels the last accepted switch or relaunch may have
+    /// selected: one, or several when they raced each other.
+    models: BTreeSet<&'static str>,
     /// Whether a relaunch was accepted, so a model switch may meet one still
     /// pending.
     relaunched: bool,
+    /// Texts sent so far, numbering each text's token.
+    sent: usize,
 }
 
 fn model_change(deep: bool) -> OptionChange {
@@ -154,87 +173,210 @@ async fn release(sim: &Sim, thread: ThreadId) {
     }
 }
 
-async fn apply(sim: &Sim, thread: ThreadId, promises: &mut Promises, action: Action) {
-    let ctx = CallCtx::operator(Principal::Local);
-    match action {
-        Action::Send { hold } => {
-            let token = format!("<t{}>", promises.accepted.len());
-            // A held prompt is only its path, so the path carries the token.
-            let text = if hold {
-                let path = sim.dir.path().join(format!("hold-{token}"));
-                format!("{HOLD}{}", path.display())
-            } else {
-                token.clone()
-            };
-            let input = SendInput {
+/// An action with what it takes from earlier replies fixed before it runs,
+/// so actions running at once do not see each other's replies.
+enum Planned {
+    /// Sends `input` `copies` times at once.
+    Send {
+        input: SendInput,
+        token: String,
+        copies: usize,
+    },
+    Resend {
+        input: SendInput,
+        run: RunId,
+    },
+    Switch {
+        deep: bool,
+    },
+    Relaunch {
+        relay: bool,
+        deep: bool,
+    },
+    Stop(StopScope),
+    Release,
+}
+
+impl Planned {
+    fn new(sim: &Sim, thread: ThreadId, promises: &mut Promises, action: Action) -> Option<Self> {
+        Some(match action {
+            Action::Send { hold } => Self::send(sim, thread, promises, hold, 1),
+            Action::SendTwice => Self::send(sim, thread, promises, false, 2),
+            Action::Resend => {
+                let latest = promises.accepted.last()?;
+                Self::Resend {
+                    input: latest.input.clone(),
+                    run: latest.run,
+                }
+            }
+            Action::Switch { deep } => Self::Switch { deep },
+            Action::Relaunch { relay, deep } => Self::Relaunch { relay, deep },
+            Action::Stop(scope) => Self::Stop(match scope {
+                Scope::Turn => StopScope::Turn,
+                Scope::All => StopScope::All,
+                Scope::Latest => StopScope::Run {
+                    run: promises.accepted.last()?.run,
+                },
+            }),
+            Action::Release => Self::Release,
+        })
+    }
+
+    fn send(
+        sim: &Sim,
+        thread: ThreadId,
+        promises: &mut Promises,
+        hold: bool,
+        copies: usize,
+    ) -> Self {
+        let token = format!("<t{}>", promises.sent);
+        promises.sent += 1;
+        // A held prompt is only its path, so the path carries the token.
+        let text = if hold {
+            let path = sim.dir.path().join(format!("hold-{token}"));
+            format!("{HOLD}{}", path.display())
+        } else {
+            token.clone()
+        };
+        Self::Send {
+            input: SendInput {
                 thread,
                 prompt: Some(Prompt::new(text)),
                 request_id: Some(IdempotencyKey::generate()),
-            };
-            let sent = sim.ws.send(&ctx, input.clone()).await.expect("send");
-            promises.accepted.push(Accepted {
+            },
+            token,
+            copies,
+        }
+    }
+
+    async fn perform(self, sim: &Sim, thread: ThreadId, relaunching: bool) -> Reply {
+        let ctx = CallCtx::operator(Principal::Local);
+        match self {
+            Self::Send {
                 input,
                 token,
-                run: sent.run,
-                model: promises.model,
-            });
-        }
-        Action::Resend => {
-            let Some(latest) = promises.accepted.last() else {
-                return;
-            };
-            let sent = sim
-                .ws
-                .send(&ctx, latest.input.clone())
-                .await
-                .expect("resend");
-            assert_eq!(sent.run, latest.run, "a key accepted a second run");
-        }
-        Action::Switch { deep } => {
-            let model = model_change(deep);
-            match sim.ws.configure(thread, None, vec![model]).await {
-                Ok(()) => promises.model = Some(model_label(deep)),
-                // A model switch waits out a pending relaunch.
-                Err(Error::Invalid(_)) if promises.relaunched => {}
-                Err(error) => panic!("switch the model: {error}"),
+                copies,
+            } => {
+                let runs = join_all((0..copies).map(|_| sim.ws.send(&ctx, input.clone()))).await;
+                let mut runs = runs.into_iter().map(|sent| sent.expect("send").run);
+                let run = runs.next().expect("a send");
+                assert!(
+                    runs.all(|other| other == run),
+                    "one key accepted two runs at once"
+                );
+                Reply::Sent(Accepted {
+                    input,
+                    token,
+                    run,
+                    models: BTreeSet::new(),
+                })
             }
-        }
-        Action::Relaunch { relay, deep } => {
-            let harness = if relay { "relay" } else { "echo" };
-            let changes = if deep {
-                vec![model_change(true)]
-            } else {
-                Vec::new()
-            };
-            sim.ws
-                .configure(thread, Some(harness.to_owned()), changes)
-                .await
-                .expect("relaunch under a harness");
-            // Without a change, the harness launches with its own model.
-            promises.model = Some(model_label(deep));
-            promises.relaunched = true;
-        }
-        Action::Stop(scope) => {
-            let scope = match scope {
-                Scope::Turn => StopScope::Turn,
-                Scope::All => StopScope::All,
-                Scope::Latest => match promises.accepted.last() {
-                    Some(latest) => StopScope::Run { run: latest.run },
-                    None => return,
-                },
-            };
-            let stopped = sim
+            Self::Resend { input, run } => {
+                let sent = sim.ws.send(&ctx, input).await.expect("resend");
+                assert_eq!(sent.run, run, "a key accepted a second run");
+                Reply::Nothing
+            }
+            Self::Switch { deep } => match sim
                 .ws
-                .stop(StopThread { thread, scope })
+                .configure(thread, None, vec![model_change(deep)])
                 .await
-                .expect("stop");
-            if let Some(run) = stopped.run
-                && run.state.status() == RunStatus::Running
             {
-                promises.stopped_running.insert(run.id);
+                Ok(()) => Reply::Model(model_label(deep)),
+                // A model switch waits out a pending relaunch.
+                Err(Error::Invalid(_)) if relaunching => Reply::Nothing,
+                Err(error) => panic!("switch the model: {error}"),
+            },
+            Self::Relaunch { relay, deep } => {
+                let harness = if relay { "relay" } else { "echo" };
+                let changes = if deep {
+                    vec![model_change(true)]
+                } else {
+                    Vec::new()
+                };
+                sim.ws
+                    .configure(thread, Some(harness.to_owned()), changes)
+                    .await
+                    .expect("relaunch under a harness");
+                // Without a change, the harness launches with its own model.
+                Reply::Relaunched(model_label(deep))
+            }
+            Self::Stop(scope) => {
+                let stopped = sim
+                    .ws
+                    .stop(StopThread { thread, scope })
+                    .await
+                    .expect("stop");
+                match stopped.run {
+                    Some(run) if run.state.status() == RunStatus::Running => {
+                        Reply::StoppedRunning(run.id)
+                    }
+                    Some(_) | None => Reply::Nothing,
+                }
+            }
+            Self::Release => {
+                release(sim, thread).await;
+                Reply::Nothing
             }
         }
-        Action::Release => release(sim, thread).await,
+    }
+}
+
+/// What one action's committed reply promised.
+enum Reply {
+    Sent(Accepted),
+    /// A model switch was accepted.
+    Model(&'static str),
+    Relaunched(&'static str),
+    StoppedRunning(RunId),
+    Nothing,
+}
+
+/// Runs `actions` at once and records what their replies promised. Input
+/// racing a switch may start under the model before it or the one it
+/// selects; switches racing each other leave either selected.
+async fn apply(sim: &Sim, thread: ThreadId, promises: &mut Promises, actions: Vec<Action>) {
+    let relaunching = promises.relaunched
+        || actions
+            .iter()
+            .any(|action| matches!(action, Action::Relaunch { .. }));
+    let planned: Vec<_> = actions
+        .into_iter()
+        .filter_map(|action| Planned::new(sim, thread, promises, action))
+        .collect();
+    let replies = join_all(
+        planned
+            .into_iter()
+            .map(|planned| planned.perform(sim, thread, relaunching)),
+    )
+    .await;
+    let mut selected = BTreeSet::new();
+    let mut sent = Vec::new();
+    for reply in replies {
+        match reply {
+            Reply::Sent(accepted) => sent.push(accepted),
+            Reply::Model(label) => {
+                selected.insert(label);
+            }
+            Reply::Relaunched(label) => {
+                selected.insert(label);
+                promises.relaunched = true;
+            }
+            Reply::StoppedRunning(run) => {
+                promises.stopped_running.insert(run);
+            }
+            Reply::Nothing => {}
+        }
+    }
+    for mut accepted in sent {
+        // With no switch accepted before, the harness's own model is
+        // unnamed, so a racing switch promises nothing either.
+        if !promises.models.is_empty() {
+            accepted.models = promises.models.union(&selected).copied().collect();
+        }
+        promises.accepted.push(accepted);
+    }
+    if !selected.is_empty() {
+        promises.models = selected;
     }
 }
 
@@ -347,7 +489,7 @@ async fn run(steps: Vec<Step>) {
     let mut subscriber = sim.baseline().await;
     for step in steps {
         match step {
-            Step::Act(action) => apply(&sim, thread, &mut promises, action).await,
+            Step::Act(actions) => apply(&sim, thread, &mut promises, actions).await,
             Step::Restart => {
                 let (restarted, supervisor) = sim.restart().await;
                 sim = restarted;
@@ -382,11 +524,14 @@ async fn run(steps: Vec<Step>) {
             .iter()
             .find(|run| run.id == accepted.run)
             .and_then(|run| run.model.as_deref());
-        if let (Some(expected), Some(started)) = (accepted.model, started) {
-            assert_eq!(
-                started, expected,
-                "{} started under {started}, not the switch before it",
-                accepted.token
+        if let Some(started) = started
+            && !accepted.models.is_empty()
+        {
+            assert!(
+                accepted.models.contains(started),
+                "{} started under {started}, not a switch before or racing it ({:?})",
+                accepted.token,
+                accepted.models
             );
         }
     }
