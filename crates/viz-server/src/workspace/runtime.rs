@@ -343,7 +343,7 @@ impl Workspace {
         &self,
         binding: RunBinding<'_>,
         batches: Vec<OutputBatch>,
-        live: Option<&mut viz_acp::LiveTurn>,
+        mut live: Option<&mut viz_acp::LiveTurn>,
     ) -> Result<Option<Unpublished>, Error> {
         let RunBinding {
             thread,
@@ -367,6 +367,18 @@ impl Workspace {
             // Each snapshot is the whole session state, so the latest wins.
             snapshot = batch.snapshot.or(snapshot);
             accepted = batch.accepted.or(accepted);
+        }
+        // Each ACP publish includes the current bounded prose segment. Store
+        // it under the same batch fence as completed entries and leave only
+        // uncommitted bodies in the live overlay.
+        if let Some(preview) = live.as_deref_mut() {
+            for entry in preview.entries.extract_if(.., |entry| {
+                matches!(entry.body, viz_protocol::Body::Text(_))
+            }) {
+                if through > seen {
+                    entries.push(crate::acp::Output::from(entry));
+                }
+            }
         }
         self.blobs.extract_media(&mut entries, live).await?;
         let mut publisher = Publisher::default();

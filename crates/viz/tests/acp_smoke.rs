@@ -34,10 +34,10 @@ use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     protocol::{
         AnswerRequest, Body, Caller, ConfigOption, ConfigureThread, CreateProject, DeleteThread,
-        Entry, EntryAnchor, EntryData, EnvironmentList, FormValue, HELLO, Harness, HarnessOptions,
-        HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey, LaunchIdentity,
-        LaunchThread, Launched, ListEntries, ListEnvironments, ListHarnesses, ListRequests,
-        ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
+        Entry, EntryAnchor, EntryData, EntryId, EnvironmentList, FormValue, HELLO, Harness,
+        HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey,
+        LaunchIdentity, LaunchThread, Launched, ListEntries, ListEnvironments, ListHarnesses,
+        ListRequests, ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
         PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef, ReadThreadState,
         RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
         RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
@@ -5160,6 +5160,73 @@ async fn interrupted(client: &TestClient, thread: ThreadId, run: RunId) -> Resul
         outcome.run.map(|run| run.state),
         Some(RunState::Interrupted { .. })
     ))
+}
+
+/// Force two separate publishes without a message boundary or a turn end.
+#[tokio::test]
+async fn partial_prose_survives_a_crash_once() -> Result<()> {
+    let daemon = Daemon::named("partial-prose")?;
+    let mut server = daemon.spawn()?;
+    let endpoint = daemon.endpoint();
+    let client = connect(&mut server, &endpoint).await?;
+    let thread = client.request(&LaunchThread::default()).await?.thread;
+    let gate = daemon.root.path().join("prose");
+    let releases = hold_releases(daemon.root.path(), "prose", 2);
+    let sent = client
+        .request(&SendInput {
+            thread,
+            prompt: Some(Prompt::new(format!("partial-prose {}", gate.display()))),
+            request_id: None,
+        })
+        .await?;
+    let wait_for_text = async |expected: &str| -> Result<EntryId> {
+        loop {
+            let entries = all_entries(&client, thread).await?;
+            if let [(id, text)] = prose_segments(&entries).as_slice()
+                && *text == expected
+            {
+                return Ok(*id);
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let checkpoints = time::timeout(Duration::from_secs(10), async {
+        let id = wait_for_text("before ").await?;
+        fs::write(&releases[0], "")?;
+        ensure!(wait_for_text("before the crash").await? == id);
+        Ok::<_, anyhow::Error>(id)
+    })
+    .await;
+    server.kill().await?;
+    for release in releases {
+        fs::write(release, "")?;
+    }
+    let id = checkpoints.context("partial prose was never checkpointed")??;
+    let mut restarted = daemon.spawn()?;
+    let client = connect(&mut restarted, &endpoint).await?;
+    ensure!(interrupted(&client, thread, sent.run).await?);
+    let entries = all_entries(&client, thread).await?;
+    stop(&mut restarted).await?;
+    let prose = prose_segments(&entries);
+    ensure!(
+        prose == [(id, "before the crash")],
+        "unexpected recovered prose: {prose:?}"
+    );
+    Ok(())
+}
+
+fn prose_segments(entries: &[Entry]) -> Vec<(EntryId, &str)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if let EntryData::Transcript(record) = &entry.data
+                && let Body::Text(segment) = &record.body
+            {
+                return Some((entry.id, segment.text.as_str()));
+            }
+            None
+        })
+        .collect()
 }
 
 /// Threads run at once, while a thread's second input waits for its running

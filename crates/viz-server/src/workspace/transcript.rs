@@ -307,20 +307,13 @@ pub(super) async fn entry_payload(
 /// One transcript output, staged and ready to commit with
 /// [`Publication::publish`].
 pub(in crate::workspace) struct Publication {
-    entry: Option<PublicationEntry>,
-    revision: Option<Revision>,
-}
-
-struct PublicationEntry {
-    data: NewEntry,
+    target: Destination,
     prepared: PreparedEntry,
 }
 
-/// A stored tool entry replaced at its original position.
-struct Revision {
-    id: EntryId,
-    prepared: PreparedEntry,
-    title: Option<String>,
+enum Destination {
+    Entry(Box<NewEntry>),
+    Revision(EntryId),
 }
 
 /// The tool entry a report revises.
@@ -377,24 +370,26 @@ impl Publisher {
         match self.tools.get_mut(&report.id) {
             Some(Target::Pending(index)) => {
                 let index = *index;
-                let Some(PublicationEntry {
-                    data: NewEntry::Transcript(original),
+                let Publication {
+                    target: Destination::Entry(original),
                     prepared,
-                }) = &mut self.staged[index].entry
+                } = &mut self.staged[index]
                 else {
                     return Err(Error::corrupt(
                         "a pending tool target is not a staged entry",
                     ));
                 };
-                let Body::Tool(record) = &mut original.body else {
+                let NewEntry::Transcript(TranscriptEntry {
+                    body: Body::Tool(record),
+                    ..
+                }) = original.as_mut()
+                else {
                     return Err(Error::corrupt("a pending tool target is not a tool"));
                 };
                 let updated = report.apply((**record).clone());
                 if updated != **record {
                     **record = updated;
-                    *prepared =
-                        PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone()))
-                            .await?;
+                    *prepared = PreparedEntry::stage(blobs, original).await?;
                 }
             }
             Some(Target::Stored(prior, original)) => {
@@ -407,16 +402,12 @@ impl Publisher {
                 }
                 let title = (updated.title != record.title).then(|| updated.title.clone());
                 **record = updated;
-                let prior = *prior;
-                let revised =
+                let mut prepared =
                     PreparedEntry::stage(blobs, &NewEntry::Transcript(original.clone())).await?;
+                prepared.search_text = title;
                 self.staged.push(Publication {
-                    entry: None,
-                    revision: Some(Revision {
-                        id: prior,
-                        prepared: revised,
-                        title,
-                    }),
+                    target: Destination::Revision(*prior),
+                    prepared,
                 });
             }
             None => {
@@ -438,11 +429,11 @@ impl Publisher {
             self.tools
                 .insert(call.id.clone(), Target::Pending(self.staged.len()));
         }
-        let data = NewEntry::Transcript(entry);
+        let data = Box::new(NewEntry::Transcript(entry));
         let prepared = PreparedEntry::stage(blobs, &data).await?;
         self.staged.push(Publication {
-            entry: Some(PublicationEntry { data, prepared }),
-            revision: None,
+            target: Destination::Entry(data),
+            prepared,
         });
         Ok(())
     }
@@ -521,38 +512,63 @@ impl Publication {
         thread: ThreadId,
         session: &str,
     ) -> Result<(), Error> {
-        if let Some(Revision {
-            id,
-            prepared,
-            title,
-        }) = &self.revision
-        {
-            let blob_value = prepared.payload_id();
-            let bytes_value = prepared.payload_bytes();
-            let id_key = id.stored();
-            let prepared_data = prepared.data.as_str();
-            let seq = sqlx::query_scalar!(
-                "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
+        let prepared = self.prepared;
+        let id = match self.target {
+            Destination::Revision(id) => id,
+            Destination::Entry(entry) => {
+                // Resolve on the writer: a checkpoint and its completion can
+                // arrive together when the outbox retries a batch.
+                let prior = if let NewEntry::Transcript(TranscriptEntry {
+                    key,
+                    body: Body::Text(_),
+                    ..
+                }) = entry.as_ref()
+                {
+                    let thread_key = thread.stored();
+                    sqlx::query!(
+                        "SELECT id, data FROM entries
+                         WHERE thread = ?1 AND json_extract(data, '$.transcript.key') = ?2
+                           AND json_type(data, '$.transcript.body.text') IS NOT NULL",
+                        thread_key,
+                        key,
+                    )
+                    .fetch_optional(&mut *db)
+                    .await?
+                } else {
+                    None
+                };
+                let Some(row) = prior else {
+                    prepared.insert(db, thread, Some(session)).await?;
+                    return Ok(());
+                };
+                if row.data == prepared.data {
+                    return Ok(());
+                }
+                EntryId::from_stored(&row.id)?
+            }
+        };
+        let blob_value = prepared.payload_id();
+        let bytes_value = prepared.payload_bytes();
+        let id_key = id.stored();
+        let prepared_data = prepared.data.as_str();
+        let seq = sqlx::query_scalar!(
+            "UPDATE entries SET data = ?2, payload_blob = ?3, payload_bytes = ?4,
                     rev = rev + 1
                  WHERE id = ?1 RETURNING seq AS \"seq!: i64\"",
-                id_key,
-                prepared_data,
-                blob_value,
-                bytes_value,
-            )
-            .fetch_optional(&mut *db)
-            .await?
-            .ok_or_else(|| Error::corrupt("missing tool entry"))?;
-            prepared.name_blobs(db, *id).await?;
-            if let Some(title) = title {
-                sqlx::query!("DELETE FROM search_entries WHERE rowid = ?1", seq)
-                    .execute(&mut *db)
-                    .await?;
-                index(db, seq, title).await?;
-            }
-        }
-        if let Some(entry) = self.entry {
-            entry.prepared.insert(db, thread, Some(session)).await?;
+            id_key,
+            prepared_data,
+            blob_value,
+            bytes_value,
+        )
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or_else(|| Error::corrupt("missing transcript entry"))?;
+        prepared.name_blobs(db, id).await?;
+        if let Some(text) = &prepared.search_text {
+            sqlx::query!("DELETE FROM search_entries WHERE rowid = ?1", seq)
+                .execute(&mut *db)
+                .await?;
+            index(db, seq, text).await?;
         }
         Ok(())
     }

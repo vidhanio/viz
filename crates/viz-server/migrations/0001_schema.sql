@@ -788,6 +788,9 @@ CREATE TABLE entries (
        AND (payload_bytes IS NULL OR payload_bytes > 0))
 ) STRICT;
 
+-- Each prose segment keeps its identity from the first checkpoint through settlement.
+CREATE UNIQUE INDEX entries_prose ON entries(thread, json_extract(data, '$.transcript.key'))
+    WHERE json_type(data, '$.transcript.body.text') IS NOT NULL;
 CREATE INDEX entries_thread ON entries(thread, id);
 CREATE INDEX entries_tool ON entries(thread, tool_session, tool_call, id DESC)
     WHERE tool_session IS NOT NULL;

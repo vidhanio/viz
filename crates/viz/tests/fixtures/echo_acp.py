@@ -246,6 +246,14 @@ def dispatch(method, params):
             meta_tool(params["sessionId"])
         if prompt.startswith("journal "):
             journal(params["sessionId"], prompt.removeprefix("journal "))
+        if prompt.startswith("partial-prose "):
+            gate = prompt.removeprefix("partial-prose ")
+            for step, piece in enumerate(("before ", "the crash")):
+                update(params["sessionId"], {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": piece},
+                })
+                hold(f"{gate}-{step}")
         if prompt.startswith("paced "):
             paced(params["sessionId"], prompt.removeprefix("paced "))
         if prompt == "background":
