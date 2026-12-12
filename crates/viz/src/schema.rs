@@ -42,6 +42,8 @@ macro_rules! schema_rows {
     (@scope THREAD) => { &["thread"] };
     (@scope OP_THREAD) => { &["operator", "thread"] };
     (@scope OP_PEER_THREAD) => { &["operator", "peer", "thread"] };
+    (@scope BOT) => { &["bot"] };
+    (@scope OP_BOT) => { &["operator", "bot"] };
     (
         $(cli $path:literal $group:ident {
             $($verb:ident: $lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident;)*

@@ -20,9 +20,10 @@ use super::{
     StoredId as _, Workspace,
     threads::{self, Checkout, NewThread, SavedSession},
 };
-use crate::error::Error;
+use crate::{error::Error, rpc::CallCtx};
 
 pub(super) mod context;
+pub(crate) mod reminders;
 
 /// The file that makes a directory a bot.
 const SETTINGS: &str = "bot.toml";
@@ -425,6 +426,26 @@ fn commit(commit: viz_git::Commit) -> BotCommit {
 }
 
 impl Workspace {
+    /// The context `thread`'s agent calls its tools in: a bot's, when the
+    /// thread is a bot's home.
+    pub(crate) async fn agent(&self, thread: ThreadId) -> Result<CallCtx, Error> {
+        let key = thread.stored();
+        let bot = self
+            .db
+            .read(async move |db| {
+                sqlx::query_scalar!("SELECT bot FROM threads WHERE id = ?1", key)
+                    .fetch_optional(&mut *db)
+                    .await?
+                    .ok_or(Error::NoThread(thread))
+            })
+            .await?;
+        let bot = bot
+            .map(|bot| bot.parse())
+            .transpose()
+            .map_err(Error::corrupt)?;
+        Ok(CallCtx::agent(thread, bot))
+    }
+
     /// Bot `handle`'s home thread, created in its repository the first time
     /// it is asked for.
     pub(crate) async fn bot_home(&self, handle: BotHandle) -> Result<ThreadId, Error> {

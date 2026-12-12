@@ -6,8 +6,9 @@ use clap::Subcommand;
 use viz_client::{
     editor::Editor,
     protocol::{
-        Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CreateBot,
-        ListBots, OpenBotHome, ReadBotHistory, RevertBot, ShowBot,
+        Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CancelReminder,
+        CreateBot, ListBots, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
+        ReminderState, RevertBot, ShowBot,
     },
 };
 
@@ -79,6 +80,19 @@ fn write_bot(out: &mut dyn io::Write, bot: &Bot) -> io::Result<()> {
 fn write_commit(out: &mut dyn io::Write, commit: &BotCommit) -> io::Result<()> {
     let short = commit.revision.get(..12).unwrap_or(&commit.revision);
     writeln!(out, "{short}  {}", commit.summary)
+}
+
+fn write_reminder(out: &mut dyn io::Write, reminder: &Reminder) -> io::Result<()> {
+    let state = match reminder.state {
+        ReminderState::Pending => "pending".to_owned(),
+        ReminderState::Fired { run } => format!("fired {run}"),
+        ReminderState::Cancelled => "cancelled".to_owned(),
+    };
+    writeln!(
+        out,
+        "{}  {}  {state}\n  {}",
+        reminder.id, reminder.due, reminder.text
+    )
 }
 
 impl Leaf for ListBots {
@@ -158,5 +172,34 @@ impl Leaf for OpenBotHome {
 
     fn present(_: Self, _: Self, response: BotHome, context: &Context) -> Result<Exit> {
         context.print(&response, |out| writeln!(out, "{}", response.thread))
+    }
+}
+
+impl Leaf for ListReminders {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(args.clone()))
+    }
+
+    fn present(_: Self, _: Self, response: ReminderList, context: &Context) -> Result<Exit> {
+        let reminders = response.reminders;
+        context.print(&reminders, |out| {
+            reminders
+                .iter()
+                .try_for_each(|reminder| write_reminder(out, reminder))
+        })
+    }
+}
+
+impl Leaf for CancelReminder {
+    type Args = Self;
+
+    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
+        ready(Ok(*args))
+    }
+
+    fn present(_: Self, _: Self, response: Reminder, context: &Context) -> Result<Exit> {
+        context.print(&response, |out| write_reminder(out, &response))
     }
 }

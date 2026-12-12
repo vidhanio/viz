@@ -1087,7 +1087,7 @@ fn typed_preview(data: &mut EntryData, budget: usize) -> bool {
     match data {
         EntryData::Transcript(segment) => project_transcript(segment, budget),
         EntryData::ToolUpdate { record, .. } => tool_preview(record, budget),
-        EntryData::Prompt { prompt } => {
+        EntryData::Prompt { prompt, .. } => {
             if !over {
                 return false;
             }
@@ -1125,8 +1125,9 @@ fn typed_preview(data: &mut EntryData, budget: usize) -> bool {
 
 fn minimal_data(data: &EntryData) -> EntryData {
     match data {
-        EntryData::Prompt { .. } => EntryData::Prompt {
+        EntryData::Prompt { cause, .. } => EntryData::Prompt {
             prompt: viz_protocol::Prompt::new(String::new()),
+            cause: *cause,
         },
         EntryData::Transcript(segment) => EntryData::Transcript(minimal_segment(segment)),
         EntryData::ToolUpdate { entry, record } => EntryData::ToolUpdate {

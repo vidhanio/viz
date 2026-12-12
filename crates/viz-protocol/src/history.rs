@@ -106,6 +106,7 @@ pub struct Entry {
 pub enum EntryData {
     Prompt {
         prompt: crate::Prompt,
+        cause: PromptCause,
     },
     Transcript(TranscriptEntry),
     /// Replaces a tool record at its original transcript position.
@@ -128,6 +129,16 @@ pub enum EntryData {
         text: String,
         outcome: Option<TaskOutcome>,
     },
+}
+
+/// What sent a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCause {
+    /// Someone wrote it.
+    User,
+    /// A bot's reminder came due.
+    Reminder { reminder: crate::ReminderId },
 }
 
 /// How a delegated task ended, and where it ran.

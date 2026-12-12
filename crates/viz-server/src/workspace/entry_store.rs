@@ -29,7 +29,7 @@ pub(super) fn decode(json: &[u8]) -> Result<wire::EntryData, Error> {
 /// extracted from it.
 pub(super) fn blobs(data: &wire::EntryData) -> Vec<wire::BlobDigest> {
     match data {
-        wire::EntryData::Prompt { prompt } => prompt
+        wire::EntryData::Prompt { prompt, .. } => prompt
             .attachments()
             .map(|attachment| attachment.id)
             .collect(),
@@ -138,11 +138,42 @@ unit_enum!(RunStatus {
     Interrupted,
 });
 
+/// What sent a stored prompt.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PromptCause {
+    User,
+    Reminder { reminder: Uuid },
+}
+
+impl From<wire::PromptCause> for PromptCause {
+    fn from(cause: wire::PromptCause) -> Self {
+        match cause {
+            wire::PromptCause::User => Self::User,
+            wire::PromptCause::Reminder { reminder } => Self::Reminder {
+                reminder: reminder.as_uuid(),
+            },
+        }
+    }
+}
+
+impl From<PromptCause> for wire::PromptCause {
+    fn from(cause: PromptCause) -> Self {
+        match cause {
+            PromptCause::User => Self::User,
+            PromptCause::Reminder { reminder } => Self::Reminder {
+                reminder: wire::ReminderId::from_uuid(reminder),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum EntryData {
     Prompt {
         prompt: Prompt,
+        cause: PromptCause,
     },
     Transcript(TranscriptEntry),
     ToolUpdate {
@@ -162,8 +193,9 @@ enum EntryData {
 impl From<&wire::EntryData> for EntryData {
     fn from(data: &wire::EntryData) -> Self {
         match data {
-            wire::EntryData::Prompt { prompt } => Self::Prompt {
+            wire::EntryData::Prompt { prompt, cause } => Self::Prompt {
                 prompt: prompt.into(),
+                cause: (*cause).into(),
             },
             wire::EntryData::Transcript(entry) => Self::Transcript(entry.into()),
             wire::EntryData::ToolUpdate { entry, record } => Self::ToolUpdate {
@@ -189,8 +221,9 @@ impl From<&wire::EntryData> for EntryData {
 impl From<EntryData> for wire::EntryData {
     fn from(data: EntryData) -> Self {
         match data {
-            EntryData::Prompt { prompt } => Self::Prompt {
+            EntryData::Prompt { prompt, cause } => Self::Prompt {
                 prompt: prompt.into(),
+                cause: cause.into(),
             },
             EntryData::Transcript(entry) => Self::Transcript(entry.into()),
             EntryData::ToolUpdate { entry, record } => Self::ToolUpdate {
@@ -1319,8 +1352,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn entry_data_round_trips_through_stored_json_and_postcard() {
+    /// One of every kind of entry.
+    fn sample_entries() -> Vec<wire::EntryData> {
         let mut prompt = wire::Prompt::new("hi");
         prompt.append_reference(
             "a.rs",
@@ -1330,8 +1363,13 @@ mod tests {
             },
         );
 
-        let samples = [
-            wire::EntryData::Prompt { prompt },
+        vec![
+            wire::EntryData::Prompt {
+                prompt,
+                cause: wire::PromptCause::Reminder {
+                    reminder: wire::ReminderId::new(),
+                },
+            },
             wire::EntryData::Transcript(wire::TranscriptEntry {
                 key: "k1".to_owned(),
                 order: 3,
@@ -1369,9 +1407,12 @@ mod tests {
                     status: wire::RunStatus::Completed,
                 }),
             },
-        ];
+        ]
+    }
 
-        for sample in samples {
+    #[test]
+    fn entry_data_round_trips_through_stored_json_and_postcard() {
+        for sample in sample_entries() {
             let stored = encode(&sample).expect("encode stored entry");
             let from_sql = decode(stored.as_bytes()).expect("decode stored entry");
             assert_eq!(from_sql, sample);

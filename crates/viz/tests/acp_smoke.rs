@@ -38,12 +38,13 @@ use viz_client::{
         HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey, LaunchIdentity,
         LaunchThread, Launched, ListEntries, ListEnvironments, ListHarnesses, ListRequests,
         ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
-        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptRef, ReadThreadState, RenameProject,
-        RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd, RunFailureCertainty,
-        RunFailureReason, RunId, RunState, RunStatus, SendInput, SetupFailureReason, StopReason,
-        StopScope, StopThread, ThreadChange, ThreadId, ThreadList, ThreadState, ThreadStatus,
-        ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread, WaitUntil, WatchGeneration,
-        WatchWorkspace, WireBytes, WorktreeTarget, decode, encode, limits,
+        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef, ReadThreadState,
+        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
+        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
+        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread,
+        WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode,
+        limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -2020,6 +2021,162 @@ async fn a_bot_home_keeps_and_is_told_its_files() -> Result<()> {
     .await;
     stop(&mut server).await?;
     result.context("bot home test timed out")?
+}
+
+/// A bot's reminder is its own: only its home's agent can set one. It fires
+/// once into the home as a prompt sent by the reminder, unless a cancel
+/// commits first, and one that came due while the server was down fires
+/// when it is back.
+#[tokio::test]
+async fn a_bots_reminder_fires_once_in_its_home_unless_cancelled_first() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let log = logs.path().join("prompts");
+    let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
+    let daemon = Daemon::configured("local", "", &harness)?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let soon = |millis: i64| -> String {
+        (jiff::Timestamp::now() + jiff::SignedDuration::from_millis(millis)).to_string()
+    };
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &endpoint).await?;
+        daemon.cli(&["bot", "new", "keeper"]).await?;
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        // The home's first prompt carries the bot's files; later ones are
+        // the fixture's commands alone.
+        complete(&client, home, "hello").await?;
+
+        let plain = client.request(&LaunchThread::default()).await?.thread;
+        let arguments = json!({ "at": soon(0), "text": "nothing" });
+        let refused = complete(&client, plain, &format!("mcp remind {arguments}")).await?;
+        ensure!(
+            refused.contains("unknown tool"),
+            "a thread that is no bot's home set a reminder: {refused:?}"
+        );
+
+        let tea = tool(
+            &client,
+            home,
+            "remind",
+            json!({ "at": soon(1_000), "text": "tea" }),
+        )
+        .await?;
+        let walk = tool(
+            &client,
+            home,
+            "remind",
+            json!({ "at": soon(1_500), "text": "walk" }),
+        )
+        .await?;
+        let walk_id = walk["id"].as_str().context("no reminder id")?;
+        let cancelled = tool(
+            &client,
+            home,
+            "reminders_cancel",
+            json!({ "reminder": walk_id }),
+        )
+        .await?;
+        ensure!(
+            cancelled["state"] == "cancelled",
+            "the cancel did not win: {cancelled}"
+        );
+
+        let tea_id = tea["id"].as_str().context("no reminder id")?;
+        let run = fired(&daemon, tea_id).await?;
+        let run_id: RunId = run.parse()?;
+        wait_answer(&client, home, run_id).await?;
+        let entries = client
+            .request(&ListEntries {
+                thread: home,
+                anchor: EntryAnchor::Latest,
+                limit: Some(50),
+            })
+            .await?
+            .entries;
+        let reminded: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                if let EntryData::Prompt {
+                    prompt,
+                    cause: PromptCause::Reminder { reminder },
+                } = &entry.data
+                {
+                    Some((reminder.to_string(), prompt.text.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ensure!(
+            reminded == [(tea_id.to_owned(), "Your reminder is due: tea".to_owned())],
+            "the home was not reminded once, by the reminder: {reminded:?}"
+        );
+        let cancelled = tool(
+            &client,
+            home,
+            "reminders_cancel",
+            json!({ "reminder": tea_id }),
+        )
+        .await?;
+        ensure!(
+            cancelled["state"]["fired"]["run"] == run.as_str(),
+            "a cancel after firing changed the reminder: {cancelled}"
+        );
+
+        let stretch = tool(
+            &client,
+            home,
+            "remind",
+            json!({ "at": soon(1_000), "text": "stretch" }),
+        )
+        .await?;
+        stop(&mut server).await?;
+        time::sleep(Duration::from_millis(1_500)).await;
+        server = daemon.spawn()?;
+        connect(&mut server, &endpoint).await?;
+        fired(&daemon, stretch["id"].as_str().context("no reminder id")?).await?;
+
+        let (_, listed) = daemon
+            .cli_json(&["bot", "reminders", "--json", "keeper"])
+            .await?;
+        let walk = listed
+            .as_array()
+            .and_then(|listed| listed.iter().find(|reminder| reminder["id"] == walk_id))
+            .context("the cancelled reminder is not listed")?;
+        ensure!(
+            walk["state"] == "cancelled" && !fs::read_to_string(&log)?.contains("due: walk"),
+            "a cancelled reminder fired: {walk}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("reminder test timed out")?
+}
+
+/// Waits until bot `keeper`'s `reminder` fires, and returns its run.
+async fn fired(daemon: &Daemon, reminder: &str) -> Result<String> {
+    loop {
+        let (_, listed) = daemon
+            .cli_json(&["bot", "reminders", "--json", "keeper"])
+            .await?;
+        let state = listed
+            .as_array()
+            .and_then(|listed| listed.iter().find(|listed| listed["id"] == reminder))
+            .map(|listed| listed["state"].clone())
+            .with_context(|| format!("reminder {reminder} is not listed: {listed}"))?;
+        if let Some(run) = state["fired"]["run"].as_str() {
+            return Ok(run.to_owned());
+        }
+        ensure!(
+            state == "pending",
+            "reminder {reminder} settled otherwise: {state}"
+        );
+        time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// An SSH authentication failure is permanent and carries OpenSSH's stderr,

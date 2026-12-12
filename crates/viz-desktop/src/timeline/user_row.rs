@@ -8,7 +8,7 @@ use std::{collections::HashMap, fmt::Write as _, path::Path};
 
 use rune::{El, Image, TextStyle, Transition, Tx, col, icon, row, text};
 use rune_kit::{Markdown, MarkdownStyle};
-use viz_client::protocol::{Prompt, PromptRef, ThreadId, VizUri};
+use viz_client::protocol::{Prompt, PromptCause, PromptRef, ThreadId, VizUri};
 use viz_transcript::EntryProvenance;
 
 use super::{file_preview, markdown as timeline_md};
@@ -84,6 +84,7 @@ pub(super) fn continue_prompt(desktop: &Desktop, boundary: &str, theme: &Theme) 
         key: format!("{boundary}-continue"),
         provenance: EntryProvenance::Live,
         prompt: Prompt::new("Continue"),
+        cause: PromptCause::User,
         steered: false,
     };
     user_row(desktop, &user, StackPos::Single, theme)
@@ -104,8 +105,14 @@ pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) ->
 
     let mut column = col().w_full().min_w(0.0).items_end().gap(S4);
 
-    if user.steered {
-        column = column.child(steer_header(theme));
+    match user.cause {
+        PromptCause::Reminder { .. } => {
+            column = column.child(header("reminder-header", &ui::TIMER, "Reminder", theme));
+        }
+        PromptCause::User if user.steered => {
+            column = column.child(header("steer-header", &ui::REDO2, "Steer", theme));
+        }
+        PromptCause::User => {}
     }
 
     if !user.prompt.text.is_empty() {
@@ -149,18 +156,16 @@ pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) ->
     }
 }
 
-fn steer_header(theme: &Theme) -> El {
+/// The line above a prompt that says what sent it, when not plainly the
+/// user.
+fn header(key: &'static str, glyph: &'static rune::Icon, label: &'static str, theme: &Theme) -> El {
     row()
-        .key("steer-header")
+        .key(key)
         .gap(S4)
         .px(S4)
         .center_y()
-        .child(
-            icon(&ui::REDO2, ICON_SMALL)
-                .color(theme.steer)
-                .a11y_hidden(),
-        )
-        .child(text("Steer").font(theme.micro_medium).color(theme.muted))
+        .child(icon(glyph, ICON_SMALL).color(theme.steer).a11y_hidden())
+        .child(text(label).font(theme.micro_medium).color(theme.muted))
 }
 
 #[expect(

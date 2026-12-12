@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BotHandle, ThreadId};
+use crate::{BotHandle, ReminderId, RunId, ThreadId};
 
 /// A bot, as its repository describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,4 +116,59 @@ pub struct OpenBotHome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotHome {
     pub thread: ThreadId,
+}
+
+/// Remind yourself of something later. When it is due, your home thread
+/// gets `text` as a new message, even after the server restarts. Returns
+/// the reminder, whose id cancels it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SetReminder {
+    /// When, as an RFC 3339 instant with its offset, such as
+    /// `2026-12-12T09:00:00-05:00`.
+    #[schemars(with = "String")]
+    pub at: jiff::Timestamp,
+    /// What to remind yourself of.
+    pub text: String,
+}
+
+/// Cancel a reminder that has not come due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+pub struct CancelReminder {
+    pub reminder: ReminderId,
+}
+
+/// List a bot's reminders, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+pub struct ListReminders {
+    pub handle: BotHandle,
+}
+
+/// Reminders returned by `reminders.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReminderList {
+    pub reminders: Vec<Reminder>,
+}
+
+/// A bot's reminder to itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reminder {
+    pub id: ReminderId,
+    pub bot: BotHandle,
+    pub due: jiff::Timestamp,
+    pub text: String,
+    pub state: ReminderState,
+}
+
+/// Whether a reminder came due. The first of cancelling and coming due wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderState {
+    Pending,
+    /// It came due and started `run` in the bot's home.
+    Fired {
+        run: RunId,
+    },
+    Cancelled,
 }

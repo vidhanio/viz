@@ -7,8 +7,8 @@ use viz_client::{
         Environment, EnvironmentStatus, Exit, FileOperation, FileTarget, GitChangePaths,
         GitChanges, GitChangesFile, GitFileKind, GitLineStats, GitStatus, Harness, HarnessIcon,
         Hello, Lifecycle, LiveTurn, Location, OptionChoice, OptionControl, PROTOCOL_VERSION, Plan,
-        PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId, Prompt, RunEnd,
-        Segment, Snapshot, StopReason, ThreadId, ThreadSnapshot, ThreadState, ThreadStatus,
+        PlanContent, PlanEntry, PlanPriority, PlanStatus, Project, ProjectId, Prompt, PromptCause,
+        RunEnd, Segment, Snapshot, StopReason, ThreadId, ThreadSnapshot, ThreadState, ThreadStatus,
         ThreadSummary, ThreadWorktree, ToolCall, ToolCallStatus, ToolContent, ToolDiff,
         ToolPayload, TranscriptEntry, WatchGeneration, WorkspaceSnapshot,
     },
@@ -245,6 +245,7 @@ pub(super) fn transcript(entries: impl IntoIterator<Item = EntryData>) -> Transc
 pub(super) fn prompt(text: &str) -> EntryData {
     EntryData::Prompt {
         prompt: Prompt::new(text),
+        cause: PromptCause::User,
     }
 }
 

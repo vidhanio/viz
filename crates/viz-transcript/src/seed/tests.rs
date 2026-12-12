@@ -56,7 +56,7 @@ proptest! {
                 ended_at: None,
             };
             let (data, role) = match kind {
-                0 => (EntryData::Prompt { prompt: viz_protocol::Prompt::new(text) }, Some("user")),
+                0 => (EntryData::Prompt { prompt: viz_protocol::Prompt::new(text), cause: PromptCause::User }, Some("user")),
                 1 => (transcript(Body::Text(segment())), Some("assistant")),
                 2 => {
                     last_tool = Some(id);
@@ -159,7 +159,7 @@ proptest! {
         });
         let data = [
             transcript(Body::Tool(tool("original title", String::new()))),
-            EntryData::Prompt { prompt: viz_protocol::Prompt::new("after the tool") },
+            EntryData::Prompt { prompt: viz_protocol::Prompt::new("after the tool"), cause: PromptCause::User },
             EntryData::ToolUpdate { entry: original, record: tool("intermediate title", String::new()) },
             EntryData::ToolUpdate { entry: original, record: latest },
         ];

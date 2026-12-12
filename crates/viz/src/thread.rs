@@ -442,7 +442,7 @@ impl WriteText for Transcript {
 impl Transcript {
     fn write_entry(&self, out: &mut dyn io::Write, data: &EntryData) -> io::Result<()> {
         match data {
-            EntryData::Prompt { prompt } => {
+            EntryData::Prompt { prompt, .. } => {
                 writeln!(out, "\n> {}\n", prompt.display_text().trim())
             }
             EntryData::Transcript(entry) => self.write_body(out, &entry.body),

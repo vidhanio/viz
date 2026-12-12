@@ -1451,7 +1451,8 @@ mod tests {
     use viz_client::{
         Change, SessionEvent,
         protocol::{
-            Entry, EntryAnchor, EntryData, EntryId, EntryPage, Prompt, ThreadChange, ThreadId,
+            Entry, EntryAnchor, EntryData, EntryId, EntryPage, Prompt, PromptCause, ThreadChange,
+            ThreadId,
         },
     };
 
@@ -1479,6 +1480,7 @@ mod tests {
             full: None,
             data: EntryData::Prompt {
                 prompt: Prompt::new(text),
+                cause: PromptCause::User,
             },
         }
     }

@@ -32,7 +32,7 @@ hex = "0.4"
 ignore = "0.4"
 infer = "0.22"
 insta = { version = "1", features = ["json"] }
-jiff = "1"
+jiff = { version = "1", features = ["serde"] }
 libc = "0.2"
 listenfd = "1"
 lucide-static-svg = "1.88"

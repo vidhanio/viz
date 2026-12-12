@@ -11,7 +11,9 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use viz_protocol::{Body, CompactionStatus, Entry, EntryData, EntryId, PlanContent, ToolCall};
+use viz_protocol::{
+    Body, CompactionStatus, Entry, EntryData, EntryId, PlanContent, PromptCause, ToolCall,
+};
 
 use crate::{present::describe_tool, tool::tool_status};
 
@@ -192,7 +194,13 @@ fn item_body<'a>(
     updates: &mut HashMap<EntryId, Box<ToolCall>>,
 ) -> Option<(&'static str, Cow<'a, str>)> {
     let (role, text) = match data {
-        EntryData::Prompt { prompt } => ("user", Cow::Borrowed(prompt.text.as_str())),
+        EntryData::Prompt { prompt, cause } => (
+            match cause {
+                PromptCause::User => "user",
+                PromptCause::Reminder { .. } => "reminder",
+            },
+            Cow::Borrowed(prompt.text.as_str()),
+        ),
         EntryData::Run(run) => ("run error", Cow::Borrowed(run.error.as_deref()?)),
         EntryData::TaskResult { text, .. } => ("task result", Cow::Borrowed(text.as_str())),
         EntryData::Transcript(transcript) => match &transcript.body {

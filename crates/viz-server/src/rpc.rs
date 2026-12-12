@@ -27,6 +27,11 @@ pub(crate) enum Principal {
     /// A thread's agent, through its MCP tools, by a binding this server
     /// minted.
     Thread(viz_protocol::ThreadId),
+    /// A bot's agent, in its home thread `home`. It is a thread too.
+    Bot {
+        home: viz_protocol::ThreadId,
+        bot: viz_protocol::BotHandle,
+    },
 }
 
 /// Authenticated caller context threaded through every RPC dispatch and
@@ -47,20 +52,46 @@ impl CallCtx {
         }
     }
 
-    /// Context for a thread's agent: its tools act as `thread`.
-    pub(crate) const fn thread(thread: viz_protocol::ThreadId) -> Self {
-        Self {
-            principal: Principal::Thread(thread),
-            scope: viz_protocol::MethodScope::THREAD,
-        }
+    /// Context for the agent of `thread`, whose home it is when `bot`
+    /// names a bot: its tools act as that thread, and a bot's include its
+    /// own.
+    pub(crate) fn agent(
+        thread: viz_protocol::ThreadId,
+        bot: Option<viz_protocol::BotHandle>,
+    ) -> Self {
+        use viz_protocol::MethodScope;
+        bot.map_or(
+            Self {
+                principal: Principal::Thread(thread),
+                scope: MethodScope::THREAD,
+            },
+            |bot| Self {
+                principal: Principal::Bot { home: thread, bot },
+                scope: MethodScope::THREAD.union(MethodScope::BOT),
+            },
+        )
     }
 
     /// The thread a call acts as: the caller, when a thread's agent calls.
     pub(crate) const fn caller_thread(&self) -> Option<viz_protocol::ThreadId> {
         match self.principal {
-            Principal::Thread(thread) => Some(thread),
+            Principal::Thread(thread) | Principal::Bot { home: thread, .. } => Some(thread),
             Principal::Local | Principal::Peer(_) => None,
         }
+    }
+
+    /// The bot whose agent calls, in its home.
+    pub(crate) const fn bot(&self) -> Option<&viz_protocol::BotHandle> {
+        match &self.principal {
+            Principal::Bot { bot, .. } => Some(bot),
+            Principal::Local | Principal::Peer(_) | Principal::Thread(_) => None,
+        }
+    }
+
+    /// The bot a bot-only call acts as.
+    pub(crate) fn require_bot(&self) -> Result<&viz_protocol::BotHandle, Error> {
+        self.bot()
+            .ok_or_else(|| Error::invalid("only a bot's agent can call this"))
     }
 
     /// The thread a thread-only call acts as.
@@ -101,7 +132,10 @@ impl CallCtx {
             {
                 Some(source)
             }
-            Principal::Peer(_) | Principal::Local | Principal::Thread(_) => None,
+            Principal::Peer(_)
+            | Principal::Local
+            | Principal::Thread(_)
+            | Principal::Bot { .. } => None,
         }
     }
 

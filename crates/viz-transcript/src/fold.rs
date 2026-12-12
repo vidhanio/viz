@@ -922,8 +922,8 @@ impl Transcript {
 
         let Entry { id, full, data, .. } = entry;
         let mutated_existing = match data {
-            EntryData::Prompt { prompt } => {
-                self.fold_prompt(*id, *full, prompt);
+            EntryData::Prompt { prompt, cause } => {
+                self.fold_prompt(*id, *full, prompt, *cause);
                 false
             }
             EntryData::Continued | EntryData::Resumed => {
@@ -972,7 +972,13 @@ impl Transcript {
         }
     }
 
-    fn fold_prompt(&mut self, id: EntryId, full: Option<u64>, prompt: &Prompt) {
+    fn fold_prompt(
+        &mut self,
+        id: EntryId,
+        full: Option<u64>,
+        prompt: &Prompt,
+        cause: viz_protocol::PromptCause,
+    ) {
         let steered = self.acp_turn.is_some() && !self.ended_run;
         if !prompt.text.trim().is_empty() || !prompt.refs.is_empty() {
             self.message_rows.insert(id, format!("e{id}-0-row"));
@@ -980,6 +986,7 @@ impl Transcript {
                 key: format!("e{id}-0"),
                 provenance: EntryProvenance::stored(id, full),
                 prompt: prompt.clone(),
+                cause,
                 steered,
             }));
             self.entry_indices.insert(id, index);
@@ -1426,11 +1433,12 @@ impl Transcript {
 fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
     match data {
         EntryData::Transcript(entry) => hydrate_transcript_item(item, id, &entry),
-        EntryData::Prompt { prompt } => {
+        EntryData::Prompt { prompt, cause } => {
             let TimelineItem::User(user) = item else {
                 return false;
             };
             user.prompt = prompt;
+            user.cause = cause;
             user.provenance = EntryProvenance::stored(id, None);
             true
         }
@@ -1828,6 +1836,7 @@ mod tests {
             1,
             EntryData::Prompt {
                 prompt: Prompt::new("do the thing"),
+                cause: viz_protocol::PromptCause::User,
             },
         ));
         for (offset, part) in parts.iter().enumerate() {
@@ -2042,6 +2051,7 @@ mod tests {
             1,
             EntryData::Prompt {
                 prompt: Prompt::new("show table"),
+                cause: viz_protocol::PromptCause::User,
             },
         );
         let turn = id(1).to_string();

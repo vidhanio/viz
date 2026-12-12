@@ -9,8 +9,8 @@
 
 use sqlx::SqliteConnection;
 use viz_protocol::{
-    Prompt, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus,
-    StopScope, ThreadId, ThreadStatus,
+    Prompt, PromptCause, ReminderId, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason,
+    RunId, RunState, RunStatus, StopScope, ThreadId, ThreadStatus,
 };
 
 use super::{
@@ -34,6 +34,8 @@ pub(super) enum Origin {
     Resume,
     /// The agent continuing on its own after its turn ended.
     Unprompted,
+    /// A bot's reminder to itself, come due in its home.
+    Reminder,
 }
 
 impl Origin {
@@ -42,6 +44,7 @@ impl Origin {
             Self::Prompt => "prompt",
             Self::Resume => "resume",
             Self::Unprompted => "unprompted",
+            Self::Reminder => "reminder",
         }
     }
 
@@ -50,13 +53,14 @@ impl Origin {
             "prompt" => Self::Prompt,
             "resume" => Self::Resume,
             "unprompted" => Self::Unprompted,
+            "reminder" => Self::Reminder,
             _ => return Err(Error::corrupt(format_args!("unknown run kind {value}"))),
         })
     }
 
     const fn wire(self) -> RunKind {
         match self {
-            Self::Prompt | Self::Resume => RunKind::Prompt,
+            Self::Prompt | Self::Resume | Self::Reminder => RunKind::Prompt,
             Self::Unprompted => RunKind::Unprompted,
         }
     }
@@ -263,6 +267,24 @@ pub(super) async fn enqueue_resume(
             origin: Origin::Resume,
             steers,
             ..NewRun::new(&resume)
+        },
+    )
+    .await
+}
+
+/// Queues `prompt` in a bot's home `thread` for a reminder come due. It
+/// waits behind the running turn rather than steering it.
+pub(super) async fn enqueue_reminder(
+    db: &mut SqliteConnection,
+    thread: ThreadId,
+    prompt: &Prompt,
+) -> Result<RunId, Error> {
+    enqueue(
+        db,
+        thread,
+        NewRun {
+            origin: Origin::Reminder,
+            ..NewRun::new(prompt)
         },
     )
     .await
@@ -520,13 +542,14 @@ pub(super) async fn next(
     let active = active_run(db, thread).await?;
     let thread_key = thread.stored();
     let head = sqlx::query!(
-        "SELECT id, kind, prompt_text, prompt_entry, retries
-         FROM runs r
-         WHERE thread = ?1 AND status = 'queued'
+        "SELECT r.id, r.kind, r.prompt_text, r.prompt_entry, r.retries,
+                rem.id AS reminder
+         FROM runs r LEFT JOIN reminders rem ON rem.run = r.id
+         WHERE r.thread = ?1 AND r.status = 'queued'
            AND NOT EXISTS (SELECT 1 FROM thread_configurations c
                            WHERE c.thread = r.thread
                              AND (c.after_run IS NULL OR c.after_run < r.id))
-         ORDER BY kind <> 'prompt', id LIMIT 1",
+         ORDER BY r.kind NOT IN ('prompt', 'reminder'), r.id LIMIT 1",
         thread_key,
     )
     .fetch_optional(&mut *db)
@@ -551,6 +574,12 @@ pub(super) async fn next(
                 (None, Origin::Resume) => QueuedStart::NeedsStaging(Box::new(NewEntry::Resumed)),
                 (None, _) => QueuedStart::NeedsStaging(Box::new(NewEntry::Prompt {
                     prompt: prompt.clone(),
+                    cause: match row.reminder.as_deref() {
+                        None => PromptCause::User,
+                        Some(reminder) => PromptCause::Reminder {
+                            reminder: ReminderId::from_stored(reminder)?,
+                        },
+                    },
                 })),
             };
             Some(Head {
@@ -1053,11 +1082,11 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
         // only continues it. Otherwise it may not have reached the harness,
         // and a resume that was itself retrying one keeps retrying it.
         let retries = match Origin::parse(&row.kind)? {
-            Origin::Prompt if !row.accepted => Some(run),
+            Origin::Prompt | Origin::Reminder if !row.accepted => Some(run),
             Origin::Resume if !row.accepted => {
                 row.retries.as_deref().map(RunId::from_stored).transpose()?
             }
-            Origin::Prompt | Origin::Resume | Origin::Unprompted => None,
+            Origin::Prompt | Origin::Resume | Origin::Unprompted | Origin::Reminder => None,
         };
         if row.stopped == 0 {
             enqueue(

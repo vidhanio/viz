@@ -351,6 +351,8 @@ pub struct User {
     pub key: String,
     pub provenance: EntryProvenance,
     pub prompt: Prompt,
+    /// What sent it.
+    pub cause: viz_protocol::PromptCause,
     /// Whether this prompt arrived while a prior run was active (steer).
     pub steered: bool,
 }

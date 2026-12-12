@@ -33,8 +33,9 @@ mod uri;
 
 pub use binding::{InvalidBinding, ThreadBinding};
 pub use bots::{
-    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSettings, CreateBot, ListBots,
-    OpenBotHome, ReadBotHistory, RevertBot, ShowBot,
+    Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSettings, CancelReminder,
+    CreateBot, ListBots, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
+    ReminderState, RevertBot, SetReminder, ShowBot,
 };
 pub use catalog::{
     AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
@@ -63,13 +64,13 @@ pub use git::{
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
-    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, RunEnd, RunFailure,
-    RunFailureCertainty, RunFailureReason, SearchHit, SearchHits, SearchThreads, StopReason,
-    TaskOutcome, TurnTokens, TurnUsage, UsageCost,
+    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, PromptCause, RunEnd,
+    RunFailure, RunFailureCertainty, RunFailureReason, SearchHit, SearchHits, SearchThreads,
+    StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
     BlobDigest, BotHandle, DraftId, EntryId, HarnessRequestId, HostId, IdParseError,
-    IdempotencyKey, InvalidKey, ProjectId, RunId, ThreadId,
+    IdempotencyKey, InvalidKey, ProjectId, ReminderId, RunId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,
@@ -110,7 +111,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 43;
+pub const PROTOCOL_VERSION: u32 = 44;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -120,6 +121,8 @@ pub const HELLO: &str = "hello";
 pub struct MethodScope(u8);
 
 impl MethodScope {
+    /// A bot's agent, in its home thread. It has a thread's tools too.
+    pub const BOT: Self = Self(1 << 3);
     /// A client of this environment: the desktop, the terminal and the CLI.
     pub const OPERATOR: Self = Self(1 << 0);
     /// Another environment, delegating to this one or reading its threads on
@@ -167,6 +170,8 @@ const OP_PEER: MethodScope = MethodScope::OPERATOR.union(MethodScope::PEER);
 const THREAD: MethodScope = MethodScope::THREAD;
 const OP_THREAD: MethodScope = MethodScope::OPERATOR.union(MethodScope::THREAD);
 const OP_PEER_THREAD: MethodScope = OP_PEER.union(MethodScope::THREAD);
+const BOT: MethodScope = MethodScope::BOT;
+const OP_BOT: MethodScope = MethodScope::OPERATOR.union(MethodScope::BOT);
 
 /// A successful workspace write and the sequence published by that write.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +246,8 @@ macro_rules! operations {
                 History: service $crate::ReadBotHistory => "bot.history", BotHistory, OP, plain;
                 Revert: service $crate::RevertBot => "bot.revert", BotCommit, OP, plain;
                 Home: service $crate::OpenBotHome => "bot.home", BotHome, OP, plain;
+                Reminders: service $crate::ListReminders => "reminders.list", ReminderList, OP, plain;
+                CancelReminder: service $crate::CancelReminder => "reminders.cancel", Reminder, OP_BOT, plain;
             }
             cli "thread draft" DraftOperation {
                 Read: service $crate::ReadDraft => "draft.read", Option<DraftBody>, OP, plain;
@@ -263,6 +270,7 @@ macro_rules! operations {
                 service $crate::ReadRequestBody => "request.body", RequestBody, OP_PEER, plain;
                 service $crate::PutBlob => "blob.put", BlobInfo, OP, plain;
                 service $crate::CancelChild => "agent.cancel", ChildThread, OP_THREAD, plain;
+                service $crate::SetReminder => "remind", Reminder, BOT, plain;
                 service $crate::SpawnChild => "agent.spawn", ChildThread, THREAD, plain;
                 service $crate::SendChild => "agent.send", ChildThread, THREAD, plain;
                 service $crate::ListChildren => "agent.list", ChildThreads, THREAD, plain;

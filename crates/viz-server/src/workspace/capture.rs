@@ -173,6 +173,9 @@ const TABLES: &[(&str, Disposition)] = &[
     ("run_prompt_refs", Unobserved),
     // The thread's task reads it when it sends the run's prompt.
     ("run_bot_context", Unobserved),
+    // The reminder task reads them, and a fired one reaches clients as its
+    // run's entry.
+    ("reminders", Unobserved),
     (
         "run_requests",
         Projected(&[

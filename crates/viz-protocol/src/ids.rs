@@ -182,6 +182,8 @@ ids! {
     ProjectId => "prj_", "project";
     /// An unsent draft's id.
     DraftId => "drf_", "draft";
+    /// A bot's reminder's id.
+    ReminderId => "rem_", "reminder";
 }
 
 impl DraftId {

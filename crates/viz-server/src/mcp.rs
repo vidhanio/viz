@@ -5,7 +5,8 @@
 //! [`host`]. Otherwise it runs `viz mcp`, whose connection presents a thread
 //! binding in its handshake and carries newline-delimited JSON-RPC from then
 //! on, for [`serve`]. Either way the tools are the registry's operations open
-//! to threads ([`MethodScope::THREAD`]), each acting as the thread. A tool's
+//! to threads ([`MethodScope::THREAD`]), and in a bot's home those open to
+//! bots ([`MethodScope::BOT`]) too, each acting as the thread. A tool's
 //! name is its operation's, dotted names joined with `_`, and its description
 //! and input schema derive from the operation's params type.
 
@@ -37,6 +38,8 @@ type ToolResult<'a> = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send +
 /// One operation, as a tool.
 struct Tool {
     operation: &'static str,
+    /// Who may call it; a session lists and calls only the tools open to it.
+    scope: MethodScope,
     /// Its params type's JSON Schema, description included.
     schema: fn() -> schemars::Schema,
     call: for<'a> fn(&'a Server, &'a CallCtx, Value) -> ToolResult<'a>,
@@ -62,13 +65,14 @@ impl Tool {
 }
 
 /// Generates the tool table from the registry: every operation open to
-/// threads. An operation outside the arms below must not be open to them,
-/// so a new thread scope fails to compile until it is listed here.
+/// threads or bots. An operation outside the arms below must be open to
+/// neither, so a new agent scope fails to compile until it is listed here.
 macro_rules! tools {
     // Built for each concrete type, which shows its handler's future `Send`.
     (@of $params:ty) => {
         Some(Tool {
             operation: <$params as Method>::NAME,
+            scope: <$params as Method>::SCOPE,
             schema: || schemars::SchemaGenerator::default().into_root_schema_for::<$params>(),
             call: |server, ctx, arguments| {
                 Box::pin(async move {
@@ -84,20 +88,31 @@ macro_rules! tools {
     (@tool $params:ty, THREAD) => { tools!(@of $params) };
     (@tool $params:ty, OP_THREAD) => { tools!(@of $params) };
     (@tool $params:ty, OP_PEER_THREAD) => { tools!(@of $params) };
+    (@tool $params:ty, BOT) => { tools!(@of $params) };
+    (@tool $params:ty, OP_BOT) => { tools!(@of $params) };
     (@tool $params:ty, $scope:ident) => {{
         const {
-            assert!(!<$params as Method>::SCOPE.intersects(MethodScope::THREAD));
+            assert!(!<$params as Method>::SCOPE
+                .intersects(MethodScope::THREAD.union(MethodScope::BOT)));
         }
         None
     }};
     ($($lane:ident $params:ty => $name:literal, $response:ty, $scope:ident, $write:ident;)*) => {
-        fn tools() -> Vec<Tool> {
+        fn all_tools() -> Vec<Tool> {
             [$(tools!(@tool $params, $scope)),*].into_iter().flatten().collect()
         }
     };
 }
 
 viz_protocol::operations!(flat_operations, tools);
+
+/// The tools open to the agent `ctx` acts as: a thread's, and a bot's too in
+/// its home.
+fn tools(ctx: &CallCtx) -> impl Iterator<Item = Tool> {
+    all_tools()
+        .into_iter()
+        .filter(|tool| tool.scope.intersects(ctx.scope))
+}
 
 /// One JSON-RPC message from the client.
 #[derive(Debug, Deserialize)]
@@ -191,9 +206,13 @@ pub(crate) async fn host(server: Arc<Server>, mut calls: mpsc::UnboundedReceiver
                 let server = Arc::clone(&server);
                 running.spawn(async move {
                     let ToolMessage { method, params, mut reply } = message;
-                    let ctx = CallCtx::thread(thread);
                     tokio::select! {
-                        result = respond(&server, &ctx, &method, params) => drop(reply.send(result)),
+                        result = async {
+                            let ctx = server.workspace.agent(thread).await.map_err(|error| {
+                                ToolFailure { code: -32603, message: viz_rpc::report(&error) }
+                            })?;
+                            respond(&server, &ctx, &method, params).await
+                        } => drop(reply.send(result)),
                         () = reply.closed() => {}
                     }
                 });
@@ -222,14 +241,14 @@ async fn respond(
         }
         "ping" => Ok(json!({})),
         "tools/list" => {
-            Ok(json!({ "tools": tools().iter().map(Tool::describe).collect::<Vec<_>>() }))
+            Ok(json!({ "tools": tools(ctx).map(|tool| tool.describe()).collect::<Vec<_>>() }))
         }
         "tools/call" => {
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let Some(tool) = tools().into_iter().find(|tool| tool.name() == name) else {
+            let Some(tool) = tools(ctx).find(|tool| tool.name() == name) else {
                 return Err(ToolFailure {
                     code: -32602,
                     message: format!("unknown tool {name:?}"),

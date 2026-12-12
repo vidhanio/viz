@@ -186,13 +186,19 @@ impl Server {
         let ctx = match caller {
             Caller::Operator => CallCtx::operator(Principal::Local),
             Caller::Thread(binding) => {
-                if !self.workspace.tools.admits(&binding) {
-                    let error = Error::invalid("invalid thread binding");
-                    reply::<Hello, _>(&mut frames, id, Err(error)).await?;
-                    return Ok(());
-                }
+                let ctx = if self.workspace.tools.admits(&binding) {
+                    self.workspace.agent(binding.thread).await
+                } else {
+                    Err(Error::invalid("invalid thread binding"))
+                };
+                let ctx = match ctx {
+                    Ok(ctx) => ctx,
+                    Err(error) => {
+                        reply::<Hello, _>(&mut frames, id, Err(error)).await?;
+                        return Ok(());
+                    }
+                };
                 reply::<Hello, _>(&mut frames, id, Ok(self.hello())).await?;
-                let ctx = CallCtx::thread(binding.thread);
                 return Ok(crate::mcp::serve(Arc::clone(self), ctx, frames.into_inner()).await?);
             }
             Caller::Peer(PeerHello { source, delegation })

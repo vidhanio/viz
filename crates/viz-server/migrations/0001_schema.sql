@@ -244,7 +244,7 @@ CREATE TABLE thread_configuration_changes (
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'unprompted')),
+    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'resume', 'unprompted', 'reminder')),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
     -- The prompt's Markdown; its references are `run_prompt_refs`.
     prompt_text TEXT NOT NULL,
@@ -345,7 +345,8 @@ CREATE TRIGGER runs_retry_an_interrupted_prompt
 BEFORE INSERT ON runs
 WHEN new.retries IS NOT NULL
  AND NOT EXISTS (SELECT 1 FROM runs
-                 WHERE id = new.retries AND kind = 'prompt' AND status = 'interrupted')
+                 WHERE id = new.retries AND kind IN ('prompt', 'reminder')
+                   AND status = 'interrupted')
 BEGIN
     SELECT RAISE(ABORT, 'a resume retries an interrupted prompt');
 END;
@@ -382,6 +383,38 @@ CREATE TRIGGER run_bot_context_is_fixed
 BEFORE UPDATE ON run_bot_context
 BEGIN
     SELECT RAISE(ABORT, 'a run keeps the bot context it was sent');
+END;
+
+-- A bot's reminder to itself, due at `due` (Unix milliseconds). It settles
+-- once: coming due queues `run` in the bot's home, unless cancelled first.
+-- A fired reminder goes with its run.
+CREATE TABLE reminders (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
+    due INTEGER NOT NULL,
+    text TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 4096),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'fired', 'cancelled')),
+    run BLOB UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+    CHECK ((state = 'fired') = (run IS NOT NULL))
+) STRICT;
+
+CREATE INDEX reminders_due ON reminders(due) WHERE state = 'pending';
+CREATE INDEX reminders_of_bot ON reminders(bot, id);
+
+CREATE TRIGGER reminders_settle_once
+BEFORE UPDATE ON reminders
+WHEN old.state <> 'pending' OR new.id IS NOT old.id OR new.bot IS NOT old.bot
+  OR new.due IS NOT old.due OR new.text IS NOT old.text
+BEGIN
+    SELECT RAISE(ABORT, 'a reminder settles once');
+END;
+
+CREATE TRIGGER reminders_fire_a_reminder_run
+BEFORE UPDATE OF run ON reminders
+WHEN new.run IS NOT NULL
+ AND NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind = 'reminder')
+BEGIN
+    SELECT RAISE(ABORT, 'a reminder fires a reminder run');
 END;
 
 CREATE TABLE run_prompt_refs (

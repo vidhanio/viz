@@ -15,6 +15,7 @@ cli = ["dep:clap"]
 base64.workspace = true
 clap = { workspace = true, features = ["derive"], optional = true }
 hex.workspace = true
+jiff.workspace = true
 percent-encoding.workspace = true
 postcard.workspace = true
 pulldown-cmark.workspace = true
