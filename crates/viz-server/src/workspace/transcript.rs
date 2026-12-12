@@ -37,6 +37,7 @@ const fn kind(data: &NewEntry) -> &'static str {
         NewEntry::Continued => "continued",
         NewEntry::Resumed => "resumed",
         NewEntry::TaskResult { .. } => "task_result",
+        NewEntry::Reply { .. } => "reply",
     }
 }
 
@@ -70,7 +71,8 @@ impl PreparedEntry {
             | NewEntry::Run(_)
             | NewEntry::Continued
             | NewEntry::Resumed
-            | NewEntry::TaskResult { .. } => None,
+            | NewEntry::TaskResult { .. }
+            | NewEntry::Reply { .. } => None,
         };
         Ok(Self {
             data: entry_store::encode(data)?,
@@ -504,7 +506,8 @@ async fn stored_tool(
         | NewEntry::Run(_)
         | NewEntry::Continued
         | NewEntry::Resumed
-        | NewEntry::TaskResult { .. } => None,
+        | NewEntry::TaskResult { .. }
+        | NewEntry::Reply { .. } => None,
     })
 }
 
@@ -555,7 +558,7 @@ impl Publication {
 fn indexed_text(data: &NewEntry) -> Option<&str> {
     Some(match data {
         NewEntry::Prompt { prompt, .. } => &prompt.text,
-        NewEntry::TaskResult { text, .. } => text,
+        NewEntry::TaskResult { text, .. } | NewEntry::Reply { text, .. } => text,
         NewEntry::Transcript(entry) => match &entry.body {
             Body::Text(segment) | Body::Thought(segment) => &segment.text,
             Body::Tool(tool) => &tool.title,
@@ -1130,6 +1133,14 @@ fn typed_preview(data: &mut EntryData, budget: usize) -> bool {
             }
             true
         }
+        EntryData::Reply { quote, text, .. } => {
+            if !over {
+                return false;
+            }
+            truncate_head(quote, TEXT_CAP);
+            truncate_head(text, TEXT_CAP);
+            true
+        }
         EntryData::Continued | EntryData::Resumed => false,
     }
 }
@@ -1158,6 +1169,11 @@ fn minimal_data(data: &EntryData) -> EntryData {
             thread: *thread,
             text: String::new(),
             outcome: None,
+        },
+        EntryData::Reply { to, .. } => EntryData::Reply {
+            to: *to,
+            quote: String::new(),
+            text: String::new(),
         },
     }
 }
@@ -1898,7 +1914,8 @@ mod tests {
             | EntryData::Run(_)
             | EntryData::Continued
             | EntryData::Resumed
-            | EntryData::TaskResult { .. } => panic!("the oversized fixture is a transcript entry"),
+            | EntryData::TaskResult { .. }
+            | EntryData::Reply { .. } => panic!("the oversized fixture is a transcript entry"),
         };
         let size = preview(&mut entry, 4 * 1024 * 1024);
         assert!(size <= limits::ENTRY_WIRE_BUDGET, "projected {size} bytes");

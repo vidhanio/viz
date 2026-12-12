@@ -36,7 +36,8 @@ pub(super) fn blobs(data: &wire::EntryData) -> Vec<wire::BlobDigest> {
         | wire::EntryData::Run(_)
         | wire::EntryData::Continued
         | wire::EntryData::Resumed
-        | wire::EntryData::TaskResult { .. } => Vec::new(),
+        | wire::EntryData::TaskResult { .. }
+        | wire::EntryData::Reply { .. } => Vec::new(),
     }
 }
 

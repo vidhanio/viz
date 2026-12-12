@@ -86,7 +86,7 @@ pub(in crate::workspace) async fn queue_answer(
         sqlx::query!(
             "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, entry)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (bot, answers, part) DO NOTHING",
+             ON CONFLICT (bot, answers, part) WHERE kind = 'answer' DO NOTHING",
             id_key,
             destination.bot,
             destination.message,
@@ -132,6 +132,8 @@ fn nonce(id: Uuid) -> String {
 struct Part {
     id: Uuid,
     channel: String,
+    /// The message it quotes, when it is part of a reply.
+    reply_to: Option<String>,
     text: String,
     /// When its first send began, if one did.
     attempted: Option<Timestamp>,
@@ -234,6 +236,7 @@ impl Workspace {
         let (sent, outcome) = oneshot::channel();
         let command = Command::Send {
             channel: ChannelId::new(part.channel),
+            reply_to: part.reply_to.map(MessageId::new),
             text: part.text,
             nonce: nonce(part.id),
             sent,
@@ -264,7 +267,9 @@ impl Workspace {
             .db
             .read(async move |db| {
                 Ok(sqlx::query!(
-                    "SELECT id, channel, text, attempted FROM discord_outbox
+                    "SELECT id, channel, text, attempted,
+                        CASE kind WHEN 'reply' THEN answers END AS reply_to
+                     FROM discord_outbox
                      WHERE bot = ?1 AND state IN ('pending', 'sending')
                      ORDER BY id LIMIT 1",
                     bot
@@ -279,6 +284,7 @@ impl Workspace {
         Ok(Some(Part {
             id: Uuid::from_slice(&row.id).map_err(Error::corrupt)?,
             channel: row.channel,
+            reply_to: row.reply_to,
             text: row.text,
             attempted: row
                 .attempted

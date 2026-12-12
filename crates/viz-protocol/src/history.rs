@@ -129,6 +129,15 @@ pub enum EntryData {
         text: String,
         outcome: Option<TaskOutcome>,
     },
+    /// A bot's reply to an earlier message, quoting it: on Discord when that
+    /// message came from there, else only here.
+    Reply {
+        /// The message it replies to.
+        to: EntryId,
+        /// The start of that message, as it read when replied to.
+        quote: String,
+        text: String,
+    },
 }
 
 /// What sent a prompt.

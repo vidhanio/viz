@@ -91,10 +91,12 @@ pub enum Event {
 /// What the server asks a connection to do.
 #[derive(Debug)]
 pub enum Command {
-    /// Sends `text` to `channel`. Sending again with the same `nonce` soon
-    /// after returns the message sent first instead of a second one.
+    /// Sends `text` to `channel`, quoting `reply_to` when it replies to a
+    /// message there. Sending again with the same `nonce` soon after
+    /// returns the message sent first instead of a second one.
     Send {
         channel: ChannelId,
+        reply_to: Option<MessageId>,
         text: String,
         nonce: String,
         sent: oneshot::Sender<Result<MessageId, SendError>>,

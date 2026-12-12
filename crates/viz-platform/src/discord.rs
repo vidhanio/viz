@@ -116,11 +116,12 @@ async fn serve(http: &Http, mut commands: mpsc::UnboundedReceiver<Command>) {
         match command {
             Command::Send {
                 channel,
+                reply_to,
                 text,
                 nonce,
                 sent,
             } => {
-                let result = send(http, &channel, text, nonce).await;
+                let result = send(http, &channel, reply_to.as_ref(), text, nonce).await;
                 if sent.send(result).is_err() {
                     tracing::debug!("a send's outcome arrived after its asker left");
                 }
@@ -154,6 +155,15 @@ fn discord_channel(channel: &ChannelId) -> Result<DiscordChannel, SendError> {
         .map_err(|_bad| SendError::Refused(format!("channel {channel} is not a Discord ID")))
 }
 
+/// Discord's ID for `message`.
+fn discord_message(message: &MessageId) -> Result<DiscordMessage, SendError> {
+    message
+        .as_str()
+        .parse()
+        .map(DiscordMessage::new)
+        .map_err(|_bad| SendError::Refused(format!("message {message} is not a Discord ID")))
+}
+
 async fn typing(http: &Http, channel: &ChannelId) -> Result<(), SendError> {
     discord_channel(channel)?
         .broadcast_typing(http)
@@ -168,11 +178,7 @@ async fn react(
     emoji: &str,
 ) -> Result<(), SendError> {
     let channel = discord_channel(channel)?;
-    let message = message
-        .as_str()
-        .parse()
-        .map(DiscordMessage::new)
-        .map_err(|_bad| SendError::Refused(format!("message {message} is not a Discord ID")))?;
+    let message = discord_message(message)?;
     let emoji = ReactionType::try_from(emoji)
         .map_err(|_bad| SendError::Refused(format!("{emoji:?} is not an emoji")))?;
     channel
@@ -199,14 +205,18 @@ fn failure(error: &serenity::Error) -> SendError {
 async fn send(
     http: &Http,
     channel: &ChannelId,
+    reply_to: Option<&MessageId>,
     text: String,
     nonce: String,
 ) -> Result<MessageId, SendError> {
     let channel = discord_channel(channel)?;
-    let message = CreateMessage::new()
+    let mut message = CreateMessage::new()
         .content(text)
         .nonce(Nonce::String(nonce))
         .enforce_nonce(true);
+    if let Some(reply_to) = reply_to {
+        message = message.reference_message((channel, discord_message(reply_to)?));
+    }
     channel
         .send_message(http, message)
         .await

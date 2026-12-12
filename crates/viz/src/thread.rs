@@ -20,7 +20,7 @@ use viz_client::{
     triage::ThreadTriage as _,
 };
 use viz_transcript::present::{
-    format_session_message_heading, setup_failure_heading, subagent_state_label,
+    format_session_message_heading, reply, setup_failure_heading, subagent_state_label,
 };
 
 use crate::{
@@ -456,6 +456,9 @@ impl Transcript {
                 Some(error) => writeln!(out, "\n[failed] {error}"),
                 None => writeln!(out),
             },
+            EntryData::Reply { quote, text, .. } => {
+                writeln!(out, "\n{}", reply(quote, text))
+            }
             EntryData::Continued => writeln!(out, "\n[continued]"),
             EntryData::Resumed => writeln!(out, "\n[resumed]"),
             EntryData::ToolUpdate { .. } => Ok(()),

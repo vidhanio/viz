@@ -1294,7 +1294,8 @@ fn entry_preview_text(entry: &EntryData) -> Option<String> {
             prompt: viz_client::protocol::Prompt { text, .. },
             ..
         }
-        | EntryData::TaskResult { text, .. } => return Some(text.clone()),
+        | EntryData::TaskResult { text, .. }
+        | EntryData::Reply { text, .. } => return Some(text.clone()),
         EntryData::Transcript(entry) => match &entry.body {
             viz_client::protocol::Body::Tool(tool) => tool,
             viz_client::protocol::Body::Plan(plan) => {

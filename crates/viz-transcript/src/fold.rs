@@ -947,6 +947,10 @@ impl Transcript {
                 self.finish_run(*id, end);
                 false
             }
+            EntryData::Reply { quote, text, .. } => {
+                self.fold_reply(*id, quote, text);
+                false
+            }
         };
 
         if record_leading && !is_turn_start {
@@ -1016,6 +1020,21 @@ impl Transcript {
         )));
         self.entry_indices.insert(id, index);
         self.start(id, false);
+    }
+
+    /// A bot's reply: its own message, never merged with the prose around
+    /// it.
+    fn fold_reply(&mut self, id: EntryId, quote: &str, text: &str) {
+        let key = format!("e{id}");
+        self.message_rows.insert(id, key.clone());
+        let index = self.push_item(TimelineItem::Text {
+            message: key.clone(),
+            key,
+            text: present::reply(quote, text),
+            started_at: None,
+            ended_at: None,
+        });
+        self.entry_indices.insert(id, index);
     }
 
     fn transcript_entry(
@@ -1461,7 +1480,9 @@ fn hydrate_item(item: &mut TimelineItem, id: EntryId, data: EntryData) -> bool {
             };
             true
         }
-        EntryData::Run(_) | EntryData::Continued | EntryData::Resumed => false,
+        EntryData::Run(_) | EntryData::Continued | EntryData::Resumed | EntryData::Reply { .. } => {
+            false
+        }
     }
 }
 

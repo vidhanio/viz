@@ -505,12 +505,17 @@ CREATE TABLE discord_outbox (
     error TEXT,
     -- The entry it says, which a reaction to it lands on: its run's end.
     entry BLOB REFERENCES entries(id) ON DELETE SET NULL,
-    UNIQUE (bot, answers, part),
+    -- `answer` is a run's final answer, one per message it answers;
+    -- `reply` is a bot's quote-reply to the message, keyed by its entry.
+    kind TEXT NOT NULL DEFAULT 'answer' CHECK (kind IN ('answer', 'reply')),
     FOREIGN KEY (bot, answers) REFERENCES discord_messages(bot, message),
     CHECK ((state = 'sent') = (sent IS NOT NULL)),
     CHECK ((state = 'pending') = (attempted IS NULL)),
     CHECK ((state = 'failed') = (error IS NOT NULL))
 ) STRICT;
+
+CREATE UNIQUE INDEX discord_outbox_one_answer ON discord_outbox(bot, answers, part)
+    WHERE kind = 'answer';
 
 CREATE INDEX discord_outbox_unsent ON discord_outbox(bot, id)
     WHERE state IN ('pending', 'sending');
@@ -519,6 +524,7 @@ CREATE TRIGGER discord_outbox_keeps_what_it_sends
 BEFORE UPDATE ON discord_outbox
 WHEN new.id IS NOT old.id OR new.bot IS NOT old.bot OR new.answers IS NOT old.answers
   OR new.part IS NOT old.part OR new.channel IS NOT old.channel OR new.text IS NOT old.text
+  OR new.kind IS NOT old.kind
   OR (old.attempted IS NOT NULL AND new.attempted IS NOT old.attempted)
 BEGIN
     SELECT RAISE(ABORT, 'an outbox part keeps what it sends');

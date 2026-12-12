@@ -1147,7 +1147,8 @@ async fn latest_run_end(client: &TestClient, thread: ThreadId) -> Result<RunEnd>
             | EntryData::ToolUpdate { .. }
             | EntryData::Continued
             | EntryData::Resumed
-            | EntryData::TaskResult { .. } => None,
+            | EntryData::TaskResult { .. }
+            | EntryData::Reply { .. } => None,
         })
         .next_back()
         .context("the thread has no run end entry")
@@ -2261,7 +2262,8 @@ async fn occurrences(client: &TestClient, home: ThreadId) -> Result<Vec<jiff::Ti
             | EntryData::Run(_)
             | EntryData::Continued
             | EntryData::Resumed
-            | EntryData::TaskResult { .. } => None,
+            | EntryData::TaskResult { .. }
+            | EntryData::Reply { .. } => None,
         })
         .collect())
 }
@@ -3999,7 +4001,8 @@ async fn autonomous_output_fills_terminal_output() -> Result<()> {
                 | EntryData::Run(_)
                 | EntryData::Continued
                 | EntryData::Resumed
-                | EntryData::TaskResult { .. } => None,
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
             });
             if output
                 .as_deref()
@@ -4891,7 +4894,8 @@ async fn stop_wins_over_a_late_response() -> Result<()> {
                 | EntryData::ToolUpdate { .. }
                 | EntryData::Continued
                 | EntryData::Resumed
-                | EntryData::TaskResult { .. } => None,
+                | EntryData::TaskResult { .. }
+                | EntryData::Reply { .. } => None,
             })
             .context("the stopped run has no end entry")?;
         ensure!(
@@ -7349,7 +7353,8 @@ fn tool_calls<'a>(entries: &'a [Entry], id: &str) -> Vec<&'a ToolCall> {
             | EntryData::Run(_)
             | EntryData::Continued
             | EntryData::Resumed
-            | EntryData::TaskResult { .. } => None,
+            | EntryData::TaskResult { .. }
+            | EntryData::Reply { .. } => None,
         })
         .collect()
 }

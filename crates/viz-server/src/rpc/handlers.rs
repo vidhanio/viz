@@ -16,11 +16,11 @@ use viz_protocol::{
     ListThreads, ListWorktrees, MoveThread, Moved, OpenBotHome, ProjectList, ProjectResult,
     PutBlob, React, ReadBlob, ReadBotHistory, ReadChild, ReadChildQuestion, ReadDraft, ReadEntry,
     ReadFile, ReadFileBytes, ReadGitDiff, ReadGitStatus, ReadRequestBody, ReadThreadState,
-    Reminder, ReminderList, RemoveProject, RemoveWorktree, RenameProject, RequestBody, RequestPage,
-    RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits, SearchThreads,
-    SendChild, SendInput, Sent, SetReminder, ShowBot, SpawnChild, StartDream, StopThread, Stopped,
-    ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated, TriageThread, Triaged,
-    UpdateThread, WaitChild, WaitResult, WaitThread, WireBytes, WorktreeList, limits,
+    Reminder, ReminderList, RemoveProject, RemoveWorktree, RenameProject, Reply, RequestBody,
+    RequestPage, RetrySetup, RevertBot, Revisioned, SaveDraft, SearchFiles, SearchHits,
+    SearchThreads, SendChild, SendInput, Sent, SetReminder, ShowBot, SpawnChild, StartDream,
+    StopThread, Stopped, ThreadDeleted, ThreadList, ThreadStateResult, ThreadUpdated, TriageThread,
+    Triaged, UpdateThread, WaitChild, WaitResult, WaitThread, WireBytes, WorktreeList, limits,
 };
 
 use super::{CallCtx, Handle, bounded, page_limit, whole};
@@ -601,6 +601,14 @@ impl Handle<React> for Server {
         self.workspace
             .react(bot, input.message, input.emoji)
             .await?;
+        Ok(Empty {})
+    }
+}
+
+impl Handle<Reply> for Server {
+    async fn handle(&self, ctx: &CallCtx, input: Reply) -> Result<Empty, Error> {
+        let bot = ctx.require_bot()?.clone();
+        self.workspace.reply(bot, input.message, input.text).await?;
         Ok(Empty {})
     }
 }

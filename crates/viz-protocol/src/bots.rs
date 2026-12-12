@@ -254,6 +254,20 @@ pub struct React {
     pub emoji: String,
 }
 
+/// Reply to a message, quoting it, as in a chat: on Discord when that
+/// message came from there, at once, while you keep working. Your final
+/// answer still goes to the message that started this run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Reply {
+    /// The message, by the reference it was introduced with, such as
+    /// `[m42]`; the latest message you were sent when omitted.
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub message: Option<MessageRef>,
+    /// What to say, in Markdown.
+    pub text: String,
+}
+
 /// A short name for a message in a bot's home, written `[m42]`, by which
 /// the bot's tools refer to it. `m42` is read too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -23,6 +23,17 @@ pub fn prompt_cause_label(user: &crate::User) -> Option<String> {
     }
 }
 
+/// A reply as Markdown: the start of the message it answers, quoted, then
+/// the reply.
+#[must_use]
+pub fn reply(quote: &str, text: &str) -> String {
+    let quoted: Vec<String> = quote.lines().map(|line| format!("> {line}")).collect();
+    if quoted.is_empty() {
+        return text.to_owned();
+    }
+    format!("{}\n\n{text}", quoted.join("\n"))
+}
+
 /// Describes a trimmed entry's full size.
 #[must_use]
 pub fn shortened_entry(full_bytes: u64) -> String {

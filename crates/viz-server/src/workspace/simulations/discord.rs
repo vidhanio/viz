@@ -32,6 +32,8 @@ struct FakeConnection {
 /// A send the server asked the fake Discord for, its outcome still owed.
 struct Send {
     channel: ChannelId,
+    /// The message it quotes, when it is a reply.
+    reply_to: Option<MessageId>,
     text: String,
     nonce: String,
     sent: oneshot::Sender<Result<MessageId, SendError>>,
@@ -88,12 +90,14 @@ impl FakeConnection {
             match self.next_command().await {
                 Command::Send {
                     channel,
+                    reply_to,
                     text,
                     nonce,
                     sent,
                 } => {
                     return Send {
                         channel,
+                        reply_to,
                         text,
                         nonce,
                         sent,
@@ -644,5 +648,121 @@ async fn reactions_reach_discord_and_the_bots_next_run_once() {
         applied,
         ["👀:applied"],
         "the bot's reaction was not added once"
+    );
+}
+
+/// A bot's reply to its owner's message goes to Discord at once, quoting
+/// it, while the run keeps working, and its final answer still follows
+/// plainly. A reply to a message that did not come from Discord stays in
+/// viz. Each reply is an entry quoting what it answers.
+#[tokio::test]
+async fn a_bots_reply_quotes_its_dm_at_once_and_its_answer_follows() {
+    let (sim, mut opened, keeper, home) = connected().await;
+    let mut discord = opened.recv().await.expect("a connection");
+    discord.send(Event::Connected);
+    let release = sim.dir.path().join("release");
+    discord.message("1", &format!("hold {}", release.display()));
+    assert_eq!(discord.next_typing().await.as_str(), "dm");
+
+    sim.ws
+        .reply(keeper.clone(), None, "on it".to_owned())
+        .await
+        .expect("reply to the message being answered");
+    let reply = discord.next_send().await;
+    assert_eq!(
+        (
+            reply.channel.as_str(),
+            reply.reply_to.as_ref().map(MessageId::as_str),
+            reply.text.as_str()
+        ),
+        ("dm", Some("1"), "on it"),
+        "the reply did not quote its message at once"
+    );
+    reply
+        .sent
+        .send(Ok(MessageId::new("950".to_owned())))
+        .expect("sent");
+    fs::write(&release, "").expect("release the turn");
+    let answer = discord.next_send().await;
+    assert_eq!(answer.reply_to, None, "the final answer quoted its message");
+    answer
+        .sent
+        .send(Ok(MessageId::new("951".to_owned())))
+        .expect("sent");
+    sim.settle(home).await;
+
+    let page = sim
+        .ws
+        .entries(home, EntryAnchor::Latest, 200)
+        .await
+        .expect("read entries");
+    let answered = page
+        .entries
+        .iter()
+        .find_map(|entry| {
+            matches!(&entry.data, EntryData::Run(end) if end.answer.is_some()).then_some(entry.id)
+        })
+        .expect("the run's answer");
+    let answer_ref = sim
+        .ws
+        .db
+        .read(async move |db| {
+            let key = answered.stored();
+            Ok(
+                sqlx::query_scalar!("SELECT seq FROM entries WHERE id = ?1", key)
+                    .fetch_one(&mut *db)
+                    .await?,
+            )
+        })
+        .await
+        .expect("read the answer's sequence");
+    sim.ws
+        .reply(
+            keeper.clone(),
+            Some(viz_protocol::MessageRef::new(
+                u64::try_from(answer_ref).expect("a sequence"),
+            )),
+            "and one more thing".to_owned(),
+        )
+        .await
+        .expect("reply to its own answer");
+    discord.message("2", "hello");
+    let next = discord.next_send().await;
+    assert_eq!(
+        (next.reply_to, next.text.as_str()),
+        (None, "echo: hello"),
+        "a reply to a message from viz went to Discord"
+    );
+    next.sent
+        .send(Ok(MessageId::new("952".to_owned())))
+        .expect("sent");
+    sim.settle(home).await;
+
+    let page = sim
+        .ws
+        .entries(home, EntryAnchor::Latest, 200)
+        .await
+        .expect("read entries");
+    let replies: Vec<(String, String)> = page
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            if let EntryData::Reply { quote, text, .. } = entry.data {
+                Some((quote, text))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            (format!("hold {}", release.display()), "on it".to_owned()),
+            (
+                format!("echo: hold {}", release.display()),
+                "and one more thing".to_owned()
+            ),
+        ],
+        "each reply is an entry quoting what it answers"
     );
 }

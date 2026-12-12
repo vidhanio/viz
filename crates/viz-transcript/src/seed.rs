@@ -205,6 +205,9 @@ fn item_body<'a>(
         ),
         EntryData::Run(run) => ("run error", Cow::Borrowed(run.error.as_deref()?)),
         EntryData::TaskResult { text, .. } => ("task result", Cow::Borrowed(text.as_str())),
+        EntryData::Reply { quote, text, .. } => {
+            ("assistant", Cow::Owned(crate::present::reply(quote, text)))
+        }
         EntryData::Transcript(transcript) => match &transcript.body {
             Body::Text(segment) => ("assistant", Cow::Borrowed(segment.text.as_str())),
             Body::Tool(record) => {

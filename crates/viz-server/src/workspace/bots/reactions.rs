@@ -44,7 +44,7 @@ impl Workspace {
         }
         self.db
             .write(async move |tx| {
-                let entry = reacted_on(tx, &bot, message).await?;
+                let entry = addressed(tx, &bot, message).await?.entry;
                 let added = sqlx::query!(
                     "INSERT INTO reactions (entry, author, emoji) VALUES (?1, 'bot', ?2)
                      ON CONFLICT DO NOTHING",
@@ -199,38 +199,47 @@ impl Workspace {
     }
 }
 
-/// The entry a bot reacts to: `message` in its home, or the latest message
-/// it was sent.
-async fn reacted_on(
+/// A message a bot's tool names in its home, by stored keys.
+pub(super) struct Addressed {
+    pub(super) home: Vec<u8>,
+    pub(super) entry: Vec<u8>,
+}
+
+/// The message a bot's tool names: `message` in its home, or the latest
+/// message it was sent.
+pub(super) async fn addressed(
     db: &mut SqliteConnection,
     bot: &BotHandle,
     message: Option<MessageRef>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Addressed, Error> {
     let handle = bot.as_str();
     let home = sqlx::query_scalar!("SELECT id FROM threads WHERE bot = ?1", handle)
         .fetch_optional(&mut *db)
         .await?
-        .ok_or_else(|| Error::not_found("you have no home to react in yet"))?;
-    let Some(message) = message else {
-        return sqlx::query_scalar!(
+        .ok_or_else(|| Error::not_found("you have no home yet"))?;
+    let entry = match message {
+        None => sqlx::query_scalar!(
             "SELECT id FROM entries WHERE thread = ?1 AND kind = 'prompt'
              ORDER BY seq DESC LIMIT 1",
             home
         )
         .fetch_optional(&mut *db)
         .await?
-        .ok_or_else(|| Error::not_found("you have no message to react to"));
+        .ok_or_else(|| Error::not_found("you have not been sent a message"))?,
+        Some(message) => {
+            let missing = || Error::not_found(format!("no message {message} in your home"));
+            let seq = i64::try_from(message.seq()).map_err(|_too_big| missing())?;
+            sqlx::query_scalar!(
+                "SELECT id FROM entries WHERE thread = ?1 AND seq = ?2",
+                home,
+                seq
+            )
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or_else(missing)?
+        }
     };
-    let missing = || Error::not_found(format!("no message {message} in your home"));
-    let seq = i64::try_from(message.seq()).map_err(|_too_big| missing())?;
-    sqlx::query_scalar!(
-        "SELECT id FROM entries WHERE thread = ?1 AND seq = ?2",
-        home,
-        seq
-    )
-    .fetch_optional(&mut *db)
-    .await?
-    .ok_or_else(missing)
+    Ok(Addressed { home, entry })
 }
 
 /// What applying a bot's next reaction did.
