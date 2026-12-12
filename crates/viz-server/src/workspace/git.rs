@@ -425,90 +425,73 @@ impl Placement {
             _reservation,
         } = self.hold
         {
-            workspace.rollback_placement(thread).await;
+            workspace.release_unbound(thread).await;
         }
     }
 }
 
 impl Workspace {
-    pub(super) async fn recover_placements(&self) -> Result<(), Error> {
+    /// Removes every managed checkout left unbound by a crash: one a launch
+    /// was placing, or one a deleted thread left.
+    pub(super) async fn recover_unbound(&self) -> Result<(), Error> {
         let pending = self
             .db
             .read(async |db| {
-                Ok(sqlx::query_scalar!("SELECT thread FROM placements")
+                Ok(sqlx::query_scalar!("SELECT thread FROM unbound_checkouts")
                     .fetch_all(db)
                     .await?)
             })
             .await?;
         for key in pending {
-            self.rollback_placement(ThreadId::from_stored(&key)?).await;
+            self.release_unbound(ThreadId::from_stored(&key)?).await;
         }
         Ok(())
     }
 
-    async fn rollback_placement(&self, thread: ThreadId) {
-        if let Err(error) = self.undo_placement(thread).await {
-            tracing::warn!(%thread, %error, "placement cleanup pending");
+    /// Removes `thread`'s unbound checkout, leaving its row for the next
+    /// startup when that fails.
+    async fn release_unbound(&self, thread: ThreadId) {
+        let removed = async {
+            let checkout = self
+                .db
+                .read(async move |db| {
+                    let key = thread.stored();
+                    Ok(sqlx::query_as!(
+                        UnboundCheckout,
+                        "SELECT source, path, branch FROM unbound_checkouts WHERE thread = ?",
+                        key
+                    )
+                    .fetch_one(db)
+                    .await?)
+                })
+                .await?;
+            self.remove_unbound(thread, &checkout).await
+        };
+        if let Err(error) = removed.await {
+            tracing::warn!(%thread, %error, "unbound checkout cleanup pending");
         }
     }
 
-    async fn finish_placement(&self, thread: ThreadId) -> Result<(), Error> {
+    /// Removes `checkout`, then forgets it.
+    pub(super) async fn remove_unbound(
+        &self,
+        thread: ThreadId,
+        checkout: &UnboundCheckout,
+    ) -> Result<(), Error> {
+        checkout.remove(&self.worktrees).await?;
+        self.forget_unbound(thread).await
+    }
+
+    async fn forget_unbound(&self, thread: ThreadId) -> Result<(), Error> {
         self.db
             .write(async move |tx| {
                 let key = thread.stored();
-                sqlx::query!("DELETE FROM placements WHERE thread = ?", key)
+                sqlx::query!("DELETE FROM unbound_checkouts WHERE thread = ?", key)
                     .execute(&mut **tx)
                     .await?;
                 Ok(())
             })
             .await
-    }
-
-    async fn undo_placement(&self, thread: ThreadId) -> Result<(), Error> {
-        let intent = self
-            .db
-            .read(async move |db| {
-                let key = thread.stored();
-                Ok(sqlx::query!(
-                    "SELECT source, path, branch FROM placements WHERE thread = ?",
-                    key
-                )
-                .fetch_one(db)
-                .await?)
-            })
-            .await?;
-        let path = Path::new(&intent.path);
-        if !path.starts_with(&self.worktrees) {
-            return Err(Error::invalid("placement outside the managed root"));
-        }
-        let cancel = CancellationToken::new();
-        let repo = discover(Path::new(&intent.source), &cancel).await?;
-        let entries = repo.worktrees(&cancel).await?;
-        let registered = entries.iter().find(|entry| entry.path == path);
-        if let Some(entry) = registered {
-            // Git may have registered the checkout before we wrote its marker.
-            if entry.main || entry.branch.as_ref() != Some(&intent.branch) {
-                return Err(Error::invalid("unfinished checkout changed identity"));
-            }
-            repo.remove_worktree_with(path, WorktreeRemoval::Clean, &cancel)
-                .await?;
-        }
-        // A crash can separate the branch claim, directory reservation,
-        // checkout registration and either half of their rollback.
-        if repo
-            .branches(&cancel)
-            .await?
-            .entries
-            .iter()
-            .any(|branch| !branch.remote && branch.name == intent.branch)
-            && repo.owns_claim(path, &intent.branch, &cancel).await?
-        {
-            if registered.is_none() && exists(path).await? {
-                tokio::fs::remove_dir(path).await?;
-            }
-            repo.discard_branch(&intent.branch, &cancel).await?;
-        }
-        self.finish_placement(thread).await
     }
 }
 
@@ -615,14 +598,103 @@ pub(super) async fn managed(root: &Path, path: &str) -> bool {
             .is_ok_and(|owner| root.to_str() == Some(owner.as_str()))
 }
 
-/// Checks that a worktree has no uncommitted changes. Thread deletion commits
-/// before it removes the worktree, so this preflight is what lets a dirty
-/// worktree still abort the deletion.
-pub(super) async fn require_clean(path: &str) -> Result<(), Error> {
-    let cancel = CancellationToken::new();
-    let repo = discover(Path::new(path), &cancel).await?;
-    repo.require_clean(&cancel).await?;
-    Ok(())
+/// A managed checkout no thread binds: one a launch is placing, or one a
+/// deleted thread left. Kept in `unbound_checkouts` until it is removed or a
+/// thread binds its path.
+#[derive(Debug, Clone)]
+pub(super) struct UnboundCheckout {
+    /// The main checkout of its repository.
+    pub(super) source: String,
+    pub(super) path: String,
+    pub(super) branch: String,
+}
+
+impl UnboundCheckout {
+    /// The managed worktree at `path`, which must be clean and carry viz's
+    /// claim on its branch.
+    pub(super) async fn of_worktree(path: String) -> Result<Self, Error> {
+        let cancel = CancellationToken::new();
+        let checkout = Path::new(&path);
+        let repo = discover(checkout, &cancel).await?;
+        repo.require_clean(&cancel).await?;
+        let entries = repo.worktrees(&cancel).await?;
+        let main = entries
+            .iter()
+            .find(|entry| entry.main)
+            .ok_or_else(|| Error::invalid("missing main checkout"))?;
+        let branch = entries
+            .iter()
+            .find(|entry| !entry.main && entry.path == checkout)
+            .and_then(|entry| entry.branch.clone())
+            .ok_or_else(|| Error::invalid("missing worktree branch"))?;
+        if !repo.owns_claim(checkout, &branch, &cancel).await? {
+            return Err(threads::PlacementRejection::Unmanaged(path).into());
+        }
+        Ok(Self {
+            source: projects::path_text(&main.path)?.to_owned(),
+            path,
+            branch,
+        })
+    }
+
+    /// Records it in `tx`, before the effect that unbinds it.
+    pub(super) async fn record(
+        &self,
+        tx: &mut super::db::Tx<'_>,
+        thread: ThreadId,
+    ) -> Result<(), Error> {
+        let key = thread.stored();
+        sqlx::query!(
+            "INSERT INTO unbound_checkouts(thread, source, path, branch) VALUES (?, ?, ?, ?)",
+            key,
+            self.source,
+            self.path,
+            self.branch
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes the worktree and its branch, as far as Git still shows them
+    /// as viz's: under the managed root, on its branch, with viz's claim in
+    /// the branch's reflog. Each step may already be done.
+    async fn remove(&self, root: &Path) -> Result<(), Error> {
+        let path = Path::new(&self.path);
+        if !path.starts_with(root) {
+            return Err(Error::invalid("checkout outside the managed root"));
+        }
+        let cancel = CancellationToken::new();
+        let repo = discover(Path::new(&self.source), &cancel).await?;
+        let entries = repo.worktrees(&cancel).await?;
+        let registered = entries.iter().find(|entry| entry.path == path);
+        if let Some(entry) = registered {
+            if entry.main
+                || entry.branch.as_ref() != Some(&self.branch)
+                || !repo.owns_claim(path, &self.branch, &cancel).await?
+            {
+                return Err(threads::PlacementRejection::Unmanaged(self.path.clone()).into());
+            }
+            repo.remove_worktree_with(path, WorktreeRemoval::Clean, &cancel)
+                .await?;
+        }
+        // A crash can separate the branch claim, directory reservation,
+        // checkout registration and either half of their removal.
+        if repo
+            .branches(&cancel)
+            .await?
+            .entries
+            .iter()
+            .any(|branch| !branch.remote && branch.name == self.branch)
+            && repo.owns_claim(path, &self.branch, &cancel).await?
+        {
+            if registered.is_none() && exists(path).await? {
+                tokio::fs::remove_dir(path).await?;
+            }
+            repo.discard_branch(&self.branch, &cancel).await?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn remove(root: &Path, path: &str, force: bool) -> Result<(), Error> {
@@ -770,29 +842,20 @@ impl Workspace {
             return Err(Error::invalid("worktree path already exists"));
         }
         let path_text = projects::path_text(&path)?.to_owned();
-        let source_text = projects::path_text(&source)?.to_owned();
-        let destination = path_text.clone();
-        let name = branch.clone();
+        let unbound = UnboundCheckout {
+            source: projects::path_text(&source)?.to_owned(),
+            path: path_text.clone(),
+            branch: branch.clone(),
+        };
+        let recorded = unbound.clone();
         self.db
-            .write(async move |tx| {
-                let key = thread.stored();
-                sqlx::query!(
-                    "INSERT INTO placements(thread, source, path, branch) VALUES (?, ?, ?, ?)",
-                    key,
-                    source_text,
-                    destination,
-                    name
-                )
-                .execute(&mut **tx)
-                .await?;
-                Ok(())
-            })
+            .write(async move |tx| recorded.record(tx, thread).await)
             .await?;
         if let Err(error) = repo
             .add_worktree_from(&path, &branch, base.unwrap_or("HEAD"), &cancel)
             .await
         {
-            self.finish_placement(thread).await?;
+            self.forget_unbound(thread).await?;
             return Err(error.into());
         }
         let prepared = async {
@@ -805,7 +868,7 @@ impl Workspace {
         let cwd = match prepared {
             Ok(cwd) => cwd,
             Err(error) => {
-                self.rollback_placement(thread).await;
+                self.release_unbound(thread).await;
                 return Err(error);
             }
         };

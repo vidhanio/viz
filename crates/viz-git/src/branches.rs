@@ -201,7 +201,9 @@ impl Repository {
         mode: WorktreeRemoval,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        if mode == WorktreeRemoval::Clean {
+        // An interrupted removal can leave only the Git registration.
+        // Git still checks for local changes without --force.
+        if mode == WorktreeRemoval::Clean && tokio::fs::try_exists(path).await? {
             Self::discover(path, cancel)
                 .await?
                 .require_clean(cancel)

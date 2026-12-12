@@ -1204,9 +1204,7 @@ async fn recovery_stops_after_three_silent_interruptions() {
     assert!(matches!(sim.executed().as_slice(), [prompt] if prompt.ends_with("try again")));
 }
 
-#[tokio::test]
-async fn interrupted_placement_retries_with_one_checkout() {
-    let sim = Sim::echo().await;
+fn placement_project(sim: &Sim) -> PathBuf {
     let repo = sim.dir.path().join("placement-project");
     fs::create_dir(&repo).expect("project");
     for args in [
@@ -1231,6 +1229,13 @@ async fn interrupted_placement_retries_with_one_checkout() {
                 .success()
         );
     }
+    repo
+}
+
+#[tokio::test]
+async fn interrupted_placement_retries_with_one_checkout() {
+    let sim = Sim::echo().await;
+    let repo = placement_project(&sim);
     let project = repo.to_str().expect("project path");
     let thread = ThreadId::new();
     let target = viz_protocol::WorktreeTarget::New {
@@ -1297,4 +1302,120 @@ async fn interrupted_placement_retries_with_one_checkout() {
             .iter()
             .any(|entry| Some(&entry.path) == checkout.worktree.as_ref())
     );
+}
+
+#[tokio::test]
+async fn interrupted_delete_finishes_once() {
+    enum Cut {
+        Committed,
+        DirectoryRemoved,
+        WorktreeRemoved,
+        BranchRemoved,
+    }
+
+    for cut in [
+        Cut::Committed,
+        Cut::DirectoryRemoved,
+        Cut::WorktreeRemoved,
+        Cut::BranchRemoved,
+    ] {
+        let sim = Sim::echo().await;
+        let repo = placement_project(&sim);
+        let project = repo.to_str().expect("project path").to_owned();
+        let registered = project.clone();
+        sim.ws
+            .db
+            .write(async move |tx| {
+                super::projects::StoredProject::insert(tx, &registered, "demo").await?;
+                Ok(())
+            })
+            .await
+            .expect("register");
+        let (sim, supervisor) = sim.restart().await;
+        sim.ws.resume(supervisor);
+        let thread = sim
+            .ws
+            .launch(
+                CallCtx::peer(Principal::Peer(Arc::from("origin"))),
+                LaunchThread {
+                    title: Some("remove".to_owned()),
+                    placement: viz_protocol::Placement {
+                        project: Some(project),
+                        worktree: Some(viz_protocol::WorktreeTarget::New {
+                            base: None,
+                            branch: None,
+                        }),
+                        ..Default::default()
+                    },
+                    ..LaunchThread::default()
+                },
+            )
+            .await
+            .expect("launch")
+            .thread;
+        let checkout = super::git::list(&repo)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|entry| !entry.main)
+            .expect("checkout");
+        let branch = checkout.branch.expect("branch");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        // Stop Git at the commit boundary, then advance to each crash point.
+        git(&["worktree", "lock", &checkout.path]);
+        assert!(matches!(
+            sim.ws.delete(thread, true).await.expect("delete"),
+            viz_protocol::ThreadDeleted::RemovalFailed { .. }
+        ));
+        git(&["worktree", "unlock", &checkout.path]);
+        match cut {
+            Cut::Committed => {}
+            Cut::DirectoryRemoved => fs::remove_dir_all(&checkout.path).expect("remove directory"),
+            Cut::WorktreeRemoved | Cut::BranchRemoved => {
+                git(&["worktree", "remove", &checkout.path]);
+                if matches!(cut, Cut::BranchRemoved) {
+                    git(&["branch", "-D", &branch]);
+                }
+            }
+        }
+        let (sim, _) = sim.restart().await;
+        assert!(!Path::new(&checkout.path).exists());
+        assert_eq!(super::git::list(&repo).await.expect("recovered").len(), 1);
+        assert_eq!(git(&["branch", "--list", &branch]), Vec::<u8>::new());
+        sim.ws
+            .db
+            .read(async move |db| {
+                let key = thread.stored();
+                assert!(
+                    sqlx::query!("SELECT id FROM threads WHERE id = ?", key)
+                        .fetch_optional(&mut *db)
+                        .await?
+                        .is_none()
+                );
+                assert!(
+                    sqlx::query!("SELECT thread FROM unbound_checkouts WHERE thread = ?", key)
+                        .fetch_optional(db)
+                        .await?
+                        .is_none()
+                );
+                Ok(())
+            })
+            .await
+            .expect("settled");
+        git(&["branch", &branch]);
+        let (_sim, _) = sim.restart().await;
+        assert_ne!(git(&["branch", "--list", &branch]), Vec::<u8>::new());
+    }
 }

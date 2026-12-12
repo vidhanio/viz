@@ -277,7 +277,7 @@ impl Workspace {
             harness_processes: Arc::default(),
         });
         workspace
-            .recover_placements()
+            .recover_unbound()
             .await
             .map_err(OpenError::Recover)?;
         workspace.jobs.spawn(bots_owner);

@@ -137,7 +137,7 @@ use Disposition::{Projected, Unobserved};
 /// the database fails until it has one.
 const TABLES: &[(&str, Disposition)] = &[
     // Startup reconciles unfinished checkouts before accepting requests.
-    ("placements", Unobserved),
+    ("unbound_checkouts", Unobserved),
     (
         "projects",
         Projected(&[("path", Names::Project), ("path", Names::Checkout)]),

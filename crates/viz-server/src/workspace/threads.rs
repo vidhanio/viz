@@ -541,7 +541,7 @@ impl Workspace {
         let binding = self
             .delete_record(
                 thread,
-                removal.as_ref().map(|removal| removal.path.as_str()),
+                removal.as_ref().map(|removal| removal.checkout.clone()),
             )
             .await?;
         self.housekeep(&binding, Housekeeping::Delete);
@@ -553,16 +553,17 @@ impl Workspace {
         let Some(removal) = removal else {
             return Ok(ThreadDeleted::Kept);
         };
-        match git::remove(&self.worktrees, &removal.path, false).await {
-            Ok(()) => Ok(ThreadDeleted::Removed { path: removal.path }),
+        let path = removal.checkout.path.clone();
+        match self.remove_unbound(thread, &removal.checkout).await {
+            Ok(()) => Ok(ThreadDeleted::Removed { path }),
             Err(error) => {
                 tracing::warn!(
-                    path = %removal.path,
+                    %path,
                     error = &error as &dyn std::error::Error,
                     "removing a deleted thread's worktree"
                 );
                 Ok(ThreadDeleted::RemovalFailed {
-                    path: removal.path,
+                    path,
                     error: viz_rpc::report(&error),
                 })
             }
@@ -570,8 +571,7 @@ impl Workspace {
     }
 
     /// Stops the harness and checks a managed worktree before its deletion
-    /// commits. A removal that fails after the commit only leaves the
-    /// directory behind; `.git` still lists it for an explicit retry.
+    /// commits. The reservation spans the commit and Git cleanup.
     async fn prepare_deletion(&self, thread: ThreadId) -> Result<Removal, Error> {
         let path = self
             .db
@@ -596,9 +596,8 @@ impl Workspace {
             .read(async move |db| Self::require_unused(db, &unused, Some(thread)).await)
             .await?;
         self.close_thread(thread).await?;
-        git::require_clean(&path).await?;
         Ok(Removal {
-            path,
+            checkout: git::UnboundCheckout::of_worktree(path).await?,
             _reservation: reservation,
         })
     }
@@ -612,19 +611,19 @@ impl Workspace {
     async fn delete_record(
         self: &Arc<Self>,
         thread: ThreadId,
-        worktree: Option<&str>,
+        removal: Option<git::UnboundCheckout>,
     ) -> Result<Binding, Error> {
-        let worktree = worktree.map(str::to_owned);
         let binding = self
             .db
             .write(async move |tx| {
                 let binding = StoredThread::require(tx, thread).await?.into_binding();
-                if let Some(path) = worktree {
-                    if binding.checkout.worktree.as_deref() != Some(path.as_str()) {
+                if let Some(checkout) = removal {
+                    if binding.checkout.worktree.as_deref() != Some(checkout.path.as_str()) {
                         return Err(TitleRejection::Moved.into());
                     }
                     runs::require_idle(tx, thread).await?;
-                    Self::require_unused(tx, &path, Some(thread)).await?;
+                    Self::require_unused(tx, &checkout.path, Some(thread)).await?;
+                    checkout.record(tx, thread).await?;
                 }
                 delegations::release_delegations_of(tx, thread).await?;
                 let thread_key = thread.stored();
@@ -2182,7 +2181,7 @@ impl ScratchDir {
 
 /// A managed worktree kept reserved from the idle check through its removal.
 struct Removal {
-    path: String,
+    checkout: git::UnboundCheckout,
     _reservation: Reservation,
 }
 

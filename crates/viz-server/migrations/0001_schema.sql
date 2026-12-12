@@ -960,18 +960,19 @@ CREATE INDEX delegated_runs_child ON delegated_runs(child, seq);
 CREATE INDEX delegated_runs_parent ON delegated_runs(parent, seq);
 
 
--- A launch has no thread row until its checkout is ready.
-CREATE TABLE placements (
+-- A managed checkout no thread binds: one a launch is placing, or one a
+-- deleted thread left. Startup removes each; binding its path drops the row.
+CREATE TABLE unbound_checkouts (
     thread BLOB PRIMARY KEY CHECK (length(thread) = 16),
     source TEXT NOT NULL,
     path TEXT NOT NULL UNIQUE,
     branch TEXT NOT NULL
 ) STRICT;
 
-CREATE TRIGGER placement_bound AFTER INSERT ON threads BEGIN
-    DELETE FROM placements WHERE path = NEW.worktree;
+CREATE TRIGGER checkout_bound AFTER INSERT ON threads BEGIN
+    DELETE FROM unbound_checkouts WHERE path = NEW.worktree;
 END;
 
-CREATE TRIGGER placement_rebound AFTER UPDATE OF worktree ON threads BEGIN
-    DELETE FROM placements WHERE path = NEW.worktree;
+CREATE TRIGGER checkout_rebound AFTER UPDATE OF worktree ON threads BEGIN
+    DELETE FROM unbound_checkouts WHERE path = NEW.worktree;
 END;
