@@ -411,3 +411,84 @@ async fn a_bot_types_in_the_dm_it_is_answering() {
         answer.text
     );
 }
+
+/// Stopping a bot's home ends each direct message's work where it came
+/// from: the DM whose turn was running and the DM still queued each get
+/// one notice that it stopped, and nothing else.
+#[tokio::test]
+async fn stopping_a_bots_home_tells_each_waiting_dm_once() {
+    let (sim, mut opened, _keeper, home) = connected().await;
+    let mut discord = opened.recv().await.expect("a connection");
+    discord.send(Event::Connected);
+    discord.message("1", "hello");
+    discord
+        .next_send()
+        .await
+        .sent
+        .send(Ok(MessageId::new("900".to_owned())))
+        .expect("sent");
+
+    let release = sim.dir.path().join("release");
+    discord.message("2", &format!("hold {}", release.display()));
+    assert_eq!(discord.next_typing().await.as_str(), "dm");
+    discord.message("3", "queued behind");
+    tokio::time::timeout(RUN_TIMEOUT, async {
+        loop {
+            let queued = sim
+                .ws
+                .db
+                .read(async |db| {
+                    Ok(sqlx::query_scalar!(
+                        "SELECT count(*) FROM discord_destinations WHERE message = '3'"
+                    )
+                    .fetch_one(&mut *db)
+                    .await?)
+                })
+                .await
+                .expect("read destinations");
+            if queued > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the third message queued a run");
+    sim.ws
+        .stop(viz_protocol::StopThread {
+            thread: home,
+            scope: viz_protocol::StopScope::All,
+        })
+        .await
+        .expect("stop the home");
+    fs::write(&release, "").expect("release the turn");
+
+    let mut notices = Vec::new();
+    for answered in ["901", "902"] {
+        let notice = discord.next_send().await;
+        notices.push(notice.text.clone());
+        notice
+            .sent
+            .send(Ok(MessageId::new(answered.to_owned())))
+            .expect("sent");
+    }
+    assert_eq!(notices, ["(Stopped before answering.)"; 2]);
+    sim.settle(home).await;
+    let answered = sim
+        .ws
+        .db
+        .read(async |db| {
+            Ok(
+                sqlx::query_scalar!("SELECT answers FROM discord_outbox ORDER BY answers, part")
+                    .fetch_all(&mut *db)
+                    .await?,
+            )
+        })
+        .await
+        .expect("read the outbox");
+    assert_eq!(
+        answered,
+        ["1", "2", "3"],
+        "a DM was told twice, or not at all"
+    );
+}

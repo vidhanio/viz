@@ -1086,10 +1086,15 @@ async fn settle(
     .execute(&mut *db)
     .await?;
     requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
-    if ended == RunStatus::Completed
-        && let Some(answer) = answer
-    {
-        outbox::queue_answer(db, run, &answer).await?;
+    let answer = match ended {
+        RunStatus::Completed => answer.as_deref().map(outbox::Answer::Final),
+        RunStatus::Cancelled => Some(outbox::Answer::Stopped),
+        RunStatus::Failed => Some(outbox::Answer::Failed),
+        // Recovery continues it, or gives up on it.
+        RunStatus::Queued | RunStatus::Running | RunStatus::Interrupted => None,
+    };
+    if let Some(answer) = answer {
+        outbox::queue_answer(db, run, answer).await?;
     }
     threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
 }
@@ -1202,6 +1207,7 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
                 "Stopped resuming after 3 interruptions without progress. Send a message to continue.".into(),
             );
             settle_simple(db, thread, run, settlement, false).await?;
+            outbox::queue_answer(db, run, outbox::Answer::GaveUp).await?;
             continue;
         }
         settle_simple(db, thread, run, settlement, false).await?;
@@ -1301,6 +1307,18 @@ async fn cancel_queued(
     for row in pending {
         let run = RunId::from_stored(&row.id)?;
         returned.push(prompts::run_prompt(db, run, row.prompt_text).await?);
+    }
+    // Work from elsewhere ends where it came from.
+    let answering = sqlx::query_scalar!(
+        "SELECT r.id FROM runs r JOIN discord_destinations d ON d.run = r.id
+         WHERE r.thread = ?1 AND r.status = 'queued' AND (?2 IS NULL OR r.id = ?2)",
+        thread_key,
+        run_key,
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for run in answering {
+        outbox::queue_answer(db, RunId::from_stored(&run)?, outbox::Answer::Stopped).await?;
     }
     sqlx::query!(
         "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'

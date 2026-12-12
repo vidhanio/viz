@@ -27,14 +27,42 @@ const NONCE_WINDOW: SignedDuration = SignedDuration::from_mins(2);
 /// How long a part whose send went unanswered waits to be sent again.
 const RETRY: Duration = Duration::from_secs(10);
 
-/// Queues `answer`, a run's final answer, for the received message `run`
-/// answers, if it answers one. A message answered before keeps its first
-/// answer.
+/// How a run answering a received message ended, as the message's DM is
+/// told.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::workspace) enum Answer<'a> {
+    /// Its final answer; an empty one sends nothing.
+    Final(&'a str),
+    /// The owner stopped it, queued or running.
+    Stopped,
+    /// It failed.
+    Failed,
+    /// Recovery stopped resuming it after repeated interruptions.
+    GaveUp,
+}
+
+impl<'a> Answer<'a> {
+    /// What the DM is sent.
+    const fn text(self) -> &'a str {
+        match self {
+            Self::Final(text) => text,
+            Self::Stopped => "(Stopped before answering.)",
+            Self::Failed => "(Something went wrong before I could answer; see viz.)",
+            Self::GaveUp => {
+                "(I was interrupted repeatedly without making progress, so I stopped; see viz.)"
+            }
+        }
+    }
+}
+
+/// Queues `answer` for the received message `run` answers, if it answers
+/// one. A message answered before keeps its first answer.
 pub(in crate::workspace) async fn queue_answer(
     db: &mut SqliteConnection,
     run: RunId,
-    answer: &str,
+    answer: Answer<'_>,
 ) -> Result<(), Error> {
+    let answer = answer.text();
     let run_key = run.stored();
     let destination = sqlx::query!(
         "SELECT d.bot, d.message, m.channel FROM discord_destinations d
