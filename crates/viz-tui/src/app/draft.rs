@@ -54,6 +54,14 @@ pub fn flush_draft(app: &mut App) {
     }
 }
 
+impl DraftState {
+    pub fn awaiting_save(&self) -> bool {
+        self.sync
+            .open_id()
+            .is_some_and(|id| self.sync.local_draft(id).is_some())
+    }
+}
+
 pub fn draft_write(app: &mut App) -> Option<DraftWrite> {
     app.draft.due = None;
     if is_slash_command(app) {

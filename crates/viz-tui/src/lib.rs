@@ -232,8 +232,7 @@ impl Session<'_> {
             .unwrap_or_else(Instant::now);
         loop {
             if self.app.quit == app::Quit::Quit {
-                self.save_draft_before_quit().await;
-                return Ok(());
+                return self.save_draft_before_quit().await;
             }
             if dirty && drawn.elapsed() >= FRAME {
                 self.draw()?;
@@ -336,21 +335,26 @@ impl Session<'_> {
         }
     }
 
-    async fn save_draft_before_quit(&mut self) {
-        let Some(live) = self.app.live() else {
-            return;
-        };
+    async fn save_draft_before_quit(&mut self) -> Result<(), TuiError> {
         let Some(write) = app::draft::draft_write(self.app) else {
-            return;
-        };
-        let discarding = write.draft.is_none();
-        let save = viz_client::draft::write_draft(&live.client, write, &self.app.attachments);
-        if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), save).await {
-            if discarding {
-                tracing::warn!(%error, "couldn't discard the draft before quitting");
-            } else {
-                tracing::warn!(%error, "couldn't save the draft before quitting");
+            if self.app.draft.awaiting_save() {
+                return Err(TuiError::Fatal("Draft save still unconfirmed".into()));
             }
+            return Ok(());
+        };
+        let failed = |reason: &str| TuiError::Fatal(format!("Draft change not saved: {reason}"));
+        let live = self.app.live().ok_or_else(|| failed("offline"))?;
+        let save = viz_client::draft::write_draft(&live.client, write, &self.app.attachments);
+        let reply = tokio::time::timeout(Duration::from_secs(2), save)
+            .await
+            .map_err(|error| failed(&error.to_string()))?
+            .map_err(|error| failed(&viz_client::report(&error)))?;
+        match reply.written {
+            viz_client::protocol::DraftWritten::Conflict { .. } => {
+                Err(failed("draft changed elsewhere"))
+            }
+            viz_client::protocol::DraftWritten::Saved { .. }
+            | viz_client::protocol::DraftWritten::Deleted => Ok(()),
         }
     }
 

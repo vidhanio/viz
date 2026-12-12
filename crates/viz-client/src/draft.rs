@@ -796,7 +796,7 @@ impl DraftSync {
     }
 
     /// Records that the server rejected the write `ticket`. Returns whether
-    /// it was the latest write, the one worth reporting.
+    /// it blocked the draft, including edits queued behind this write.
     pub fn failed(&mut self, id: DraftId, ticket: Ticket) -> bool {
         let Some(pending) = self.writes.get_mut(&id) else {
             return false;
@@ -806,7 +806,7 @@ impl DraftSync {
                 pending.state = WriteState::Failed;
                 // A staged blob may have been collected since; upload again.
                 self.staged.clear();
-                pending.ticket == ticket
+                true
             }
             WriteState::Sending { .. } | WriteState::Failed | WriteState::Reconciling => false,
         }
@@ -1124,6 +1124,31 @@ mod tests {
             Some(DraftAction::Write(_))
         ));
     }
+    #[test]
+    fn rejected_save_reports_queued_edits_and_retries_on_edit() -> Result<(), &'static str> {
+        let thread = ThreadId::from_u128(1);
+        let id = DraftId::for_thread(thread);
+        let target = DraftTarget::Thread { thread };
+        let mut sync = DraftSync::default();
+        sync.open(id, &WorkspaceReplica::default(), &Prompt::default());
+        let Some(DraftAction::Write(first)) = sync.save(&Prompt::new("a"), target.clone(), 0)
+        else {
+            return Err("missing initial save");
+        };
+        assert_eq!(sync.save(&Prompt::new("ab"), target.clone(), 1), None);
+        assert!(sync.failed(id, first.ticket));
+        assert!(sync.rejected(id));
+        let edited = Prompt::new("abc");
+        let Some(DraftAction::Write(retry)) = sync.save(&edited, target, 2) else {
+            return Err("missing retry");
+        };
+        assert_eq!(retry.draft.map(|draft| draft.prompt), Some(edited.clone()));
+        assert!(!sync.failed(id, first.ticket));
+        assert_eq!(sync.saved(id, retry.ticket, saved(1), &edited), None);
+        assert_eq!(sync.local_draft(id), None);
+        Ok(())
+    }
+
     /// Writes of one draft go one at a time, each replacing the revision the
     /// last one committed, and the newest text is the last one sent.
     #[test]
