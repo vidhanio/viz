@@ -34,6 +34,7 @@ viz-protocol.workspace = true
 viz-rpc.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]

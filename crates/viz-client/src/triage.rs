@@ -3,6 +3,8 @@ use std::cmp::Reverse;
 
 use viz_protocol::{Standing, ThreadId, ThreadStatus, ThreadSummary};
 
+use crate::workspace::WorkspaceReplica;
+
 /// The part of the thread list a thread belongs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Shelf {
@@ -71,5 +73,218 @@ impl ThreadTriage for ThreadSummary {
             Reverse(time),
             Reverse(self.id),
         )
+    }
+}
+
+/// Which threads a project filter keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProjectFilter {
+    /// Threads from every project, and projectless threads.
+    #[default]
+    All,
+    /// Only threads in this project path.
+    Project(String),
+    /// Only projectless threads. A thread whose project is no longer
+    /// registered counts as projectless.
+    NoProject,
+}
+
+impl ProjectFilter {
+    /// Whether a thread in `project` passes this filter in `workspace`.
+    #[must_use]
+    pub fn accepts(&self, project: Option<&str>, workspace: &WorkspaceReplica) -> bool {
+        let registered = project.filter(|path| workspace.project(path).is_some());
+        match self {
+            Self::All => true,
+            Self::Project(path) => registered == Some(path.as_str()),
+            Self::NoProject => registered.is_none(),
+        }
+    }
+}
+
+/// A tab of the resume list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeView {
+    /// Unarchived threads in the project the client started in.
+    Project,
+    /// Threads working or still open.
+    Active,
+    /// Settled threads.
+    Done,
+    Archived,
+}
+
+/// Which threads a list shows, and in what order.
+///
+/// Either way a child stands under its parent when the parent is in the same
+/// list, and on its own otherwise, so no thread drops out of a list its shelf
+/// belongs in.
+#[derive(Debug, Clone, Copy)]
+pub enum ThreadQuery<'a> {
+    /// The triage shelves, unarchived and in triage order. The `open` thread
+    /// always stands on its own.
+    Triage {
+        filter: &'a ProjectFilter,
+        open: Option<ThreadId>,
+    },
+    /// One resume tab: threads in the project `here` first, then projects by
+    /// their latest thread, each newest first.
+    Resume {
+        view: ResumeView,
+        here: Option<&'a str>,
+    },
+}
+
+impl ThreadQuery<'_> {
+    pub(crate) fn accepts(self, thread: &ThreadSummary, workspace: &WorkspaceReplica) -> bool {
+        let project = thread.project.as_deref();
+        let place = thread.shelf();
+        match self {
+            Self::Triage { filter, .. } => {
+                place != Shelf::Archived && filter.accepts(project, workspace)
+            }
+            Self::Resume { view, here } => match view {
+                ResumeView::Project => {
+                    place != Shelf::Archived && here.is_some() && project == here
+                }
+                ResumeView::Active => matches!(place, Shelf::Working | Shelf::Active),
+                ResumeView::Done => place == Shelf::Settled,
+                ResumeView::Archived => place == Shelf::Archived,
+            },
+        }
+    }
+
+    pub(crate) fn stands_alone(self, thread: &ThreadSummary) -> bool {
+        matches!(self, Self::Triage { open: Some(open), .. } if open == thread.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use viz_protocol::{Lifecycle, Project, ProjectId, WorkspaceSnapshot};
+
+    use super::*;
+
+    /// One generated thread: its parent among the threads before it, and its
+    /// project, archive and settled state.
+    type Shape = (Option<prop::sample::Index>, u8, bool, bool);
+
+    fn id(index: usize) -> ThreadId {
+        ThreadId::from_u128(u128::try_from(index).unwrap_or(u128::MAX) + 1)
+    }
+
+    fn workspace(shapes: &[Shape]) -> WorkspaceReplica {
+        let projects = [None, Some("/a"), Some("/gone")];
+        let threads = shapes
+            .iter()
+            .enumerate()
+            .map(
+                |(index, (parent, project, archived, settled))| ThreadSummary {
+                    id: id(index),
+                    title: format!("t{index}"),
+                    harness: "h".into(),
+                    harness_name: "H".into(),
+                    model: None,
+                    thinking: None,
+                    project: projects[usize::from(*project) % projects.len()].map(str::to_owned),
+                    worktree: None,
+                    parent: parent
+                        .filter(|_| index > 0)
+                        .map(|parent| id(parent.index(index))),
+                    parent_environment: None,
+                    status: ThreadStatus::Idle,
+                    awaiting_question: false,
+                    waiting_on: 0,
+                    lifecycle: Lifecycle {
+                        standing: if *settled {
+                            Standing::Settled { at: 1 }
+                        } else {
+                            Standing::Open
+                        },
+                        archived: *archived,
+                        unread: false,
+                    },
+                    last_input_at: None,
+                    updated_at: i64::try_from(index).unwrap_or(i64::MAX),
+                },
+            )
+            .collect();
+        WorkspaceReplica::from_snapshot(
+            1,
+            WorkspaceSnapshot {
+                draft_summaries: Vec::new(),
+                projects: vec![Project {
+                    id: ProjectId::new(),
+                    name: "a".into(),
+                    path: "/a".into(),
+                    head: viz_protocol::CheckoutHead::Directory,
+                }],
+                threads,
+                delegated: Vec::new(),
+            },
+        )
+    }
+
+    /// A thread is reachable in a list when it is listed or nested under a
+    /// listed thread.
+    fn reachable(
+        workspace: &WorkspaceReplica,
+        listed: &[&ThreadSummary],
+        thread: &ThreadSummary,
+    ) -> bool {
+        let mut current = Some(thread);
+        while let Some(thread) = current {
+            if listed.iter().any(|listed| listed.id == thread.id) {
+                return true;
+            }
+            current = workspace.nesting_parent(thread, None);
+        }
+        false
+    }
+
+    proptest! {
+        /// Every thread a list's policy accepts is listed or reachable under a
+        /// listed parent, every resume tab lists each thread at most once, and
+        /// a thread sits in exactly one of Active, Done and Archived.
+        #[test]
+        fn no_thread_drops_out_of_its_list(
+            shapes in prop::collection::vec(
+                (prop::option::of(any::<prop::sample::Index>()), any::<u8>(), any::<bool>(), any::<bool>()),
+                0..12,
+            ),
+            filter in prop_oneof![
+                Just(ProjectFilter::All),
+                Just(ProjectFilter::NoProject),
+                Just(ProjectFilter::Project("/a".into())),
+            ],
+        ) {
+            let workspace = workspace(&shapes);
+            let triage = ThreadQuery::Triage { filter: &filter, open: None };
+            let queries = [
+                triage,
+                ThreadQuery::Resume { view: ResumeView::Project, here: Some("/a") },
+                ThreadQuery::Resume { view: ResumeView::Active, here: Some("/a") },
+                ThreadQuery::Resume { view: ResumeView::Done, here: None },
+                ThreadQuery::Resume { view: ResumeView::Archived, here: None },
+            ];
+            for query in queries {
+                let listed = workspace.list_threads(None, query);
+                let mut ids: Vec<_> = listed.iter().map(|thread| thread.id).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                prop_assert_eq!(ids.len(), listed.len(), "a thread listed twice");
+                for thread in workspace.threads().filter(|thread| query.accepts(thread, &workspace)) {
+                    prop_assert!(reachable(&workspace, &listed, thread), "{} dropped out of {:?}", thread.title, query);
+                }
+            }
+            for thread in workspace.threads() {
+                let tabs = [ResumeView::Active, ResumeView::Done, ResumeView::Archived]
+                    .into_iter()
+                    .filter(|view| ThreadQuery::Resume { view: *view, here: None }.accepts(thread, &workspace))
+                    .count();
+                prop_assert_eq!(tabs, 1);
+            }
+        }
     }
 }

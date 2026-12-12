@@ -6973,6 +6973,7 @@ dependencies = [
  "mime_guess",
  "nucleo-matcher",
  "postcard",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",

@@ -1,14 +1,11 @@
 //! Pure unified triage shelf derivation, project filter option listing, and
 //! thread-switch positioning.
 
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-};
+use std::{cmp::Reverse, collections::HashMap};
 
 use viz_client::{
-    protocol::{DraftId, Project, ThreadId, ThreadSummary, WorktreeTarget},
-    triage::{Shelf, ThreadTriage as _},
+    protocol::{DraftId, Project, ThreadId, WorktreeTarget},
+    triage::{Shelf, ThreadQuery, ThreadTriage as _},
 };
 
 use super::{
@@ -97,54 +94,25 @@ impl SidebarOutline {
     /// quick-jump, and triage follow the order the user sees.
     #[must_use]
     pub fn with_draft(model: &Model, text: &str) -> Self {
-        let cache = &model.cache;
-        let known_projects: HashSet<_> = cache
-            .projects()
-            .map(|project| project.path.as_str())
-            .collect();
         let filter = &model.sidebar.project_filter;
         let open = model.selection.selected();
-
-        let mut working: Vec<&ThreadSummary> = Vec::new();
-        let mut active: Vec<&ThreadSummary> = Vec::new();
-        let mut settled: Vec<&ThreadSummary> = Vec::new();
-
-        let environment = model.connection.environment.as_deref();
-        for thread in cache.threads() {
-            // A nested child shows under its parent, unless it is open or the
-            // filter hides the parent.
-            if open != Some(thread.id)
-                && cache
-                    .workspace
-                    .nesting_parent(thread, environment)
-                    .is_some_and(|parent| {
-                        filter.accepts(parent.project.as_deref(), &known_projects)
-                    })
-            {
-                continue;
-            }
-            if !filter.accepts(thread.project.as_deref(), &known_projects) {
-                continue;
-            }
+        let mut outline = Self {
+            open,
+            drafts: derive_drafts(model, text, filter),
+            ..Self::default()
+        };
+        for thread in model.cache.workspace.list_threads(
+            model.connection.environment.as_deref(),
+            ThreadQuery::Triage { filter, open },
+        ) {
             match thread.shelf() {
                 Shelf::Archived => {}
-                Shelf::Working => working.push(thread),
-                Shelf::Active => active.push(thread),
-                Shelf::Settled => settled.push(thread),
+                Shelf::Working => outline.working.push(thread.id),
+                Shelf::Active => outline.active.push(thread.id),
+                Shelf::Settled => outline.settled.push(thread.id),
             }
         }
-
-        working.sort_by_key(|thread| thread.triage_order());
-        active.sort_by_key(|thread| thread.triage_order());
-        settled.sort_by_key(|thread| thread.triage_order());
-
-        Self {
-            open,
-            drafts: derive_drafts(model, text, filter, &known_projects),
-            working: working.into_iter().map(|thread| thread.id).collect(),
-            active: active.into_iter().map(|thread| thread.id).collect(),
-            settled: settled.into_iter().map(|thread| thread.id).collect(),
-        }
+        outline
     }
 
     /// Threads in display order: Working, Active, then Settled.
@@ -192,12 +160,7 @@ impl SidebarOutline {
     }
 }
 
-fn derive_drafts(
-    model: &Model,
-    text: &str,
-    filter: &ProjectFilter,
-    known_projects: &HashSet<&str>,
-) -> Vec<DraftPreview> {
+fn derive_drafts(model: &Model, text: &str, filter: &ProjectFilter) -> Vec<DraftPreview> {
     let open = model
         .selection
         .new_thread()
@@ -214,7 +177,9 @@ fn derive_drafts(
     let mut drafts: Vec<_> = open
         .into_iter()
         .chain(waiting)
-        .filter(|(thread, ..)| filter.accepts(thread.launch.project.as_deref(), known_projects))
+        .filter(|(thread, ..)| {
+            filter.accepts(thread.launch.project.as_deref(), &model.cache.workspace)
+        })
         .map(|(thread, text, attachments, open)| {
             draft_preview(model, thread, text, attachments, open)
         })
@@ -283,11 +248,6 @@ fn draft_preview(
 #[must_use]
 pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
     let cache = &model.cache;
-    let known: HashSet<_> = cache
-        .projects()
-        .map(|project| project.path.as_str())
-        .collect();
-
     let mut total = 0usize;
     let mut no_project = 0usize;
     let mut by_project: HashMap<&str, usize> = HashMap::new();
@@ -303,7 +263,7 @@ pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
         match thread
             .project
             .as_deref()
-            .filter(|project| known.contains(project))
+            .filter(|project| cache.workspace.project(project).is_some())
         {
             Some(path) => *by_project.entry(path).or_default() += 1,
             None => no_project += 1,

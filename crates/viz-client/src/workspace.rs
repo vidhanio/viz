@@ -5,13 +5,19 @@
 //! summaries carry optimistic overrides: an edit stays visible until both its
 //! own acknowledgment and the workspace revision that includes it arrive.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use viz_protocol::{
     ChildThread, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
 };
 
-use crate::Ticket;
+use crate::{
+    Ticket,
+    triage::{ThreadQuery, ThreadTriage as _},
+};
 
 /// Indexed client replica of one environment's `workspace.watch` state.
 ///
@@ -380,6 +386,48 @@ impl WorkspaceReplica {
             })
             .and_then(|parent| self.summary(parent))
             .filter(|parent| !parent.lifecycle.archived)
+    }
+
+    /// The threads `query` lists, in its order. `environment` is the one this
+    /// replica serves, which decides whether a parent is nested under.
+    #[must_use]
+    pub fn list_threads(
+        &self,
+        environment: Option<&str>,
+        query: ThreadQuery<'_>,
+    ) -> Vec<&ThreadSummary> {
+        let mut threads: Vec<&ThreadSummary> = self
+            .threads()
+            .filter(|thread| {
+                query.accepts(thread, self)
+                    && (query.stands_alone(thread)
+                        || !self
+                            .nesting_parent(thread, environment)
+                            .is_some_and(|parent| query.accepts(parent, self)))
+            })
+            .collect();
+        match query {
+            ThreadQuery::Triage { .. } => threads.sort_by_key(|thread| thread.triage_order()),
+            ThreadQuery::Resume { here, .. } => {
+                let mut latest: HashMap<Option<&str>, i64> = HashMap::new();
+                for thread in &threads {
+                    let time = latest
+                        .entry(thread.project.as_deref())
+                        .or_insert(thread.updated_at);
+                    *time = (*time).max(thread.updated_at);
+                }
+                threads.sort_by_key(|thread| {
+                    let project = thread.project.as_deref();
+                    (
+                        Reverse(here.is_some() && project == here),
+                        Reverse(latest.get(&project).copied().unwrap_or_default()),
+                        project,
+                        Reverse(thread.updated_at),
+                    )
+                });
+            }
+        }
+        threads
     }
 
     /// Whether `thread` stands on its own in lists; see

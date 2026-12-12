@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
     options::{ModelLevels, OptionRole, model_name, select_option},
@@ -8,7 +6,7 @@ use viz_client::{
         MoveThread, OptionChange, OptionChoice, OptionControl, OptionValue, RemoveWorktree,
         SearchHit, ThreadDeleted, ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
     },
-    triage::{Attention, Shelf, ThreadTriage as _},
+    triage::{Attention, Shelf, ThreadQuery, ThreadTriage as _},
 };
 use viz_transcript::present;
 
@@ -17,22 +15,14 @@ use crate::picker::{Item, Picker, TabMode, truncate};
 
 pub const HARNESS_MODELS: &str = "Harness & Model";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResumeView {
-    Project,
-    Active,
-    Done,
-    Archived,
-}
+pub use viz_client::triage::ResumeView;
 
-impl ResumeView {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Project => "This project",
-            Self::Active => "Active",
-            Self::Done => "Done",
-            Self::Archived => "Archived",
-        }
+const fn resume_label(view: ResumeView) -> &'static str {
+    match view {
+        ResumeView::Project => "This project",
+        ResumeView::Active => "Active",
+        ResumeView::Done => "Done",
+        ResumeView::Archived => "Archived",
     }
 }
 
@@ -786,7 +776,10 @@ pub fn open_threads(app: &mut App) {
         .position(|&view| view == app.resume_view)
         .unwrap_or(0);
     app.resume_view = views[active_tab];
-    let tabs: Vec<String> = views.iter().map(|view| view.label().to_owned()).collect();
+    let tabs: Vec<String> = views
+        .iter()
+        .map(|view| resume_label(*view).to_owned())
+        .collect();
     let items = resume_items(app, app.resume_view);
     app.pick = Some(Picker::new(THREADS, items).with_tabs(TabMode::Threads, tabs, active_tab));
 }
@@ -795,54 +788,13 @@ pub(super) fn resume_items(app: &App, view: ResumeView) -> Vec<Item<Choice>> {
     let Some(workspace) = &app.workspace else {
         return Vec::new();
     };
-    let here_project = app.settings.project.as_deref();
-    let mut threads: Vec<&ThreadSummary> = workspace
-        .threads()
-        .filter(|thread| {
-            if !workspace.is_top_level(thread, Some(&app.ctx.environment)) {
-                return false;
-            }
-            match view {
-                ResumeView::Project => {
-                    !thread.lifecycle.archived
-                        && here_project.is_some()
-                        && thread.project.as_deref() == here_project
-                }
-                ResumeView::Active => {
-                    !thread.lifecycle.archived && thread.shelf() != Shelf::Settled
-                }
-                ResumeView::Done => !thread.lifecycle.archived && thread.shelf() == Shelf::Settled,
-                ResumeView::Archived => thread.lifecycle.archived,
-            }
-        })
-        .collect();
-
-    let mut project_latest: HashMap<Option<&str>, i64> = HashMap::new();
-    for thread in &threads {
-        let key = thread.project.as_deref();
-        project_latest
-            .entry(key)
-            .and_modify(|latest| *latest = (*latest).max(thread.updated_at))
-            .or_insert(thread.updated_at);
-    }
-    threads.sort_by(|left, right| {
-        let left_here = here_project.is_some() && left.project.as_deref() == here_project;
-        let right_here = here_project.is_some() && right.project.as_deref() == here_project;
-        let left_ts = project_latest
-            .get(&left.project.as_deref())
-            .copied()
-            .unwrap_or(0);
-        let right_ts = project_latest
-            .get(&right.project.as_deref())
-            .copied()
-            .unwrap_or(0);
-        right_here
-            .cmp(&left_here)
-            .then(right_ts.cmp(&left_ts))
-            .then(left.project.cmp(&right.project))
-            .then(right.updated_at.cmp(&left.updated_at))
-    });
-
+    let threads = workspace.list_threads(
+        Some(&app.ctx.environment),
+        ThreadQuery::Resume {
+            view,
+            here: app.settings.project.as_deref(),
+        },
+    );
     let now = viz_client::time::now_ms();
     threads
         .into_iter()

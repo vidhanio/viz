@@ -332,17 +332,11 @@ impl Desktop {
             return;
         }
         self.widgets.sidebar_pane.set_open(true);
-        let known: std::collections::HashSet<&str> = self
-            .model
-            .cache
-            .projects()
-            .map(|project| project.path.as_str())
-            .collect();
         if !self
             .model
             .sidebar
             .project_filter
-            .accepts(summary.project.as_deref(), &known)
+            .accepts(summary.project.as_deref(), &self.model.cache.workspace)
         {
             self.model.sidebar.project_filter = ProjectFilter::All;
         }
