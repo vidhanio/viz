@@ -253,15 +253,31 @@ impl Opened {
                 )
             }
         };
-        let mut opened = Self {
+        Self {
             frames: Frames::new(io),
             ssh,
-        };
-        let result = timeout(HELLO_TIMEOUT, opened.exchange_hello(request)).await;
+        }
+        .handshake(request)
+        .await
+    }
+
+    /// Completes the handshake over `io`, a stream already open, such as a
+    /// session on a peer link.
+    async fn over(io: Box<dyn Io>, request: &HelloRequest) -> Result<(Self, Hello)> {
+        Self {
+            frames: Frames::new(io),
+            ssh: None,
+        }
+        .handshake(request)
+        .await
+    }
+
+    async fn handshake(mut self, request: &HelloRequest) -> Result<(Self, Hello)> {
+        let result = timeout(HELLO_TIMEOUT, self.exchange_hello(request)).await;
         match result {
-            Ok(Ok(hello)) => Ok((opened, hello)),
-            Ok(Err(failed)) => Err(opened.failure(failed).await),
-            Err(_) => Err(opened.failure(Failed::Timeout).await),
+            Ok(Ok(hello)) => Ok((self, hello)),
+            Ok(Err(failed)) => Err(self.failure(failed).await),
+            Err(_) => Err(self.failure(Failed::Timeout).await),
         }
     }
 
@@ -396,6 +412,20 @@ pub async fn dial(
     Ok((opened.frames.into_inner(), hello))
 }
 
+/// As [`dial`], over `io`, a stream already open, such as a session on a
+/// peer link.
+///
+/// # Errors
+///
+/// Returns a typed protocol, environment or I/O error.
+pub async fn handshake(
+    io: Box<dyn Io>,
+    hello: &HelloRequest,
+) -> Result<(BufReader<Box<dyn Io>>, Hello)> {
+    let (opened, hello) = Opened::over(io, hello).await?;
+    Ok((opened.frames.into_inner(), hello))
+}
+
 impl Client {
     /// Connects and reports the serving environment.
     ///
@@ -444,6 +474,23 @@ impl Client {
             .map(|connection| connection.client)
     }
 
+    /// Opens the peer scope over `io`, a session on the link to
+    /// `destination`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`].
+    pub async fn connect_peer_over(
+        io: Box<dyn Io>,
+        destination: &str,
+        peer: PeerIdentity<'_>,
+    ) -> Result<Self> {
+        let (opened, hello) = Opened::over(io, &peer.hello(Some(destination))).await?;
+        Self::start(opened, hello, false)
+            .await
+            .map(|connection| connection.client)
+    }
+
     /// Opens one connection and starts its reader and writer tasks.
     ///
     /// `deliver` is false for peer and catalog connections, which must not
@@ -454,6 +501,12 @@ impl Client {
         deliver: bool,
     ) -> Result<Connection> {
         let (opened, hello) = Opened::connect(endpoint, hello).await?;
+        tracing::debug!(%endpoint, environment = %hello.environment, "connected to viz server");
+        Self::start(opened, hello, deliver).await
+    }
+
+    /// Starts a handshaken connection's reader and writer tasks.
+    async fn start(opened: Opened, hello: Hello, deliver: bool) -> Result<Connection> {
         // The first lookup reads the machine id; later calls use the cache.
         let local = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
             .await
@@ -500,7 +553,6 @@ impl Client {
             pending: HashMap::new(),
         };
         tokio::spawn(actor.run(writer));
-        tracing::debug!(%endpoint, environment = %hello.environment, "connected to viz server");
         Ok(Connection {
             client: Self {
                 transport,

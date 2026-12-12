@@ -1,8 +1,11 @@
 //! Owning authenticated control and links between environments.
 //!
 //! Each configured remote peer is owned by a single [`PeerLink`] background
-//! actor tied to server shutdown. Callers observe its [`LinkState`] over a
-//! `watch` channel and reuse the live connection. Failed dials
+//! actor tied to server shutdown. It keeps one SSH connection to the peer,
+//! carrying a [`viz_rpc::Link`]: delegation calls share one session on it,
+//! and each operator client proxied to the peer gets a session of its own.
+//! Callers observe its [`LinkState`] over a `watch` channel and reuse the
+//! live link. Failed dials
 //! back off exponentially with jitter (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`)
 //! and transition to a terminal [`LinkState::Stalled`] state after sustained
 //! failures or immediately on permanent SSH/auth/protocol/environment errors so
@@ -11,12 +14,13 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use tokio::{
+    io::DuplexStream,
     sync::{Notify, Semaphore, watch},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::Method;
-use viz_rpc::{Client, Endpoint, PeerIdentity};
+use viz_protocol::{Caller, HelloRequest, Method, PROTOCOL_VERSION};
+use viz_rpc::{Client, Endpoint, Link, PeerIdentity};
 
 use crate::{
     config::Config,
@@ -43,19 +47,50 @@ const STALLED_PROBE_COOLDOWN: Duration = Duration::from_secs(60);
 pub(crate) enum LinkState {
     Disconnected,
     Connecting,
-    Connected(Client),
+    Connected(Linked),
     Reconnecting,
-    Stalled { error: String, since: Instant },
+    Stalled { stall: Stall, since: Instant },
+}
+
+/// Why a peer's link stopped retrying.
+#[derive(Debug, Clone)]
+pub(crate) enum Stall {
+    /// The peer refused the link for good, as typed by the transport.
+    Refused(Arc<viz_rpc::Error>),
+    /// The link kept failing.
+    Failing(String),
+}
+
+impl std::fmt::Display for Stall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(error) => f.write_str(&viz_rpc::report(error.as_ref())),
+            Self::Failing(error) => f.write_str(error),
+        }
+    }
+}
+
+/// A live link to a peer and the delegation session on it.
+#[derive(Debug, Clone)]
+pub(crate) struct Linked {
+    link: Link,
+    client: Client,
+}
+
+impl Linked {
+    fn is_live(&self) -> bool {
+        self.link.ended().is_none() && !self.client.is_closed()
+    }
 }
 
 impl LinkState {
     pub(crate) fn is_connected(&self) -> bool {
-        matches!(self, Self::Connected(client) if !client.is_closed())
+        matches!(self, Self::Connected(linked) if linked.is_live())
     }
 
-    pub(crate) fn client(&self) -> Option<Client> {
+    fn linked(&self) -> Option<Linked> {
         match self {
-            Self::Connected(client) if !client.is_closed() => Some(client.clone()),
+            Self::Connected(linked) if linked.is_live() => Some(linked.clone()),
             Self::Connected(_)
             | Self::Disconnected
             | Self::Connecting
@@ -145,14 +180,6 @@ impl Peers {
                 .is_some_and(|peer| peer.state.borrow().is_connected())
     }
 
-    /// Explicitly wakes a remote peer link (e.g. for a new delegation or
-    /// successful proxy connect), bypassing backoff and stall cooldowns.
-    pub(crate) fn wake(&self, id: &str) {
-        if let Some(peer) = self.get(id) {
-            peer.wake.notify_one();
-        }
-    }
-
     /// Returns the local environment and every configured peer's current link
     /// status immediately without blocking on dead peers. Probes disconnected
     /// or cooldown-elapsed stalled peers with a single non-duplicating wake.
@@ -221,7 +248,7 @@ impl Peers {
             .acquire()
             .await
             .map_err(|error| Self::finish_error(id, error.into()))?;
-        let client = Self::finish(id, peer.connect(true).await)?;
+        let client = Self::finish(id, peer.connect(true).await)?.client;
         if !prepare.await? {
             return Ok(None);
         }
@@ -282,24 +309,33 @@ pub(crate) enum PeerRpcError {
     #[error("peer request timed out")]
     Timeout(#[from] tokio::time::error::Elapsed),
     #[error("peer link is stalled: {0}")]
-    Stalled(String),
+    Stalled(Stall),
     #[error("peer link is unavailable")]
     Unavailable,
+    #[error(transparent)]
+    Session(#[from] viz_rpc::OpenError),
     #[error(transparent)]
     Client(#[from] viz_rpc::Error),
 }
 
 impl Peer {
-    async fn connect(&self, wake_if_needed: bool) -> Result<Client, PeerRpcError> {
+    /// Opens a session to the peer on its link, connecting the link if it
+    /// is down.
+    pub(crate) async fn open_session(&self) -> Result<DuplexStream, PeerRpcError> {
+        let linked = self.connect(true).await?;
+        Ok(linked.link.open().await?)
+    }
+
+    async fn connect(&self, wake_if_needed: bool) -> Result<Linked, PeerRpcError> {
         let mut rx = self.state.subscribe();
         let mut connecting = {
             let current = rx.borrow_and_update().clone();
-            if let Some(client) = current.client() {
-                return Ok(client);
+            if let Some(linked) = current.linked() {
+                return Ok(linked);
             }
             if !wake_if_needed {
                 return match current {
-                    LinkState::Stalled { error, .. } => Err(PeerRpcError::Stalled(error)),
+                    LinkState::Stalled { stall, .. } => Err(PeerRpcError::Stalled(stall)),
                     LinkState::Connected(_)
                     | LinkState::Disconnected
                     | LinkState::Connecting
@@ -319,8 +355,8 @@ impl Peer {
                 }
                 let state = rx.borrow_and_update().clone();
                 match state {
-                    LinkState::Connected(client) if !client.is_closed() => return Ok(client),
-                    LinkState::Stalled { error, .. } => return Err(PeerRpcError::Stalled(error)),
+                    LinkState::Connected(linked) if linked.is_live() => return Ok(linked),
+                    LinkState::Stalled { stall, .. } => return Err(PeerRpcError::Stalled(stall)),
                     LinkState::Reconnecting if connecting => {
                         return Err(PeerRpcError::Unavailable);
                     }
@@ -365,32 +401,26 @@ impl PeerLink {
             }
             immediate = false;
             self.state.send_replace(LinkState::Connecting);
-            let identity = PeerIdentity {
-                source: &self.local,
-                delegation: true,
-            };
-            let dial = timeout(
-                CONNECT_TIMEOUT,
-                Client::connect_peer(&self.endpoint, &self.id, identity),
-            );
+            let dial = timeout(CONNECT_TIMEOUT, self.dial());
             let connected = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
                 result = dial => result,
             };
             match connected {
-                Ok(Ok(client)) => {
+                Ok(Ok(linked)) => {
                     attempts = 0;
                     tracing::info!(peer = %self.id, "peer link connected");
                     self.state
-                        .send_replace(LinkState::Connected(client.clone()));
+                        .send_replace(LinkState::Connected(linked.clone()));
                     tokio::select! {
                         biased;
                         () = stop.cancelled() => {
-                            client.close();
+                            linked.client.close();
                             break;
                         }
-                        () = client.closed() => {}
+                        () = linked.client.closed() => {}
+                        _ = linked.link.closed() => {}
                     }
                     tracing::warn!(peer = %self.id, "peer link closed");
                     immediate = self
@@ -405,7 +435,7 @@ impl PeerLink {
                         "peer link stalled on permanent error"
                     );
                     self.state.send_replace(LinkState::Stalled {
-                        error: message,
+                        stall: Stall::Refused(Arc::new(error)),
                         since: Instant::now(),
                     });
                 }
@@ -422,6 +452,30 @@ impl PeerLink {
             }
         }
         self.state.send_replace(LinkState::Disconnected);
+    }
+
+    /// Dials the peer once, starts the link over that connection, and opens
+    /// the delegation session on it.
+    async fn dial(&self) -> Result<Linked, viz_rpc::Error> {
+        let hello = HelloRequest {
+            protocol: PROTOCOL_VERSION,
+            environment: Some(self.id.clone()),
+            caller: Caller::Link {
+                source: self.local.clone(),
+            },
+        };
+        let (stream, _hello) = viz_rpc::dial(&self.endpoint, &hello).await?;
+        let (link, _incoming) = Link::start(stream);
+        let session = link
+            .open()
+            .await
+            .map_err(|error| viz_rpc::Error::Closed(error.to_string().into()))?;
+        let identity = PeerIdentity {
+            source: &self.local,
+            delegation: true,
+        };
+        let client = Client::connect_peer_over(Box::new(session), &self.id, identity).await?;
+        Ok(Linked { link, client })
     }
 
     async fn wait_wake(&self, stop: &CancellationToken, attempts: &mut u32) -> bool {
@@ -467,7 +521,7 @@ impl PeerLink {
                 "peer link stalled after sustained failures"
             );
             self.state.send_replace(LinkState::Stalled {
-                error: error.to_owned(),
+                stall: Stall::Failing(error.to_owned()),
                 since: Instant::now(),
             });
             return false;

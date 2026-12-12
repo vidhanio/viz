@@ -2699,54 +2699,48 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
     result.context("gateway catalog test timed out")?
 }
 
-/// Closing a proxied client reaches the peer as EOF through SSH, rather than
-/// leaving the transport input owned and the remote session alive.
+/// Proxied clients share their peer's one link, each on a session of its
+/// own that ends when the client closes: more clients than a link holds
+/// sessions, one after another, all connect and are answered, over one SSH
+/// connection.
 #[tokio::test]
-async fn ssh_proxy_propagates_client_eof_to_the_peer() -> Result<()> {
+async fn proxied_clients_share_one_link_and_free_their_sessions() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    // Forward the handshake and traffic through a pipeline whose left side
-    // records EOF. If shutdown leaves the SSH input owned, the marker never
-    // appears even though the proxied client has closed.
+    let dials = origin.root.path().join("ssh-dials");
     let path = origin.fake_ssh(&format!(
-        "#!/bin/sh\n\
-         {{ cat; : > \"$VIZ_TEST_EOF_MARKER\"; }} | \
-         exec {}\n",
+        "#!/bin/sh
+echo dial >> \"$VIZ_TEST_DIALS\"
+exec {}\n",
         ssh_forward()
     ))?;
     origin.link_peer("peer", peer.socket.as_path())?;
-    let marker = origin.root.path().join("ssh-eof");
     let mut owner = peer.spawn()?;
     let mut server = origin
         .command()?
         .env("PATH", path)
-        .env("VIZ_TEST_EOF_MARKER", &marker)
+        .env("VIZ_TEST_DIALS", &dials)
         .spawn()?;
-    let result = time::timeout(Duration::from_secs(30), async {
+    let result = time::timeout(Duration::from_secs(60), async {
         drop(connect(&mut owner, &peer.endpoint()).await?);
         let gateway = connect(&mut server, &origin.endpoint()).await?;
-        let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
-        ensure!(
-            remote.hello.environment == "peer",
-            "proxy reached the wrong server"
-        );
-        remote.client.request(&ListThreads::default()).await?;
-        drop(remote);
-        let deadline = time::Instant::now() + Duration::from_secs(10);
-        while !marker.exists() {
+        for _ in 0..=viz_client::MAX_SESSIONS {
+            let remote = Client::connect(&origin.endpoint(), Some("peer")).await?;
             ensure!(
-                time::Instant::now() < deadline,
-                "the peer transport never saw EOF after the proxied client closed"
+                remote.hello.environment == "peer",
+                "proxy reached the wrong server"
             );
-            time::sleep(Duration::from_millis(25)).await;
+            remote.client.request(&ListThreads::default()).await?;
         }
+        let dialed = fs::read_to_string(&dials)?.lines().count();
+        ensure!(dialed == 1, "the peer was dialed {dialed} times, not once");
         drop(gateway);
         Ok::<_, anyhow::Error>(())
     })
     .await;
     stop(&mut server).await?;
     stop(&mut owner).await?;
-    result.context("SSH proxy EOF test timed out")?
+    result.context("shared link test timed out")?
 }
 
 /// The child ID returned while the peer host is unreachable is the ID the

@@ -24,6 +24,7 @@ viz-config.workspace = true
 viz-protocol.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "test-util"] }
 

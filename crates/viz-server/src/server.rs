@@ -2,13 +2,13 @@
 
 pub(crate) mod socket;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use serde::Serialize;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::UnixStream,
+    io::{AsyncRead, AsyncWrite, BufReader},
     sync::mpsc,
+    task::JoinSet,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use viz_protocol::{
@@ -21,7 +21,7 @@ use crate::{
     config::{self, Config},
     daemon::BoundListener,
     delegations::Delegations,
-    environments::Peers,
+    environments::{Peer, PeerRpcError, Peers, Stall},
     error::Error,
     rpc::{self, CallCtx, Principal},
     wire::{encode_value_reply, rpc_error},
@@ -29,6 +29,10 @@ use crate::{
 };
 
 type Result<T, E = SessionError> = std::result::Result<T, E>;
+
+/// A connection's byte stream: a Unix socket client, or a session on a
+/// peer's link.
+pub(crate) type Stream = Box<dyn viz_rpc::Io>;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +58,17 @@ impl<T> From<mpsc::error::SendError<T>> for SessionError {
     fn from(_: mpsc::error::SendError<T>) -> Self {
         Self::Closed
     }
+}
+
+/// A connection being served.
+type Serving = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// Where a connection arrived from.
+enum Arrival {
+    /// This server's Unix socket.
+    Socket,
+    /// A session on peer `source`'s link, which may only speak as that peer.
+    Link(Arc<str>),
 }
 
 pub(crate) struct Server {
@@ -115,7 +130,7 @@ impl Server {
             };
             let server = Arc::clone(self);
             connections.spawn(async move {
-                if let Err(error) = server.connection(stream).await {
+                if let Err(error) = server.connection(Box::new(stream), Arrival::Socket).await {
                     tracing::debug!(
                         error = &error as &dyn std::error::Error,
                         "client disconnected"
@@ -144,13 +159,34 @@ impl Server {
         }
     }
 
-    /// Reads one hello frame, answers it, and hands the connection to either a
-    /// local session or a peer proxy.
-    async fn connection(self: &Arc<Self>, stream: UnixStream) -> Result<()> {
+    /// Serves one connection. Boxed, because a connection may carry a link
+    /// whose sessions are connections themselves.
+    fn connection(self: Arc<Self>, stream: Stream, arrival: Arrival) -> Serving {
+        Box::pin(async move { self.answer(stream, arrival).await })
+    }
+
+    /// Reads one hello frame, answers it, and hands the connection to a
+    /// local session, a peer's link, or a peer proxy.
+    async fn answer(self: &Arc<Self>, stream: Stream, arrival: Arrival) -> Result<()> {
         let mut frames = viz_rpc::Frames::new(stream);
         let Some((id, hello)) = read_hello(&mut frames, &self.stop).await? else {
             return Ok(());
         };
+        if let Arrival::Link(source) = &arrival {
+            let here = hello
+                .environment
+                .as_deref()
+                .is_none_or(|environment| environment == self.environment);
+            let as_its_peer =
+                matches!(&hello.caller, Caller::Peer(peer) if *peer.source == **source);
+            if !(here && as_its_peer) {
+                let error = Error::invalid(format!(
+                    "a session on {source}'s link speaks as {source}, here"
+                ));
+                reply::<Hello, _>(&mut frames, id, Err(error)).await?;
+                return Ok(());
+            }
+        }
         match hello
             .environment
             .as_deref()
@@ -179,7 +215,7 @@ impl Server {
 
     async fn local(
         self: &Arc<Self>,
-        mut frames: viz_rpc::Frames<UnixStream>,
+        mut frames: viz_rpc::Frames<Stream>,
         caller: Caller,
         id: u64,
     ) -> Result<()> {
@@ -211,7 +247,14 @@ impl Server {
                     CallCtx::operator(principal)
                 }
             }
-            Caller::Peer(_) => {
+            Caller::Link { source }
+                if config::valid_name(&source) && source != self.environment =>
+            {
+                reply::<Hello, _>(&mut frames, id, Ok(self.hello())).await?;
+                self.serve_link(frames.into_inner(), source.into()).await;
+                return Ok(());
+            }
+            Caller::Peer(_) | Caller::Link { .. } => {
                 let error = Error::invalid("invalid peer identity");
                 reply::<Hello, _>(&mut frames, id, Err(error)).await?;
                 return Ok(());
@@ -222,9 +265,37 @@ impl Server {
         socket::local_session(stream, Arc::clone(self), ctx).await
     }
 
+    /// Serves the sessions peer `source` opens on its link until the link
+    /// or the server stops. Each is a connection of its own.
+    async fn serve_link(self: &Arc<Self>, stream: BufReader<Stream>, source: Arc<str>) {
+        tracing::info!(peer = %source, "peer link accepted");
+        let (_link, mut incoming) = viz_rpc::Link::start(stream);
+        let mut sessions = JoinSet::new();
+        loop {
+            tokio::select! {
+                () = self.stop.cancelled() => break,
+                session = incoming.next() => {
+                    let Some(session) = session else { break };
+                    let connection = Arc::clone(self)
+                        .connection(Box::new(session), Arrival::Link(Arc::clone(&source)));
+                    sessions.spawn(async move {
+                        if let Err(error) = connection.await {
+                            tracing::debug!(
+                                error = &error as &dyn std::error::Error,
+                                "peer session ended"
+                            );
+                        }
+                    });
+                }
+                Some(_) = sessions.join_next() => {}
+            }
+        }
+        tracing::info!(peer = %source, "peer link ended");
+    }
+
     async fn proxy(
         self: &Arc<Self>,
-        mut frames: viz_rpc::Frames<UnixStream>,
+        mut frames: viz_rpc::Frames<Stream>,
         target: String,
         id: u64,
     ) -> Result<()> {
@@ -242,23 +313,17 @@ impl Server {
             .await?;
             return Ok(());
         };
-        let endpoint = peer.endpoint.clone();
-        let hello = PeerIdentity {
-            source: &self.environment,
-            delegation: false,
-        }
-        .hello(None);
-        let (peer, hello) = match tokio::select! {
+        let reached = tokio::select! {
             () = self.stop.cancelled() => {
                 let error = Error::unavailable("the server is stopping");
                 reply::<Hello, _>(&mut frames, id, Err(error)).await?;
                 return Ok(());
             }
-            result = viz_rpc::dial(&endpoint, &hello) => result,
-        } {
-            Ok(connected) => connected,
-            Err(error) => {
-                let failure = DialFailure::from_error(&error, &target);
+            reached = self.reach(peer, &target) => reached,
+        };
+        let (peer, hello) = match reached {
+            Ok(reached) => reached,
+            Err(failure) => {
                 refuse(&mut frames, id, failure.code, failure.message, failure.data).await?;
                 return Ok(());
             }
@@ -270,9 +335,6 @@ impl Server {
             return Ok(());
         }
         reply::<Hello, _>(&mut frames, id, Ok(hello)).await?;
-        if !self.peers.reachable(&target) {
-            self.peers.wake(&target);
-        }
         let mut client = frames.into_inner();
         let mut peer = peer;
         tokio::select! {
@@ -282,10 +344,43 @@ impl Server {
         Ok(())
     }
 
+    /// Opens a session on `peer`'s link for a proxied client, and shakes
+    /// hands over it as this server proxying its user.
+    async fn reach(
+        &self,
+        peer: &Peer,
+        target: &str,
+    ) -> std::result::Result<(BufReader<Stream>, Hello), DialFailure> {
+        let session = match peer.open_session().await {
+            Ok(session) => session,
+            Err(PeerRpcError::Stalled(Stall::Refused(error))) => {
+                return Err(DialFailure::from_error(&error, target));
+            }
+            Err(error) => {
+                return Err(DialFailure {
+                    code: ErrorCode::UNAVAILABLE,
+                    message: format!(
+                        "environment {target} is unreachable: {}",
+                        viz_rpc::report(&error)
+                    ),
+                    data: None,
+                });
+            }
+        };
+        let hello = PeerIdentity {
+            source: &self.environment,
+            delegation: false,
+        }
+        .hello(None);
+        viz_rpc::handshake(Box::new(session), &hello)
+            .await
+            .map_err(|error| DialFailure::from_error(&error, target))
+    }
+
     /// Refuses a peer that answers for another environment.
     async fn check_proxy_target(
         &self,
-        frames: &mut viz_rpc::Frames<UnixStream>,
+        frames: &mut viz_rpc::Frames<Stream>,
         id: u64,
         target: &str,
         hello: &Hello,
@@ -373,7 +468,7 @@ impl DialFailure {
 /// A closed stream or a client that missed the hello deadline is not waiting
 /// for a reply, so both return `None` without writing.
 async fn read_hello(
-    frames: &mut viz_rpc::Frames<UnixStream>,
+    frames: &mut viz_rpc::Frames<Stream>,
     stop: &CancellationToken,
 ) -> Result<Option<(u64, HelloRequest)>> {
     let frame = tokio::select! {

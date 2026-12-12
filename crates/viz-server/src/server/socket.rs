@@ -9,7 +9,6 @@ use std::{
 
 use tokio::{
     io::{BufReader, ReadHalf, WriteHalf},
-    net::UnixStream,
     sync::{broadcast, mpsc},
     task::{AbortHandle, JoinSet},
 };
@@ -21,7 +20,7 @@ use viz_protocol::{
     rpc::{RequestFrame, ServerFrame},
 };
 
-use super::{Server, SessionError};
+use super::{Server, SessionError, Stream};
 use crate::{
     error::Error,
     rpc::{CallCtx, HandleOnConnection, Route, route, unknown},
@@ -145,7 +144,7 @@ impl DirectoryPages {
 /// Serves one local client until it disconnects, writes fail, or the server
 /// stops.
 pub(super) async fn local_session(
-    stream: BufReader<UnixStream>,
+    stream: BufReader<Stream>,
     server: Arc<Server>,
     ctx: CallCtx,
 ) -> Result<()> {
@@ -162,7 +161,7 @@ pub(super) async fn local_session(
 /// One FIFO preserves the order of baseline replies and subsequent
 /// notifications.
 async fn write_frames(
-    mut write: WriteHalf<BufReader<UnixStream>>,
+    mut write: WriteHalf<BufReader<Stream>>,
     mut outgoing: mpsc::Receiver<Vec<u8>>,
 ) -> std::io::Result<()> {
     while let Some(frame) = outgoing.recv().await {
@@ -250,7 +249,7 @@ impl SessionState {
 }
 
 async fn session(
-    read: ReadHalf<BufReader<UnixStream>>,
+    read: ReadHalf<BufReader<Stream>>,
     server: &Arc<Server>,
     ctx: &CallCtx,
     wire: Wire,

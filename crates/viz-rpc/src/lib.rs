@@ -7,6 +7,7 @@
 mod client;
 mod error;
 mod frame;
+mod mux;
 mod ssh;
 
 pub use viz_config::{Endpoint, ResolveEndpointError};
@@ -14,7 +15,8 @@ pub use viz_protocol as protocol;
 pub use viz_protocol::Notification;
 
 pub use crate::{
-    client::{Client, Connection, Io, Notifications, PeerIdentity, dial},
+    client::{Client, Connection, Io, Notifications, PeerIdentity, dial, handshake},
     error::{Error, Report, Result, report},
     frame::{Frames, write_frame},
+    mux::{Incoming, Link, MAX_SESSIONS, OpenError, SESSION_QUEUE},
 };

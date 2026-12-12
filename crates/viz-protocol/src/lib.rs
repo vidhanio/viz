@@ -113,7 +113,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 51;
+pub const PROTOCOL_VERSION: u32 = 52;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -353,6 +353,13 @@ pub enum Caller {
     /// A thread's agent reaching its tools through `viz mcp`. Once the
     /// handshake succeeds, the connection carries newline-delimited MCP.
     Thread(ThreadBinding),
+    /// Another viz server opening its one link here. Once the handshake
+    /// succeeds, the connection carries the link's sessions, each opened by
+    /// that server and starting with a handshake of its own.
+    Link {
+        /// The calling environment.
+        source: String,
+    },
 }
 
 /// A peer's identity on [`HelloRequest`].

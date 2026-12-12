@@ -11,7 +11,7 @@ This file is the single architectural source of truth (no separate `docs/` direc
 | `viz-protocol` | Shared wire types, IDs, RPC contracts, and the `operations!` registry that server dispatch, CLI commands, and `viz schema` are generated from | Any other `viz-*` crate |
 | `viz-transcript` | Transcript fold + canonical presentation copy (`present`) | Anything beyond `viz-protocol` |
 | `viz-config` | Configuration parsing, endpoint resolution, and shared base16 schemes and color roles | Client/server/UI crates |
-| `viz-rpc` | Local Unix socket + SSH transport and JSON-RPC framing | `viz-client`, `viz-server`, UI |
+| `viz-rpc` | Local Unix socket + SSH transport, JSON-RPC framing, and the peer link that multiplexes sessions over one SSH connection | `viz-client`, `viz-server`, UI |
 | `viz-git` | Git checkout, diff, branch, worktree, and watch operations via `git` CLI | Client/server/UI |
 | `viz-platform` | Chat platform adapters (Discord via serenity): a bot owner's direct messages in | Client/server/UI |
 | `viz-acp` | ACP harness subprocess supervision, protocol sessions, failure classification | Client/server/UI |

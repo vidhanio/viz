@@ -32,8 +32,8 @@ pub mod workspace;
 
 pub use viz_protocol as protocol;
 pub use viz_rpc::{
-    Client, Connection, Endpoint, Error, Notification, PeerIdentity, Report, ResolveEndpointError,
-    Result, dial, report,
+    Client, Connection, Endpoint, Error, MAX_SESSIONS, Notification, PeerIdentity, Report,
+    ResolveEndpointError, Result, dial, report,
 };
 
 pub use crate::{

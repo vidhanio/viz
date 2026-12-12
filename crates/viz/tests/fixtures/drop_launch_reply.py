@@ -1,5 +1,5 @@
-"""Stands in for `ssh -W <socket>`, dropping one successful launch reply, then
-allowing reconnect."""
+"""Stands in for `ssh -W <socket>` carrying a peer link, dropping the link
+with one successful launch reply, then allowing reconnect."""
 import os
 from pathlib import Path
 import select
@@ -72,34 +72,66 @@ def drain_frames(buf: bytearray) -> list[bytes]:
     return frames
 
 
+class Direction:
+    """One direction of the link: its first frame is the plain handshake,
+    then each frame is `[tag u8][session u32][data]`, where data frames carry
+    a session's own length-prefixed frames, reassembled per session here."""
+
+    DATA = 1
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.handshaken = False
+        self.sessions: dict[int, bytearray] = {}
+
+    def frames(self, chunk: bytes):
+        """Yields each link frame read, raw, with the session frames it
+        completes."""
+        self.buf.extend(chunk)
+        for frame in drain_frames(self.buf):
+            if not self.handshaken:
+                self.handshaken = True
+                yield frame, []
+                continue
+            inner = []
+            if frame and frame[0] == self.DATA:
+                session = struct.unpack(">I", frame[1:5])[0]
+                stream = self.sessions.setdefault(session, bytearray())
+                stream.extend(frame[5:])
+                inner = [(session, message) for message in drain_frames(stream)]
+            yield frame, inner
+
+
 with socket.socket(socket.AF_UNIX) as peer:
     peer.connect(sys.argv[sys.argv.index("-W") + 1])
-    client_buf = bytearray()
-    peer_buf = bytearray()
-    launch_ids: set[int] = set()
+    outgoing = Direction()
+    incoming = Direction()
+    launch_ids: set[tuple[int, int]] = set()
     while True:
         readable, _, _ = select.select([0, peer], [], [])
         if 0 in readable:
             chunk = os.read(0, 65536)
             if not chunk:
                 break
-            client_buf.extend(chunk)
-            for frame in drain_frames(client_buf):
-                req_id = decode_request_id_if_launch(frame)
-                if req_id is not None:
-                    launch_ids.add(req_id)
+            for frame, messages in outgoing.frames(chunk):
+                for session, message in messages:
+                    req_id = decode_request_id_if_launch(message)
+                    if req_id is not None:
+                        launch_ids.add((session, req_id))
                 peer.sendall(struct.pack(">I", len(frame)) + frame)
         if peer not in readable:
             continue
         chunk = peer.recv(65536)
         if not chunk:
             break
-        peer_buf.extend(chunk)
-        for frame in drain_frames(peer_buf):
+        for frame, messages in incoming.frames(chunk):
             if not dropped.exists():
-                for req_id in list(launch_ids):
-                    thread_id = decode_launched_thread(frame, req_id)
-                    if thread_id is not None:
-                        dropped.write_text(thread_id)
-                        raise SystemExit(1)
+                for session, message in messages:
+                    for launched_session, req_id in list(launch_ids):
+                        if session != launched_session:
+                            continue
+                        thread_id = decode_launched_thread(message, req_id)
+                        if thread_id is not None:
+                            dropped.write_text(thread_id)
+                            raise SystemExit(1)
             os.write(1, struct.pack(">I", len(frame)) + frame)
