@@ -120,7 +120,19 @@ impl Sim {
     async fn restart(self) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let Self { dir, config, ws } = self;
         ws.shutdown().await;
+        // The state directory unlocks when the last holder lets go: the old
+        // supervisor or a closing owner may still hold the workspace a
+        // moment after shutdown, where a real restart's process exit would
+        // have released it.
+        let last = Arc::downgrade(&ws);
         drop(ws);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while last.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the workspace outlived its shutdown");
         let (ws, supervisor) = Workspace::open(&config, tokio::sync::mpsc::unbounded_channel().0)
             .await
             .expect("reopen workspace");
