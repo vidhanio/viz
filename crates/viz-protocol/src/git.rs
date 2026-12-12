@@ -96,6 +96,14 @@ pub enum GitDiffLineKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitObservation {
+    Status(GitStatus),
+    Failed(String),
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatus {
     pub checkout: String,
     pub branch: Option<String>,

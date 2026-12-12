@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 use viz_git::{ChangePaths, Repository, WorktreeRemoval};
 use viz_protocol::{
     GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent,
-    GitDiffLineKind, GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitStatus, MoveThread, Moved,
-    ThreadId, Worktree, WorktreeList, WorktreeTarget, limits,
+    GitDiffLineKind, GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitObservation, GitStatus,
+    MoveThread, Moved, ThreadId, Worktree, WorktreeList, WorktreeTarget, limits,
 };
 
 use super::{
@@ -39,22 +39,7 @@ pub(super) struct CheckoutInfo {
     pub(super) head: CheckoutHead,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum CheckoutHead {
-    Pending,
-    Unavailable,
-    Directory,
-    Git { branch: Option<String> },
-}
-
-impl CheckoutInfo {
-    pub(super) fn branch(&self) -> Option<String> {
-        match &self.head {
-            CheckoutHead::Git { branch } => branch.clone(),
-            CheckoutHead::Pending | CheckoutHead::Unavailable | CheckoutHead::Directory => None,
-        }
-    }
-}
+pub(super) use viz_protocol::CheckoutHead;
 
 struct Observation {
     path: PathBuf,
@@ -67,10 +52,7 @@ impl Observation {
         let head = match viz_git::fast_head_branch(path) {
             Ok(Some(branch)) => CheckoutHead::Git { branch },
             Ok(None) => CheckoutHead::Directory,
-            Err(error) => {
-                tracing::debug!(path = %path.display(), %error, "reading checkout HEAD");
-                CheckoutHead::Unavailable
-            }
+            Err(error) => CheckoutHead::Unavailable(error.to_string()),
         };
         (head != info.head).then(|| Self {
             path: path.to_owned(),
@@ -284,6 +266,13 @@ impl Workspace {
             .await?;
         let repo = Repository::discover(Path::new(&cwd), &self.closing).await?;
         Ok((cwd, repo))
+    }
+
+    pub(crate) async fn observe_git(&self, repo: &Repository) -> GitObservation {
+        match self.git_status(repo).await {
+            Ok(status) => GitObservation::Status(status),
+            Err(error) => GitObservation::Failed(viz_rpc::Report(&error).to_string()),
+        }
     }
 
     pub(crate) async fn git_status(&self, repo: &Repository) -> Result<GitStatus, Error> {

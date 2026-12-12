@@ -56,7 +56,7 @@ pub(super) fn selector(
             let shown = (!compact).then_some(name.as_str());
             return branch_pill(&name, shown, PillState::Disabled, false, theme);
         }
-        WorktreeTarget::Local => project.branch.as_deref(),
+        WorktreeTarget::Local => project.head.branch(),
     };
     let label = match (is_new_worktree, current_ref) {
         (true, Some(base)) => format!("From {base}"),
@@ -235,7 +235,7 @@ fn branch_item(
         "worktree"
     } else if branch.remote {
         "remote"
-    } else if project.branch.as_deref() == Some(branch.name.as_str()) {
+    } else if project.head.branch() == Some(branch.name.as_str()) {
         "default"
     } else {
         ""

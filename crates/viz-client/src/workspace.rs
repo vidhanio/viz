@@ -527,8 +527,7 @@ mod tests {
             id: ProjectId::new(),
             path: path.into(),
             name: name.into(),
-            git: true,
-            branch: None,
+            head: viz_protocol::CheckoutHead::Git { branch: None },
         }
     }
 

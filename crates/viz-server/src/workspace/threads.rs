@@ -1020,9 +1020,10 @@ impl SummaryRow {
                 .transpose()?,
             parent_environment: self.parent_environment,
             project: self.project,
-            worktree: self
-                .worktree
-                .map(|path| ThreadWorktree { path, branch: None }),
+            worktree: self.worktree.map(|path| ThreadWorktree {
+                path,
+                head: git::CheckoutHead::Pending,
+            }),
             harness_name: String::new(),
             harness: self.harness,
             status: status(run_activity, self.setup_failed != 0),
@@ -1098,9 +1099,10 @@ impl StoredThread {
     ) -> Option<ThreadWorktree> {
         self.worktree.as_ref().map(|path| ThreadWorktree {
             path: path.clone(),
-            branch: checkouts
+            head: checkouts
                 .get(Path::new(path))
-                .and_then(git::CheckoutInfo::branch),
+                .map(|info| info.head.clone())
+                .unwrap_or_default(),
         })
     }
 

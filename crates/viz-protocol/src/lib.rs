@@ -40,7 +40,8 @@ pub use bots::{
     ScheduleTiming, SetReminder, ShowBot, StartDream, TokenSource, UnsentPart, UnsentState,
 };
 pub use catalog::{
-    AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,
+    AgentInfo, CheckoutHead, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree,
+    WorktreeTarget,
 };
 pub use connections::{
     AnswerChild, CancelChild, CancelDelivery, ChildQuestion, ChildThread, ChildThreads,
@@ -61,8 +62,8 @@ pub use folders::{BrowseFolders, FolderEntries, FolderEntry, FolderIssue};
 pub use form::{FieldKind, FieldOption, FormParseError, QuestionField};
 pub use git::{
     GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitDiffContent,
-    GitDiffLineKind, GitFailure, GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitStatus,
-    ReadGitDiff, ReadGitStatus, UnwatchGit, WatchGit,
+    GitDiffLineKind, GitFailure, GitFileDiff, GitFileKind, GitHunk, GitLineStats, GitObservation,
+    GitStatus, ReadGitDiff, ReadGitStatus, UnwatchGit, WatchGit,
 };
 pub use history::{
     AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, EntryReaction,
@@ -113,7 +114,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 53;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";

@@ -650,7 +650,7 @@ impl Desktop {
             let draft = NewThread::new(project.as_ref());
             self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
         }
-        if let Some(project) = project.filter(|project| project.git) {
+        if let Some(project) = project.filter(|project| project.head.is_git()) {
             self.load_project_checkouts(project.path);
         }
         tx.focus("draft", false);

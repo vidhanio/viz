@@ -540,27 +540,28 @@ fn short_directory(app: &App) -> String {
 
 fn git_branch(app: &App) -> Option<String> {
     let pending = super::app::options::launch_checkout(app).filter(|_| app.state.is_none());
+    let project = app
+        .state
+        .as_ref()
+        .and_then(|state| state.project.as_ref())
+        .or(app.settings.project.as_ref())
+        .and_then(|path| app.workspace.as_ref()?.project(path));
+    let head = app
+        .state
+        .as_ref()
+        .and_then(|state| state.worktree.as_ref())
+        .map(|worktree| &worktree.head)
+        .or_else(|| project.map(|project| &project.head));
+    if let Some(warning) = head.and_then(present::checkout_warning) {
+        return Some(warning.to_owned());
+    }
     app.git
         .as_ref()
         .and_then(|git| git.branch.clone())
-        .or_else(|| {
-            app.state
-                .as_ref()
-                .and_then(|state| state.worktree.as_ref())
-                .and_then(|worktree| worktree.branch.clone())
-        })
         .or_else(|| match &pending {
             Some(WorktreeTarget::New { .. }) => Some("new worktree".to_owned()),
             Some(WorktreeTarget::Existing { path }) => Some(path.clone()),
-            Some(WorktreeTarget::Local) | None => None,
-        })
-        .or_else(|| {
-            let project = app
-                .state
-                .as_ref()
-                .and_then(|state| state.project.clone())
-                .or_else(|| app.settings.project.clone())?;
-            app.workspace.as_ref()?.project(&project)?.branch.clone()
+            Some(WorktreeTarget::Local) | None => head?.branch().map(str::to_owned),
         })
 }
 

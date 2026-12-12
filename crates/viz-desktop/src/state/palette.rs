@@ -113,8 +113,8 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                 let branch = thread
                     .worktree
                     .as_ref()
-                    .and_then(|checkout| checkout.branch.as_deref())
-                    .or_else(|| project.and_then(|project| project.branch.as_deref()))
+                    .and_then(|checkout| checkout.head.branch())
+                    .or_else(|| project.and_then(|project| project.head.branch()))
                     .unwrap_or_default();
                 let context = format!("{title} {name} {branch} {path}");
                 Some((

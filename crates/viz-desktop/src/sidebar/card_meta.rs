@@ -18,8 +18,8 @@ pub(super) fn metadata_row(
     let worktree_branch = thread
         .worktree
         .as_ref()
-        .map(|wt| wt.branch.as_deref().unwrap_or("detached"));
-    let branch = worktree_branch.or_else(|| project.and_then(|project| project.branch.as_deref()));
+        .map(viz_transcript::present::worktree_branch);
+    let branch = worktree_branch.or_else(|| project.and_then(|project| project.head.branch()));
 
     let mut left = row()
         .grow(1.0)

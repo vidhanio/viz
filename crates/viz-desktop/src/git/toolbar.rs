@@ -28,13 +28,20 @@ pub fn thread(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> 
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| model.cache.project(path))
-        .filter(|project| project.git)?;
+        .and_then(|path| model.cache.project(path))?;
+    let head = thread
+        .worktree
+        .as_ref()
+        .map_or(&project.head, |worktree| &worktree.head);
+    if let Some(warning) = viz_transcript::present::checkout_warning(head) {
+        return Some(text(warning).color(theme.danger));
+    }
+    if !project.head.is_git() {
+        return None;
+    }
     let open = model.composer.open_picker == Some(Picker::ThreadCheckout) && model.connected();
     let worktree = thread.worktree.as_ref();
-    let branch = worktree.map_or(project.branch.as_deref(), |worktree| {
-        worktree.branch.as_deref()
-    });
+    let branch = head.branch();
     let current_branch = model
         .git
         .status
@@ -125,7 +132,7 @@ fn move_items(
     menu = menu
         .item(action(
             "Current checkout",
-            project.branch.as_deref(),
+            project.head.branch(),
             &ui::GIT_BRANCH,
             current.is_none(),
             WorktreeTarget::Local,

@@ -2,7 +2,7 @@
 
 use rune::Tx;
 use viz_client::protocol::{
-    GitBranch, GitStatus, ListBranches, ListWorktrees, MoveThread, ThreadId, WorktreeTarget,
+    GitBranch, GitObservation, ListBranches, ListWorktrees, MoveThread, ThreadId, WorktreeTarget,
 };
 
 use crate::{
@@ -27,7 +27,7 @@ impl Desktop {
                 .selected()
                 .filter(|_| model.connected())
                 .and_then(|id| {
-                    let project = model.project().filter(|project| project.git)?;
+                    let project = model.project().filter(|project| project.head.is_git())?;
                     let checkout = model
                         .thread_state()
                         .map(|state| state.cwd.as_str())
@@ -220,7 +220,7 @@ impl Desktop {
         &mut self,
         request: viz_client::WatchId,
         thread: ThreadId,
-        status: Option<GitStatus>,
+        status: GitObservation,
         tx: &mut Tx,
     ) {
         if self
@@ -232,6 +232,19 @@ impl Desktop {
         {
             return;
         }
+        let status = match status {
+            GitObservation::Status(status) => Some(status),
+            GitObservation::Stopped => None,
+            GitObservation::Failed(error) => {
+                self.show_toast(
+                    tx,
+                    "Git status unavailable",
+                    Some(error),
+                    crate::ui::Tone::Warning,
+                );
+                None
+            }
+        };
         let initial = self.model.git.status.is_none() && status.is_some();
         let branch_changed = self
             .model

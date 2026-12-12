@@ -262,7 +262,9 @@ fn draft_preview(
             })
             .and_then(|worktree| worktree.branch.clone())
             .or_else(|| Some("worktree".into())),
-        Some(WorktreeTarget::Local) | None => project.and_then(|project| project.branch.clone()),
+        Some(WorktreeTarget::Local) | None => {
+            project.and_then(|project| project.head.branch().map(str::to_owned))
+        }
     };
     let harness = model.resolve_launch_harness(Some(new_thread));
     DraftPreview {

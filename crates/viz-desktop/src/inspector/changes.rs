@@ -31,7 +31,7 @@ struct TreeFile {
 )]
 pub(super) fn section(desktop: &Desktop, theme: &Theme) -> Option<El> {
     let project = desktop.model.project()?;
-    if !project.git {
+    if !project.head.is_git() {
         return None;
     }
 

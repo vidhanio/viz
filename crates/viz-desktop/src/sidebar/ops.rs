@@ -59,8 +59,8 @@ impl Desktop {
             .cloned();
         let mut draft = NewThread::new(resolved.as_ref());
         if let (Some(project), Some(branch)) = (&resolved, branch)
-            && project.git
-            && project.branch.as_deref() != Some(branch.as_str())
+            && project.head.is_git()
+            && project.head.branch() != Some(branch.as_str())
         {
             draft.launch.worktree = Some(WorktreeTarget::New {
                 base: Some(branch),

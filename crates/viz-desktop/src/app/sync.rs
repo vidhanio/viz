@@ -984,8 +984,7 @@ mod tests {
             id: ProjectId::new(),
             name: "registered".into(),
             path: registered.display().to_string(),
-            git: false,
-            branch: None,
+            head: viz_client::protocol::CheckoutHead::Directory,
         };
         let started_in = |dir: std::path::PathBuf| {
             let mut event = connected(1, None);

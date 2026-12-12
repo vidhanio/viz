@@ -29,7 +29,12 @@ pub fn home_strip(desktop: &Desktop, compact_width: f32, theme: &Theme, layer: &
         left = left.child(env_selector(desktop, compact, theme, layer));
     }
 
-    if let Some(project) = model.project().filter(|project| project.git) {
+    if let Some(warning) = model
+        .project()
+        .and_then(|project| viz_transcript::present::checkout_warning(&project.head))
+    {
+        left = left.child(text(warning).color(theme.danger));
+    } else if let Some(project) = model.project().filter(|project| project.head.is_git()) {
         let draft = model.selection.new_thread();
         left = left
             .child(worktree_mode_selector(

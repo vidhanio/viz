@@ -471,7 +471,14 @@ impl App {
                 thread,
                 status,
             } if Some(request) == self.git_watch && Some(thread) == self.thread => {
-                self.git = status;
+                self.git = match status {
+                    viz_client::protocol::GitObservation::Status(status) => Some(status),
+                    viz_client::protocol::GitObservation::Stopped => None,
+                    viz_client::protocol::GitObservation::Failed(error) => {
+                        self.on_failed("read Git status", &error);
+                        None
+                    }
+                };
             }
             Change::Harnesses => self.reload_harnesses(),
             Change::ThreadSnapshot { .. } | Change::Thread { .. } | Change::Git { .. } => {}
@@ -531,14 +538,7 @@ impl App {
                 thread,
                 error,
             } if self.session == Some(session) => {
-                tracing::debug!(
-                    error = &error as &dyn std::error::Error,
-                    "couldn't watch the checkout"
-                );
-                if self.git_watch == Some(request) && self.thread == Some(thread) {
-                    self.git_watch = None;
-                    self.git = None;
-                }
+                self.git_watch_failed(request, thread, &error);
             }
             SessionEvent::Disconnected { error, .. } => {
                 self.offline = Some(viz_client::report(&error));
@@ -549,6 +549,22 @@ impl App {
             | SessionEvent::Change { .. }
             | SessionEvent::WatchThreadFailed { .. }
             | SessionEvent::WatchGitFailed { .. } => {}
+        }
+    }
+
+    fn git_watch_failed(&mut self, request: WatchId, thread: ThreadId, error: &Error) {
+        if self.git_watch == Some(request) && self.thread == Some(thread) {
+            if !matches!(
+                error,
+                Error::Rpc {
+                    git_failure: Some(viz_client::protocol::GitFailure::NotRepository),
+                    ..
+                }
+            ) {
+                self.on_failed("watch the checkout", &viz_client::report(error));
+            }
+            self.git_watch = None;
+            self.git = None;
         }
     }
 

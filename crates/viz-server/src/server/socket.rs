@@ -15,8 +15,9 @@ use tokio::{
 use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use viz_protocol::{
-    Delta, DirectoryPage, Empty, Encoded, Notification, Snapshot, ThreadChange, ThreadSnapshot,
-    Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange, limits,
+    Delta, DirectoryPage, Empty, Encoded, GitObservation, Notification, Snapshot, ThreadChange,
+    ThreadSnapshot, Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace,
+    WorkspaceChange, limits,
     rpc::{RequestFrame, ServerFrame},
 };
 
@@ -646,11 +647,10 @@ impl HandleOnConnection<WatchGit> for CheckoutWatches {
         }
         let changes = self.server.workspace.subscribe();
         let (cwd, repo) = self.server.workspace.git_binding(thread).await?;
-        let status = self.server.workspace.git_status(&repo).await?;
         let snapshot = Snapshot {
             stream,
             seq: 0,
-            state: Some(status),
+            state: self.server.workspace.observe_git(&repo).await,
         };
         if let Some(previous) = self.watches.remove(&thread) {
             previous.abort();
@@ -679,9 +679,13 @@ impl HandleOnConnection<UnwatchGit> for CheckoutWatches {
     }
 }
 
-/// Sends the empty snapshot that ends a removed checkout watch.
-fn send_checkout_stopped(wire: &Wire, snapshot: &mut viz_protocol::GitSnapshot) {
-    if let Err(error) = wire.send_note(&git_delta(snapshot, None)) {
+/// Sends the final delta when the checkout is removed or cannot be reopened.
+fn end_checkout_watch(
+    wire: &Wire,
+    snapshot: &mut viz_protocol::GitSnapshot,
+    outcome: GitObservation,
+) {
+    if let Err(error) = wire.send_note(&git_delta(snapshot, outcome)) {
         tracing::debug!(
             error = &error as &dyn std::error::Error,
             "checkout watcher could not send a Git delta"
@@ -730,7 +734,7 @@ async fn watch_checkout(
                         match &record.binding {
                             BindingChange::Directory(path) if path != &cwd => {}
                             BindingChange::Removed => {
-                                send_checkout_stopped(&wire, &mut previous);
+                                end_checkout_watch(&wire, &mut previous, GitObservation::Stopped);
                                 break;
                             }
                             BindingChange::Unchanged | BindingChange::Directory(_) => continue,
@@ -740,15 +744,19 @@ async fn watch_checkout(
                     Err(broadcast::error::RecvError::Closed) => break,
                     _ => continue,
                 }
-                if let Ok((path, next)) = server.workspace.git_binding(thread).await {
-                    cwd = path;
-                    if next.identity() != repo.identity() {
-                        repo = next;
-                        watch = open_checkout_watch(&repo, thread, &cancel).await;
+                match server.workspace.git_binding(thread).await {
+                    Ok((path, next)) => {
+                        cwd = path;
+                        if next.identity() != repo.identity() {
+                            repo = next;
+                            watch = open_checkout_watch(&repo, thread, &cancel).await;
+                        }
                     }
-                } else {
-                    send_checkout_stopped(&wire, &mut previous);
-                    break;
+                    Err(error) => {
+                        let failure = GitObservation::Failed(viz_rpc::Report(&error).to_string());
+                        end_checkout_watch(&wire, &mut previous, failure);
+                        break;
+                    }
                 }
             }
         }
@@ -804,17 +812,14 @@ async fn push_git_status(
     repo: &viz_git::Repository,
     previous: &mut viz_protocol::GitSnapshot,
 ) -> bool {
-    let status = server.workspace.git_status(repo).await.ok();
+    let status = server.workspace.observe_git(repo).await;
     if status == previous.state {
         return true;
     }
     wire.send_note(&git_delta(previous, status)).is_ok()
 }
 
-fn git_delta(
-    previous: &mut viz_protocol::GitSnapshot,
-    status: Option<viz_protocol::GitStatus>,
-) -> Notification {
+fn git_delta(previous: &mut viz_protocol::GitSnapshot, status: GitObservation) -> Notification {
     let base = previous.seq;
     previous.seq += 1;
     previous.state.clone_from(&status);

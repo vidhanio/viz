@@ -189,9 +189,10 @@ impl Publication {
         checkouts: &super::git::Checkouts,
     ) -> ThreadSummary {
         if let Some(worktree) = &mut record.worktree {
-            worktree.branch = checkouts
+            worktree.head = checkouts
                 .get(std::path::Path::new(&worktree.path))
-                .and_then(super::git::CheckoutInfo::branch);
+                .map(|info| info.head.clone())
+                .unwrap_or_default();
         }
         if let Some(name) = self.names.get(&record.harness) {
             record.harness_name.clone_from(name);

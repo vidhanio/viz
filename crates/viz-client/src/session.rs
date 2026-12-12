@@ -26,9 +26,9 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use viz_protocol::{
-    Delta, Environment, GitStatus, Harness, Hello, ListEnvironments, ListHarnesses, ListRequests,
-    Notification, Snapshot, ThreadChange, ThreadId, ThreadSnapshot, ThreadState, Unwatch,
-    UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange,
+    Delta, Environment, GitObservation, Harness, Hello, ListEnvironments, ListHarnesses,
+    ListRequests, Notification, Snapshot, ThreadChange, ThreadId, ThreadSnapshot, ThreadState,
+    Unwatch, UnwatchGit, Watch, WatchGeneration, WatchGit, WatchWorkspace, WorkspaceChange,
     WorkspaceSnapshot, limits, rpc::ErrorCode,
 };
 
@@ -189,8 +189,8 @@ pub enum Change {
         request: WatchId,
         /// The watched thread.
         thread: ThreadId,
-        /// The checkout status, or `None` when it could not be read.
-        status: Option<GitStatus>,
+        /// The latest observation, including failures and watch termination.
+        status: GitObservation,
     },
     /// The server's harness list changed.
     Harnesses,
@@ -1009,7 +1009,7 @@ impl Session {
     fn git_delta(
         &self,
         state: &mut LiveState,
-        delta: Delta<Option<GitStatus>>,
+        delta: Delta<GitObservation>,
     ) -> std::result::Result<(), Ended> {
         let Some(mut watched) = state.git else {
             return Ok(());

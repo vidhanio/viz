@@ -123,14 +123,14 @@ impl SubagentRow<'_> {
             child
                 .worktree
                 .as_ref()
-                .and_then(|worktree| worktree.branch.as_deref())
+                .and_then(|worktree| worktree.head.branch())
                 .or_else(|| {
                     desktop
                         .model
                         .cache
                         .project(child.project.as_deref()?)?
-                        .branch
-                        .as_deref()
+                        .head
+                        .branch()
                 })
         });
         match (remote_env, branch.or(self.subtitle)) {

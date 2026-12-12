@@ -315,10 +315,7 @@ fn describe_state(app: &App) -> Vec<(&'static str, String)> {
         if let Some(worktree) = &state.worktree {
             rows.push((
                 "worktree",
-                worktree
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| worktree.path.clone()),
+                worktree.head.branch().unwrap_or(&worktree.path).to_owned(),
             ));
         }
         if let Some(usage) = state.usage {

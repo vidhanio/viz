@@ -1028,7 +1028,7 @@ fn resume_item(
     let branch = thread
         .worktree
         .as_ref()
-        .and_then(|wt| wt.branch.as_deref())
+        .and_then(|wt| wt.head.branch())
         .map(|branch| format!("⎇ {branch}"));
     let detail = [
         (view != ResumeView::Project)

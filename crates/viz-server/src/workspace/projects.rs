@@ -145,8 +145,7 @@ impl StoredProject {
             id: self.id,
             path: self.path,
             name: self.name,
-            git: info.is_some_and(|info| matches!(info.head, super::git::CheckoutHead::Git { .. })),
-            branch: info.and_then(super::git::CheckoutInfo::branch),
+            head: info.map(|info| info.head.clone()).unwrap_or_default(),
         }
     }
 }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChildThread, Entry, EntryPage, GitStatus, LiveDelta, Project, ThreadState, ThreadSummary,
+    ChildThread, Entry, EntryPage, GitObservation, LiveDelta, Project, ThreadState, ThreadSummary,
 };
 
 /// Client-assigned subscription identity, unique within a connection.
@@ -90,4 +90,4 @@ pub struct WorkspaceSnapshot {
     pub delegated: Vec<ChildThread>,
 }
 
-pub type GitSnapshot = Snapshot<Option<GitStatus>>;
+pub type GitSnapshot = Snapshot<GitObservation>;

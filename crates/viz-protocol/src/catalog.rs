@@ -22,12 +22,35 @@ pub struct Project {
     pub name: String,
     /// Absolute directory path.
     pub path: String,
-    /// Whether the directory is inside a Git checkout, so its threads can
-    /// run in worktrees.
-    pub git: bool,
-    /// The checkout's current branch; `None` outside Git or on a detached
-    /// HEAD.
-    pub branch: Option<String>,
+    pub head: CheckoutHead,
+}
+
+/// Last HEAD observation for a project or linked worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutHead {
+    #[default]
+    Pending,
+    Unavailable(String),
+    Directory,
+    Git {
+        branch: Option<String>,
+    },
+}
+
+impl CheckoutHead {
+    #[must_use]
+    pub const fn is_git(&self) -> bool {
+        matches!(self, Self::Git { .. })
+    }
+
+    #[must_use]
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            Self::Git { branch } => branch.as_deref(),
+            Self::Pending | Self::Directory | Self::Unavailable(_) => None,
+        }
+    }
 }
 
 /// A linked Git worktree a thread runs in.
@@ -35,8 +58,7 @@ pub struct Project {
 pub struct ThreadWorktree {
     /// Absolute path of the worktree root.
     pub path: String,
-    /// Its current branch; `None` on a detached HEAD or once removed.
-    pub branch: Option<String>,
+    pub head: CheckoutHead,
 }
 
 /// Where in a project's Git repository a thread runs.

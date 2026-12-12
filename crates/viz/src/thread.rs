@@ -377,7 +377,7 @@ impl WriteText for Shown {
             writeln!(out, "project:  {project}")?;
         }
         if let Some(worktree) = &state.worktree {
-            let branch = worktree.branch.as_deref().unwrap_or("detached");
+            let branch = viz_transcript::present::worktree_branch(worktree);
             writeln!(out, "worktree: {} ({branch})", worktree.path)?;
         }
         writeln!(out, "cwd:      {}", state.cwd)?;

@@ -588,6 +588,27 @@ impl TestClient {
         self.session.as_mut()?.recv_change().await
     }
 
+    async fn next_head(
+        &mut self,
+        id: viz_client::protocol::ProjectId,
+    ) -> Result<viz_client::protocol::CheckoutHead> {
+        use viz_client::protocol::WorkspaceChange;
+
+        loop {
+            let incoming = self.recv().await.context("closed directory watch")?;
+            let Change::Workspace { changes, .. } = incoming else {
+                continue;
+            };
+            for change in changes {
+                if let WorkspaceChange::ProjectUpsert { project } = change
+                    && project.id == id
+                {
+                    return Ok(project.head);
+                }
+            }
+        }
+    }
+
     async fn restore_watches(&mut self, selected: Option<ThreadId>) -> Result<RestoredWatches> {
         self.start_session(selected).await?;
         let session = self
@@ -4173,8 +4194,6 @@ fn init_repo(repo: &Path) -> Result<()> {
 
 #[tokio::test]
 async fn switching_a_branch_notifies_directory_watchers() -> Result<()> {
-    use viz_client::protocol::WorkspaceChange;
-
     let daemon = Daemon::new()?;
     let repo = daemon.root.path().join("repo");
     init_repo(&repo)?;
@@ -4189,20 +4208,20 @@ async fn switching_a_branch_notifies_directory_watchers() -> Result<()> {
             })
             .await?
             .project;
-        ensure!(project.branch.as_deref() == Some("main"));
+        ensure!(project.head.branch() == Some("main"));
         driver.watch_workspace().await?;
+        let head = repo.join(".git/HEAD");
+        let backup = repo.join("saved-head");
+        fs::rename(&head, &backup)?;
+        let failed = driver.next_head(project.id).await?;
+        ensure!(
+            matches!(failed, viz_client::protocol::CheckoutHead::Unavailable(_)),
+            "unreadable HEAD became {failed:?}"
+        );
+        fs::rename(backup, head)?;
         git(&repo, &["switch", "-c", "observed"])?;
-        loop {
-            let incoming = driver.recv().await.context("closed directory watch")?;
-            if let Change::Workspace { changes, .. } = incoming && changes.iter().any(|change| {
-                matches!(change,
-                    WorkspaceChange::ProjectUpsert { project: updated }
-                        if updated.id == project.id && updated.branch.as_deref() == Some("observed")
-                )
-            }) {
-                return Ok(());
-            }
-        }
+        while driver.next_head(project.id).await?.branch() != Some("observed") {}
+        Ok(())
     })
     .await;
     stop(&mut server).await?;

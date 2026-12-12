@@ -80,8 +80,8 @@ pub(super) fn thread_context_menu(
     let branch = thread
         .worktree
         .as_ref()
-        .and_then(|wt| wt.branch.as_deref())
-        .or_else(|| project.and_then(|project| project.branch.as_deref()));
+        .and_then(|wt| wt.head.branch())
+        .or_else(|| project.and_then(|project| project.head.branch()));
 
     let new_label = match (branch, project) {
         (Some(branch), _) => format!("New thread on {branch}"),

@@ -92,7 +92,9 @@ pub fn list() -> Vec<ThreadSummary> {
             project: project.map(str::to_owned),
             worktree: (id == 10).then(|| ThreadWorktree {
                 path: WORKTREE.into(),
-                branch: Some("viz/trim-export-whitespace".into()),
+                head: viz_client::protocol::CheckoutHead::Git {
+                    branch: Some("viz/trim-export-whitespace".into()),
+                },
             }),
             harness: if id == 20 { "codex" } else { "claude" }.into(),
             harness_name: if id == 20 { "Codex" } else { "Claude Code" }.into(),
@@ -156,8 +158,13 @@ pub(super) fn seed_workspace(desktop: &mut Desktop) {
         id: ProjectId::from_u128(if git { 1 } else { 2 }),
         name: name.into(),
         path: path.into(),
-        git,
-        branch: git.then(|| "main".into()),
+        head: if git {
+            viz_client::protocol::CheckoutHead::Git {
+                branch: Some("main".into()),
+            }
+        } else {
+            viz_client::protocol::CheckoutHead::Directory
+        },
     })
     .into_iter()
     .collect();

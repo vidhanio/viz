@@ -11,6 +11,31 @@ use viz_protocol::{
     UsageCost, WorkItem,
 };
 
+const HEAD_UNAVAILABLE: &str = "Git HEAD unavailable";
+
+/// Compact warning for a checkout whose HEAD could not be read.
+#[must_use]
+pub const fn checkout_warning(head: &viz_protocol::CheckoutHead) -> Option<&'static str> {
+    match head {
+        viz_protocol::CheckoutHead::Unavailable(_) => Some(HEAD_UNAVAILABLE),
+        viz_protocol::CheckoutHead::Pending
+        | viz_protocol::CheckoutHead::Directory
+        | viz_protocol::CheckoutHead::Git { .. } => None,
+    }
+}
+
+/// A worktree's branch or the state that prevents naming one.
+#[must_use]
+pub fn worktree_branch(worktree: &viz_protocol::ThreadWorktree) -> &str {
+    use viz_protocol::CheckoutHead;
+    match &worktree.head {
+        CheckoutHead::Git { branch } => branch.as_deref().unwrap_or("detached"),
+        CheckoutHead::Pending => "checking HEAD",
+        CheckoutHead::Directory => "not a Git checkout",
+        CheckoutHead::Unavailable(_) => HEAD_UNAVAILABLE,
+    }
+}
+
 /// A compact chip label. Owner reactions need no prefix.
 #[must_use]
 pub fn reaction_label(reaction: &viz_protocol::EntryReaction) -> String {
