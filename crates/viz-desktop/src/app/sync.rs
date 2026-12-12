@@ -4,7 +4,7 @@
 use rune::Tx;
 use viz_client::{
     Change, SessionEvent,
-    core::{Effect, Msg, Target},
+    core::{Effect, GitEffect, Msg, Target},
     protocol::{
         Entry, EntryId, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState,
         ThreadStatus, ThreadSummary,
@@ -61,6 +61,7 @@ impl Desktop {
             Effect::Watched(change) => self.on_session_change(change, tx),
             Effect::Watch(thread) => self.watch_pane(thread, tx),
             Effect::Switch(environment, thread) => {
+                self.reset_git();
                 if let Some(request) = self.session().switch_environment(environment, thread) {
                     self.update_core(Msg::Issued(request), None);
                 }
@@ -82,15 +83,39 @@ impl Desktop {
                 }
                 self.finish_mutation(tx, false);
             }
-            Effect::WatchGitFailed {
-                request,
-                thread,
-                error,
-            } => {
-                self.apply_git_failed(request, thread, &error, tx.as_deref_mut());
-                self.finish_mutation(tx, true);
+            Effect::Git(git) => self.on_git(git, tx),
+        }
+    }
+
+    fn on_git(&mut self, effect: GitEffect, mut tx: Option<&mut Tx>) {
+        match effect {
+            GitEffect::Watch(thread) => {
+                let request = self.session().watch_git(thread);
+                self.update_core(Msg::GitIssued(request), None);
+                self.reset_git();
+            }
+            GitEffect::Unwatch => {
+                self.session().unwatch_git();
+                self.reset_git();
+            }
+            GitEffect::Status(status) => {
+                if let Some(tx) = tx {
+                    self.on_git_status(status, tx);
+                }
+                return;
+            }
+            GitEffect::Failed(error) => {
+                if let Some(tx) = tx.as_deref_mut() {
+                    self.show_toast(
+                        tx,
+                        "Git status unavailable",
+                        Some(viz_client::report(&error)),
+                        crate::ui::Tone::Warning,
+                    );
+                }
             }
         }
+        self.finish_mutation(tx, true);
     }
 
     fn lost(&mut self, error: Option<viz_client::Error>, mut tx: Option<&mut Tx>) {
@@ -149,7 +174,7 @@ impl Desktop {
 
     fn on_session_change(&mut self, change: Change, mut tx: Option<&mut Tx>) {
         match change {
-            Change::Workspace { .. } | Change::Harnesses => {}
+            Change::Workspace { .. } | Change::Harnesses | Change::Git { .. } => {}
             Change::ThreadSnapshot { thread, state, .. } => {
                 self.show_thread(thread, false, tx.as_deref_mut());
                 self.apply_thread_view(
@@ -167,15 +192,6 @@ impl Desktop {
             Change::Thread { thread, change, .. } => {
                 let hot = self.thread_change(thread, change, tx.as_deref_mut());
                 self.finish_mutation(tx, hot);
-            }
-            Change::Git {
-                request,
-                thread,
-                status,
-            } => {
-                if let Some(tx) = tx {
-                    self.on_git_status(request, thread, status, tx);
-                }
             }
         }
     }

@@ -5,8 +5,8 @@
 //! sequence of messages always folds to the same state.
 
 use viz_protocol::{
-    DraftId, Environment, Harness, ThreadId, ThreadStatus, ThreadSummary, TriageAction,
-    TriageThread, WorkspaceChange,
+    DraftId, Environment, GitFailure, GitObservation, Harness, ThreadChange, ThreadId,
+    ThreadStatus, ThreadSummary, TriageAction, TriageThread, WorkspaceChange,
 };
 
 use crate::{
@@ -28,6 +28,9 @@ pub struct Core {
     workspace: WorkspaceReplica,
     target: Target,
     watch: Watch,
+    /// The working directory the live thread watch last reported.
+    cwd: Option<(ThreadId, String)>,
+    git: GitWatch,
     back: Vec<ThreadId>,
     forward: Vec<ThreadId>,
 }
@@ -52,6 +55,63 @@ enum Watch {
         previous: Option<WatchRequest>,
     },
     Live(WatchRequest),
+}
+
+/// The checkout whose Git status is shown: the target thread's, read from
+/// the directory it works in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Checkout {
+    thread: ThreadId,
+    cwd: String,
+}
+
+/// The Git status watch for the target thread's checkout. It changes only
+/// while online, so the session restores a live watch across reconnects.
+#[derive(Debug, Default)]
+enum GitWatch {
+    #[default]
+    Off,
+    /// Following `checkout`; `request` is the watch the frontend issued.
+    On {
+        checkout: Checkout,
+        request: Option<WatchId>,
+    },
+    /// Watching `checkout` failed. It is not retried until the checkout
+    /// to follow changes.
+    Failed(Checkout),
+}
+
+impl GitWatch {
+    const fn checkout(&self) -> Option<&Checkout> {
+        match self {
+            Self::On { checkout, .. } | Self::Failed(checkout) => Some(checkout),
+            Self::Off => None,
+        }
+    }
+
+    /// Whether an answer to `request` on `thread` is for the watch followed
+    /// now.
+    fn follows(&self, request: WatchId, thread: ThreadId) -> bool {
+        matches!(
+            self,
+            Self::On { checkout, request: Some(issued) }
+                if *issued == request && checkout.thread == thread
+        )
+    }
+}
+
+/// What a frontend does for the Git status it shows.
+#[derive(Debug)]
+pub enum GitEffect {
+    /// Watch the checkout of this thread in place of any other, and feed the
+    /// watch back as [`Msg::GitIssued`]; its status starts unknown.
+    Watch(ThreadId),
+    /// Stop watching a checkout; no status is shown.
+    Unwatch,
+    /// The followed checkout's status.
+    Status(GitObservation),
+    /// Watching the followed checkout failed; it is not retried.
+    Failed(Error),
 }
 
 /// The state of the connection to the server.
@@ -97,6 +157,9 @@ pub enum Msg {
     Switch(String, Option<ThreadId>),
     /// Feed back synchronously before draining any more session events.
     Issued(WatchRequest),
+    /// The checkout watch the frontend issued for [`Effect::WatchGit`]; fed
+    /// back like [`Msg::Issued`].
+    GitIssued(WatchId),
 }
 
 /// What a frontend does after a [`Core::update`].
@@ -124,12 +187,8 @@ pub enum Effect {
     Switch(String, Option<ThreadId>),
     MarkRead(TriageThread),
     WatchThreadFailed(Error),
-    /// A checkout watch failed.
-    WatchGitFailed {
-        request: WatchId,
-        thread: ThreadId,
-        error: Error,
-    },
+    /// The checkout whose Git status is shown changed, or reported.
+    Git(GitEffect),
     /// The server's harness list changed; list harnesses again.
     Harnesses,
 }
@@ -157,6 +216,12 @@ impl Core {
     /// frontend never sees a stale one.
     #[must_use]
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let mut effects = self.fold(msg);
+        self.follow_checkout(&mut effects);
+        effects
+    }
+
+    fn fold(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::Retry => {
                 self.link = Link::Connecting;
@@ -180,7 +245,7 @@ impl Core {
                 let Some(parent) = summary.parent else {
                     return Vec::new();
                 };
-                self.update(summary.parent_environment.as_ref().map_or_else(
+                self.fold(summary.parent_environment.as_ref().map_or_else(
                     || Msg::Open(parent),
                     |env| Msg::Switch(env.clone(), Some(parent)),
                 ))
@@ -202,6 +267,12 @@ impl Core {
                     request,
                     previous: self.live(),
                 };
+                Vec::new()
+            }
+            Msg::GitIssued(issued) => {
+                if let GitWatch::On { request, .. } = &mut self.git {
+                    *request = Some(issued);
+                }
                 Vec::new()
             }
             Msg::Home => self.leave(Target::Home),
@@ -245,6 +316,51 @@ impl Core {
         match self.watch {
             Watch::Installing { request, .. } => Some(request),
             Watch::Off | Watch::Live(_) => None,
+        }
+    }
+
+    /// The checkout the target thread works in, when its project is a Git
+    /// repository.
+    fn checkout(&self) -> Option<Checkout> {
+        let thread = self.thread()?;
+        let summary = self.workspace.summary(thread)?;
+        let project = self.workspace.project(summary.project.as_deref()?)?;
+        if !project.head.is_git() {
+            return None;
+        }
+        let cwd = self
+            .cwd
+            .as_ref()
+            .filter(|(id, _)| *id == thread)
+            .map(|(_, cwd)| cwd.as_str())
+            .or_else(|| summary.worktree.as_ref().map(|tree| tree.path.as_str()))
+            .unwrap_or(&project.path);
+        Some(Checkout {
+            thread,
+            cwd: cwd.to_owned(),
+        })
+    }
+
+    /// Moves the Git watch to the checkout to follow, if that changed.
+    fn follow_checkout(&mut self, effects: &mut Vec<Effect>) {
+        if self.online().is_none() {
+            return;
+        }
+        let wanted = self.checkout();
+        if wanted.as_ref() == self.git.checkout() {
+            return;
+        }
+        if let Some(checkout) = wanted {
+            effects.push(Effect::Git(GitEffect::Watch(checkout.thread)));
+            self.git = GitWatch::On {
+                checkout,
+                request: None,
+            };
+        } else {
+            if matches!(self.git, GitWatch::On { .. }) {
+                effects.push(Effect::Git(GitEffect::Unwatch));
+            }
+            self.git = GitWatch::Off;
         }
     }
 
@@ -431,11 +547,25 @@ impl Core {
                 request,
                 thread,
                 error,
-            } if self.is_current(session) => vec![Effect::WatchGitFailed {
-                request,
-                thread,
-                error,
-            }],
+            } if self.is_current(session) && self.git.follows(request, thread) => {
+                let GitWatch::On { checkout, .. } = std::mem::take(&mut self.git) else {
+                    return Vec::new();
+                };
+                self.git = GitWatch::Failed(checkout);
+                // The session keeps its previous checkout watch when a
+                // replacement fails; nothing shows it, so release it.
+                let mut effects = vec![Effect::Git(GitEffect::Unwatch)];
+                if !matches!(
+                    error,
+                    Error::Rpc {
+                        git_failure: Some(GitFailure::NotRepository),
+                        ..
+                    }
+                ) {
+                    effects.push(Effect::Git(GitEffect::Failed(error)));
+                }
+                effects
+            }
             SessionEvent::Change { .. }
             | SessionEvent::WatchThreadFailed { .. }
             | SessionEvent::WatchGitFailed { .. } => Vec::new(),
@@ -466,6 +596,9 @@ impl Core {
                     return Vec::new();
                 }
                 self.watch = Watch::Live(answer);
+                if let Change::ThreadSnapshot { state, .. } = &change {
+                    self.cwd = Some((thread, state.state.cwd.clone()));
+                }
                 let mut effects = self.read(thread);
                 effects.push(Effect::Watched(change));
                 effects
@@ -473,7 +606,26 @@ impl Core {
             Change::Thread {
                 request, thread, ..
             } if self.live() != Some(WatchRequest::new(request, thread)) => Vec::new(),
-            Change::Thread { .. } | Change::Git { .. } => vec![Effect::Watched(change)],
+            Change::Thread {
+                thread,
+                change: ThreadChange::State(ref state),
+                ..
+            } => {
+                self.cwd = Some((thread, state.cwd.clone()));
+                vec![Effect::Watched(change)]
+            }
+            Change::Thread { .. } => vec![Effect::Watched(change)],
+            Change::Git {
+                request,
+                thread,
+                status,
+            } => {
+                if self.git.follows(request, thread) {
+                    vec![Effect::Git(GitEffect::Status(status))]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -623,6 +775,13 @@ mod tests {
         #[test]
         fn replacement_stream(steps in prop::collection::vec((0..10u8, any::<usize>()), 1..80)) {
             navigate(steps);
+        }
+
+        #[test]
+        fn git_follows_the_shown_checkout(
+            steps in prop::collection::vec((0..10u8, any::<usize>()), 1..80),
+        ) {
+            follow_checkouts(steps);
         }
     }
 
@@ -951,5 +1110,197 @@ mod tests {
             .map(|project| project.path.clone())
             .collect::<BTreeSet<_>>();
         assert_eq!(&actual, directory);
+    }
+
+    /// A workspace with a Git project and a plain folder: thread 1 works in
+    /// the repository, thread 2 in a worktree of it, thread 3 in the folder.
+    fn checkouts(session: SessionId) -> SessionEvent {
+        use crate::workspace::tests::thread;
+        let mut event = baseline(session, "local", project(0));
+        if let SessionEvent::Connected { workspace, .. } = &mut event {
+            let mut repository = project(1);
+            repository.head = viz_protocol::CheckoutHead::Git { branch: None };
+            let mut folder = project(2);
+            folder.head = viz_protocol::CheckoutHead::Directory;
+            let mut main = thread(1, "main");
+            main.project = Some(repository.path.clone());
+            let mut tree = thread(2, "tree");
+            tree.project = Some(repository.path.clone());
+            tree.worktree = Some(viz_protocol::ThreadWorktree {
+                path: "/1-tree".into(),
+                head: viz_protocol::CheckoutHead::Git { branch: None },
+            });
+            let mut plain = thread(3, "plain");
+            plain.project = Some(folder.path.clone());
+            workspace.state.projects = vec![repository, folder];
+            workspace.state.threads = vec![main, tree, plain];
+        }
+        event
+    }
+
+    /// A frontend driving [`Core`]'s Git watch, with late answers to any
+    /// watch it ever issued.
+    #[derive(Default)]
+    struct Frontend {
+        core: Core,
+        session: SessionId,
+        threads: Vec<WatchRequest>,
+        gits: Vec<WatchRequest>,
+        /// The checkout watch the frontend holds: issued and not released.
+        held: Option<WatchRequest>,
+        /// The shown checkout when its watch last failed.
+        failed: Option<Checkout>,
+    }
+
+    impl Frontend {
+        fn step(&mut self, step: u8, key: usize) -> Option<(Msg, Option<WatchRequest>)> {
+            let thread = ThreadId::from_u128(u128::try_from(key % 3).expect("small") + 1);
+            let session = self.session;
+            let event = |event| Some((Msg::Session(Box::new(event)), None));
+            match step {
+                0..=2 => Some((Msg::Open(thread), None)),
+                3 => Some((Msg::Home, None)),
+                4 if !self.threads.is_empty() => {
+                    let answer = self.threads[key % self.threads.len()];
+                    let mut state = snapshot();
+                    state.state.cwd = ["/1", "/1/sub"][key % 2].into();
+                    event(SessionEvent::Change {
+                        session,
+                        change: Change::ThreadSnapshot {
+                            request: answer.id,
+                            thread: answer.thread,
+                            state,
+                        },
+                    })
+                }
+                5 | 6 if !self.gits.is_empty() => {
+                    let answer = self.gits[key % self.gits.len()];
+                    let event = if step == 5 {
+                        SessionEvent::Change {
+                            session,
+                            change: Change::Git {
+                                request: answer.id,
+                                thread: answer.thread,
+                                status: GitObservation::Stopped,
+                            },
+                        }
+                    } else {
+                        SessionEvent::WatchGitFailed {
+                            session,
+                            request: answer.id,
+                            thread: answer.thread,
+                            error: Error::Closed("denied".into()),
+                        }
+                    };
+                    Some((Msg::Session(Box::new(event)), Some(answer)))
+                }
+                7 => {
+                    let online = self.core.online().map(|live| live.session);
+                    disconnect(&mut self.core, online);
+                    None
+                }
+                8 => {
+                    self.session.0 += 1;
+                    event(checkouts(self.session))
+                }
+                9 if self.core.online().is_some() => event(SessionEvent::Change {
+                    session,
+                    change: Change::Workspace {
+                        seq: self.core.workspace.rev() + 1,
+                        changes: vec![WorkspaceChange::ThreadRemoved { thread }],
+                    },
+                }),
+                _ => None,
+            }
+        }
+
+        /// Performs `effect`, returning whether it moved the Git watch.
+        /// `answered` is the watch the folded message answered, and `held`
+        /// the watch held before it.
+        fn perform(
+            &mut self,
+            handle: &crate::SessionHandle,
+            effect: Effect,
+            held: Option<WatchRequest>,
+            answered: Option<WatchRequest>,
+        ) -> bool {
+            let Effect::Git(git) = effect else {
+                if let Effect::Watch(thread) = effect {
+                    let request = WatchRequest::new(handle.watch_thread(thread), thread);
+                    self.threads.push(request);
+                    assert!(self.core.update(Msg::Issued(request)).is_empty());
+                }
+                return false;
+            };
+            match git {
+                GitEffect::Watch(thread) => {
+                    assert!(
+                        self.failed.is_none() || self.failed != self.core.checkout(),
+                        "a checkout whose watch failed was watched again"
+                    );
+                    let request = WatchRequest::new(handle.watch_git(thread), thread);
+                    self.gits.push(request);
+                    self.held = Some(request);
+                    assert!(self.core.update(Msg::GitIssued(request.id)).is_empty());
+                    true
+                }
+                GitEffect::Unwatch => {
+                    self.held = None;
+                    true
+                }
+                GitEffect::Status(_) | GitEffect::Failed(_) => {
+                    assert!(
+                        answered.is_some() && answered == held,
+                        "a Git answer to {answered:?} reached the frontend holding {held:?}"
+                    );
+                    if matches!(git, GitEffect::Failed(_)) {
+                        self.failed = self.core.checkout();
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    /// Whatever order watches are answered, reconnected and removed in, the
+    /// one checkout watch a frontend holds is the shown thread's Git
+    /// checkout, a status reaches it only from that watch, and a checkout
+    /// whose watch failed is not watched again until the checkout changes.
+    fn follow_checkouts(steps: Vec<(u8, usize)>) {
+        let handle = crate::SessionHandle::detached();
+        let mut frontend = Frontend::default();
+        for (step, key) in [(8, 0), (0, 0)].into_iter().chain(steps) {
+            let Some((msg, answered)) = frontend.step(step, key) else {
+                continue;
+            };
+            let held = frontend.held;
+            let mut moved = false;
+            for effect in frontend.core.update(msg) {
+                moved |= frontend.perform(&handle, effect, held, answered);
+            }
+            if frontend.core.online().is_none() {
+                assert!(!moved, "the Git watch moved while offline");
+                continue;
+            }
+            let shown = frontend.core.checkout();
+            if frontend.failed != shown {
+                frontend.failed = None;
+            }
+            match &frontend.core.git {
+                GitWatch::Failed(failed) => {
+                    assert_eq!(frontend.held, None, "a failed checkout is still watched");
+                    assert_eq!(shown.as_ref(), Some(failed));
+                }
+                GitWatch::On { checkout, request } => {
+                    assert_eq!(shown.as_ref(), Some(checkout));
+                    assert_eq!(frontend.held.map(|held| held.id), *request);
+                    assert_eq!(frontend.held.map(|held| held.thread), Some(checkout.thread));
+                }
+                GitWatch::Off => {
+                    assert_eq!(shown, None, "the shown checkout is not watched");
+                    assert_eq!(frontend.held, None, "a checkout no one shows is watched");
+                }
+            }
+        }
     }
 }

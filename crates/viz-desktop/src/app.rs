@@ -369,7 +369,6 @@ impl Desktop {
     /// mutation on [`Desktop`].
     pub fn finish_mutation(&mut self, tx: Option<&mut Tx>, skip_sidebar: bool) {
         self.reconcile_completion_scope();
-        self.reconcile_git();
         self.reconcile_requests();
         if self.model.sidebar.menu.as_ref().is_some_and(|menu| {
             use crate::state::ContextMenuTarget::{HeaderThread, SidebarThread};

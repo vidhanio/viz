@@ -114,7 +114,7 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
                 | Effect::Switch(..)
                 | Effect::Unwatch
                 | Effect::MarkRead(_)
-                | Effect::WatchGitFailed { .. }
+                | Effect::Git(_)
                 | Effect::Harnesses => {}
             }
             app.apply_effect(effect);

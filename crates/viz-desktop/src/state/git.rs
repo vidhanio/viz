@@ -1,9 +1,6 @@
 //! Git workspace state and responsive details layout.
 
-use viz_client::{
-    WatchId,
-    protocol::{BranchList, GitBranch, GitStatus, ThreadId},
-};
+use viz_client::protocol::{BranchList, GitBranch, GitStatus};
 
 pub const CARD_WIDTH: f32 = 280.0;
 
@@ -91,18 +88,8 @@ pub struct BranchChoice {
     pub action: BranchChoiceAction,
 }
 
-/// One checkout watch: the request identity, its thread, and the checkout it
-/// covers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitWatch {
-    pub request: WatchId,
-    pub thread: ThreadId,
-    pub checkout: String,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct GitState {
-    pub watch: Option<GitWatch>,
     pub status: Option<GitStatus>,
     pub popup: Option<Popup>,
     pub query: String,

@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use viz_client::{
     Change, Client, Error, LiveConnection, SessionEvent, SessionHandle, Submission,
     SubmissionOutcome, WatchId, content,
-    core::{Core, Effect, Msg},
+    core::{Core, Effect, GitEffect, Msg},
     draft::{DraftAttachment, DraftData, encode},
     fingerprint, placement,
     protocol::{
@@ -207,7 +207,6 @@ pub struct App {
     pub git: Option<GitStatus>,
     /// Keep rendering data for the live predecessor while the new pane loads.
     pub previous: Option<(ThreadState, Transcript)>,
-    pub git_watch: Option<WatchId>,
     pub files_generation: u64,
     pub harness_generation: u64,
     pub harnesses_listed: u64,
@@ -281,7 +280,6 @@ impl App {
             model_tab: 0,
             git: None,
             previous: None,
-            git_watch: None,
             files_generation: 0,
             harness_generation: 0,
             harnesses_listed: 0,
@@ -407,20 +405,6 @@ impl App {
                 ThreadChange::Notice(notice) => self.on_notice(&notice),
                 ThreadChange::Reset => {}
             },
-            Change::Git {
-                request,
-                thread,
-                status,
-            } if Some(request) == self.git_watch && Some(thread) == self.core.thread() => {
-                self.git = match status {
-                    viz_client::protocol::GitObservation::Status(status) => Some(status),
-                    viz_client::protocol::GitObservation::Stopped => None,
-                    viz_client::protocol::GitObservation::Failed(error) => {
-                        self.on_failed("read Git status", &error);
-                        None
-                    }
-                };
-            }
             Change::Workspace { .. } | Change::Harnesses | Change::Git { .. } => {}
         }
     }
@@ -487,10 +471,10 @@ impl App {
                     .summary()
                     .map_or_else(|| thread.short(), |summary| summary.title.clone());
                 self.say(Line::styled(format!("── {title} ──"), theme::dim()));
-                self.git_watch = Some(self.handle.watch_git(thread));
             }
             Effect::Switch(environment, thread) => {
                 self.disconnected();
+                self.git = None;
                 self.settings = Settings::default();
                 self.harnesses.clear();
                 self.pick = None;
@@ -512,15 +496,10 @@ impl App {
                     self.transcript = transcript;
                     self.set_state(state);
                     draft::load_draft(self, live.thread);
-                    self.git_watch = Some(self.handle.watch_git(live.thread));
                 }
                 self.on_failed("open the thread", &viz_client::report(&error));
             }
-            Effect::WatchGitFailed {
-                request,
-                thread,
-                error,
-            } => self.git_watch_failed(request, thread, &error),
+            Effect::Git(git) => self.on_git(git),
             Effect::Lost {
                 was_connected: true,
                 ..
@@ -535,30 +514,40 @@ impl App {
         }
     }
 
+    fn on_git(&mut self, effect: GitEffect) {
+        match effect {
+            GitEffect::Watch(thread) => {
+                self.git = None;
+                let request = self.handle.watch_git(thread);
+                self.update_core(Msg::GitIssued(request));
+            }
+            GitEffect::Unwatch => {
+                self.git = None;
+                self.handle.unwatch_git();
+            }
+            GitEffect::Status(status) => {
+                self.git = match status {
+                    viz_client::protocol::GitObservation::Status(status) => Some(status),
+                    viz_client::protocol::GitObservation::Stopped => None,
+                    viz_client::protocol::GitObservation::Failed(error) => {
+                        self.on_failed("read Git status", &error);
+                        None
+                    }
+                };
+            }
+            GitEffect::Failed(error) => {
+                self.on_failed("watch the checkout", &viz_client::report(&error));
+            }
+        }
+    }
+
     fn disconnected(&mut self) {
         self.loading_request = None;
         self.pending_prompt = None;
         self.previous = None;
-        self.git_watch = None;
         self.launching = false;
         for (id, submitted) in std::mem::take(&mut self.draft.submissions) {
             self.restore_submission(submitted, Some(id));
-        }
-    }
-
-    fn git_watch_failed(&mut self, request: WatchId, thread: ThreadId, error: &Error) {
-        if self.git_watch == Some(request) && self.core.thread() == Some(thread) {
-            if !matches!(
-                error,
-                Error::Rpc {
-                    git_failure: Some(viz_client::protocol::GitFailure::NotRepository),
-                    ..
-                }
-            ) {
-                self.on_failed("watch the checkout", &viz_client::report(error));
-            }
-            self.git_watch = None;
-            self.git = None;
         }
     }
 
@@ -587,9 +576,6 @@ impl App {
         let generation = options::next_harness_generation(self);
         self.on_harnesses(generation, harnesses);
         self.environments_ready();
-        if let Some(watch) = self.core.live() {
-            self.git_watch = Some(self.handle.watch_git(watch.thread));
-        }
     }
 
     pub fn on_update(&mut self, session: viz_client::SessionId, update: Update) {
@@ -1095,11 +1081,6 @@ impl App {
         self.cost = None;
         self.last_answer = None;
         self.pending_prompt = None;
-        self.git = None;
-        if self.core.thread().is_none() {
-            self.handle.unwatch_git();
-        }
-        self.git_watch = None;
         if self.core.live().is_none() {
             self.previous = None;
         }
