@@ -609,7 +609,7 @@ END;
 CREATE TABLE dreams (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
-    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'idle', 'schedule', 'compaction')),
+    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'idle', 'schedule', 'compaction', 'rotation')),
     key TEXT NOT NULL CHECK (length(key) BETWEEN 1 AND 128),
     base TEXT CHECK (length(base) BETWEEN 40 AND 64),
     through BLOB CHECK (length(through) = 16),

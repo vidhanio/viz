@@ -102,6 +102,15 @@ impl Daemon {
         Self::setup(environment, "", "", false)
     }
 
+    fn with_other_harness() -> Result<Self> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+        let other = format!(
+            "[server.harnesses.other]\ncommand = \"python3\"\nargs = [ {} ]\n",
+            toml_string(&fixture)?
+        );
+        Self::configured("continued", "default_harness = \"echo\"\n", &other)
+    }
+
     /// A daemon whose echo harness speaks ACP v2.
     fn v2() -> Result<Self> {
         let daemon = Self::named("v2")?;
@@ -2527,6 +2536,59 @@ async fn a_bot_dreams_once_after_its_home_compacts() -> Result<()> {
     result.context("compaction dream test timed out")?
 }
 
+/// A harness switch opens a new home segment. Restarting the server
+/// must not dream again for that segment.
+#[tokio::test]
+async fn a_bot_dreams_once_after_its_home_rotates() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
+        settings.push_str("\n[dream]\nafter_idle = \"never\"\n");
+        fs::write(repo.join("bot.toml"), settings)?;
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        complete(&client, home, "hello").await?;
+        let (_, initial) = daemon
+            .cli_json(&["bot", "dreams", "--json", "keeper"])
+            .await?;
+        ensure!(
+            initial.as_array().is_some_and(Vec::is_empty),
+            "first segment triggered a dream: {initial}"
+        );
+        client
+            .request(&ConfigureThread {
+                thread: home,
+                harness: Some("other".to_owned()),
+                changes: Vec::new(),
+            })
+            .await?;
+        settled_dreams(&daemon, "keeper", 1).await?;
+        drop(client);
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+        let _client = connect(&mut server, &endpoint).await?;
+        time::sleep(Duration::from_secs(2)).await;
+        let (_, listed) = daemon
+            .cli_json(&["bot", "dreams", "--json", "keeper"])
+            .await?;
+        ensure!(
+            listed.as_array().map(Vec::len) == Some(1),
+            "one rotation dreamt other than once: {listed}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("rotation dream test timed out")?
+}
+
 /// The states of `bot`'s dreams once at least `count` have settled, oldest
 /// first.
 async fn settled_dreams(
@@ -4381,12 +4443,7 @@ async fn a_launch_without_a_checkout_runs_in_the_project() -> Result<()> {
 /// that goes out alone. A switch launches the new harness with its changes.
 #[tokio::test]
 async fn a_continued_thread_seeds_its_next_session_once() -> Result<()> {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
-    let other = format!(
-        "[server.harnesses.other]\ncommand = \"python3\"\nargs = [ {} ]\n",
-        toml_string(&fixture)?
-    );
-    let daemon = Daemon::configured("continued", "default_harness = \"echo\"\n", &other)?;
+    let daemon = Daemon::with_other_harness()?;
     let repo = daemon.root.path().join("repo");
     init_repo(&repo)?;
     let feature = daemon.root.path().join("feature");

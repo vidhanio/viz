@@ -493,7 +493,7 @@ impl Owner {
                      # When you dream: tidy your memory in a worktree that is merged back.\n\
                      # You dream once your home is idle this long after new activity\n\
                      # (\"never\" to turn it off), at each occurrence of `cron`, and\n\
-                     # when your home compacts its context.\n\
+                     # when your home compacts or rotates its context.\n\
                      # [dream]\n\
                      # after_idle = \"2h\"\n\
                      # cron = \"0 4 * * *\"\n\

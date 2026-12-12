@@ -25,6 +25,7 @@ use serde::Deserialize;
 use sqlx::SqliteConnection;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use viz_git::{Merge, Repository, WorktreeRemoval};
 use viz_protocol::{
     BotHandle, Dream, DreamId, DreamIdle, DreamSettings, DreamState, EntryId, Prompt, ThreadId,
@@ -132,6 +133,8 @@ enum Trigger {
     /// The bot's home compacted its context in this entry, so what the
     /// harness dropped is told to a dream while its notes still hold it.
     Compaction { entry: EntryId },
+    /// The home opened another native session segment.
+    Rotation { segment: Uuid },
 }
 
 impl Trigger {
@@ -141,6 +144,7 @@ impl Trigger {
             Self::Idle { .. } => "idle",
             Self::Schedule { .. } => "schedule",
             Self::Compaction { .. } => "compaction",
+            Self::Rotation { .. } => "rotation",
         }
     }
 
@@ -150,6 +154,7 @@ impl Trigger {
             Self::Idle { after } => after.to_string(),
             Self::Schedule { at } => at.to_string(),
             Self::Compaction { entry } => entry.to_string(),
+            Self::Rotation { segment } => format!("{:X}", segment.simple()),
         }
     }
 }
@@ -358,7 +363,7 @@ impl super::Bots {
     }
 }
 
-/// A bot's home, as its idle dreams see it.
+/// A bot's home, as its dreams see it.
 struct HomeActivity {
     thread: ThreadId,
     /// Its newest entry, and when it was written, when no dream was told of
@@ -367,6 +372,8 @@ struct HomeActivity {
     /// Its newest completed compaction no dream was told of, once the home
     /// has nothing queued or running.
     compacted: Option<EntryId>,
+    /// The oldest home segment after the first still awaiting its own dream.
+    rotated: Option<Uuid>,
 }
 
 impl HomeActivity {
@@ -389,6 +396,38 @@ impl HomeActivity {
     fn compacted(&self) -> Due {
         self.compacted
             .map_or(Due::Never, |entry| Due::Now(Trigger::Compaction { entry }))
+    }
+
+    async fn pending_rotation(
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        bot: &BotHandle,
+    ) -> Result<Option<Uuid>, Error> {
+        let thread_key = thread.stored();
+        let handle = bot.as_str();
+        sqlx::query_scalar!(
+            "SELECT s.id FROM segments s
+             WHERE s.thread = ?1
+               AND s.id != (SELECT id FROM segments WHERE thread = ?1
+                            ORDER BY opened_at, id LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread = ?1
+                               AND r.status IN ('queued', 'running'))
+               AND NOT EXISTS (SELECT 1 FROM dreams d WHERE d.bot = ?2
+                               AND d.trigger = 'rotation' AND d.key = hex(s.id))
+             ORDER BY s.opened_at, s.id LIMIT 1",
+            thread_key,
+            handle
+        )
+        .fetch_optional(db)
+        .await?
+        .map(|id| Uuid::from_slice(&id).map_err(Error::corrupt))
+        .transpose()
+    }
+
+    fn rotated(&self) -> Due {
+        self.rotated.map_or(Due::Never, |segment| {
+            Due::Now(Trigger::Rotation { segment })
+        })
     }
 }
 
@@ -438,9 +477,9 @@ impl Workspace {
 
     /// Starts each bot's dream that is due by `now`: at its dream cron's
     /// occurrence, once its home was idle long enough after activity no
-    /// dream was told of, or once its home compacted its context. Returns when
-    /// to look next: the soonest of those still to come, or `retry` when one
-    /// could not start. Adds to `watch` the homes whose activity may start one.
+    /// dream was told of, or once its home compacted or rotated its context.
+    /// Returns the next due time or `retry` if a dream could not start.
+    /// Adds the homes whose activity may start one to `watch`.
     pub(super) async fn start_due_dreams(
         &self,
         now: Timestamp,
@@ -466,7 +505,8 @@ impl Workspace {
                 }
             };
             let compacted = home.as_ref().map_or(Due::Never, HomeActivity::compacted);
-            let due = [scheduled, idle, compacted];
+            let rotated = home.as_ref().map_or(Due::Never, HomeActivity::rotated);
+            let due = [scheduled, idle, compacted, rotated];
             if let Some(trigger) = due.iter().find_map(Due::now) {
                 if let Err(error) = self.begin_dream(bot.clone(), trigger.clone()).await {
                     tracing::warn!(%error, %bot, "starting a due dream");
@@ -592,6 +632,7 @@ impl Workspace {
                 .await?
                 .map(|entry| EntryId::from_stored(&entry))
                 .transpose()?;
+                let rotated = HomeActivity::pending_rotation(db, thread, &bot).await?;
                 let untold = match newest {
                     Some(newest) => {
                         let entry = EntryId::from_stored(&newest)?;
@@ -603,6 +644,7 @@ impl Workspace {
                     thread,
                     untold,
                     compacted,
+                    rotated,
                 }))
             })
             .await
