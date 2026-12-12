@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ChannelId, Command, DirectMessage, Event, MessageId, Reaction, ReactionChange, Reactor,
-    SendError,
+    ATTACHMENT_BYTES, Attachment, ChannelId, Command, DirectMessage, Event, MessageId, Reaction,
+    ReactionChange, Reactor, SendError,
 };
 
 /// The Discord user whose direct messages a bot accepts.
@@ -281,12 +281,53 @@ impl EventHandler for Handler {
         if new_message.guild_id.is_some() || !from_owner {
             return;
         }
+        let attachments = download(&new_message.attachments).await;
         self.send(Event::Message(DirectMessage {
             id: MessageId::new(new_message.id.to_string()),
             channel: ChannelId::new(new_message.channel_id.to_string()),
             text: new_message.content,
+            attachments,
         }));
     }
+}
+
+/// Downloads a message's attachments in order, up to [`ATTACHMENT_BYTES`]
+/// in all; the rest are missed.
+async fn download(attachments: &[serenity::model::channel::Attachment]) -> Vec<Attachment> {
+    let mut left = ATTACHMENT_BYTES;
+    let mut downloaded = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let name = attachment.filename.clone();
+        let size = usize::try_from(attachment.size).unwrap_or(usize::MAX);
+        if size > left {
+            downloaded.push(Attachment::Missed {
+                name,
+                reason: format!(
+                    "larger than the {} MiB a message brings in",
+                    ATTACHMENT_BYTES / (1024 * 1024)
+                ),
+            });
+            continue;
+        }
+        downloaded.push(match attachment.download().await {
+            Ok(bytes) => {
+                left = left.saturating_sub(bytes.len());
+                Attachment::Received {
+                    name,
+                    mime: attachment
+                        .content_type
+                        .clone()
+                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    bytes,
+                }
+            }
+            Err(error) => Attachment::Missed {
+                name,
+                reason: error.to_string(),
+            },
+        });
+    }
+    downloaded
 }
 
 #[cfg(test)]

@@ -50,6 +50,25 @@ pub struct DirectMessage {
     pub id: MessageId,
     pub channel: ChannelId,
     pub text: String,
+    /// The files the owner attached, in their order.
+    pub attachments: Vec<Attachment>,
+}
+
+/// Most bytes of attachments one direct message brings in; files beyond it
+/// are [`Attachment::Missed`].
+pub const ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// A file attached to a direct message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    /// Downloaded whole.
+    Received {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    /// Not brought in, and why: too large, or the download failed.
+    Missed { name: String, reason: String },
 }
 
 /// A reaction added to or removed from a message in a direct-message

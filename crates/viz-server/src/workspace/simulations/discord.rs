@@ -6,11 +6,11 @@ use std::{fs, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use viz_platform::{
-    ChannelId, Command, DirectMessage, Event, MessageId, Reaction, ReactionChange, Reactor,
-    SendError,
+    Attachment, ChannelId, Command, DirectMessage, Event, MessageId, Reaction, ReactionChange,
+    Reactor, SendError,
 };
 use viz_protocol::{
-    BotHandle, DiscordConnection, EntryAnchor, EntryData, EntryReaction, PromptCause,
+    BotHandle, DiscordConnection, EntryAnchor, EntryData, EntryReaction, PromptCause, PromptRef,
     ReactionAuthor, ThreadChange, ThreadId, WatchGeneration,
 };
 
@@ -154,10 +154,15 @@ impl FakeConnection {
     }
 
     fn message(&self, id: &str, text: &str) {
+        self.message_with(id, text, Vec::new());
+    }
+
+    fn message_with(&self, id: &str, text: &str, attachments: Vec<Attachment>) {
         self.send(Event::Message(DirectMessage {
             id: MessageId::new(id.to_owned()),
             channel: ChannelId::new("dm".to_owned()),
             text: text.to_owned(),
+            attachments,
         }));
     }
 }
@@ -301,6 +306,72 @@ async fn an_owners_direct_messages_each_run_once_in_the_bots_home() {
     discord.message("2", "second");
     discord.message("3", "third");
     assert_eq!(received(&sim, home, 3).await, ["1", "2", "3"]);
+}
+
+/// A direct message's attachments reach the bot's home with it, once: each
+/// one that came in is a stored attachment in its prompt, and each one that
+/// did not is a note saying so, so the bot never mistakes a missing file for
+/// none.
+#[tokio::test]
+async fn a_direct_messages_attachments_arrive_with_it_once() {
+    let (sim, mut opened, _keeper, home) = connected().await;
+    let discord = opened.recv().await.expect("a connection");
+    discord.send(Event::Connected);
+    let attachments = || {
+        vec![
+            Attachment::Received {
+                name: "notes.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                bytes: b"remember the milk".to_vec(),
+            },
+            Attachment::Missed {
+                name: "film.mp4".to_owned(),
+                reason: "too large".to_owned(),
+            },
+        ]
+    };
+    discord.message_with("1", "see attached", attachments());
+    discord.message_with("1", "see attached", attachments());
+    assert_eq!(received(&sim, home, 1).await, ["1"]);
+
+    let page = sim
+        .ws
+        .entries(home, EntryAnchor::Latest, 200)
+        .await
+        .expect("read entries");
+    let prompts: Vec<_> = page
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            if let EntryData::Prompt { prompt, .. } = entry.data {
+                Some(prompt)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let [prompt] = prompts.as_slice() else {
+        panic!("the message did not queue one prompt: {prompts:?}");
+    };
+    let [PromptRef::Attachment { id, name, mime }] = prompt.refs.as_slice() else {
+        panic!("the received file is not the prompt's one attachment: {prompt:?}");
+    };
+    assert_eq!((name.as_str(), mime.as_str()), ("notes.txt", "text/plain"));
+    let (bytes, ..) = sim
+        .ws
+        .read_blob_content(id, 1024)
+        .await
+        .expect("the attachment was stored");
+    assert_eq!(bytes, b"remember the milk");
+    assert_eq!(
+        prompt
+            .text
+            .matches("film.mp4, which did not come in: too large")
+            .count(),
+        1,
+        "the missed file is not noted once: {:?}",
+        prompt.text
+    );
 }
 
 /// The state of `keeper`'s outbox parts, oldest first.

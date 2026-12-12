@@ -95,10 +95,15 @@ impl Prompt {
     /// Adds a reference on its own line.
     pub fn append_reference(&mut self, label: &str, target: PromptRef) {
         let link = self.reference(label, target);
+        self.append_paragraph(&link);
+    }
+
+    /// Adds `paragraph` after a blank line.
+    pub fn append_paragraph(&mut self, paragraph: &str) {
         if !self.text.is_empty() {
             self.text.push_str("\n\n");
         }
-        self.text.push_str(&link);
+        self.text.push_str(paragraph);
     }
 
     /// Visits inline links in source order. Code, escaped links, and links

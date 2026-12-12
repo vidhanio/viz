@@ -14,8 +14,10 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use viz_config::Secret;
-use viz_platform::{ChannelId, Command, DirectMessage, Event, discord::Owner};
-use viz_protocol::{BotHandle, DiscordConnection, DiscordSettings, Prompt, ThreadId, TokenSource};
+use viz_platform::{Attachment, ChannelId, Command, DirectMessage, Event, discord::Owner};
+use viz_protocol::{
+    BotHandle, DiscordConnection, DiscordSettings, Prompt, PromptAttachment, ThreadId, TokenSource,
+};
 
 use super::{
     super::{Change, StoredId, Work, Workspace, runs},
@@ -416,21 +418,30 @@ impl Workspace {
     /// often the platform repeats it. A message that cannot be queued is
     /// logged and dropped; the platform does not resend it.
     async fn receive_direct_message(&self, bot: &BotHandle, message: DirectMessage) {
-        if let Err(error) = self.queue_direct_message(bot, &message).await {
-            tracing::warn!(%error, %bot, message = %message.id, "receiving a direct message");
+        let id = message.id.clone();
+        if let Err(error) = self.queue_direct_message(bot, message).await {
+            tracing::warn!(%error, %bot, message = %id, "receiving a direct message");
         }
     }
 
     async fn queue_direct_message(
         &self,
         bot: &BotHandle,
-        message: &DirectMessage,
+        message: DirectMessage,
     ) -> Result<(), Error> {
         let home = self.bot_home(bot.clone()).await?;
-        let prompt = Prompt::new(message.text.clone());
+        let DirectMessage {
+            id,
+            channel,
+            text,
+            attachments,
+        } = message;
+        // Stored before the transaction that queues the run; one this
+        // message never needed, being a repeat, is collected unreferenced.
+        let prompt = self.stage_attachments(Prompt::new(text), attachments).await;
         let bot = bot.to_string();
-        let id = message.id.to_string();
-        let channel = message.channel.to_string();
+        let id = id.to_string();
+        let channel = channel.to_string();
         self.db
             .write(async move |tx| {
                 let seen = sqlx::query_scalar!(
@@ -465,6 +476,36 @@ impl Workspace {
                 Ok(())
             })
             .await
+    }
+}
+
+impl Workspace {
+    /// Adds `attachments` to `prompt` as stored blobs, and a note for each
+    /// one that did not come in, so the bot knows it was sent.
+    async fn stage_attachments(&self, mut prompt: Prompt, attachments: Vec<Attachment>) -> Prompt {
+        for attachment in attachments {
+            let missed = match attachment {
+                Attachment::Received { name, mime, bytes } => {
+                    match self.put_blob(name.clone(), mime.clone(), bytes).await {
+                        Ok(stored) => {
+                            prompt.append_attachment(PromptAttachment {
+                                id: stored.reference.blob,
+                                name,
+                                mime,
+                            });
+                            continue;
+                        }
+                        Err(error) => (name, viz_rpc::report(&error)),
+                    }
+                }
+                Attachment::Missed { name, reason } => (name, reason),
+            };
+            let (name, reason) = missed;
+            prompt.append_paragraph(&format!(
+                "(The owner attached {name}, which did not come in: {reason}.)"
+            ));
+        }
+        prompt
     }
 }
 
