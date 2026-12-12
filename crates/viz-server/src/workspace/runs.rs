@@ -1148,11 +1148,36 @@ async fn release_without_entry(
     Ok(())
 }
 
-/// Settles the runs a stopped daemon left running and queues a continuation
-/// for each one the user had not stopped, so work in progress resumes on its
-/// own once the daemon is back. The harness reloads its saved session and is
-/// asked to continue; questions it was waiting on are withdrawn, and it asks
-/// again if it still needs them.
+/// A resume is the third silent interruption if the last two turns were
+/// interrupted, the second was itself a resume, and no agent transcript or
+/// tool update was committed since the first began. A fresh prompt starts
+/// its own sequence. Settlement order follows execution even when queued
+/// prompts take priority over resumes.
+async fn resume_limit_reached(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
+    let thread_key = thread.stored();
+    Ok(sqlx::query_scalar!(
+        r#"WITH recent AS (
+               SELECT kind, status, prompt_entry, end_entry FROM runs
+               WHERE thread = ?1 AND end_entry IS NOT NULL
+               ORDER BY end_entry DESC LIMIT 2
+           )
+           SELECT EXISTS (
+               SELECT 1 FROM recent first JOIN recent second ON first.end_entry < second.end_entry
+               WHERE first.status = 'interrupted' AND second.status = 'interrupted'
+                 AND second.kind = 'resume'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM entries WHERE thread = ?1 AND id > first.prompt_entry
+                       AND kind IN ('transcript', 'tool_update')
+                 )
+           ) AS "reached!: bool""#,
+        thread_key,
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+/// Settles interrupted turns and continues work unless the user stopped it
+/// or repeated interruptions exhausted automatic recovery.
 pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
     requests::withdraw_pending(db, None, viz_protocol::Withdrawal::Restarted).await?;
     // The work died with the harness processes that owned it.
@@ -1170,11 +1195,20 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
     for row in running {
         let run = RunId::from_stored(&row.id)?;
         let thread = ThreadId::from_stored(&row.thread)?;
-        settle_simple(db, thread, run, Settlement::interrupted(), false).await?;
+        let origin = Origin::parse(&row.kind)?;
+        let mut settlement = Settlement::interrupted();
+        if row.stopped == 0 && origin == Origin::Resume && resume_limit_reached(db, thread).await? {
+            settlement.end.error = Some(
+                "Stopped resuming after 3 interruptions without progress. Send a message to continue.".into(),
+            );
+            settle_simple(db, thread, run, settlement, false).await?;
+            continue;
+        }
+        settle_simple(db, thread, run, settlement, false).await?;
         // A prompt a v2 harness accepted is in its session, so the resume
         // only continues it. Otherwise it may not have reached the harness,
         // and a resume that was itself retrying one keeps retrying it.
-        let retries = match Origin::parse(&row.kind)? {
+        let retries = match origin {
             Origin::Prompt | Origin::Reminder | Origin::Schedule | Origin::Message
                 if !row.accepted =>
             {

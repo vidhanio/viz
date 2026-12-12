@@ -1078,3 +1078,88 @@ async fn an_accepted_v2_prompt_continues_without_a_resend() {
     );
     sim.ws.shutdown().await;
 }
+
+#[tokio::test]
+async fn recovery_stops_after_three_silent_interruptions() {
+    use viz_protocol::{Body, EntryAnchor, EntryData, Segment, TranscriptEntry};
+
+    use super::transcript::PreparedEntry;
+
+    let mut sim = Sim::echo().await;
+    let thread = sim
+        .seed_thread("echo", threads::SavedSession::default())
+        .await;
+    sim.seed_run(thread, "queued", "original").await;
+
+    // Claim each queued continuation without letting the harness finish it.
+    // Output on the third attempt buys another three silent attempts.
+    for attempt in 1..=6 {
+        let (_, head) = sim
+            .ws
+            .db
+            .read(async move |db| runs::next(db, thread).await)
+            .await
+            .expect("read queue");
+        let head = head
+            .expect("work queued")
+            .stage(&sim.ws.blobs)
+            .await
+            .expect("stage");
+        let claimed = sim
+            .ws
+            .db
+            .write(async move |tx| head.start(tx, thread).await)
+            .await
+            .expect("start")
+            .expect("claimed");
+        if attempt > 1 {
+            assert_eq!(claimed.prompt, Prompt::new(runs::RESUME_PROMPT));
+        }
+        if attempt == 3 {
+            sim.ws
+                .db
+                .write(async move |tx| {
+                    PreparedEntry::inline(&EntryData::Transcript(TranscriptEntry {
+                        key: "answer".into(),
+                        order: 0,
+                        body: Body::Text(Segment {
+                            text: "partial answer".into(),
+                            message: "answer".into(),
+                            started_at: None,
+                            ended_at: None,
+                        }),
+                    }))?
+                    .insert(tx, thread, None)
+                    .await?;
+                    Ok(())
+                })
+                .await
+                .expect("commit progress");
+        }
+        sim = sim.restart().await.0;
+    }
+    assert_eq!(sim.run_count(thread).await, 6, "no seventh attempt");
+    let page = sim
+        .ws
+        .entries(thread, EntryAnchor::Latest, 1)
+        .await
+        .expect("read last entry");
+    assert!(matches!(&page.entries.last().expect("settlement").data,
+        EntryData::Run(end) if end.error.as_deref().is_some_and(|error| error.contains("3 interruptions without progress"))));
+
+    let (sim, supervisor) = sim.restart().await;
+    sim.ws.resume(supervisor);
+    sim.ws
+        .send(
+            &CallCtx::operator(Principal::Local),
+            SendInput {
+                thread,
+                prompt: Some(Prompt::new("try again")),
+                request_id: Some(IdempotencyKey::generate()),
+            },
+        )
+        .await
+        .expect("send new input");
+    sim.settle(thread).await;
+    assert!(matches!(sim.executed().as_slice(), [prompt] if prompt.ends_with("try again")));
+}
