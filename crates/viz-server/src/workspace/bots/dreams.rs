@@ -105,6 +105,13 @@ enum Due {
 }
 
 impl Due {
+    const fn now(&self) -> Option<&Trigger> {
+        match self {
+            Self::Now(trigger) => Some(trigger),
+            Self::Later(_) | Self::Never => None,
+        }
+    }
+
     const fn later(&self) -> Option<Timestamp> {
         match self {
             Self::Later(at) => Some(*at),
@@ -122,6 +129,9 @@ enum Trigger {
     Idle { after: EntryId },
     /// The bot's dream cron had this occurrence.
     Schedule { at: Timestamp },
+    /// The bot's home compacted its context in this entry, so what the
+    /// harness dropped is told to a dream while its notes still hold it.
+    Compaction { entry: EntryId },
 }
 
 impl Trigger {
@@ -130,6 +140,7 @@ impl Trigger {
             Self::Manual { .. } => "manual",
             Self::Idle { .. } => "idle",
             Self::Schedule { .. } => "schedule",
+            Self::Compaction { .. } => "compaction",
         }
     }
 
@@ -138,6 +149,7 @@ impl Trigger {
             Self::Manual { request } => request.to_string(),
             Self::Idle { after } => after.to_string(),
             Self::Schedule { at } => at.to_string(),
+            Self::Compaction { entry } => entry.to_string(),
         }
     }
 }
@@ -352,6 +364,32 @@ struct HomeActivity {
     /// Its newest entry, and when it was written, when no dream was told of
     /// it and the home has nothing queued or running.
     untold: Option<(EntryId, Timestamp)>,
+    /// Its newest completed compaction no dream was told of, once the home
+    /// has nothing queued or running.
+    compacted: Option<EntryId>,
+}
+
+impl HomeActivity {
+    /// Due once the home has been idle for `after` since activity no dream
+    /// was told of.
+    fn idle(&self, after: SignedDuration, now: Timestamp) -> Due {
+        let Some((entry, at)) = self.untold else {
+            return Due::Never;
+        };
+        let ready = at.checked_add(after).unwrap_or(Timestamp::MAX);
+        if ready <= now {
+            Due::Now(Trigger::Idle { after: entry })
+        } else {
+            Due::Later(ready)
+        }
+    }
+
+    /// Due once the home compacted its context since the last dream it was
+    /// told of.
+    fn compacted(&self) -> Due {
+        self.compacted
+            .map_or(Due::Never, |entry| Due::Now(Trigger::Compaction { entry }))
+    }
 }
 
 /// A `dreams` row the timer task moves on.
@@ -399,10 +437,10 @@ impl Workspace {
     }
 
     /// Starts each bot's dream that is due by `now`: at its dream cron's
-    /// occurrence, or once its home was idle long enough after activity no
-    /// dream was told of. Returns when to look next: the soonest of those
-    /// still to come, or `retry` when one could not start. Adds to `watch`
-    /// the homes whose activity may start one.
+    /// occurrence, once its home was idle long enough after activity no
+    /// dream was told of, or once its home compacted its context. Returns when
+    /// to look next: the soonest of those still to come, or `retry` when one
+    /// could not start. Adds to `watch` the homes whose activity may start one.
     pub(super) async fn start_due_dreams(
         &self,
         now: Timestamp,
@@ -417,24 +455,28 @@ impl Workspace {
                 Some(timing) => self.scheduled_dream(&bot, timing, now, first_seen).await?,
                 None => Due::Never,
             };
-            let idle = match dreaming.idle {
-                DreamIdle::After { after } => self.idle_dream(&bot, after, now, watch).await?,
-                DreamIdle::Never | DreamIdle::Invalid { .. } => Due::Never,
+            let home = self.home_activity(&bot).await?;
+            if let Some(home) = &home {
+                watch.push(Work::Thread(home.thread));
+            }
+            let idle = match (dreaming.idle, &home) {
+                (DreamIdle::After { after }, Some(home)) => home.idle(after, now),
+                (DreamIdle::After { .. } | DreamIdle::Never | DreamIdle::Invalid { .. }, _) => {
+                    Due::Never
+                }
             };
-            match (scheduled, idle) {
-                (Due::Now(trigger), _) | (_, Due::Now(trigger)) => {
-                    if let Err(error) = self.begin_dream(bot.clone(), trigger).await {
-                        tracing::warn!(%error, %bot, "starting a due dream");
-                        next = next.into_iter().chain([retry]).min();
-                    }
+            let compacted = home.as_ref().map_or(Due::Never, HomeActivity::compacted);
+            let due = [scheduled, idle, compacted];
+            if let Some(trigger) = due.iter().find_map(Due::now) {
+                if let Err(error) = self.begin_dream(bot.clone(), trigger.clone()).await {
+                    tracing::warn!(%error, %bot, "starting a due dream");
+                    next = next.into_iter().chain([retry]).min();
                 }
-                (scheduled, idle) => {
-                    next = next
-                        .into_iter()
-                        .chain(scheduled.later())
-                        .chain(idle.later())
-                        .min();
-                }
+            } else {
+                next = next
+                    .into_iter()
+                    .chain(due.iter().filter_map(Due::later))
+                    .min();
             }
         }
         Ok(next)
@@ -459,31 +501,6 @@ impl Workspace {
             (Some(at), _) => Due::Now(Trigger::Schedule { at }),
             (None, Some(next)) => Due::Later(next),
             (None, None) => Due::Never,
-        })
-    }
-
-    /// Whether `bot`'s home has been idle for `after` since activity no
-    /// dream was told of. Adds its home to `watch`, since its runs may make
-    /// it so.
-    async fn idle_dream(
-        &self,
-        bot: &BotHandle,
-        after: SignedDuration,
-        now: Timestamp,
-        watch: &mut Vec<Work>,
-    ) -> Result<Due, Error> {
-        let Some(home) = self.home_activity(bot).await? else {
-            return Ok(Due::Never);
-        };
-        watch.push(Work::Thread(home.thread));
-        let Some((entry, at)) = home.untold else {
-            return Ok(Due::Never);
-        };
-        let ready = at.checked_add(after).unwrap_or(Timestamp::MAX);
-        Ok(if ready <= now {
-            Due::Now(Trigger::Idle { after: entry })
-        } else {
-            Due::Later(ready)
         })
     }
 
@@ -560,6 +577,21 @@ impl Workspace {
                 )
                 .fetch_optional(&mut *db)
                 .await?;
+                let compacted = sqlx::query_scalar!(
+                    "SELECT e.id FROM entries e
+                     WHERE e.thread = ?1
+                       AND json_extract(e.data, '$.transcript.body.compaction.status') = 'completed'
+                       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread = ?1
+                                       AND r.status IN ('queued', 'running'))
+                       AND e.id > coalesce((SELECT max(through) FROM dreams WHERE bot = ?2), x'')
+                     ORDER BY e.id DESC LIMIT 1",
+                    thread_key,
+                    handle
+                )
+                .fetch_optional(&mut *db)
+                .await?
+                .map(|entry| EntryId::from_stored(&entry))
+                .transpose()?;
                 let untold = match newest {
                     Some(newest) => {
                         let entry = EntryId::from_stored(&newest)?;
@@ -567,7 +599,11 @@ impl Workspace {
                     }
                     None => None,
                 };
-                Ok(Some(HomeActivity { thread, untold }))
+                Ok(Some(HomeActivity {
+                    thread,
+                    untold,
+                    compacted,
+                }))
             })
             .await
     }

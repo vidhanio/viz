@@ -254,6 +254,13 @@ def dispatch(method, params):
                     "content": {"type": "text", "text": piece},
                 })
                 hold(f"{gate}-{step}")
+        if prompt == "compact":
+            update(params["sessionId"], {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "compaction-1",
+                "status": "completed",
+                "summary": [{"type": "text", "text": "kept the gist"}],
+            })
         if prompt.startswith("paced "):
             paced(params["sessionId"], prompt.removeprefix("paced "))
         if prompt == "background":

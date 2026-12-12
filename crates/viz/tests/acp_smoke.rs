@@ -2490,6 +2490,43 @@ async fn a_bot_dreams_after_untold_activity_and_on_its_cron() -> Result<()> {
     result.context("dream trigger test timed out")?
 }
 
+/// A bot whose home compacts its context dreams once of it, though it
+/// never dreams on idle and has no dream cron.
+#[tokio::test]
+async fn a_bot_dreams_once_after_its_home_compacts() -> Result<()> {
+    let daemon = Daemon::new()?;
+    let endpoint = daemon.endpoint();
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &endpoint).await?;
+        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
+        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
+        settings.push_str("\n[dream]\nafter_idle = \"never\"\n");
+        fs::write(repo.join("bot.toml"), settings)?;
+        let (_, home) = daemon
+            .cli_json(&["bot", "home", "--json", "keeper"])
+            .await?;
+        let home: ThreadId = home["thread"].as_str().context("no home thread")?.parse()?;
+        complete(&client, home, "hello").await?;
+        complete(&client, home, "compact").await?;
+        settled_dreams(&daemon, "keeper", 1).await?;
+        // Long enough for the timer to look again, were it to dream twice.
+        time::sleep(Duration::from_secs(2)).await;
+        let (_, listed) = daemon
+            .cli_json(&["bot", "dreams", "--json", "keeper"])
+            .await?;
+        ensure!(
+            listed.as_array().map(Vec::len) == Some(1),
+            "one compaction dreamt other than once: {listed}"
+        );
+        Ok(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("compaction dream test timed out")?
+}
+
 /// The states of `bot`'s dreams once at least `count` have settled, oldest
 /// first.
 async fn settled_dreams(
