@@ -37,7 +37,7 @@ pub use bots::{
     CancelReminder, CreateBot, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList,
     DreamSettings, DreamState, ListBots, ListDreams, ListReminders, OpenBotHome, ReadBotHistory,
     Reminder, ReminderList, ReminderState, RevertBot, ScheduleTiming, SetReminder, ShowBot,
-    StartDream, TokenSource,
+    StartDream, TokenSource, UnsentPart, UnsentState,
 };
 pub use catalog::{
     AgentInfo, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree, WorktreeTarget,

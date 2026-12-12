@@ -446,29 +446,86 @@ BEGIN
 END;
 
 -- A Discord direct message a bot received from its owner, by Discord's ID,
--- so a repeated gateway event queues it once. `channel` is the DM it came
--- in. Its run is gone once its thread is.
+-- so a repeated gateway event is taken once. `channel` is the DM it came in.
 CREATE TABLE discord_messages (
     bot TEXT NOT NULL CHECK (length(bot) BETWEEN 1 AND 32),
     message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 32),
     channel TEXT NOT NULL CHECK (length(channel) BETWEEN 1 AND 32),
-    run BLOB UNIQUE REFERENCES runs(id) ON DELETE SET NULL,
     PRIMARY KEY (bot, message)
 ) STRICT;
 
-CREATE TRIGGER discord_messages_queue_a_message_run
-BEFORE INSERT ON discord_messages
-WHEN NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind = 'message')
-BEGIN
-    SELECT RAISE(ABORT, 'a received message queues a message run');
-END;
-
 CREATE TRIGGER discord_messages_are_fixed
 BEFORE UPDATE ON discord_messages
-WHEN new.bot IS NOT old.bot OR new.message IS NOT old.message
-  OR new.channel IS NOT old.channel OR new.run IS NOT NULL
 BEGIN
-    SELECT RAISE(ABORT, 'a received message only loses its run');
+    SELECT RAISE(ABORT, 'a received message is fixed');
+END;
+
+-- The received message a run answers in its DM: the message run it queued,
+-- and each continuation of that run's work.
+CREATE TABLE discord_destinations (
+    run BLOB PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    bot TEXT NOT NULL,
+    message TEXT NOT NULL,
+    FOREIGN KEY (bot, message) REFERENCES discord_messages(bot, message)
+) STRICT;
+
+CREATE INDEX discord_destinations_message ON discord_destinations(bot, message);
+
+CREATE TRIGGER discord_destinations_answer_a_message
+BEFORE INSERT ON discord_destinations
+WHEN NOT EXISTS (SELECT 1 FROM runs WHERE id = new.run AND kind IN ('message', 'resume'))
+BEGIN
+    SELECT RAISE(ABORT, 'a message or its continuation answers a message');
+END;
+
+CREATE TRIGGER discord_destinations_are_fixed
+BEFORE UPDATE ON discord_destinations
+BEGIN
+    SELECT RAISE(ABORT, 'a destination is fixed');
+END;
+
+-- One part of a bot's answer to a received message, decided in the
+-- transaction that settled the run answering it, and sent to the message's
+-- DM in order. `attempted` is when the first send began, recorded before
+-- it: a send cut short or lost is sent again with the same nonce while
+-- Discord still deduplicates it, and is `uncertain` after. `failed` is a
+-- send Discord refused. `sent` is Discord's ID for it.
+CREATE TABLE discord_outbox (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    bot TEXT NOT NULL,
+    answers TEXT NOT NULL,
+    part INTEGER NOT NULL CHECK (part >= 0),
+    channel TEXT NOT NULL CHECK (length(channel) BETWEEN 1 AND 32),
+    text TEXT NOT NULL CHECK (length(text) > 0),
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'sending', 'sent', 'uncertain', 'failed')),
+    attempted INTEGER,
+    sent TEXT CHECK (length(sent) BETWEEN 1 AND 32),
+    error TEXT,
+    UNIQUE (bot, answers, part),
+    FOREIGN KEY (bot, answers) REFERENCES discord_messages(bot, message),
+    CHECK ((state = 'sent') = (sent IS NOT NULL)),
+    CHECK ((state = 'pending') = (attempted IS NULL)),
+    CHECK ((state = 'failed') = (error IS NOT NULL))
+) STRICT;
+
+CREATE INDEX discord_outbox_unsent ON discord_outbox(bot, id)
+    WHERE state IN ('pending', 'sending');
+
+CREATE TRIGGER discord_outbox_keeps_what_it_sends
+BEFORE UPDATE ON discord_outbox
+WHEN new.id IS NOT old.id OR new.bot IS NOT old.bot OR new.answers IS NOT old.answers
+  OR new.part IS NOT old.part OR new.channel IS NOT old.channel OR new.text IS NOT old.text
+  OR (old.attempted IS NOT NULL AND new.attempted IS NOT old.attempted)
+BEGIN
+    SELECT RAISE(ABORT, 'an outbox part keeps what it sends');
+END;
+
+CREATE TRIGGER discord_outbox_settles_once
+BEFORE UPDATE OF state ON discord_outbox
+WHEN old.state IN ('sent', 'uncertain', 'failed') AND new.state IS NOT old.state
+BEGIN
+    SELECT RAISE(ABORT, 'a settled outbox part stays settled');
 END;
 
 -- A bot's dream: a thread working in a worktree of the bot's repository,

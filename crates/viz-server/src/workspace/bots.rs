@@ -29,6 +29,7 @@ use crate::{error::Error, rpc::CallCtx};
 
 pub(super) mod context;
 mod dreams;
+pub(in crate::workspace) mod outbox;
 pub(crate) mod platforms;
 pub(crate) mod reminders;
 mod schedules;
@@ -130,6 +131,7 @@ impl Definition {
                 },
             },
             discord: None,
+            unsent: Vec::new(),
         }
     }
 }
@@ -574,6 +576,7 @@ impl Workspace {
         let mut connections = self.platforms.connections().await;
         for bot in &mut bots {
             bot.discord = connections.remove(&bot.handle);
+            bot.unsent = self.unsent(&bot.handle).await?;
         }
         Ok(bots)
     }
@@ -582,6 +585,7 @@ impl Workspace {
     pub(crate) async fn show_bot(&self, handle: BotHandle) -> Result<Bot, Error> {
         let mut bot = self.bots.show(handle).await?;
         bot.discord = self.platforms.connections().await.remove(&bot.handle);
+        bot.unsent = self.unsent(&bot.handle).await?;
         Ok(bot)
     }
 

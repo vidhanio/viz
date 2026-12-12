@@ -8,6 +8,8 @@ pub mod discord;
 
 use std::fmt;
 
+use tokio::sync::oneshot;
+
 /// A platform's own ID for a message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageId(String);
@@ -56,4 +58,28 @@ pub enum Event {
     Connected,
     /// The owner wrote to the bot.
     Message(DirectMessage),
+}
+
+/// What the server asks a connection to do.
+#[derive(Debug)]
+pub enum Command {
+    /// Sends `text` to `channel`. Sending again with the same `nonce` soon
+    /// after returns the message sent first instead of a second one.
+    Send {
+        channel: ChannelId,
+        text: String,
+        nonce: String,
+        sent: oneshot::Sender<Result<MessageId, SendError>>,
+    },
+}
+
+/// Why a message may not have been sent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SendError {
+    /// The platform refused it: it was not sent.
+    #[error("refused: {0}")]
+    Refused(String),
+    /// The request did not get an answer: it may have been sent.
+    #[error("{0}")]
+    Unanswered(String),
 }

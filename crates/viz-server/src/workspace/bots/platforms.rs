@@ -11,10 +11,10 @@ use std::{collections::BTreeMap, fmt, future::Future, pin::Pin, sync::Arc, time:
 
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use viz_config::Secret;
-use viz_platform::{DirectMessage, Event, discord::Owner};
+use viz_platform::{Command, DirectMessage, Event, discord::Owner};
 use viz_protocol::{BotHandle, DiscordConnection, DiscordSettings, Prompt, TokenSource};
 
 use super::super::{StoredId as _, Workspace, runs};
@@ -88,11 +88,13 @@ pub(crate) type Connection = Pin<Box<dyn Future<Output = Result<(), String>> + S
 
 /// How the server connects a bot's account: Discord itself, or a stand-in.
 pub(crate) trait Connector: fmt::Debug + Send + Sync {
-    /// Connects `account`, sending `events` what it reports.
+    /// Connects `account`, sending `events` what it reports and carrying out
+    /// `commands`.
     fn connect(
         &self,
         account: Account,
         events: mpsc::UnboundedSender<Event>,
+        commands: mpsc::UnboundedReceiver<Command>,
         closing: CancellationToken,
     ) -> Connection;
 }
@@ -106,10 +108,11 @@ impl Connector for Discord {
         &self,
         account: Account,
         events: mpsc::UnboundedSender<Event>,
+        commands: mpsc::UnboundedReceiver<Command>,
         closing: CancellationToken,
     ) -> Connection {
         Box::pin(async move {
-            viz_platform::discord::connect(&account.token, account.owner, events, closing)
+            viz_platform::discord::connect(&account.token, account.owner, events, commands, closing)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -233,7 +236,7 @@ impl Workspace {
     }
 
     /// Starts, restarts and stops connections to match bots' settings now.
-    async fn reconcile_links(&self, links: &mut Links) {
+    async fn reconcile_links(self: &Arc<Self>, links: &mut Links) {
         let settings = match self.bots.settings().await {
             Ok(settings) => settings,
             Err(error) => {
@@ -268,11 +271,12 @@ impl Workspace {
         }
     }
 
-    fn start_link(&self, links: &mut Links, bot: BotHandle, account: Account) -> Link {
+    fn start_link(self: &Arc<Self>, links: &mut Links, bot: BotHandle, account: Account) -> Link {
         links.generations += 1;
         let generation = links.generations;
         let stop = self.closing.child_token();
         let task = LinkTask {
+            workspace: Arc::clone(self),
             connector: Arc::clone(&links.connector),
             account: account.clone(),
             bot,
@@ -280,7 +284,8 @@ impl Workspace {
             reports: links.reports.clone(),
             stop: stop.clone(),
         };
-        self.jobs.spawn(task.run());
+        let changes = self.subscribe();
+        self.jobs.spawn(task.run(changes));
         Link::Running {
             account,
             generation,
@@ -311,8 +316,9 @@ impl Workspace {
     }
 }
 
-/// One bot's connection, run as its own task.
+/// One bot's connection and its deliveries, run as its own task.
 struct LinkTask {
+    workspace: Arc<Workspace>,
     connector: Arc<dyn Connector>,
     account: Account,
     bot: BotHandle,
@@ -322,14 +328,28 @@ struct LinkTask {
 }
 
 impl LinkTask {
-    /// Connects, and connects again after each failure, until `stop`.
-    async fn run(self) {
+    /// Keeps the connection and sends the bot's outbox through it, until
+    /// `stop`. `changes` is subscribed before the outbox is first read.
+    async fn run(self, changes: tokio::sync::broadcast::Receiver<super::super::Change>) {
+        let (current, deliveries) = watch::channel(None);
+        tokio::join!(
+            self.connect(&current),
+            self.workspace
+                .deliver(&self.bot, changes, deliveries, &self.stop),
+        );
+    }
+
+    /// Connects, and connects again after each failure, until `stop`,
+    /// publishing each connection's commands as `current`.
+    async fn connect(&self, current: &watch::Sender<Option<mpsc::UnboundedSender<Command>>>) {
         let mut pause = FIRST_PAUSE;
         loop {
             let (events, mut inbox) = mpsc::unbounded_channel();
+            let (commands, orders) = mpsc::unbounded_channel();
+            current.send_replace(Some(commands));
             let mut connection =
                 self.connector
-                    .connect(self.account.clone(), events, self.stop.clone());
+                    .connect(self.account.clone(), events, orders, self.stop.clone());
             let ended = loop {
                 tokio::select! {
                     ended = &mut connection => break ended,
@@ -341,6 +361,7 @@ impl LinkTask {
                     }
                 }
             };
+            current.send_replace(None);
             while let Ok(event) = inbox.try_recv() {
                 self.report(ReportKind::Event(event));
             }
@@ -405,15 +426,21 @@ impl Workspace {
                 if seen.is_some() {
                     return Ok(());
                 }
+                sqlx::query!(
+                    "INSERT INTO discord_messages (bot, message, channel) VALUES (?1, ?2, ?3)",
+                    bot,
+                    id,
+                    channel
+                )
+                .execute(&mut **tx)
+                .await?;
                 let run = runs::enqueue_message(tx, home, &prompt).await?;
                 let run_key = run.stored();
                 sqlx::query!(
-                    "INSERT INTO discord_messages (bot, message, channel, run)
-                     VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO discord_destinations (run, bot, message) VALUES (?1, ?2, ?3)",
+                    run_key,
                     bot,
-                    id,
-                    channel,
-                    run_key
+                    id
                 )
                 .execute(&mut **tx)
                 .await?;

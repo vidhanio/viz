@@ -23,3 +23,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

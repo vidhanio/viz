@@ -7056,6 +7056,7 @@ dependencies = [
 name = "viz-platform"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "secrecy 0.10.3",
  "serenity",
  "thiserror 2.0.21",

@@ -15,6 +15,34 @@ pub struct Bot {
     pub definition: BotDefinition,
     /// Its Discord connection, when its `bot.toml` has a `[discord]` table.
     pub discord: Option<DiscordConnection>,
+    /// The parts of its Discord answers not known to be sent, oldest first.
+    pub unsent: Vec<UnsentPart>,
+}
+
+/// A part of a bot's answer to a Discord message that is not known to have
+/// been sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentPart {
+    /// Discord's ID for the message it answers.
+    pub answers: String,
+    pub part: u32,
+    pub text: String,
+    pub state: UnsentState,
+}
+
+/// Why a part is not known to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsentState {
+    /// It waits for its turn or a connection.
+    Pending,
+    /// It is being sent, or sent again after a send went unanswered.
+    Sending,
+    /// Its send went unanswered too long ago to retry safely; it may or may
+    /// not have arrived.
+    Uncertain,
+    /// Discord refused it.
+    Failed { error: String },
 }
 
 /// How a bot's Discord connection is doing.

@@ -3,9 +3,9 @@
 
 use std::{fs, sync::Arc, time::Duration};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use viz_platform::{ChannelId, DirectMessage, Event, MessageId};
+use viz_platform::{ChannelId, Command, DirectMessage, Event, MessageId, SendError};
 use viz_protocol::{BotHandle, DiscordConnection, EntryAnchor, EntryData, PromptCause, ThreadId};
 
 use super::{RUN_TIMEOUT, Sim, StoredId as _};
@@ -21,6 +21,15 @@ struct FakeDiscord {
 struct FakeConnection {
     account: Account,
     events: mpsc::UnboundedSender<Event>,
+    commands: mpsc::UnboundedReceiver<Command>,
+}
+
+/// A send the server asked the fake Discord for, its outcome still owed.
+struct Send {
+    channel: ChannelId,
+    text: String,
+    nonce: String,
+    sent: oneshot::Sender<Result<MessageId, SendError>>,
 }
 
 impl Connector for FakeDiscord {
@@ -28,9 +37,14 @@ impl Connector for FakeDiscord {
         &self,
         account: Account,
         events: mpsc::UnboundedSender<Event>,
+        commands: mpsc::UnboundedReceiver<Command>,
         closing: CancellationToken,
     ) -> Connection {
-        let opened = self.connections.send(FakeConnection { account, events });
+        let opened = self.connections.send(FakeConnection {
+            account,
+            events,
+            commands,
+        });
         Box::pin(async move {
             if opened.is_err() {
                 return Err("the simulation stopped listening".to_owned());
@@ -44,6 +58,27 @@ impl Connector for FakeDiscord {
 impl FakeConnection {
     fn send(&self, event: Event) {
         self.events.send(event).expect("the server listens");
+    }
+
+    /// The next send the server asks for.
+    async fn next_send(&mut self) -> Send {
+        let command = tokio::time::timeout(RUN_TIMEOUT, self.commands.recv())
+            .await
+            .expect("a send in time")
+            .expect("the connection is open");
+        match command {
+            Command::Send {
+                channel,
+                text,
+                nonce,
+                sent,
+            } => Send {
+                channel,
+                text,
+                nonce,
+                sent,
+            },
+        }
     }
 
     fn message(&self, id: &str, text: &str) {
@@ -194,4 +229,134 @@ async fn an_owners_direct_messages_each_run_once_in_the_bots_home() {
     discord.message("2", "second");
     discord.message("3", "third");
     assert_eq!(received(&sim, home, 3).await, ["1", "2", "3"]);
+}
+
+/// The state of `keeper`'s outbox parts, oldest first.
+async fn outbox(sim: &Sim) -> Vec<String> {
+    sim.ws
+        .db
+        .read(async |db| {
+            Ok(
+                sqlx::query_scalar!("SELECT state FROM discord_outbox ORDER BY id")
+                    .fetch_all(&mut *db)
+                    .await?,
+            )
+        })
+        .await
+        .expect("read the outbox")
+}
+
+/// Waits until `keeper`'s outbox parts are in `states`.
+async fn outbox_is(sim: &Sim, states: &[&str]) {
+    let reached = tokio::time::timeout(RUN_TIMEOUT, async {
+        loop {
+            if outbox(sim).await == states {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let last = outbox(sim).await;
+    assert!(
+        reached.is_ok(),
+        "the outbox never became {states:?}: {last:?}"
+    );
+}
+
+/// A run answering a direct message sends its final answer to that DM once.
+/// A send whose reply is lost to a restart is sent again with the same
+/// nonce, so Discord keeps one message. A send cut short too long ago is
+/// left uncertain rather than risk a second message, and an answer to the
+/// viz user stays in viz.
+#[tokio::test]
+async fn a_bots_answer_reaches_its_dm_once_across_a_lost_reply() {
+    let (sim, mut opened, keeper, home) = connected().await;
+    let mut discord = opened.recv().await.expect("a connection");
+    discord.send(Event::Connected);
+    discord.message("1", "hello");
+
+    let first = discord.next_send().await;
+    assert_eq!(
+        first.channel.as_str(),
+        "dm",
+        "the answer went to another DM"
+    );
+    assert!(
+        first.text.contains("hello"),
+        "the answer is not the run's: {}",
+        first.text
+    );
+    // The reply is lost: the server restarts before Discord answers.
+    drop(first.sent);
+    let (sim, supervisor) = sim.restart().await;
+    sim.ws.resume(supervisor);
+    let mut discord = opened.recv().await.expect("a connection after restart");
+    discord.send(Event::Connected);
+    let again = discord.next_send().await;
+    assert_eq!(
+        again.nonce, first.nonce,
+        "the resend is not deduplicated by Discord"
+    );
+    assert_eq!(again.text, first.text);
+    again
+        .sent
+        .send(Ok(MessageId::new("900".to_owned())))
+        .expect("the server waits");
+    outbox_is(&sim, &["sent"]).await;
+
+    // A send that began long ago, cut short: past Discord's window.
+    sim.ws
+        .db
+        .write(async |tx| {
+            sqlx::query!("INSERT INTO discord_messages (bot, message, channel) VALUES ('keeper', '2', 'dm')")
+                .execute(&mut **tx)
+                .await?;
+            let id = uuid::Uuid::now_v7();
+            let id_key = id.as_bytes().as_slice();
+            let attempted = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)).as_millisecond();
+            sqlx::query!(
+                "INSERT INTO discord_outbox (id, bot, answers, part, channel, text, state, attempted)
+                 VALUES (?1, 'keeper', '2', 0, 'dm', 'stale', 'sending', ?2)",
+                id_key,
+                attempted
+            )
+            .execute(&mut **tx)
+            .await?;
+            Ok(())
+        })
+        .await
+        .expect("record a stale send");
+    outbox_is(&sim, &["sent", "uncertain"]).await;
+
+    let ctx = crate::rpc::CallCtx::operator(crate::rpc::Principal::Local);
+    sim.ws
+        .send(
+            &ctx,
+            viz_protocol::SendInput {
+                thread: home,
+                prompt: Some(viz_protocol::Prompt::new("from viz")),
+                request_id: None,
+            },
+        )
+        .await
+        .expect("send from viz");
+    sim.settle(home).await;
+    assert!(
+        discord.commands.try_recv().is_err(),
+        "an answer to viz, or an uncertain part, was sent to Discord"
+    );
+    assert_eq!(outbox(&sim).await, ["sent", "uncertain"]);
+    let shown = sim.ws.show_bot(keeper).await.expect("show the bot");
+    assert!(
+        matches!(
+            shown.unsent.as_slice(),
+            [viz_protocol::UnsentPart {
+                state: viz_protocol::UnsentState::Uncertain,
+                ..
+            }]
+        ),
+        "the uncertain part is not shown: {:?}",
+        shown.unsent
+    );
 }

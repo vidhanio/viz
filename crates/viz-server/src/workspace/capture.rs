@@ -60,6 +60,9 @@ pub(crate) enum Work {
     /// A dream started or moved on, or a bot's home appeared or went. The
     /// timer task rechecks bots' dreams.
     Dreams,
+    /// A bot's Discord outbox changed. Each bot's connection rechecks what it
+    /// has to send.
+    Outbox,
 }
 
 /// What a captured column's value names.
@@ -90,6 +93,8 @@ enum Names {
     Reminder,
     /// A dream's ID: the row is work for the timer task.
     Dream,
+    /// A bot's handle: the row is work for its connection.
+    Outbox,
     /// A checkout path. Changing the value changes checkout membership.
     Checkout,
     /// A bot's handle, whose home the row is. Its home appearing or going is
@@ -101,7 +106,7 @@ impl Names {
     /// The declared column type the value is read as.
     const fn column_type(self) -> &'static str {
         match self {
-            Self::Project | Self::Checkout | Self::Home => "TEXT",
+            Self::Project | Self::Checkout | Self::Home | Self::Outbox => "TEXT",
             Self::Summary
             | Self::State
             | Self::Entry
@@ -194,9 +199,11 @@ const TABLES: &[(&str, Disposition)] = &[
     // The timer task reads them, and a firing reaches clients as its run's
     // entry. Schedules themselves live in bots' files, which it rereads.
     ("schedule_firings", Unobserved),
-    // A thread's task reads one for its run's cause; the run's entry reaches
+    // Read for a run's cause and its answer's DM; the run's entry reaches
     // clients.
     ("discord_messages", Unobserved),
+    ("discord_destinations", Unobserved),
+    ("discord_outbox", Projected(&[("bot", Names::Outbox)])),
     ("dreams", Projected(&[("id", Names::Dream)])),
     (
         "run_requests",
@@ -387,7 +394,8 @@ impl Capture {
                 | Names::Work
                 | Names::Delegation
                 | Names::Reminder
-                | Names::Dream => {}
+                | Names::Dream
+                | Names::Outbox => {}
             }
             for value in [old, new].into_iter().flatten() {
                 touched.push(names.touched(value)?);
@@ -426,6 +434,7 @@ impl Names {
             Self::Reminder => Touched::Work(Work::Reminders),
             Self::Dream | Self::Home => Touched::Work(Work::Dreams),
             Self::Checkout => Touched::Key(Key::CheckoutPaths),
+            Self::Outbox => Touched::Work(Work::Outbox),
         })
     }
 }

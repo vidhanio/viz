@@ -14,6 +14,7 @@ use viz_protocol::{
 };
 
 use super::{
+    bots::outbox,
     columns::UsageColumns,
     prompts, requests,
     threads::{self, StoredThread},
@@ -625,11 +626,11 @@ pub(super) async fn next(
     let head = sqlx::query!(
         "SELECT r.id, r.kind, r.prompt_text, r.prompt_entry, r.retries,
                 rem.id AS reminder, f.name AS \"schedule?\", f.scheduled AS \"scheduled?\",
-                m.message AS \"message?\"
+                d.message AS \"message?\"
          FROM runs r
          LEFT JOIN reminders rem ON rem.run = r.id
          LEFT JOIN schedule_firings f ON f.run = r.id
-         LEFT JOIN discord_messages m ON m.run = r.id
+         LEFT JOIN discord_destinations d ON d.run = r.id
          WHERE r.thread = ?1 AND r.status = 'queued'
            AND NOT EXISTS (SELECT 1 FROM thread_configurations c
                            WHERE c.thread = r.thread
@@ -1047,6 +1048,7 @@ async fn settle(
     let failure = end.failure.as_ref();
     let run_key = run.stored();
     let ended_status = encode_status(ended);
+    let answer = end.answer.clone();
     let answer_value = end.answer;
     let error_value = end.error;
     let entry_key = entry.stored();
@@ -1084,6 +1086,11 @@ async fn settle(
     .execute(&mut *db)
     .await?;
     requests::withdraw_pending(db, Some(run), requests::on_settle(ended)).await?;
+    if ended == RunStatus::Completed
+        && let Some(answer) = answer
+    {
+        outbox::queue_answer(db, run, &answer).await?;
+    }
     threads::touch(db, thread, |current| threads::on_run_end(current, watched)).await
 }
 
@@ -1184,7 +1191,7 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
             | Origin::Message => None,
         };
         if row.stopped == 0 {
-            enqueue(
+            let continuation = enqueue(
                 db,
                 thread,
                 NewRun {
@@ -1194,6 +1201,7 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> Result<(), Error> {
                 },
             )
             .await?;
+            outbox::continue_answering(db, run, continuation).await?;
         }
     }
     Ok(())
