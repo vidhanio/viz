@@ -552,6 +552,7 @@ pub struct ReadEntry {
 pub struct EntryContent {
     /// Row revision the entry was read at.
     pub revision: u64,
+    pub reactions: Vec<crate::EntryReaction>,
     /// The whole stored entry.
     pub data: crate::EntryData,
 }

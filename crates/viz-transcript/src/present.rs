@@ -11,6 +11,15 @@ use viz_protocol::{
     UsageCost, WorkItem,
 };
 
+/// A compact chip label. Owner reactions need no prefix.
+#[must_use]
+pub fn reaction_label(reaction: &viz_protocol::EntryReaction) -> String {
+    match reaction.author {
+        viz_protocol::ReactionAuthor::Owner => reaction.emoji.clone(),
+        viz_protocol::ReactionAuthor::Bot => format!("bot {}", reaction.emoji),
+    }
+}
+
 /// Header above a prompt, omitted for ordinary user messages.
 #[must_use]
 pub fn prompt_cause_label(user: &crate::User) -> Option<String> {

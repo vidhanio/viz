@@ -91,13 +91,29 @@ pub struct EntryPage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EntryReaction {
+    pub author: ReactionAuthor,
+    pub emoji: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionAuthor {
+    Owner,
+    Bot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Entry {
     pub id: EntryId,
-    /// Revision of this row, incremented when a tool record is replaced.
+    /// Revision of this row, incremented on tool replacements and reaction
+    /// changes.
     pub rev: u64,
     /// Full stored JSON byte size when this entry was trimmed for wire
     /// projection; retrieve the complete stored row via `ReadEntry`.
     pub full: Option<u64>,
+    /// Owner first, then bot, ordered by emoji within each author.
+    pub reactions: Vec<EntryReaction>,
     pub data: EntryData,
 }
 

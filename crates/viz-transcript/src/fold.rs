@@ -31,6 +31,38 @@ impl Transcript {
         self.item_revs.get(index).copied().unwrap_or(0)
     }
 
+    /// Reactions on all entries presented together in this row.
+    pub fn reactions(
+        &self,
+        item: &TimelineItem,
+    ) -> impl Iterator<Item = &viz_protocol::EntryReaction> {
+        self.reactions
+            .get(item.key())
+            .into_iter()
+            .flat_map(|entries| entries.values().flatten())
+    }
+
+    fn update_reactions(&mut self, entry: &Entry) {
+        let Some(&index) = self.entry_indices.get(&entry.id) else {
+            return;
+        };
+        let key = self.items[index].key();
+        if entry.reactions.is_empty() {
+            if let Some(entries) = self.reactions.get_mut(key) {
+                entries.remove(&entry.id);
+                if entries.is_empty() {
+                    self.reactions.remove(key);
+                }
+            }
+        } else {
+            self.reactions
+                .entry(key.to_owned())
+                .or_default()
+                .insert(entry.id, entry.reactions.clone());
+        }
+        self.touch_item(index);
+    }
+
     /// Stored revision of a loaded entry.
     #[must_use]
     pub fn entry_revision(&self, entry: EntryId) -> Option<u64> {
@@ -609,6 +641,9 @@ impl Transcript {
             self.last_entry = Some(self.last_entry.map_or(entry.id, |last| last.max(entry.id)));
             appended = true;
             mutated_existing |= self.fold_entry(entry);
+            if !entry.reactions.is_empty() {
+                self.update_reactions(entry);
+            }
         }
         if appended {
             self.reconcile_live_after_commit();
@@ -624,7 +659,7 @@ impl Transcript {
     ///
     /// Returns `None` when the entry still has to be folded normally, and
     /// `Some(mutated)` when it was consumed here, where `mutated` reports an
-    /// in-place tool update.
+    /// in-place tool or reaction update.
     fn apply_revision_change(&mut self, entry: &Entry) -> Option<bool> {
         if entry.rev == 0 {
             return None;
@@ -635,17 +670,22 @@ impl Transcript {
                 return Some(false);
             }
             *revision = entry.rev;
-            let EntryData::Transcript(TranscriptEntry {
+            let raw = self.leading_raw.iter_mut().find(|raw| raw.id == entry.id);
+            if let EntryData::Transcript(TranscriptEntry {
                 body: Body::Tool(record),
                 ..
             }) = &entry.data
-            else {
-                return Some(false);
-            };
-            self.update_tool(entry.id, entry.id, record, entry.full);
-            if let Some(raw) = self.leading_raw.iter_mut().find(|raw| raw.id == entry.id) {
-                *raw = entry.clone();
+            {
+                if let Some(raw) = raw {
+                    raw.clone_from(entry);
+                }
+                self.update_tool(entry.id, entry.id, record, entry.full);
+            } else if let Some(raw) = raw {
+                // Preserve hydrated content across a reaction-only revision.
+                raw.rev = entry.rev;
+                raw.reactions.clone_from(&entry.reactions);
             }
+            self.update_reactions(entry);
             return Some(true);
         }
         if self.last_entry.is_some_and(|last| entry.id < last) {
@@ -769,6 +809,7 @@ impl Transcript {
         self.revisions.extend(prefix.revisions);
         self.entry_indices.extend(prefix.entry_indices);
         self.message_rows.extend(prefix.message_rows);
+        self.reactions.extend(prefix.reactions);
         self.leading_raw = prefix.leading_raw;
         self.leading_item_count = prefix.leading_item_count;
         self.leading_prefix = if self.leading_prefix == LeadingPrefix::TurnSeen
@@ -814,7 +855,9 @@ impl Transcript {
             return Self::from_entries_with_rev(unseen, page.before, self.next_item_rev);
         }
         let removed_items = self.leading_item_count.min(self.items.len());
-        self.items.drain(..removed_items);
+        for item in self.items.drain(..removed_items) {
+            self.reactions.remove(item.key());
+        }
         self.item_revs.drain(..removed_items);
         self.run_start = self.run_start.saturating_sub(removed_items);
         self.acp_start = self.acp_start.saturating_sub(removed_items);
@@ -1047,6 +1090,7 @@ impl Transcript {
             Body::Text(segment) | Body::Thought(segment) => {
                 self.commit_text(&entry.key, segment, matches!(entry.body, Body::Thought(_)));
                 if let Some(item) = self.items.last() {
+                    self.entry_indices.insert(id, self.items.len() - 1);
                     self.message_rows.insert(id, item.key().to_owned());
                 }
                 false
@@ -1243,6 +1287,7 @@ impl Transcript {
     fn finish_run(&mut self, id: EntryId, end: &RunEnd) {
         let RunAggregate {
             prose_parts,
+            last_prose,
             started_at,
             ended_at,
             abandoned,
@@ -1254,6 +1299,11 @@ impl Transcript {
         self.ended_run = true;
         self.committed_turn_tools.clear();
         self.plan = None;
+        // Discord replies name the run end. Show their reactions on its last
+        // answer row.
+        if let Some(index) = last_prose {
+            self.entry_indices.insert(id, index);
+        }
         self.push_run_outcome(id, end);
         let answer = if prose_parts.is_empty() {
             end.answer.clone().unwrap_or_default()
@@ -1294,6 +1344,7 @@ impl Transcript {
                     aggregate.ended_at =
                         max_opt(aggregate.ended_at, (*text_ended).or(*text_started));
                     if !text.trim().is_empty() {
+                        aggregate.last_prose = Some(idx);
                         aggregate.prose_parts.push(text.clone());
                     }
                 }
@@ -1625,6 +1676,7 @@ fn aggregate_tool(
 #[derive(Debug, Default)]
 struct RunAggregate {
     prose_parts: Vec<String>,
+    last_prose: Option<usize>,
     started_at: Option<i64>,
     ended_at: Option<i64>,
     abandoned: Vec<usize>,
@@ -1710,6 +1762,7 @@ mod tests {
 
     fn entry(n: u128, data: EntryData) -> Entry {
         Entry {
+            reactions: Vec::new(),
             rev: 0,
             id: id(n),
             full: None,
@@ -2230,6 +2283,7 @@ mod tests {
     #[test]
     fn deduplicates_plan_revisions_and_ignores_stale_hydration() {
         let make_plan = |entry_n: u64, label: &str, full: Option<u64>| Entry {
+            reactions: Vec::new(),
             rev: 0,
             id: id(u128::from(entry_n)),
             full,

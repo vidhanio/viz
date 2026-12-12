@@ -9,7 +9,10 @@ use viz_platform::{
     ChannelId, Command, DirectMessage, Event, MessageId, Reaction, ReactionChange, Reactor,
     SendError,
 };
-use viz_protocol::{BotHandle, DiscordConnection, EntryAnchor, EntryData, PromptCause, ThreadId};
+use viz_protocol::{
+    BotHandle, DiscordConnection, EntryAnchor, EntryData, EntryReaction, PromptCause,
+    ReactionAuthor, ThreadChange, ThreadId, WatchGeneration,
+};
 
 use super::{RUN_TIMEOUT, Sim, StoredId as _};
 use crate::workspace::bots::platforms::{Account, Connection, Connector};
@@ -561,6 +564,27 @@ async fn context_for(sim: &Sim, message: &str) -> String {
         .expect("read the run's context")
 }
 
+fn apply_upserts(
+    updates: &mut crate::workspace::DirectoryEvents,
+    home: ThreadId,
+    transcript: &mut viz_transcript::Transcript,
+) {
+    use crate::workspace::broadcast::{Change, RecordChange};
+    while !updates.is_empty() {
+        let Change::Committed(batch) = updates.try_recv().expect("published change") else {
+            continue;
+        };
+        for record in batch.records.iter() {
+            if record.thread == Some(home)
+                && let RecordChange::Thread(change) = &record.change
+                && let ThreadChange::Upsert(entries) = super::fold::decoded(change)
+            {
+                transcript.append(&entries);
+            }
+        }
+    }
+}
+
 /// A bot reacts to its owner's message mid-run, once however often it
 /// asks, and on Discord. Its owner's reactions, to that message and to the
 /// bot's answer, are told to the bot once, in its next run, except one the
@@ -574,12 +598,43 @@ async fn reactions_reach_discord_and_the_bots_next_run_once() {
     discord.message("1", &format!("hold {}", release.display()));
     assert_eq!(discord.next_typing().await.as_str(), "dm");
 
+    let (mut updates, snapshot) = sim
+        .ws
+        .watch_snapshot(home, WatchGeneration(1))
+        .await
+        .expect("watch home");
+    let page = snapshot.state.page;
+    let mut transcript = viz_transcript::Transcript::from_entries(&page.entries, page.before);
+    let prompt = transcript
+        .items
+        .iter()
+        .position(|item| matches!(item, viz_transcript::TimelineItem::User(_)))
+        .expect("visible prompt");
+    assert!(
+        transcript
+            .reactions(&transcript.items[prompt])
+            .next()
+            .is_none()
+    );
+    let before = transcript.item_rev(prompt);
     for _ in 0..2 {
         sim.ws
             .react(keeper.clone(), None, "👀".to_owned())
             .await
             .expect("react to the message being answered");
     }
+    apply_upserts(&mut updates, home, &mut transcript);
+    assert_eq!(
+        transcript
+            .reactions(&transcript.items[prompt])
+            .cloned()
+            .collect::<Vec<_>>(),
+        [EntryReaction {
+            author: ReactionAuthor::Bot,
+            emoji: "👀".into()
+        }]
+    );
+    assert_ne!(before, transcript.item_rev(prompt));
     let reaction = discord.next_reaction().await;
     assert_eq!(
         (
@@ -618,6 +673,30 @@ async fn reactions_reach_discord_and_the_bots_next_run_once() {
         .send(Ok(MessageId::new("902".to_owned())))
         .expect("sent");
     sim.settle(home).await;
+
+    apply_upserts(&mut updates, home, &mut transcript);
+    let page = sim
+        .ws
+        .entries(home, EntryAnchor::Latest, 200)
+        .await
+        .expect("reload home");
+    let fresh = viz_transcript::Transcript::from_entries(&page.entries, page.before);
+    for view in [&transcript, &fresh] {
+        let visible: Vec<_> = view
+            .items
+            .iter()
+            .flat_map(|item| view.reactions(item))
+            .map(|reaction| (reaction.author, reaction.emoji.as_str()))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                (ReactionAuthor::Owner, "🙏"),
+                (ReactionAuthor::Bot, "👀"),
+                (ReactionAuthor::Owner, "❤️")
+            ]
+        );
+    }
 
     let told = context_for(&sim, "2").await;
     assert!(

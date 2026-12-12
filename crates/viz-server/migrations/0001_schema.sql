@@ -549,6 +549,21 @@ CREATE TABLE reactions (
     CHECK (author = 'owner' OR told IS NULL)
 ) STRICT;
 
+CREATE TRIGGER reaction_added AFTER INSERT ON reactions BEGIN
+    UPDATE entries SET rev = rev + 1 WHERE id = new.entry;
+END;
+
+CREATE TRIGGER reaction_removed AFTER DELETE ON reactions BEGIN
+    UPDATE entries SET rev = rev + 1 WHERE id = old.entry;
+END;
+
+CREATE VIEW entry_history AS
+SELECT entries.*,
+       (SELECT json_group_array(json_object('author', author, 'emoji', emoji)
+                                ORDER BY author DESC, emoji)
+          FROM reactions WHERE entry = entries.id) AS reactions
+FROM entries;
+
 CREATE TRIGGER reactions_are_told_once
 BEFORE UPDATE ON reactions
 WHEN new.entry IS NOT old.entry OR new.author IS NOT old.author OR new.emoji IS NOT old.emoji

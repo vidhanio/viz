@@ -225,20 +225,20 @@ fn connect(
 
 /// Builds a committed transcript from ordered entry data.
 pub(super) fn transcript(entries: impl IntoIterator<Item = EntryData>) -> Transcript {
-    let page = EntryPage {
-        entries: (1_u64..)
-            .zip(entries)
-            .map(|(id, data)| Entry {
-                rev: 0,
-                id: EntryId::from_u128(u128::from(id)),
-                full: None,
-                data,
-            })
-            .collect(),
-        before: None,
-        after: None,
-    };
-    Transcript::from_entries(&page.entries, page.before)
+    Transcript::from_entries(&history(entries), None)
+}
+
+pub(super) fn history(entries: impl IntoIterator<Item = EntryData>) -> Vec<Entry> {
+    (1_u64..)
+        .zip(entries)
+        .map(|(id, data)| Entry {
+            reactions: Vec::new(),
+            rev: 0,
+            id: EntryId::from_u128(u128::from(id)),
+            full: None,
+            data,
+        })
+        .collect()
 }
 
 /// A user prompt entry.

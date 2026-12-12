@@ -2,9 +2,9 @@
 //! harness questions.
 
 use viz_client::protocol::{
-    ContextUsage, EntryId, FieldKind, FieldOption, FileSearchKind, FileSearchMatch, Harness,
-    HarnessIcon, HarnessRequestId, PlanStatus, QuestionField, RequestBody, RequestBodyView,
-    RequestState, RunId, RunRequest, SearchHit, ThreadId, ThreadStatus, WorkItem,
+    ContextUsage, EntryId, EntryReaction, FieldKind, FieldOption, FileSearchKind, FileSearchMatch,
+    Harness, HarnessIcon, HarnessRequestId, PlanStatus, QuestionField, ReactionAuthor, RequestBody,
+    RequestBodyView, RequestState, RunId, RunRequest, SearchHit, ThreadId, ThreadStatus, WorkItem,
 };
 
 use super::{
@@ -99,7 +99,21 @@ pub(super) fn timeline(desktop: &mut Desktop) {
         )),
         run_end(),
     ];
-    desktop.model.cache.open_thread_mut(THREAD).transcript = transcript(entries);
+    let mut history = super::fixtures::history(entries);
+    history[0].reactions.push(EntryReaction {
+        author: ReactionAuthor::Bot,
+        emoji: "👀".into(),
+    });
+    history
+        .last_mut()
+        .expect("run end")
+        .reactions
+        .push(EntryReaction {
+            author: ReactionAuthor::Owner,
+            emoji: "👍".into(),
+        });
+    desktop.model.cache.open_thread_mut(THREAD).transcript =
+        crate::state::Transcript::from_entries(&history, None);
     let turn = EntryId::from_u128(1);
     desktop
         .model

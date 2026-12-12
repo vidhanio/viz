@@ -150,7 +150,7 @@ pub async fn entry_revisioned(
     entry: EntryId,
     max_bytes: usize,
 ) -> Result<(u64, EntryData)> {
-    let EntryContent { revision, data } = client
+    let EntryContent { revision, data, .. } = client
         .request(&ReadEntry {
             thread,
             entry,

@@ -274,11 +274,11 @@ pub(super) async fn entry_payload(
     db: &mut SqliteConnection,
     thread: ThreadId,
     entry: EntryId,
-) -> Result<EntryPayload, Error> {
+) -> Result<(EntryPayload, Vec<viz_protocol::EntryReaction>), Error> {
     let entry_key = entry.stored();
     let thread_key = thread.stored();
     let row = sqlx::query!(
-        "SELECT data, payload_blob, payload_bytes, rev FROM entries
+        "SELECT data, payload_blob, payload_bytes, rev, reactions AS \"reactions!: String\" FROM entry_history
          WHERE id = ?1 AND thread = ?2",
         entry_key,
         thread_key,
@@ -286,19 +286,22 @@ pub(super) async fn entry_payload(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Error::not_found(format!("no entry {entry} in thread {thread}")))?;
-    Ok(EntryPayload {
-        data: row.data,
-        blob: row
-            .payload_blob
-            .map(viz_protocol::BlobDigest::try_from)
-            .transpose()
-            .map_err(Error::corrupt)?,
-        size: row
-            .payload_bytes
-            .map(|size| u64::try_from(size).map_err(Error::corrupt))
-            .transpose()?,
-        rev: row.rev.cast_unsigned(),
-    })
+    Ok((
+        EntryPayload {
+            data: row.data,
+            blob: row
+                .payload_blob
+                .map(viz_protocol::BlobDigest::try_from)
+                .transpose()
+                .map_err(Error::corrupt)?,
+            size: row
+                .payload_bytes
+                .map(|size| u64::try_from(size).map_err(Error::corrupt))
+                .transpose()?,
+            rev: row.rev.cast_unsigned(),
+        },
+        serde_json::from_str(&row.reactions).map_err(Error::corrupt)?,
+    ))
 }
 
 /// One transcript output, staged and ready to commit with
@@ -605,6 +608,7 @@ struct SizedRow {
     data: String,
     payload_bytes: Option<i64>,
     rev: i64,
+    reactions: String,
 }
 
 impl SizedRow {
@@ -616,6 +620,7 @@ impl SizedRow {
         Ok((
             Entry {
                 id,
+                reactions: serde_json::from_str(&self.reactions).map_err(Error::corrupt)?,
                 rev: self.rev.cast_unsigned(),
                 full: self
                     .payload_bytes
@@ -684,22 +689,22 @@ async fn visible(
 ) -> Result<Vec<(Entry, u64)>, Error> {
     let sql: &'static str = match (direction, inclusive) {
         (Direction::Back, false) => {
-            "SELECT id, data, payload_bytes, rev FROM entries
+            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
              WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id < ?2)
              ORDER BY id DESC LIMIT ?3"
         }
         (Direction::Back, true) => {
-            "SELECT id, data, payload_bytes, rev FROM entries
+            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
              WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id <= ?2)
              ORDER BY id DESC LIMIT ?3"
         }
         (Direction::Forward, false) => {
-            "SELECT id, data, payload_bytes, rev FROM entries
+            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
              WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id > ?2)
              ORDER BY id ASC LIMIT ?3"
         }
         (Direction::Forward, true) => {
-            "SELECT id, data, payload_bytes, rev FROM entries
+            "SELECT id, data, payload_bytes, rev, reactions FROM entry_history
              WHERE thread = ?1 AND kind <> 'tool_update' AND (?2 IS NULL OR id >= ?2)
              ORDER BY id ASC LIMIT ?3"
         }
@@ -720,7 +725,7 @@ pub(in crate::workspace) async fn changed_entry(
 ) -> Result<Option<(ThreadId, Entry)>, Error> {
     let id_key = id.stored();
     let row = sqlx::query!(
-        "SELECT id, data, payload_bytes, rev, thread FROM entries
+        "SELECT id, data, payload_bytes, rev, thread, reactions AS \"reactions!: String\" FROM entry_history
          WHERE id = ?1 AND kind != 'tool_update'",
         id_key,
     )
@@ -735,6 +740,7 @@ pub(in crate::workspace) async fn changed_entry(
         data: row.data,
         payload_bytes: row.payload_bytes,
         rev: row.rev,
+        reactions: row.reactions,
     }
     .into_entry()?;
     projected_size(&mut entry, stored);
@@ -1660,20 +1666,27 @@ pub(in crate::workspace) async fn read_entry(
     workspace: &Workspace,
     thread: ThreadId,
     entry: EntryId,
-) -> Result<(NewEntry, u64, u64), Error> {
+) -> Result<(viz_protocol::EntryContent, u64), Error> {
     let blobs = workspace.blobs.clone();
-    let (stored, file) = workspace
+    let (stored, file, reactions) = workspace
         .db
         .read(async move |db| {
-            let stored = entry_payload(db, thread, entry).await?;
+            let (stored, reactions) = entry_payload(db, thread, entry).await?;
             let file = stored.open(&blobs)?;
-            Ok((stored, file))
+            Ok((stored, file, reactions))
         })
         .await?;
     let rev = stored.rev;
     let data = stored.read(file).await?;
     let total = u64::try_from(serialized_len(&data)).map_err(Error::corrupt)?;
-    Ok((data, total, rev))
+    Ok((
+        viz_protocol::EntryContent {
+            revision: rev,
+            data,
+            reactions,
+        },
+        total,
+    ))
 }
 
 #[cfg(test)]
@@ -1709,6 +1722,7 @@ mod tests {
             ),
         }))];
         Entry {
+            reactions: Vec::new(),
             id: EntryId::new(),
             rev: 1,
             full: None,
@@ -1755,6 +1769,7 @@ mod tests {
             ),
         }))];
         let mut entry = Entry {
+            reactions: Vec::new(),
             id: EntryId::new(),
             rev: 1,
             full: None,
@@ -1792,6 +1807,7 @@ mod tests {
     #[test]
     fn the_entry_wrapper_counts_against_the_wire_budget() {
         let mut entry = Entry {
+            reactions: Vec::new(),
             id: EntryId::new(),
             rev: 1,
             full: None,
@@ -1831,6 +1847,7 @@ mod tests {
             )),
         }))];
         let mut entry = Entry {
+            reactions: Vec::new(),
             id: EntryId::new(),
             rev: 1,
             full: None,

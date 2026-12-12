@@ -112,7 +112,7 @@ proptest! {
             if let Some(role) = role.filter(|role| *role == "tool" || visible) {
                 eligible.push((id, role));
             }
-            entries.push(Entry { id, data, rev: 0, full: None });
+            entries.push(Entry { reactions: Vec::new(), id, data, rev: 0, full: None });
         }
 
         let Some(seed) = seed(&header, &entries, budget) else {
@@ -164,6 +164,7 @@ proptest! {
             EntryData::ToolUpdate { entry: original, record: latest },
         ];
         let entries: Vec<_> = data.into_iter().enumerate().map(|(index, data)| Entry {
+            reactions: Vec::new(),
             id: EntryId::from_u128(index as u128 + 1), data, rev: 0, full: None,
         }).collect();
 

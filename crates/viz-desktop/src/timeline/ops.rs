@@ -1476,6 +1476,7 @@ mod tests {
 
     fn entry_with(id: EntryId, rev: u64, text: &str) -> Entry {
         Entry {
+            reactions: Vec::new(),
             id,
             rev,
             full: None,

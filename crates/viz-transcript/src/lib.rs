@@ -96,6 +96,9 @@ pub struct Transcript {
     pub(crate) revisions: HashMap<EntryId, u64>,
     pub(crate) older_upserts: HashMap<EntryId, Entry>,
     pub(crate) last_entry: Option<EntryId>,
+    /// Multiple entries can share one row, including the final prose and run
+    /// end.
+    pub(crate) reactions: HashMap<String, BTreeMap<EntryId, Vec<viz_protocol::EntryReaction>>>,
     pub(crate) message_rows: BTreeMap<EntryId, String>,
     /// O(1) index from committed [`EntryId`] to its slot in [`Self::items`],
     /// eliminating linear scans on `ToolUpdate` and content-plane hydration.
@@ -149,6 +152,7 @@ impl Default for Transcript {
             revisions: HashMap::new(),
             older_upserts: HashMap::new(),
             last_entry: None,
+            reactions: HashMap::new(),
             message_rows: BTreeMap::new(),
             entry_indices: HashMap::new(),
             committed_turn_tools: HashSet::new(),

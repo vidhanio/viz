@@ -41,6 +41,17 @@ pub fn item(
     lines
 }
 
+pub fn reactions(
+    transcript: &viz_transcript::Transcript,
+    item: &TimelineItem,
+) -> Option<Line<'static>> {
+    let labels: Vec<_> = transcript
+        .reactions(item)
+        .map(present::reaction_label)
+        .collect();
+    (!labels.is_empty()).then(|| Line::styled(format!("  {}", labels.join("  ")), theme::dim()))
+}
+
 fn body(
     item: &TimelineItem,
     options: Options,

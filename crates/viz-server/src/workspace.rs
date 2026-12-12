@@ -389,7 +389,7 @@ impl Workspace {
         &self,
         thread: ThreadId,
         entry: EntryId,
-    ) -> Result<(viz_protocol::EntryData, u64, u64), Error> {
+    ) -> Result<(viz_protocol::EntryContent, u64), Error> {
         transcript::read_entry(self, thread, entry).await
     }
 

@@ -167,7 +167,7 @@ impl Replica {
     }
 }
 
-fn decoded<T: serde::de::DeserializeOwned>(encoded: &viz_protocol::Encoded<T>) -> T {
+pub(super) fn decoded<T: serde::de::DeserializeOwned>(encoded: &viz_protocol::Encoded<T>) -> T {
     let bytes = viz_protocol::encode(encoded).expect("an encoded record");
     viz_protocol::decode(&bytes).expect("a decodable record")
 }

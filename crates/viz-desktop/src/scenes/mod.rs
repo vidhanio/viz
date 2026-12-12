@@ -46,12 +46,27 @@ mod tests {
         name: &'static str,
         selected_thread: Option<String>,
         timeline_items: usize,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        reactions: Vec<(String, String)>,
         draft_len: usize,
         draft_pills: usize,
         palette_open: bool,
         open_picker: Option<String>,
         inspector_open: bool,
         pending_requests: usize,
+    }
+
+    fn scene_reactions(transcript: &viz_transcript::Transcript) -> Vec<(String, String)> {
+        let mut reactions = Vec::new();
+        for item in &transcript.items {
+            for reaction in transcript.reactions(item) {
+                reactions.push((
+                    item.key().to_owned(),
+                    viz_transcript::present::reaction_label(reaction),
+                ));
+            }
+        }
+        reactions
     }
 
     #[test]
@@ -79,6 +94,8 @@ mod tests {
                     name,
                     selected_thread,
                     timeline_items,
+                    reactions: open
+                        .map_or_else(Vec::new, |thread| scene_reactions(&thread.transcript)),
                     draft_len: desktop.widgets.draft.text.len(),
                     draft_pills: desktop.widgets.draft_outline.pills.len(),
                     palette_open: desktop.model.palette.open,

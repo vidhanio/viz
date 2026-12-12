@@ -65,10 +65,10 @@ pub use git::{
     ReadGitDiff, ReadGitStatus, UnwatchGit, WatchGit,
 };
 pub use history::{
-    AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, HighlightSpan,
-    ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, PromptCause, RunEnd,
-    RunFailure, RunFailureCertainty, RunFailureReason, SearchHit, SearchHits, SearchThreads,
-    StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
+    AttachmentCapabilities, BlobRef, Entry, EntryAnchor, EntryData, EntryPage, EntryReaction,
+    HighlightSpan, ListEntries, PlanEntry, PlanPriority, PlanStatus, PromptAttachment, PromptCause,
+    ReactionAuthor, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason, SearchHit,
+    SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
     BlobDigest, BotHandle, DraftId, DreamId, EntryId, HarnessRequestId, HostId, IdParseError,

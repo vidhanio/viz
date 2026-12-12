@@ -127,6 +127,9 @@ impl Transcript {
             .filter(|entry| entry.rev > 0 || !self.core.has_entry(entry.id))
             .collect();
         for entry in &batch {
+            if self.core.has_entry(entry.id) {
+                continue;
+            }
             if matches!(entry.data, EntryData::Prompt { .. }) {
                 ingested.prompt_committed = true;
             }
@@ -211,7 +214,8 @@ impl Transcript {
             if cached {
                 push_rows(&mut out, &self.rendered[&key].rows);
             } else {
-                let lines = render::item(item, options, context.cwd, context.subagents, width);
+                let mut lines = render::item(item, options, context.cwd, context.subagents, width);
+                lines.extend(render::reactions(&self.core, item));
                 let rows = encode_rows(&wrap::lines(&lines, width), width);
                 push_rows(&mut out, &rows);
                 self.rendered.insert(

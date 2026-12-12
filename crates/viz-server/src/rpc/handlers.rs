@@ -72,9 +72,9 @@ impl Handle<ReadFileBytes> for Server {
 impl Handle<ReadEntry> for Server {
     async fn handle(&self, _: &CallCtx, input: ReadEntry) -> Result<EntryContent, Error> {
         let limit = bounded(limits::ATTACHMENT_TOTAL_BYTES, input.max_bytes);
-        let (data, total, revision) = self.workspace.read_entry(input.thread, input.entry).await?;
+        let (content, total) = self.workspace.read_entry(input.thread, input.entry).await?;
         whole("entry", total, limit)?;
-        Ok(EntryContent { revision, data })
+        Ok(content)
     }
 }
 

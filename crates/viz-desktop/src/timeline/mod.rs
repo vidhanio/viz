@@ -817,6 +817,30 @@ fn status_lines(desktop: &Desktop, theme: &Theme) -> El {
     )
 }
 
+fn reaction_chips(desktop: &Desktop, item: &TimelineItem, theme: &Theme) -> Option<El> {
+    let mut reactions = desktop.model.transcript()?.reactions(item).peekable();
+    reactions.peek()?;
+    let mut chips = row().w_full().flex_wrap().gap(S4);
+    if matches!(item, TimelineItem::User(_)) {
+        chips = chips.justify_end();
+    }
+    for reaction in reactions {
+        chips = chips.child(
+            row()
+                .radius(RADIUS_PILL)
+                .fill(theme.surface_recessed)
+                .px(S8)
+                .py(crate::theme::S2)
+                .child(
+                    text(viz_transcript::present::reaction_label(reaction))
+                        .font(theme.small)
+                        .color(theme.muted),
+                ),
+        );
+    }
+    Some(chips)
+}
+
 /// Assistant prose; settled prose is memoized on everything it renders from.
 fn prose_row(desktop: &Desktop, item: &TimelineItem, streaming: bool, theme: &'static Theme) -> El {
     let TimelineItem::Text {
@@ -843,7 +867,7 @@ fn prose_row(desktop: &Desktop, item: &TimelineItem, streaming: bool, theme: &'s
         .model
         .thread_state()
         .map_or("", |state| state.cwd.as_str());
-    rune::memo(
+    let prose = rune::memo(
         key.as_str(),
         (
             theme.kit.dark,
@@ -853,7 +877,11 @@ fn prose_row(desktop: &Desktop, item: &TimelineItem, streaming: bool, theme: &'s
             source.len(),
         ),
         || lane(assistant_row::prose(desktop, key, source, false, theme).pb(S4)),
-    )
+    );
+    match reaction_chips(desktop, item, theme) {
+        Some(chips) => lane(col().child(prose).child(chips.pb(S4))),
+        None => prose,
+    }
 }
 
 /// Hash of everything rows render from beyond [`TimelineRows::version`], so the
@@ -1155,7 +1183,8 @@ fn detached_bottom(desktop: &mut Desktop, at_bottom: bool) -> bool {
 fn render_item(desktop: &Desktop, item: &TimelineItem, stack: StackPos, theme: &Theme) -> El {
     let (card, title) = match item {
         TimelineItem::User(user) => {
-            return lane(user_row::user_row(desktop, user, stack, theme).pb(S4));
+            let chips = reaction_chips(desktop, item, theme);
+            return lane(user_row::user_row(desktop, user, stack, chips, theme).pb(S4));
         }
         TimelineItem::Media(media) => return lane(dividers::media_card(desktop, media, theme)),
         TimelineItem::SessionMessage(message) => (
@@ -1319,6 +1348,7 @@ mod tests {
 
     fn entry(id: u128, data: EntryData) -> Entry {
         Entry {
+            reactions: Vec::new(),
             id: EntryId::from_u128(id),
             rev: 0,
             full: None,

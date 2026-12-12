@@ -87,7 +87,7 @@ pub(super) fn continue_prompt(desktop: &Desktop, boundary: &str, theme: &Theme) 
         cause: PromptCause::User,
         steered: false,
     };
-    user_row(desktop, &user, StackPos::Single, theme)
+    user_row(desktop, &user, StackPos::Single, None, theme)
 }
 
 /// What sent the prompt, above it, when someone other than the user did or
@@ -106,7 +106,13 @@ fn cause_header(user: &User, theme: &Theme) -> Option<El> {
 /// Renders one right-aligned fit-content user prompt bubble with full Markdown,
 /// inline `@file` and attachment rendering, long-message collapse, and hover
 /// actions.
-pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) -> El {
+pub fn user_row(
+    desktop: &Desktop,
+    user: &User,
+    pos: StackPos,
+    chips: Option<El>,
+    theme: &Theme,
+) -> El {
     let model = &desktop.model;
     let fold_key = format!("{}-full", user.key);
     let collapsible =
@@ -120,7 +126,9 @@ pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) ->
 
     column = column.children(cause_header(user, theme));
 
-    if !user.prompt.text.is_empty() {
+    if user.prompt.text.is_empty() {
+        column = column.children(chips).children(actions);
+    } else {
         let card = bubble(desktop, user, pos, collapsible, expanded, &fold_key, theme);
         // The bubble always sits under the same keyed parent so its identity
         // holds when a prompt sent after it moves the actions beside it (`pos`
@@ -143,9 +151,10 @@ pub fn user_row(desktop: &Desktop, user: &User, pos: StackPos, theme: &Theme) ->
                 .child(card),
             None => col().w_full().min_w(0.0).items_end().child(card),
         };
-        column = column.child(line.key("bubble-line")).children(below);
-    } else if let Some(strip) = actions {
-        column = column.child(strip);
+        column = column
+            .child(line.key("bubble-line"))
+            .children(chips)
+            .children(below);
     }
 
     let row_el = row()

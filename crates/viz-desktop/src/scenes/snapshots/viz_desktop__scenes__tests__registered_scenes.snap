@@ -40,6 +40,16 @@ expression: summaries
     "name": "timeline",
     "selected_thread": "Export markdown notes",
     "timeline_items": 7,
+    "reactions": [
+      [
+        "eent_00000000-0000-0000-0000-000000000001-0",
+        "bot 👀"
+      ],
+      [
+        "1:0",
+        "👍"
+      ]
+    ],
     "draft_len": 0,
     "draft_pills": 0,
     "palette_open": false,
