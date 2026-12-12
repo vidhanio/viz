@@ -300,7 +300,7 @@ impl Workspace {
         let bot = match owed {
             Owed::Nothing => None,
             Owed::Chosen(context) => context,
-            Owed::Unchosen { bot, seen } => self.choose_bot_context(run, bot, seen).await?,
+            Owed::Unchosen { bot, seen } => self.choose_bot_context(run, prompt, bot, seen).await?,
         };
         let context = [bot, seed]
             .into_iter()

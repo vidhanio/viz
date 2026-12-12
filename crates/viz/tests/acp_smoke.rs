@@ -1998,22 +1998,33 @@ async fn a_bot_home_keeps_and_is_told_its_files() -> Result<()> {
         let [first, second, third, fourth] = prompts.as_slice() else {
             bail!("expected four prompts: {prompts:?}");
         };
+        // Each message is named for the bot's tools, after anything it is
+        // told of its files.
+        let introduced = |prompt: &str, text: &str| {
+            prompt
+                .rsplit_once("The message below is [m")
+                .and_then(|(_, rest)| rest.split_once("], from your owner in viz.\n\n"))
+                .is_some_and(|(seq, rest)| seq.parse::<u64>().is_ok() && rest == text)
+        };
         ensure!(
             ["## SOUL.md", "Prefers brevity.", "## MEMORY.md"]
                 .iter()
                 .all(|part| first.contains(part))
-                && first.ends_with("hello"),
+                && introduced(first, "hello"),
             "the first prompt was not told the bot's files: {first:?}"
         );
         ensure!(
-            second == "again" && third == "remember likes tea",
+            second.starts_with("The message below")
+                && introduced(second, "again")
+                && third.starts_with("The message below")
+                && introduced(third, "remember likes tea"),
             "an unchanged bot was told its files again: {second:?}, {third:?}"
         );
         ensure!(
             fourth.contains("## MEMORY.md")
                 && fourth.contains("likes tea")
                 && !fourth.contains("## SOUL.md")
-                && fourth.ends_with("later"),
+                && introduced(fourth, "later"),
             "the prompt after an edit was not told only what changed: {fourth:?}"
         );
         Ok(())

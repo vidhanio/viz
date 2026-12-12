@@ -168,6 +168,9 @@ def dispatch(method, params):
         if PROMPT_LOG:
             with open(PROMPT_LOG, "a") as file:
                 file.write(json.dumps({"session": params["sessionId"], "prompt": prompt}) + "\n")
+        # A bot's home leads each message with what it is told of the bot
+        # and of the message; the command is the message itself.
+        prompt = re.split(r"The message below is \[m\d+\][^\n]*\n\n", prompt)[-1]
         if prompt == "configured":
             prompt = f"{model}/{effort}" if model == "deep" else model
         if prompt == "delegate":

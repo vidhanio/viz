@@ -337,6 +337,15 @@ pub(super) async fn enqueue_message(
     .await
 }
 
+/// Who queued `run`.
+pub(super) async fn origin(db: &mut SqliteConnection, run: RunId) -> Result<Origin, Error> {
+    let run_key = run.stored();
+    let kind = sqlx::query_scalar!("SELECT kind FROM runs WHERE id = ?1", run_key)
+        .fetch_one(&mut *db)
+        .await?;
+    Origin::parse(&kind)
+}
+
 /// Records user input on `thread`: appends to its single pending user input
 /// if one is already waiting, otherwise inserts a new queued prompt run.
 pub(super) async fn enqueue_user_input(
