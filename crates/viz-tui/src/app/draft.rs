@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 use viz_client::{
     Ticket,
     draft::{DraftAction, DraftReply, DraftSync, DraftWrite, decode, encode},
-    protocol::{DraftBody, DraftId, DraftLaunch, DraftTarget, Prompt, ReadDraft, ThreadId},
+    protocol::{
+        DraftBody, DraftId, DraftLaunch, DraftTarget, IdempotencyKey, Prompt, ReadDraft, ThreadId,
+    },
     time::now_ms,
 };
 
@@ -33,6 +35,8 @@ pub enum DraftOutcome {
 #[derive(Debug, Default)]
 pub struct DraftState {
     sync: DraftSync,
+    pub(super) submissions: std::collections::HashMap<IdempotencyKey, super::Submitted>,
+    pub(super) retry: Option<(IdempotencyKey, [u8; 32])>,
     pub(super) inherited: DraftLaunch,
     due: Option<Instant>,
 }
@@ -42,7 +46,7 @@ pub const fn draft_due(app: &App) -> Option<Instant> {
 }
 
 pub fn track_draft(app: &mut App) {
-    if app.draft.sync.open_id().is_none() && app.thread.is_none() {
+    if app.draft.sync.open_id().is_none() && app.core.thread().is_none() {
         open_draft(app, DraftId::new());
     }
     app.draft.due = (!is_slash_command(app)).then(|| Instant::now() + SAVE_DELAY);
@@ -68,12 +72,13 @@ pub fn draft_write(app: &mut App) -> Option<DraftWrite> {
         return None;
     }
     let id = app.draft.sync.open_id()?;
-    let target = match app.thread {
+    let target = match app.core.thread() {
         Some(thread) => DraftTarget::Thread { thread },
         None => DraftTarget::Launch(Box::new(app.settings.draft())),
     };
     debug_assert!(
-        app.thread
+        app.core
+            .thread()
             .is_none_or(|thread| DraftId::for_thread(thread) == id)
     );
     let current = draft_prompt(app);
@@ -84,7 +89,7 @@ pub fn draft_write(app: &mut App) -> Option<DraftWrite> {
 }
 
 pub(super) fn clear_launch_draft(app: &mut App) {
-    if app.thread.is_none()
+    if app.core.thread().is_none()
         && let Some(id) = app.draft.sync.open_id()
     {
         let write = app.draft.sync.write(id, None, app.core.workspace());
@@ -95,14 +100,6 @@ pub(super) fn clear_launch_draft(app: &mut App) {
             send_draft_write(app, write);
         }
     }
-}
-
-pub(super) fn leave_draft(app: &mut App) {
-    if app.draft.sync.open_id().is_none() {
-        return;
-    }
-    flush_draft(app);
-    close_draft(app);
 }
 
 pub(super) fn close_draft(app: &mut App) {
@@ -122,7 +119,7 @@ pub(super) fn load_draft(app: &mut App, thread: ThreadId) {
 }
 
 pub(super) fn load_launch_draft(app: &mut App) {
-    if app.thread.is_some() || app.draft.sync.open_id().is_some() {
+    if app.core.thread().is_some() || app.draft.sync.open_id().is_some() {
         return;
     }
     let project = app.settings.project.as_deref();
@@ -189,6 +186,9 @@ pub(super) fn retry_draft_writes(app: &mut App) {
 }
 
 pub(super) fn open_draft(app: &mut App, id: DraftId) {
+    if app.core.thread().is_none() {
+        app.update_core(viz_client::core::Msg::Launch(id));
+    }
     let workspace = app.core.workspace();
     let action = app.draft.sync.open(id, workspace, &draft_prompt(app));
     act(app, action);
@@ -199,7 +199,7 @@ pub(super) fn act(app: &mut App, action: Option<DraftAction>) {
         Some(DraftAction::Read(draft)) => read_draft(app, draft),
         Some(DraftAction::Write(write)) => send_draft_write(app, write),
         Some(DraftAction::Show(prompt)) => {
-            if app.thread.is_none()
+            if app.core.thread().is_none()
                 && let Some(DraftTarget::Launch(launch)) = app
                     .draft
                     .sync

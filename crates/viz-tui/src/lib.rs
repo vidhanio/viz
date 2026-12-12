@@ -94,16 +94,14 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
     let (updates, updates_rx) = mpsc::unbounded_channel();
     let mut app = App::new(start.cwd, start.settings, handle, updates);
     app.editor.load_history(history::load());
-    let thread = 'handshake: loop {
+    while app.core.online().is_none() {
         let event = events
             .recv()
             .await
             .ok_or_else(|| Error::Closed("the session ended".into()))?;
         for effect in app.core.update(Msg::Session(Box::new(event))) {
             match effect {
-                Effect::Connected { harnesses, thread } => {
-                    break 'handshake app.begin(harnesses, thread, start.resume_latest);
-                }
+                Effect::Connected(_) => app.resolve_project(),
                 Effect::Lost { error, .. } if error.is_permanent() => return Err(error.into()),
                 Effect::Fatal(detail) => return Err(TuiError::Fatal(detail)),
                 Effect::Endpoint
@@ -111,13 +109,23 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
                 | Effect::Lost { .. }
                 | Effect::Directory { .. }
                 | Effect::Watched(_)
-                | Effect::WatchThreadFailed { .. }
+                | Effect::WatchThreadFailed(_)
+                | Effect::Watch(_)
+                | Effect::Switch(..)
+                | Effect::Unwatch
+                | Effect::MarkRead(_)
                 | Effect::WatchGitFailed { .. }
-                | Effect::Harnesses => app.apply_effect(effect),
+                | Effect::Harnesses => {}
             }
+            app.apply_effect(effect);
         }
-    };
-    app.open(start.thread.or(thread), start.pick);
+    }
+    if start.resume_latest && app.core.thread().is_none() {
+        app.resume_latest();
+    }
+    if start.pick && app.core.thread().is_none() {
+        app::options::open_threads(&mut app);
+    }
     Ok(Running {
         app,
         events,
@@ -263,6 +271,9 @@ impl Session<'_> {
             }
             Event::FocusGained => {
                 self.app.focused = true;
+                if let Some(thread) = self.app.core.thread() {
+                    self.app.update_core(Msg::Focus(thread));
+                }
                 Action::None
             }
             Event::FocusLost => {

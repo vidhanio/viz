@@ -5,9 +5,9 @@ use std::mem;
 
 use rune::Tx;
 use viz_client::{
+    core::Msg,
     protocol::{
-        Draft, DraftId, DraftTarget, MoveThread, Patch, ThreadId, TriageAction, TriageThread,
-        UpdateThread, WorktreeTarget,
+        Draft, DraftId, DraftTarget, MoveThread, Patch, ThreadId, UpdateThread, WorktreeTarget,
     },
     time::now_ms,
 };
@@ -55,109 +55,24 @@ impl Desktop {
 
     /// Opens `thread`, recording the previous selection in back history.
     pub fn select_thread(&mut self, thread: ThreadId, tx: Option<&mut Tx>) {
-        if let Some(current) = self
-            .model
-            .selection
-            .selected()
-            .filter(|current| *current != thread)
-        {
-            self.model.selection.back.push(current);
-            self.model.selection.forward.clear();
-        }
-        self.open_thread(thread, tx);
+        self.navigate(Msg::Open(thread), tx);
     }
 
-    /// Navigates to the previous live thread in history.
     pub fn go_back(&mut self, tx: &mut Tx) {
-        self.travel_history(true, tx);
+        self.navigate(Msg::Back, Some(tx));
     }
 
-    /// Navigates to the next live thread in history.
     pub fn go_forward(&mut self, tx: &mut Tx) {
-        self.travel_history(false, tx);
+        self.navigate(Msg::Forward, Some(tx));
     }
 
-    fn travel_history(&mut self, back: bool, tx: &mut Tx) {
-        let mut next = None;
-        loop {
-            let candidate = if back {
-                self.model.selection.back.pop()
-            } else {
-                self.model.selection.forward.pop()
-            };
-            let Some(candidate) = candidate else {
-                break;
-            };
-            if self.model.summary(candidate).is_some() {
-                next = Some(candidate);
-                break;
-            }
-        }
-        let Some(next) = next else {
-            return;
-        };
-        let current = self
-            .model
-            .selection
-            .watch
-            .requested()
-            .or_else(|| self.model.selection.selected())
-            .filter(|current| *current != next);
-        if let Some(current) = current {
-            if back {
-                self.model.selection.forward.push(current);
-            } else {
-                self.model.selection.back.push(current);
-            }
-        }
-        self.open_thread(next, Some(tx));
-    }
-
-    /// Watches and opens `thread`, clearing notifications and marking it read
-    /// when needed.
-    pub fn open_thread(&mut self, thread: ThreadId, mut tx: Option<&mut Tx>) {
+    fn navigate(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
         self.model.git.popup = None;
-        self.request_watch(thread, tx.as_deref_mut());
+        self.update_core(msg, tx.as_deref_mut());
         if let Some(tx) = tx.as_deref_mut() {
             tx.focus("draft", false);
         }
-        if self.model.connected()
-            && self
-                .model
-                .summary(thread)
-                .is_some_and(|summary| summary.lifecycle.unread)
-        {
-            self.spawn_rpc_toast(
-                "Request failed",
-                tx.as_deref_mut(),
-                move |live| async move {
-                    live.client
-                        .request(&TriageThread {
-                            thread,
-                            action: TriageAction::MarkRead,
-                        })
-                        .await
-                },
-            );
-        }
         self.finish_mutation(tx, false);
-    }
-
-    pub(crate) fn request_watch(&mut self, thread: ThreadId, tx: Option<&mut Tx>) {
-        let watch = self.model.selection.watch;
-        if watch.latest() == Some(thread) {
-            return;
-        }
-        self.model.cache.cancel_pending_history();
-        self.model.connection.live.pending_entries.clear();
-        self.model.connection.live.queued_entries.clear();
-        self.model.timeline.entry_actions.clear();
-        let request = self.session().watch_thread(thread);
-        if self.model.connected() {
-            self.model.selection.watch.begin(request, thread);
-        } else {
-            self.show_thread(thread, false, tx);
-        }
     }
 
     /// Switches visible selection to `thread`, swapping saved drafts and
@@ -216,13 +131,24 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn cancel_watch(&mut self) {
-        self.model.selection.watch.close();
-        self.session().unwatch_thread();
+    pub(crate) fn ensure_editable_launch(&mut self) -> Option<&mut NewThread> {
+        if self.model.connected() && matches!(self.model.selection.target, ActiveTarget::Home) {
+            self.present_launch(self.model.draft_here());
+        }
+        self.model.editable_launch()
+    }
+
+    pub(crate) fn present_launch(&mut self, draft: NewThread) {
+        self.update_core(Msg::Launch(draft.id), None);
+        self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
     }
 
     pub(crate) fn clear_selection(&mut self) {
-        self.model.selection.watch.close();
+        self.clear_pane();
+        self.update_core(Msg::Home, None);
+    }
+
+    pub(super) fn clear_pane(&mut self) {
         self.model.cache.cancel_pending_history();
         let had_text = !self.widgets.draft.text.is_empty();
         self.leave_draft();
@@ -239,9 +165,8 @@ impl Desktop {
         }
         self.load_harnesses();
         self.model.selection.switch = PaneSwitch::Fade;
-        self.clear_selection();
-        self.session().unwatch_thread();
-        self.model.selection.target = ActiveTarget::Draft(Box::new(thread));
+        self.clear_pane();
+        self.present_launch(thread);
         if let Some(tx) = tx.as_deref_mut() {
             tx.focus("draft", false);
         }
@@ -259,8 +184,7 @@ impl Desktop {
             return;
         };
         self.model.selection.switch = PaneSwitch::Fade;
-        self.clear_selection();
-        self.session().unwatch_thread();
+        self.clear_pane();
         self.load_harnesses();
         let mut draft = self
             .model
@@ -272,7 +196,7 @@ impl Desktop {
         let text = mem::take(&mut draft.text);
         let pills = mem::take(&mut draft.pills);
         self.replace_draft_with_pills(&text, &pills);
-        self.model.selection.target = ActiveTarget::Draft(Box::new(waiting.thread));
+        self.present_launch(waiting.thread);
         self.model.composer.draft = draft;
         self.entered_draft();
         tx.focus("draft", false);
@@ -433,12 +357,9 @@ impl Desktop {
         self.abort_draft_writes();
         self.model.connection.reset_session();
         self.model.cache.cancel_pending_history();
-        self.update_core(viz_client::core::Msg::Switch(environment.clone()), None);
+        self.update_core(Msg::Switch(environment, thread), None);
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
         self.model.selection.switch = PaneSwitch::Cut;
-        self.model.selection.watch.close();
-        self.model.selection.back.clear();
-        self.model.selection.forward.clear();
         self.widgets.file_preview = None;
         self.model.sidebar.dismiss_overlays();
         self.model.palette = crate::state::PaletteState::default();
@@ -447,14 +368,13 @@ impl Desktop {
         self.widgets.draft.clear();
         self.update_draft_outline();
         self.widgets.palette_query.clear();
-        self.session().switch_environment(environment, thread);
         self.finish_mutation(tx, false);
     }
 
     /// Retries connecting to the server immediately.
     pub fn reconnect(&mut self, tx: &mut Tx) {
         self.model.cache.cancel_pending_history();
-        self.update_core(viz_client::core::Msg::Retry, None);
+        self.update_core(Msg::Retry, None);
         self.session().reconnect();
         self.finish_mutation(Some(tx), false);
     }
@@ -522,11 +442,11 @@ impl Desktop {
         params: UpdateThread,
         tx: &mut Tx,
     ) {
-        let watch = self.model.selection.watch;
+        let watch = self.model.core.live();
         let sent = self.spawn_rpc(
             move |live| async move { live.client.request_revisioned(&params).await },
             move |desktop, tx, res| {
-                if desktop.model.selection.watch != watch {
+                if desktop.model.core.live() != watch {
                     if let Some(ticket) = op_id {
                         desktop
                             .model
@@ -652,9 +572,8 @@ impl Desktop {
         if let Some(thread) = self.model.editable_launch() {
             thread.set_project(project.as_ref());
         } else if self.model.selection.selected().is_none() && self.model.connected() {
-            self.cancel_watch();
             let draft = NewThread::new(project.as_ref());
-            self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
+            self.present_launch(draft);
         }
         if let Some(project) = project.filter(|project| project.head.is_git()) {
             self.load_project_checkouts(project.path);
@@ -685,7 +604,7 @@ impl Desktop {
 
     pub fn choose_draft_worktree(&mut self, target: WorktreeTarget, tx: &mut Tx) {
         self.model.composer.open_picker = None;
-        if let Some(draft) = self.model.ensure_editable_launch() {
+        if let Some(draft) = self.ensure_editable_launch() {
             draft.launch.worktree = Some(target);
         }
         tx.focus("draft", false);

@@ -450,7 +450,7 @@ impl Desktop {
             effort => effort,
         };
         let harnesses = self.model.harnesses().to_vec();
-        let Some(draft) = self.model.ensure_editable_launch() else {
+        let Some(draft) = self.ensure_editable_launch() else {
             return false;
         };
         draft.launch.set_harness(row.harness.clone(), &harnesses);
@@ -500,7 +500,7 @@ impl Desktop {
                 .resolve_launch_harness(self.model.selection.new_thread())
                 .map(|harness| harness.options.clone())
                 .unwrap_or_default();
-            if let Some(draft) = self.model.ensure_editable_launch() {
+            if let Some(draft) = self.ensure_editable_launch() {
                 draft.launch.set(&catalog, &option, value);
             }
         }

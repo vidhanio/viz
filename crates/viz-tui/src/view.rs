@@ -338,7 +338,7 @@ fn editor(app: &mut App, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     if app.editor.is_empty() {
         let placeholder = if !app.attachments.is_empty() {
             "Add a message or press enter to send attachments"
-        } else if app.thread.is_none() {
+        } else if app.core.thread().is_none() {
             "Ask anything · / commands · @ files · ^ models · & threads"
         } else if app.working() {
             "Steer · enter interrupts the turn to send"
@@ -580,7 +580,7 @@ fn footer_title(app: &App) -> String {
         .is_some_and(|summary| summary.parent.is_some());
     app.title().map_or_else(
         || {
-            if app.thread.is_some() {
+            if app.core.thread().is_some() {
                 String::new()
             } else {
                 "new thread".to_owned()

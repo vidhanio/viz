@@ -85,10 +85,17 @@ pub struct ConnectedThread {
 }
 
 /// One watch request: the frontend's identity plus the thread to watch.
-#[derive(Debug, Clone, Copy)]
-struct WatchRequest {
-    id: WatchId,
-    thread: ThreadId,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchRequest {
+    pub id: WatchId,
+    pub thread: ThreadId,
+}
+
+impl WatchRequest {
+    #[must_use]
+    pub const fn new(id: WatchId, thread: ThreadId) -> Self {
+        Self { id, thread }
+    }
 }
 
 /// Sequenced lifecycle and push events emitted by a [`SessionHandle`].
@@ -129,7 +136,7 @@ pub enum SessionEvent {
         /// The thread that could not be watched.
         thread: ThreadId,
         /// The watch kept until the failed one succeeded, if any.
-        previous: Option<ThreadId>,
+        previous: Option<WatchRequest>,
         /// Why the watch failed.
         error: Error,
     },
@@ -392,11 +399,18 @@ impl SessionHandle {
     }
 
     /// Switches environments and optionally selects a thread there.
-    pub fn switch_environment(&self, environment: String, thread: Option<ThreadId>) {
+    #[must_use]
+    pub fn switch_environment(
+        &self,
+        environment: String,
+        thread: Option<ThreadId>,
+    ) -> Option<WatchRequest> {
+        let thread = thread.map(|thread| self.request(thread));
         self.send(Control::SwitchEnvironment {
             environment,
-            thread: thread.map(|thread| self.request(thread)),
+            thread,
         });
+        thread
     }
 
     /// Reconnects now instead of waiting out the retry delay.
@@ -1092,7 +1106,7 @@ impl Session {
                     session: state.session,
                     request: request.id,
                     thread: request.thread,
-                    previous: previous.map(|previous| previous.thread),
+                    previous,
                     error,
                 });
                 Ok(())

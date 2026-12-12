@@ -173,7 +173,7 @@ impl Desktop {
             return;
         };
         if self.model.selection.selected() != Some(thread) {
-            if self.model.selection.watch.requested() == Some(thread) {
+            if self.model.core.pending().map(|watch| watch.thread) == Some(thread) {
                 return;
             }
             self.model.palette.message_jump = None;
@@ -204,7 +204,7 @@ impl Desktop {
         if self.model.history_request() == Some(anchor) {
             return;
         }
-        if self.model.selection.watch.live() != Some(thread) {
+        if self.model.core.live().map(|watch| watch.thread) != Some(thread) {
             return;
         }
         let request = HistoryRequest {
@@ -223,7 +223,7 @@ impl Desktop {
                     .await
             },
             move |desktop, tx, page| {
-                if desktop.model.selection.watch.live() != Some(thread)
+                if desktop.model.core.live().map(|watch| watch.thread) != Some(thread)
                     || desktop.model.selection.selected() != Some(thread)
                 {
                     return;
@@ -1458,10 +1458,7 @@ mod tests {
 
     use crate::{
         app::Desktop,
-        state::{
-            HistoryRequest, SessionId,
-            shell::{ActiveTarget, WatchState},
-        },
+        state::{HistoryRequest, SessionId},
     };
 
     const THREAD: ThreadId = ThreadId::from_u128(11);
@@ -1489,12 +1486,7 @@ mod tests {
     #[test]
     fn a_page_delivered_after_a_live_revision_keeps_the_revision() {
         let mut desktop = Desktop::detached();
-        crate::scenes::fixtures::seed_empty(&mut desktop);
-        desktop.model.selection.target = ActiveTarget::Thread(THREAD);
-        desktop.model.selection.watch = WatchState::Live {
-            request: viz_client::WatchId::default(),
-            thread: THREAD,
-        };
+        crate::scenes::fixtures::seed_workspace(&mut desktop);
         let request = HistoryRequest {
             anchor: EntryAnchor::Around { entry: ENTRY },
             ticket: desktop.model.tickets.next(),
@@ -1534,12 +1526,7 @@ mod tests {
     #[test]
     fn a_session_change_cancels_an_outstanding_history_page() {
         let mut desktop = Desktop::detached();
-        crate::scenes::fixtures::seed_empty(&mut desktop);
-        desktop.model.selection.target = ActiveTarget::Thread(THREAD);
-        desktop.model.selection.watch = WatchState::Live {
-            request: viz_client::WatchId::default(),
-            thread: THREAD,
-        };
+        crate::scenes::fixtures::seed_workspace(&mut desktop);
         let request = HistoryRequest {
             anchor: EntryAnchor::Around { entry: ENTRY },
             ticket: desktop.model.tickets.next(),
@@ -1560,12 +1547,7 @@ mod tests {
     #[test]
     fn a_page_keeps_a_revision_for_an_entry_it_had_not_referenced() {
         let mut desktop = Desktop::detached();
-        crate::scenes::fixtures::seed_empty(&mut desktop);
-        desktop.model.selection.target = ActiveTarget::Thread(THREAD);
-        desktop.model.selection.watch = WatchState::Live {
-            request: viz_client::WatchId::default(),
-            thread: THREAD,
-        };
+        crate::scenes::fixtures::seed_workspace(&mut desktop);
         desktop.handle_session_event(
             SessionEvent::Change {
                 session: SessionId(1),

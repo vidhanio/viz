@@ -22,7 +22,7 @@ pub struct Agent {
 
 pub fn agents(app: &App) -> Vec<Agent> {
     let workspace = app.core.workspace();
-    let Some(id) = app.thread else {
+    let Some(id) = app.core.thread() else {
         return Vec::new();
     };
     workspace
@@ -134,7 +134,7 @@ pub(super) fn open_cancel(app: &mut App) {
 /// Cancels one terminal or tool call of the open thread, leaving its turn
 /// running.
 pub(super) fn cancel_work(app: &mut App, item: WorkItem) {
-    let Some(thread) = app.thread else {
+    let Some(thread) = app.core.thread() else {
         return;
     };
     app.done_request("cancel the work", CancelWork { thread, item });
@@ -183,16 +183,13 @@ pub(super) fn describe_subagent(app: &mut App, task: ThreadId) {
 }
 
 pub(super) fn open_parent(app: &mut App) {
-    match app
+    if app
         .summary()
-        .map(|summary| (summary.parent, summary.parent_environment.clone()))
+        .is_some_and(|summary| summary.parent.is_some())
     {
-        Some((Some(parent), Some(environment))) if environment != app.environment() => {
-            super::draft::leave_draft(app);
-            app.reset_for_environment(&environment, Some(parent));
-        }
-        Some((Some(parent), _)) => app.switch_to(parent, None),
-        Some((None, _)) | None => app.flash("This thread is not a subagent"),
+        app.navigate(viz_client::core::Msg::Parent);
+    } else {
+        app.flash("This thread is not a subagent");
     }
 }
 
@@ -221,12 +218,7 @@ mod tests {
             SessionHandle::detached(),
             updates,
         );
-        app.thread = Some(PARENT);
-        assert!(
-            app.core
-                .update(viz_client::core::Msg::Switch("local".into()))
-                .is_empty()
-        );
+        app.update_core(viz_client::core::Msg::Switch("local".into(), Some(PARENT)));
         *app.core.workspace_mut() = WorkspaceReplica::from_snapshot(
             1,
             WorkspaceSnapshot {
@@ -253,6 +245,6 @@ mod tests {
         options::chose(&mut app, pick);
 
         assert_eq!(app.environment(), "peer");
-        assert_eq!(app.thread, Some(CHILD));
+        assert_eq!(app.core.thread(), Some(CHILD));
     }
 }

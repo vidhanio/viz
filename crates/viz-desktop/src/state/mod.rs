@@ -441,18 +441,6 @@ impl Model {
         self.selection.new_thread_mut()
     }
 
-    /// Returns the editable launch draft, promoting connected
-    /// [`shell::ActiveTarget::Home`] to a fresh [`NewThread`] draft on demand.
-    pub fn ensure_editable_launch(&mut self) -> Option<&mut NewThread> {
-        if self.launch_sending() {
-            return None;
-        }
-        if self.connected() && matches!(self.selection.target, shell::ActiveTarget::Home) {
-            self.selection.target = shell::ActiveTarget::Draft(Box::new(self.draft_here()));
-        }
-        self.selection.new_thread_mut()
-    }
-
     /// Current composer target accepting attachments, if ready.
     #[must_use]
     pub fn attachment_target(&self) -> Option<AttachmentTarget> {

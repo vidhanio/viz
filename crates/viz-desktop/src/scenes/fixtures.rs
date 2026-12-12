@@ -149,7 +149,7 @@ pub fn thread_state() -> ThreadState {
 }
 
 /// Seeds two projects, the sidebar list, and the selected thread.
-pub(super) fn seed_workspace(desktop: &mut Desktop) {
+pub fn seed_workspace(desktop: &mut Desktop) {
     let projects = [
         ("Workbench", PROJECT, true),
         ("Field notes", "/work/field-notes", false),

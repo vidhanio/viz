@@ -560,21 +560,7 @@ impl Desktop {
         self.model.disclosure.focused = focused;
         if focused && let Some(id) = self.model.selection.selected() {
             crate::platform::clear_thread_notification(id);
-            if self.model.connected()
-                && self
-                    .model
-                    .summary(id)
-                    .is_some_and(|thread| thread.lifecycle.unread)
-            {
-                self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                    live.client
-                        .request(&viz_client::protocol::TriageThread {
-                            thread: id,
-                            action: viz_client::protocol::TriageAction::MarkRead,
-                        })
-                        .await
-                });
-            }
+            self.update_core(viz_client::core::Msg::Focus(id), Some(tx));
         }
         self.finish_mutation(Some(tx), true);
     }

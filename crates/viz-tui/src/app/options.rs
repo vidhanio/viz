@@ -102,7 +102,7 @@ pub fn current_value(app: &App, role: OptionRole) -> Option<String> {
 }
 
 pub fn set_option(app: &mut App, id: String, category: Option<&str>, value: OptionValue) {
-    if let Some(thread) = app.thread {
+    if let Some(thread) = app.core.thread() {
         app.done_request(
             "change the option",
             viz_client::protocol::ConfigureThread {
@@ -129,7 +129,7 @@ pub fn set_option(app: &mut App, id: String, category: Option<&str>, value: Opti
 }
 
 pub fn maybe_fetch_harness_options(app: &mut App) {
-    if app.thread.is_some() {
+    if app.core.thread().is_some() {
         return;
     }
     let Some((harness, model)) = app.harness().and_then(|harness| {
@@ -182,7 +182,7 @@ pub fn cycle_model(app: &mut App) {
 }
 
 pub fn open_models(app: &mut App) {
-    if app.thread.is_some() {
+    if app.core.thread().is_some() {
         match option(app, OptionRole::Model).filter(has_choices) {
             Some(option) => {
                 let title = app.harness().map_or_else(
@@ -286,7 +286,7 @@ fn choose_harness_model(
     model: Option<String>,
     model_name: Option<String>,
 ) {
-    if app.thread.is_some() {
+    if app.core.thread().is_some() {
         return;
     }
     let harness_name = app
@@ -392,7 +392,7 @@ pub fn launch_checkout(app: &App) -> Option<WorktreeTarget> {
 pub fn open_worktrees(app: &mut App) {
     match registered_project(app) {
         Some(project) => app.fetch_worktrees(project),
-        None if app.thread.is_none() && app.settings.project.is_some() => {
+        None if app.core.thread().is_none() && app.settings.project.is_some() => {
             pick_worktree(app, &[]);
         }
         None => app.flash("Only threads in a project can use worktrees"),
@@ -618,7 +618,7 @@ pub(super) fn confirm_force_remove_worktree(app: &mut App, path: String) {
 }
 
 fn choose_worktree(app: &mut App, target: WorktreeTarget) {
-    if let Some(thread) = app.thread {
+    if let Some(thread) = app.core.thread() {
         app.done_request(
             "move the thread",
             MoveThread {
@@ -717,7 +717,7 @@ pub fn pick_search(app: &mut App, query: &str, hits: Vec<SearchHit>) {
                 .summary(hit.thread)
                 .map_or_else(|| hit.thread.short(), |thread| thread.title.clone()),
             detail: truncate(hit.snippet.trim(), 120),
-            current: Some(hit.thread) == app.thread,
+            current: Some(hit.thread) == app.core.thread(),
             value: Choice::Thread(hit.thread),
         })
         .collect();
@@ -729,7 +729,7 @@ pub fn pick_search(app: &mut App, query: &str, hits: Vec<SearchHit>) {
 }
 
 pub fn confirm_delete(app: &mut App) {
-    let Some(thread) = app.thread else {
+    let Some(thread) = app.core.thread() else {
         app.flash("Nothing to delete yet");
         return;
     };
@@ -797,7 +797,7 @@ pub(super) fn resume_items(app: &App, view: ResumeView) -> Vec<Item<Choice>> {
     let now = viz_client::time::now_ms();
     threads
         .into_iter()
-        .map(|thread| resume_item(thread, workspace, view, now, app.thread))
+        .map(|thread| resume_item(thread, workspace, view, now, app.core.thread()))
         .collect()
 }
 
@@ -878,13 +878,12 @@ pub fn chose(app: &mut App, pick: Pick) {
         return;
     };
     match choice {
-        Choice::Thread(thread) => app.switch_to(thread, None),
+        Choice::Thread(thread) => app.navigate(viz_client::core::Msg::Open(thread)),
         Choice::PeerThread {
             environment,
             thread,
         } => {
-            super::draft::leave_draft(app);
-            app.reset_for_environment(&environment, Some(thread));
+            app.navigate(viz_client::core::Msg::Switch(environment, Some(thread)));
         }
         Choice::Option {
             id,
@@ -926,8 +925,7 @@ fn choose_environment(app: &mut App, environment: &str) {
     if environment == app.environment() {
         app.flash(format!("Already on {environment}"));
     } else {
-        super::draft::leave_draft(app);
-        app.reset_for_environment(environment, None);
+        app.navigate(viz_client::core::Msg::Switch(environment.to_owned(), None));
     }
 }
 
@@ -960,7 +958,6 @@ fn choose_delete(app: &mut App, thread: viz_client::protocol::ThreadId) {
             },
         })
     });
-    super::command::start_new(app, "── deleted; new thread ──");
 }
 
 fn resume_item(

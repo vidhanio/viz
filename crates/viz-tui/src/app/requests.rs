@@ -9,7 +9,7 @@ use viz_client::{
 use super::App;
 
 pub(super) fn request_key(app: &mut App, key: KeyEvent) -> bool {
-    let (Some(request), Some(thread)) = (app.request().cloned(), app.thread) else {
+    let (Some(request), Some(thread)) = (app.request().cloned(), app.core.thread()) else {
         app.answering = None;
         return false;
     };

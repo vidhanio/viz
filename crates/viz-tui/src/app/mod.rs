@@ -9,8 +9,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
-    Change, Client, ConnectedThread, Error, LiveConnection, SessionEvent, SessionHandle,
-    Submission, SubmissionOutcome, WatchId, content,
+    Change, Client, Error, LiveConnection, SessionEvent, SessionHandle, Submission,
+    SubmissionOutcome, WatchId, content,
     core::{Core, Effect, Msg},
     draft::{DraftAttachment, DraftData, encode},
     fingerprint, placement,
@@ -23,6 +23,7 @@ use viz_client::{
         ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree,
         WorktreeTarget, limits,
     },
+    session::WatchRequest,
     submission_id,
 };
 use viz_transcript::present;
@@ -191,7 +192,6 @@ pub struct App {
     pub core: Core,
     pub settings: Settings,
     pub harnesses: Vec<Harness>,
-    pub thread: Option<ThreadId>,
     pub state: Option<ThreadState>,
     pub transcript: Transcript,
     pub editor: Editor,
@@ -205,7 +205,8 @@ pub struct App {
     pub resume_view: ResumeView,
     pub model_tab: usize,
     pub git: Option<GitStatus>,
-    pub watch_id: Option<WatchId>,
+    /// Keep rendering data for the live predecessor while the new pane loads.
+    pub previous: Option<(ThreadState, Transcript)>,
     pub git_watch: Option<WatchId>,
     pub files_generation: u64,
     pub harness_generation: u64,
@@ -213,8 +214,6 @@ pub struct App {
     pub screen: Screen,
     pub control: Vec<String>,
     pub launching: bool,
-    pub submissions: HashMap<IdempotencyKey, Submitted>,
-    pub retry: Option<(IdempotencyKey, [u8; 32])>,
     pub pending_prompt: Option<String>,
     pub quit_armed: Option<Instant>,
     pub focused: bool,
@@ -227,8 +226,7 @@ pub struct App {
     pub editor_width: u16,
     pub draft: draft::DraftState,
     pub handle: SessionHandle,
-    /// The thread whose watch is installed or was last requested.
-    pub watch: Option<ThreadId>,
+    pub parked: HashMap<String, draft::DraftState>,
     pub updates: mpsc::UnboundedSender<(viz_client::SessionId, Update)>,
     pub quit: Quit,
 }
@@ -266,7 +264,6 @@ impl App {
             core: Core::default(),
             settings,
             harnesses: Vec::new(),
-            thread: None,
             state: None,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -283,7 +280,7 @@ impl App {
             resume_view: ResumeView::Project,
             model_tab: 0,
             git: None,
-            watch_id: None,
+            previous: None,
             git_watch: None,
             files_generation: 0,
             harness_generation: 0,
@@ -291,8 +288,6 @@ impl App {
             screen: Screen::Keep,
             control: Vec::new(),
             launching: false,
-            submissions: HashMap::new(),
-            retry: None,
             pending_prompt: None,
             quit_armed: None,
             focused: true,
@@ -305,7 +300,7 @@ impl App {
             editor_width: 80,
             draft: draft::DraftState::default(),
             handle,
-            watch: None,
+            parked: HashMap::new(),
             updates,
             quit: Quit::Running,
         }
@@ -331,7 +326,7 @@ impl App {
     }
 
     pub fn summary(&self) -> Option<&ThreadSummary> {
-        let thread = self.thread?;
+        let thread = self.core.thread()?;
         self.core.workspace().summary(thread)
     }
 
@@ -364,21 +359,24 @@ impl App {
         placement::launch_harness(self.settings.harness.as_deref(), &self.harnesses)
     }
 
-    pub fn open(&mut self, thread: Option<ThreadId>, pick: bool) {
-        if let Some(thread) = thread {
-            self.switch_to(thread, None);
-        } else if pick {
-            options::open_threads(self);
+    pub fn resume_latest(&mut self) {
+        if let Some(thread) = placement::latest(
+            self.core.workspace().threads(),
+            self.settings.project.as_deref(),
+        ) {
+            self.navigate(Msg::Open(thread));
+            return;
         }
+        self.say(Line::styled(
+            "No earlier thread here; starting a new one",
+            theme::dim(),
+        ));
     }
 
     fn on_change(&mut self, change: Change) {
         match change {
-            Change::ThreadSnapshot {
-                request,
-                thread,
-                state,
-            } if Some(request) == self.watch_id && Some(thread) == self.thread => {
+            Change::ThreadSnapshot { thread, state, .. } => {
+                self.previous = None;
                 let state = *state;
                 let ingested = self
                     .transcript
@@ -387,11 +385,19 @@ impl App {
                 self.apply_ingested(ingested);
                 draft::load_draft(self, thread);
             }
-            Change::Thread {
-                request,
-                thread,
-                change,
-            } if Some(request) == self.watch_id && Some(thread) == self.thread => match change {
+            Change::Thread { change, .. } if self.core.pending().is_some() => {
+                if let Some((state, transcript)) = &mut self.previous {
+                    match change {
+                        ThreadChange::State(next) => *state = *next,
+                        ThreadChange::Upsert(entries) => {
+                            transcript.append(entries);
+                        }
+                        ThreadChange::Live(delta) => transcript.live(delta),
+                        ThreadChange::Notice(_) | ThreadChange::Reset => {}
+                    }
+                }
+            }
+            Change::Thread { change, .. } => match change {
                 ThreadChange::Upsert(entries) => {
                     let ingested = self.transcript.append(entries);
                     self.apply_ingested(ingested);
@@ -405,7 +411,7 @@ impl App {
                 request,
                 thread,
                 status,
-            } if Some(request) == self.git_watch && Some(thread) == self.thread => {
+            } if Some(request) == self.git_watch && Some(thread) == self.core.thread() => {
                 self.git = match status {
                     viz_client::protocol::GitObservation::Status(status) => Some(status),
                     viz_client::protocol::GitObservation::Stopped => None,
@@ -415,11 +421,7 @@ impl App {
                     }
                 };
             }
-            Change::Workspace { .. }
-            | Change::Harnesses
-            | Change::ThreadSnapshot { .. }
-            | Change::Thread { .. }
-            | Change::Git { .. } => {}
+            Change::Workspace { .. } | Change::Harnesses | Change::Git { .. } => {}
         }
     }
 
@@ -439,28 +441,81 @@ impl App {
     }
 
     pub fn session_event(&mut self, event: SessionEvent) {
-        for effect in self.core.update(Msg::Session(Box::new(event))) {
+        self.update_core(Msg::Session(Box::new(event)));
+    }
+
+    pub fn navigate(&mut self, msg: Msg) {
+        draft::flush_draft(self);
+        self.update_core(msg);
+    }
+
+    pub fn update_core(&mut self, msg: Msg) {
+        let old = self.core.thread();
+        let home = matches!(msg, Msg::Home);
+        let previous = self
+            .core
+            .environment()
+            .filter(|_| matches!(msg, Msg::Switch(..) | Msg::Parent))
+            .map(str::to_owned);
+        let effects = self.core.update(msg);
+        if let Some(name) = previous
+            && let Some(next) = self.core.environment()
+            && name != next
+        {
+            let draft = self.parked.remove(next).unwrap_or_default();
+            self.reset_view();
+            self.parked
+                .insert(name, std::mem::replace(&mut self.draft, draft));
+        } else if home || self.core.thread() != old {
+            self.reset_view();
+        }
+        for effect in effects {
             self.apply_effect(effect);
         }
     }
 
     pub fn apply_effect(&mut self, effect: Effect) {
         match effect {
-            Effect::Connected { harnesses, thread } => self.connected(harnesses, thread),
+            Effect::Connected(harnesses) => self.connected(harnesses),
             Effect::Watched(change) => self.on_change(change),
-            Effect::Directory { removed } => {
-                if removed.iter().any(|old| Some(old.thread) == self.thread) {
-                    self.clear_thread();
-                }
-                draft::on_directory(self);
-            }
+            Effect::Directory { .. } => draft::on_directory(self),
             Effect::Harnesses => self.reload_harnesses(),
-            Effect::WatchThreadFailed {
-                request,
-                thread,
-                previous,
-                error,
-            } => self.watch_failed(request, thread, previous, &error),
+            Effect::Watch(thread) => {
+                let id = self.handle.watch_thread(thread);
+                self.update_core(Msg::Issued(WatchRequest::new(id, thread)));
+                let title = self
+                    .summary()
+                    .map_or_else(|| thread.short(), |summary| summary.title.clone());
+                self.say(Line::styled(format!("── {title} ──"), theme::dim()));
+                self.git_watch = Some(self.handle.watch_git(thread));
+            }
+            Effect::Switch(environment, thread) => {
+                self.disconnected();
+                self.settings = Settings::default();
+                self.harnesses.clear();
+                self.pick = None;
+                self.editor.clear_references();
+                self.say(Line::styled(
+                    format!("── environment: {environment} ──"),
+                    theme::dim(),
+                ));
+                if let Some(request) = self.handle.switch_environment(environment, thread) {
+                    self.update_core(Msg::Issued(request));
+                }
+            }
+            Effect::Unwatch => self.handle.unwatch_thread(),
+            Effect::MarkRead(params) => self.done_request("mark read", params),
+            Effect::WatchThreadFailed(error) => {
+                if let Some(live) = self.core.live()
+                    && let Some((state, transcript)) = self.previous.take()
+                {
+                    self.transcript = transcript;
+                    self.set_state(state);
+                    draft::load_draft(self, live.thread);
+                    self.git_watch = Some(self.handle.watch_git(live.thread));
+                }
+                self.on_failed("open the thread", &viz_client::report(&error));
+            }
             Effect::WatchGitFailed {
                 request,
                 thread,
@@ -483,17 +538,16 @@ impl App {
     fn disconnected(&mut self) {
         self.loading_request = None;
         self.pending_prompt = None;
-        self.watch = None;
-        self.watch_id = None;
+        self.previous = None;
         self.git_watch = None;
         self.launching = false;
-        for (id, submitted) in std::mem::take(&mut self.submissions) {
+        for (id, submitted) in std::mem::take(&mut self.draft.submissions) {
             self.restore_submission(submitted, Some(id));
         }
     }
 
     fn git_watch_failed(&mut self, request: WatchId, thread: ThreadId, error: &Error) {
-        if self.git_watch == Some(request) && self.thread == Some(thread) {
+        if self.git_watch == Some(request) && self.core.thread() == Some(thread) {
             if !matches!(
                 error,
                 Error::Rpc {
@@ -508,34 +562,7 @@ impl App {
         }
     }
 
-    pub fn begin(
-        &mut self,
-        harnesses: Vec<Harness>,
-        watched: Option<ConnectedThread>,
-        resume_latest: bool,
-    ) -> Option<ThreadId> {
-        // Adopt the handshake watch before opening a draft or requesting a
-        // watch.
-        self.thread = watched.as_ref().map(|baseline| baseline.thread);
-        self.resolve_project();
-        let mut target = self.thread;
-        if resume_latest && target.is_none() {
-            target = placement::latest(
-                self.core.workspace().threads(),
-                self.settings.project.as_deref(),
-            );
-            if target.is_none() {
-                self.say(Line::styled(
-                    "No earlier thread here; starting a new one",
-                    theme::dim(),
-                ));
-            }
-        }
-        self.connected(harnesses, watched);
-        target
-    }
-
-    fn resolve_project(&mut self) {
+    pub fn resolve_project(&mut self) {
         (self.settings.project, self.settings.register) = placement::resolve(
             self.core.workspace().projects(),
             &self.cwd,
@@ -544,19 +571,11 @@ impl App {
         );
     }
 
-    fn connected(&mut self, harnesses: Vec<Harness>, watched: Option<ConnectedThread>) {
-        self.watch = watched.as_ref().map(|baseline| baseline.thread);
-        self.watch_id = watched.as_ref().map(|baseline| baseline.request);
-        if self.thread.is_none() && self.settings.project.is_none() {
+    fn connected(&mut self, harnesses: Vec<Harness>) {
+        if self.core.thread().is_none() && self.settings.project.is_none() {
             self.resolve_project();
         }
         draft::retry_draft_writes(self);
-        if self
-            .thread
-            .is_some_and(|id| self.core.workspace().summary(id).is_none())
-        {
-            self.clear_thread();
-        }
         draft::on_directory(self);
         if self
             .pick
@@ -568,77 +587,16 @@ impl App {
         let generation = options::next_harness_generation(self);
         self.on_harnesses(generation, harnesses);
         self.environments_ready();
-        if let Some(baseline) = watched {
-            self.on_change(Change::ThreadSnapshot {
-                request: baseline.request,
-                thread: baseline.thread,
-                state: baseline.state,
-            });
+        if let Some(watch) = self.core.live() {
+            self.git_watch = Some(self.handle.watch_git(watch.thread));
         }
-        if let Some(selected) = self.thread {
-            self.watch_thread(selected);
-        } else if self.watch.is_some() {
-            self.watch = None;
-            self.handle.unwatch_thread();
-        }
-    }
-
-    fn watch_failed(
-        &mut self,
-        request: WatchId,
-        thread: ThreadId,
-        previous: Option<ThreadId>,
-        error: &Error,
-    ) {
-        if self.watch_id != Some(request) || self.thread != Some(thread) {
-            return;
-        }
-        self.on_failed("open the thread", &viz_client::report(error));
-        self.watch = None;
-        self.watch_id = None;
-        if let Some(previous) = previous {
-            self.open(Some(previous), false);
-        } else {
-            command::start_new(self, "── new thread ──");
-        }
-    }
-
-    /// Reconnects to `environment`, opening `thread` there.
-    pub fn reset_for_environment(&mut self, environment: &str, thread: Option<ThreadId>) {
-        self.submissions.clear();
-        self.retry = None;
-        self.disconnected();
-        for effect in self.core.update(Msg::Switch(environment.to_owned())) {
-            self.apply_effect(effect);
-        }
-        self.settings = Settings::default();
-        self.thread = thread;
-        self.state = None;
-        self.harnesses.clear();
-        self.answering = None;
-        self.pick = None;
-        self.completion = None;
-        self.editor.clear_references();
-        self.attachments.clear();
-        self.git = None;
-        self.run_started = None;
-        self.cost = None;
-        self.last_answer = None;
-        self.draft = draft::DraftState::default();
-        self.transcript.reset();
-        self.screen = Screen::Reset;
-        self.handle
-            .switch_environment(environment.to_owned(), thread);
-        self.say(Line::styled(
-            format!("── environment: {environment} ──"),
-            theme::dim(),
-        ));
     }
 
     pub fn on_update(&mut self, session: viz_client::SessionId, update: Update) {
         if !self.core.is_current(session) {
             return;
         }
+        let live = self.core.live_id();
         match update {
             Update::Submitted { id, outcome } => self.on_submitted(id, outcome),
             Update::History {
@@ -646,7 +604,7 @@ impl App {
                 thread,
                 before,
                 page,
-            } if self.watch_id == Some(watch) => self.on_history(thread, before, page),
+            } if live == Some(watch) => self.on_history(thread, before, page),
             Update::Diff { thread, diff } => self.on_diff(thread, &diff),
             Update::Harnesses {
                 generation,
@@ -666,13 +624,13 @@ impl App {
                 thread,
                 request,
                 body,
-            } if self.watch_id == Some(watch) => self.on_request_body(thread, request, body),
+            } if live == Some(watch) => self.on_request_body(thread, request, body),
             Update::Hydrated {
                 watch,
                 thread,
                 entry,
                 data,
-            } if self.watch_id == Some(watch) => self.on_hydrated(thread, entry, data),
+            } if live == Some(watch) => self.on_hydrated(thread, entry, data),
             Update::History { .. }
             | Update::RequestBody { .. }
             | Update::Hydrated { .. }
@@ -695,13 +653,13 @@ impl App {
     }
 
     fn on_diff(&mut self, thread: ThreadId, diff: &GitDiff) {
-        if self.thread == Some(thread) {
+        if self.core.thread() == Some(thread) {
             command::show_patches(self, diff);
         }
     }
 
     fn on_history(&mut self, thread: ThreadId, before: EntryId, page: EntryPage) {
-        if self.thread == Some(thread) {
+        if self.core.thread() == Some(thread) {
             let ingested = self.transcript.older(before, page);
             self.apply_ingested(ingested);
         }
@@ -771,7 +729,7 @@ impl App {
     }
 
     fn open_pending(&mut self) {
-        let Some(thread) = self.thread else {
+        let Some(thread) = self.core.thread() else {
             self.loading_request = None;
             self.answering = None;
             return;
@@ -815,7 +773,7 @@ impl App {
             return;
         }
         self.loading_request = None;
-        if self.thread != Some(thread) {
+        if self.core.thread() != Some(thread) {
             return;
         }
         match body {
@@ -844,7 +802,7 @@ impl App {
         if let Some(cost) = ingested.cost {
             self.cost = Some(cost);
         }
-        if let Some(thread) = self.thread {
+        if let Some(thread) = self.core.thread() {
             if let Some(before) = ingested.older {
                 self.load_history(thread, before);
             }
@@ -860,7 +818,7 @@ impl App {
         entry: EntryId,
         data: Result<(u64, Box<EntryData>), String>,
     ) {
-        if self.thread != Some(thread) {
+        if self.core.thread() != Some(thread) {
             return;
         }
         match data {
@@ -975,7 +933,7 @@ impl App {
     }
 
     fn fetch_request_body(&mut self, thread: ThreadId, request: HarnessRequestId) -> bool {
-        let Some(watch) = self.watch_id else {
+        let Some(watch) = self.core.live_id() else {
             return false;
         };
         let Some(live) = self.live() else {
@@ -1006,7 +964,9 @@ impl App {
     }
 
     fn load_history(&mut self, thread: ThreadId, before: EntryId) {
-        let Some(watch) = self.watch_id else { return };
+        let Some(watch) = self.core.live_id() else {
+            return;
+        };
         self.fetch("load earlier history", move |client| async move {
             let page = client
                 .request(&ListEntries {
@@ -1025,7 +985,9 @@ impl App {
     }
 
     fn hydrate(&mut self, thread: ThreadId, entry: EntryId) {
-        let Some(watch) = self.watch_id else { return };
+        let Some(watch) = self.core.live_id() else {
+            return;
+        };
         self.fetch("fetch the full entry", move |client| async move {
             let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
             let data = match content::entry_revisioned(&client, thread, entry, limit).await {
@@ -1125,27 +1087,29 @@ impl App {
         });
     }
 
-    fn clear_thread(&mut self) {
-        self.handle.unwatch_thread();
-        self.handle.unwatch_git();
-        self.watch = None;
-        self.answering = None;
+    fn reset_view(&mut self) {
         draft::close_draft(self);
-        self.thread = None;
-        self.state = None;
-        self.transcript = Transcript::default();
+        self.answering = None;
+        self.loading_request = None;
+        self.run_started = None;
+        self.cost = None;
+        self.last_answer = None;
+        self.pending_prompt = None;
         self.git = None;
-        self.watch_id = None;
-        self.git_watch = None;
-    }
-
-    pub fn watch_thread(&mut self, thread: ThreadId) {
-        if self.watch != Some(thread) {
-            self.watch = Some(thread);
-            self.watch_id = Some(self.handle.watch_thread(thread));
+        if self.core.thread().is_none() {
+            self.handle.unwatch_git();
         }
-        self.git = None;
-        self.git_watch = Some(self.handle.watch_git(thread));
+        self.git_watch = None;
+        if self.core.live().is_none() {
+            self.previous = None;
+        }
+        if let Some(state) = self.state.take()
+            && self.core.live().is_some()
+        {
+            self.previous = Some((state, std::mem::take(&mut self.transcript)));
+        }
+        self.transcript.reset();
+        self.screen = Screen::Reset;
     }
 
     pub fn remaining_attachment_bytes(&self) -> usize {
@@ -1618,7 +1582,8 @@ impl App {
                 self.completion = Completion::new(Trigger::Model, range, items);
             }
             Trigger::Thread => {
-                let items = completion::match_threads(&query, self.core.workspace(), self.thread);
+                let items =
+                    completion::match_threads(&query, self.core.workspace(), self.core.thread());
                 self.completion = Completion::new(Trigger::Thread, range, items);
             }
             Trigger::File => {
@@ -1647,7 +1612,7 @@ impl App {
     }
 
     fn file_root(&self) -> Option<FileRoot> {
-        if let Some(thread) = self.thread {
+        if let Some(thread) = self.core.thread() {
             return Some(FileRoot::Thread { thread });
         }
         (!self.settings.register)
@@ -1696,11 +1661,11 @@ impl App {
         let attachments = std::mem::take(&mut self.attachments);
         let (prompt, pending_display) = Self::prompt(&draft, &attachments);
         let (submission, fingerprint) = self.submission(prompt, pending_display);
-        let id = submission_id(&mut self.retry, fingerprint);
-        self.submissions.insert(
+        let id = submission_id(&mut self.draft.retry, fingerprint);
+        self.draft.submissions.insert(
             id.clone(),
             Submitted {
-                thread: self.thread,
+                thread: self.core.thread(),
                 draft: submitted,
                 attachments: attachments.clone(),
                 fingerprint,
@@ -1710,7 +1675,7 @@ impl App {
             let outcome = submission.submit(&client, id.clone(), &attachments).await;
             Ok(Update::Submitted { id, outcome })
         });
-        if self.thread.is_some() {
+        if self.core.thread().is_some() {
             draft::flush_draft(self);
         }
     }
@@ -1721,7 +1686,7 @@ impl App {
         pending_display: String,
     ) -> (Submission, [u8; 32]) {
         let environment = self.environment().to_owned();
-        if let Some(thread) = self.thread {
+        if let Some(thread) = self.core.thread() {
             if !self.working() {
                 self.pending_prompt = Some(pending_display);
             }
@@ -1765,7 +1730,7 @@ impl App {
     }
 
     fn on_submitted(&mut self, id: IdempotencyKey, outcome: SubmissionOutcome) {
-        let Some(submitted) = self.submissions.remove(&id) else {
+        let Some(submitted) = self.draft.submissions.remove(&id) else {
             return;
         };
         if submitted.thread.is_none() {
@@ -1778,16 +1743,19 @@ impl App {
         };
         match outcome {
             SubmissionOutcome::Created(Launched { thread, .. }) => {
-                self.retry = None;
+                self.draft.retry = None;
                 self.settings.register = false;
                 draft::clear_launch_draft(self);
-                self.thread = Some(thread);
-                self.state = None;
-                self.watch_thread(thread);
+                self.update_core(Msg::Open(thread));
             }
             SubmissionOutcome::Sent(_) => {
-                if self.retry.as_ref().is_some_and(|(retry, _)| *retry == id) {
-                    self.retry = None;
+                if self
+                    .draft
+                    .retry
+                    .as_ref()
+                    .is_some_and(|(retry, _)| *retry == id)
+                {
+                    self.draft.retry = None;
                 }
             }
             SubmissionOutcome::Rejected(error) => {
@@ -1812,7 +1780,7 @@ impl App {
 
     fn restore_submission(&mut self, submitted: Submitted, retry: Option<IdempotencyKey>) {
         self.pending_prompt = None;
-        if self.thread != submitted.thread
+        if self.core.thread() != submitted.thread
             || !self.editor.is_empty()
             || !self.attachments.is_empty()
         {
@@ -1820,11 +1788,11 @@ impl App {
         }
         self.editor.set_draft(submitted.draft);
         self.attachments = submitted.attachments;
-        self.retry = retry.map(|id| (id, submitted.fingerprint));
+        self.draft.retry = retry.map(|id| (id, submitted.fingerprint));
     }
 
     fn stop(&mut self) {
-        if let Some(thread) = self.thread {
+        if let Some(thread) = self.core.thread() {
             self.done_request(
                 "interrupt",
                 StopThread {
@@ -1834,29 +1802,5 @@ impl App {
             );
             self.flash("Interrupting…");
         }
-    }
-
-    pub fn switch_to(&mut self, thread: ThreadId, title: Option<String>) {
-        // The view can outlive a failed watch; reopen it when the subscription
-        // is gone instead of treating the thread as already open.
-        if self.thread == Some(thread) && self.watch == Some(thread) {
-            return;
-        }
-        draft::leave_draft(self);
-        self.thread = Some(thread);
-        self.state = None;
-        self.answering = None;
-        self.run_started = None;
-        self.cost = None;
-        self.last_answer = None;
-        self.pending_prompt = None;
-        self.git = None;
-        self.transcript.reset();
-        self.screen = Screen::Reset;
-        let title = title
-            .or_else(|| self.summary().map(|summary| summary.title.clone()))
-            .unwrap_or_else(|| thread.short());
-        self.say(Line::styled(format!("── {title} ──"), theme::dim()));
-        self.watch_thread(thread);
     }
 }

@@ -474,7 +474,7 @@ impl WorkspaceReplica {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use viz_protocol::{Lifecycle, ProjectId, ThreadStatus};
 
     use super::*;
@@ -488,7 +488,7 @@ mod tests {
         }
     }
 
-    fn thread(id: u128, title: &str) -> ThreadSummary {
+    pub fn thread(id: u128, title: &str) -> ThreadSummary {
         ThreadSummary {
             id: ThreadId::from_u128(id),
             title: title.into(),

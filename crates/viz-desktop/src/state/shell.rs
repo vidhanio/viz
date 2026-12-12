@@ -5,7 +5,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use viz_client::{
-    WatchId,
     placement::LaunchSettings,
     protocol::{DraftId, EntryId, Project, ThreadId},
 };
@@ -19,166 +18,6 @@ use super::{
 /// The window's default size on launch, in points; headless renders use it too.
 pub const WINDOW_SIZE: (f32, f32) = (1240.0, 760.0);
 pub use viz_client::{SessionId, core::Link};
-
-/// The thread watch requested and the one whose baseline is installed.
-///
-/// A replacement watch keeps its predecessor live until the new baseline
-/// arrives, so only one thread feeds the pane at a time.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum WatchState {
-    /// No thread is watched.
-    #[default]
-    Closed,
-    /// A replacement was requested; `previous` stays live until its baseline.
-    Loading {
-        /// Identity of the requested watch.
-        request: WatchId,
-        /// The thread whose baseline is awaited.
-        thread: ThreadId,
-        /// The live watch kept until the baseline arrives.
-        previous: Option<(WatchId, ThreadId)>,
-    },
-    /// The thread whose baseline is installed.
-    Live {
-        /// Identity of the installed watch.
-        request: WatchId,
-        /// The watched thread.
-        thread: ThreadId,
-    },
-}
-
-impl WatchState {
-    /// The live watch, including a predecessor kept during a replacement.
-    #[must_use]
-    pub const fn live(self) -> Option<ThreadId> {
-        match self {
-            Self::Closed | Self::Loading { previous: None, .. } => None,
-            Self::Loading {
-                previous: Some((_, thread)),
-                ..
-            }
-            | Self::Live { thread, .. } => Some(thread),
-        }
-    }
-
-    /// Identity of the live watch, including a predecessor kept during a
-    /// replacement.
-    #[must_use]
-    pub const fn live_request(self) -> Option<WatchId> {
-        match self {
-            Self::Closed | Self::Loading { previous: None, .. } => None,
-            Self::Loading {
-                previous: Some((request, _)),
-                ..
-            }
-            | Self::Live { request, .. } => Some(request),
-        }
-    }
-
-    /// The newly requested thread, if a baseline is still pending.
-    #[must_use]
-    pub const fn requested(self) -> Option<ThreadId> {
-        match self {
-            Self::Loading { thread, .. } => Some(thread),
-            Self::Closed | Self::Live { .. } => None,
-        }
-    }
-
-    /// Identity of the newly requested watch, if a baseline is still pending.
-    #[must_use]
-    pub const fn requested_id(self) -> Option<WatchId> {
-        match self {
-            Self::Loading { request, .. } => Some(request),
-            Self::Closed | Self::Live { .. } => None,
-        }
-    }
-
-    /// The newest watch: the requested one, else the live one.
-    #[must_use]
-    pub const fn latest(self) -> Option<ThreadId> {
-        match self {
-            Self::Closed => None,
-            Self::Loading { thread, .. } | Self::Live { thread, .. } => Some(thread),
-        }
-    }
-
-    /// Starts loading `thread`, keeping the current live watch until its
-    /// baseline arrives.
-    pub fn begin(&mut self, request: WatchId, thread: ThreadId) {
-        *self = Self::Loading {
-            request,
-            thread,
-            previous: self
-                .live_request()
-                .and_then(|request| self.live().map(|thread| (request, thread))),
-        };
-    }
-
-    /// Accepts `request` as the requested watch and reports whether a change
-    /// from `thread` applies now.
-    pub fn accept(&mut self, request: WatchId, thread: ThreadId, baseline: bool) -> bool {
-        if baseline && self.requested_id() == Some(request) && self.requested() == Some(thread) {
-            *self = Self::Live { request, thread };
-        }
-        self.live() == Some(thread)
-    }
-
-    /// Restores the live watch after the requested baseline failed.
-    ///
-    /// Returns whether `request` was the pending request.
-    pub fn fail(&mut self, request: WatchId) -> bool {
-        if self.requested_id() != Some(request) {
-            return false;
-        }
-        *self = self
-            .live_request()
-            .zip(self.live())
-            .map_or(Self::Closed, |(request, thread)| Self::Live {
-                request,
-                thread,
-            });
-        true
-    }
-
-    /// Removes a watch whose thread was deleted.
-    ///
-    /// A matching predecessor is dropped without cancelling a pending
-    /// replacement; removing the requested watch falls back to its
-    /// predecessor, and removing the live watch closes the phase.
-    pub fn remove(&mut self, thread: ThreadId) -> bool {
-        match self {
-            Self::Live { thread: live, .. } if *live == thread => {
-                *self = Self::Closed;
-                true
-            }
-            Self::Loading {
-                thread: requested,
-                previous,
-                ..
-            } if *requested == thread => {
-                *self = previous.map_or(Self::Closed, |(request, thread)| Self::Live {
-                    request,
-                    thread,
-                });
-                true
-            }
-            Self::Loading { previous, .. }
-                if previous
-                    .as_ref()
-                    .is_some_and(|(_, previous)| *previous == thread) =>
-            {
-                *previous = None;
-                true
-            }
-            Self::Closed | Self::Live { .. } | Self::Loading { .. } => false,
-        }
-    }
-
-    /// Closes the watch, dropping both the live and pending thread.
-    pub const fn close(&mut self) {
-        *self = Self::Closed;
-    }
-}
 
 /// Direction the main pane and toolbar title move when switching threads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -415,17 +254,12 @@ pub enum ActiveTarget {
     Thread(ThreadId),
 }
 
-/// Active destination, pending watch, and navigation history.
+/// Pane content (kept on screen until a replacement baseline arrives).
 #[derive(Debug, Clone, Default)]
 pub struct SelectionState {
     pub target: ActiveTarget,
-    pub watch: WatchState,
     /// How the most recent thread change moves the main pane and title.
     pub switch: PaneSwitch,
-    /// Threads left by navigating, newest last, for back navigation.
-    pub back: Vec<ThreadId>,
-    /// Threads popped by going back, newest last, for forward navigation.
-    pub forward: Vec<ThreadId>,
 }
 
 impl SelectionState {

@@ -58,7 +58,7 @@ pub(super) fn search(app: &mut App, args: &str) {
 }
 
 pub(super) fn continue_run(app: &mut App) {
-    match app.thread {
+    match app.core.thread() {
         Some(_) if app.working() => app.flash("A turn is already running"),
         Some(thread) => app.done_request(
             "continue the turn",
@@ -83,7 +83,7 @@ pub(super) fn copy(app: &mut App) {
 }
 
 pub(super) fn archive(app: &mut App) {
-    if app.thread.is_some() {
+    if app.core.thread().is_some() {
         triage(app, TriageAction::Archive, "Archived");
         start_new(app, "── archived; new thread ──");
     } else {
@@ -103,27 +103,14 @@ pub(super) fn hotkeys(app: &mut App) {
 }
 
 pub(super) fn start_new(app: &mut App, label: &str) {
-    super::draft::leave_draft(app);
-    if app.thread.take().is_some() {
-        app.handle.unwatch_thread();
-        app.handle.unwatch_git();
-        app.watch = None;
-    }
-    app.state = None;
-    app.answering = None;
-    app.cost = None;
-    app.git = None;
-    app.last_answer = None;
+    app.navigate(viz_client::core::Msg::Home);
     app.settings.title = None;
-    app.attachments.clear();
-    app.transcript.reset();
-    app.screen = super::Screen::Reset;
     app.say(Line::styled(label.to_owned(), theme::dim()));
     super::draft::load_launch_draft(app);
 }
 
 pub(super) fn triage(app: &mut App, action: TriageAction, done: &str) {
-    let Some(thread) = app.thread else {
+    let Some(thread) = app.core.thread() else {
         app.flash("Nothing to update yet");
         return;
     };
@@ -133,7 +120,7 @@ pub(super) fn triage(app: &mut App, action: TriageAction, done: &str) {
 
 pub(super) fn diff(app: &mut App) {
     let Some(git) = &app.git else {
-        app.flash(if app.thread.is_some() {
+        app.flash(if app.core.thread().is_some() {
             "No Git status for this thread"
         } else {
             "Nothing to show before the thread starts"
@@ -145,7 +132,7 @@ pub(super) fn diff(app: &mut App) {
         return;
     }
     app.say_lines(diff_lines(&git.changes));
-    if let Some(thread) = app.thread {
+    if let Some(thread) = app.core.thread() {
         app.fetch("read the diff", move |client| async move {
             let diff = client
                 .request(&ReadGitDiff {
@@ -231,7 +218,7 @@ pub(super) fn rename(app: &mut App, title: &str) {
         app.flash("Usage: /name <title>");
         return;
     }
-    match app.thread {
+    match app.core.thread() {
         Some(thread) => app.done_request(
             "rename the thread",
             UpdateThread {
@@ -247,7 +234,7 @@ pub(super) fn rename(app: &mut App, title: &str) {
 
 pub(super) fn describe(app: &mut App) {
     let mut rows: Vec<(&'static str, String)> = vec![("environment", app.environment().to_owned())];
-    if let Some(thread) = app.thread {
+    if let Some(thread) = app.core.thread() {
         rows.push(("thread", thread.to_string()));
     }
     if let Some(title) = app.title() {

@@ -42,14 +42,8 @@ impl Desktop {
         let was_draft = self.model.selection.new_thread().is_some();
         self.model.composer.history_cursor = None;
         self.model.composer.history_stash = None;
-        if self.model.selection.selected().is_none()
-            && self.model.selection.new_thread().is_none()
-            && self.model.connected()
-            && !self.widgets.draft.text.is_empty()
-        {
-            self.cancel_watch();
-            let draft = self.model.draft_here();
-            self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
+        if !self.widgets.draft.text.is_empty() {
+            self.ensure_editable_launch();
         }
         self.sync_open_draft();
         let is_draft = self.model.selection.new_thread().is_some();
@@ -93,14 +87,7 @@ impl Desktop {
     }
 
     pub fn composer_start_attachments(&mut self, source: AttachmentSource, tx: &mut Tx) {
-        if self.model.selection.selected().is_none()
-            && self.model.selection.new_thread().is_none()
-            && self.model.connected()
-        {
-            self.cancel_watch();
-            let draft = self.model.draft_here();
-            self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
-        }
+        self.ensure_editable_launch();
         self.model.composer.drag_over = false;
         if let Some(target) = self
             .model
@@ -423,12 +410,7 @@ impl Desktop {
         if !self.model.can_send(&self.widgets.draft.text) {
             return;
         }
-        if self.model.selection.selected().is_none() && self.model.selection.new_thread().is_none()
-        {
-            self.cancel_watch();
-            let draft = self.model.draft_here();
-            self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
-        }
+        self.ensure_editable_launch();
         let mut submitted = self.take_open_draft();
         let prompt = viz_client::draft::encode(&submitted);
         let environment = self.model.active_env_key().to_owned();
@@ -549,7 +531,7 @@ impl Desktop {
                         open.history = None;
                         open.pending_history = None;
                         tx.focus("draft", false);
-                        self.request_watch(thread, Some(tx));
+                        self.update_core(viz_client::core::Msg::Open(thread), Some(tx));
                     }
                 }
             }

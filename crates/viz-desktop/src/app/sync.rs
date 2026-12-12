@@ -3,12 +3,13 @@
 
 use rune::Tx;
 use viz_client::{
-    Change, ConnectedThread, SessionEvent, WatchId,
-    core::{Effect, Msg, Removed},
+    Change, SessionEvent,
+    core::{Effect, Msg, Target},
     protocol::{
         Entry, EntryId, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState,
         ThreadStatus, ThreadSummary,
     },
+    session::WatchRequest,
 };
 
 use super::Desktop;
@@ -24,14 +25,9 @@ impl Desktop {
         self.update_core(Msg::Session(Box::new(event)), tx);
     }
 
-    pub(super) fn update_core(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
-        let previous = match &msg {
-            Msg::Switch(_) => Some(self.model.active_env_key().to_owned()),
-            Msg::Session(event) if matches!(**event, SessionEvent::Connected { .. }) => {
-                Some(self.model.active_env_key().to_owned())
-            }
-            Msg::Retry | Msg::Session(_) => None,
-        };
+    pub(crate) fn update_core(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
+        let previous = (self.model.core.environment().is_none() || matches!(msg, Msg::Switch(..)))
+            .then(|| self.model.active_env_key().to_owned());
         let effects = self.model.core.update(msg);
         if let Some(previous) = previous {
             self.model.swap_environment_view(&previous);
@@ -45,30 +41,17 @@ impl Desktop {
         match effect {
             Effect::Endpoint => self.finish_mutation(tx, true),
             Effect::Finished(thread) => self.notify_thread_finished(&thread),
-            Effect::Fatal(_) => {
-                self.disconnected();
-                self.finish_mutation(tx, false);
-            }
             Effect::Lost {
                 error,
                 was_connected,
-            } => {
-                if was_connected && let Some(tx) = tx.as_deref_mut() {
-                    self.show_toast(
-                        tx,
-                        "Lost the connection to the server",
-                        Some(viz_client::report(&error)),
-                        crate::ui::Tone::Warning,
-                    );
-                }
-                self.disconnected();
-                self.finish_mutation(tx, false);
-            }
-            Effect::Connected { harnesses, thread } => {
-                self.handle_connected(harnesses, thread, tx);
-            }
+            } => self.lost(was_connected.then_some(error), tx),
+            Effect::Fatal(_) => self.lost(None, tx),
+            Effect::Connected(harnesses) => self.handle_connected(harnesses, tx),
             Effect::Directory { removed } => {
-                self.directory(removed, tx.as_deref_mut());
+                for thread in removed {
+                    self.model.cache.forget_thread_view(thread);
+                }
+                self.follow_draft_directory();
                 self.finish_mutation(tx, false);
             }
             Effect::Harnesses => {
@@ -76,14 +59,26 @@ impl Desktop {
                 self.finish_mutation(tx, true);
             }
             Effect::Watched(change) => self.on_session_change(change, tx),
-            Effect::WatchThreadFailed {
-                request,
-                thread,
-                previous,
-                error,
-            } => {
-                if self.model.selection.watch.fail(request) {
-                    self.apply_select_failed(thread, previous, &error, tx.as_deref_mut());
+            Effect::Watch(thread) => self.watch_pane(thread, tx),
+            Effect::Switch(environment, thread) => {
+                if let Some(request) = self.session().switch_environment(environment, thread) {
+                    self.update_core(Msg::Issued(request), None);
+                }
+            }
+            Effect::Unwatch => self.unwatch_pane(tx),
+            Effect::MarkRead(params) => {
+                self.spawn_rpc_toast("Request failed", tx, move |live| async move {
+                    live.client.request(&params).await
+                });
+            }
+            Effect::WatchThreadFailed(error) => {
+                if let Some(tx) = tx.as_deref_mut() {
+                    self.show_toast(
+                        tx,
+                        "Request failed",
+                        Some(viz_client::report(&error)),
+                        crate::ui::Tone::Danger,
+                    );
                 }
                 self.finish_mutation(tx, false);
             }
@@ -98,76 +93,78 @@ impl Desktop {
         }
     }
 
-    fn handle_connected(
-        &mut self,
-        harnesses: Vec<Harness>,
-        thread: Option<ConnectedThread>,
-        mut tx: Option<&mut Tx>,
-    ) {
+    fn lost(&mut self, error: Option<viz_client::Error>, mut tx: Option<&mut Tx>) {
+        if let Some(error) = error
+            && let Some(tx) = tx.as_deref_mut()
+        {
+            self.show_toast(
+                tx,
+                "Lost the connection to the server",
+                Some(viz_client::report(&error)),
+                crate::ui::Tone::Warning,
+            );
+        }
+        self.disconnected();
+        self.finish_mutation(tx, false);
+    }
+
+    fn watch_pane(&mut self, thread: ThreadId, tx: Option<&mut Tx>) {
+        self.model.cache.cancel_pending_history();
+        self.model.connection.live.pending_entries.clear();
+        self.model.connection.live.queued_entries.clear();
+        self.model.timeline.entry_actions.clear();
+        let id = self.session().watch_thread(thread);
+        self.update_core(Msg::Issued(WatchRequest { id, thread }), None);
+        if !self.model.connected() {
+            self.show_thread(thread, false, tx);
+        }
+    }
+
+    fn unwatch_pane(&mut self, tx: Option<&mut Tx>) {
+        self.session().unwatch_thread();
+        if self.model.core.target() == Target::Home && self.model.selection.selected().is_some() {
+            self.model.selection.switch = PaneSwitch::Fade;
+            self.clear_pane();
+            if let Some(tx) = tx {
+                tx.animated();
+            }
+        }
+    }
+
+    fn handle_connected(&mut self, harnesses: Vec<Harness>, mut tx: Option<&mut Tx>) {
         self.model.connection.reset_session();
         self.model.cache.cancel_pending_history();
-        self.model.selection.watch.close();
         let ticket = self.model.tickets.next();
         crate::model_picker::refresh_harnesses(&mut self.model, ticket, harnesses);
-        if self.model.selection.new_thread().is_none() {
-            if let Some(baseline) = &thread {
-                self.show_thread(baseline.thread, true, tx.as_deref_mut());
-                self.model
-                    .selection
-                    .watch
-                    .begin(baseline.request, baseline.thread);
-                if let Some(tx) = tx.as_deref_mut() {
-                    tx.focus("draft", false);
-                }
-            } else {
-                self.clear_selection();
+        if let Some(baseline) = self.model.core.live() {
+            self.show_thread(baseline.thread, true, tx.as_deref_mut());
+            if let Some(tx) = tx.as_deref_mut() {
+                tx.focus("draft", false);
             }
         }
         self.follow_draft_directory();
         self.resend_pending_drafts();
-        if let Some(baseline) = thread {
-            self.on_session_change(
-                Change::ThreadSnapshot {
-                    request: baseline.request,
-                    thread: baseline.thread,
-                    state: baseline.state,
-                },
-                tx.as_deref_mut(),
-            );
-        }
         self.finish_mutation(tx, false);
     }
 
     fn on_session_change(&mut self, change: Change, mut tx: Option<&mut Tx>) {
         match change {
             Change::Workspace { .. } | Change::Harnesses => {}
-            Change::ThreadSnapshot {
-                request,
-                thread,
-                state,
-            } => {
-                if self.accept_watch(request, thread, true, tx.as_deref_mut()) {
-                    self.apply_thread_view(
-                        thread,
-                        ThreadPage {
-                            entries: &state.page.entries,
-                            before: state.page.before,
-                            reset: true,
-                        },
-                        tx.as_deref_mut(),
-                    );
-                    self.apply_thread_state(thread, state.state, true, tx.as_deref_mut());
-                }
+            Change::ThreadSnapshot { thread, state, .. } => {
+                self.show_thread(thread, false, tx.as_deref_mut());
+                self.apply_thread_view(
+                    thread,
+                    ThreadPage {
+                        entries: &state.page.entries,
+                        before: state.page.before,
+                        reset: true,
+                    },
+                    tx.as_deref_mut(),
+                );
+                self.apply_thread_state(thread, state.state, true, tx.as_deref_mut());
                 self.finish_mutation(tx, false);
             }
-            Change::Thread {
-                request,
-                thread,
-                change,
-            } => {
-                if !self.accept_watch(request, thread, false, tx.as_deref_mut()) {
-                    return;
-                }
+            Change::Thread { thread, change, .. } => {
                 let hot = self.thread_change(thread, change, tx.as_deref_mut());
                 self.finish_mutation(tx, hot);
             }
@@ -226,21 +223,6 @@ impl Desktop {
         }
     }
 
-    fn accept_watch(
-        &mut self,
-        request: WatchId,
-        thread: ThreadId,
-        baseline: bool,
-        tx: Option<&mut Tx>,
-    ) -> bool {
-        let arrived = baseline && self.model.selection.watch.requested_id() == Some(request);
-        let live = self.model.selection.watch.accept(request, thread, baseline);
-        if arrived {
-            self.show_thread(thread, false, tx);
-        }
-        live && self.model.selection.selected() == Some(thread)
-    }
-
     fn disconnected(&mut self) {
         self.recover_submissions_direct();
         self.model.timeline.entry_actions.clear();
@@ -267,36 +249,6 @@ impl Desktop {
         self.abort_draft_writes();
         self.model.connection.reset_session();
         self.model.cache.cancel_pending_history();
-        self.model.selection.watch.close();
-    }
-
-    fn directory(&mut self, removed: Vec<Removed>, tx: Option<&mut Tx>) {
-        let selected = self.model.selection.selected();
-        let fallback = removed
-            .iter()
-            .find(|old| Some(old.thread) == selected)
-            .map(|old| old.parent);
-        for Removed { thread, .. } in removed {
-            self.model.selection.watch.remove(thread);
-            self.model.cache.forget_thread_view(thread);
-        }
-        self.follow_draft_directory();
-        if let Some(fallback) = fallback
-            && self.model.selection.watch.requested().is_none()
-            && selected.is_some_and(|id| self.model.summary(id).is_none())
-            && self.model.selection.new_thread().is_none()
-        {
-            if let Some(id) = fallback.filter(|id| self.model.summary(*id).is_some()) {
-                self.select_thread(id, tx);
-            } else {
-                self.model.selection.switch = PaneSwitch::Fade;
-                self.clear_selection();
-                if let Some(tx) = tx {
-                    tx.animated();
-                }
-                self.session().unwatch_thread();
-            }
-        }
     }
 
     fn apply_thread_state(
@@ -466,40 +418,6 @@ impl Desktop {
         }
     }
 
-    fn apply_select_failed(
-        &mut self,
-        thread: ThreadId,
-        previous: Option<ThreadId>,
-        error: &viz_client::Error,
-        mut tx: Option<&mut Tx>,
-    ) {
-        match previous {
-            Some(previous) if self.model.selection.watch.live() == Some(previous) => {
-                self.show_thread(previous, false, tx.as_deref_mut());
-            }
-            Some(previous) if previous != thread => {
-                self.model.selection.watch.close();
-                self.request_watch(previous, tx.as_deref_mut());
-            }
-            _ => {
-                if self.model.selection.selected().is_some() {
-                    self.clear_selection();
-                }
-                if previous.is_some() {
-                    self.session().unwatch_thread();
-                }
-            }
-        }
-        if let Some(tx) = tx {
-            self.show_toast(
-                tx,
-                "Request failed",
-                Some(viz_client::report(error)),
-                crate::ui::Tone::Danger,
-            );
-        }
-    }
-
     fn resend_pending_drafts(&mut self) {
         self.abort_draft_writes();
         let pending: Vec<_> = self.model.cache.local.sync.reconnect().collect();
@@ -590,7 +508,10 @@ mod tests {
         assert!(desktop.model.connected());
         assert!(desktop.model.core.is_current(SessionId(2)));
         assert_eq!(desktop.model.selection.selected(), Some(THREAD));
-        assert_eq!(desktop.model.selection.watch.live(), Some(THREAD));
+        assert_eq!(
+            desktop.model.core.live().map(|watch| watch.thread),
+            Some(THREAD)
+        );
     }
 
     #[test]
@@ -599,8 +520,8 @@ mod tests {
         desktop.handle_session_event(connected(2, None), None);
         assert!(desktop.model.connected());
         assert_eq!(desktop.model.selection.selected(), None);
-        assert_eq!(desktop.model.selection.watch.requested(), None);
-        assert_eq!(desktop.model.selection.watch.live(), None);
+        assert_eq!(desktop.model.core.pending(), None);
+        assert_eq!(desktop.model.core.live(), None);
     }
 
     #[test]
@@ -700,14 +621,17 @@ mod tests {
         // Selection changes when the parent baseline arrives; the deleted
         // predecessor no longer feeds the pane in the meantime.
         assert_eq!(desktop.model.selection.selected(), Some(CHILD));
-        assert_eq!(desktop.model.selection.watch.requested(), Some(PARENT));
-        assert_eq!(desktop.model.selection.watch.live(), None);
+        assert_eq!(
+            desktop.model.core.pending().map(|watch| watch.thread),
+            Some(PARENT)
+        );
+        assert_eq!(desktop.model.core.live(), None);
 
         let request = desktop
             .model
-            .selection
-            .watch
-            .requested_id()
+            .core
+            .pending()
+            .map(|watch| watch.id)
             .expect("the parent watch was requested");
         desktop.handle_session_event(
             SessionEvent::Change {
@@ -721,7 +645,10 @@ mod tests {
             None,
         );
         assert_eq!(desktop.model.selection.selected(), Some(PARENT));
-        assert_eq!(desktop.model.selection.watch.live(), Some(PARENT));
+        assert_eq!(
+            desktop.model.core.live().map(|watch| watch.thread),
+            Some(PARENT)
+        );
     }
 
     /// A thread the user starts without choosing a project runs where the
