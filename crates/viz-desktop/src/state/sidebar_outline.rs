@@ -217,7 +217,7 @@ fn draft_preview(
         Some(WorktreeTarget::Existing { path }) => cache
             .checkouts
             .get(new_thread.launch.project.as_deref().unwrap_or_default())
-            .and_then(super::AsyncSlot::as_ready)
+            .and_then(|result| result.as_ref().ok())
             .and_then(|checkouts| {
                 checkouts
                     .worktrees

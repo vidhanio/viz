@@ -109,7 +109,11 @@ fn catalog_default_thinking<'a>(
     clippy::too_many_lines,
     reason = "the effort column derives its levels, extras, and highlights in one pass"
 )]
-pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> EffortColumn<'a> {
+pub fn effort_column<'a>(
+    list: &PickerList<'a>,
+    state: &ModelMenuState,
+    catalog: &viz_client::catalog::Catalog,
+) -> EffortColumn<'a> {
     let scope = &list.scope;
     let preview = list.preview(state);
     let browsing_own = !list.searching && list.tab == RailTab::Harness(scope.harness.to_owned());
@@ -191,13 +195,7 @@ pub fn effort_column<'a>(list: &PickerList<'a>, state: &ModelMenuState) -> Effor
         model: preview.map(|row| row.model.clone()),
         option_id,
         levels,
-        loading: preview.is_some_and(|row| {
-            state
-                .loading_levels
-                .as_ref()
-                .map(|(_, value)| value.as_str())
-                == Some(row.model.value.as_str())
-        }),
+        loading: preview.is_some_and(|row| catalog.loading(&row.model.harness, &row.model.value)),
         extras,
         editable: preview.is_none_or(|row| !row.disabled),
     }
@@ -320,7 +318,7 @@ impl PickerNav {
 pub fn picker_nav(model: &Model) -> Option<PickerNav> {
     let state = &model.composer.model_menu;
     let list = picker_list(model)?;
-    let column = effort_column(&list, state);
+    let column = effort_column(&list, state, model.core.catalog());
     let mut tabs = vec![RailTab::Favorites];
     tabs.extend(
         list.catalogs

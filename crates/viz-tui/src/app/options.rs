@@ -1,10 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use viz_client::{
-    options::{ModelLevels, OptionRole, model_name, select_option},
+    catalog::{Choices, Request},
+    core::Msg,
+    options::{ModelLevels, OptionRole, model_name},
     protocol::{
-        ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness, HarnessOptions,
-        MoveThread, OptionChange, OptionChoice, OptionControl, OptionValue, RemoveWorktree,
-        SearchHit, ThreadDeleted, ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
+        ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness, OptionChange,
+        OptionChoice, OptionControl, OptionValue, RemoveWorktree, SearchHit, ThreadDeleted,
+        ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
     },
     triage::{Attention, Shelf, ThreadQuery, ThreadTriage as _},
 };
@@ -91,66 +93,20 @@ pub(super) fn chosen(app: &App, option: &ConfigOption) -> ConfigOption {
         .unwrap_or_else(|| option.clone())
 }
 
-pub(super) fn catalog(app: &App) -> Vec<ConfigOption> {
-    app.harness()
-        .map(|harness| harness.options.clone())
-        .unwrap_or_default()
-}
-
 pub fn current_value(app: &App, role: OptionRole) -> Option<String> {
     option(app, role).map(|option| value_name(&option))
 }
 
-pub fn set_option(app: &mut App, id: String, category: Option<&str>, value: OptionValue) {
+fn set_option(app: &mut App, id: String, value: OptionValue) {
     if let Some(thread) = app.core.thread() {
-        app.done_request(
-            "change the option",
-            viz_client::protocol::ConfigureThread {
-                thread,
-                harness: None,
-                changes: vec![OptionChange { option: id, value }],
-            },
-        );
-        return;
+        let change = OptionChange { option: id, value };
+        app.update_core(Msg::Catalog(Request::Configure(thread, vec![change], None)));
+    } else if let Some(harness) = app.settings.launch_harness(app.core.catalog().harnesses()) {
+        app.overrides.edit(&mut app.settings, |settings| {
+            settings.set(&harness.options, &id, value.clone());
+        });
+        app.fetch_levels();
     }
-    match OptionRole::of(category) {
-        OptionRole::Model => {
-            app.draft.inherited.placement.model = None;
-            app.draft.inherited.placement.thinking = None;
-        }
-        OptionRole::Thinking => app.draft.inherited.placement.thinking = None,
-        OptionRole::Mode | OptionRole::Speed | OptionRole::Other => {
-            app.draft.inherited.options.remove(&id);
-        }
-    }
-    let catalog = catalog(app);
-    app.settings.set(&catalog, &id, value);
-    maybe_fetch_harness_options(app);
-}
-
-pub fn maybe_fetch_harness_options(app: &mut App) {
-    if app.core.thread().is_some() {
-        return;
-    }
-    let Some((harness, model)) = app.harness().and_then(|harness| {
-        let model = app.settings.unseen_levels(harness)?;
-        Some((harness.id.clone(), model.to_owned()))
-    }) else {
-        return;
-    };
-    let generation = next_harness_generation(app);
-    app.fetch("load model options", move |client| async move {
-        let options = client.request(&HarnessOptions { harness, model }).await?;
-        Ok(Update::HarnessOptions {
-            generation,
-            harness: options.harness,
-        })
-    });
-}
-
-pub const fn next_harness_generation(app: &mut App) -> u64 {
-    app.harness_generation += 1;
-    app.harness_generation
 }
 
 pub(super) fn cycle(app: &mut App, role: OptionRole, label: &str) {
@@ -165,12 +121,7 @@ pub(super) fn cycle(app: &mut App, role: OptionRole, label: &str) {
     let next = current.map_or(0, |index| (index + 1) % choices.len());
     let choice = choices[next].clone();
     app.flash(format!("{}: {}", option.name, choice.name));
-    set_option(
-        app,
-        option.id,
-        option.category.as_deref(),
-        OptionValue::Select(choice.value),
-    );
+    set_option(app, option.id, OptionValue::Select(choice.value));
 }
 
 pub fn cycle_thinking(app: &mut App) {
@@ -195,7 +146,7 @@ pub fn open_models(app: &mut App) {
         }
         return;
     }
-    if app.harnesses.is_empty() {
+    if app.core.catalog().harnesses().is_empty() {
         app.flash("Loading harnesses…");
         return;
     }
@@ -205,7 +156,13 @@ pub fn open_models(app: &mut App) {
 
 pub(super) fn open_harness_model_picker(app: &mut App) {
     let mut tabs = vec!["All".to_owned()];
-    tabs.extend(app.harnesses.iter().map(|harness| harness.name.clone()));
+    tabs.extend(
+        app.core
+            .catalog()
+            .harnesses()
+            .iter()
+            .map(|harness| harness.name.clone()),
+    );
     let active = app.model_tab.min(tabs.len().saturating_sub(1));
     app.model_tab = active;
     let items = harness_model_items(app, active);
@@ -221,13 +178,11 @@ pub(super) fn harness_model_items(app: &App, tab: usize) -> Vec<Item<Choice>> {
     let current_harness = app.harness().map(|harness| harness.id.as_str());
     let current_model =
         option(app, OptionRole::Model).and_then(|opt| opt.select_value().map(str::to_owned));
-    let harnesses = if tab == 0 {
-        app.harnesses.iter().collect::<Vec<_>>()
-    } else {
-        app.harnesses.get(tab - 1).into_iter().collect()
-    };
     let mut items = Vec::new();
-    for harness in harnesses {
+    for (index, harness) in app.core.catalog().harnesses().iter().enumerate() {
+        if tab != 0 && tab != index + 1 {
+            continue;
+        }
         let own = current_harness == Some(harness.id.as_str());
         let model = harness
             .options
@@ -282,37 +237,27 @@ fn harness_item(harness: &Harness, own: bool) -> Item<Choice> {
 
 fn choose_harness_model(
     app: &mut App,
-    harness_id: String,
-    model: Option<String>,
+    harness_id: &str,
+    model: Option<&str>,
     model_name: Option<String>,
 ) {
     if app.core.thread().is_some() {
         return;
     }
-    let harness_name = app
-        .harnesses
-        .iter()
-        .find(|harness| harness.id == harness_id)
-        .map_or_else(|| harness_id.clone(), |harness| harness.name.clone());
-    if app.harness().map(|harness| harness.id.as_str()) != Some(harness_id.as_str()) {
-        app.draft.inherited.options.clear();
-    }
-    app.draft.inherited.placement.harness = None;
-    app.draft.inherited.placement.model = None;
-    app.draft.inherited.placement.thinking = None;
-    app.settings.set_harness(harness_id, &app.harnesses);
-    let catalog = catalog(app);
-    match (model, select_option(&catalog, OptionRole::Model)) {
-        (Some(model), Some(option)) => {
-            app.settings
-                .set(&catalog, &option.id, OptionValue::Select(model));
-        }
-        (model, _) => {
-            app.settings.model = model;
-            app.settings.thinking = None;
-        }
-    }
-    maybe_fetch_harness_options(app);
+    let harnesses = app.core.catalog().harnesses();
+    let Some(harness) = harnesses.iter().find(|entry| entry.id == harness_id) else {
+        return;
+    };
+    let harness_name = harness.name.clone();
+    app.overrides.edit(&mut app.settings, |settings| {
+        settings.choose_model(
+            harnesses,
+            harness_id.to_owned(),
+            model.map(str::to_owned),
+            None,
+        );
+    });
+    app.fetch_levels();
     match model_name {
         Some(name) => app.flash(format!("{harness_name} · {name}")),
         None => app.flash(format!("New threads use {harness_name}")),
@@ -360,12 +305,7 @@ pub(super) fn open_setting(app: &mut App, id: &str) {
                 option.name,
                 if on { "On" } else { "Off" }
             ));
-            set_option(
-                app,
-                option.id,
-                option.category.as_deref(),
-                OptionValue::Boolean(on),
-            );
+            set_option(app, option.id, OptionValue::Boolean(on));
         }
         OptionControl::Select { .. } if has_choices(&option) => {
             app.pick = Some(choices_picker(&option.name, &option));
@@ -375,23 +315,18 @@ pub(super) fn open_setting(app: &mut App, id: &str) {
 }
 
 pub fn registered_project(app: &App) -> Option<String> {
-    app.state.as_ref().map_or_else(
-        || {
-            (!app.settings.register)
-                .then(|| app.settings.project.clone())
-                .flatten()
-        },
-        |state| state.project.clone(),
-    )
-}
-
-pub fn launch_checkout(app: &App) -> Option<WorktreeTarget> {
-    app.settings.worktree.clone()
+    match &app.state {
+        Some(state) => state.project.clone(),
+        None if app.settings.register => None,
+        None => app.settings.project.clone(),
+    }
 }
 
 pub fn open_worktrees(app: &mut App) {
     match registered_project(app) {
-        Some(project) => app.fetch_worktrees(project),
+        Some(project) => {
+            app.update_core(Msg::Catalog(Request::Choices(project, Choices::Worktrees)));
+        }
         None if app.core.thread().is_none() && app.settings.project.is_some() => {
             pick_worktree(app, &[]);
         }
@@ -401,7 +336,9 @@ pub fn open_worktrees(app: &mut App) {
 
 pub fn open_branches(app: &mut App) {
     match registered_project(app) {
-        Some(project) => app.fetch_branches(project),
+        Some(project) => {
+            app.update_core(Msg::Catalog(Request::Choices(project, Choices::Branches)));
+        }
         None => app.flash("Only registered projects can list branches"),
     }
 }
@@ -413,13 +350,13 @@ pub fn pick_worktree(app: &mut App, worktrees: &[Worktree]) {
         .as_ref()
         .and_then(|state| state.worktree.as_ref())
         .map(|worktree| worktree.path.as_str());
-    let effective = launch_checkout(app);
-    let mut items = base_worktree_items(app, launched, current, effective.as_ref());
+    let effective = app.settings.worktree.as_ref();
+    let mut items = base_worktree_items(app, launched, current, effective);
     items.extend(
         worktrees
             .iter()
             .filter(|wt| !wt.main)
-            .map(|wt| worktree_item(wt, launched, current, effective.as_ref())),
+            .map(|wt| worktree_item(wt, launched, current, effective)),
     );
     items.extend(remove_worktree_item(worktrees));
     app.pick = Some(Picker::new("Worktree", items));
@@ -458,12 +395,12 @@ fn base_worktree_items(
             }),
         },
     ];
-    if let Some(project) = registered_project(app) {
+    if registered_project(app).is_some() {
         items.push(Item {
             label: "New worktree from branch…".to_owned(),
             detail: "choose a local or remote base branch".to_owned(),
             current: !launched && explicit_base,
-            value: Choice::PickBranch { project },
+            value: Choice::PickBranch,
         });
     }
     items
@@ -619,13 +556,7 @@ pub(super) fn confirm_force_remove_worktree(app: &mut App, path: String) {
 
 fn choose_worktree(app: &mut App, target: WorktreeTarget) {
     if let Some(thread) = app.core.thread() {
-        app.done_request(
-            "move the thread",
-            MoveThread {
-                thread,
-                worktree: target,
-            },
-        );
+        app.update_core(Msg::Catalog(Request::Move(thread, target)));
         app.flash("Moving the thread…");
         return;
     }
@@ -639,9 +570,9 @@ fn choose_worktree(app: &mut App, target: WorktreeTarget) {
         WorktreeTarget::New { .. } => "New threads run in a new worktree".to_owned(),
         WorktreeTarget::Existing { path } => format!("New threads run in {path}"),
     });
-    app.draft.inherited.placement.worktree = None;
-    app.settings.remote_base = false;
-    app.settings.worktree = Some(target);
+    app.overrides.edit(&mut app.settings, |settings| {
+        settings.set_worktree(target.clone());
+    });
 }
 
 pub fn open_environments(app: &mut App) {
@@ -878,28 +809,24 @@ pub fn chose(app: &mut App, pick: Pick) {
         return;
     };
     match choice {
-        Choice::Thread(thread) => app.navigate(viz_client::core::Msg::Open(thread)),
+        Choice::Thread(thread) => app.navigate(Msg::Open(thread)),
         Choice::PeerThread {
             environment,
             thread,
         } => {
-            app.navigate(viz_client::core::Msg::Switch(environment, Some(thread)));
+            app.navigate(Msg::Switch(environment, Some(thread)));
         }
-        Choice::Option {
-            id,
-            category,
-            value,
-        } => set_option(app, id, category.as_deref(), value),
+        Choice::Option { id, value } => set_option(app, id, value),
         Choice::Setting(id) => open_setting(app, &id),
         Choice::HarnessModel {
             harness,
             model,
             model_name,
         } => {
-            choose_harness_model(app, harness, model, model_name);
+            choose_harness_model(app, &harness, model.as_deref(), model_name);
         }
         Choice::Worktree(target) => choose_worktree(app, target),
-        Choice::PickBranch { project } => app.fetch_branches(project),
+        Choice::PickBranch => open_branches(app),
         Choice::PickRemoveWorktree(worktrees) => open_remove_worktree(app, worktrees),
         Choice::RemoveWorktree { path, force } => choose_remove_worktree(app, path, force),
         Choice::Environment(environment) => choose_environment(app, &environment),
@@ -925,7 +852,7 @@ fn choose_environment(app: &mut App, environment: &str) {
     if environment == app.environment() {
         app.flash(format!("Already on {environment}"));
     } else {
-        app.navigate(viz_client::core::Msg::Switch(environment.to_owned(), None));
+        app.navigate(Msg::Switch(environment.to_owned(), None));
     }
 }
 
@@ -1035,7 +962,6 @@ fn choices_picker(title: &str, option: &ConfigOption) -> Pick {
             label: choice.name.clone(),
             value: Choice::Option {
                 id: option.id.clone(),
-                category: option.category.clone(),
                 value: OptionValue::Select(choice.value.clone()),
             },
         })

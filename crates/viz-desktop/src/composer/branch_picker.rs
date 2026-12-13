@@ -180,11 +180,9 @@ fn popover(
             desktop.choose_draft_branch(choice.name.clone(), choice.upstream.as_deref(), tx);
         });
     let (empty_text, loading) = match desktop.model.cache.checkouts.get(&project.path) {
-        None | Some(crate::state::AsyncSlot::Idle | crate::state::AsyncSlot::Loading(_)) => {
-            ("Loading refs…", true)
-        }
-        Some(crate::state::AsyncSlot::Error(error)) => (error.as_str(), false),
-        Some(crate::state::AsyncSlot::Ready(_)) => ("No matching refs", false),
+        None => ("Loading refs…", true),
+        Some(Err(error)) => (error.as_str(), false),
+        Some(Ok(_)) => ("No matching refs", false),
     };
     let mut shell = ui::combobox_shell(DRAFT_BRANCH_LIST)
         .width(BRANCH_POPOVER_WIDTH)

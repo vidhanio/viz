@@ -539,7 +539,11 @@ fn short_directory(app: &App) -> String {
 }
 
 fn git_branch(app: &App) -> Option<String> {
-    let pending = super::app::options::launch_checkout(app).filter(|_| app.state.is_none());
+    let pending = app
+        .settings
+        .worktree
+        .as_ref()
+        .filter(|_| app.state.is_none());
     let project = app
         .state
         .as_ref()
@@ -558,7 +562,7 @@ fn git_branch(app: &App) -> Option<String> {
     app.git
         .as_ref()
         .and_then(|git| git.branch.clone())
-        .or_else(|| match &pending {
+        .or_else(|| match pending {
             Some(WorktreeTarget::New { .. }) => Some("new worktree".to_owned()),
             Some(WorktreeTarget::Existing { path }) => Some(path.clone()),
             Some(WorktreeTarget::Local) | None => head?.branch().map(str::to_owned),

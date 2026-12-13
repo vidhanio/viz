@@ -129,7 +129,7 @@ fn branch_list(count: usize, version: u64, busy: bool, theme: &'static Theme) ->
                     };
                     if desktop.model.git.popup != Some(Popup::Branch)
                         || !desktop.model.connected()
-                        || desktop.model.git.branch_request.is_some()
+                        || desktop.model.core.catalog().paging()
                         || page.next.is_none()
                         || visible.end < page.branches.len().div_ceil(2)
                     {

@@ -5,12 +5,13 @@
 //! sequence of messages always folds to the same state.
 
 use viz_protocol::{
-    DraftId, Environment, GitFailure, GitObservation, Harness, ThreadChange, ThreadId,
-    ThreadStatus, ThreadSummary, TriageAction, TriageThread, WorkspaceChange,
+    DraftId, Environment, GitFailure, GitObservation, ThreadChange, ThreadId, ThreadStatus,
+    ThreadSummary, TriageAction, TriageThread, WorkspaceChange,
 };
 
 use crate::{
     Error, SessionId,
+    catalog::{Catalog, CatalogEffect, Reply, Request},
     session::{Change, SessionEvent, WatchId, WatchRequest},
     workspace::WorkspaceReplica,
 };
@@ -31,6 +32,8 @@ pub struct Core {
     /// The working directory the live thread watch last reported.
     cwd: Option<(ThreadId, String)>,
     git: GitWatch,
+    /// Current session catalog and picker requests.
+    catalog: Catalog,
     back: Vec<ThreadId>,
     forward: Vec<ThreadId>,
 }
@@ -160,6 +163,10 @@ pub enum Msg {
     /// The checkout watch the frontend issued for [`Effect::WatchGit`]; fed
     /// back like [`Msg::Issued`].
     GitIssued(WatchId),
+    /// Start a picker request.
+    Catalog(Request),
+    /// Return a picker result with the project currently displayed.
+    CatalogReply(Box<Reply>, Option<String>),
 }
 
 /// What a frontend does after a [`Core::update`].
@@ -168,7 +175,7 @@ pub enum Effect {
     Endpoint,
     Finished(Box<ThreadSummary>),
     /// A restored watch follows as a normal snapshot.
-    Connected(Vec<Harness>),
+    Connected,
     /// The connection went down; `was_connected` if it had been online.
     Lost {
         error: Error,
@@ -189,8 +196,8 @@ pub enum Effect {
     WatchThreadFailed(Error),
     /// The checkout whose Git status is shown changed, or reported.
     Git(GitEffect),
-    /// The server's harness list changed; list harnesses again.
-    Harnesses,
+    /// Perform a picker RPC or display its admitted result.
+    Catalog(CatalogEffect),
 }
 
 impl Core {
@@ -216,13 +223,19 @@ impl Core {
     /// frontend never sees a stale one.
     #[must_use]
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let target = self.target;
         let mut effects = self.fold(msg);
+        if self.target != target {
+            self.catalog.reset_selection();
+        }
         self.follow_checkout(&mut effects);
         effects
     }
 
     fn fold(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
+            Msg::Catalog(request) => self.request_catalog(request),
+            Msg::CatalogReply(reply, project) => self.catalog_reply(*reply, project.as_deref()),
             Msg::Retry => {
                 self.link = Link::Connecting;
                 Vec::new()
@@ -319,6 +332,36 @@ impl Core {
         }
     }
 
+    /// Launch options and in-flight picker requests.
+    #[must_use]
+    pub const fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Install a connection baseline, releasing outstanding picker requests.
+    pub fn replace_catalog(&mut self, harnesses: Vec<viz_protocol::Harness>) {
+        self.catalog = Catalog::from(harnesses);
+    }
+
+    fn catalog_reply(&mut self, reply: Reply, project: Option<&str>) -> Vec<Effect> {
+        self.online()
+            .map(|online| online.session)
+            .and_then(|session| self.catalog.finish(session, reply, project))
+            .map(Effect::Catalog)
+            .into_iter()
+            .collect()
+    }
+
+    fn request_catalog(&mut self, request: Request) -> Vec<Effect> {
+        let Some(session) = self.online().map(|online| online.session) else {
+            return vec![Effect::Catalog(CatalogEffect::Failed(
+                request,
+                "Offline".into(),
+            ))];
+        };
+        vec![Effect::Catalog(self.catalog.start(session, request))]
+    }
+
     /// The checkout the target thread works in, when its project is a Git
     /// repository.
     fn checkout(&self) -> Option<Checkout> {
@@ -350,6 +393,7 @@ impl Core {
         if wanted.as_ref() == self.git.checkout() {
             return;
         }
+        self.catalog.reset_selection();
         if let Some(checkout) = wanted {
             effects.push(Effect::Git(GitEffect::Watch(checkout.thread)));
             self.git = GitWatch::On {
@@ -506,7 +550,8 @@ impl Core {
                         effects.extend(self.leave(Target::Home));
                     }
                 }
-                effects.push(Effect::Connected(harnesses));
+                self.replace_catalog(harnesses);
+                effects.push(Effect::Connected);
                 if let Some(baseline) = thread {
                     effects.push(Effect::Watched(Change::ThreadSnapshot {
                         request: baseline.request,
@@ -587,7 +632,7 @@ impl Core {
     fn change(&mut self, change: Change) -> Vec<Effect> {
         match change {
             Change::Workspace { seq, changes } => self.directory(seq, changes),
-            Change::Harnesses => vec![Effect::Harnesses],
+            Change::Harnesses => self.request_catalog(Request::List),
             Change::ThreadSnapshot {
                 request, thread, ..
             } => {
@@ -720,7 +765,7 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use proptest::prelude::*;
@@ -1021,7 +1066,7 @@ mod tests {
                     let event = baseline(session, environment, item);
                     assert!(matches!(
                         core.update(Msg::Session(Box::new(event))).as_slice(),
-                        [Effect::Connected(_)]
+                        [Effect::Connected]
                     ));
                 }
                 2 => disconnect(&mut core, online.take()),
@@ -1114,7 +1159,7 @@ mod tests {
 
     /// A workspace with a Git project and a plain folder: thread 1 works in
     /// the repository, thread 2 in a worktree of it, thread 3 in the folder.
-    fn checkouts(session: SessionId) -> SessionEvent {
+    pub fn checkouts(session: SessionId) -> SessionEvent {
         use crate::workspace::tests::thread;
         let mut event = baseline(session, "local", project(0));
         if let SessionEvent::Connected { workspace, .. } = &mut event {

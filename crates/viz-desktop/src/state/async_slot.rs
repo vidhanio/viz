@@ -17,15 +17,6 @@ pub enum AsyncSlot<T> {
 }
 
 impl<T> AsyncSlot<T> {
-    /// Borrows the resolved value, if ready.
-    #[must_use]
-    pub const fn as_ready(&self) -> Option<&T> {
-        match self {
-            Self::Ready(value) => Some(value),
-            Self::Idle | Self::Loading(_) | Self::Error(_) => None,
-        }
-    }
-
     /// Transitions an idle or failed slot into [`Self::Loading`], returning
     /// `true` if a new request should be started.
     pub fn begin(&mut self, ticket: Ticket) -> bool {

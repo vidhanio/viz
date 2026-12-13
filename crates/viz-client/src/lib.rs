@@ -12,6 +12,7 @@
 //! content, commands, completion, links, placement, and presentation copy.
 
 pub mod attachments;
+pub mod catalog;
 pub mod commands;
 pub mod completion;
 pub mod content;

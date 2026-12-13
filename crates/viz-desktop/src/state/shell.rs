@@ -84,10 +84,6 @@ pub struct MediaPromotion {
 /// connection drops or switches environments.
 #[derive(Debug, Clone, Default)]
 pub struct LiveSession {
-    pub harness_request: Option<super::Ticket>,
-    /// The request whose harness list the cache holds. A model probe issued
-    /// before it is older than that list and must not replace its entry.
-    pub harnesses_listed: super::Ticket,
     /// In-flight content-plane entry hydrations keyed by `(thread, entry)`.
     pub pending_entries: HashMap<(ThreadId, EntryId), super::Ticket>,
     /// Queued entry hydrations waiting for a concurrency slot.

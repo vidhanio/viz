@@ -1,16 +1,14 @@
 //! Direct Git watch, branch search, and worktree actions on [`Desktop`].
 
 use rune::Tx;
-use viz_client::protocol::{
-    GitBranch, GitObservation, ListBranches, ListWorktrees, MoveThread, WorktreeTarget,
+use viz_client::{
+    catalog::{Choices, Request},
+    protocol::{GitObservation, WorktreeTarget},
 };
 
 use crate::{
     app::Desktop,
-    state::{
-        AsyncSlot, Checkouts,
-        git::{GitState, Popup},
-    },
+    state::git::{GitState, Popup},
 };
 
 /// Element key of the Git branch picker search input.
@@ -66,7 +64,7 @@ impl Desktop {
     }
 
     pub fn git_more_branches(&mut self, tx: Option<&mut Tx>) {
-        if self.model.git.branch_request.is_none()
+        if !self.model.core.catalog().paging()
             && let Some(offset) = self.model.git.branches.as_ref().and_then(|page| page.next)
         {
             self.model.git.bump_branches_rev();
@@ -80,10 +78,6 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one branch-choice handler keeps highlighting, confirmation, and RPC in order"
-    )]
     pub fn git_choose_branch(
         &mut self,
         name: String,
@@ -92,9 +86,7 @@ impl Desktop {
         tx: &mut Tx,
     ) {
         let Some(thread) = self.model.selection.selected().filter(|_| {
-            self.model.connected()
-                && !self.model.busy()
-                && self.model.git.mutation_request.is_none()
+            self.model.connected() && !self.model.busy() && !self.model.core.catalog().moving()
         }) else {
             return;
         };
@@ -139,32 +131,7 @@ impl Desktop {
             base,
             branch: create.then_some(name),
         };
-        let ticket = self.model.tickets.next();
-        let sent = self.spawn_rpc(
-            move |live| async move { live.client.request(&MoveThread { thread, worktree }).await },
-            move |desktop, tx, result| {
-                if desktop.model.git.mutation_request == Some(ticket) {
-                    desktop.model.git.mutation_request = None;
-                }
-                if let Err(error) = result
-                    && !matches!(error, viz_client::Error::Closed(_))
-                {
-                    desktop.show_toast(
-                        tx,
-                        "Request failed",
-                        Some(viz_client::report(&error)),
-                        crate::ui::Tone::Warning,
-                    );
-                }
-                desktop.finish_mutation(Some(tx), true);
-            },
-        );
-        if sent {
-            self.model.git.mutation_request = Some(ticket);
-        } else {
-            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
-        }
-        self.finish_mutation(Some(tx), true);
+        self.move_thread(thread, worktree, tx);
     }
 
     pub(crate) fn on_git_status(&mut self, status: GitObservation, tx: &mut Tx) {
@@ -202,182 +169,30 @@ impl Desktop {
         self.finish_mutation(Some(tx), true);
     }
 
-    /// Loads branches and worktrees for `project` directly over `viz-client`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one checkout load fetches branch pages and worktrees as a single snapshot"
-    )]
     pub(crate) fn load_project_checkouts(&mut self, project: String) {
-        let ticket = self.model.tickets.next();
-        self.model
-            .cache
-            .insert_checkout(project.clone(), AsyncSlot::Loading(ticket));
-        let proj = project.clone();
-        let proj_done = project.clone();
-        let sent = self.spawn_rpc(
-            move |live| async move {
-                let env = live.environment.clone();
-                let res = async {
-                    let branches = list_branches(&live.client, &proj).await?;
-                    let worktrees = live
-                        .client
-                        .request(&ListWorktrees {
-                            project: proj.clone(),
-                        })
-                        .await?;
-                    Ok::<_, viz_client::Error>(Checkouts {
-                        branches,
-                        worktrees: worktrees.worktrees,
-                    })
-                }
-                .await
-                .map_err(|err| viz_client::report(&err));
-                (env, res)
-            },
-            move |desktop, tx, (env, res)| {
-                if desktop.model.core.environment() != Some(env.as_str()) {
-                    return;
-                }
-                if desktop
-                    .model
-                    .cache
-                    .checkouts
-                    .get(&proj_done)
-                    .and_then(AsyncSlot::ticket)
-                    != Some(ticket)
-                {
-                    return;
-                }
-                match res {
-                    Ok(checkouts) => {
-                        desktop
-                            .model
-                            .cache
-                            .insert_checkout(proj_done, AsyncSlot::Ready(checkouts));
-                    }
-                    Err(error) => {
-                        desktop
-                            .model
-                            .cache
-                            .insert_checkout(proj_done, AsyncSlot::Error(error.clone()));
-                        desktop.show_toast(
-                            tx,
-                            "Couldn’t list branches",
-                            Some(error),
-                            crate::ui::Tone::Danger,
-                        );
-                    }
-                }
-            },
-        );
-        if !sent {
-            self.model
-                .cache
-                .insert_checkout(project, AsyncSlot::Error("Offline".into()));
-        }
+        self.model.cache.checkouts.remove(&project);
+        self.request_catalog(Request::Choices(project, Choices::Both), None);
     }
 
-    fn open_git_branch_picker(&mut self, tx: Option<&mut Tx>) {
+    fn open_git_branch_picker(&mut self, mut tx: Option<&mut Tx>) {
         self.model.git.query.clear();
         self.model.git.branch_highlight = None;
         self.model.git.branches = None;
         self.model.git.bump_branches_rev();
         self.widgets.git_query.clear();
-        if let Some(tx) = tx {
+        if let Some(tx) = tx.as_deref_mut() {
             tx.focus_when_shown(GIT_BRANCH_SEARCH, false);
-            self.fetch_git_branches(None);
-            self.finish_mutation(Some(tx), true);
-        } else {
-            self.fetch_git_branches(None);
-            self.finish_mutation(None, true);
         }
+        self.fetch_git_branches(None);
+        self.finish_mutation(tx, true);
     }
 
     fn fetch_git_branches(&mut self, offset: Option<usize>) {
-        let Some(thread) = self
-            .model
-            .selection
-            .selected()
-            .filter(|_| self.model.connected())
-        else {
-            return;
-        };
-        let Some(project) = self.model.project().map(|project| project.path.clone()) else {
-            return;
-        };
-        let query = self.model.git.query.clone();
-        let serial = self.model.tickets.next();
-        self.model.git.branch_request = Some(serial);
-        let append = offset.is_some();
-        let sent = self.spawn_rpc(
-            move |live| async move {
-                live.client
-                    .request(&ListBranches {
-                        project,
-                        query: Some(query),
-                        offset,
-                        limit: Some(50),
-                    })
-                    .await
-                    .map_err(|err| viz_client::report(&err))
-            },
-            move |desktop, tx, res| {
-                if desktop.model.selection.selected() != Some(thread)
-                    || desktop.model.git.branch_request != Some(serial)
-                {
-                    return;
-                }
-                desktop.model.git.branch_request = None;
-                match res {
-                    Ok(mut page) => {
-                        if append && let Some(previous) = desktop.model.git.branches.take() {
-                            let mut all = previous.branches;
-                            all.append(&mut page.branches);
-                            page.branches = all;
-                        }
-                        desktop.model.git.branches = Some(page);
-                        desktop.model.git.bump_branches_rev();
-                    }
-                    Err(error) => {
-                        desktop.model.git.error = Some(error.clone());
-                        desktop.show_toast(
-                            tx,
-                            "Git request failed",
-                            Some(error),
-                            crate::ui::Tone::Danger,
-                        );
-                    }
-                }
-            },
-        );
-        if !sent {
-            self.model.git.branch_request = None;
-            self.model.git.error = Some("Offline".into());
+        if let Some(project) = self.model.project_path().map(str::to_owned) {
+            self.request_catalog(
+                Request::Choices(project, Choices::Page(self.model.git.query.clone(), offset)),
+                None,
+            );
         }
     }
-}
-
-/// Requests every branch page for `project`.
-async fn list_branches(
-    client: &viz_client::Client,
-    project: &str,
-) -> Result<Vec<GitBranch>, viz_client::Error> {
-    let mut branches = Vec::new();
-    let mut offset = None;
-    loop {
-        let page = client
-            .request(&ListBranches {
-                project: project.to_owned(),
-                query: None,
-                offset,
-                limit: None,
-            })
-            .await?;
-        branches.extend(page.branches);
-        let Some(next) = page.next else {
-            break;
-        };
-        offset = Some(next);
-    }
-    Ok(branches)
 }

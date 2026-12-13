@@ -20,7 +20,6 @@ mod models;
 mod options;
 mod rail;
 
-pub use actions::refresh_harnesses;
 use actions::{MODEL_FIELD as FIELD, MODEL_LIST, PickerKey};
 use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
 use rune_kit::{Placement, scrim};
@@ -152,7 +151,7 @@ fn popover(desktop: &Desktop, window: [f32; 2], theme: &Theme, layer: &mut Vec<E
         return;
     };
     let state = &desktop.model.composer.model_menu;
-    let column = effort_column(&list, state);
+    let column = effort_column(&list, state, desktop.model.core.catalog());
     let width =
         (MODEL_PICKER_RAIL_WIDTH + MODELS_WIDTH + MODEL_PICKER_OPTIONS_WIDTH).min(window[0] - S16);
     let mut body = row()

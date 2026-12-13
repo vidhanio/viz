@@ -4,9 +4,10 @@
 use rune::Tx;
 use viz_client::{
     Change, SessionEvent,
+    catalog::{CatalogEffect, Choices, Request},
     core::{Effect, GitEffect, Msg, Target},
     protocol::{
-        Entry, EntryId, Harness, LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState,
+        Entry, EntryId, LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState,
         ThreadStatus, ThreadSummary,
     },
     session::WatchRequest,
@@ -46,7 +47,7 @@ impl Desktop {
                 was_connected,
             } => self.lost(was_connected.then_some(error), tx),
             Effect::Fatal(_) => self.lost(None, tx),
-            Effect::Connected(harnesses) => self.handle_connected(harnesses, tx),
+            Effect::Connected => self.handle_connected(tx),
             Effect::Directory { removed } => {
                 for thread in removed {
                     self.model.cache.forget_thread_view(thread);
@@ -54,10 +55,7 @@ impl Desktop {
                 self.follow_draft_directory();
                 self.finish_mutation(tx, false);
             }
-            Effect::Harnesses => {
-                self.load_harnesses();
-                self.finish_mutation(tx, true);
-            }
+            Effect::Catalog(effect) => self.on_catalog(effect, tx),
             Effect::Watched(change) => self.on_session_change(change, tx),
             Effect::Watch(thread) => self.watch_pane(thread, tx),
             Effect::Switch(environment, thread) => {
@@ -84,6 +82,69 @@ impl Desktop {
                 self.finish_mutation(tx, false);
             }
             Effect::Git(git) => self.on_git(git, tx),
+        }
+    }
+
+    pub(crate) fn request_catalog(&mut self, request: Request, tx: Option<&mut Tx>) {
+        self.update_core(Msg::Catalog(request), tx);
+    }
+
+    fn catalog_reply(&mut self, reply: viz_client::catalog::Reply, tx: Option<&mut Tx>) {
+        let project = self.model.project_path().map(str::to_owned);
+        self.update_core(Msg::CatalogReply(Box::new(reply), project), tx);
+    }
+
+    fn on_catalog(&mut self, effect: CatalogEffect, tx: Option<&mut Tx>) {
+        use crate::state::Checkouts;
+        match effect {
+            CatalogEffect::Run(job) => {
+                let pending = job.clone();
+                if !self.spawn_rpc(
+                    move |live| job.run(live.client),
+                    |desktop, tx, reply| {
+                        desktop.catalog_reply(reply, Some(tx));
+                    },
+                ) {
+                    self.catalog_reply(pending.offline(), tx);
+                }
+            }
+            CatalogEffect::Listed => self.fetch_levels(),
+            CatalogEffect::Choices(project, Choices::Both, Some(page), worktrees) => {
+                self.model.cache.insert_checkout(
+                    project,
+                    Ok(Checkouts {
+                        branches: page.branches,
+                        worktrees,
+                    }),
+                );
+            }
+            CatalogEffect::Choices(_, Choices::Page(_, offset), Some(mut page), _) => {
+                if offset.is_some()
+                    && let Some(previous) = self.model.git.branches.take()
+                {
+                    let mut all = previous.branches;
+                    all.append(&mut page.branches);
+                    page.branches = all;
+                }
+                self.model.git.branches = Some(page);
+                self.model.git.bump_branches_rev();
+            }
+            CatalogEffect::Choices(..) => {}
+            CatalogEffect::Failed(request, error) => {
+                if let Request::Choices(project, kind) = request {
+                    match kind {
+                        Choices::Both => self
+                            .model
+                            .cache
+                            .insert_checkout(project, Err(error.clone())),
+                        Choices::Page(..) => self.model.git.error = Some(error.clone()),
+                        Choices::Branches | Choices::Worktrees => {}
+                    }
+                }
+                if let Some(tx) = tx {
+                    self.show_toast(tx, "Request failed", Some(error), crate::ui::Tone::Warning);
+                }
+            }
         }
     }
 
@@ -156,11 +217,10 @@ impl Desktop {
         }
     }
 
-    fn handle_connected(&mut self, harnesses: Vec<Harness>, mut tx: Option<&mut Tx>) {
+    fn handle_connected(&mut self, mut tx: Option<&mut Tx>) {
         self.model.connection.reset_session();
         self.model.cache.cancel_pending_history();
-        let ticket = self.model.tickets.next();
-        crate::model_picker::refresh_harnesses(&mut self.model, ticket, harnesses);
+        self.fetch_levels();
         if let Some(baseline) = self.model.core.live() {
             self.show_thread(baseline.thread, true, tx.as_deref_mut());
             if let Some(tx) = tx.as_deref_mut() {
@@ -261,7 +321,7 @@ impl Desktop {
                 crate::timeline::file_preview::FilePreviewBody::Error("Server disconnected".into());
         }
         self.model.core.workspace_mut().clear_thread_edits();
-        self.model.composer.model_menu.loading_levels = None;
+
         self.abort_draft_writes();
         self.model.connection.reset_session();
         self.model.cache.cancel_pending_history();

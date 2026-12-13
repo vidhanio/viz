@@ -6,9 +6,7 @@ use std::mem;
 use rune::Tx;
 use viz_client::{
     core::Msg,
-    protocol::{
-        Draft, DraftId, DraftTarget, MoveThread, Patch, ThreadId, UpdateThread, WorktreeTarget,
-    },
+    protocol::{Draft, DraftId, DraftTarget, Patch, ThreadId, UpdateThread, WorktreeTarget},
     time::now_ms,
 };
 
@@ -382,9 +380,10 @@ impl Desktop {
     /// Moves an idle thread to another Git worktree.
     pub fn move_thread(&mut self, thread: ThreadId, worktree: WorktreeTarget, tx: &mut Tx) {
         self.model.composer.open_picker = None;
-        self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-            live.client.request(&MoveThread { thread, worktree }).await
-        });
+        self.request_catalog(
+            viz_client::catalog::Request::Move(thread, worktree),
+            Some(tx),
+        );
         self.finish_mutation(Some(tx), true);
     }
 
@@ -605,7 +604,7 @@ impl Desktop {
     pub fn choose_draft_worktree(&mut self, target: WorktreeTarget, tx: &mut Tx) {
         self.model.composer.open_picker = None;
         if let Some(draft) = self.ensure_editable_launch() {
-            draft.launch.worktree = Some(target);
+            draft.launch.set_worktree(target);
         }
         tx.focus("draft", false);
         self.sync_open_draft();

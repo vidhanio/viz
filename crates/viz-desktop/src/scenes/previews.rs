@@ -38,7 +38,7 @@ fn home_harness() -> Harness {
 /// First launch with no projects, threads, or selected target.
 pub(super) fn home_empty(desktop: &mut Desktop) {
     seed_empty(desktop);
-    desktop.model.cache.harnesses = vec![home_harness()];
+    desktop.model.core.replace_catalog(vec![home_harness()]);
     desktop.widgets.draft.focused = false;
     finish_scene(desktop);
 }
@@ -46,7 +46,7 @@ pub(super) fn home_empty(desktop: &mut Desktop) {
 /// Home with the Workbench project selected and a fresh draft.
 pub(super) fn home_project(desktop: &mut Desktop) {
     seed_workspace(desktop);
-    desktop.model.cache.harnesses = vec![home_harness()];
+    desktop.model.core.replace_catalog(vec![home_harness()]);
     let project = desktop.model.core.workspace().project(PROJECT).cloned();
     let draft = NewThread::new(project.as_ref());
     desktop.model.selection.target = ActiveTarget::Draft(Box::new(draft));
@@ -230,7 +230,7 @@ pub(super) fn model_picker(desktop: &mut Desktop) {
         "gpt-6-codex",
         &[("gpt-6-codex", "GPT-6 Codex"), ("gpt-6-mini", "GPT-6 mini")],
     )];
-    desktop.model.cache.harnesses = vec![
+    desktop.model.core.replace_catalog(vec![
         harness(
             "claude",
             "Claude Code",
@@ -239,7 +239,7 @@ pub(super) fn model_picker(desktop: &mut Desktop) {
             claude.clone(),
         ),
         harness("codex", "Codex", false, HarnessIcon::Codex, codex),
-    ];
+    ]);
     if let Some(state) = desktop.model.cache.open_thread_mut(THREAD).state.as_mut() {
         state.options = claude;
     }

@@ -37,7 +37,7 @@ pub struct DraftState {
     sync: DraftSync,
     pub(super) submissions: std::collections::HashMap<IdempotencyKey, super::Submitted>,
     pub(super) retry: Option<(IdempotencyKey, [u8; 32])>,
-    pub(super) inherited: DraftLaunch,
+
     due: Option<Instant>,
 }
 
@@ -95,7 +95,7 @@ pub(super) fn clear_launch_draft(app: &mut App) {
         let write = app.draft.sync.write(id, None, app.core.workspace());
         app.draft.sync.close();
         app.draft.due = None;
-        app.draft.inherited = DraftLaunch::default();
+
         if let Some(write) = write {
             send_draft_write(app, write);
         }
@@ -105,7 +105,7 @@ pub(super) fn clear_launch_draft(app: &mut App) {
 pub(super) fn close_draft(app: &mut App) {
     app.draft.sync.close();
     app.draft.due = None;
-    app.draft.inherited = DraftLaunch::default();
+
     app.editor.set_text("");
     app.attachments.clear();
     app.completion = None;
@@ -259,35 +259,8 @@ pub(super) fn send_draft_write(app: &App, write: DraftWrite) {
 }
 
 pub(super) fn adopt_launch(app: &mut App, launch: DraftLaunch) {
-    let settings = &mut app.settings;
-    let inherited = &mut app.draft.inherited;
-    let placement = launch.placement;
-    let prior = &mut inherited.placement;
-    inherit(&mut settings.harness, &mut prior.harness, placement.harness);
-    inherit(&mut settings.model, &mut prior.model, placement.model);
-    inherit(
-        &mut settings.thinking,
-        &mut prior.thinking,
-        placement.thinking,
-    );
-    inherit(
-        &mut settings.worktree,
-        &mut prior.worktree,
-        placement.worktree,
-    );
-    settings.remote_base = launch.remote_base && settings.worktree == inherited.placement.worktree;
-    for (id, old) in std::mem::take(&mut inherited.options) {
-        if settings.options.get(&id) == Some(&old) {
-            settings.options.remove(&id);
-        }
-    }
-    for (id, value) in launch.options {
-        if let std::collections::btree_map::Entry::Vacant(slot) = settings.options.entry(id.clone())
-        {
-            slot.insert(value.clone());
-            inherited.options.insert(id, value);
-        }
-    }
+    app.overrides.apply(&mut app.settings, launch);
+    app.fetch_levels();
 }
 
 pub(super) fn is_slash_command(app: &App) -> bool {
@@ -296,13 +269,4 @@ pub(super) fn is_slash_command(app: &App) -> bool {
 
 pub(super) fn draft_prompt(app: &App) -> Prompt {
     encode(&app.editor.draft())
-}
-
-fn inherit<T: Clone + PartialEq>(value: &mut Option<T>, previous: &mut Option<T>, next: Option<T>) {
-    if value.is_none() || value == previous {
-        value.clone_from(&next);
-        *previous = next;
-    } else {
-        *previous = None;
-    }
 }

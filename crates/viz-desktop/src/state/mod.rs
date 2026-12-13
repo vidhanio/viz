@@ -311,7 +311,7 @@ impl Model {
     /// Harnesses advertised by the active environment.
     #[must_use]
     pub fn harnesses(&self) -> &[Harness] {
-        &self.cache.harnesses
+        self.core.catalog().harnesses()
     }
 
     /// Branches and worktrees loaded for `project_path`, if ready.
@@ -320,7 +320,7 @@ impl Model {
         self.cache
             .checkouts
             .get(project_path)
-            .and_then(AsyncSlot::as_ready)
+            .and_then(|result| result.as_ref().ok())
     }
 
     /// Cached open-thread record for the currently selected thread.
@@ -490,12 +490,12 @@ impl Model {
         } else {
             self.connected()
                 && self.core.workspace().has_projects()
-                && self.connection.live.harness_request.is_none()
+                && !self.core.catalog().listing()
                 && self.resolve_launch_harness(None).is_some()
         };
         ready
             && self.selection.new_thread().is_none_or(|thread| {
-                self.connection.live.harness_request.is_none()
+                !self.core.catalog().listing()
                     && self.resolve_launch_harness(Some(thread)).is_some()
             })
     }

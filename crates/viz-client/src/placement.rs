@@ -8,8 +8,8 @@ use std::{
 };
 
 use viz_protocol::{
-    ConfigOption, DraftLaunch, Harness, LaunchThread, OptionValue, Placement, Project, Prompt,
-    ThreadId, ThreadSummary, WorktreeTarget,
+    ConfigOption, DraftLaunch, Harness, LaunchThread, OptionChange, OptionValue, Placement,
+    Project, Prompt, ThreadId, ThreadSummary, WorktreeTarget,
 };
 
 use crate::options::{ModelLevels, OptionRole, select_option};
@@ -41,7 +41,78 @@ pub struct LaunchSettings {
     pub options: BTreeMap<String, OptionValue>,
 }
 
+/// Explicit CLI and picker values take precedence over every saved draft.
+#[derive(Debug, Default, Clone)]
+pub struct LaunchOverrides(pub LaunchSettings);
+
+impl LaunchOverrides {
+    /// Keep a picker edit explicit when a later draft arrives.
+    pub fn edit(&mut self, settings: &mut LaunchSettings, edit: impl Fn(&mut LaunchSettings)) {
+        edit(settings);
+        edit(&mut self.0);
+    }
+
+    /// Replace inherited values while retaining explicit choices.
+    pub fn apply(&self, settings: &mut LaunchSettings, saved: DraftLaunch) {
+        let chosen = &self.0;
+        settings.harness = chosen.harness.clone().or(saved.placement.harness);
+        settings.model = chosen.model.clone().or(saved.placement.model);
+        settings.thinking = chosen.thinking.clone().or(saved.placement.thinking);
+        settings.remote_base = if chosen.worktree.is_some() {
+            chosen.remote_base
+        } else {
+            saved.remote_base
+        };
+        settings.worktree = chosen.worktree.clone().or(saved.placement.worktree);
+        settings.options = saved.options;
+        settings.options.extend(chosen.options.clone());
+    }
+}
+
 impl LaunchSettings {
+    /// Choose a checkout without retaining a previous remote base.
+    pub fn set_worktree(&mut self, target: WorktreeTarget) {
+        self.worktree = Some(target);
+        self.remote_base = false;
+    }
+
+    /// Pin a harness and model together, optionally choosing effort in the same
+    /// edit.
+    pub fn choose_model(
+        &mut self,
+        harnesses: &[Harness],
+        harness: String,
+        model: Option<String>,
+        effort: Option<OptionChange>,
+    ) {
+        if self
+            .launch_harness(harnesses)
+            .is_none_or(|entry| entry.id != harness)
+        {
+            self.thinking = None;
+            self.options.clear();
+        }
+        self.harness = Some(harness);
+        if let Some(entry) = self.launch_harness(harnesses) {
+            self.set_model(&entry.options, model);
+            if let Some(change) = effort {
+                self.set(&entry.options, &change.option, change.value);
+            }
+        }
+    }
+
+    fn set_model(&mut self, catalog: &[ConfigOption], model: Option<String>) {
+        self.model = model;
+        if self.model.is_none()
+            || self
+                .thinking
+                .as_deref()
+                .is_some_and(|level| !self.levels(catalog).is_some_and(|levels| levels.has(level)))
+        {
+            self.thinking = None;
+        }
+    }
+
     /// Settings a saved launch draft describes.
     #[must_use]
     pub fn from_draft(launch: DraftLaunch) -> Self {
@@ -118,21 +189,6 @@ impl LaunchSettings {
         self.remote_base = false;
     }
 
-    /// Chooses `harness`, pinning it even when it is the default: a chosen
-    /// model belongs to it. Models and options reset when the harness this
-    /// launches with changes.
-    pub fn set_harness(&mut self, harness: String, harnesses: &[Harness]) {
-        let current = self
-            .launch_harness(harnesses)
-            .map(|harness| harness.id.as_str());
-        if current != Some(harness.as_str()) {
-            self.model = None;
-            self.thinking = None;
-            self.options.clear();
-        }
-        self.harness = Some(harness);
-    }
-
     /// The value `option` of the launching harness's `catalog` starts with:
     /// the choice made here, else the catalog's.
     #[must_use]
@@ -195,12 +251,7 @@ impl LaunchSettings {
             .unwrap_or(OptionRole::Other);
         match (role, value) {
             (OptionRole::Model, OptionValue::Select(model)) => {
-                self.model = Some(model);
-                if self.thinking.as_deref().is_some_and(|level| {
-                    !self.levels(catalog).is_some_and(|levels| levels.has(level))
-                }) {
-                    self.thinking = None;
-                }
+                self.set_model(catalog, Some(model));
             }
             (OptionRole::Thinking, OptionValue::Select(level)) => self.thinking = Some(level),
             (_, value) => {
@@ -312,7 +363,7 @@ fn git_root(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use viz_protocol::{DependentChoice, DependentOption, OptionChoice, OptionControl};
 
     use super::*;
@@ -377,6 +428,18 @@ mod tests {
         ]
     }
 
+    pub fn harness(name: String) -> Harness {
+        Harness {
+            id: "claude".into(),
+            name,
+            default: true,
+            icon: viz_protocol::HarnessIcon::Claude,
+            options: catalog(),
+            commands: Vec::new(),
+            agent_info: None,
+        }
+    }
+
     /// A chosen model and level must travel by role, which the server applies
     /// whatever the harness calls those options.
     #[test]
@@ -405,15 +468,7 @@ mod tests {
         assert_eq!(launch.thinking, None);
         launch.set(&catalog, "model", OptionValue::Select("haiku".into()));
         assert!(launch.levels(&catalog).is_none());
-        let harness = Harness {
-            id: "claude".into(),
-            name: "Claude".into(),
-            default: true,
-            icon: viz_protocol::HarnessIcon::Claude,
-            options: catalog,
-            commands: Vec::new(),
-            agent_info: None,
-        };
+        let harness = harness("Claude".into());
         assert_eq!(launch.unseen_levels(&harness), Some("haiku"));
     }
 }

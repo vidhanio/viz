@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use viz_client::protocol::{
-    Entry, EntryAnchor, EntryId, GitBranch, Harness, ThreadId, ThreadState, Worktree,
+    Entry, EntryAnchor, EntryId, GitBranch, ThreadId, ThreadState, Worktree,
 };
 
 use super::{AsyncSlot, Ticket, composer_state::DraftData, transcript::Transcript};
@@ -136,9 +136,8 @@ pub struct EnvState {
     /// Active open transcript and live state (at most one thread at a time).
     pub open_thread: Option<(ThreadId, OpenThread)>,
     /// Branches and worktrees keyed by project path.
-    pub checkouts: BTreeMap<String, AsyncSlot<Checkouts>>,
-    /// Configured ACP harnesses advertised by this environment.
-    pub harnesses: Vec<Harness>,
+    pub checkouts: BTreeMap<String, Result<Checkouts, String>>,
+
     /// Editor state carried across connections to this environment.
     pub local: EnvironmentView,
 }
@@ -182,7 +181,7 @@ impl EnvState {
 
     /// Inserts a checkout slot for `project` while keeping [`Self::checkouts`]
     /// bounded to [`MAX_CHECKOUT_CACHE`].
-    pub fn insert_checkout(&mut self, project: String, slot: AsyncSlot<Checkouts>) {
+    pub fn insert_checkout(&mut self, project: String, slot: Result<Checkouts, String>) {
         if !self.checkouts.contains_key(&project) {
             while self.checkouts.len() >= MAX_CHECKOUT_CACHE {
                 self.checkouts.pop_first();

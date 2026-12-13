@@ -100,8 +100,6 @@ pub struct ModelMenuState {
     pub submenu_cursor: usize,
     /// Folded groups the user expanded, keyed `harness/group`.
     pub expanded: BTreeSet<String>,
-    /// Model value whose thinking levels are being fetched.
-    pub loading_levels: Option<(super::Ticket, String)>,
 }
 
 /// What the picker edits: a draft or an open thread, its harness and options.

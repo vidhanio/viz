@@ -10,18 +10,19 @@ use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
     Change, Client, Error, LiveConnection, SessionEvent, SessionHandle, Submission,
-    SubmissionOutcome, WatchId, content,
+    SubmissionOutcome, WatchId,
+    catalog::{CatalogEffect, Choices, Reply, Request},
+    content,
     core::{Core, Effect, GitEffect, Msg},
     draft::{DraftAttachment, DraftData, encode},
     fingerprint, placement,
     protocol::{
         EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch,
-        FormValue, GitBranch, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey,
-        Launched, ListBranches, ListEntries, ListEnvironments, ListHarnesses, ListWorktrees,
-        Method, OptionValue, PromptRef, RemoveWorktree, RequestBody, RequestBodyView, RequestState,
-        RunRequest, SearchFiles, SearchHit, SearchThreads, SendInput, StopScope, StopThread,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree,
-        WorktreeTarget, limits,
+        FormValue, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey, Launched,
+        ListEntries, ListEnvironments, Method, OptionValue, PromptRef, RemoveWorktree, RequestBody,
+        RequestBodyView, RequestState, RunRequest, SearchFiles, SearchHit, SearchThreads,
+        SendInput, StopScope, StopThread, ThreadChange, ThreadId, ThreadState, ThreadStatus,
+        ThreadSummary, UsageCost, Worktree, WorktreeTarget, limits,
     },
     session::WatchRequest,
     submission_id,
@@ -89,14 +90,7 @@ pub enum Update {
         thread: ThreadId,
         diff: GitDiff,
     },
-    Harnesses {
-        generation: u64,
-        harnesses: Vec<Harness>,
-    },
-    HarnessOptions {
-        generation: u64,
-        harness: Harness,
-    },
+    Catalog(Box<Reply>),
     Environments(Vec<Environment>),
     Files {
         generation: u64,
@@ -113,11 +107,6 @@ pub enum Update {
         thread: ThreadId,
         entry: EntryId,
         data: Result<(u64, Box<EntryData>), String>,
-    },
-    Worktrees(Vec<Worktree>),
-    Branches {
-        branches: Vec<GitBranch>,
-        default: Option<String>,
     },
     WorktreeRemoved {
         path: String,
@@ -149,7 +138,6 @@ pub enum Choice {
     },
     Option {
         id: String,
-        category: Option<String>,
         value: OptionValue,
     },
     Setting(String),
@@ -159,9 +147,7 @@ pub enum Choice {
         model_name: Option<String>,
     },
     Worktree(WorktreeTarget),
-    PickBranch {
-        project: String,
-    },
+    PickBranch,
     PickRemoveWorktree(Vec<Worktree>),
     RemoveWorktree {
         path: String,
@@ -191,7 +177,8 @@ pub struct App {
     pub cwd: PathBuf,
     pub core: Core,
     pub settings: Settings,
-    pub harnesses: Vec<Harness>,
+    /// Explicit choices that win over draft values.
+    pub overrides: placement::LaunchOverrides,
     pub state: Option<ThreadState>,
     pub transcript: Transcript,
     pub editor: Editor,
@@ -208,8 +195,6 @@ pub struct App {
     /// Keep rendering data for the live predecessor while the new pane loads.
     pub previous: Option<(ThreadState, Transcript)>,
     pub files_generation: u64,
-    pub harness_generation: u64,
-    pub harnesses_listed: u64,
     pub screen: Screen,
     pub control: Vec<String>,
     pub launching: bool,
@@ -261,8 +246,8 @@ impl App {
         Self {
             cwd,
             core: Core::default(),
+            overrides: placement::LaunchOverrides(settings.clone()),
             settings,
-            harnesses: Vec::new(),
             state: None,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -281,8 +266,6 @@ impl App {
             git: None,
             previous: None,
             files_generation: 0,
-            harness_generation: 0,
-            harnesses_listed: 0,
             screen: Screen::Keep,
             control: Vec::new(),
             launching: false,
@@ -350,11 +333,14 @@ impl App {
     pub fn harness(&self) -> Option<&Harness> {
         if let Some(state) = &self.state {
             return self
-                .harnesses
+                .core
+                .catalog()
+                .harnesses()
                 .iter()
                 .find(|harness| harness.id == state.harness);
         }
-        placement::launch_harness(self.settings.harness.as_deref(), &self.harnesses)
+        self.settings
+            .launch_harness(self.core.catalog().harnesses())
     }
 
     pub fn resume_latest(&mut self) {
@@ -460,10 +446,10 @@ impl App {
 
     pub fn apply_effect(&mut self, effect: Effect) {
         match effect {
-            Effect::Connected(harnesses) => self.connected(harnesses),
+            Effect::Connected => self.connected(),
             Effect::Watched(change) => self.on_change(change),
             Effect::Directory { .. } => draft::on_directory(self),
-            Effect::Harnesses => self.reload_harnesses(),
+            Effect::Catalog(effect) => self.on_catalog(effect),
             Effect::Watch(thread) => {
                 let id = self.handle.watch_thread(thread);
                 self.update_core(Msg::Issued(WatchRequest::new(id, thread)));
@@ -476,7 +462,7 @@ impl App {
                 self.disconnected();
                 self.git = None;
                 self.settings = Settings::default();
-                self.harnesses.clear();
+                self.overrides = placement::LaunchOverrides::default();
                 self.pick = None;
                 self.editor.clear_references();
                 self.say(Line::styled(
@@ -560,7 +546,7 @@ impl App {
         );
     }
 
-    fn connected(&mut self, harnesses: Vec<Harness>) {
+    fn connected(&mut self) {
         if self.core.thread().is_none() && self.settings.project.is_none() {
             self.resolve_project();
         }
@@ -573,8 +559,7 @@ impl App {
         {
             options::open_threads(self);
         }
-        let generation = options::next_harness_generation(self);
-        self.on_harnesses(generation, harnesses);
+        self.fetch_levels();
         self.environments_ready();
     }
 
@@ -592,14 +577,9 @@ impl App {
                 page,
             } if live == Some(watch) => self.on_history(thread, before, page),
             Update::Diff { thread, diff } => self.on_diff(thread, &diff),
-            Update::Harnesses {
-                generation,
-                harnesses,
-            } => self.on_harnesses(generation, harnesses),
-            Update::HarnessOptions {
-                generation,
-                harness,
-            } => self.on_harness_options(generation, harness),
+            Update::Catalog(reply) => {
+                self.update_core(Msg::CatalogReply(reply, options::registered_project(self)));
+            }
             Update::Environments(environments) => {
                 self.core.refresh_environments(environments);
                 self.environments_ready();
@@ -621,10 +601,6 @@ impl App {
             | Update::RequestBody { .. }
             | Update::Hydrated { .. }
             | Update::Done => {}
-            Update::Worktrees(worktrees) => options::pick_worktree(self, &worktrees),
-            Update::Branches { branches, default } => {
-                options::pick_branches(self, branches, default.as_deref());
-            }
             Update::WorktreeDirty { path } => options::confirm_force_remove_worktree(self, path),
             Update::Search { query, hits } => options::pick_search(self, &query, hits),
             Update::WorktreeRemoved { path } => {
@@ -651,22 +627,36 @@ impl App {
         }
     }
 
-    fn on_harnesses(&mut self, generation: u64, harnesses: Vec<Harness>) {
-        if generation > self.harnesses_listed {
-            self.harnesses_listed = generation;
-            self.harnesses = harnesses;
-            options::maybe_fetch_harness_options(self);
+    fn fetch_levels(&mut self) {
+        if self.core.thread().is_none()
+            && let Some(request) = self.core.catalog().levels(&self.settings)
+        {
+            self.update_core(Msg::Catalog(request));
         }
     }
 
-    fn on_harness_options(&mut self, generation: u64, harness: Harness) {
-        if generation > self.harnesses_listed
-            && let Some(entry) = self
-                .harnesses
-                .iter_mut()
-                .find(|entry| entry.id == harness.id)
-        {
-            *entry = harness;
+    fn on_catalog(&mut self, effect: CatalogEffect) {
+        match effect {
+            CatalogEffect::Run(job) => self.fetch("load options", move |client| async move {
+                Ok(Update::Catalog(Box::new(job.run(client).await)))
+            }),
+            CatalogEffect::Listed => self.fetch_levels(),
+            CatalogEffect::Choices(_, Choices::Worktrees, _, trees) => {
+                options::pick_worktree(self, &trees);
+            }
+            CatalogEffect::Choices(_, _, Some(page), _) => {
+                options::pick_branches(self, page.branches, page.default.as_deref());
+            }
+            CatalogEffect::Choices(..) => {}
+            CatalogEffect::Failed(request, error) => self.on_failed(
+                match request {
+                    Request::Move(..) => "move the thread",
+                    Request::Configure(..) => "change the option",
+                    Request::List | Request::Levels(_) => "load harness options",
+                    Request::Choices(..) => "list checkouts",
+                },
+                &error,
+            ),
         }
     }
 
@@ -907,17 +897,6 @@ impl App {
         });
     }
 
-    fn reload_harnesses(&mut self) {
-        let generation = options::next_harness_generation(self);
-        self.fetch("list harnesses", move |client| async move {
-            let list = client.request(&ListHarnesses {}).await?;
-            Ok(Update::Harnesses {
-                generation,
-                harnesses: list.harnesses,
-            })
-        });
-    }
-
     fn fetch_request_body(&mut self, thread: ThreadId, request: HarnessRequestId) -> bool {
         let Some(watch) = self.core.live_id() else {
             return false;
@@ -1024,37 +1003,6 @@ impl App {
         self.fetch("list environments", |client| async move {
             let list = client.request(&ListEnvironments {}).await?;
             Ok(Update::Environments(list.environments))
-        });
-    }
-
-    fn fetch_worktrees(&mut self, project: String) {
-        self.fetch("list worktrees", move |client| async move {
-            let list = client.request(&ListWorktrees { project }).await?;
-            Ok(Update::Worktrees(list.worktrees))
-        });
-    }
-
-    fn fetch_branches(&mut self, project: String) {
-        self.fetch("list branches", move |client| async move {
-            let mut branches = Vec::new();
-            let mut default = None;
-            let mut offset = Some(0);
-            while let Some(next) = offset {
-                let page = client
-                    .request(&ListBranches {
-                        project: project.clone(),
-                        query: None,
-                        offset: Some(next),
-                        limit: Some(200),
-                    })
-                    .await?;
-                if default.is_none() {
-                    default = page.default;
-                }
-                branches.extend(page.branches);
-                offset = page.next;
-            }
-            Ok(Update::Branches { branches, default })
         });
     }
 
@@ -1555,7 +1503,7 @@ impl App {
                     completion::active_model_value(&active_options, self.settings.model.as_deref());
                 let items = completion::match_models(
                     &query,
-                    &self.harnesses,
+                    self.core.catalog().harnesses(),
                     active_harness,
                     &active_options,
                     active_model,
@@ -1596,10 +1544,7 @@ impl App {
         if let Some(thread) = self.core.thread() {
             return Some(FileRoot::Thread { thread });
         }
-        (!self.settings.register)
-            .then(|| self.settings.project.clone())
-            .flatten()
-            .map(|project| FileRoot::Project { project })
+        options::registered_project(self).map(|project| FileRoot::Project { project })
     }
 
     pub fn edited(&mut self, text: String) {

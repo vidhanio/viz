@@ -101,7 +101,7 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
             .ok_or_else(|| Error::Closed("the session ended".into()))?;
         for effect in app.core.update(Msg::Session(Box::new(event))) {
             match effect {
-                Effect::Connected(_) => app.resolve_project(),
+                Effect::Connected => app.resolve_project(),
                 Effect::Lost { error, .. } if error.is_permanent() => return Err(error.into()),
                 Effect::Fatal(detail) => return Err(TuiError::Fatal(detail)),
                 Effect::Endpoint
@@ -115,7 +115,7 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
                 | Effect::Unwatch
                 | Effect::MarkRead(_)
                 | Effect::Git(_)
-                | Effect::Harnesses => {}
+                | Effect::Catalog(_) => {}
             }
             app.apply_effect(effect);
         }
