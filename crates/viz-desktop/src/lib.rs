@@ -412,6 +412,14 @@ pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
             }
             desktop
         })
+        .on_close_request(|desktop, tx| {
+            desktop.request_quit(tx);
+            rune::CloseResponse::Defer
+        })
+        .on_quit_request(|desktop, tx| {
+            desktop.request_quit(tx);
+            rune::QuitResponse::Defer
+        })
         .on_focus(Desktop::set_focus)
         .on_popup_menu(shell::open_popup_menu);
     app.run();

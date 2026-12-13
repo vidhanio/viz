@@ -116,6 +116,7 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
                 | Effect::DirectoryJob(_)
                 | Effect::Git(_)
                 | Effect::Action(_)
+                | Effect::Draft(_)
                 | Effect::Catalog(_) => {}
             }
             app.apply_effect(effect);
@@ -181,8 +182,12 @@ impl Session<'_> {
             .checked_sub(FRAME)
             .unwrap_or_else(Instant::now);
         loop {
-            if self.app.quit == app::Quit::Quit {
-                return self.save_draft_before_quit().await;
+            if self.app.quit == app::Quit::Requested {
+                self.app.quit = app::Quit::Flushing;
+                self.app.draft_msg(viz_client::draft::DraftMsg::Quit);
+            }
+            if self.app.quit == app::Quit::Exit {
+                return Ok(());
             }
             if dirty && drawn.elapsed() >= FRAME {
                 self.draw()?;
@@ -192,15 +197,16 @@ impl Session<'_> {
             let animating = self.app.animating();
             let mut action = Action::None;
             tokio::select! {
-                event = input.next() => match event {
+                event = input.next(), if self.app.quit == app::Quit::Running => match event {
                     Some(Ok(event)) => action = self.event(event),
                     Some(Err(error)) => return Err(error.into()),
-                    None => return Ok(()),
+                    None => self.app.quit = app::Quit::Requested,
                 },
                 incoming = self.events.recv() => {
                     let event = incoming.ok_or_else(|| Error::Closed("the session ended".into()))?;
                     self.app.session_event(event);
                 }
+                Some(msg) = self.app.draft_rx.recv() => self.app.draft_msg(msg),
                 Some((session, update)) = self.updates.recv() => {
                     self.app.on_update(session, update);
                 }
@@ -208,7 +214,6 @@ impl Session<'_> {
                     self.app.frame = self.app.frame.wrapping_add(1);
                 }
                 () = tokio::time::sleep(FRAME.saturating_sub(drawn.elapsed())), if dirty => {}
-                () = sleep_until(app::draft::draft_due(self.app)) => app::draft::flush_draft(self.app),
             }
             input = self.action(action, input).await?;
             dirty = true;
@@ -239,7 +244,7 @@ impl Session<'_> {
                 let content =
                     attachments::read_clipboard(remaining, self.app.core.same_host()).await;
                 self.app.on_clipboard(content);
-                app::draft::track_draft(self.app);
+                self.app.track_draft();
                 Ok(EventStream::new())
             }
             Action::None => Ok(input),
@@ -262,12 +267,12 @@ impl Session<'_> {
         match event {
             Event::Key(key) => {
                 let action = self.app.key(key);
-                app::draft::track_draft(self.app);
+                self.app.track_draft();
                 action
             }
             Event::Paste(text) => {
                 self.app.paste(&text);
-                app::draft::track_draft(self.app);
+                self.app.track_draft();
                 Action::None
             }
             Event::FocusGained => {
@@ -286,29 +291,6 @@ impl Session<'_> {
                 Action::None
             }
             Event::Mouse(_) => Action::None,
-        }
-    }
-
-    async fn save_draft_before_quit(&mut self) -> Result<(), TuiError> {
-        let Some(write) = app::draft::draft_write(self.app) else {
-            if self.app.draft.awaiting_save() {
-                return Err(TuiError::Fatal("Draft save still unconfirmed".into()));
-            }
-            return Ok(());
-        };
-        let failed = |reason: &str| TuiError::Fatal(format!("Draft change not saved: {reason}"));
-        let live = self.app.live().ok_or_else(|| failed("offline"))?;
-        let save = viz_client::draft::write_draft(&live.client, write, &self.app.attachments);
-        let reply = tokio::time::timeout(Duration::from_secs(2), save)
-            .await
-            .map_err(|error| failed(&error.to_string()))?
-            .map_err(|error| failed(&viz_client::report(&error)))?;
-        match reply.written {
-            viz_client::protocol::DraftWritten::Conflict { .. } => {
-                Err(failed("draft changed elsewhere"))
-            }
-            viz_client::protocol::DraftWritten::Saved { .. }
-            | viz_client::protocol::DraftWritten::Deleted => Ok(()),
         }
     }
 
@@ -339,12 +321,5 @@ impl Session<'_> {
             edited.pop();
         }
         Ok(Some(edited))
-    }
-}
-
-async fn sleep_until(deadline: Option<Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-        None => std::future::pending().await,
     }
 }

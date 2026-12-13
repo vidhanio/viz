@@ -22,22 +22,30 @@
 //!   save cannot apply.
 //! - Unacknowledged writes survive a reconnect and are sent again; a rejected
 //!   write is retried by the next save.
-//! - A saved prompt names only stored blobs: [`write_draft`] uploads the local
-//!   attachments a prompt references before saving it.
+//! - Local attachment bytes remain on this device until submission.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
+    time::Duration,
 };
 
+mod lifecycle;
+
 use bytes::Bytes;
+pub use lifecycle::{DraftEffect, DraftMsg, DraftTasks, Edit, Job};
 use serde::{Deserialize, Serialize};
 use viz_protocol::{
     BlobDigest, DeleteDraft, Draft, DraftBody, DraftId, DraftTarget, DraftWritten, IdempotencyKey,
-    Prompt, PromptAttachment, PromptRef, SaveDraft,
+    Prompt, PromptAttachment, PromptRef, SaveDraft, ThreadId,
 };
 
-use crate::{Ticket, workspace::WorkspaceReplica};
+use crate::{
+    SessionId, Ticket, commands,
+    core::{Effect, Target},
+    placement::{LaunchOverrides, LaunchSettings},
+    workspace::WorkspaceReplica,
+};
 
 /// Stable identity for a reference throughout editor changes and draft merges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -220,6 +228,16 @@ pub struct DraftData {
 }
 
 impl DraftData {
+    /// Encode shared references while keeping local files on this device.
+    #[must_use]
+    pub fn wire_prompt(&self) -> Prompt {
+        let mut shared = self.clone();
+        shared
+            .pills
+            .retain(|pill| !matches!(pill.reference.id, RefId::LocalAttachment(_)));
+        encode(&shared)
+    }
+
     /// Whether neither text nor attachments are present.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -387,21 +405,6 @@ pub fn append(draft: &mut DraftData, refs: impl IntoIterator<Item = (PillRef, St
     }
 }
 
-/// A step the editor's client performs for [`DraftSync`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftAction {
-    /// Load the draft's prompt and pass it to [`DraftSync::loaded`].
-    Read(DraftId),
-    /// Replace the editor's contents with this saved prompt.
-    Show(Prompt),
-    /// Send this write and report it to [`DraftSync::saved`] or
-    /// [`DraftSync::failed`].
-    Write(DraftWrite),
-    /// Replace the editor's contents with `show`, its text reconciled with
-    /// the server's, then send `write`, which saves it.
-    Merge { show: Prompt, write: DraftWrite },
-}
-
 /// A save, or a deletion when `draft` is `None`, of the revision `expected`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftWrite {
@@ -411,8 +414,6 @@ pub struct DraftWrite {
     /// The revision this write replaces; `None` when the server holds no
     /// copy this client knows of.
     pub expected: Option<u64>,
-    /// Attachments `draft` names that this client has not stored yet.
-    pub upload: Vec<BlobDigest>,
 }
 
 /// A server copy of a draft as this client last knew it.
@@ -459,553 +460,624 @@ impl Base {
     }
 }
 
-/// The newest content to write for one draft and the write in flight.
-#[derive(Debug, Clone)]
+/// A superseding edit waits for both its deadline and the preceding response.
+#[derive(Debug)]
 struct Pending {
-    /// The newest content: a draft, or `None` to delete it.
     draft: Option<Draft>,
-    /// Names `draft`.
-    ticket: Ticket,
-    /// The server copy the next write replaces.
     base: Base,
     state: WriteState,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum WriteState {
-    /// This write is in flight; newer content waits for its reply.
-    Sending {
-        ticket: Ticket,
-        draft: Option<Draft>,
-    },
-    /// The server refused the newest write; the next save retries it.
-    Failed,
-    /// The server held another revision; its prompt is being read to
-    /// reconcile with.
+    Waiting,
+    Sending(Box<DraftWrite>),
     Reconciling,
 }
 
-impl Pending {
-    /// Sends the newest content, replacing `base`. Attachments already
-    /// `staged` are not uploaded again.
-    fn dispatch(&mut self, id: DraftId, staged: &HashSet<BlobDigest>) -> DraftWrite {
-        let draft = self.draft.clone();
-        self.state = WriteState::Sending {
-            ticket: self.ticket,
-            draft: draft.clone(),
-        };
-        let upload = unstaged(draft.as_ref(), staged);
-        DraftWrite {
-            id,
-            ticket: self.ticket,
-            draft,
-            expected: self.base.revision,
-            upload,
-        }
-    }
-
-    /// Replaces the newest content with its reconciliation against the
-    /// `server`'s copy and returns the reconciled prompt; `None`, leaving
-    /// the content as it is, when the server's copy should stand.
-    fn reconciled(
-        &mut self,
-        id: DraftId,
-        server: &Base,
-        open_target: Option<DraftTarget>,
-    ) -> Option<Prompt> {
-        let server_prompt = server.prompt.clone().unwrap_or_default();
-        let local = self
-            .draft
-            .as_ref()
-            .map(|draft| draft.prompt.clone())
-            .unwrap_or_default();
-        let merged = self.base.reconcile(&server_prompt, &local)?;
-        if merged.is_blank() {
-            // Deleting a copy that is already gone is no change.
-            server.revision?;
-            self.draft = None;
-            return Some(merged);
-        }
-        let target = self
-            .draft
-            .as_ref()
-            .map(|draft| draft.target.clone())
-            .or(open_target)?;
-        let updated_at = self.draft.as_ref().map_or(0, |draft| draft.updated_at);
-        self.draft = Some(Draft {
-            id,
-            target,
-            prompt: merged.clone(),
-            updated_at,
-        });
-        Some(merged)
-    }
-
-    /// The write in flight, to send again on a new connection.
-    fn in_flight(&self, id: DraftId, staged: &HashSet<BlobDigest>) -> Option<DraftWrite> {
-        let WriteState::Sending { ticket, draft } = &self.state else {
-            return None;
-        };
-        Some(DraftWrite {
-            id,
-            ticket: *ticket,
-            draft: draft.clone(),
-            expected: self.base.revision,
-            upload: unstaged(draft.as_ref(), staged),
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Open {
     id: DraftId,
-    /// The server copy the editor's text was loaded from or saved as.
-    saved: Base,
-    /// The newest revision the directory has listed.
-    latest: u64,
-    /// The prompt and target the editor last loaded or wrote.
-    prompt: Prompt,
     target: Option<DraftTarget>,
-    reading: bool,
+    prompt: Prompt,
+    saved: Base,
 }
 
-/// One editor's draft and every unacknowledged draft write.
-#[derive(Debug, Clone, Default)]
+/// One visible editor and every unacknowledged change in its environment.
+#[derive(Debug, Default)]
 pub struct DraftSync {
     open: Option<Open>,
     writes: BTreeMap<DraftId, Pending>,
-    /// The attachments this client stored. A digest names fixed bytes, so
-    /// an entry stays true until its blob is collected, which a failed save
-    /// reveals.
-    staged: HashSet<BlobDigest>,
+    timers: BTreeMap<DraftId, Ticket>,
+    reads: BTreeMap<DraftId, Ticket>,
+    local: BTreeMap<DraftId, DraftData>,
+    /// A launch containing only local files has no server summary.
+    file_launches: BTreeMap<DraftId, Draft>,
     tickets: Ticket,
 }
 
 impl DraftSync {
-    /// The draft the editor shows.
+    /// The draft shown in the visible editor.
     #[must_use]
     pub fn open_id(&self) -> Option<DraftId> {
         self.open.as_ref().map(|open| open.id)
     }
 
-    /// Opens `id` in an editor that holds `current`. An unacknowledged local
-    /// write is shown at once; otherwise a saved draft is read.
-    pub fn open(
-        &mut self,
+    /// Destination for a recovered submission or files arriving offscreen.
+    pub(crate) fn parked_mut(&mut self, id: DraftId) -> &mut DraftData {
+        self.local.entry(id).or_default()
+    }
+
+    /// Launches in the directory, overlaid with unsaved local changes.
+    pub fn launches<'a>(
+        &'a self,
+        workspace: &'a WorkspaceReplica,
+    ) -> impl Iterator<Item = LaunchDraft<'a>> {
+        let listed = workspace
+            .draft_summaries()
+            .filter(|summary| !self.writes.contains_key(&summary.id))
+            .filter_map(|summary| {
+                self.launch(
+                    summary.id,
+                    &summary.target,
+                    summary.updated_at,
+                    summary.preview.clone(),
+                )
+            });
+        let local = self.writes.values().filter_map(|pending| {
+            let draft = pending.draft.as_ref()?;
+            self.launch(
+                draft.id,
+                &draft.target,
+                draft.updated_at,
+                draft.prompt.preview(),
+            )
+        });
+        let files = self
+            .file_launches
+            .values()
+            .filter(|draft| {
+                workspace.draft_summary(draft.id).is_none() || self.writes.contains_key(&draft.id)
+            })
+            .filter_map(|draft| {
+                self.launch(draft.id, &draft.target, draft.updated_at, String::new())
+            });
+        listed.chain(local).chain(files)
+    }
+
+    fn launch<'a>(
+        &self,
         id: DraftId,
-        directory: &WorkspaceReplica,
-        current: &Prompt,
-    ) -> Option<DraftAction> {
-        let summary = directory.draft_summary(id);
-        let mut open = Open {
-            id,
-            saved: Base::default(),
-            latest: summary.map_or(0, |summary| summary.revision),
-            prompt: Prompt::default(),
-            target: summary.map(|summary| summary.target.clone()),
-            reading: false,
+        target: &'a DraftTarget,
+        updated_at: i64,
+        preview: String,
+    ) -> Option<LaunchDraft<'a>> {
+        let DraftTarget::Launch(settings) = target else {
+            return None;
         };
-        if let Some(pending) = self.writes.get(&id) {
-            if let Some(draft) = &pending.draft {
-                open.prompt = draft.prompt.clone();
-                open.target = Some(draft.target.clone());
-            }
-            open.saved = pending.base.clone();
-            open.latest = open.latest.max(open.saved.revision());
-            let show = (*current != open.prompt).then(|| DraftAction::Show(open.prompt.clone()));
-            self.open = Some(open);
-            return show.filter(|_| current.is_blank());
-        }
-        self.open = Some(open);
-        self.refresh(current)
+        Some(LaunchDraft {
+            id,
+            settings,
+            updated_at,
+            preview,
+            attachments: self.local.get(&id).map_or(0, |data| data.attachments.len()),
+        })
     }
 
-    /// Closes the editor's draft. Save it first.
-    pub fn close(&mut self) {
-        self.open = None;
-    }
-
-    /// Follows the directory after it changes: a newer revision of the open
-    /// draft is read, and a draft removed elsewhere empties a clean editor.
-    pub fn directory(
+    pub(crate) fn present(
         &mut self,
-        directory: &WorkspaceReplica,
-        current: &Prompt,
-    ) -> Option<DraftAction> {
-        let id = self.open.as_ref()?.id;
-        let dirty = self.dirty(current);
-        let open = self.open.as_mut()?;
-        match directory.draft_summary(id) {
-            Some(summary) => open.latest = open.latest.max(summary.revision),
-            None if open.latest > 0 && !dirty => {
-                open.saved = Base::default();
-                open.latest = 0;
-                open.prompt = Prompt::default();
-                return (!current.is_blank()).then(|| DraftAction::Show(Prompt::default()));
+        target: Target,
+        workspace: &WorkspaceReplica,
+        overrides: &LaunchOverrides,
+        out: &mut Vec<Effect>,
+    ) {
+        let id = match target {
+            Target::Home => {
+                self.close();
+                return;
             }
-            None => {}
+            Target::Launch(id) => id,
+            Target::Thread(thread) => DraftId::for_thread(thread),
+        };
+        if self.open_id() == Some(id) {
+            return;
         }
-        self.refresh(current)
+        self.close();
+        let pending = self.writes.get(&id);
+        let draft = pending
+            .and_then(|pending| pending.draft.as_ref())
+            .or_else(|| self.file_launches.get(&id));
+        let mut data = self.local.get(&id).cloned().unwrap_or_default();
+        if let Some(draft) = draft
+            && data.is_empty()
+        {
+            data = decode(&draft.prompt);
+        }
+        self.open = Some(Open {
+            id,
+            target: match target {
+                Target::Thread(thread) => Some(DraftTarget::Thread { thread }),
+                Target::Launch(_) | Target::Home => {
+                    draft.map(|draft| draft.target.clone()).or_else(|| {
+                        workspace
+                            .draft_summary(id)
+                            .map(|summary| summary.target.clone())
+                    })
+                }
+            },
+            prompt: data.wire_prompt(),
+            saved: pending
+                .map(|pending| pending.base.clone())
+                .unwrap_or_default(),
+        });
+        if let Some(DraftTarget::Launch(saved)) =
+            self.open.as_ref().and_then(|open| open.target.as_ref())
+        {
+            let mut settings = LaunchSettings {
+                project: saved.placement.project.clone(),
+                ..LaunchSettings::default()
+            };
+            overrides.apply(&mut settings, *saved.clone());
+            out.push(Effect::Draft(DraftEffect::Launch(Box::new(settings))));
+        }
+        if !data.is_empty() || data.retry_submission.is_some() {
+            out.push(Effect::Draft(DraftEffect::Show(data)));
+        }
+        self.refresh(workspace, out);
     }
 
-    /// Applies a prompt read for `id`: one a stale write reconciles with, or
-    /// one newer than a clean editor's text.
-    pub fn loaded(
-        &mut self,
-        id: DraftId,
-        body: Option<DraftBody>,
-        current: &Prompt,
-    ) -> Option<DraftAction> {
-        if self
-            .writes
+    pub(crate) fn close(&mut self) {
+        if let Some(open) = self.open.take()
+            && !self.reconciling(open.id)
+        {
+            self.reads.remove(&open.id);
+        }
+    }
+
+    fn reconciling(&self, id: DraftId) -> bool {
+        self.writes
             .get(&id)
             .is_some_and(|pending| matches!(pending.state, WriteState::Reconciling))
-        {
-            return self.reconcile(id, body, current);
-        }
-        let dirty = self.dirty(current);
-        let open = self.open.as_mut().filter(|open| open.id == id)?;
-        open.reading = false;
-        let body = body.filter(|body| body.revision > open.saved.revision())?;
-        open.latest = open.latest.max(body.revision);
-        if dirty {
-            return None;
-        }
-        open.saved = Base {
-            revision: Some(body.revision),
-            prompt: Some(body.prompt.clone()),
-        };
-        open.prompt = body.prompt;
-        if *current != open.prompt {
-            return Some(DraftAction::Show(open.prompt.clone()));
-        }
-        self.refresh(current)
     }
 
-    /// Writes the editor's prompt and target when either changed since the
-    /// server last had them, or retries a rejected write. A blank prompt
-    /// deletes the draft. Returns no write while another write of the draft
-    /// is in flight; that one's reply sends this.
-    pub fn save(&mut self, current: &Prompt, target: DraftTarget, now: i64) -> Option<DraftAction> {
-        let id = self.open.as_ref()?.id;
-        let failed = self.rejected(id);
-        let pending = self.writes.contains_key(&id);
-        let open = self.open.as_mut()?;
-        if !failed && open.prompt == *current && open.target.as_ref() == Some(&target) {
-            return None;
+    pub(crate) fn dirty(&self) -> bool {
+        !self.writes.is_empty()
+    }
+
+    pub(crate) fn flush(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        let ids: Vec<_> = self.writes.keys().copied().collect();
+        for id in ids {
+            self.cancel(id, &mut out);
+            self.dispatch(id, &mut out);
         }
-        let blank = current.is_blank();
-        if blank && open.latest == 0 && open.saved.revision.is_none() && !pending {
-            open.prompt = Prompt::default();
-            return None;
+        out
+    }
+
+    pub(crate) fn follow(
+        &mut self,
+        workspace: &WorkspaceReplica,
+        removed: &[ThreadId],
+        out: &mut Vec<Effect>,
+    ) {
+        for thread in removed {
+            let id = DraftId::for_thread(*thread);
+            if self.open_id() == Some(id) {
+                self.close();
+            }
+            self.cancel(id, out);
+            self.local.remove(&id);
+            self.writes.remove(&id);
+            self.reads.remove(&id);
         }
-        open.prompt = current.clone();
-        open.target = Some(target.clone());
-        let base = open.saved.clone();
-        let draft = (!blank).then(|| Draft {
+
+        self.refresh(workspace, out);
+    }
+
+    pub(crate) fn connected(
+        &mut self,
+        workspace: &WorkspaceReplica,
+        previous: &WorkspaceReplica,
+        out: &mut Vec<Effect>,
+    ) {
+        self.reads.clear();
+        let removed: Vec<_> = previous
+            .threads()
+            .map(|thread| thread.id)
+            .filter(|id| workspace.summary(*id).is_none())
+            .collect();
+        self.follow(workspace, &removed, out);
+        let ids: Vec<_> = self.writes.keys().copied().collect();
+        for id in ids {
+            match &self.writes[&id].state {
+                WriteState::Reconciling => self.read(id, out),
+                WriteState::Sending(write) => Self::run(Job::Write(*write.clone()), out),
+                WriteState::Waiting => self.dispatch(id, out),
+            }
+        }
+    }
+
+    fn run(job: Job, out: &mut Vec<Effect>) {
+        out.push(Effect::Draft(DraftEffect::Run(Box::new(job))));
+    }
+
+    fn read(&mut self, id: DraftId, out: &mut Vec<Effect>) {
+        let ticket = self.tickets.next();
+        self.reads.insert(id, ticket);
+        Self::run(Job::Read(id, ticket), out);
+    }
+
+    fn refresh(&mut self, workspace: &WorkspaceReplica, out: &mut Vec<Effect>) {
+        let Some(open) = &self.open else { return };
+        if self.writes.contains_key(&open.id) {
+            return;
+        }
+        match workspace.draft_summary(open.id) {
+            Some(summary)
+                if summary.revision > open.saved.revision()
+                    && !self.reads.contains_key(&open.id) =>
+            {
+                self.read(open.id, out);
+            }
+            None if open.saved.revision.is_some() || self.reads.contains_key(&open.id) => {
+                self.reads.remove(&open.id);
+                self.show(open.id, Base::default(), Prompt::default(), out);
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel(&mut self, id: DraftId, out: &mut Vec<Effect>) {
+        if let Some(ticket) = self.timers.remove(&id) {
+            out.push(Effect::Draft(DraftEffect::Cancel(id, ticket)));
+        }
+    }
+
+    fn track(&mut self, edit: Edit, out: &mut Vec<Effect>) {
+        let Edit {
+            data,
+            launch,
+            now,
+            surface,
+        } = edit;
+        let Some(open) = &mut self.open else { return };
+        let id = open.id;
+        let target = match (&open.target, launch) {
+            (Some(DraftTarget::Thread { thread }), None) => DraftTarget::Thread { thread: *thread },
+            (None | Some(DraftTarget::Launch(_)), Some(settings)) => DraftTarget::Launch(settings),
+            _ => return,
+        };
+        let prompt = if surface == commands::Surface::TuiSlash
+            && commands::parse(data.text.trim(), surface).is_some()
+        {
+            Prompt::default()
+        } else {
+            data.wire_prompt()
+        };
+        let draft = Draft {
             id,
             target,
-            prompt: current.clone(),
+            prompt,
             updated_at: now,
-        });
-        self.record(id, draft, base).map(DraftAction::Write)
+        };
+        let blank = draft.prompt.is_blank();
+        if !data.attachments.is_empty() && blank && matches!(draft.target, DraftTarget::Launch(_)) {
+            self.file_launches.insert(id, draft.clone());
+        } else {
+            self.file_launches.remove(&id);
+        }
+        if data.attachments.is_empty() && data.retry_submission.is_none() {
+            self.local.remove(&id);
+        } else {
+            self.local.insert(id, data);
+        }
+        if open.prompt == draft.prompt && (blank || open.target.as_ref() == Some(&draft.target)) {
+            return;
+        }
+        open.prompt.clone_from(&draft.prompt);
+        open.target = Some(draft.target.clone());
+        let base = open.saved.clone();
+        self.record(id, (!blank).then_some(draft), base);
+        self.cancel(id, out);
+        let ticket = self.tickets.next();
+        self.timers.insert(id, ticket);
+        out.push(Effect::Draft(DraftEffect::Schedule {
+            draft: id,
+            ticket,
+            delay: Duration::from_millis(350),
+        }));
     }
 
-    /// Writes `id` whether or not it is open: a recovered prompt, or a
-    /// deletion once the draft is sent or discarded. A draft that is not open
-    /// replaces the revision `directory` lists. Returns no write while
-    /// another write of the draft is in flight; that one's reply sends this.
-    pub fn write(
+    fn record(&mut self, id: DraftId, draft: Option<Draft>, base: Base) {
+        if !self.reconciling(id) {
+            self.reads.remove(&id);
+        }
+        let pending = self.writes.entry(id).or_insert(Pending {
+            draft: None,
+            base,
+            state: WriteState::Waiting,
+        });
+        pending.draft = draft;
+    }
+
+    fn write(
         &mut self,
         id: DraftId,
         draft: Option<Draft>,
-        directory: &WorkspaceReplica,
-    ) -> Option<DraftWrite> {
+        workspace: &WorkspaceReplica,
+        out: &mut Vec<Effect>,
+    ) {
+        self.cancel(id, out);
+        if draft.is_none() {
+            self.file_launches.remove(&id);
+            self.local.remove(&id);
+        }
         let base = match self.open.as_mut().filter(|open| open.id == id) {
             Some(open) => {
                 open.prompt = draft
                     .as_ref()
                     .map(|draft| draft.prompt.clone())
                     .unwrap_or_default();
-                open.target = draft.as_ref().map(|draft| draft.target.clone());
-                open.saved.clone()
+                let mut base = open.saved.clone();
+                if base.revision.is_none() {
+                    base.revision = workspace.draft_summary(id).map(|summary| summary.revision);
+                }
+                base
             }
             None => Base {
-                revision: directory.draft_summary(id).map(|summary| summary.revision),
+                revision: workspace.draft_summary(id).map(|summary| summary.revision),
                 prompt: None,
             },
         };
-        self.record(id, draft, base)
+        self.record(id, draft, base);
+        self.dispatch(id, out);
     }
 
-    /// Settles the write `ticket` with what the server did. Sends the newest
-    /// content if it changed meanwhile, or reads the server's prompt to
-    /// reconcile with if the write was stale.
-    pub fn saved(
+    fn dispatch(&mut self, id: DraftId, out: &mut Vec<Effect>) {
+        let Some(pending) = self.writes.get_mut(&id) else {
+            return;
+        };
+        if self.timers.contains_key(&id)
+            || matches!(
+                pending.state,
+                WriteState::Sending(_) | WriteState::Reconciling
+            )
+        {
+            return;
+        }
+        let write = DraftWrite {
+            id,
+            ticket: self.tickets.next(),
+            draft: pending.draft.clone(),
+            expected: pending.base.revision,
+        };
+        pending.state = WriteState::Sending(Box::new(write.clone()));
+        Self::run(Job::Write(write), out);
+    }
+
+    fn saved(
         &mut self,
         id: DraftId,
         ticket: Ticket,
-        reply: DraftReply,
-        current: &Prompt,
-    ) -> Option<DraftAction> {
-        let DraftReply { written, staged } = reply;
-        self.staged.extend(staged);
-        let pending = self.writes.get_mut(&id)?;
-        let WriteState::Sending {
-            ticket: sent,
-            draft: sent_draft,
-        } = &pending.state
-        else {
-            return None;
+        result: crate::Result<DraftWritten>,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(pending) = self.writes.get_mut(&id) else {
+            return;
         };
-        if *sent != ticket {
-            return None;
+        let WriteState::Sending(sent) = &pending.state else {
+            return;
+        };
+        if sent.ticket != ticket {
+            return;
         }
-        let base = match written {
-            DraftWritten::Saved { revision } => Base {
-                revision: Some(revision),
-                prompt: sent_draft.as_ref().map(|draft| draft.prompt.clone()),
-            },
-            DraftWritten::Deleted => Base {
-                revision: None,
-                prompt: Some(Prompt::default()),
-            },
-            DraftWritten::Conflict { revision } => {
+        let revision = match result {
+            Ok(DraftWritten::Saved { revision }) => Some(revision),
+            Ok(DraftWritten::Deleted) => None,
+            Ok(DraftWritten::Conflict { .. }) => {
                 pending.state = WriteState::Reconciling;
-                if let Some(open) = self.open.as_mut().filter(|open| open.id == id) {
-                    open.latest = open.latest.max(revision.unwrap_or(0));
-                    open.reading = true;
+                self.read(id, out);
+                return;
+            }
+            Err(error) => {
+                let newer = sent.draft != pending.draft;
+                pending.state = WriteState::Waiting;
+                if newer {
+                    self.dispatch(id, out);
+                } else {
+                    out.push(Effect::Draft(DraftEffect::Failed(crate::report(&error))));
                 }
-                return Some(DraftAction::Read(id));
+                return;
             }
         };
-        let next = if pending.ticket == ticket {
+        let base = Base {
+            revision,
+            prompt: Some(
+                sent.draft
+                    .as_ref()
+                    .map(|draft| draft.prompt.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        if let Some(open) = self.open.as_mut().filter(|open| open.id == id) {
+            open.saved = base.clone();
+        }
+        if pending.draft == sent.draft {
             self.writes.remove(&id);
-            None
+            self.cancel(id, out);
         } else {
-            pending.base = base.clone();
-            Some(pending.dispatch(id, &self.staged))
-        };
-        let open = self.open.as_mut().filter(|open| open.id == id)?;
-        open.latest = open.latest.max(base.revision());
-        open.saved = base;
-        next.map_or_else(
-            || self.refresh(current),
-            |write| Some(DraftAction::Write(write)),
-        )
-    }
-
-    /// Records that the server rejected the write `ticket`. Returns whether
-    /// it blocked the draft, including edits queued behind this write.
-    pub fn failed(&mut self, id: DraftId, ticket: Ticket) -> bool {
-        let Some(pending) = self.writes.get_mut(&id) else {
-            return false;
-        };
-        match &pending.state {
-            WriteState::Sending { ticket: sent, .. } if *sent == ticket => {
-                pending.state = WriteState::Failed;
-                // A staged blob may have been collected since; upload again.
-                self.staged.clear();
-                true
-            }
-            WriteState::Sending { .. } | WriteState::Failed | WriteState::Reconciling => false,
+            pending.base = base;
+            pending.state = WriteState::Waiting;
+            self.dispatch(id, out);
         }
     }
 
-    /// Whether the last write of `id` was rejected.
-    #[must_use]
-    pub fn rejected(&self, id: DraftId) -> bool {
-        self.writes
-            .get(&id)
-            .is_some_and(|pending| matches!(pending.state, WriteState::Failed))
-    }
-
-    /// The unacknowledged local version of `id`: `Some(None)` while its
-    /// deletion is unacknowledged. Lists show it over the directory's entry.
-    #[must_use]
-    pub fn local_draft(&self, id: DraftId) -> Option<Option<&Draft>> {
-        self.writes.get(&id).map(|pending| pending.draft.as_ref())
-    }
-
-    /// Unacknowledged saves, for lists to show over the directory.
-    pub fn local_drafts(&self) -> impl Iterator<Item = &Draft> {
-        self.writes
-            .values()
-            .filter_map(|pending| pending.draft.as_ref())
-    }
-
-    /// The steps to take again on a new connection: writes in flight are
-    /// sent again, and reads lost with the old one start again.
-    pub fn reconnect(&mut self) -> impl Iterator<Item = DraftAction> + '_ {
-        if let Some(open) = &mut self.open {
-            open.reading = false;
-        }
-        let staged = &self.staged;
-        self.writes
-            .iter()
-            .filter_map(move |(id, pending)| match pending.state {
-                WriteState::Sending { .. } => {
-                    pending.in_flight(*id, staged).map(DraftAction::Write)
-                }
-                WriteState::Reconciling => Some(DraftAction::Read(*id)),
-                WriteState::Failed => None,
-            })
-    }
-
-    fn record(&mut self, id: DraftId, draft: Option<Draft>, base: Base) -> Option<DraftWrite> {
-        let ticket = self.tickets.next();
-        let Some(pending) = self.writes.get_mut(&id) else {
-            let mut pending = Pending {
-                draft,
-                ticket,
-                base,
-                state: WriteState::Failed,
-            };
-            let write = pending.dispatch(id, &self.staged);
-            self.writes.insert(id, pending);
-            return Some(write);
-        };
-        pending.draft = draft;
-        pending.ticket = ticket;
-        match pending.state {
-            WriteState::Sending { .. } | WriteState::Reconciling => None,
-            WriteState::Failed => Some(pending.dispatch(id, &self.staged)),
-        }
-    }
-
-    /// Reconciles a stale write of `id` with the server's copy, `body`.
-    fn reconcile(
+    fn loaded(
         &mut self,
         id: DraftId,
-        body: Option<DraftBody>,
-        current: &Prompt,
-    ) -> Option<DraftAction> {
-        let mut pending = self.writes.remove(&id)?;
-        let open = self.open.as_mut().filter(|open| open.id == id);
-        let server_prompt = body
-            .as_ref()
-            .map(|body| body.prompt.clone())
-            .unwrap_or_default();
+        result: crate::Result<Option<DraftBody>>,
+        out: &mut Vec<Effect>,
+    ) {
+        self.reads.remove(&id);
+        let body = match result {
+            Ok(body) => body,
+            Err(error) => {
+                if let Some(pending) = self.writes.get_mut(&id)
+                    && matches!(pending.state, WriteState::Reconciling)
+                {
+                    pending.state = WriteState::Waiting;
+                }
+                out.push(Effect::Draft(DraftEffect::Failed(crate::report(&error))));
+                return;
+            }
+        };
         let server = Base {
-            revision: body.map(|body| body.revision),
-            prompt: Some(server_prompt.clone()),
+            revision: body.as_ref().map(|body| body.revision),
+            prompt: Some(body.map(|body| body.prompt).unwrap_or_default()),
         };
-        let open_target = open.as_ref().and_then(|open| open.target.clone());
-        let Some(merged) = pending.reconciled(id, &server, open_target) else {
-            // The server's copy stands.
-            let open = open?;
-            open.reading = false;
-            open.latest = open.latest.max(server.revision());
-            open.prompt.clone_from(&server_prompt);
-            open.saved = server;
-            return (*current != server_prompt).then_some(DraftAction::Show(server_prompt));
-        };
-        pending.ticket = self.tickets.next();
-        pending.base = server.clone();
-        let write = pending.dispatch(id, &self.staged);
-        self.writes.insert(id, pending);
-        let Some(open) = open else {
-            return Some(DraftAction::Write(write));
-        };
-        open.reading = false;
-        open.latest = open.latest.max(server.revision());
-        open.saved = server;
-        open.prompt.clone_from(&merged);
-        if *current == merged {
-            Some(DraftAction::Write(write))
-        } else {
-            Some(DraftAction::Merge {
-                show: merged,
-                write,
-            })
+        let mut prompt = server.prompt.clone().unwrap_or_default();
+        if self.reconciling(id) {
+            if let Some(merged) = self.reconcile(id, &server, &prompt) {
+                prompt = merged;
+                self.dispatch(id, out);
+            } else {
+                self.cancel(id, out);
+            }
+        } else if self.writes.contains_key(&id)
+            || self
+                .open
+                .as_ref()
+                .is_none_or(|open| open.id != id || open.saved.revision() >= server.revision())
+        {
+            return;
         }
+        self.show(id, server, prompt, out);
     }
 
-    fn dirty(&self, current: &Prompt) -> bool {
-        self.open
+    fn reconcile(&mut self, id: DraftId, server: &Base, prompt: &Prompt) -> Option<Prompt> {
+        let mut pending = self.writes.remove(&id)?;
+        let local = pending
+            .draft
             .as_ref()
-            .is_some_and(|open| open.prompt != *current || self.writes.contains_key(&open.id))
-    }
-
-    fn refresh(&mut self, current: &Prompt) -> Option<DraftAction> {
-        let dirty = self.dirty(current);
-        let open = self.open.as_mut()?;
-        if open.reading || dirty || open.latest <= open.saved.revision() {
+            .map(|draft| draft.prompt.clone())
+            .unwrap_or_default();
+        let merged = pending.base.reconcile(prompt, &local)?;
+        if let Some(draft) = &mut pending.draft {
+            draft.prompt = merged.clone();
+        } else if !merged.is_blank() {
             return None;
         }
-        open.reading = true;
-        Some(DraftAction::Read(open.id))
+        pending.state = WriteState::Waiting;
+        pending.base = server.clone();
+        self.writes.insert(id, pending);
+        Some(merged)
+    }
+
+    fn show(&mut self, id: DraftId, base: Base, prompt: Prompt, out: &mut Vec<Effect>) {
+        let Some(open) = self.open.as_mut().filter(|open| open.id == id) else {
+            return;
+        };
+        open.saved = base;
+        if open.prompt == prompt {
+            return;
+        }
+        open.prompt = prompt;
+        let mut data = decode(&open.prompt);
+        if let Some(local) = self.local.get_mut(&id) {
+            data.attachments.clone_from(&local.attachments);
+            data.retry_submission.clone_from(&local.retry_submission);
+            local.clone_from(&data);
+        }
+        out.push(Effect::Draft(DraftEffect::Show(data)));
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        msg: DraftMsg,
+        target: Target,
+        workspace: &WorkspaceReplica,
+        online: Option<SessionId>,
+    ) -> Vec<Effect> {
+        let mut out = Vec::new();
+        match msg {
+            DraftMsg::Present => {
+                self.present(target, workspace, &LaunchOverrides::default(), &mut out);
+            }
+            DraftMsg::Edit(edit) => self.track(edit, &mut out),
+            DraftMsg::Due(id, ticket) => {
+                if self.timers.get(&id) == Some(&ticket) {
+                    self.cancel(id, &mut out);
+                    self.dispatch(id, &mut out);
+                }
+            }
+            DraftMsg::Discard(id) => self.write(id, None, workspace, &mut out),
+            DraftMsg::Recover(draft) => self.write(draft.id, Some(*draft), workspace, &mut out),
+            DraftMsg::Saved {
+                draft,
+                ticket,
+                session,
+                result,
+            } if Some(session) == online => self.saved(draft, ticket, result, &mut out),
+            DraftMsg::Loaded {
+                draft,
+                ticket,
+                session,
+                result,
+            } if Some(session) == online && self.reads.get(&draft) == Some(&ticket) => {
+                if let Ok(Some(body)) = &result
+                    && let Some(summary) = workspace.draft_summary(draft)
+                    && body.revision < summary.revision
+                {
+                    self.read(draft, &mut out);
+                } else {
+                    self.loaded(draft, result, &mut out);
+                }
+            }
+            DraftMsg::Quit
+            | DraftMsg::Resume { .. }
+            | DraftMsg::Loaded { .. }
+            | DraftMsg::Saved { .. } => {}
+        }
+        out
     }
 }
 
-/// The attachments `draft` names that are not `staged`.
-fn unstaged(draft: Option<&Draft>, staged: &HashSet<BlobDigest>) -> Vec<BlobDigest> {
-    draft
-        .into_iter()
-        .flat_map(|draft| draft.prompt.attachments())
-        .map(|attachment| attachment.id)
-        .filter(|digest| !staged.contains(digest))
-        .collect()
+/// A launch in the directory or a local edit awaiting acknowledgement.
+#[derive(Debug)]
+pub struct LaunchDraft<'a> {
+    /// Stable launch identity.
+    pub id: DraftId,
+    /// Saved placement and harness options.
+    pub settings: &'a viz_protocol::DraftLaunch,
+    /// Time of the last edit.
+    pub updated_at: i64,
+    /// Sidebar text.
+    pub preview: String,
+    /// Number of local files.
+    pub attachments: usize,
 }
 
-/// What the server did with a [`DraftWrite`], for [`DraftSync::saved`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DraftReply {
-    pub written: DraftWritten,
-    /// The attachments uploaded for the write.
-    pub staged: Vec<BlobDigest>,
-}
-
-/// Sends `write` and returns what the server did. The attachments in
-/// `write.upload` are stored first, from `attachments`, so the saved draft
-/// never depends on this client's memory.
-///
-/// # Errors
-///
-/// Returns transport errors, a rejected upload, or a server rejection.
-pub async fn write_draft(
-    client: &crate::Client,
-    write: DraftWrite,
-    attachments: &[DraftAttachment],
-) -> crate::Result<DraftReply> {
-    let Some(draft) = write.draft else {
-        let Some(expected_revision) = write.expected else {
-            // The server never held it.
-            return Ok(DraftReply {
-                written: DraftWritten::Deleted,
-                staged: Vec::new(),
-            });
-        };
-        let written = client
-            .request_revisioned(&DeleteDraft {
-                draft: write.id,
-                expected_revision,
-            })
-            .await?
-            .value;
-        return Ok(DraftReply {
-            written,
-            staged: Vec::new(),
-        });
-    };
-    let staged = upload(client, attachments, write.upload).await?;
-    let written = client
-        .request_revisioned(&SaveDraft {
-            draft,
-            expected_revision: write.expected,
-        })
-        .await?
-        .value;
-    Ok(DraftReply { written, staged })
-}
-
-/// Read the draft requested by the synchronizer.
-///
-/// # Errors
-///
-/// Returns the transport or server rejection.
-pub async fn read_draft(client: crate::Client, draft: DraftId) -> crate::Result<Option<DraftBody>> {
-    client.request(&viz_protocol::ReadDraft { draft }).await
+/// Persist the shared prompt. Only submission uploads local bytes.
+async fn write_draft(client: &crate::Client, write: DraftWrite) -> crate::Result<DraftWritten> {
+    match (write.draft, write.expected) {
+        (Some(draft), expected_revision) => {
+            client
+                .request(&SaveDraft {
+                    draft,
+                    expected_revision,
+                })
+                .await
+        }
+        (None, Some(expected_revision)) => {
+            client
+                .request(&DeleteDraft {
+                    draft: write.id,
+                    expected_revision,
+                })
+                .await
+        }
+        (None, None) => Ok(DraftWritten::Deleted),
+    }
 }
 
 /// Stores the bytes of each attachment `prompt` names.
@@ -1018,57 +1090,32 @@ pub async fn upload_prompt_attachments(
     attachments: &[DraftAttachment],
     prompt: &Prompt,
 ) -> crate::Result<()> {
-    let named = prompt.attachments().map(|attachment| attachment.id);
-    upload(client, attachments, named).await?;
-    Ok(())
-}
-
-/// Stores each of `digests` held in `attachments`, once, and returns those
-/// it stored.
-async fn upload(
-    client: &crate::Client,
-    attachments: &[DraftAttachment],
-    digests: impl IntoIterator<Item = BlobDigest>,
-) -> crate::Result<Vec<BlobDigest>> {
-    let digests: HashSet<BlobDigest> = digests.into_iter().collect();
-    let mut staged = Vec::new();
+    let digests: HashSet<_> = prompt
+        .attachments()
+        .map(|attachment| attachment.id)
+        .collect();
     for digest in digests {
         if let Some(file) = attachments
             .iter()
             .find(|file| *file.content.digest() == digest)
         {
             crate::content::put_blob(client, &file.name, &file.mime, file.bytes()).await?;
-            staged.push(digest);
         }
     }
-    Ok(staged)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use viz_protocol::{DraftSummary, ThreadId, WorkspaceChange};
 
     use super::*;
-
-    fn listed(directory: &mut WorkspaceReplica, id: DraftId, revision: u64) {
-        let thread = ThreadId::from_uuid(id.as_uuid());
-        directory.apply_change(WorkspaceChange::DraftSummaryUpsert {
-            draft: Box::new(DraftSummary {
-                id,
-                target: DraftTarget::Thread { thread },
-                preview: String::new(),
-                updated_at: 0,
-                revision,
-            }),
-        });
-    }
-
-    fn saved(revision: u64) -> DraftReply {
-        DraftReply {
-            written: DraftWritten::Saved { revision },
-            staged: Vec::new(),
-        }
-    }
+    use crate::{
+        SessionEvent,
+        core::{Core, Msg, tests::checkouts},
+        session::Change,
+    };
 
     fn body(revision: u64, text: &str) -> DraftBody {
         DraftBody {
@@ -1077,164 +1124,278 @@ mod tests {
         }
     }
 
-    /// Only a prompt newer than the editor's text, for the draft it shows,
-    /// reaches a clean editor; local edits outlive every read.
-    #[test]
-    fn only_newer_prompts_reach_a_clean_editor() {
-        let thread = ThreadId::from_u128(1);
-        let id = DraftId::for_thread(thread);
-        let other = DraftId::for_thread(ThreadId::from_u128(2));
-        let mut directory = WorkspaceReplica::default();
-        listed(&mut directory, id, 1);
-        let mut sync = DraftSync::default();
-        let empty = Prompt::default();
-
-        assert_eq!(
-            sync.open(id, &directory, &empty),
-            Some(DraftAction::Read(id))
-        );
-        assert_eq!(sync.loaded(other, Some(body(9, "other")), &empty), None);
-        assert_eq!(
-            sync.loaded(id, Some(body(1, "one")), &empty),
-            Some(DraftAction::Show(Prompt::new("one")))
-        );
-
-        let typed = Prompt::new("one, edited");
-        let Some(DraftAction::Write(write)) = sync.save(&typed, DraftTarget::Thread { thread }, 0)
-        else {
-            panic!("an edit is saved");
-        };
-        listed(&mut directory, id, 2);
-        assert_eq!(
-            sync.directory(&directory, &typed),
-            None,
-            "a write is in flight"
-        );
-        assert_eq!(
-            sync.saved(id, write.ticket, saved(2), &typed),
-            None,
-            "its own echo"
-        );
-        assert_eq!(
-            sync.loaded(id, Some(body(1, "one")), &typed),
-            None,
-            "a delayed read"
-        );
-
-        listed(&mut directory, id, 3);
-        assert_eq!(
-            sync.directory(&directory, &typed),
-            Some(DraftAction::Read(id))
-        );
-        let retyped = Prompt::new("typed while reading");
-        assert_eq!(sync.loaded(id, Some(body(3, "remote")), &retyped), None);
-        assert!(matches!(
-            sync.save(&retyped, DraftTarget::Thread { thread }, 0),
-            Some(DraftAction::Write(_))
-        ));
-    }
-    #[test]
-    fn rejected_save_reports_queued_edits_and_retries_on_edit() -> Result<(), &'static str> {
-        let thread = ThreadId::from_u128(1);
-        let id = DraftId::for_thread(thread);
-        let target = DraftTarget::Thread { thread };
-        let mut sync = DraftSync::default();
-        sync.open(id, &WorkspaceReplica::default(), &Prompt::default());
-        let Some(DraftAction::Write(first)) = sync.save(&Prompt::new("a"), target.clone(), 0)
-        else {
-            return Err("missing initial save");
-        };
-        assert_eq!(sync.save(&Prompt::new("ab"), target.clone(), 1), None);
-        assert!(sync.failed(id, first.ticket));
-        assert!(sync.rejected(id));
-        let edited = Prompt::new("abc");
-        let Some(DraftAction::Write(retry)) = sync.save(&edited, target, 2) else {
-            return Err("missing retry");
-        };
-        assert_eq!(retry.draft.map(|draft| draft.prompt), Some(edited.clone()));
-        assert!(!sync.failed(id, first.ticket));
-        assert_eq!(sync.saved(id, retry.ticket, saved(1), &edited), None);
-        assert_eq!(sync.local_draft(id), None);
-        Ok(())
+    #[derive(Default)]
+    struct Editor {
+        core: Core,
+        session: SessionId,
+        timers: BTreeMap<DraftId, Ticket>,
+        latest: BTreeMap<DraftId, String>,
+        confirmed: BTreeMap<DraftId, String>,
+        reads: Vec<DraftMsg>,
+        writes: BTreeMap<DraftId, DraftWrite>,
+        shown: Option<DraftData>,
+        exits: usize,
     }
 
-    /// Writes of one draft go one at a time, each replacing the revision the
-    /// last one committed, and the newest text is the last one sent.
-    #[test]
-    fn writes_of_one_draft_are_serialized() {
-        let thread = ThreadId::from_u128(1);
-        let id = DraftId::for_thread(thread);
-        let directory = WorkspaceReplica::default();
-        let mut sync = DraftSync::default();
-        let target = DraftTarget::Thread { thread };
-        assert_eq!(sync.open(id, &directory, &Prompt::default()), None);
+    impl Editor {
+        fn apply(&mut self, msg: Msg) {
+            for effect in self.core.update(msg) {
+                let Effect::Draft(effect) = effect else {
+                    continue;
+                };
+                self.perform(effect);
+            }
+        }
 
-        let first = Prompt::new("a");
-        let Some(DraftAction::Write(write)) = sync.save(&first, target.clone(), 0) else {
-            panic!("the first edit is sent");
-        };
-        assert_eq!(write.expected, None, "the server holds no copy yet");
-        let second = Prompt::new("ab");
-        assert_eq!(sync.save(&second, target.clone(), 0), None, "it waits");
-        let third = Prompt::new("abc");
-        assert_eq!(sync.save(&third, target, 0), None, "it waits");
+        fn perform(&mut self, effect: DraftEffect) {
+            match effect {
+                DraftEffect::Run(job) => match *job {
+                    Job::Read(draft, ticket) => {
+                        let text = self
+                            .confirmed
+                            .get(&draft)
+                            .cloned()
+                            .unwrap_or_else(|| format!("{draft} saved"));
+                        self.reads.push(DraftMsg::Loaded {
+                            draft,
+                            ticket,
+                            session: self.session,
+                            result: Ok(Some(body(1, &text))),
+                        });
+                    }
+                    Job::Write(write) => {
+                        let draft = write.draft.as_ref().expect("nonblank edit");
+                        assert_eq!(draft.id, write.id);
+                        if let DraftTarget::Thread { thread } = draft.target {
+                            assert_eq!(draft.id, DraftId::for_thread(thread));
+                        } else {
+                            assert_eq!(draft.id, DraftId::from_u128(4));
+                        }
+                        assert!(draft.prompt.text.starts_with(&draft.id.to_string()));
+                        if self.timers.contains_key(&draft.id) {
+                            // A reconnect may replay the predecessor of a
+                            // pending edit.
+                            assert_ne!(draft.prompt.text, self.latest[&draft.id]);
+                        }
+                        assert!(self.writes.insert(draft.id, write).is_none());
+                    }
+                },
+                DraftEffect::Schedule { draft, ticket, .. } => {
+                    assert!(self.timers.insert(draft, ticket).is_none());
+                }
+                DraftEffect::Cancel(id, ticket) => {
+                    assert_eq!(self.timers.remove(&id), Some(ticket));
+                }
+                DraftEffect::Show(data) => {
+                    let id = self.core.drafts().open_id().expect("visible editor");
+                    assert!(data.text.starts_with(&id.to_string()));
+                    if let Some(latest) = self.latest.get(&id) {
+                        assert_eq!(&data.text, latest);
+                    }
+                    self.shown = Some(data);
+                }
+                DraftEffect::Exit => {
+                    assert!(self.timers.is_empty() && self.writes.is_empty());
+                    assert_eq!(self.latest, self.confirmed);
+                    self.exits += 1;
+                }
+                DraftEffect::Launch(settings) => {
+                    assert_eq!(settings.model.as_deref(), Some("explicit"));
+                }
+                DraftEffect::Failed(_) => {}
+            }
+        }
 
-        let Some(DraftAction::Write(next)) = sync.saved(id, write.ticket, saved(5), &third) else {
-            panic!("the newest text follows");
-        };
-        assert_eq!(next.expected, Some(5));
-        assert_eq!(next.draft.map(|draft| draft.prompt), Some(third.clone()));
-        assert_eq!(sync.saved(id, next.ticket, saved(6), &third), None);
-        assert_eq!(sync.local_draft(id), None, "nothing is left to send");
+        fn send(&mut self, msg: DraftMsg) {
+            self.apply(Msg::Draft(Box::new(msg)));
+        }
+
+        fn connect(&mut self) {
+            self.session.0 += 1;
+            self.writes.clear();
+            let mut event = checkouts(self.session);
+            let SessionEvent::Connected { workspace, .. } = &mut event else {
+                return;
+            };
+            for key in 1..=4 {
+                let thread = ThreadId::from_u128(key);
+                let target = if key == 4 {
+                    DraftTarget::Launch(Box::default())
+                } else {
+                    DraftTarget::Thread { thread }
+                };
+                workspace.state.draft_summaries.push(DraftSummary {
+                    id: DraftId::for_thread(thread),
+                    target,
+                    preview: String::new(),
+                    updated_at: 0,
+                    revision: 1,
+                });
+            }
+            self.apply(Msg::Session(Box::new(event)));
+        }
+
+        fn visit(&mut self, id: DraftId) {
+            self.shown = None;
+            self.apply(Msg::Home);
+            if id == DraftId::from_u128(4) {
+                let mut overrides = LaunchOverrides::default();
+                overrides.0.model = Some("explicit".into());
+                self.send(DraftMsg::Resume {
+                    project: None,
+                    fresh: DraftId::from_u128(5),
+                    overrides: Box::new(overrides),
+                });
+            } else {
+                self.apply(Msg::Open(ThreadId::from_uuid(id.as_uuid())));
+                self.send(DraftMsg::Present);
+            }
+            assert_eq!(self.core.drafts().open_id(), Some(id));
+            if let Some(text) = self.latest.get(&id) {
+                let data = self.shown.as_ref().expect("parked editor");
+                assert_eq!(data.attachments[0].bytes().as_ref(), text.as_bytes());
+            }
+        }
+
+        fn edit(&mut self, step: usize) {
+            let Some(id) = self.core.drafts().open_id() else {
+                return;
+            };
+            let stale = self.timers.get(&id).copied().unwrap_or_default();
+            let text = format!("{id} edit {step}");
+            self.latest.insert(id, text.clone());
+            let file = DraftAttachment::new(
+                "file".into(),
+                "text/plain".into(),
+                Bytes::from(text.clone()),
+            );
+            self.send(DraftMsg::Edit(Edit {
+                data: DraftData {
+                    text,
+                    attachments: vec![file],
+                    ..DraftData::default()
+                },
+                launch: self.core.thread().is_none().then(Box::default),
+                surface: commands::Surface::TuiSlash,
+                now: step.try_into().expect("small step"),
+            }));
+            assert!(self.timers.contains_key(&id));
+            let count = self.writes.len();
+            self.send(DraftMsg::Due(id, stale));
+            assert_eq!(self.writes.len(), count, "stale timer wrote");
+            assert!(self.timers.contains_key(&id));
+        }
+
+        fn settle(&mut self, id: DraftId, result: crate::Result<DraftWritten>) {
+            let Some(write) = self.writes.remove(&id) else {
+                return;
+            };
+            let text = write.draft.expect("save").prompt.text;
+            let superseded = self.latest[&id] != text;
+            if matches!(result, Ok(DraftWritten::Saved { .. })) {
+                self.confirmed.insert(id, text);
+            }
+            self.send(DraftMsg::Saved {
+                draft: id,
+                ticket: write.ticket,
+                session: self.session,
+                result,
+            });
+            if superseded && !self.timers.contains_key(&id) {
+                let next = self.writes[&id].draft.as_ref().expect("queued edit");
+                assert_eq!(next.prompt.text, self.latest[&id]);
+            }
+        }
+
+        fn remove(&mut self, thread: ThreadId) {
+            let id = DraftId::for_thread(thread);
+            self.latest.remove(&id);
+            self.confirmed.remove(&id);
+            self.writes.remove(&id);
+            self.apply(Msg::Session(Box::new(SessionEvent::Change {
+                session: self.session,
+                change: Change::Workspace {
+                    seq: self.core.workspace().rev() + 1,
+                    changes: vec![WorkspaceChange::ThreadRemoved { thread }],
+                },
+            })));
+            assert_ne!(self.core.drafts().open_id(), Some(id));
+            assert!(!self.timers.contains_key(&id));
+        }
     }
 
-    /// A stale write reads the server's copy: text a stop appended there is
-    /// kept after the editor's own text, and the merge replaces the server's
-    /// revision.
+    proptest! {
+        #[test]
+        fn draft_edits_survive_navigation_and_quit(
+            steps in prop::collection::vec((0..10u8, 1..=4usize), 1..90),
+        ) {
+            let mut editor = Editor::default();
+            editor.connect();
+            for (step, (action, key)) in steps.into_iter().enumerate() {
+                let id = DraftId::from_u128(key as u128);
+                match action {
+                    0 | 1 => editor.visit(id),
+                    2 | 3 => editor.edit(step),
+                    4 => if let Some(ticket) = editor.timers.get(&id).copied() {
+                        let busy = editor.writes.contains_key(&id);
+                        editor.send(DraftMsg::Due(id, ticket));
+                        let write = &editor.writes[&id];
+                        if !busy {
+                            assert_eq!(write.draft.as_ref().expect("edit").prompt.text, editor.latest[&id]);
+                        }
+                    },
+                    5 => editor.settle(id, Ok(DraftWritten::Saved { revision: step as u64 + 2 })),
+                    6 => editor.settle(id, Err(crate::Error::Closed("failed".into()))),
+                    7 if !editor.reads.is_empty() => {
+                        let reply = editor.reads.swap_remove(key % editor.reads.len());
+                        editor.send(reply);
+                    }
+                    8 => editor.connect(),
+                    _ if key < 4 => editor.remove(ThreadId::from_uuid(id.as_uuid())),
+                    _ => editor.visit(id),
+                }
+            }
+            editor.send(DraftMsg::Quit);
+            // Each draft has at most one outstanding write and its successor.
+            for revision in 100..108 {
+                let Some(id) = editor.writes.keys().next().copied() else { break };
+                editor.settle(id, Ok(DraftWritten::Saved { revision }));
+            }
+            assert_eq!(editor.exits, 1);
+        }
+    }
+
+    /// A stop can append a prompt while a user's edit is in flight.
     #[test]
     fn a_stale_write_keeps_what_the_server_appended() {
-        let thread = ThreadId::from_u128(1);
-        let id = DraftId::for_thread(thread);
-        let mut directory = WorkspaceReplica::default();
-        listed(&mut directory, id, 1);
-        let mut sync = DraftSync::default();
-        let target = DraftTarget::Thread { thread };
-        let empty = Prompt::default();
-        assert_eq!(
-            sync.open(id, &directory, &empty),
-            Some(DraftAction::Read(id))
-        );
-        assert_eq!(
-            sync.loaded(id, Some(body(1, "draft")), &empty),
-            Some(DraftAction::Show(Prompt::new("draft")))
-        );
-
-        let typed = Prompt::new("draft, edited");
-        let Some(DraftAction::Write(write)) = sync.save(&typed, target, 0) else {
-            panic!("the edit is sent");
-        };
-        assert_eq!(write.expected, Some(1));
-        let conflict = DraftReply {
-            written: DraftWritten::Conflict { revision: Some(2) },
-            staged: Vec::new(),
-        };
-        assert_eq!(
-            sync.saved(id, write.ticket, conflict, &typed),
-            Some(DraftAction::Read(id))
-        );
-        let mut stopped = Prompt::new("draft");
+        let mut editor = Editor::default();
+        let id = DraftId::from_u128(1);
+        editor.connect();
+        editor.visit(id);
+        let reply = editor.reads.pop().expect("read");
+        editor.send(reply);
+        editor.edit(1);
+        editor.send(DraftMsg::Due(id, editor.timers[&id]));
+        editor.settle(id, Ok(DraftWritten::Conflict { revision: Some(2) }));
+        let mut stopped = Prompt::new(format!("{id} saved"));
         stopped.append(&Prompt::new("stopped prompt"));
-        let server = DraftBody {
-            revision: 2,
-            prompt: stopped,
-        };
-        let Some(DraftAction::Merge { show, write }) = sync.loaded(id, Some(server), &typed) else {
-            panic!("the editor's text and the stopped prompt merge");
-        };
-        let mut merged = typed;
-        merged.append(&Prompt::new("stopped prompt"));
-        assert_eq!(show, merged);
+        let mut expected = Prompt::new(&editor.latest[&id]);
+        expected.append(&Prompt::new("stopped prompt"));
+        editor.latest.insert(id, expected.text.clone());
+        let mut reply = editor.reads.pop().expect("conflict read");
+        if let DraftMsg::Loaded { result, .. } = &mut reply {
+            *result = Ok(Some(DraftBody {
+                revision: 2,
+                prompt: stopped,
+            }));
+        }
+        editor.send(reply);
+        let write = &editor.writes[&id];
         assert_eq!(write.expected, Some(2));
-        assert_eq!(write.draft.map(|draft| draft.prompt), Some(merged));
+        assert_eq!(
+            write.draft.as_ref().map(|draft| &draft.prompt),
+            Some(&expected)
+        );
+        assert_eq!(editor.shown.expect("merged").text, expected.text);
     }
 }

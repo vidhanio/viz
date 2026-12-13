@@ -40,7 +40,7 @@ pub(super) fn run(app: &mut App, command: CommandId, args: &str) {
         CommandId::Archive => archive(app),
         CommandId::Delete => super::options::confirm_delete(app),
         CommandId::Hotkeys => hotkeys(app),
-        CommandId::Quit => app.quit = super::Quit::Quit,
+        CommandId::Quit => app.quit = super::Quit::Requested,
         CommandId::NewScratch
         | CommandId::Read
         | CommandId::AddProject
@@ -99,7 +99,7 @@ pub(super) fn start_new(app: &mut App, label: &str) {
     app.navigate(Msg::Home);
     app.settings.title = None;
     app.say(Line::styled(label.to_owned(), theme::dim()));
-    super::draft::load_launch_draft(app);
+    app.resume_draft();
 }
 
 pub(super) fn triage(app: &mut App, action: TriageAction) {

@@ -6,6 +6,7 @@ use std::mem;
 use rune::Tx;
 use viz_client::{
     core::Msg,
+    draft::DraftMsg,
     protocol::{Draft, DraftId, DraftTarget, Patch, ThreadId, UpdateThread, WorktreeTarget},
     time::now_ms,
 };
@@ -13,9 +14,7 @@ use viz_client::{
 use super::Desktop;
 use crate::{
     state::{
-        DraftData, NewThread, PaneSwitch, Picker, draft_branch_options,
-        drafts::wire_prompt,
-        home_project_options,
+        DraftData, NewThread, PaneSwitch, Picker, draft_branch_options, home_project_options,
         shell::ActiveTarget,
         step_index,
         submission::{PendingSubmission, SubmissionTarget},
@@ -109,18 +108,8 @@ impl Desktop {
             self.model.palette.message_jump = None;
         }
         self.model.selection.target = ActiveTarget::Thread(thread);
-        let mut restored = self
-            .model
-            .cache
-            .local
-            .drafts
-            .remove(&DraftId::for_thread(thread))
-            .unwrap_or_default();
-        let text = mem::take(&mut restored.text);
-        let pills = mem::take(&mut restored.pills);
-        self.model.composer.draft = restored;
-        self.replace_draft_with_pills(&text, &pills);
-        self.entered_draft();
+        self.replace_draft_with_pills("", &[]);
+        self.draft_msg(DraftMsg::Present);
         reset_active_view(&mut self.model);
         if self.model.cache.open_thread(thread).is_none() {
             self.model.cache.open_thread_mut(thread).loading = true;
@@ -137,8 +126,9 @@ impl Desktop {
     }
 
     pub(crate) fn present_launch(&mut self, draft: NewThread) {
-        self.update_core(Msg::Launch(draft.id), None);
+        let id = draft.id;
         self.model.selection.target = ActiveTarget::Draft(Box::new(draft));
+        self.update_core(Msg::Launch(id), None);
     }
 
     pub(crate) fn clear_selection(&mut self) {
@@ -183,19 +173,7 @@ impl Desktop {
         self.model.selection.switch = PaneSwitch::Fade;
         self.clear_pane();
         self.load_harnesses();
-        let mut draft = self
-            .model
-            .cache
-            .local
-            .drafts
-            .remove(&id)
-            .unwrap_or_default();
-        let text = mem::take(&mut draft.text);
-        let pills = mem::take(&mut draft.pills);
-        self.replace_draft_with_pills(&text, &pills);
         self.present_launch(waiting.thread);
-        self.model.composer.draft = draft;
-        self.entered_draft();
         tx.focus("draft", false);
         self.finish_mutation(Some(tx), false);
     }
@@ -211,37 +189,51 @@ impl Desktop {
             self.model.selection.target = ActiveTarget::Home;
             self.clear_selection();
         }
-        self.model.cache.local.drafts.remove(&id);
-        self.write_draft(id, None);
+
+        self.draft_msg(DraftMsg::Discard(id));
         self.finish_mutation(Some(tx), false);
     }
 
-    /// Puts the open draft away: saves it, and parks what cannot be saved
-    /// (local attachments, a submission to retry) until it opens again.
     pub(crate) fn leave_draft(&mut self) {
         if self.model.launch_sending()
             && !self.draft_is_empty()
-            && let Some(draft) = self.model.selection.new_thread_mut()
+            && let Some(thread) = self.model.selection.new_thread()
         {
-            draft.id = DraftId::new();
+            let target = DraftTarget::Launch(Box::new(thread.launch.draft()));
+            let id = DraftId::new();
+            let data = self.take_open_draft();
+            self.save_draft_prompt(id, target, data.wire_prompt());
+            *self
+                .model
+                .core
+                .parked_draft(self.model.active_env_key().to_owned(), id) = data;
         }
-        self.flush_open_draft();
-        let draft = self.take_open_draft();
-        if let Some((id, _)) = self.model.open_draft_target() {
-            let parked = &mut self.model.cache.local.drafts;
-            if draft.attachments.is_empty() && draft.retry_submission.is_none() {
-                parked.remove(&id);
-            } else {
-                parked.insert(id, draft);
-            }
-        }
+        self.model.composer.draft = DraftData::default();
         self.model.selection.target = ActiveTarget::default();
-        self.model.cache.local.sync.close();
     }
 
-    /// Starts syncing the draft just shown in the composer.
-    pub(crate) fn entered_draft(&mut self) {
-        self.open_selected_draft();
+    pub(crate) fn sync_open_draft(&mut self) {
+        if self.model.launch_sending() {
+            return;
+        }
+        let mut data = self.model.composer.draft.clone();
+        data.text.clone_from(&self.widgets.draft.text);
+        data.pills.clone_from(&self.widgets.draft_outline.pills);
+        let launch = self
+            .model
+            .selection
+            .new_thread()
+            .map(|thread| Box::new(thread.launch.draft()));
+        self.draft_msg(DraftMsg::Edit(viz_client::draft::Edit {
+            data,
+            launch,
+            now: now_ms(),
+            surface: viz_client::commands::Surface::DesktopSlash,
+        }));
+    }
+
+    pub(crate) fn draft_msg(&mut self, msg: DraftMsg) {
+        self.update_core(Msg::Draft(Box::new(msg)), None);
     }
 
     pub(crate) fn save_draft_prompt(
@@ -253,15 +245,12 @@ impl Desktop {
         if prompt.is_blank() {
             return;
         }
-        self.write_draft(
+        self.draft_msg(DraftMsg::Recover(Box::new(Draft {
             id,
-            Some(Draft {
-                id,
-                target,
-                prompt,
-                updated_at: now_ms(),
-            }),
-        );
+            target,
+            prompt,
+            updated_at: now_ms(),
+        })));
     }
 
     pub(crate) fn recover_submissions_direct(&mut self) {
@@ -289,13 +278,10 @@ impl Desktop {
                 } else {
                     if active {
                         let target = DraftTarget::Launch(Box::new(thread.launch.draft()));
-                        let prompt = wire_prompt(&pending.draft);
+                        let prompt = pending.draft.wire_prompt();
                         self.save_draft_prompt(thread.id, target, prompt);
                     }
-                    self.model
-                        .environment_view_mut(environment)
-                        .drafts
-                        .insert(thread.id, pending.draft);
+                    *self.model.core.parked_draft(environment, thread.id) = pending.draft;
                 }
             }
             SubmissionTarget::Thread(thread)
@@ -306,13 +292,11 @@ impl Desktop {
             SubmissionTarget::Thread(thread) => {
                 let saved = self
                     .model
-                    .environment_view_mut(environment)
-                    .drafts
-                    .entry(DraftId::for_thread(thread))
-                    .or_default();
+                    .core
+                    .parked_draft(environment, DraftId::for_thread(thread));
                 prepend_draft(saved, pending.draft);
                 if active {
-                    let prompt = wire_prompt(saved);
+                    let prompt = saved.wire_prompt();
                     self.save_draft_prompt(
                         DraftId::for_thread(thread),
                         DraftTarget::Thread { thread },
@@ -350,10 +334,12 @@ impl Desktop {
             return;
         }
         self.recover_submissions_direct();
+        self.update_core(Msg::Switch(environment, thread), tx);
+    }
+
+    pub(super) fn reset_environment_view(&mut self) {
         self.leave_draft();
-        self.abort_draft_writes();
         self.model.connection.reset_session();
-        self.update_core(Msg::Switch(environment, thread), None);
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
         self.model.selection.switch = PaneSwitch::Cut;
         self.widgets.file_preview = None;
@@ -364,7 +350,6 @@ impl Desktop {
         self.widgets.draft.clear();
         self.update_draft_outline();
         self.widgets.palette_query.clear();
-        self.finish_mutation(tx, false);
     }
 
     /// Retries connecting to the server immediately.

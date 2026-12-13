@@ -17,7 +17,7 @@ use viz_client::{
         Core, Effect, GitEffect, Msg,
         directory::{DirectoryEffect, Request as DirectoryRequest},
     },
-    draft::{DraftAttachment, DraftData, encode},
+    draft::{DraftAttachment, DraftData, DraftEffect, DraftMsg, DraftTasks, encode},
     fingerprint, placement,
     protocol::{
         EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileSearchMatch, FormValue,
@@ -34,7 +34,7 @@ use viz_transcript::present;
 
 pub mod agents;
 pub mod command;
-pub mod draft;
+
 pub mod options;
 pub mod requests;
 
@@ -42,7 +42,6 @@ use options::ResumeView;
 
 pub use self::{
     agents::{Agent, Standing},
-    draft::DraftOutcome,
     requests::request_choices,
 };
 use super::{
@@ -105,8 +104,6 @@ pub enum Update {
     WorktreeDirty {
         path: String,
     },
-    Draft(DraftOutcome),
-    Done,
     Failed {
         action: &'static str,
         error: String,
@@ -159,7 +156,20 @@ pub struct Answering {
     pub error: Option<String>,
 }
 
+/// Submission attempts parked per environment.
+#[derive(Debug, Default)]
+pub struct Submissions {
+    submissions: HashMap<IdempotencyKey, Submitted>,
+    retry: Option<(IdempotencyKey, [u8; 32])>,
+}
+
 pub struct App {
+    /// Runtime handles for debounce effects.
+    pub timers: DraftTasks,
+    /// Deliver draft completions independently of session updates.
+    pub draft_tx: mpsc::UnboundedSender<DraftMsg>,
+    /// Draft messages consumed by the terminal loop.
+    pub draft_rx: mpsc::UnboundedReceiver<DraftMsg>,
     pub cwd: PathBuf,
     pub core: Core,
     pub settings: Settings,
@@ -193,9 +203,9 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     pub title_shown: Option<String>,
     pub editor_width: u16,
-    pub draft: draft::DraftState,
+    pub draft: Submissions,
     pub handle: SessionHandle,
-    pub parked: HashMap<String, draft::DraftState>,
+    pub parked: HashMap<String, Submissions>,
     pub updates: mpsc::UnboundedSender<(viz_client::SessionId, Update)>,
     pub quit: Quit,
 }
@@ -211,7 +221,9 @@ pub enum Screen {
 pub enum Quit {
     #[default]
     Running,
-    Quit,
+    Requested,
+    Flushing,
+    Exit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -228,7 +240,10 @@ impl App {
         handle: SessionHandle,
         updates: mpsc::UnboundedSender<(viz_client::SessionId, Update)>,
     ) -> Self {
+        let (draft_tx, draft_rx) = mpsc::unbounded_channel();
         Self {
+            draft_tx,
+            draft_rx,
             cwd,
             core: Core::default(),
             overrides: placement::LaunchOverrides(settings.clone()),
@@ -264,7 +279,8 @@ impl App {
             notice: None,
             title_shown: None,
             editor_width: 80,
-            draft: draft::DraftState::default(),
+            draft: Submissions::default(),
+            timers: DraftTasks::default(),
             handle,
             parked: HashMap::new(),
             updates,
@@ -343,12 +359,11 @@ impl App {
 
     fn on_change(&mut self, change: Change, ingested: Committed) {
         match change {
-            Change::ThreadSnapshot { thread, state, .. } => {
+            Change::ThreadSnapshot { state, .. } => {
                 self.previous = None;
                 let state = *state;
                 self.set_state(state.state);
                 self.apply_ingested(ingested);
-                draft::load_draft(self, thread);
             }
             Change::Thread { change, .. } if self.core.pending().is_some() => {
                 if let Some((state, _)) = &mut self.previous {
@@ -393,18 +408,13 @@ impl App {
     }
 
     pub fn navigate(&mut self, msg: Msg) {
-        draft::flush_draft(self);
         self.update_core(msg);
     }
 
     pub fn update_core(&mut self, msg: Msg) {
         let old = self.core.thread();
         let home = matches!(msg, Msg::Home);
-        let previous = self
-            .core
-            .environment()
-            .filter(|_| matches!(msg, Msg::Switch(..) | Msg::Parent))
-            .map(str::to_owned);
+        let previous = self.core.environment().map(str::to_owned);
         let effects = self.core.update(msg);
         if let Some(name) = previous
             && let Some(next) = self.core.environment()
@@ -417,6 +427,9 @@ impl App {
         } else if home || self.core.thread() != old {
             self.reset_view();
         }
+        if self.core.thread() != old && self.core.thread().is_some() {
+            self.draft_msg(DraftMsg::Present);
+        }
         for effect in effects {
             self.apply_effect(effect);
         }
@@ -426,8 +439,9 @@ impl App {
         match effect {
             Effect::Connected => self.connected(),
             Effect::Watched(change, committed) => self.on_change(change, committed),
-            Effect::Directory { .. } => draft::on_directory(self),
             Effect::Action(effect) => self.on_action(effect),
+            Effect::Directory { .. } => self.resume_draft(),
+            Effect::Draft(effect) => self.on_draft(effect),
             Effect::Catalog(effect) => self.on_catalog(effect),
             Effect::Watch(thread) => {
                 let id = self.handle.watch_thread(thread);
@@ -455,13 +469,12 @@ impl App {
             Effect::Unwatch => self.handle.unwatch_thread(),
             Effect::DirectoryJob(effect) => self.on_directory_job(effect),
             Effect::WatchThreadFailed(error) => {
-                if let Some(live) = self.core.live()
+                if self.core.live().is_some()
                     && let Some((state, transcript)) = self.previous.take()
                 {
                     self.transcript = transcript;
                     self.set_state(state);
                     self.load_rows();
-                    draft::load_draft(self, live.thread);
                 }
                 self.on_failed("open the thread", &viz_client::report(&error));
             }
@@ -529,8 +542,8 @@ impl App {
         if self.core.thread().is_none() && self.settings.project.is_none() {
             self.resolve_project();
         }
-        draft::retry_draft_writes(self);
-        draft::on_directory(self);
+        self.resume_draft();
+        self.draft_msg(DraftMsg::Present);
         if self
             .pick
             .as_ref()
@@ -581,7 +594,6 @@ impl App {
                     self.last_answer = Some(answer);
                 }
             }
-            Update::Done => {}
             Update::WorktreeDirty { path } => options::confirm_force_remove_worktree(self, path),
 
             Update::WorktreeRemoved { path } => {
@@ -590,7 +602,7 @@ impl App {
                     theme::dim(),
                 ));
             }
-            Update::Draft(outcome) => draft::on_draft(self, outcome),
+
             Update::Failed { action, error } => self.on_failed(action, &error),
         }
     }
@@ -865,23 +877,73 @@ impl App {
         });
     }
 
-    pub fn fetch_quiet<F>(&self, start: impl FnOnce(Client) -> F)
-    where
-        F: Future<Output = Result<Update, Error>> + Send + 'static,
-    {
-        let Some(live) = self.live() else {
+    /// Feed an editor or timer event to Core.
+    pub fn draft_msg(&mut self, msg: DraftMsg) {
+        self.update_core(Msg::Draft(Box::new(msg)));
+    }
+
+    fn resume_draft(&mut self) {
+        if self.core.target() == viz_client::core::Target::Home {
+            self.draft_msg(DraftMsg::Resume {
+                project: self.settings.project.clone(),
+                fresh: viz_client::protocol::DraftId::new(),
+                overrides: Box::new(self.overrides.clone()),
+            });
+        }
+    }
+
+    /// Snapshot the editor after a local change.
+    pub fn track_draft(&mut self) {
+        if self.launching {
             return;
-        };
-        let future = start(live.client);
-        let updates = self.updates.clone();
-        tokio::spawn(async move {
-            let Ok(update) = future.await else {
-                return;
-            };
-            if updates.send((live.session, update)).is_err() {
-                tracing::debug!("the TUI event loop has ended");
+        }
+        self.resume_draft();
+        let mut data = self.editor.draft();
+        data.attachments.clone_from(&self.attachments);
+        self.draft_msg(DraftMsg::Edit(viz_client::draft::Edit {
+            data,
+            launch: self
+                .core
+                .thread()
+                .is_none()
+                .then(|| Box::new(self.settings.draft())),
+            now: viz_client::time::now_ms(),
+            surface: viz_client::commands::Surface::TuiSlash,
+        }));
+    }
+
+    fn on_draft(&mut self, effect: DraftEffect) {
+        match effect {
+            DraftEffect::Show(mut data) => {
+                self.attachments = std::mem::take(&mut data.attachments);
+                self.editor.set_draft(data);
+                self.completion = None;
             }
-        });
+            DraftEffect::Launch(settings) => {
+                self.settings = Settings {
+                    title: self.settings.title.take(),
+                    register: self.settings.register,
+                    ..*settings
+                };
+                self.fetch_levels();
+            }
+            DraftEffect::Exit => self.quit = Quit::Exit,
+            DraftEffect::Failed(error) => {
+                self.quit = Quit::Running;
+                self.on_failed("sync draft", &error);
+            }
+            task @ (DraftEffect::Run(_)
+            | DraftEffect::Schedule { .. }
+            | DraftEffect::Cancel(..)) => {
+                let updates = self.draft_tx.clone();
+                self.timers
+                    .perform(task, &self.handle, &self.core, move |msg| {
+                        if updates.send(msg).is_err() {
+                            tracing::debug!("the TUI event loop has ended");
+                        }
+                    });
+            }
+        }
     }
 
     fn load_history(&mut self, thread: ThreadId, before: EntryId) {
@@ -942,7 +1004,9 @@ impl App {
     }
 
     fn reset_view(&mut self) {
-        draft::close_draft(self);
+        self.editor.set_text("");
+        self.attachments.clear();
+        self.completion = None;
         self.answering = None;
 
         self.run_started = None;
@@ -1077,7 +1141,7 @@ impl App {
             return Action::None;
         }
         if self.quit_armed.is_some_and(|at| at.elapsed() < QUIT_WINDOW) {
-            self.quit = Quit::Quit;
+            self.quit = Quit::Requested;
             return Action::None;
         }
         self.quit_armed = Some(Instant::now());
@@ -1199,7 +1263,7 @@ impl App {
             'j' => self.editor_newline(),
             'd' => {
                 if self.editor.is_empty() {
-                    self.quit = Quit::Quit;
+                    self.quit = Quit::Requested;
                 } else {
                     self.editor.delete();
                 }
@@ -1469,7 +1533,7 @@ impl App {
     pub fn edited(&mut self, text: String) {
         self.editor.apply_external_edit(text);
         self.refresh_completion();
-        draft::track_draft(self);
+        self.track_draft();
     }
 
     pub fn submit_text(&mut self, text: &str) {
@@ -1521,7 +1585,7 @@ impl App {
             Ok(Update::Submitted { id, outcome })
         });
         if self.core.thread().is_some() {
-            draft::flush_draft(self);
+            self.track_draft();
         }
     }
 
@@ -1590,7 +1654,9 @@ impl App {
             SubmissionOutcome::Created(Launched { thread, .. }) => {
                 self.draft.retry = None;
                 self.settings.register = false;
-                draft::clear_launch_draft(self);
+                if let viz_client::core::Target::Launch(id) = self.core.target() {
+                    self.draft_msg(DraftMsg::Discard(id));
+                }
                 self.update_core(Msg::Open(thread));
             }
             SubmissionOutcome::Sent(_) => {
@@ -1633,6 +1699,7 @@ impl App {
         }
         self.editor.set_draft(submitted.draft);
         self.attachments = submitted.attachments;
+        self.track_draft();
         self.draft.retry = retry.map(|id| (id, submitted.fingerprint));
     }
 

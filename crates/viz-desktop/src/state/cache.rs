@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use viz_client::protocol::{EntryId, GitBranch, ThreadId, ThreadState, Worktree};
 
-use super::{AsyncSlot, composer_state::DraftData, transcript::Transcript};
+use super::{AsyncSlot, transcript::Transcript};
 
 /// A Git project's branches and worktrees loaded on demand for checkout menus.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,14 +64,9 @@ pub struct EnvState {
     pub local: EnvironmentView,
 }
 
-/// Desktop-local state, including unsaved editor data and outstanding writes.
+/// Desktop-local disclosure and recall history.
 #[derive(Debug, Clone, Default)]
 pub struct EnvironmentView {
-    /// Drafts with local attachments or a submission to retry, parked while
-    /// another draft is open.
-    pub drafts: BTreeMap<viz_client::protocol::DraftId, DraftData>,
-    /// The open draft's sync with the server, and unacknowledged writes.
-    pub sync: viz_client::draft::DraftSync,
     /// Per-thread disclosure overrides (`true` = open, `false` = closed).
     pub folds: BTreeMap<ThreadId, HashMap<String, bool>>,
     /// Sent prompt recall history keyed by thread id.
@@ -82,9 +77,6 @@ impl EnvState {
     pub fn forget_thread_view(&mut self, id: ThreadId) {
         self.local.folds.remove(&id);
         self.local.prompt_history.remove(&id);
-        self.local
-            .drafts
-            .remove(&viz_client::protocol::DraftId::for_thread(id));
         if self
             .open_thread
             .as_ref()

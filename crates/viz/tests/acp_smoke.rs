@@ -32,6 +32,8 @@ use tokio::{
 };
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
+    core::{Core, Effect, Msg},
+    draft::{DraftData, DraftEffect, DraftMsg, Edit},
     protocol::{
         AnswerRequest, Body, Caller, ConfigOption, ConfigureThread, CreateProject, DeleteThread,
         Entry, EntryAnchor, EntryData, EntryId, EnvironmentList, FormValue, HELLO, Harness,
@@ -5941,85 +5943,87 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
     stop(&mut server).await
 }
 
-/// One editor of a draft, as a client drives [`DraftSync`].
+/// A real editor that advances debounce timers explicitly.
 struct Editor {
-    driver: TestClient,
-    directory: viz_client::workspace::WorkspaceReplica,
-    sync: viz_client::draft::DraftSync,
-    prompt: Prompt,
+    core: Core,
+    handle: SessionHandle,
+    events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+    text: String,
+    due: Option<DraftMsg>,
 }
 
 impl Editor {
-    async fn open(mut driver: TestClient, id: viz_client::protocol::DraftId) -> Result<Self> {
-        let snapshot = driver.watch_workspace().await?;
+    async fn open(endpoint: &Endpoint, id: viz_client::protocol::DraftId) -> Result<Self> {
+        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let handle = SessionHandle::start(Ok(endpoint.clone()), None, move |event| {
+            if send.send(event).is_err() {
+                eprintln!("draft editor closed");
+            }
+        });
         let mut editor = Self {
-            driver,
-            directory: viz_client::workspace::WorkspaceReplica::from_snapshot(
-                snapshot.seq,
-                snapshot.state,
-            ),
-            sync: viz_client::draft::DraftSync::default(),
-            prompt: Prompt::default(),
+            core: Core::default(),
+            handle,
+            events,
+            text: String::new(),
+            due: None,
         };
-        let action = editor.sync.open(id, &editor.directory, &editor.prompt);
-        editor.act(action).await?;
+        while editor.core.online().is_none() {
+            editor.follow().await?;
+        }
+        editor.act(Msg::Launch(id)).await?;
         Ok(editor)
     }
 
-    async fn act(&mut self, mut action: Option<viz_client::draft::DraftAction>) -> Result<()> {
-        use viz_client::{draft::DraftAction, protocol::ReadDraft};
-        while let Some(next) = action.take() {
-            action = match next {
-                DraftAction::Show(prompt) => {
-                    self.prompt = prompt;
-                    None
-                }
-                DraftAction::Read(draft) => {
-                    let body = self.driver.request(&ReadDraft { draft }).await?;
-                    self.sync.loaded(draft, body, &self.prompt)
-                }
-                DraftAction::Merge { show, write } => {
-                    self.prompt = show;
-                    self.write(write).await?
-                }
-                DraftAction::Write(write) => self.write(write).await?,
+    async fn act(&mut self, msg: Msg) -> Result<()> {
+        let mut work = std::collections::VecDeque::from(self.core.update(msg));
+        while let Some(effect) = work.pop_front() {
+            let Effect::Draft(effect) = effect else {
+                continue;
             };
+            match effect {
+                DraftEffect::Show(data) => self.text = data.text,
+                DraftEffect::Run(job) => {
+                    let reply = job.run(self.handle.live().context("editor offline")?).await;
+                    work.extend(self.core.update(Msg::Draft(Box::new(reply))));
+                }
+                DraftEffect::Schedule { draft, ticket, .. } => {
+                    self.due = Some(DraftMsg::Due(draft, ticket));
+                }
+                DraftEffect::Cancel(..) => self.due = None,
+                DraftEffect::Failed(error) => bail!(error),
+                DraftEffect::Launch(_) | DraftEffect::Exit => {}
+            }
         }
         Ok(())
     }
 
-    async fn write(
-        &mut self,
-        write: viz_client::draft::DraftWrite,
-    ) -> Result<Option<viz_client::draft::DraftAction>> {
-        let (id, ticket) = (write.id, write.ticket);
-        let reply = viz_client::draft::write_draft(&self.driver.requests(), write, &[]).await?;
-        Ok(self.sync.saved(id, ticket, reply, &self.prompt))
+    async fn type_text(&mut self, text: &str) -> Result<()> {
+        self.text = text.to_owned();
+        self.act(Msg::Draft(Box::new(DraftMsg::Edit(Edit {
+            data: DraftData {
+                text: self.text.clone(),
+                ..DraftData::default()
+            },
+            launch: Some(Box::default()),
+            now: unix_ms(),
+            surface: viz_client::commands::Surface::DesktopSlash,
+        }))))
+        .await
     }
 
     async fn type_and_save(&mut self, text: &str) -> Result<()> {
-        self.prompt = Prompt::new(text);
-        let target = viz_client::protocol::DraftTarget::Launch(Box::default());
-        let action = self.sync.save(&self.prompt, target, unix_ms());
-        self.act(action).await
+        self.type_text(text).await?;
+        let due = self.due.take().context("missing debounce")?;
+        self.act(Msg::Draft(Box::new(due))).await
     }
 
-    /// Applies the next workspace change, and does what it asks of the
-    /// editor.
     async fn follow(&mut self) -> Result<()> {
-        loop {
-            let change = self.driver.recv().await.context("socket closed")?;
-            if let Change::Workspace { seq, changes } = change {
-                self.directory.apply_batch(seq, changes);
-                let action = self.sync.directory(&self.directory, &self.prompt);
-                return self.act(action).await;
-            }
-        }
+        let event = self.events.recv().await.context("editor disconnected")?;
+        self.act(Msg::Session(Box::new(event))).await
     }
 
-    /// Follows the directory until the editor shows `text`.
     async fn shows(&mut self, text: &str) -> Result<()> {
-        while self.prompt.text != text {
+        while self.text != text {
             self.follow().await?;
         }
         Ok(())
@@ -6098,8 +6102,8 @@ async fn two_editors_follow_one_draft() -> Result<()> {
     time::timeout(Duration::from_secs(30), async {
         let endpoint = daemon.endpoint();
         let id = viz_client::protocol::DraftId::new();
-        let mut tui = Editor::open(connect(&mut server, &endpoint).await?, id).await?;
-        let mut desktop = Editor::open(connect(&mut server, &endpoint).await?, id).await?;
+        let mut tui = Editor::open(&endpoint, id).await?;
+        let mut desktop = Editor::open(&endpoint, id).await?;
 
         tui.type_and_save("plan the release").await?;
         desktop.shows("plan the release").await?;
@@ -6110,20 +6114,20 @@ async fn two_editors_follow_one_draft() -> Result<()> {
         tui.shows("plan the release, then tag it").await?;
 
         // Unsaved text outlives a newer save from elsewhere, then wins.
-        tui.prompt = Prompt::new("typed, not yet saved");
+        tui.type_text("typed, not yet saved").await?;
         desktop.type_and_save("saved elsewhere meanwhile").await?;
         let revision = loop {
             tui.follow().await?;
-            if let Some(summary) = tui.directory.draft_summary(id) {
+            if let Some(summary) = tui.core.workspace().draft_summary(id) {
                 break summary.revision;
             }
         };
-        ensure!(revision == 3 && tui.prompt.text == "typed, not yet saved");
+        ensure!(revision == 3 && tui.text == "typed, not yet saved");
         tui.type_and_save("typed, now saved").await?;
         desktop.shows("typed, now saved").await?;
 
-        let reopened = Editor::open(connect(&mut server, &endpoint).await?, id).await?;
-        ensure!(reopened.prompt.text == "typed, now saved");
+        let reopened = Editor::open(&endpoint, id).await?;
+        ensure!(reopened.text == "typed, now saved");
         Ok::<_, anyhow::Error>(())
     })
     .await

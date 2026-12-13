@@ -14,6 +14,7 @@ use viz_protocol::{
 use crate::{
     Error, SessionId,
     catalog::{Catalog, CatalogEffect, Reply, Request},
+    draft::{DraftEffect, DraftMsg, DraftSync},
     session::{Change, SessionEvent, WatchId, WatchRequest},
     workspace::WorkspaceReplica,
 };
@@ -30,6 +31,9 @@ pub struct Core {
     environments: Vec<Environment>,
     workspace: WorkspaceReplica,
     target: Target,
+    drafts: DraftSync,
+    after_flush: Option<AfterFlush>,
+    parked: std::collections::HashMap<String, DraftSync>,
     watch: Watch,
     /// Committed history of the installed thread watch.
     ingestion: crate::thread::Ingestion,
@@ -43,6 +47,12 @@ pub struct Core {
     searches: directory::Searches,
     back: Vec<ThreadId>,
     forward: Vec<ThreadId>,
+}
+
+#[derive(Debug)]
+enum AfterFlush {
+    Quit,
+    Switch(String, Option<ThreadId>),
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +164,8 @@ pub struct Online {
 /// An input to [`Core::update`].
 #[derive(Debug)]
 pub enum Msg {
+    /// Editor changes, timers and draft RPC replies.
+    Draft(Box<DraftMsg>),
     Retry,
     /// An event from the session task.
     Session(Box<SessionEvent>),
@@ -187,6 +199,8 @@ pub enum Msg {
 /// What a frontend does after a [`Core::update`].
 #[derive(Debug)]
 pub enum Effect {
+    /// Draft work or admitted editor content.
+    Draft(DraftEffect),
     Endpoint,
     Finished(Box<ThreadSummary>),
     /// A restored watch follows as a normal snapshot.
@@ -262,6 +276,7 @@ impl Core {
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         let target = self.target;
         let mut effects = self.fold(msg);
+        self.finish_flush(&mut effects);
         if self.target != target {
             self.searches = directory::Searches::default();
             self.catalog.reset_selection();
@@ -288,7 +303,120 @@ impl Core {
             let (questions, mut reads) = self.question_reads();
             questions.load_question(&mut reads, &mut effects);
         }
+        if self.target == Target::Home {
+            self.drafts.close();
+        }
         self.follow_checkout(&mut effects);
+        effects
+    }
+
+    /// Local draft state for the active environment.
+    #[must_use]
+    pub const fn drafts(&self) -> &DraftSync {
+        &self.drafts
+    }
+
+    /// Park a late file or recovered submission in its original environment.
+    pub fn parked_draft(
+        &mut self,
+        environment: String,
+        id: DraftId,
+    ) -> &mut crate::draft::DraftData {
+        if self.environment() == Some(&environment) {
+            self.drafts.parked_mut(id)
+        } else {
+            self.parked.entry(environment).or_default().parked_mut(id)
+        }
+    }
+
+    fn flush(&mut self, then: AfterFlush) -> Vec<Effect> {
+        self.after_flush = Some(then);
+        self.drafts.flush()
+    }
+
+    fn finish_flush(&mut self, effects: &mut Vec<Effect>) {
+        let Some(then) = self.after_flush.take() else {
+            return;
+        };
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Draft(DraftEffect::Failed(_))))
+        {
+            return;
+        }
+        if self.drafts.dirty() {
+            if self.online().is_none() {
+                effects.push(Effect::Draft(DraftEffect::Failed(
+                    "Offline. Reconnect to save your drafts.".into(),
+                )));
+            } else {
+                self.after_flush = Some(then);
+            }
+            return;
+        }
+        match then {
+            AfterFlush::Quit => effects.push(Effect::Draft(DraftEffect::Exit)),
+            AfterFlush::Switch(environment, thread) => {
+                effects.push(self.switch(environment, thread));
+            }
+        }
+    }
+
+    fn switch(&mut self, environment: String, thread: Option<ThreadId>) -> Effect {
+        if let Some(previous) = self.wanted.take() {
+            self.drafts.close();
+            self.parked
+                .insert(previous, std::mem::take(&mut self.drafts));
+        }
+        *self = Self {
+            drafts: self.parked.remove(&environment).unwrap_or_default(),
+            parked: std::mem::take(&mut self.parked),
+            wanted: Some(environment.clone()),
+            latest: self.latest,
+            endpoint: self.endpoint.take(),
+            target: thread.map_or(Target::Home, Target::Thread),
+            ..Self::default()
+        };
+        Effect::Switch(environment, thread)
+    }
+
+    fn draft(&mut self, msg: DraftMsg) -> Vec<Effect> {
+        if matches!(msg, DraftMsg::Quit) {
+            return self.flush(AfterFlush::Quit);
+        }
+        if let DraftMsg::Resume {
+            project,
+            fresh,
+            overrides,
+        } = msg
+        {
+            if self.target != Target::Home {
+                return Vec::new();
+            }
+            let id = self
+                .drafts
+                .launches(&self.workspace)
+                .filter(|draft| draft.settings.placement.project == project)
+                .max_by_key(|draft| draft.updated_at)
+                .map_or(fresh, |draft| draft.id);
+            return self.launch(id, &overrides);
+        }
+        self.drafts.update(
+            msg,
+            self.target,
+            &self.workspace,
+            self.online().map(|online| online.session),
+        )
+    }
+
+    fn launch(
+        &mut self,
+        id: DraftId,
+        overrides: &crate::placement::LaunchOverrides,
+    ) -> Vec<Effect> {
+        let mut effects = self.leave(Target::Launch(id));
+        self.drafts
+            .present(self.target, &self.workspace, overrides, &mut effects);
         effects
     }
 
@@ -306,6 +434,7 @@ impl Core {
             }
             Msg::Directory(request) => directory::Job::issue(self, request),
             Msg::DirectoryReply(reply, project) => reply.apply(self, project),
+            Msg::Draft(msg) => self.draft(*msg),
             Msg::Catalog(request) => self.request_catalog(request),
             Msg::CatalogReply(reply, project) => self.catalog_reply(*reply, project.as_deref()),
             Msg::Retry => {
@@ -313,14 +442,7 @@ impl Core {
                 Vec::new()
             }
             Msg::Switch(environment, thread) if self.environment() != Some(&environment) => {
-                *self = Self {
-                    wanted: Some(environment.clone()),
-                    latest: self.latest,
-                    endpoint: self.endpoint.take(),
-                    target: thread.map_or(Target::Home, Target::Thread),
-                    ..Self::default()
-                };
-                vec![Effect::Switch(environment, thread)]
+                self.flush(AfterFlush::Switch(environment, thread))
             }
             Msg::Switch(_, None) => Vec::new(),
             Msg::Parent => self.parent(),
@@ -350,7 +472,7 @@ impl Core {
                 Vec::new()
             }
             Msg::Home => self.leave(Target::Home),
-            Msg::Launch(id) => self.leave(Target::Launch(id)),
+            Msg::Launch(id) => self.launch(id, &crate::placement::LaunchOverrides::default()),
             Msg::Session(event) => self.session(*event),
         }
     }
@@ -670,7 +792,10 @@ impl Core {
                 workspace.state.projects.sort_unstable_by(|left, right| {
                     left.name.cmp(&right.name).then(left.path.cmp(&right.path))
                 });
-                self.workspace = WorkspaceReplica::from_snapshot(workspace.seq, workspace.state);
+                let previous = std::mem::replace(
+                    &mut self.workspace,
+                    WorkspaceReplica::from_snapshot(workspace.seq, workspace.state),
+                );
                 let received_baseline = thread.is_some();
                 let thread = thread.filter(|baseline| {
                     let request = WatchRequest::new(baseline.request, baseline.thread);
@@ -700,6 +825,8 @@ impl Core {
                 }
                 self.replace_catalog(harnesses);
                 effects.push(Effect::Connected);
+                self.drafts
+                    .connected(&self.workspace, &previous, &mut effects);
                 if let Some(baseline) = thread {
                     effects.push(self.watched(Change::ThreadSnapshot {
                         request: baseline.request,
@@ -902,6 +1029,7 @@ impl Core {
         if self.thread().is_some_and(|id| removed.contains(&id)) {
             effects.extend(self.follow_parent(fallback));
         }
+        self.drafts.follow(&self.workspace, &removed, &mut effects);
         effects.push(Effect::Directory { removed });
         effects
     }

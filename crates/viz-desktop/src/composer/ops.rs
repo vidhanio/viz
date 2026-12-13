@@ -7,6 +7,7 @@ use rune::{TextEdit, Tx};
 use viz_client::{
     action::Action,
     commands::Surface,
+    draft::DraftMsg,
     protocol::{Launched, Prompt, PromptRef, SearchFiles, SendInput, StopScope, ThreadId},
 };
 
@@ -467,7 +468,7 @@ impl Desktop {
         self.model.composer.history_stash = None;
         self.widgets.draft.clear();
         self.update_draft_outline();
-        self.flush_open_draft();
+        self.sync_open_draft();
         tx.scroll_to_bottom(self.model.timeline_page_key());
         self.spawn_submission(key, request, attachments, tx);
         self.finish_mutation(Some(tx), false);
@@ -503,7 +504,7 @@ impl Desktop {
         match outcome {
             SubmissionOutcome::Created(Launched { thread, .. }) => {
                 if let SubmissionTarget::Launch(draft) = pending.target {
-                    self.write_draft(draft.id, None);
+                    self.draft_msg(DraftMsg::Discard(draft.id));
                     if self
                         .model
                         .selection
@@ -511,7 +512,6 @@ impl Desktop {
                         .is_some_and(|open| open.id == draft.id)
                     {
                         self.model.selection.target = ActiveTarget::Thread(thread);
-                        self.sync_open_draft();
                         self.model.selection.switch = PaneSwitch::Cut;
                         tx.animated();
                         let open = self.model.cache.open_thread_mut(thread);
@@ -522,6 +522,8 @@ impl Desktop {
 
                         tx.focus("draft", false);
                         self.update_core(viz_client::core::Msg::Open(thread), Some(tx));
+                        self.draft_msg(DraftMsg::Present);
+                        self.sync_open_draft();
                     }
                 }
             }
@@ -610,7 +612,12 @@ impl Desktop {
                 {
                     (true, &mut self.model.composer.draft)
                 } else {
-                    (false, self.model.cache.local.drafts.entry(id).or_default())
+                    (
+                        false,
+                        self.model
+                            .core
+                            .parked_draft(self.model.active_env_key().to_owned(), id),
+                    )
                 }
             }
             AttachmentTarget::Thread(id) if self.model.selection.selected() == Some(id) => {
@@ -618,12 +625,10 @@ impl Desktop {
             }
             AttachmentTarget::Thread(id) => (
                 false,
-                self.model
-                    .cache
-                    .local
-                    .drafts
-                    .entry(viz_client::protocol::DraftId::for_thread(id))
-                    .or_default(),
+                self.model.core.parked_draft(
+                    self.model.active_env_key().to_owned(),
+                    viz_client::protocol::DraftId::for_thread(id),
+                ),
             ),
         }
     }

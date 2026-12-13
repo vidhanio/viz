@@ -9,6 +9,7 @@ use viz_client::{
         Effect, GitEffect, Msg, Target,
         directory::{DirectoryEffect, Job, Request as DirectoryRequest},
     },
+    draft::{DraftEffect, DraftMsg},
     protocol::{LiveDelta, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary},
     session::WatchRequest,
 };
@@ -27,10 +28,9 @@ impl Desktop {
     }
 
     pub(crate) fn update_core(&mut self, msg: Msg, mut tx: Option<&mut Tx>) {
-        let previous = (self.model.core.environment().is_none() || matches!(msg, Msg::Switch(..)))
-            .then(|| self.model.active_env_key().to_owned());
+        let previous = self.model.active_env_key().to_owned();
         let effects = self.model.core.update(msg);
-        if let Some(previous) = previous {
+        if self.model.active_env_key() != previous {
             self.model.swap_environment_view(&previous);
         }
         for effect in effects {
@@ -52,18 +52,21 @@ impl Desktop {
                 for thread in removed {
                     self.model.cache.forget_thread_view(thread);
                 }
-                self.follow_draft_directory();
+
                 self.finish_mutation(tx, false);
             }
             Effect::Action(effect) => self.on_action(effect, tx),
+            Effect::Draft(effect) => self.on_draft(effect, tx),
             Effect::Catalog(effect) => self.on_catalog(effect, tx),
             Effect::Watched(change, _) => self.on_session_change(change, tx),
             Effect::Watch(thread) => self.watch_pane(thread, tx),
             Effect::Switch(environment, thread) => {
+                self.reset_environment_view();
                 self.reset_git();
                 if let Some(request) = self.session().switch_environment(environment, thread) {
                     self.update_core(Msg::Issued(request), None);
                 }
+                self.finish_mutation(tx, false);
             }
             Effect::Unwatch => self.unwatch_pane(tx),
             Effect::DirectoryJob(effect) => self.on_directory_job(effect, tx),
@@ -321,8 +324,7 @@ impl Desktop {
                 tx.focus("draft", false);
             }
         }
-        self.follow_draft_directory();
-        self.resend_pending_drafts();
+
         self.finish_mutation(tx, false);
     }
 
@@ -416,7 +418,6 @@ impl Desktop {
                 crate::timeline::file_preview::FilePreviewBody::Error("Server disconnected".into());
         }
 
-        self.abort_draft_writes();
         self.model.connection.reset_session();
     }
 
@@ -492,11 +493,55 @@ impl Desktop {
         }
     }
 
-    fn resend_pending_drafts(&mut self) {
-        self.abort_draft_writes();
-        let pending: Vec<_> = self.model.cache.local.sync.reconnect().collect();
-        for action in pending {
-            self.draft_action(Some(action));
+    pub(crate) fn request_quit(&mut self, tx: &mut Tx) {
+        self.update_core(Msg::Draft(Box::new(DraftMsg::Quit)), Some(tx));
+    }
+
+    fn on_draft(&mut self, effect: DraftEffect, tx: Option<&mut Tx>) {
+        match effect {
+            DraftEffect::Exit => {
+                if let Some(tx) = tx {
+                    tx.quit();
+                }
+            }
+            DraftEffect::Failed(error) => {
+                if let Some(tx) = tx {
+                    self.show_toast(
+                        tx,
+                        "Couldn’t sync draft",
+                        Some(error),
+                        crate::ui::Tone::Danger,
+                    );
+                }
+            }
+            DraftEffect::Launch(settings) => {
+                if let Some(thread) = self.model.selection.new_thread_mut() {
+                    thread.launch = *settings;
+                }
+            }
+            DraftEffect::Show(mut data) => {
+                let focused = self.widgets.draft.focused;
+                self.replace_draft_with_pills(
+                    &std::mem::take(&mut data.text),
+                    &std::mem::take(&mut data.pills),
+                );
+                self.model.composer.draft = data;
+                self.widgets.draft.focused = focused;
+            }
+            task @ (DraftEffect::Run(_)
+            | DraftEffect::Schedule { .. }
+            | DraftEffect::Cancel(..)) => {
+                let Some(ui) = self.ui() else {
+                    return;
+                };
+                self.draft_tasks
+                    .perform(task, &self.session, &self.model.core, move |msg| {
+                        ui.update(move |desktop, tx| {
+                            desktop.update_core(Msg::Draft(Box::new(msg)), Some(tx));
+                            desktop.finish_mutation(Some(tx), false);
+                        });
+                    });
+            }
         }
     }
 

@@ -2,7 +2,7 @@
 //! owns the client replica (`model`), Rune widget controllers (`widgets`), and
 //! direct RPC/platform helpers.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use rune::{AppHandle, ImageCache, TextEdit, Tx, image::Image};
 use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
@@ -222,9 +222,7 @@ pub struct Desktop {
     pub(crate) widgets: ShellWidgets,
     pub(crate) session: SessionHandle,
     pub(crate) ui: Option<AppHandle<Self>>,
-    /// Pending debounced `SaveDraft` / `DeleteDraft` tasks, aborted when a
-    /// newer edit supersedes them for the same draft.
-    pub(crate) draft_write_tasks: HashMap<viz_client::protocol::DraftId, tokio::task::AbortHandle>,
+    draft_tasks: viz_client::draft::DraftTasks,
     pub(crate) prefs_saver: Option<PrefsSaver>,
     /// The preferences last handed to [`Self::prefs_saver`] (or restored).
     /// `PaneState` has no change callback, so the frame poll compares the
@@ -244,7 +242,7 @@ impl Desktop {
             widgets: ShellWidgets::default(),
             session,
             ui,
-            draft_write_tasks: HashMap::new(),
+            draft_tasks: viz_client::draft::DraftTasks::default(),
             prefs_saver: None,
             persisted: Prefs::default(),
             last_selected: None,
@@ -663,235 +661,6 @@ impl Desktop {
     pub(crate) fn update_draft_outline(&mut self) {
         self.widgets.draft_outline =
             DraftOutline::parse(&self.widgets.draft, self.widgets.last_dark.get());
-    }
-
-    /// The open draft's prompt as the server would keep it.
-    pub(crate) fn open_draft_prompt(&self) -> viz_client::protocol::Prompt {
-        crate::state::drafts::wire_prompt(&crate::state::DraftData {
-            text: self.widgets.draft.text.clone(),
-            pills: self.widgets.draft_outline.pills.clone(),
-            ..crate::state::DraftData::default()
-        })
-    }
-
-    /// Opens the selected draft for syncing when it is not already open.
-    pub(crate) fn open_selected_draft(&mut self) {
-        let id = self.model.open_draft_target().map(|(id, _)| id);
-        if self.model.cache.local.sync.open_id() == id {
-            return;
-        }
-        let current = self.open_draft_prompt();
-        let cache = &mut self.model.cache;
-        let action = if let Some(id) = id {
-            cache
-                .local
-                .sync
-                .open(id, self.model.core.workspace(), &current)
-        } else {
-            cache.local.sync.close();
-            None
-        };
-        self.draft_action(action);
-    }
-
-    /// Follows the workspace directory after it changed.
-    pub(crate) fn follow_draft_directory(&mut self) {
-        let current = self.open_draft_prompt();
-        let cache = &mut self.model.cache;
-        let action = cache
-            .local
-            .sync
-            .directory(self.model.core.workspace(), &current);
-        self.draft_action(action);
-    }
-
-    /// Carries out a step [`viz_client::draft::DraftSync`] decided.
-    pub(crate) fn draft_action(&mut self, action: Option<viz_client::draft::DraftAction>) {
-        use viz_client::draft::DraftAction;
-        match action {
-            None => {}
-            Some(DraftAction::Write(write)) => self.spawn_write_draft(write, Duration::ZERO),
-            Some(DraftAction::Read(id)) => {
-                self.spawn_rpc(
-                    move |live| viz_client::draft::read_draft(live.client, id),
-                    move |desktop, tx, result| match result {
-                        Ok(body) => {
-                            let current = desktop.open_draft_prompt();
-                            let action = desktop.model.cache.local.sync.loaded(id, body, &current);
-                            desktop.draft_action(action);
-                        }
-                        Err(viz_client::Error::Closed(_)) => {}
-                        Err(error) => desktop.show_toast(
-                            tx,
-                            "Couldn’t load draft",
-                            Some(viz_client::report(&error)),
-                            crate::ui::Tone::Danger,
-                        ),
-                    },
-                );
-            }
-            Some(DraftAction::Show(prompt)) => self.show_saved_draft(&prompt),
-            Some(DraftAction::Merge { show, write }) => {
-                self.show_saved_draft(&show);
-                self.spawn_write_draft(write, Duration::ZERO);
-            }
-        }
-    }
-
-    /// Shows a saved prompt in the composer without disturbing focus,
-    /// keeping local attachments, and takes a launch draft's saved settings.
-    fn show_saved_draft(&mut self, prompt: &viz_client::protocol::Prompt) {
-        let local = self.take_open_draft();
-        let mut draft = crate::state::drafts::merged(local, prompt);
-        if let Some(thread) = self.model.selection.new_thread()
-            && let Some(viz_client::protocol::DraftTarget::Launch(launch)) = self
-                .model
-                .core
-                .workspace()
-                .draft_summary(thread.id)
-                .map(|summary| summary.target.clone())
-        {
-            self.model.selection.target = crate::state::shell::ActiveTarget::Draft(Box::new(
-                crate::state::drafts::new_thread_from(thread.id, *launch),
-            ));
-        }
-        let text = std::mem::take(&mut draft.text);
-        let pills = std::mem::take(&mut draft.pills);
-        self.model.composer.draft = draft;
-        let focused = self.widgets.draft.focused;
-        self.replace_draft_with_pills(&text, &pills);
-        self.widgets.draft.focused = focused;
-    }
-
-    /// Saves the open draft shortly when its prompt or target changed since
-    /// the server last had them, or deletes it once blank.
-    pub(crate) fn sync_open_draft(&mut self) {
-        self.save_open_draft(Duration::from_millis(350));
-    }
-
-    /// Saves the open draft now.
-    pub(crate) fn flush_open_draft(&mut self) {
-        self.save_open_draft(Duration::ZERO);
-    }
-
-    fn save_open_draft(&mut self, delay: Duration) {
-        if self.model.launch_sending() {
-            return;
-        }
-        self.open_selected_draft();
-        let Some((_, target)) = self.model.open_draft_target() else {
-            return;
-        };
-        let current = self.open_draft_prompt();
-        let action = self
-            .model
-            .cache
-            .local
-            .sync
-            .save(&current, target, viz_client::time::now_ms());
-        if let Some(viz_client::draft::DraftAction::Write(write)) = action {
-            self.spawn_write_draft(write, delay);
-        }
-        // `save` never reads, shows, or merges; a write of this draft still
-        // in flight sends the newer text when it settles.
-    }
-
-    /// Saves or deletes a draft that may not be open.
-    pub(crate) fn write_draft(
-        &mut self,
-        id: viz_client::protocol::DraftId,
-        draft: Option<viz_client::protocol::Draft>,
-    ) {
-        let cache = &mut self.model.cache;
-        if let Some(write) = cache
-            .local
-            .sync
-            .write(id, draft, self.model.core.workspace())
-        {
-            self.spawn_write_draft(write, Duration::ZERO);
-        }
-    }
-
-    pub(crate) fn abort_draft_writes(&mut self) {
-        for (_, handle) in self.draft_write_tasks.drain() {
-            handle.abort();
-        }
-    }
-
-    /// Sends `write` after `delay`, replacing a write of the same draft that
-    /// is still waiting.
-    pub(crate) fn spawn_write_draft(
-        &mut self,
-        write: viz_client::draft::DraftWrite,
-        delay: Duration,
-    ) {
-        let id = write.id;
-        if let Some(previous) = self.draft_write_tasks.remove(&id) {
-            previous.abort();
-        }
-        let handle = self.session();
-        let Some(live) = handle
-            .live()
-            .filter(|live| self.model.core.is_current(live.session))
-        else {
-            return;
-        };
-        let Some(rt) = handle.runtime() else {
-            return;
-        };
-        let Some(ui) = self.ui() else {
-            return;
-        };
-        let session_id = live.session;
-        let ticket = write.ticket;
-        let task = rt.spawn(async move {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            // Local attachments never reach a synced prompt (see
-            // `wire_prompt`), so there is nothing to upload.
-            let res = viz_client::draft::write_draft(&live.client, write, &[]).await;
-            ui.update(move |desktop, tx| {
-                if !desktop.model.core.is_current(session_id) {
-                    return;
-                }
-                desktop.draft_write_tasks.remove(&id);
-                match res {
-                    Ok(reply) => {
-                        let current = desktop.open_draft_prompt();
-                        let action = desktop
-                            .model
-                            .cache
-                            .local
-                            .sync
-                            .saved(id, ticket, reply, &current);
-                        desktop.draft_action(action);
-                    }
-                    Err(viz_client::Error::Closed(_)) => {}
-                    Err(error) => desktop.draft_write_failed(id, ticket, &error, tx),
-                }
-                desktop.finish_mutation(Some(tx), false);
-            });
-        });
-        self.draft_write_tasks.insert(id, task.abort_handle());
-    }
-
-    /// Reports a rejected draft write once per ticket.
-    fn draft_write_failed(
-        &mut self,
-        id: viz_client::protocol::DraftId,
-        ticket: crate::state::Ticket,
-        error: &viz_client::Error,
-        tx: &mut Tx,
-    ) {
-        if self.model.cache.local.sync.failed(id, ticket) {
-            self.show_toast(
-                tx,
-                "Couldn’t save draft change",
-                Some(viz_client::report(error)),
-                crate::ui::Tone::Danger,
-            );
-        }
     }
 
     /// Re-derives the sorted sidebar triage shelves from the current model and

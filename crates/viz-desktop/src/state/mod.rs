@@ -269,16 +269,6 @@ impl Model {
         self.timeline.bump_fold_rev();
     }
 
-    /// Active environment's state.
-    #[must_use]
-    pub fn environment_view_mut(&mut self, environment: String) -> &mut EnvironmentView {
-        if self.active_env_key() == environment {
-            &mut self.cache.local
-        } else {
-            self.inactive_views.entry(environment).or_default()
-        }
-    }
-
     /// Park the previous environment's editor state when the core changes
     /// focus.
     pub fn swap_environment_view(&mut self, previous: &str) {
