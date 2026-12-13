@@ -108,7 +108,7 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
                 | Effect::Finished(_)
                 | Effect::Lost { .. }
                 | Effect::Directory { .. }
-                | Effect::Watched(_)
+                | Effect::Watched(..)
                 | Effect::WatchThreadFailed(_)
                 | Effect::Watch(_)
                 | Effect::Switch(..)

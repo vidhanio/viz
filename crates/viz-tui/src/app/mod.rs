@@ -26,6 +26,7 @@ use viz_client::{
     },
     session::WatchRequest,
     submission_id,
+    thread::{Committed, Hydration, Paging, Read},
 };
 use viz_transcript::present;
 
@@ -50,7 +51,7 @@ use super::{
     osc,
     picker::{Picker, TabMode},
     render, theme,
-    transcript::{Ingested, Transcript},
+    transcript::Transcript,
 };
 
 pub const THREADS: &str = "Threads";
@@ -81,10 +82,8 @@ pub enum Update {
         outcome: SubmissionOutcome,
     },
     History {
-        watch: WatchId,
-        thread: ThreadId,
-        before: EntryId,
-        page: EntryPage,
+        read: Read<EntryAnchor>,
+        page: viz_client::Result<EntryPage>,
     },
     Diff {
         thread: ThreadId,
@@ -103,10 +102,8 @@ pub enum Update {
         body: Result<RequestBody, String>,
     },
     Hydrated {
-        watch: WatchId,
-        thread: ThreadId,
-        entry: EntryId,
-        data: Result<(u64, Box<EntryData>), String>,
+        read: Hydration,
+        data: Option<(u64, Box<EntryData>)>,
     },
     WorktreeRemoved {
         path: String,
@@ -357,37 +354,31 @@ impl App {
         ));
     }
 
-    fn on_change(&mut self, change: Change) {
+    fn on_change(&mut self, change: Change, ingested: Committed) {
         match change {
             Change::ThreadSnapshot { thread, state, .. } => {
                 self.previous = None;
                 let state = *state;
-                let ingested = self
-                    .transcript
-                    .baseline(state.page, state.state.live.as_ref());
                 self.set_state(state.state);
                 self.apply_ingested(ingested);
                 draft::load_draft(self, thread);
             }
             Change::Thread { change, .. } if self.core.pending().is_some() => {
-                if let Some((state, transcript)) = &mut self.previous {
+                if let Some((state, _)) = &mut self.previous {
                     match change {
                         ThreadChange::State(next) => *state = *next,
-                        ThreadChange::Upsert(entries) => {
-                            transcript.append(entries);
+                        ThreadChange::Live(delta) => {
+                            self.core.transcript_mut().apply_live_delta(delta);
                         }
-                        ThreadChange::Live(delta) => transcript.live(delta),
-                        ThreadChange::Notice(_) | ThreadChange::Reset => {}
+                        ThreadChange::Upsert(_) | ThreadChange::Notice(_) | ThreadChange::Reset => {
+                        }
                     }
                 }
             }
             Change::Thread { change, .. } => match change {
-                ThreadChange::Upsert(entries) => {
-                    let ingested = self.transcript.append(entries);
-                    self.apply_ingested(ingested);
-                }
+                ThreadChange::Upsert(_) => self.apply_ingested(ingested),
                 ThreadChange::State(state) => self.set_state(*state),
-                ThreadChange::Live(delta) => self.transcript.live(delta),
+                ThreadChange::Live(delta) => self.core.transcript_mut().apply_live_delta(delta),
                 ThreadChange::Notice(notice) => self.on_notice(&notice),
                 ThreadChange::Reset => {}
             },
@@ -447,7 +438,7 @@ impl App {
     pub fn apply_effect(&mut self, effect: Effect) {
         match effect {
             Effect::Connected => self.connected(),
-            Effect::Watched(change) => self.on_change(change),
+            Effect::Watched(change, committed) => self.on_change(change, committed),
             Effect::Directory { .. } => draft::on_directory(self),
             Effect::Catalog(effect) => self.on_catalog(effect),
             Effect::Watch(thread) => {
@@ -481,6 +472,7 @@ impl App {
                 {
                     self.transcript = transcript;
                     self.set_state(state);
+                    self.load_rows();
                     draft::load_draft(self, live.thread);
                 }
                 self.on_failed("open the thread", &viz_client::report(&error));
@@ -570,12 +562,15 @@ impl App {
         let live = self.core.live_id();
         match update {
             Update::Submitted { id, outcome } => self.on_submitted(id, outcome),
-            Update::History {
-                watch,
-                thread,
-                before,
-                page,
-            } if live == Some(watch) => self.on_history(thread, before, page),
+            Update::History { read, page } => {
+                match self.core.reads().page(read, page, Paging::Scrollback) {
+                    Some(Ok(_)) => self.load_rows(),
+                    Some(Err(error)) => {
+                        self.on_failed("load earlier history", &viz_client::report(&error));
+                    }
+                    None => {}
+                }
+            }
             Update::Diff { thread, diff } => self.on_diff(thread, &diff),
             Update::Catalog(reply) => {
                 self.update_core(Msg::CatalogReply(reply, options::registered_project(self)));
@@ -591,16 +586,14 @@ impl App {
                 request,
                 body,
             } if live == Some(watch) => self.on_request_body(thread, request, body),
-            Update::Hydrated {
-                watch,
-                thread,
-                entry,
-                data,
-            } if live == Some(watch) => self.on_hydrated(thread, entry, data),
-            Update::History { .. }
-            | Update::RequestBody { .. }
-            | Update::Hydrated { .. }
-            | Update::Done => {}
+            Update::Hydrated { read, data } => {
+                let data = data.map(|(rev, data)| (rev, *data));
+                let outcome = self.core.reads().finish_entry(read, None, data);
+                if let Some(answer) = outcome.and_then(|facts| facts.last_answer) {
+                    self.last_answer = Some(answer);
+                }
+            }
+            Update::RequestBody { .. } | Update::Done => {}
             Update::WorktreeDirty { path } => options::confirm_force_remove_worktree(self, path),
             Update::Search { query, hits } => options::pick_search(self, &query, hits),
             Update::WorktreeRemoved { path } => {
@@ -617,13 +610,6 @@ impl App {
     fn on_diff(&mut self, thread: ThreadId, diff: &GitDiff) {
         if self.core.thread() == Some(thread) {
             command::show_patches(self, diff);
-        }
-    }
-
-    fn on_history(&mut self, thread: ThreadId, before: EntryId, page: EntryPage) {
-        if self.core.thread() == Some(thread) {
-            let ingested = self.transcript.older(before, page);
-            self.apply_ingested(ingested);
         }
     }
 
@@ -768,7 +754,7 @@ impl App {
         }
     }
 
-    fn apply_ingested(&mut self, ingested: Ingested) {
+    fn apply_ingested(&mut self, ingested: Committed) {
         if ingested.prompt_committed {
             self.pending_prompt = None;
         }
@@ -778,41 +764,28 @@ impl App {
         if let Some(cost) = ingested.cost {
             self.cost = Some(cost);
         }
-        if let Some(thread) = self.core.thread() {
-            if let Some(before) = ingested.older {
-                self.load_history(thread, before);
-            }
-            for request in ingested.hydrate {
-                self.hydrate(thread, request.entry);
-            }
-        }
+        self.load_rows();
     }
 
-    fn on_hydrated(
-        &mut self,
-        thread: ThreadId,
-        entry: EntryId,
-        data: Result<(u64, Box<EntryData>), String>,
-    ) {
-        if self.core.thread() != Some(thread) {
-            return;
-        }
-        match data {
-            Ok((rev, data)) => {
-                if let Some(answer) = self.transcript.hydrate(entry, rev, *data) {
-                    self.last_answer = Some(answer);
-                }
+    fn load_rows(&mut self) {
+        if let Some(thread) = self.core.thread() {
+            if let Some(before) = self.core.transcript().before {
+                self.load_history(thread, before);
             }
-            Err(error) => tracing::debug!(%error, "couldn't fetch a full entry"),
+            for entry in self.core.partials() {
+                self.hydrate(thread, entry);
+            }
         }
     }
 
     pub fn say(&mut self, line: Line<'static>) {
-        self.transcript.push_note(vec![line]);
+        self.transcript
+            .push_note(crate::transcript::visible(&self.core), vec![line]);
     }
 
     pub fn say_lines(&mut self, lines: Vec<Line<'static>>) {
-        self.transcript.push_note(lines);
+        self.transcript
+            .push_note(crate::transcript::visible(&self.core), lines);
     }
 
     pub fn flash(&mut self, text: impl Into<String>) {
@@ -929,42 +902,36 @@ impl App {
     }
 
     fn load_history(&mut self, thread: ThreadId, before: EntryId) {
-        let Some(watch) = self.core.live_id() else {
+        let anchor = EntryAnchor::Before { entry: before };
+        let Some(read) = self.core.reads().request_page(thread, anchor) else {
             return;
         };
         self.fetch("load earlier history", move |client| async move {
             let page = client
                 .request(&ListEntries {
                     thread,
-                    anchor: EntryAnchor::Before { entry: before },
+                    anchor,
                     limit: Some(limits::MAX_PAGE_LIMIT),
                 })
-                .await?;
-            Ok(Update::History {
-                watch,
-                thread,
-                before,
-                page,
-            })
+                .await;
+            Ok(Update::History { read, page })
         });
     }
 
     fn hydrate(&mut self, thread: ThreadId, entry: EntryId) {
-        let Some(watch) = self.core.live_id() else {
+        let Some(read) = self.core.reads().request_entry(thread, entry, None) else {
             return;
         };
         self.fetch("fetch the full entry", move |client| async move {
             let limit = usize::try_from(limits::AUTO_HYDRATE_ENTRY_BYTES).unwrap_or(usize::MAX);
             let data = match content::entry_revisioned(&client, thread, entry, limit).await {
-                Ok((rev, data)) => Ok((rev, Box::new(data))),
-                Err(error) => Err(viz_client::report(&error)),
+                Ok((rev, data)) => Some((rev, Box::new(data))),
+                Err(error) => {
+                    tracing::debug!(%error,"couldn't fetch a full entry");
+                    None
+                }
             };
-            Ok(Update::Hydrated {
-                watch,
-                thread,
-                entry,
-                data,
-            })
+            Ok(Update::Hydrated { read, data })
         });
     }
 

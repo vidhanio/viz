@@ -43,10 +43,7 @@ use viz_client::protocol::{
 };
 
 pub use self::{
-    cache::{
-        Checkouts, EnvState, EnvironmentView, HistoryRequest, HistoryWindow, OpenThread,
-        PendingHistory,
-    },
+    cache::{Checkouts, EnvState, EnvironmentView, HistoryWindow, OpenThread},
     completion::{
         CompletionChoice, ModelEntry, SlashEntry, ThreadMentionEntry, ThreadMentionKind,
         completion_choice_at, completion_count, completion_model_choice, completion_token_at,
@@ -336,7 +333,7 @@ impl Model {
         self.open_thread().map(|open| {
             open.history
                 .as_ref()
-                .map_or(&open.transcript, |window| &window.transcript)
+                .map_or_else(|| self.core.transcript(), |window| &window.transcript)
         })
     }
 
@@ -350,13 +347,6 @@ impl Model {
     #[must_use]
     pub fn is_loading(&self) -> bool {
         self.open_thread().is_some_and(|open| open.loading)
-    }
-
-    /// Whether an older page of entries is currently being fetched.
-    #[must_use]
-    pub fn history_request(&self) -> Option<viz_client::protocol::EntryAnchor> {
-        let pending = self.open_thread()?.pending_history.as_ref()?;
-        Some(pending.request().anchor)
     }
 
     /// Whether the viewport is showing a detached search window.

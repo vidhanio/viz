@@ -57,8 +57,7 @@ pub(super) fn home_project(desktop: &mut Desktop) {
 /// Triage sidebar with working, unread, failed, and child threads.
 pub(super) fn sidebar(desktop: &mut Desktop) {
     seed_workspace(desktop);
-    let open = desktop.model.cache.open_thread_mut(THREAD);
-    open.transcript = transcript([
+    *desktop.model.core.transcript_mut() = transcript([
         prompt("Audit error messages for missing trailing newlines."),
         response(
             "1:0",
@@ -112,8 +111,7 @@ pub(super) fn timeline(desktop: &mut Desktop) {
             author: ReactionAuthor::Owner,
             emoji: "👍".into(),
         });
-    desktop.model.cache.open_thread_mut(THREAD).transcript =
-        crate::state::Transcript::from_entries(&history, None);
+    *desktop.model.core.transcript_mut() = crate::state::Transcript::from_entries(&history, None);
     let turn = EntryId::from_u128(1);
     desktop
         .model
@@ -140,7 +138,7 @@ pub(super) fn timeline_working(desktop: &mut Desktop) {
     ]);
     committed.sync_acp(Some(&live));
     let open = desktop.model.cache.open_thread_mut(THREAD);
-    open.transcript = committed;
+    *desktop.model.core.transcript_mut() = committed;
     if let Some(state) = &mut open.state {
         state.status = ThreadStatus::Working;
         state.live = Some(live);

@@ -147,7 +147,6 @@ impl Desktop {
     }
 
     pub(super) fn clear_pane(&mut self) {
-        self.model.cache.cancel_pending_history();
         let had_text = !self.widgets.draft.text.is_empty();
         self.leave_draft();
         reset_active_view(&mut self.model);
@@ -354,7 +353,6 @@ impl Desktop {
         self.leave_draft();
         self.abort_draft_writes();
         self.model.connection.reset_session();
-        self.model.cache.cancel_pending_history();
         self.update_core(Msg::Switch(environment, thread), None);
         self.model.connection.epoch = self.model.connection.epoch.wrapping_add(1);
         self.model.selection.switch = PaneSwitch::Cut;
@@ -371,7 +369,6 @@ impl Desktop {
 
     /// Retries connecting to the server immediately.
     pub fn reconnect(&mut self, tx: &mut Tx) {
-        self.model.cache.cancel_pending_history();
         self.update_core(Msg::Retry, None);
         self.session().reconnect();
         self.finish_mutation(Some(tx), false);

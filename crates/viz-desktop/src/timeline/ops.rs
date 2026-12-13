@@ -12,15 +12,15 @@ use viz_client::{
         FileRoot, LineWindow, ListEntries, PromptAttachment, ReadFile, SendInput, ThreadId, VizUri,
         WorkItem, limits,
     },
+    thread::{Installed, Paging, Read},
 };
 
 use super::file_preview::{FilePreview, FilePreviewBody, PreviewFile, PreviewLines};
 use crate::{
     app::Desktop,
     state::{
-        AsyncSlot, EntryAction, EntryFetch, HistoryRequest, HistoryWindow, MediaFetch,
-        MessageTarget, Model, PendingHistory, Ticket, TimelineItem, Transcript,
-        timeline::AttachmentRead,
+        AsyncSlot, EntryAction, EntryFetch, HistoryWindow, MediaFetch, MessageTarget, Model,
+        Ticket, TimelineItem, timeline::AttachmentRead,
     },
     ui::Tone,
 };
@@ -116,7 +116,7 @@ impl Desktop {
         {
             let open = self.model.cache.open_thread_mut(thread);
             open.history = None;
-            open.pending_history = None;
+            self.model.core.reads().cancel_page();
             self.model.timeline.bump_fold_rev();
             self.end_history_recall();
         }
@@ -142,7 +142,7 @@ impl Desktop {
     }
 
     fn load_history_direction(&mut self, earlier: bool) {
-        if self.model.history_request().is_some() || !self.model.connected() {
+        if self.model.core.history_request().is_some() || !self.model.connected() {
             return;
         }
         let Some(thread) = self.model.selection.selected() else {
@@ -189,10 +189,10 @@ impl Desktop {
             .and_then(|transcript| crate::state::message_row(transcript, entry))
         {
             if matches!(
-                self.model.history_request(),
+                self.model.core.history_request(),
                 Some(EntryAnchor::Around { .. })
             ) {
-                self.finish_history_request(thread);
+                self.model.core.reads().cancel_page();
             }
             self.reveal_message_direct(thread, target, tx);
         } else if self.model.connected() {
@@ -201,17 +201,9 @@ impl Desktop {
     }
 
     pub(crate) fn request_history_direct(&mut self, thread: ThreadId, anchor: EntryAnchor) {
-        if self.model.history_request() == Some(anchor) {
+        let Some(request) = self.model.core.reads().request_page(thread, anchor) else {
             return;
-        }
-        if self.model.core.live().map(|watch| watch.thread) != Some(thread) {
-            return;
-        }
-        let request = HistoryRequest {
-            anchor,
-            ticket: self.model.tickets.next(),
         };
-        self.begin_history_request(thread, request);
         let sent = self.spawn_rpc(
             move |live| async move {
                 live.client
@@ -223,30 +215,11 @@ impl Desktop {
                     .await
             },
             move |desktop, tx, page| {
-                if desktop.model.core.live().map(|watch| watch.thread) != Some(thread)
-                    || desktop.model.selection.selected() != Some(thread)
-                {
-                    return;
-                }
                 desktop.apply_history_loaded_direct(thread, request, page, tx);
             },
         );
         if !sent {
-            self.finish_history_request(thread);
-        }
-    }
-
-    /// Records an outstanding history read and retains every revision the
-    /// thread watch delivers until that page is installed.
-    fn begin_history_request(&mut self, thread: ThreadId, request: HistoryRequest) {
-        self.model.cache.open_thread_mut(thread).pending_history =
-            Some(PendingHistory::new(request));
-    }
-
-    /// Drops the outstanding request.
-    fn finish_history_request(&mut self, thread: ThreadId) {
-        if let Some(open) = self.model.cache.open_thread_existing_mut(thread) {
-            open.pending_history = None;
+            self.model.core.reads().cancel_page();
         }
     }
 
@@ -254,96 +227,61 @@ impl Desktop {
     fn apply_history_loaded_direct(
         &mut self,
         thread: ThreadId,
-        request: HistoryRequest,
+        request: Read<EntryAnchor>,
         page: viz_client::Result<EntryPage>,
         tx: &mut Tx,
     ) {
-        let outstanding = self
-            .model
-            .open_thread()
-            .and_then(|open| open.pending_history.as_ref())
-            .is_some_and(|pending| pending.request() == request);
-        if self.model.selection.selected() != Some(thread) || !outstanding {
+        let Some(open) = self.model.cache.open_thread_existing_mut(thread) else {
             return;
-        }
-        let mut page = match page {
-            Ok(page) => page,
+        };
+        let Some(result) = self.model.core.reads().page(
+            request,
+            page,
+            Paging::Viewport(open.history.as_mut().map(|window| &mut window.transcript)),
+        ) else {
+            return;
+        };
+        match result {
             Err(error) => {
-                self.finish_history_request(thread);
                 let detail = Some(viz_client::report(&error));
                 self.show_toast(tx, "Couldn’t load message history", detail, Tone::Danger);
-                return;
             }
-        };
-        // The page and the live watch travel over different streams, so the
-        // page may carry a row older than a revision the watch already
-        // applied. Reconcile before any anchor path builds a window from it.
-        let open = self.model.cache.open_thread_mut(thread);
-        open.reconcile_page(&mut page.entries);
-        open.pending_history = None;
-        match request.anchor {
-            EntryAnchor::Before { entry } => self.install_earlier_page(thread, entry, &page),
-            EntryAnchor::Around { entry } => self.install_page_around(thread, entry, &page, tx),
-            EntryAnchor::After { .. } => self.install_later_page(thread, &page, tx),
-            EntryAnchor::Latest => {}
+            Ok(Installed::Around(entry, transcript, after)) => {
+                let Some(target) = crate::state::message_row(&transcript, entry) else {
+                    self.show_toast(tx, "Message is no longer available", None, Tone::Warning);
+                    return;
+                };
+                open.history = Some(HistoryWindow {
+                    transcript: *transcript,
+                    after,
+                    at_bottom: None,
+                });
+                self.model.timeline.far_from_bottom = false;
+                self.model.timeline.bump_fold_rev();
+                self.end_history_recall();
+                self.reveal_message_direct(thread, target, Some(tx));
+            }
+            Ok(Installed::Later(after)) => self.install_later_page(thread, after, tx),
+            Ok(Installed::Earlier) => {
+                let next_after = open
+                    .history
+                    .as_ref()
+                    .filter(|window| window.at_bottom == Some(true))
+                    .and_then(|window| window.after);
+                if let Some(entry) = next_after {
+                    self.request_history_direct(thread, EntryAnchor::After { entry });
+                }
+            }
         }
     }
 
-    /// Prepends an older page; a detached window parked at its bottom keeps
-    /// reading forward.
-    fn install_earlier_page(&mut self, thread: ThreadId, before: EntryId, page: &EntryPage) {
-        let open = self.model.cache.open_thread_mut(thread);
-        let transcript = open
-            .history
-            .as_mut()
-            .map_or(&mut open.transcript, |window| &mut window.transcript);
-        transcript.prepend(page);
-        if page.before == Some(before) {
-            transcript.before = None;
-        }
-        let next_after = open
-            .history
-            .as_ref()
-            .filter(|window| window.at_bottom == Some(true))
-            .and_then(|window| window.after);
-        if let Some(entry) = next_after {
-            self.request_history_direct(thread, EntryAnchor::After { entry });
-        }
-    }
-
-    /// Opens a detached window centered on `entry` and reveals it.
-    fn install_page_around(
-        &mut self,
-        thread: ThreadId,
-        entry: EntryId,
-        page: &EntryPage,
-        tx: &mut Tx,
-    ) {
-        let transcript = Transcript::from_entries(&page.entries, page.before);
-        let Some(target) = crate::state::message_row(&transcript, entry) else {
-            self.show_toast(tx, "Message is no longer available", None, Tone::Warning);
-            return;
-        };
-        self.model.cache.open_thread_mut(thread).history = Some(HistoryWindow {
-            transcript,
-            after: page.after,
-            at_bottom: None,
-        });
-        self.model.timeline.far_from_bottom = false;
-        self.model.timeline.bump_fold_rev();
-        self.end_history_recall();
-        self.reveal_message_direct(thread, target, Some(tx));
-    }
-
-    /// Appends a newer page to the detached window, reattaching to the live
-    /// transcript once the window reaches its tail.
-    fn install_later_page(&mut self, thread: ThreadId, page: &EntryPage, tx: &mut Tx) {
+    /// Reattach to the live transcript once the window reaches its tail.
+    fn install_later_page(&mut self, thread: ThreadId, after: Option<EntryId>, tx: &mut Tx) {
         let open = self.model.cache.open_thread_mut(thread);
         let Some(window) = &mut open.history else {
             return;
         };
-        window.transcript.append(&page.entries);
-        window.after = page.after;
+        window.after = after;
         if window.after.is_none() {
             open.history = None;
             self.model.timeline.bump_fold_rev();
@@ -830,13 +768,26 @@ impl Desktop {
         else {
             return;
         };
+        if self.model.core.hydrating(entry) {
+            return;
+        }
+        let Some(open) = self.model.cache.open_thread_existing_mut(thread) else {
+            return;
+        };
+        let Some(read) = self.model.core.reads().request_entry(
+            thread,
+            entry,
+            open.history.as_ref().map(|window| &window.transcript),
+        ) else {
+            return;
+        };
         let fetch = EntryFetch {
             thread,
             entry,
             key,
-            ticket: self.model.tickets.next(),
+            read,
         };
-        if self.model.connection.live.request_entry(fetch.clone()) {
+        if let Some(fetch) = self.model.connection.live.request_entry(fetch) {
             self.spawn_read_entry(fetch);
         }
     }
@@ -844,26 +795,16 @@ impl Desktop {
     fn spawn_read_entry(&mut self, fetch: EntryFetch) {
         let thread = fetch.thread;
         let entry = fetch.entry;
+        let read = fetch.read;
         let sent = self.spawn_rpc(
             move |live| async move { fetch_entry(&live.client, thread, entry).await },
             move |desktop, tx, result| {
-                let pending = desktop
-                    .model
-                    .connection
-                    .live
-                    .pending_entries
-                    .get(&(thread, entry));
-                if pending == Some(&fetch.ticket) {
-                    desktop.apply_entry_loaded_direct(&fetch, result, tx);
-                }
+                desktop.apply_entry_loaded_direct(&fetch, result, tx);
             },
         );
         if !sent {
-            self.model
-                .connection
-                .live
-                .pending_entries
-                .remove(&(thread, entry));
+            self.model.core.reads().finish_entry(read, None, None);
+            self.model.connection.live.pending_entries -= 1;
             self.model.timeline.entry_actions.remove(&(thread, entry));
         }
     }
@@ -876,11 +817,35 @@ impl Desktop {
     ) {
         let thread = fetch.thread;
         let entry = fetch.entry;
-        let next =
-            self.model
-                .connection
-                .live
-                .finish_entry(thread, entry, self.model.selection.selected());
+        let Some(open) = self.model.cache.open_thread_existing_mut(thread) else {
+            return;
+        };
+        let preview = matches!(
+            self.model.timeline.entry_actions.get(&(thread, entry)),
+            Some(EntryAction::Preview(_))
+        );
+        let window = open.history.as_mut().map(|window| &mut window.transcript);
+        let visible = window
+            .as_deref()
+            .unwrap_or_else(|| self.model.core.transcript());
+        let oversized = visible
+            .partial_entries()
+            .any(|(id, size)| id == entry && size > limits::AUTO_HYDRATE_ENTRY_BYTES);
+        let data = result
+            .as_ref()
+            .ok()
+            .filter(|_| !preview && !oversized)
+            .map(|loaded| (loaded.rev, (*loaded.data).clone()));
+        if self
+            .model
+            .core
+            .reads()
+            .finish_entry(fetch.read, window, data)
+            .is_none()
+        {
+            return;
+        }
+        let next = self.model.connection.live.finish_entry();
         let action = self.model.timeline.entry_actions.remove(&(thread, entry));
         if let Some(EntryAction::Preview(request)) = action {
             self.show_entry_preview(request, result);
@@ -893,7 +858,6 @@ impl Desktop {
                         self.model.timeline.copied_key = Some(format!("copy-{}", fetch.key));
                         tx.copy(prompt.display_text());
                     }
-                    self.install_hydrated_entry(thread, entry, hydrated);
                 }
                 Err(error) => {
                     self.show_toast(tx, "Couldn’t load full entry", Some(error), Tone::Danger);
@@ -924,38 +888,6 @@ impl Desktop {
             ),
             Err(error) => FilePreviewBody::Error(error),
         };
-    }
-
-    /// Replaces a trimmed entry in the open transcript and any detached
-    /// window. Entries above the auto-hydration limit stay trimmed and are
-    /// only ever shown in the preview modal.
-    fn install_hydrated_entry(
-        &mut self,
-        thread: ThreadId,
-        entry: EntryId,
-        hydrated: HydratedEntry,
-    ) {
-        let oversized = self.model.selection.selected() == Some(thread)
-            && self
-                .model
-                .transcript()
-                .into_iter()
-                .flat_map(|transcript| &transcript.items)
-                .filter_map(TimelineItem::partial_entry)
-                .any(|(id, size)| id == entry && size > limits::AUTO_HYDRATE_ENTRY_BYTES);
-        if oversized {
-            return;
-        }
-        let Some(open) = self.model.cache.open_thread_existing_mut(thread) else {
-            return;
-        };
-        let HydratedEntry { rev, data } = hydrated;
-        if let Some(window) = &mut open.history {
-            window
-                .transcript
-                .apply_hydration(entry, rev, (*data).clone());
-        }
-        open.transcript.apply_hydration(entry, rev, *data);
     }
 
     fn spawn_read_preview_window(&mut self, request: Ticket, window: PreviewWindow) {
@@ -1378,10 +1310,10 @@ fn active_preview_file(desktop: &Desktop, request: Ticket) -> Option<&FilePrevie
 /// An attachment's file name from the open transcript, or its id when the
 /// prompt that carried it is not loaded.
 fn attachment_name(model: &Model, thread: ThreadId, id: &BlobDigest) -> String {
-    let Some(open) = model.cache.open_thread(thread) else {
+    let Some(_) = model.cache.open_thread(thread) else {
         return id.to_string();
     };
-    for item in &open.transcript.items {
+    for item in &model.core.transcript().items {
         if let TimelineItem::User(user) = item
             && let Some(attachment) = user
                 .prompt
@@ -1439,161 +1371,4 @@ async fn fetch_entry(
         rev,
         data: Box::new(data),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    //! A history page can be read before a tool record is replaced but arrive
-    //! after the live watch delivered the replacement. The page must not
-    //! overwrite the committed revision with the row it was built from.
-
-    use rune::Tx;
-    use viz_client::{
-        Change, SessionEvent,
-        protocol::{
-            Entry, EntryAnchor, EntryData, EntryId, EntryPage, Prompt, PromptCause, ThreadChange,
-            ThreadId,
-        },
-    };
-
-    use crate::{
-        app::Desktop,
-        state::{HistoryRequest, SessionId},
-    };
-
-    const THREAD: ThreadId = ThreadId::from_u128(11);
-    const ENTRY: EntryId = EntryId::from_u128(3);
-    const TOOL: EntryId = EntryId::from_u128(4);
-    const LATER: EntryId = EntryId::from_u128(12);
-
-    fn entry(rev: u64, text: &str) -> Entry {
-        entry_with(ENTRY, rev, text)
-    }
-
-    fn entry_with(id: EntryId, rev: u64, text: &str) -> Entry {
-        Entry {
-            reactions: Vec::new(),
-            id,
-            rev,
-            full: None,
-            data: EntryData::Prompt {
-                prompt: Prompt::new(text),
-                cause: PromptCause::User,
-            },
-        }
-    }
-
-    #[test]
-    fn a_page_delivered_after_a_live_revision_keeps_the_revision() {
-        let mut desktop = Desktop::detached();
-        crate::scenes::fixtures::seed_workspace(&mut desktop);
-        let request = HistoryRequest {
-            anchor: EntryAnchor::Around { entry: ENTRY },
-            ticket: desktop.model.tickets.next(),
-        };
-        desktop.begin_history_request(THREAD, request);
-        desktop.handle_session_event(
-            SessionEvent::Change {
-                session: SessionId(1),
-                change: Change::Thread {
-                    request: viz_client::WatchId::default(),
-                    thread: THREAD,
-                    change: ThreadChange::Upsert(vec![entry(1, "new")]),
-                },
-            },
-            None,
-        );
-        desktop.apply_history_loaded_direct(
-            THREAD,
-            request,
-            Ok(EntryPage {
-                entries: vec![entry(0, "old")],
-                before: None,
-                after: None,
-            }),
-            &mut Tx::default(),
-        );
-
-        let open = desktop
-            .model
-            .cache
-            .open_thread(THREAD)
-            .expect("open thread");
-        let window = open.history.as_ref().expect("history window");
-        assert_eq!(window.transcript.entry_revision(ENTRY), Some(1));
-    }
-
-    #[test]
-    fn a_session_change_cancels_an_outstanding_history_page() {
-        let mut desktop = Desktop::detached();
-        crate::scenes::fixtures::seed_workspace(&mut desktop);
-        let request = HistoryRequest {
-            anchor: EntryAnchor::Around { entry: ENTRY },
-            ticket: desktop.model.tickets.next(),
-        };
-        desktop.begin_history_request(THREAD, request);
-
-        desktop.handle_session_event(
-            SessionEvent::Disconnected {
-                error: viz_client::Error::Closed("the session ended".into()),
-                was_connected: true,
-            },
-            None,
-        );
-
-        assert!(desktop.model.history_request().is_none());
-    }
-
-    #[test]
-    fn a_page_keeps_a_revision_for_an_entry_it_had_not_referenced() {
-        let mut desktop = Desktop::detached();
-        crate::scenes::fixtures::seed_workspace(&mut desktop);
-        desktop.handle_session_event(
-            SessionEvent::Change {
-                session: SessionId(1),
-                change: Change::Thread {
-                    request: viz_client::WatchId::default(),
-                    thread: THREAD,
-                    change: ThreadChange::Upsert(vec![entry_with(LATER, 0, "later")]),
-                },
-            },
-            None,
-        );
-        let request = HistoryRequest {
-            anchor: EntryAnchor::Around { entry: ENTRY },
-            ticket: desktop.model.tickets.next(),
-        };
-        desktop.begin_history_request(THREAD, request);
-        // This row is outside the installed transcript, so only the pending
-        // page request observes its newer revision.
-        desktop.handle_session_event(
-            SessionEvent::Change {
-                session: SessionId(1),
-                change: Change::Thread {
-                    request: viz_client::WatchId::default(),
-                    thread: THREAD,
-                    change: ThreadChange::Upsert(vec![entry_with(TOOL, 1, "new tool")]),
-                },
-            },
-            None,
-        );
-        desktop.apply_history_loaded_direct(
-            THREAD,
-            request,
-            Ok(EntryPage {
-                entries: vec![entry(0, "anchor"), entry_with(TOOL, 0, "old tool")],
-                before: None,
-                after: None,
-            }),
-            &mut Tx::default(),
-        );
-
-        let open = desktop
-            .model
-            .cache
-            .open_thread(THREAD)
-            .expect("open thread");
-        let window = open.history.as_ref().expect("history window");
-        assert_eq!(window.transcript.entry_revision(TOOL), Some(1));
-    }
 }

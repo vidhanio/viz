@@ -28,6 +28,7 @@ pub mod placement;
 pub mod question;
 pub mod session;
 pub mod submission;
+pub mod thread;
 pub mod time;
 pub mod triage;
 pub mod workspace;

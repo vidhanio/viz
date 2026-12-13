@@ -971,7 +971,7 @@ fn visible_rows(desktop: &mut Desktop, range: Range<usize>) -> bool {
             .model
             .transcript()
             .is_some_and(|transcript| transcript.before.is_some())
-        && desktop.model.history_request().is_none();
+        && desktop.model.core.history_request().is_none();
     if paging {
         desktop.timeline_load_earlier();
     }
@@ -995,7 +995,7 @@ fn hydration_requests(
     range: Range<usize>,
 ) -> Vec<(String, viz_client::protocol::EntryId)> {
     let model = &desktop.model;
-    let (Some(transcript), Some(thread)) = (model.transcript(), model.selection.selected()) else {
+    let Some(transcript) = model.transcript() else {
         return Vec::new();
     };
     let index = &desktop.widgets.timeline_rows.index;
@@ -1026,7 +1026,7 @@ fn hydration_requests(
         };
         if open
             && full <= limits::AUTO_HYDRATE_ENTRY_BYTES
-            && !model.connection.live.has_entry_fetch(thread, entry)
+            && !model.core.hydrating(entry)
             && seen.insert(entry)
         {
             requests.push((item.key().to_owned(), entry));
@@ -1169,7 +1169,7 @@ fn detached_bottom(desktop: &mut Desktop, at_bottom: bool) -> bool {
     if !at_bottom {
         return false;
     }
-    if has_newer && desktop.model.connected() && desktop.model.history_request().is_none() {
+    if has_newer && desktop.model.connected() && desktop.model.core.history_request().is_none() {
         desktop.timeline_load_later();
         true
     } else if prior == Some(false) && !has_newer {

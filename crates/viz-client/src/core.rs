@@ -29,6 +29,8 @@ pub struct Core {
     workspace: WorkspaceReplica,
     target: Target,
     watch: Watch,
+    /// Committed history of the installed thread watch.
+    ingestion: crate::thread::Ingestion,
     /// The working directory the live thread watch last reported.
     cwd: Option<(ThreadId, String)>,
     git: GitWatch,
@@ -188,7 +190,7 @@ pub enum Effect {
         removed: Vec<ThreadId>,
     },
     /// A change on a thread or checkout watch, for the view that owns it.
-    Watched(Change),
+    Watched(Change, crate::thread::Committed),
     Watch(ThreadId),
     Unwatch,
     Switch(String, Option<ThreadId>),
@@ -227,6 +229,9 @@ impl Core {
         let mut effects = self.fold(msg);
         if self.target != target {
             self.catalog.reset_selection();
+        }
+        if self.live().is_none() || self.pending().is_some() {
+            self.ingestion.cancel_reads();
         }
         self.follow_checkout(&mut effects);
         effects
@@ -291,6 +296,53 @@ impl Core {
             Msg::Home => self.leave(Target::Home),
             Msg::Launch(id) => self.leave(Target::Launch(id)),
             Msg::Session(event) => self.session(*event),
+        }
+    }
+
+    /// Committed history and live tail of the installed watch.
+    #[must_use]
+    pub const fn transcript(&self) -> &viz_transcript::Transcript {
+        &self.ingestion.transcript
+    }
+
+    /// Access the installed fold for live deltas and scene setup.
+    pub const fn transcript_mut(&mut self) -> &mut viz_transcript::Transcript {
+        &mut self.ingestion.transcript
+    }
+
+    /// The outstanding viewport read.
+    #[must_use]
+    pub fn history_request(&self) -> Option<viz_protocol::EntryAnchor> {
+        self.ingestion.pending()
+    }
+
+    /// Whether a download has been claimed for this entry.
+    #[must_use]
+    pub fn hydrating(&self, entry: viz_protocol::EntryId) -> bool {
+        self.ingestion.hydrations.contains_key(&entry)
+    }
+
+    /// Small partial rows eligible for automatic loading.
+    #[must_use]
+    pub fn partials(&self) -> Vec<viz_protocol::EntryId> {
+        self.transcript()
+            .partial_entries()
+            .filter_map(|(id, size)| {
+                (size <= viz_protocol::limits::AUTO_HYDRATE_ENTRY_BYTES).then_some(id)
+            })
+            .collect()
+    }
+
+    /// Bind a demand or reply to the selected live watch.
+    pub fn reads(&mut self) -> crate::thread::Reads<'_> {
+        let stream = self
+            .online()
+            .zip(self.live())
+            .filter(|(_, watch)| Some(watch.thread) == self.thread())
+            .map(|(online, watch)| (online.session, watch));
+        crate::thread::Reads {
+            stream,
+            ingestion: &mut self.ingestion,
         }
     }
 
@@ -448,6 +500,7 @@ impl Core {
     fn leave(&mut self, target: Target) -> Vec<Effect> {
         let watching = self.thread().is_some();
         self.target = target;
+        self.ingestion = crate::thread::Ingestion::default();
         self.watch = Watch::Off;
         if watching {
             vec![Effect::Unwatch]
@@ -553,7 +606,7 @@ impl Core {
                 self.replace_catalog(harnesses);
                 effects.push(Effect::Connected);
                 if let Some(baseline) = thread {
-                    effects.push(Effect::Watched(Change::ThreadSnapshot {
+                    effects.push(self.watched(Change::ThreadSnapshot {
                         request: baseline.request,
                         thread: baseline.thread,
                         state: baseline.state,
@@ -629,6 +682,23 @@ impl Core {
         }
     }
 
+    fn watched(&mut self, change: Change) -> Effect {
+        let committed = match &change {
+            Change::ThreadSnapshot { state, .. } => self
+                .ingestion
+                .baseline(&state.page, state.state.live.as_ref()),
+            Change::Thread {
+                change: ThreadChange::Upsert(entries),
+                ..
+            } => self.ingestion.append(entries),
+            Change::Workspace { .. }
+            | Change::Harnesses
+            | Change::Git { .. }
+            | Change::Thread { .. } => crate::thread::Committed::default(),
+        };
+        Effect::Watched(change, committed)
+    }
+
     fn change(&mut self, change: Change) -> Vec<Effect> {
         match change {
             Change::Workspace { seq, changes } => self.directory(seq, changes),
@@ -645,7 +715,7 @@ impl Core {
                     self.cwd = Some((thread, state.state.cwd.clone()));
                 }
                 let mut effects = self.read(thread);
-                effects.push(Effect::Watched(change));
+                effects.push(self.watched(change));
                 effects
             }
             Change::Thread {
@@ -657,9 +727,9 @@ impl Core {
                 ..
             } => {
                 self.cwd = Some((thread, state.cwd.clone()));
-                vec![Effect::Watched(change)]
+                vec![self.watched(change)]
             }
-            Change::Thread { .. } => vec![Effect::Watched(change)],
+            Change::Thread { .. } => vec![self.watched(change)],
             Change::Git {
                 request,
                 thread,
@@ -770,11 +840,15 @@ pub(crate) mod tests {
 
     use proptest::prelude::*;
     use viz_protocol::{
-        Hello, PROTOCOL_VERSION, Project, ProjectId, Snapshot, WatchGeneration, WorkspaceSnapshot,
+        Entry, EntryAnchor, EntryData, EntryId, EntryPage, Hello, PROTOCOL_VERSION, Project,
+        ProjectId, Prompt, PromptCause, Snapshot, WatchGeneration, WorkspaceSnapshot,
     };
 
     use super::*;
-    use crate::ConnectedThread;
+    use crate::{
+        ConnectedThread,
+        thread::Paging::{Scrollback, Viewport},
+    };
 
     fn project(key: u8) -> Project {
         Project {
@@ -830,8 +904,188 @@ pub(crate) mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn committed_history_survives_reordered_reads(
+            split in 3u128..12, tail in 1u128..8,
+            revisions in prop::collection::vec((1u64..30, any::<bool>()), 1..12),
+        ) {
+            history_reads(split, tail, &revisions);
+        }
+    }
+
+    fn row(key: u128, rev: u64) -> Entry {
+        Entry {
+            id: EntryId::from_u128(key),
+            rev,
+            full: Some(100),
+            reactions: vec![],
+            data: EntryData::Prompt {
+                prompt: Prompt::new(key.to_string()),
+                cause: PromptCause::User,
+            },
+        }
+    }
+
+    fn page(range: std::ops::Range<u128>) -> EntryPage {
+        EntryPage {
+            entries: range.map(|key| row(key, 0)).collect(),
+            before: None,
+            after: None,
+        }
+    }
+
+    fn history_reads(split: u128, tail: u128, revisions: &[(u64, bool)]) {
+        let thread = ThreadId::from_u128(1);
+        let entry = EntryId::from_u128(split);
+        let mut core = Core::default();
+        let handle = crate::SessionHandle::detached();
+        let mut watch = WatchRequest::new(handle.watch_thread(thread), thread);
+        let mut late = Vec::new();
+        let end = split + tail;
+        let body = |rev| Some((rev, row(split, rev).data));
+        for (step, session) in [SessionId(1), SessionId(1), SessionId(2)]
+            .into_iter()
+            .enumerate()
+        {
+            let event = if step == 1 {
+                watch = WatchRequest::new(handle.watch_thread(thread), thread);
+                assert!(core.update(Msg::Issued(watch)).is_empty());
+                reply(session, watch, None, Ok(()))
+            } else {
+                restore(session, Some(watch))
+            };
+            assert!(!core.update(Msg::Session(Box::new(event))).is_empty());
+            let mut baseline = page(split..end);
+            baseline.before = Some(entry);
+            core.ingestion.baseline(&baseline, None);
+            let mut reads = core.reads();
+            let old = reads
+                .request_page(thread, EntryAnchor::Before { entry })
+                .unwrap();
+            let download = reads.request_entry(thread, entry, None).unwrap();
+            for &(request, stale) in &late {
+                assert!(
+                    reads
+                        .page(request, Ok(page(1..split)), Scrollback)
+                        .is_none()
+                );
+                assert!(reads.finish_entry(stale, None, body(0)).is_none());
+            }
+            assert_eq!(core.transcript().items.len(), tail as usize);
+            assert_eq!(core.partials().len(), tail as usize);
+            late.push((old, download));
+        }
+        let (displaced, download) = late.pop().unwrap();
+        let mut reads = core.reads();
+        let around = EntryAnchor::Around {
+            entry: EntryId::from_u128(1),
+        };
+        let search = reads.request_page(thread, around).unwrap();
+        let (newest, latest) = revise_history(&mut core, watch, split, revisions, download);
+        let mut reads = core.reads();
+        let current = reads.request_entry(thread, entry, None).unwrap_or(latest);
+        assert!(reads.finish_entry(download, None, body(0)).is_none());
+        assert!(reads.finish_entry(current, None, body(newest)).is_some());
+        assert!(reads.finish_entry(current, None, None).is_none());
+        assert_eq!(core.partials().len(), tail as usize - 1);
+        check_history(&mut core, search, displaced, split..end, newest);
+    }
+
+    fn revise_history(
+        core: &mut Core,
+        watch: WatchRequest,
+        split: u128,
+        revisions: &[(u64, bool)],
+        download: crate::thread::Hydration,
+    ) -> (u64, crate::thread::Hydration) {
+        let mut newest = 0;
+        let mut stale = download;
+        for &(rev, deliver) in revisions {
+            newest = newest.max(rev);
+            let entries = vec![row(1, rev), row(2, rev), row(split, rev)];
+            let change = Change::Thread {
+                thread: watch.thread,
+                request: watch.id,
+                change: ThreadChange::Upsert(entries),
+            };
+            let event = SessionEvent::Change {
+                session: SessionId(2),
+                change,
+            };
+            assert!(!core.update(Msg::Session(Box::new(event))).is_empty());
+            if deliver
+                && let Some(read) =
+                    core.reads()
+                        .request_entry(watch.thread, EntryId::from_u128(split), None)
+            {
+                assert!(
+                    core.reads()
+                        .finish_entry(stale, None, Some((0, row(split, 0).data)))
+                        .is_none()
+                );
+                stale = read;
+            }
+        }
+        (newest, stale)
+    }
+
+    fn check_history(
+        core: &mut Core,
+        search: crate::thread::Read<EntryAnchor>,
+        displaced: crate::thread::Read<EntryAnchor>,
+        tail: std::ops::Range<u128>,
+        newest: u64,
+    ) {
+        use crate::thread::Installed;
+        let id = EntryId::from_u128;
+        let split = tail.start;
+        let thread = core.thread().unwrap();
+        let mut reads = core.reads();
+        let Some(Ok(Installed::Around(_, mut window, _))) =
+            reads.page(search, Ok(page(1..split)), Viewport(None))
+        else {
+            panic!("missing window")
+        };
+        let after = EntryAnchor::After {
+            entry: id(split - 1),
+        };
+        let later = reads.request_page(thread, after).unwrap();
+        assert!(matches!(
+            reads.page(later, Ok(page(tail.clone())), Viewport(Some(&mut window))),
+            Some(Ok(Installed::Later(_)))
+        ));
+        let older = reads
+            .request_page(thread, EntryAnchor::Before { entry: id(split) })
+            .unwrap();
+        for stale in [search, displaced, later] {
+            assert!(reads.page(stale, Ok(page(1..split)), Scrollback).is_none());
+        }
+        let mut middle = page(2..split);
+        middle.before = Some(id(2));
+        assert!(matches!(
+            reads.page(older, Ok(middle), Scrollback),
+            Some(Ok(Installed::Earlier))
+        ));
+        let first = reads
+            .request_page(thread, EntryAnchor::Before { entry: id(2) })
+            .unwrap();
+        assert!(matches!(
+            reads.page(first, Ok(page(1..2)), Scrollback),
+            Some(Ok(Installed::Earlier))
+        ));
+        assert!(reads.page(older, Ok(page(1..split)), Scrollback).is_none());
+        for transcript in [&*window, core.transcript()] {
+            assert_eq!(transcript.items.len(), (tail.end - 1) as usize);
+            for key in 1..tail.end {
+                let expected = if key <= 2 || key == split { newest } else { 0 };
+                assert_eq!(transcript.entry_revision(id(key)), Some(expected));
+            }
+        }
+    }
+
     fn snapshot() -> Box<viz_protocol::ThreadSnapshot> {
-        use viz_protocol::{AttachmentCapabilities, EntryPage, ThreadSnapshot, ThreadState};
+        use viz_protocol::{AttachmentCapabilities, ThreadSnapshot, ThreadState};
         Box::new(ThreadSnapshot {
             page: EntryPage {
                 entries: Vec::new(),

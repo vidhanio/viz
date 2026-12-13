@@ -6985,6 +6985,7 @@ dependencies = [
  "uuid",
  "viz-protocol",
  "viz-rpc",
+ "viz-transcript",
 ]
 
 [[package]]

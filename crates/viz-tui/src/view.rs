@@ -27,6 +27,7 @@ pub struct Document {
 
 pub fn document(app: &mut App, width: u16) -> Document {
     let context = super::transcript::RenderContext {
+        fold: super::transcript::visible(&app.core),
         cwd: app.state.as_ref().map(|state| state.cwd.as_str()),
         subagents: app
             .state
@@ -89,6 +90,7 @@ pub fn document(app: &mut App, width: u16) -> Document {
 
 pub fn final_transcript(app: &mut App, width: u16) -> Vec<RenderedRow> {
     let context = super::transcript::RenderContext {
+        fold: super::transcript::visible(&app.core),
         cwd: app.state.as_ref().map(|state| state.cwd.as_str()),
         subagents: app
             .state
@@ -120,7 +122,9 @@ fn status(app: &App, width: u16) -> Vec<Line<'static>> {
             Span::styled("Starting thread…", theme::dim()),
         ])
     } else if app.working() && app.request().is_none() {
-        let label = app.transcript.running_tool().unwrap_or("Working");
+        let label = super::transcript::visible(&app.core)
+            .running_tool()
+            .unwrap_or("Working");
         let elapsed_ms = app.run_started.map_or(0, |at| {
             i64::try_from(Instant::now().duration_since(at).as_millis()).unwrap_or(i64::MAX)
         });

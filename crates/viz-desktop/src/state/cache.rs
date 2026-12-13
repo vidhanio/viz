@@ -2,11 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use viz_client::protocol::{
-    Entry, EntryAnchor, EntryId, GitBranch, ThreadId, ThreadState, Worktree,
-};
+use viz_client::protocol::{EntryId, GitBranch, ThreadId, ThreadState, Worktree};
 
-use super::{AsyncSlot, Ticket, composer_state::DraftData, transcript::Transcript};
+use super::{AsyncSlot, composer_state::DraftData, transcript::Transcript};
 
 /// A Git project's branches and worktrees loaded on demand for checkout menus.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -21,93 +19,17 @@ pub struct Checkouts {
 /// thread.
 #[derive(Debug, Clone, Default)]
 pub struct OpenThread {
-    /// Committed transcript window and live uncommitted ACP tail.
-    pub transcript: Transcript,
     /// Latest watched thread state, once received from the server.
     pub state: Option<ThreadState>,
     /// True after selecting the thread until its initial view arrives.
     pub loading: bool,
     /// Detached search window while the watched transcript continues updating.
     pub history: Option<HistoryWindow>,
-    /// Outstanding viewport request and the entries observed while waiting.
-    pub pending_history: Option<PendingHistory>,
     /// Per-attachment inline preview fetch lifecycle, keyed by attachment id.
     ///
     /// Decoded GPU textures live outside the pure model in `ShellWidgets`,
     /// strictly scoped to the active open thread.
     pub media_slots: HashMap<viz_protocol::BlobDigest, AsyncSlot<()>>,
-}
-
-impl OpenThread {
-    /// Retains entries delivered by the watch while a history page is pending.
-    pub fn observe_entries(&mut self, entries: &[Entry]) {
-        if let Some(pending) = &mut self.pending_history {
-            pending.observe(entries);
-        }
-    }
-
-    /// Replaces stale page rows with the newer entries the watch delivered
-    /// while the page was in flight.
-    pub fn reconcile_page(&self, entries: &mut [Entry]) {
-        if let Some(pending) = &self.pending_history {
-            pending.reconcile(entries);
-        }
-    }
-}
-
-/// One history page read: the page position and the ticket identifying its
-/// reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HistoryRequest {
-    pub anchor: EntryAnchor,
-    pub ticket: Ticket,
-}
-
-/// One outstanding history page request and the entries observed while it was
-/// in flight.
-#[derive(Debug, Clone)]
-pub struct PendingHistory {
-    request: HistoryRequest,
-    observed: HashMap<EntryId, Entry>,
-}
-
-impl PendingHistory {
-    #[must_use]
-    pub fn new(request: HistoryRequest) -> Self {
-        Self {
-            request,
-            observed: HashMap::new(),
-        }
-    }
-
-    #[must_use]
-    pub const fn request(&self) -> HistoryRequest {
-        self.request
-    }
-
-    /// Retains the newest revision of every entry delivered while waiting.
-    pub fn observe<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) {
-        for entry in entries {
-            if self
-                .observed
-                .get(&entry.id)
-                .is_none_or(|known| entry.rev > known.rev)
-            {
-                self.observed.insert(entry.id, entry.clone());
-            }
-        }
-    }
-
-    /// Replaces page rows that are older than an observed revision.
-    pub fn reconcile(&self, entries: &mut [Entry]) {
-        for entry in entries.iter_mut() {
-            if let Some(newer) = self.observed.get(&entry.id)
-                && newer.rev > entry.rev
-            {
-                *entry = newer.clone();
-            }
-        }
-    }
 }
 
 /// Search-centered transcript and its exclusive forward cursor.
@@ -169,13 +91,6 @@ impl EnvState {
             .is_some_and(|(open, _)| *open == id)
         {
             self.open_thread = None;
-        }
-    }
-
-    /// Cancels the open thread's outstanding history page request.
-    pub fn cancel_pending_history(&mut self) {
-        if let Some((_, open)) = &mut self.open_thread {
-            open.pending_history = None;
         }
     }
 

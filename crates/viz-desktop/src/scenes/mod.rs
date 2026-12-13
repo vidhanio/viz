@@ -86,7 +86,8 @@ mod tests {
                         .map(|summary| summary.title.clone())
                 });
                 let open = selected_id.and_then(|id| desktop.model.cache.open_thread(id));
-                let timeline_items = open.map_or(0, |thread| thread.transcript.items.len());
+                let timeline_items =
+                    open.map_or(0, |_| desktop.model.core.transcript().items.len());
                 let pending_requests = open
                     .and_then(|thread| thread.state.as_ref())
                     .map_or(0, |state| state.requests.len());
@@ -94,8 +95,9 @@ mod tests {
                     name,
                     selected_thread,
                     timeline_items,
-                    reactions: open
-                        .map_or_else(Vec::new, |thread| scene_reactions(&thread.transcript)),
+                    reactions: open.map_or_else(Vec::new, |_| {
+                        scene_reactions(desktop.model.core.transcript())
+                    }),
                     draft_len: desktop.widgets.draft.text.len(),
                     draft_pills: desktop.widgets.draft_outline.pills.len(),
                     palette_open: desktop.model.palette.open,

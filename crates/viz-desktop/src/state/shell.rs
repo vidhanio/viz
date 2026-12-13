@@ -2,7 +2,7 @@
 //!
 //! Zero Rune types, channels, or I/O handles live here.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use viz_client::{
     placement::LaunchSettings,
@@ -49,7 +49,7 @@ pub struct EntryFetch {
     pub entry: EntryId,
     /// The timeline item key the entry renders under.
     pub key: String,
-    pub ticket: super::Ticket,
+    pub read: viz_client::thread::Hydration,
 }
 
 /// One inline attachment preview download, admitted for the media slot
@@ -84,8 +84,8 @@ pub struct MediaPromotion {
 /// connection drops or switches environments.
 #[derive(Debug, Clone, Default)]
 pub struct LiveSession {
-    /// In-flight content-plane entry hydrations keyed by `(thread, entry)`.
-    pub pending_entries: HashMap<(ThreadId, EntryId), super::Ticket>,
+    /// Occupied content download slots for the installed watch.
+    pub pending_entries: usize,
     /// Queued entry hydrations waiting for a concurrency slot.
     pub queued_entries: VecDeque<EntryFetch>,
     /// In-flight inline attachment preview fetches, each released when its
@@ -99,53 +99,24 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
-    /// Returns whether `(thread, entry)` is already pending or queued.
-    #[must_use]
-    pub fn has_entry_fetch(&self, thread: ThreadId, entry: EntryId) -> bool {
-        self.pending_entries.contains_key(&(thread, entry))
-            || self
-                .queued_entries
-                .iter()
-                .any(|queued| queued.thread == thread && queued.entry == entry)
-    }
-
-    /// Enqueues or starts an entry hydration up to
-    /// [`MAX_CONCURRENT_ENTRY_FETCHES`], returning `true` if it should dispatch
-    /// immediately.
-    pub fn request_entry(&mut self, fetch: EntryFetch) -> bool {
-        if self.has_entry_fetch(fetch.thread, fetch.entry) {
-            return false;
-        }
-        if self.pending_entries.len() < MAX_CONCURRENT_ENTRY_FETCHES {
-            self.pending_entries
-                .insert((fetch.thread, fetch.entry), fetch.ticket);
-            true
+    /// Start a download or queue it for the next free slot.
+    pub fn request_entry(&mut self, fetch: EntryFetch) -> Option<EntryFetch> {
+        if self.pending_entries < MAX_CONCURRENT_ENTRY_FETCHES {
+            self.pending_entries += 1;
+            Some(fetch)
         } else {
             self.queued_entries.push_back(fetch);
-            false
+            None
         }
     }
 
-    /// Marks `(thread, entry)` complete and promotes the next queued hydration
-    /// for `active_thread`, if any.
-    pub fn finish_entry(
-        &mut self,
-        thread: ThreadId,
-        entry: EntryId,
-        active_thread: Option<ThreadId>,
-    ) -> Option<EntryFetch> {
-        self.pending_entries.remove(&(thread, entry));
-        if self.pending_entries.len() >= MAX_CONCURRENT_ENTRY_FETCHES {
-            return None;
+    /// Pass the completed download's slot to the next visible request.
+    pub fn finish_entry(&mut self) -> Option<EntryFetch> {
+        let next = self.queued_entries.pop_front();
+        if next.is_none() {
+            self.pending_entries -= 1;
         }
-        while let Some(next) = self.queued_entries.pop_front() {
-            if active_thread == Some(next.thread) {
-                self.pending_entries
-                    .insert((next.thread, next.entry), next.ticket);
-                return Some(next);
-            }
-        }
-        None
+        next
     }
 
     /// Enqueues or starts an inline media fetch up to

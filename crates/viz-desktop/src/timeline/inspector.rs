@@ -520,18 +520,13 @@ fn output_scroll(key: &str, output: El, max_h: f32, stick_bottom: bool, theme: &
 fn full_output_status(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> Option<El> {
     let (entry, full) = tool.provenance.partial_entry()?;
     if full <= viz_client::protocol::limits::AUTO_HYDRATE_ENTRY_BYTES {
-        return desktop
-            .model
-            .connection
-            .live
-            .has_entry_fetch(desktop.model.selection.selected()?, entry)
-            .then(|| {
-                text("Loading full output…")
-                    .font(theme.small)
-                    .color(theme.muted)
-                    .px(S10)
-                    .py(S6)
-            });
+        return desktop.model.core.hydrating(entry).then(|| {
+            text("Loading full output…")
+                .font(theme.small)
+                .color(theme.muted)
+                .px(S10)
+                .py(S6)
+        });
     }
     let key = tool.key.clone();
     let title = format!("{} output", tool.name);

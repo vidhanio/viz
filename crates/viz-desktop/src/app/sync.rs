@@ -7,14 +7,14 @@ use viz_client::{
     catalog::{CatalogEffect, Choices, Request},
     core::{Effect, GitEffect, Msg, Target},
     protocol::{
-        Entry, EntryId, LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState,
-        ThreadStatus, ThreadSummary,
+        LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState, ThreadStatus,
+        ThreadSummary,
     },
     session::WatchRequest,
 };
 
 use super::Desktop;
-use crate::state::{PaneSwitch, Transcript, requests::pending_ids, thread_title};
+use crate::state::{PaneSwitch, requests::pending_ids, thread_title};
 
 impl Desktop {
     /// Handles a sequenced event emitted by [`viz_client::SessionHandle`].
@@ -56,7 +56,7 @@ impl Desktop {
                 self.finish_mutation(tx, false);
             }
             Effect::Catalog(effect) => self.on_catalog(effect, tx),
-            Effect::Watched(change) => self.on_session_change(change, tx),
+            Effect::Watched(change, _) => self.on_session_change(change, tx),
             Effect::Watch(thread) => self.watch_pane(thread, tx),
             Effect::Switch(environment, thread) => {
                 self.reset_git();
@@ -195,8 +195,7 @@ impl Desktop {
     }
 
     fn watch_pane(&mut self, thread: ThreadId, tx: Option<&mut Tx>) {
-        self.model.cache.cancel_pending_history();
-        self.model.connection.live.pending_entries.clear();
+        self.model.connection.live.pending_entries = 0;
         self.model.connection.live.queued_entries.clear();
         self.model.timeline.entry_actions.clear();
         let id = self.session().watch_thread(thread);
@@ -219,7 +218,6 @@ impl Desktop {
 
     fn handle_connected(&mut self, mut tx: Option<&mut Tx>) {
         self.model.connection.reset_session();
-        self.model.cache.cancel_pending_history();
         self.fetch_levels();
         if let Some(baseline) = self.model.core.live() {
             self.show_thread(baseline.thread, true, tx.as_deref_mut());
@@ -237,16 +235,19 @@ impl Desktop {
             Change::Workspace { .. } | Change::Harnesses | Change::Git { .. } => {}
             Change::ThreadSnapshot { thread, state, .. } => {
                 self.show_thread(thread, false, tx.as_deref_mut());
-                self.apply_thread_view(
-                    thread,
-                    ThreadPage {
-                        entries: &state.page.entries,
-                        before: state.page.before,
-                        reset: true,
-                    },
-                    tx.as_deref_mut(),
-                );
-                self.apply_thread_state(thread, state.state, true, tx.as_deref_mut());
+                self.model.cache.retain_open_thread(thread);
+                let open = self.model.cache.open_thread_mut(thread);
+
+                open.history = None;
+                open.loading = false;
+                open.media_slots.clear();
+                self.model.connection.live.pending_media.clear();
+                self.model.connection.live.queued_media.clear();
+                if self.model.selection.selected() == Some(thread) {
+                    self.end_history_recall();
+                    self.continue_message_jump(tx.as_deref_mut());
+                }
+                self.apply_thread_state(thread, state.state, tx.as_deref_mut());
                 self.finish_mutation(tx, false);
             }
             Change::Thread { thread, change, .. } => {
@@ -265,7 +266,7 @@ impl Desktop {
         match change {
             ThreadChange::Reset => false,
             ThreadChange::State(state) => {
-                self.apply_thread_state(thread, *state, false, tx);
+                self.apply_thread_state(thread, *state, tx);
                 false
             }
             ThreadChange::Live(delta) => {
@@ -285,15 +286,13 @@ impl Desktop {
                 {
                     self.model.timeline.unseen_activity = true;
                 }
-                self.apply_thread_view(
-                    thread,
-                    ThreadPage {
-                        entries: &entries,
-                        before: None,
-                        reset: false,
-                    },
-                    tx,
-                );
+                let open = self.model.cache.open_thread_mut(thread);
+                if let Some(window) = &mut open.history {
+                    window.transcript.revise(&entries);
+                }
+                if self.model.selection.selected() == Some(thread) {
+                    self.continue_message_jump(tx);
+                }
                 true
             }
         }
@@ -324,17 +323,16 @@ impl Desktop {
 
         self.abort_draft_writes();
         self.model.connection.reset_session();
-        self.model.cache.cancel_pending_history();
     }
 
     fn apply_thread_state(
         &mut self,
         thread: ThreadId,
         mut state: ThreadState,
-        baseline: bool,
+
         mut tx: Option<&mut Tx>,
     ) {
-        let live = state.live.take();
+        state.live = None;
         let active = self.model.selection.selected() == Some(thread);
         let gone: Vec<_> = self
             .model
@@ -357,9 +355,6 @@ impl Desktop {
                 .state
                 .as_ref()
                 .is_some_and(|prior| prior.requests != state.requests);
-        if baseline {
-            open.transcript.sync_acp(live.as_ref());
-        }
         open.state = Some(state);
         if deck_changed && let Some(tx) = &mut tx {
             tx.animated();
@@ -448,49 +443,9 @@ impl Desktop {
     }
 
     fn apply_thread_live(&mut self, thread: ThreadId, delta: LiveDelta) {
-        let open = self.model.cache.open_thread_mut(thread);
-        open.transcript.apply_live_delta(delta);
+        self.model.core.transcript_mut().apply_live_delta(delta);
         if self.model.selection.selected() == Some(thread) && self.model.timeline.far_from_bottom {
             self.model.timeline.unseen_activity = true;
-        }
-    }
-
-    fn apply_thread_view(&mut self, thread: ThreadId, page: ThreadPage<'_>, tx: Option<&mut Tx>) {
-        let ThreadPage {
-            entries,
-            before,
-            reset,
-        } = page;
-        if reset {
-            let cache = &mut self.model.cache;
-            if let Some(open) = cache.open_thread_existing_mut(thread) {
-                open.pending_history = None;
-            }
-            cache.retain_open_thread(thread);
-        }
-        let open = self.model.cache.open_thread_mut(thread);
-        if reset {
-            let mut transcript = Transcript::from_entries(entries.iter(), before);
-            transcript.committed_full_rev = open.transcript.committed_full_rev.wrapping_add(1);
-            transcript.live_rev = open.transcript.live_rev.wrapping_add(1);
-            open.transcript = transcript;
-            open.history = None;
-            open.loading = false;
-            open.media_slots.clear();
-            self.model.connection.live.pending_media.clear();
-            self.model.connection.live.queued_media.clear();
-            if self.model.selection.selected() == Some(thread) {
-                self.end_history_recall();
-            }
-        } else {
-            open.transcript.append(entries.iter());
-            if let Some(window) = &mut open.history {
-                window.transcript.revise(entries);
-            }
-            open.observe_entries(entries);
-        }
-        if self.model.selection.selected() == Some(thread) {
-            self.continue_message_jump(tx);
         }
     }
 
@@ -515,14 +470,6 @@ impl Desktop {
             crate::platform::spawn_notify(&rt, thread.id, thread_title(thread), body);
         }
     }
-}
-
-/// One transcript page applied to a thread's open view.
-#[derive(Clone, Copy)]
-struct ThreadPage<'a> {
-    entries: &'a [Entry],
-    before: Option<EntryId>,
-    reset: bool,
 }
 
 const fn notice_tone(severity: viz_client::protocol::NoticeSeverity) -> crate::ui::Tone {

@@ -17,7 +17,7 @@ use crate::{
     platform::{AttachmentSource, LoadedAttachments},
     state::{
         AttachmentTarget, CompletionChoice, CompletionKind, DraftAttachment, DraftCursor, Model,
-        PaneSwitch, Picker, TimelineItem, Transcript, completion_choice_at, completion_count,
+        PaneSwitch, Picker, TimelineItem, completion_choice_at, completion_count,
         completion_model_choice, completion_token_at, matching_models,
         shell::ActiveTarget,
         step_index,
@@ -525,11 +525,11 @@ impl Desktop {
                         self.model.selection.switch = PaneSwitch::Cut;
                         tx.animated();
                         let open = self.model.cache.open_thread_mut(thread);
-                        open.transcript = Transcript::default();
+
                         open.state = None;
                         open.loading = true;
                         open.history = None;
-                        open.pending_history = None;
+
                         tx.focus("draft", false);
                         self.update_core(viz_client::core::Msg::Open(thread), Some(tx));
                     }
