@@ -1,15 +1,6 @@
 //! Submitting a prompt at most once, whatever happens to the connection that
 //! carries it.
-//!
-//! Every launch or send carries an idempotency key. When its outcome is
-//! [`SubmissionOutcome::Unknown`] (the connection dropped, or the reply was
-//! lost), the client puts the prompt back where the user can resubmit it, and
-//! [`submission_id`] reuses the earlier key for an unchanged resubmission, so
-//! the server runs it once.
 
-use std::io;
-
-use sha2::{Digest, Sha256};
 use viz_protocol::{
     CreateProject, IdempotencyKey, LaunchIdentity, LaunchThread, Launched, SendInput, Sent,
     ThreadId, rpc::ErrorCode,
@@ -29,15 +20,8 @@ pub enum AttachmentTarget {
     Thread(ThreadId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SubmissionKey {
-    pub environment: String,
-    pub target: AttachmentTarget,
-    pub id: IdempotencyKey,
-}
-
 /// A prompt on its way to the server.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Submission {
     /// Launches a thread; `register` first registers its
     /// `placement.project`, for a directory not yet a project.
@@ -57,7 +41,7 @@ pub enum SubmissionOutcome {
     Sent(Sent),
     /// The server refused the request; resubmitting it unchanged would fail
     /// again.
-    Rejected(String),
+    Rejected(Error),
     /// The server may or may not have run it; resubmit under the same key.
     Unknown,
 }
@@ -109,7 +93,7 @@ impl Submission {
                     | ErrorCode::UNAUTHORIZED
                     | ErrorCode::METHOD_NOT_FOUND,
                 ..
-            } => SubmissionOutcome::Rejected(crate::report(&error)),
+            } => SubmissionOutcome::Rejected(error),
             Error::Closed(_) => SubmissionOutcome::Unknown,
             Error::Connect { .. }
             | Error::Ssh { .. }
@@ -126,45 +110,5 @@ impl Submission {
                 SubmissionOutcome::Unknown
             }
         })
-    }
-}
-
-/// The idempotency key for a request with `fingerprint`: the key of the
-/// attempt recorded in `retry` when it was the same request, else a new one.
-/// Records the attempt in `retry`.
-pub fn submission_id(
-    retry: &mut Option<(IdempotencyKey, [u8; 32])>,
-    fingerprint: [u8; 32],
-) -> IdempotencyKey {
-    let id = retry
-        .as_ref()
-        .filter(|(_, previous)| *previous == fingerprint)
-        .map_or_else(IdempotencyKey::generate, |(id, _)| id.clone());
-    *retry = Some((id.clone(), fingerprint));
-    id
-}
-
-/// Hashes the wire parameters, including the digests of referenced attachments.
-///
-/// # Panics
-///
-/// Panics if the provided parameters cannot be encoded.
-#[must_use]
-pub fn fingerprint(environment: &str, params: &impl serde::Serialize) -> [u8; 32] {
-    let mut hash = SubmissionHash(Sha256::new());
-    postcard::to_io(&(environment, params), &mut hash).expect("submission parameters encode");
-    hash.0.finalize().into()
-}
-
-struct SubmissionHash(Sha256);
-
-impl io::Write for SubmissionHash {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }

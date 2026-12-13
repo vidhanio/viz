@@ -184,10 +184,6 @@ fn stop_style(stop_reason: &StopReason) -> Style {
     }
 }
 
-pub fn prompt_lines(text: &str) -> Vec<Line<'static>> {
-    prompt_lines_with_attachments(text, &[])
-}
-
 fn prompt_lines_with_attachments(
     text: &str,
     attachments: &[(String, String)],

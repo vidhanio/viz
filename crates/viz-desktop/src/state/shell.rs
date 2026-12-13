@@ -208,7 +208,7 @@ impl NewThread {
     /// default.
     pub fn set_project(&mut self, project: Option<&Project>) {
         self.launch
-            .set_project(project.map(|project| project.path.clone()), false);
+            .set_project(project.map(|project| project.path.clone()));
     }
 }
 

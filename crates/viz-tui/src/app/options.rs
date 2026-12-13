@@ -315,11 +315,14 @@ pub(super) fn open_setting(app: &mut App, id: &str) {
 }
 
 pub fn registered_project(app: &App) -> Option<String> {
-    match &app.state {
-        Some(state) => state.project.clone(),
-        None if app.settings.register => None,
-        None => app.settings.project.clone(),
+    if let Some(state) = &app.state {
+        return state.project.clone();
     }
+    let path = app.settings.project.as_ref()?;
+    app.core
+        .workspace()
+        .project(path)
+        .map(|project| project.path.clone())
 }
 
 pub fn open_worktrees(app: &mut App) {

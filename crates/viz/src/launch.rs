@@ -183,7 +183,9 @@ impl Accepted {
                 run: Some(sent.run),
                 key,
             }),
-            (SubmissionOutcome::Rejected(detail), _) => Err(Error::Rejected(detail)),
+            (SubmissionOutcome::Rejected(detail), _) => {
+                Err(Error::Rejected(viz_client::report(&detail)))
+            }
             (SubmissionOutcome::Unknown | SubmissionOutcome::Sent(_), _) => {
                 Err(Error::Unconfirmed { key })
             }

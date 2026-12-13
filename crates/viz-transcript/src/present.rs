@@ -11,6 +11,9 @@ use viz_protocol::{
     UsageCost, WorkItem,
 };
 
+/// A prompt is awaiting acknowledgement under its original key.
+pub const DELIVERY_UNCONFIRMED: &str = "Delivery unconfirmed. Retrying on reconnect.";
+
 const HEAD_UNAVAILABLE: &str = "Git HEAD unavailable";
 
 /// Compact warning for a checkout whose HEAD could not be read.

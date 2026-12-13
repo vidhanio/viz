@@ -6,11 +6,8 @@ use std::ops::Range;
 use viz_client::protocol::{EntryId, FileSearchMatch, SearchHit, ThreadId};
 pub use viz_client::{
     AttachmentTarget,
-    draft::{DraftAttachment, DraftData, DraftPill},
+    draft::{DraftAttachment, DraftData, DraftPill, PROMPT_CHAR_LIMIT},
 };
-
-/// Maximum prompt characters before warning and disabling Send.
-pub const PROMPT_CHAR_LIMIT: usize = 200_000;
 /// Soft character threshold showing a non-blocking length caution badge.
 pub const PROMPT_WARN_LIMIT: usize = 160_000;
 

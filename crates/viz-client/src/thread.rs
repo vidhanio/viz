@@ -56,8 +56,6 @@ impl Read<EntryAnchor> {
 /// Facts about newly committed rows.
 #[derive(Debug, Default)]
 pub struct Committed {
-    /// A new prompt was folded.
-    pub prompt_committed: bool,
     /// Latest answer after an answer-bearing change.
     pub last_answer: Option<String>,
     /// Latest cost reported by a newly completed run.
@@ -127,9 +125,6 @@ impl Ingestion {
         for entry in entries {
             if self.transcript.has_entry(entry.id) {
                 continue;
-            }
-            if matches!(entry.data, EntryData::Prompt { .. }) {
-                facts.prompt_committed = true;
             }
             if let EntryData::Run(end) = &entry.data
                 && let Some(cost) = end.usage.as_ref().and_then(|usage| usage.cost.clone())

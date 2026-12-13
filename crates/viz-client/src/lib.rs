@@ -46,9 +46,7 @@ pub use crate::{
         Change, ConnectedThread, HydrateThreadState, LiveConnection, SessionEvent, SessionHandle,
         WatchId,
     },
-    submission::{
-        AttachmentTarget, Submission, SubmissionKey, SubmissionOutcome, fingerprint, submission_id,
-    },
+    submission::{AttachmentTarget, Submission, SubmissionOutcome},
 };
 
 /// Monotonic identity for one live connection.

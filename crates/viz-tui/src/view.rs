@@ -34,12 +34,9 @@ pub fn document(app: &mut App, width: u16) -> Document {
             .as_ref()
             .map_or(&[], |state| state.subagents.as_slice()),
     };
-    let mut rows = app.transcript.render_rows(
-        width,
-        app.options,
-        context,
-        super::transcript::Render::Live(app.pending_prompt.as_deref()),
-    );
+    let mut rows =
+        app.transcript
+            .render_rows(width, app.options, context, super::transcript::Render::Live);
 
     let mut bottom: Vec<Line<'static>> = Vec::new();
     let mut cursor: Option<(usize, u16)> = None;
@@ -115,7 +112,7 @@ fn status(app: &App, width: u16) -> Vec<Line<'static>> {
             Span::styled(format!("{spinner} "), theme::warning()),
             Span::styled(format!("Reconnecting · {reason}"), theme::warning()),
         ])
-    } else if app.launching {
+    } else if app.core.launching() {
         Line::from(vec![
             Span::styled(format!("{spinner} "), theme::accent()),
             Span::styled("Starting thread…", theme::dim()),

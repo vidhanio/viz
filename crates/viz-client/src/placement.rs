@@ -24,8 +24,6 @@ use crate::options::{ModelLevels, OptionRole, select_option};
 pub struct LaunchSettings {
     /// The project directory new threads run in.
     pub project: Option<String>,
-    /// Whether `project` must be registered before the first launch.
-    pub register: bool,
     /// Explicitly chosen harness id; `None` uses the server default.
     pub harness: Option<String>,
     /// Exact model value.
@@ -182,9 +180,8 @@ impl LaunchSettings {
     }
 
     /// Chooses the project; the checkout reverts to its own directory.
-    pub fn set_project(&mut self, project: Option<String>, register: bool) {
+    pub fn set_project(&mut self, project: Option<String>) {
         self.project = project;
-        self.register = register;
         self.worktree = None;
         self.remote_base = false;
     }

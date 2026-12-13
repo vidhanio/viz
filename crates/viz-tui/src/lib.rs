@@ -117,6 +117,7 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
                 | Effect::Git(_)
                 | Effect::Action(_)
                 | Effect::Draft(_)
+                | Effect::Submission(_)
                 | Effect::Catalog(_) => {}
             }
             app.apply_effect(effect);

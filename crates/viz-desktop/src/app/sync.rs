@@ -56,6 +56,7 @@ impl Desktop {
                 self.finish_mutation(tx, false);
             }
             Effect::Action(effect) => self.on_action(effect, tx),
+            Effect::Submission(effect) => self.on_submission(effect, tx),
             Effect::Draft(effect) => self.on_draft(effect, tx),
             Effect::Catalog(effect) => self.on_catalog(effect, tx),
             Effect::Watched(change, _) => self.on_session_change(change, tx),
@@ -293,6 +294,27 @@ impl Desktop {
         self.finish_mutation(tx, false);
     }
 
+    fn on_submission(&mut self, effect: viz_client::draft::SubmissionEffect, tx: Option<&mut Tx>) {
+        use viz_client::draft::SubmissionEffect;
+        let detail = match effect {
+            SubmissionEffect::Run(job) => {
+                self.spawn_rpc(
+                    move |live| async move { job.run(&live.client).await },
+                    |desktop, tx, msg| {
+                        desktop.update_core(Msg::Submission(msg), Some(tx));
+                        desktop.finish_mutation(Some(tx), false);
+                    },
+                );
+                return;
+            }
+            SubmissionEffect::Failed(error) => viz_client::report(&error),
+            SubmissionEffect::Unknown => viz_transcript::present::DELIVERY_UNCONFIRMED.into(),
+        };
+        if let Some(tx) = tx {
+            self.show_toast(tx, "Submission", Some(detail), crate::ui::Tone::Danger);
+        }
+    }
+
     fn watch_pane(&mut self, thread: ThreadId, tx: Option<&mut Tx>) {
         self.model.connection.live.pending_entries = 0;
         self.model.connection.live.queued_entries.clear();
@@ -397,7 +419,6 @@ impl Desktop {
     }
 
     fn disconnected(&mut self) {
-        self.recover_submissions_direct();
         self.model.timeline.entry_actions.clear();
         self.model.palette.invalidate();
         self.model.palette.pages.request = None;

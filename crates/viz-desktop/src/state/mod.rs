@@ -27,7 +27,7 @@ pub mod requests;
 pub mod shell;
 pub mod sidebar;
 pub mod sidebar_outline;
-pub mod submission;
+
 pub use viz_client::Ticket;
 
 pub use self::async_slot::AsyncSlot;
@@ -126,8 +126,6 @@ pub struct Model {
     pub git: git::GitState,
     /// Issues every request [`Ticket`].
     pub tickets: Ticket,
-    pub submissions:
-        std::collections::HashMap<submission::SubmissionKey, submission::PendingSubmission>,
     /// Connection status, endpoint, active session, and environment roster.
     pub core: viz_client::core::Core,
     pub connection: ConnectionState,
@@ -166,7 +164,7 @@ impl Model {
         Self {
             git: git::GitState::default(),
             tickets: Ticket::default(),
-            submissions: std::collections::HashMap::new(),
+
             core: viz_client::core::Core::default(),
             connection: ConnectionState::default(),
             cache: EnvState::default(),
@@ -189,14 +187,14 @@ impl Model {
     /// placed from [`Self::launch_dir`] as the TUI and CLI place theirs.
     #[must_use]
     pub fn draft_here(&self) -> NewThread {
-        let (project, register) = viz_client::placement::resolve(
+        let (project, _) = viz_client::placement::resolve(
             self.core.workspace().projects(),
             &self.launch_dir,
             None,
             self.core.same_host(),
         );
         let mut draft = NewThread::new(None);
-        draft.launch.set_project(project, register);
+        draft.launch.set_project(project);
         draft
     }
 
@@ -403,15 +401,7 @@ impl Model {
 
     #[must_use]
     pub fn launch_sending(&self) -> bool {
-        self.selection
-            .new_thread()
-            .is_some_and(|draft| self.submission_pending(AttachmentTarget::Draft(draft.id)))
-    }
-
-    fn submission_pending(&self, target: AttachmentTarget) -> bool {
-        self.submissions
-            .keys()
-            .any(|key| key.environment == self.active_env_key() && key.target == target)
+        self.core.launching()
     }
 
     pub fn editable_launch(&mut self) -> Option<&mut NewThread> {
@@ -453,31 +443,16 @@ impl Model {
     /// Whether the composer can submit the current draft.
     #[must_use]
     pub fn can_send(&self, text: &str) -> bool {
-        if text.chars().count() > PROMPT_CHAR_LIMIT {
-            return false;
-        }
-        if text.trim().is_empty() {
-            return false;
-        }
-        if self.submissions.keys().any(|key| {
-            key.environment == self.active_env_key() && self.attachment_target() == Some(key.target)
-        }) {
-            return false;
-        }
-        let ready = if self.selection.new_thread().is_some() || self.selection.selected().is_some()
-        {
+        let launch = self.selection.new_thread().map(|draft| &draft.launch);
+        let ready = if launch.is_some() || self.selection.selected().is_some() {
             self.can_attach()
         } else {
-            self.connected()
-                && self.core.workspace().has_projects()
-                && !self.core.catalog().listing()
-                && self.resolve_launch_harness(None).is_some()
+            self.core.workspace().has_projects()
         };
         ready
-            && self.selection.new_thread().is_none_or(|thread| {
-                !self.core.catalog().listing()
-                    && self.resolve_launch_harness(Some(thread)).is_some()
-            })
+            && self
+                .core
+                .can_submit(text, self.composer.draft.attachments.len(), launch)
     }
 
     /// The harness a launch draft or the Home composer would start, as

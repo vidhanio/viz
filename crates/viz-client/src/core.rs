@@ -14,7 +14,7 @@ use viz_protocol::{
 use crate::{
     Error, SessionId,
     catalog::{Catalog, CatalogEffect, Reply, Request},
-    draft::{DraftEffect, DraftMsg, DraftSync},
+    draft::{DraftEffect, DraftMsg, DraftSync, PendingSubmission},
     session::{Change, SessionEvent, WatchId, WatchRequest},
     workspace::WorkspaceReplica,
 };
@@ -31,7 +31,7 @@ pub struct Core {
     environments: Vec<Environment>,
     workspace: WorkspaceReplica,
     target: Target,
-    drafts: DraftSync,
+    pub(crate) drafts: DraftSync,
     after_flush: Option<AfterFlush>,
     parked: std::collections::HashMap<String, DraftSync>,
     watch: Watch,
@@ -164,6 +164,8 @@ pub struct Online {
 /// An input to [`Core::update`].
 #[derive(Debug)]
 pub enum Msg {
+    /// Submit the current draft or complete an attempt.
+    Submission(crate::draft::SubmissionMsg),
     /// Editor changes, timers and draft RPC replies.
     Draft(Box<DraftMsg>),
     Retry,
@@ -199,6 +201,8 @@ pub enum Msg {
 /// What a frontend does after a [`Core::update`].
 #[derive(Debug)]
 pub enum Effect {
+    /// Prompt delivery and recovery.
+    Submission(crate::draft::SubmissionEffect),
     /// Draft work or admitted editor content.
     Draft(DraftEffect),
     Endpoint,
@@ -316,7 +320,7 @@ impl Core {
         &self.drafts
     }
 
-    /// Park a late file or recovered submission in its original environment.
+    /// Park a late file in its original environment.
     pub fn parked_draft(
         &mut self,
         environment: String,
@@ -380,6 +384,54 @@ impl Core {
         Effect::Switch(environment, thread)
     }
 
+    /// Whether a delivery is outstanding for the visible launch.
+    #[must_use]
+    pub fn launching(&self) -> bool {
+        let Target::Launch(id) = self.target else {
+            return false;
+        };
+        self.drafts
+            .submission(id)
+            .is_some_and(PendingSubmission::active)
+    }
+
+    /// Whether the current composer can submit, before any local file reads.
+    #[must_use]
+    pub fn can_submit(
+        &self,
+        text: &str,
+        files: usize,
+        launch: Option<&crate::placement::LaunchSettings>,
+    ) -> bool {
+        if self.online().is_none()
+            || text.chars().count() > crate::draft::PROMPT_CHAR_LIMIT
+            || (text.trim().is_empty() && files == 0)
+        {
+            return false;
+        }
+        if let Target::Thread(thread) = self.target
+            && (launch.is_some() || self.drafts.open_id() != Some(DraftId::for_thread(thread)))
+        {
+            return false;
+        }
+        if let Some(id) = self.drafts.open_id()
+            && let Some(pending) = self.drafts.submission(id)
+        {
+            return pending.retryable();
+        }
+        match self.target() {
+            Target::Thread(_) => true,
+            Target::Launch(_) | Target::Home => {
+                !self.catalog().listing()
+                    && crate::placement::launch_harness(
+                        launch.and_then(|settings| settings.harness.as_deref()),
+                        self.catalog().harnesses(),
+                    )
+                    .is_some()
+            }
+        }
+    }
+
     fn draft(&mut self, msg: DraftMsg) -> Vec<Effect> {
         if matches!(msg, DraftMsg::Quit) {
             return self.flush(AfterFlush::Quit);
@@ -420,7 +472,7 @@ impl Core {
         effects
     }
 
-    fn fold(&mut self, msg: Msg) -> Vec<Effect> {
+    pub(crate) fn fold(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::Action(action) => {
                 let session = self.online().map(|online| online.session);
@@ -435,6 +487,7 @@ impl Core {
             Msg::Directory(request) => directory::Job::issue(self, request),
             Msg::DirectoryReply(reply, project) => reply.apply(self, project),
             Msg::Draft(msg) => self.draft(*msg),
+            Msg::Submission(msg) => msg.apply(self),
             Msg::Catalog(request) => self.request_catalog(request),
             Msg::CatalogReply(reply, project) => self.catalog_reply(*reply, project.as_deref()),
             Msg::Retry => {
@@ -826,7 +879,7 @@ impl Core {
                 self.replace_catalog(harnesses);
                 effects.push(Effect::Connected);
                 self.drafts
-                    .connected(&self.workspace, &previous, &mut effects);
+                    .connected(session, &self.workspace, &previous, &mut effects);
                 if let Some(baseline) = thread {
                     effects.push(self.watched(Change::ThreadSnapshot {
                         request: baseline.request,

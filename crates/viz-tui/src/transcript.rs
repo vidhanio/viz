@@ -41,9 +41,9 @@ pub struct RenderContext<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub enum Render<'a> {
+pub enum Render {
     Committed,
-    Live(Option<&'a str>),
+    Live,
 }
 
 #[derive(Debug, Default)]
@@ -70,10 +70,10 @@ impl Transcript {
         width: u16,
         options: render::Options,
         context: RenderContext<'_>,
-        view: Render<'_>,
+        view: Render,
     ) -> Vec<RenderedRow> {
         let fold = context.fold;
-        let include_live = matches!(view, Render::Live(_));
+        let include_live = matches!(view, Render::Live);
         let mut out = Vec::new();
         push_notes(&mut out, &self.notes, None, width);
         let history_len = if include_live {
@@ -118,10 +118,7 @@ impl Transcript {
             let hidden = fold.items[history_len].key();
             push_notes(&mut out, &self.notes, Some(hidden), width);
         }
-        if let Render::Live(pending_prompt) = view {
-            if let Some(prompt) = pending_prompt {
-                push_lines(&mut out, &render::prompt_lines(prompt), width);
-            }
+        if include_live {
             for item in &fold.acp_partial {
                 let lines = render::item(item, options, context.cwd, context.subagents, width);
                 push_lines(&mut out, &lines, width);

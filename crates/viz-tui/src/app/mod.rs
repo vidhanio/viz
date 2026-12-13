@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     future::Future,
     path::PathBuf,
     time::{Duration, Instant},
@@ -9,25 +9,23 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
-    Change, Client, Error, LiveConnection, SessionEvent, SessionHandle, Submission,
-    SubmissionOutcome,
+    Change, Client, Error, LiveConnection, SessionEvent, SessionHandle,
     catalog::{CatalogEffect, Choices, Reply, Request},
     content,
     core::{
         Core, Effect, GitEffect, Msg,
         directory::{DirectoryEffect, Request as DirectoryRequest},
     },
-    draft::{DraftAttachment, DraftData, DraftEffect, DraftMsg, DraftTasks, encode},
-    fingerprint, placement,
+    draft::{DraftAttachment, DraftEffect, DraftMsg, DraftTasks, SubmissionEffect, SubmissionMsg},
+    placement,
     protocol::{
         EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileSearchMatch, FormValue,
-        GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey, Launched, ListEnvironments,
-        OptionValue, PromptRef, RemoveWorktree, RequestBodyView, RunRequest, SearchThreads,
-        SendInput, StopScope, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
-        UsageCost, Worktree, WorktreeTarget, limits,
+        GitDiff, GitStatus, Harness, HarnessRequestId, ListEnvironments, OptionValue, PromptRef,
+        RemoveWorktree, RequestBodyView, RunRequest, SearchThreads, StopScope, ThreadChange,
+        ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree, WorktreeTarget,
+        limits,
     },
     session::WatchRequest,
-    submission_id,
     thread::{Committed, Hydration, Paging, Read},
 };
 use viz_transcript::present;
@@ -69,19 +67,8 @@ pub enum Action {
 }
 
 #[derive(Debug)]
-pub struct Submitted {
-    thread: Option<ThreadId>,
-    draft: DraftData,
-    attachments: Vec<DraftAttachment>,
-    fingerprint: [u8; 32],
-}
-
-#[derive(Debug)]
 pub enum Update {
-    Submitted {
-        id: IdempotencyKey,
-        outcome: SubmissionOutcome,
-    },
+    Submitted(SubmissionMsg),
     History {
         read: Read<EntryAnchor>,
         page: viz_client::Result<EntryPage>,
@@ -156,13 +143,6 @@ pub struct Answering {
     pub error: Option<String>,
 }
 
-/// Submission attempts parked per environment.
-#[derive(Debug, Default)]
-pub struct Submissions {
-    submissions: HashMap<IdempotencyKey, Submitted>,
-    retry: Option<(IdempotencyKey, [u8; 32])>,
-}
-
 pub struct App {
     /// Runtime handles for debounce effects.
     pub timers: DraftTasks,
@@ -192,8 +172,6 @@ pub struct App {
 
     pub screen: Screen,
     pub control: Vec<String>,
-    pub launching: bool,
-    pub pending_prompt: Option<String>,
     pub quit_armed: Option<Instant>,
     pub focused: bool,
     pub run_started: Option<Instant>,
@@ -203,9 +181,7 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     pub title_shown: Option<String>,
     pub editor_width: u16,
-    pub draft: Submissions,
     pub handle: SessionHandle,
-    pub parked: HashMap<String, Submissions>,
     pub updates: mpsc::UnboundedSender<(viz_client::SessionId, Update)>,
     pub quit: Quit,
 }
@@ -268,8 +244,6 @@ impl App {
 
             screen: Screen::Keep,
             control: Vec::new(),
-            launching: false,
-            pending_prompt: None,
             quit_armed: None,
             focused: true,
             run_started: None,
@@ -279,10 +253,8 @@ impl App {
             notice: None,
             title_shown: None,
             editor_width: 80,
-            draft: Submissions::default(),
             timers: DraftTasks::default(),
             handle,
-            parked: HashMap::new(),
             updates,
             quit: Quit::Running,
         }
@@ -296,7 +268,7 @@ impl App {
 
     pub fn animating(&self) -> bool {
         self.working()
-            || self.launching
+            || self.core.launching()
             || self.core.failure().is_some()
             || agents::active_agents(self) > 0
     }
@@ -416,22 +388,14 @@ impl App {
         let home = matches!(msg, Msg::Home);
         let previous = self.core.environment().map(str::to_owned);
         let effects = self.core.update(msg);
-        if let Some(name) = previous
-            && let Some(next) = self.core.environment()
-            && name != next
-        {
-            let draft = self.parked.remove(next).unwrap_or_default();
+        if previous.as_deref() != self.core.environment() || home || self.core.thread() != old {
             self.reset_view();
-            self.parked
-                .insert(name, std::mem::replace(&mut self.draft, draft));
-        } else if home || self.core.thread() != old {
-            self.reset_view();
-        }
-        if self.core.thread() != old && self.core.thread().is_some() {
-            self.draft_msg(DraftMsg::Present);
         }
         for effect in effects {
             self.apply_effect(effect);
+        }
+        if self.core.thread() != old && self.core.thread().is_some() {
+            self.draft_msg(DraftMsg::Present);
         }
     }
 
@@ -441,6 +405,7 @@ impl App {
             Effect::Watched(change, committed) => self.on_change(change, committed),
             Effect::Action(effect) => self.on_action(effect),
             Effect::Directory { .. } => self.resume_draft(),
+            Effect::Submission(effect) => self.on_submission(effect),
             Effect::Draft(effect) => self.on_draft(effect),
             Effect::Catalog(effect) => self.on_catalog(effect),
             Effect::Watch(thread) => {
@@ -493,6 +458,20 @@ impl App {
         }
     }
 
+    fn on_submission(&mut self, effect: SubmissionEffect) {
+        match effect {
+            SubmissionEffect::Run(job) => self.fetch("submit", move |client| async move {
+                Ok(Update::Submitted(job.run(&client).await))
+            }),
+            SubmissionEffect::Failed(error) => {
+                self.on_failed("submit", &viz_client::report(&error));
+            }
+            SubmissionEffect::Unknown => {
+                self.flash(present::DELIVERY_UNCONFIRMED);
+            }
+        }
+    }
+
     fn on_git(&mut self, effect: GitEffect) {
         match effect {
             GitEffect::Watch(thread) => {
@@ -521,16 +500,11 @@ impl App {
     }
 
     fn disconnected(&mut self) {
-        self.pending_prompt = None;
         self.previous = None;
-        self.launching = false;
-        for (id, submitted) in std::mem::take(&mut self.draft.submissions) {
-            self.restore_submission(submitted, Some(id));
-        }
     }
 
     pub fn resolve_project(&mut self) {
-        (self.settings.project, self.settings.register) = placement::resolve(
+        (self.settings.project, _) = placement::resolve(
             self.core.workspace().projects(),
             &self.cwd,
             self.settings.project.as_deref(),
@@ -561,7 +535,7 @@ impl App {
         }
 
         match update {
-            Update::Submitted { id, outcome } => self.on_submitted(id, outcome),
+            Update::Submitted(msg) => self.update_core(Msg::Submission(msg)),
             Update::History { read, page } => {
                 match self.core.reads().page(read, page, Paging::Scrollback) {
                     Some(Ok(_)) => self.load_rows(),
@@ -791,9 +765,6 @@ impl App {
     }
 
     fn apply_ingested(&mut self, ingested: Committed) {
-        if ingested.prompt_committed {
-            self.pending_prompt = None;
-        }
         if let Some(answer) = ingested.last_answer {
             self.last_answer = Some(answer);
         }
@@ -894,9 +865,6 @@ impl App {
 
     /// Snapshot the editor after a local change.
     pub fn track_draft(&mut self) {
-        if self.launching {
-            return;
-        }
         self.resume_draft();
         let mut data = self.editor.draft();
         data.attachments.clone_from(&self.attachments);
@@ -922,7 +890,6 @@ impl App {
             DraftEffect::Launch(settings) => {
                 self.settings = Settings {
                     title: self.settings.title.take(),
-                    register: self.settings.register,
                     ..*settings
                 };
                 self.fetch_levels();
@@ -1012,7 +979,7 @@ impl App {
         self.run_started = None;
         self.cost = None;
         self.last_answer = None;
-        self.pending_prompt = None;
+
         if self.core.live().is_none() {
             self.previous = None;
         }
@@ -1553,154 +1520,26 @@ impl App {
             command::run(self, command, &args);
             return;
         }
-        if self.launching {
-            self.flash("Starting the thread…");
+        self.editor.prepare_submission();
+        self.track_draft();
+        let launch = self
+            .core
+            .thread()
+            .is_none()
+            .then(|| Box::new(self.settings.clone()));
+        if !self.core.can_submit(
+            self.editor.text(),
+            self.attachments.len(),
+            launch.as_deref(),
+        ) {
+            self.flash("Cannot submit this draft yet.");
             return;
         }
-        if self.live().is_none() {
-            self.on_failed("submit", "not connected");
-            return;
-        }
-        let draft = self.editor.submit_draft();
-        let submitted = draft.clone();
-        if !draft.text.trim().is_empty() {
-            crate::history::append(&draft.text);
+        if !self.editor.text().trim().is_empty() {
+            crate::history::append(self.editor.text());
         }
         self.completion = None;
-        let attachments = std::mem::take(&mut self.attachments);
-        let (prompt, pending_display) = Self::prompt(&draft, &attachments);
-        let (submission, fingerprint) = self.submission(prompt, pending_display);
-        let id = submission_id(&mut self.draft.retry, fingerprint);
-        self.draft.submissions.insert(
-            id.clone(),
-            Submitted {
-                thread: self.core.thread(),
-                draft: submitted,
-                attachments: attachments.clone(),
-                fingerprint,
-            },
-        );
-        self.fetch("submit", move |client| async move {
-            let outcome = submission.submit(&client, id.clone(), &attachments).await;
-            Ok(Update::Submitted { id, outcome })
-        });
-        if self.core.thread().is_some() {
-            self.track_draft();
-        }
-    }
-
-    fn submission(
-        &mut self,
-        prompt: viz_client::protocol::Prompt,
-        pending_display: String,
-    ) -> (Submission, [u8; 32]) {
-        let environment = self.environment().to_owned();
-        if let Some(thread) = self.core.thread() {
-            if !self.working() {
-                self.pending_prompt = Some(pending_display);
-            }
-            let input = SendInput {
-                thread,
-                prompt: Some(prompt),
-                request_id: None,
-            };
-            let fingerprint = fingerprint(&environment, &input);
-            return (Submission::Send(input), fingerprint);
-        }
-        let launch = self.settings.launch(Some(prompt));
-        let fingerprint = fingerprint(&environment, &(&launch, self.settings.register));
-        self.launching = true;
-        self.pending_prompt = Some(pending_display);
-        let submission = Submission::Launch {
-            launch: Box::new(launch),
-            register: self.settings.register,
-        };
-        (submission, fingerprint)
-    }
-
-    fn prompt(
-        draft: &DraftData,
-        attachments: &[DraftAttachment],
-    ) -> (viz_client::protocol::Prompt, String) {
-        let mut prompt = encode(draft);
-        for attachment in attachments {
-            prompt.append_attachment(attachment.reference());
-        }
-        let display = if draft.text.trim().is_empty() && !attachments.is_empty() {
-            attachments
-                .iter()
-                .map(|attachment| format!("📎 {}", attachment.name))
-                .collect::<Vec<_>>()
-                .join("  ")
-        } else {
-            draft.text.clone()
-        };
-        (prompt, display)
-    }
-
-    fn on_submitted(&mut self, id: IdempotencyKey, outcome: SubmissionOutcome) {
-        let Some(submitted) = self.draft.submissions.remove(&id) else {
-            return;
-        };
-        if submitted.thread.is_none() {
-            self.launching = false;
-        }
-        let action = if submitted.thread.is_some() {
-            "send"
-        } else {
-            "start the thread"
-        };
-        match outcome {
-            SubmissionOutcome::Created(Launched { thread, .. }) => {
-                self.draft.retry = None;
-                self.settings.register = false;
-                if let viz_client::core::Target::Launch(id) = self.core.target() {
-                    self.draft_msg(DraftMsg::Discard(id));
-                }
-                self.update_core(Msg::Open(thread));
-            }
-            SubmissionOutcome::Sent(_) => {
-                if self
-                    .draft
-                    .retry
-                    .as_ref()
-                    .is_some_and(|(retry, _)| *retry == id)
-                {
-                    self.draft.retry = None;
-                }
-            }
-            SubmissionOutcome::Rejected(error) => {
-                self.restore_submission(submitted, None);
-                self.say(Line::styled(
-                    format!("✗ Couldn’t {action}: {error}"),
-                    theme::error(),
-                ));
-            }
-            SubmissionOutcome::Unknown => {
-                self.restore_submission(submitted, Some(id));
-                self.say(Line::styled(
-                    format!(
-                        "✗ Couldn’t confirm the server got it, so it’s back in the editor. \
-                         Submit it unchanged to {action}; it won’t run twice."
-                    ),
-                    theme::error(),
-                ));
-            }
-        }
-    }
-
-    fn restore_submission(&mut self, submitted: Submitted, retry: Option<IdempotencyKey>) {
-        self.pending_prompt = None;
-        if self.core.thread() != submitted.thread
-            || !self.editor.is_empty()
-            || !self.attachments.is_empty()
-        {
-            return;
-        }
-        self.editor.set_draft(submitted.draft);
-        self.attachments = submitted.attachments;
-        self.track_draft();
-        self.draft.retry = retry.map(|id| (id, submitted.fingerprint));
+        self.update_core(Msg::Submission(SubmissionMsg::Submit(launch)));
     }
 
     fn stop(&mut self) {

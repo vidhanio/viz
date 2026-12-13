@@ -7,8 +7,8 @@ use rune::{TextEdit, Tx};
 use viz_client::{
     action::Action,
     commands::Surface,
-    draft::DraftMsg,
-    protocol::{Launched, Prompt, PromptRef, SearchFiles, SendInput, StopScope, ThreadId},
+    draft::SubmissionMsg,
+    protocol::{Prompt, PromptRef, SearchFiles, StopScope, ThreadId},
 };
 
 use crate::{
@@ -16,13 +16,8 @@ use crate::{
     platform::{AttachmentSource, LoadedAttachments},
     state::{
         AttachmentTarget, CompletionChoice, CompletionKind, DraftAttachment, DraftCursor, Model,
-        PaneSwitch, Picker, TimelineItem, completion_choice_at, completion_count,
-        completion_model_choice, completion_token_at, matching_models,
-        shell::ActiveTarget,
-        step_index,
-        submission::{
-            self, PendingSubmission, Submission, SubmissionKey, SubmissionOutcome, SubmissionTarget,
-        },
+        Picker, TimelineItem, completion_choice_at, completion_count, completion_model_choice,
+        completion_token_at, matching_models, step_index,
     },
     ui::NavKey,
 };
@@ -52,7 +47,33 @@ impl Desktop {
     /// Sends the draft; a busy thread is steered: its running turn stops and
     /// this input runs next.
     pub fn composer_send_input(&mut self, tx: &mut Tx) {
-        self.submit_composer_input(tx);
+        if !self.model.can_send(&self.widgets.draft.text) {
+            return;
+        }
+        self.ensure_editable_launch();
+        self.sync_open_draft();
+        let launch = self
+            .model
+            .selection
+            .new_thread()
+            .map(|draft| Box::new(draft.launch.clone()));
+        if let Some(thread) = self.model.selection.selected()
+            && self.model.composer.draft.attachments.is_empty()
+        {
+            let draft = self.open_draft_data();
+            self.model
+                .cache
+                .push_prompt_history(thread, viz_client::draft::encode(&draft));
+        }
+        self.model.composer.completion.reset();
+        self.model.composer.open_picker = None;
+        self.end_history_recall();
+        tx.scroll_to_bottom(self.model.timeline_page_key());
+        self.update_core(
+            viz_client::core::Msg::Submission(SubmissionMsg::Submit(launch)),
+            Some(tx),
+        );
+        self.finish_mutation(Some(tx), false);
     }
 
     /// Interrupts the selected thread's running turn and returns any pending
@@ -391,152 +412,6 @@ impl Desktop {
     pub(crate) fn end_history_recall(&mut self) {
         self.model.composer.history_cursor = None;
         self.model.composer.history_stash = None;
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one submit path validates, queues, and clears the draft atomically"
-    )]
-    fn submit_composer_input(&mut self, tx: &mut Tx) {
-        if !self.model.can_send(&self.widgets.draft.text) {
-            return;
-        }
-        self.ensure_editable_launch();
-        let mut submitted = self.take_open_draft();
-        let prompt = viz_client::draft::encode(&submitted);
-        let environment = self.model.active_env_key().to_owned();
-        let (target, request, fingerprint) = if let Some(thread) = self.model.selection.new_thread()
-        {
-            let harness = self
-                .model
-                .resolve_launch_harness(Some(thread))
-                .map(|runner| runner.id.clone());
-            let mut params = thread.launch.launch(Some(prompt));
-            params.placement.harness = harness;
-            // A saved draft does not keep the flag, so a path no project has
-            // yet is what needs registering.
-            let register = params
-                .placement
-                .project
-                .as_deref()
-                .is_some_and(|path| self.model.core.workspace().project(path).is_none());
-            let identity = submission::fingerprint(&environment, &params);
-            let target = SubmissionTarget::Launch(Box::new(thread.clone()));
-            (
-                target,
-                Submission::Launch {
-                    launch: Box::new(params),
-                    register,
-                },
-                identity,
-            )
-        } else if let Some(thread) = self.model.selection.selected() {
-            if submitted.attachments.is_empty() {
-                self.model.cache.push_prompt_history(thread, prompt.clone());
-            }
-            let input = SendInput {
-                thread,
-                prompt: Some(prompt),
-                request_id: None,
-            };
-            let identity = submission::fingerprint(&environment, &input);
-            (
-                SubmissionTarget::Thread(thread),
-                Submission::Send(input),
-                identity,
-            )
-        } else {
-            return;
-        };
-        let id = submission::submission_id(&mut submitted.retry_submission, fingerprint);
-        let key = SubmissionKey {
-            environment,
-            target: target.destination(),
-            id,
-        };
-        let attachments = submitted.attachments.clone();
-        self.model.submissions.insert(
-            key.clone(),
-            PendingSubmission {
-                target,
-                draft: submitted,
-            },
-        );
-        self.model.composer.completion.reset();
-        self.model.composer.open_picker = None;
-        self.model.composer.history_cursor = None;
-        self.model.composer.history_stash = None;
-        self.widgets.draft.clear();
-        self.update_draft_outline();
-        self.sync_open_draft();
-        tx.scroll_to_bottom(self.model.timeline_page_key());
-        self.spawn_submission(key, request, attachments, tx);
-        self.finish_mutation(Some(tx), false);
-    }
-
-    fn spawn_submission(
-        &mut self,
-        key: SubmissionKey,
-        request: Submission,
-        attachments: Vec<DraftAttachment>,
-        tx: &mut Tx,
-    ) {
-        let id = key.id.clone();
-        let key_done = key.clone();
-        let sent = self.spawn_rpc(
-            move |live| async move { request.submit(&live.client, id, &attachments).await },
-            move |desktop, tx, outcome| desktop.finish_submission_direct(key_done, outcome, tx),
-        );
-        if !sent {
-            self.finish_submission_direct(key, SubmissionOutcome::Unknown, tx);
-        }
-    }
-
-    fn finish_submission_direct(
-        &mut self,
-        key: SubmissionKey,
-        outcome: SubmissionOutcome,
-        tx: &mut Tx,
-    ) {
-        let Some(mut pending) = self.model.submissions.remove(&key) else {
-            return;
-        };
-        match outcome {
-            SubmissionOutcome::Created(Launched { thread, .. }) => {
-                if let SubmissionTarget::Launch(draft) = pending.target {
-                    self.draft_msg(DraftMsg::Discard(draft.id));
-                    if self
-                        .model
-                        .selection
-                        .new_thread()
-                        .is_some_and(|open| open.id == draft.id)
-                    {
-                        self.model.selection.target = ActiveTarget::Thread(thread);
-                        self.model.selection.switch = PaneSwitch::Cut;
-                        tx.animated();
-                        let open = self.model.cache.open_thread_mut(thread);
-
-                        open.state = None;
-                        open.loading = true;
-                        open.history = None;
-
-                        tx.focus("draft", false);
-                        self.update_core(viz_client::core::Msg::Open(thread), Some(tx));
-                        self.draft_msg(DraftMsg::Present);
-                        self.sync_open_draft();
-                    }
-                }
-            }
-            SubmissionOutcome::Sent(_) => {}
-            SubmissionOutcome::Rejected(detail) => {
-                pending.draft.retry_submission = None;
-                self.restore_submission_direct(key.environment, pending);
-                self.show_toast(tx, "Request failed", Some(detail), crate::ui::Tone::Danger);
-            }
-            SubmissionOutcome::Unknown => {
-                self.restore_submission_direct(key.environment, pending);
-            }
-        }
     }
 
     fn dispatch_file_search(&mut self, query: String) {

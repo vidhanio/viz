@@ -31,13 +31,15 @@ use std::{
 };
 
 mod lifecycle;
-
+mod submit;
 use bytes::Bytes;
 pub use lifecycle::{DraftEffect, DraftMsg, DraftTasks, Edit, Job};
 use serde::{Deserialize, Serialize};
+pub(crate) use submit::PendingSubmission;
+pub use submit::{PROMPT_CHAR_LIMIT, SubmissionEffect, SubmissionMsg};
 use viz_protocol::{
-    BlobDigest, DeleteDraft, Draft, DraftBody, DraftId, DraftTarget, DraftWritten, IdempotencyKey,
-    Prompt, PromptAttachment, PromptRef, SaveDraft, ThreadId,
+    BlobDigest, DeleteDraft, Draft, DraftBody, DraftId, DraftTarget, DraftWritten, Prompt,
+    PromptAttachment, PromptRef, SaveDraft, ThreadId,
 };
 
 use crate::{
@@ -216,9 +218,6 @@ impl DraftAttachment {
 /// or draft.
 #[derive(Debug, Clone, Default)]
 pub struct DraftData {
-    /// Submission key and payload fingerprint retained after an uncertain
-    /// reply.
-    pub retry_submission: Option<(IdempotencyKey, [u8; 32])>,
     /// Markdown prompt text (including pill label spans).
     pub text: String,
     /// Atomic inline chips and their stable reference identities.
@@ -486,6 +485,7 @@ struct Open {
 /// One visible editor and every unacknowledged change in its environment.
 #[derive(Debug, Default)]
 pub struct DraftSync {
+    submissions: BTreeMap<DraftId, PendingSubmission>,
     open: Option<Open>,
     writes: BTreeMap<DraftId, Pending>,
     timers: BTreeMap<DraftId, Ticket>,
@@ -503,8 +503,11 @@ impl DraftSync {
         self.open.as_ref().map(|open| open.id)
     }
 
-    /// Destination for a recovered submission or files arriving offscreen.
+    /// Destination for files arriving offscreen.
     pub(crate) fn parked_mut(&mut self, id: DraftId) -> &mut DraftData {
+        if let Some(pending) = self.submissions.get_mut(&id) {
+            pending.edited();
+        }
         self.local.entry(id).or_default()
     }
 
@@ -588,10 +591,12 @@ impl DraftSync {
             .and_then(|pending| pending.draft.as_ref())
             .or_else(|| self.file_launches.get(&id));
         let mut data = self.local.get(&id).cloned().unwrap_or_default();
-        if let Some(draft) = draft
-            && data.is_empty()
+        if data.is_empty()
+            && let Some(prompt) = draft
+                .map(|draft| &draft.prompt)
+                .or_else(|| self.submission(id)?.original())
         {
-            data = decode(&draft.prompt);
+            data = decode(prompt);
         }
         self.open = Some(Open {
             id,
@@ -620,7 +625,7 @@ impl DraftSync {
             overrides.apply(&mut settings, *saved.clone());
             out.push(Effect::Draft(DraftEffect::Launch(Box::new(settings))));
         }
-        if !data.is_empty() || data.retry_submission.is_some() {
+        if !data.is_empty() {
             out.push(Effect::Draft(DraftEffect::Show(data)));
         }
         self.refresh(workspace, out);
@@ -667,6 +672,7 @@ impl DraftSync {
             }
             self.cancel(id, out);
             self.local.remove(&id);
+            self.submissions.remove(&id);
             self.writes.remove(&id);
             self.reads.remove(&id);
         }
@@ -674,8 +680,13 @@ impl DraftSync {
         self.refresh(workspace, out);
     }
 
+    pub(crate) fn submission(&self, id: DraftId) -> Option<&PendingSubmission> {
+        self.submissions.get(&id)
+    }
+
     pub(crate) fn connected(
         &mut self,
+        session: SessionId,
         workspace: &WorkspaceReplica,
         previous: &WorkspaceReplica,
         out: &mut Vec<Effect>,
@@ -687,6 +698,9 @@ impl DraftSync {
             .filter(|id| workspace.summary(*id).is_none())
             .collect();
         self.follow(workspace, &removed, out);
+        for (&draft, pending) in &mut self.submissions {
+            out.push(pending.issue(draft, session, self.tickets.next()));
+        }
         let ids: Vec<_> = self.writes.keys().copied().collect();
         for id in ids {
             match &self.writes[&id].state {
@@ -766,12 +780,20 @@ impl DraftSync {
         } else {
             self.file_launches.remove(&id);
         }
-        if data.attachments.is_empty() && data.retry_submission.is_none() {
+        if let Some(pending) = self.submissions.get_mut(&id)
+            && (open.prompt != draft.prompt
+                || pending.files_changed(&data)
+                || open.target.as_ref() != Some(&draft.target))
+        {
+            pending.edited();
+        }
+        if data.attachments.is_empty() {
             self.local.remove(&id);
         } else {
             self.local.insert(id, data);
         }
         if open.prompt == draft.prompt && (blank || open.target.as_ref() == Some(&draft.target)) {
+            open.target = Some(draft.target);
             return;
         }
         open.prompt.clone_from(&draft.prompt);
@@ -800,24 +822,13 @@ impl DraftSync {
         pending.draft = draft;
     }
 
-    fn write(
-        &mut self,
-        id: DraftId,
-        draft: Option<Draft>,
-        workspace: &WorkspaceReplica,
-        out: &mut Vec<Effect>,
-    ) {
+    fn discard(&mut self, id: DraftId, workspace: &WorkspaceReplica, out: &mut Vec<Effect>) {
         self.cancel(id, out);
-        if draft.is_none() {
-            self.file_launches.remove(&id);
-            self.local.remove(&id);
-        }
+        self.file_launches.remove(&id);
+        self.local.remove(&id);
         let base = match self.open.as_mut().filter(|open| open.id == id) {
             Some(open) => {
-                open.prompt = draft
-                    .as_ref()
-                    .map(|draft| draft.prompt.clone())
-                    .unwrap_or_default();
+                open.prompt = Prompt::default();
                 let mut base = open.saved.clone();
                 if base.revision.is_none() {
                     base.revision = workspace.draft_summary(id).map(|summary| summary.revision);
@@ -829,7 +840,7 @@ impl DraftSync {
                 prompt: None,
             },
         };
-        self.record(id, draft, base);
+        self.record(id, None, base);
         self.dispatch(id, out);
     }
 
@@ -981,11 +992,13 @@ impl DraftSync {
         if open.prompt == prompt {
             return;
         }
+        if let Some(pending) = self.submissions.get_mut(&id) {
+            pending.edited();
+        }
         open.prompt = prompt;
         let mut data = decode(&open.prompt);
         if let Some(local) = self.local.get_mut(&id) {
             data.attachments.clone_from(&local.attachments);
-            data.retry_submission.clone_from(&local.retry_submission);
             local.clone_from(&data);
         }
         out.push(Effect::Draft(DraftEffect::Show(data)));
@@ -1010,8 +1023,13 @@ impl DraftSync {
                     self.dispatch(id, &mut out);
                 }
             }
-            DraftMsg::Discard(id) => self.write(id, None, workspace, &mut out),
-            DraftMsg::Recover(draft) => self.write(draft.id, Some(*draft), workspace, &mut out),
+            DraftMsg::Discard(id) => {
+                if let Some(pending) = self.submissions.get_mut(&id) {
+                    pending.edited();
+                }
+                self.discard(id, workspace, &mut out);
+            }
+
             DraftMsg::Saved {
                 draft,
                 ticket,

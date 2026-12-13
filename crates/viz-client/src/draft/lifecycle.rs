@@ -1,7 +1,7 @@
 //! Editor placement, local attachments and asynchronous draft work.
 use std::{collections::BTreeMap, time::Duration};
 
-use viz_protocol::{Draft, DraftBody, DraftId, DraftLaunch, DraftWritten, ReadDraft};
+use viz_protocol::{DraftBody, DraftId, DraftLaunch, DraftWritten, ReadDraft};
 
 use super::{DraftData, DraftWrite, write_draft};
 use crate::{
@@ -37,8 +37,6 @@ pub enum DraftMsg {
     Edit(Edit),
     /// A debounce timer elapsed.
     Due(DraftId, Ticket),
-    /// Restore a submission to its original destination.
-    Recover(Box<Draft>),
     /// Clear a discarded or submitted launch.
     Discard(DraftId),
     /// A read completed.

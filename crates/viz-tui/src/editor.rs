@@ -180,10 +180,14 @@ impl Editor {
     }
 
     pub fn submit(&mut self) -> String {
-        self.submit_draft().text
+        self.prepare_submission();
+        let text = std::mem::take(&mut self.text);
+        self.clear();
+        text
     }
 
-    pub fn submit_draft(&mut self) -> DraftData {
+    /// Expand paste markers and remember the prompt without consuming it.
+    pub fn prepare_submission(&mut self) {
         let remember = !self.text.trim().is_empty();
         let pastes = std::mem::take(&mut self.pastes);
         for (index, paste) in pastes.iter().enumerate().rev() {
@@ -200,13 +204,6 @@ impl Editor {
                 self.history.remove(0);
             }
         }
-        let draft = DraftData {
-            text: std::mem::take(&mut self.text),
-            pills: std::mem::take(&mut self.pills),
-            ..DraftData::default()
-        };
-        self.clear();
-        draft
     }
 
     pub fn backspace(&mut self) {

@@ -7,7 +7,7 @@ use rune::Tx;
 use viz_client::{
     core::Msg,
     draft::DraftMsg,
-    protocol::{Draft, DraftId, DraftTarget, Patch, ThreadId, UpdateThread, WorktreeTarget},
+    protocol::{DraftId, Patch, ThreadId, UpdateThread, WorktreeTarget},
     time::now_ms,
 };
 
@@ -15,9 +15,7 @@ use super::Desktop;
 use crate::{
     state::{
         DraftData, NewThread, PaneSwitch, Picker, draft_branch_options, home_project_options,
-        shell::ActiveTarget,
-        step_index,
-        submission::{PendingSubmission, SubmissionTarget},
+        shell::ActiveTarget, step_index,
     },
     ui::NavKey,
 };
@@ -195,30 +193,19 @@ impl Desktop {
     }
 
     pub(crate) fn leave_draft(&mut self) {
-        if self.model.launch_sending()
-            && !self.draft_is_empty()
-            && let Some(thread) = self.model.selection.new_thread()
-        {
-            let target = DraftTarget::Launch(Box::new(thread.launch.draft()));
-            let id = DraftId::new();
-            let data = self.take_open_draft();
-            self.save_draft_prompt(id, target, data.wire_prompt());
-            *self
-                .model
-                .core
-                .parked_draft(self.model.active_env_key().to_owned(), id) = data;
-        }
         self.model.composer.draft = DraftData::default();
         self.model.selection.target = ActiveTarget::default();
     }
 
-    pub(crate) fn sync_open_draft(&mut self) {
-        if self.model.launch_sending() {
-            return;
-        }
+    pub(crate) fn open_draft_data(&self) -> DraftData {
         let mut data = self.model.composer.draft.clone();
         data.text.clone_from(&self.widgets.draft.text);
         data.pills.clone_from(&self.widgets.draft_outline.pills);
+        data
+    }
+
+    pub(crate) fn sync_open_draft(&mut self) {
+        let data = self.open_draft_data();
         let launch = self
             .model
             .selection
@@ -234,87 +221,6 @@ impl Desktop {
 
     pub(crate) fn draft_msg(&mut self, msg: DraftMsg) {
         self.update_core(Msg::Draft(Box::new(msg)), None);
-    }
-
-    pub(crate) fn save_draft_prompt(
-        &mut self,
-        id: DraftId,
-        target: DraftTarget,
-        prompt: viz_client::protocol::Prompt,
-    ) {
-        if prompt.is_blank() {
-            return;
-        }
-        self.draft_msg(DraftMsg::Recover(Box::new(Draft {
-            id,
-            target,
-            prompt,
-            updated_at: now_ms(),
-        })));
-    }
-
-    pub(crate) fn recover_submissions_direct(&mut self) {
-        for (key, pending) in mem::take(&mut self.model.submissions) {
-            self.restore_submission_direct(key.environment, pending);
-        }
-    }
-
-    pub(crate) fn restore_submission_direct(
-        &mut self,
-        environment: String,
-        pending: PendingSubmission,
-    ) {
-        let active = self.model.active_env_key() == environment;
-        match pending.target {
-            SubmissionTarget::Launch(thread) => {
-                if active
-                    && self
-                        .model
-                        .selection
-                        .new_thread()
-                        .is_some_and(|open| open.id == thread.id)
-                {
-                    self.restore_active_draft_direct(pending.draft);
-                } else {
-                    if active {
-                        let target = DraftTarget::Launch(Box::new(thread.launch.draft()));
-                        let prompt = pending.draft.wire_prompt();
-                        self.save_draft_prompt(thread.id, target, prompt);
-                    }
-                    *self.model.core.parked_draft(environment, thread.id) = pending.draft;
-                }
-            }
-            SubmissionTarget::Thread(thread)
-                if active && self.model.selection.selected() == Some(thread) =>
-            {
-                self.restore_active_draft_direct(pending.draft);
-            }
-            SubmissionTarget::Thread(thread) => {
-                let saved = self
-                    .model
-                    .core
-                    .parked_draft(environment, DraftId::for_thread(thread));
-                prepend_draft(saved, pending.draft);
-                if active {
-                    let prompt = saved.wire_prompt();
-                    self.save_draft_prompt(
-                        DraftId::for_thread(thread),
-                        DraftTarget::Thread { thread },
-                        prompt,
-                    );
-                }
-            }
-        }
-    }
-
-    pub(crate) fn restore_active_draft_direct(&mut self, recovered: DraftData) {
-        let mut current = self.take_open_draft();
-        prepend_draft(&mut current, recovered);
-        let text = mem::take(&mut current.text);
-        let pills = mem::take(&mut current.pills);
-        self.model.composer.draft = current;
-        self.replace_draft_with_pills(&text, &pills);
-        self.sync_open_draft();
     }
 
     /// Switches to another environment and optionally opens `thread` there.
@@ -333,7 +239,7 @@ impl Desktop {
             }
             return;
         }
-        self.recover_submissions_direct();
+
         self.update_core(Msg::Switch(environment, thread), tx);
     }
 
@@ -687,32 +593,4 @@ pub fn reset_active_view(model: &mut crate::state::Model) {
     model.composer.lightbox = None;
     model.composer.history_cursor = None;
     model.composer.history_stash = None;
-}
-
-pub fn prepend_draft(current: &mut DraftData, mut recovered: DraftData) {
-    if current.is_empty() {
-        *current = recovered;
-        return;
-    }
-    if recovered.is_empty() {
-        return;
-    }
-    let sep = if recovered.text.is_empty() || current.text.is_empty() {
-        ""
-    } else {
-        "\n\n"
-    };
-    let shift = recovered.text.len() + sep.len();
-    for pill in &mut current.pills {
-        pill.range.start += shift;
-        pill.range.end += shift;
-    }
-    recovered.text.push_str(sep);
-    recovered.text.push_str(&current.text);
-    recovered.pills.append(&mut current.pills);
-    recovered.attachments.append(&mut current.attachments);
-    recovered.retry_submission = recovered
-        .retry_submission
-        .or_else(|| current.retry_submission.take());
-    *current = recovered;
 }
