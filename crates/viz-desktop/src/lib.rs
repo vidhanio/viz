@@ -323,7 +323,12 @@ fn poll_palette(desktop: &mut Desktop, clock: f64, tx: &mut Tx) -> bool {
     clippy::too_many_lines,
     reason = "application startup wires the session, model, and Rune runtime in one sequence"
 )]
-pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
+pub fn run(
+    runtime: tokio::runtime::Runtime,
+    config: Option<&Path>,
+    launch_dir: PathBuf,
+    rune_args: Vec<String>,
+) {
     let tooling = rune::tooling::Args::parse_from(rune_args.clone());
     let headless = tooling.headless();
     let preview = headless && tooling.scene.is_some();
@@ -343,7 +348,11 @@ pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
                 let endpoint = viz_config::Paths::client_state_dir(config)
                     .map_err(|error| error.to_string())
                     .and_then(|dir| {
-                        drafts = Some(viz_client::draft::Store::new(dir));
+                        drafts = Some(
+                            runtime
+                                .block_on(viz_client::draft::Store::open(&dir))
+                                .map_err(|error| error.to_string())?,
+                        );
                         Endpoint::from_connection(&client.server).map_err(|error| error.to_string())
                     });
                 (
@@ -400,7 +409,7 @@ pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
     } else {
         platform::install_notifications(ui.clone());
         let events = ui.clone();
-        let (session, connected) = SessionHandle::spawn(endpoint, None, move |event| {
+        let (session, connected) = SessionHandle::spawn(runtime, endpoint, None, move |event| {
             events.update(move |desktop, tx| desktop.on_session_event(event, tx));
         });
         if headless {

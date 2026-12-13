@@ -6975,6 +6975,7 @@ dependencies = [
  "infer",
  "mime_guess",
  "nucleo-matcher",
+ "postcard",
  "proptest",
  "serde",
  "serde_json",

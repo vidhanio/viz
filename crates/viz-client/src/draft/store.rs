@@ -15,8 +15,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 /// Shared by all environments on this client machine.
 #[derive(Debug, Clone)]
 pub struct Store {
-    dir: std::path::PathBuf,
-    pool: std::sync::Arc<tokio::sync::OnceCell<SqlitePool>>,
+    pool: SqlitePool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,20 +34,11 @@ struct Snapshot {
 }
 
 impl Store {
-    /// Resolve the store lazily on the first local effect.
-    #[must_use]
-    pub fn new(dir: std::path::PathBuf) -> Self {
-        Self {
-            dir,
-            pool: std::sync::Arc::default(),
-        }
-    }
-
     /// Open and migrate the configured client database.
     ///
     /// # Errors
     /// Returns directory, SQLite or migration failures.
-    async fn open(dir: &Path) -> Result<SqlitePool> {
+    pub async fn open(dir: &Path) -> Result<Self> {
         tokio::fs::create_dir_all(dir).await?;
         let pool = SqlitePool::connect_with(
             SqliteConnectOptions::new()
@@ -58,17 +48,17 @@ impl Store {
         )
         .await?;
         sqlx::migrate!().run(&pool).await?;
-        Ok(pool)
+        Ok(Self { pool })
     }
 
-    async fn load(pool: &SqlitePool, env: &str) -> Result<Vec<Snapshot>> {
+    async fn load(&self, env: &str) -> Result<Vec<Snapshot>> {
         let rows = sqlx::query!(
             r#"SELECT d.draft, settings, prompt, updated_at, revision, p.submission AS "submission?"
                FROM launch_drafts d LEFT JOIN pending_submissions p USING(environment, draft)
                WHERE d.environment = ?"#,
             env,
         )
-        .fetch_all(pool)
+        .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -76,23 +66,23 @@ impl Store {
                     id: row.draft.parse()?,
                     row: Row {
                         settings: serde_json::from_str(&row.settings)?,
-                        data: serde_json::from_str(&row.prompt)?,
+                        data: postcard::from_bytes(&row.prompt)?,
                         updated_at: row.updated_at,
                     },
                     revision: row.revision,
                     pending: row
                         .submission
                         .as_deref()
-                        .map(serde_json::from_str)
+                        .map(postcard::from_bytes)
                         .transpose()?,
                 })
             })
             .collect()
     }
 
-    async fn write(pool: &SqlitePool, env: &str, write: &Write) -> Result<Option<i64>> {
+    async fn write(&self, env: &str, write: &Write) -> Result<Option<i64>> {
         let id = write.id.to_string();
-        let mut tx = pool.begin().await?;
+        let mut tx = self.pool.begin().await?;
         if let Some(revision) = write.expected {
             let removed = sqlx::query!(
                 "DELETE FROM launch_drafts WHERE environment=? AND draft=? AND revision=?",
@@ -109,7 +99,7 @@ impl Store {
         let mut revision = None;
         if let Some(row) = &write.row {
             let settings = serde_json::to_string(&row.settings)?;
-            let prompt = serde_json::to_string(&row.data)?;
+            let prompt = postcard::to_stdvec(&row.data)?;
             let saved = sqlx::query!(
                 "INSERT INTO launch_drafts(environment, draft, settings, prompt, updated_at)
                  VALUES (?, ?, ?, ?, ?)",
@@ -123,12 +113,12 @@ impl Store {
             .await?;
             revision = Some(saved.last_insert_rowid());
             if let Some(pending) = &write.pending {
-                let json = serde_json::to_string(pending)?;
+                let submission = postcard::to_stdvec(pending)?;
                 sqlx::query!(
                     "INSERT INTO pending_submissions(environment,draft,submission) VALUES(?,?,?)",
                     env,
                     id,
-                    json
+                    submission
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -172,17 +162,10 @@ impl LocalJob {
     /// Execute the effect without a server connection.
     pub async fn run(self, store: &Store) -> DraftMsg {
         let environment = self.environment;
-        let pool = store.pool.get_or_try_init(|| Store::open(&store.dir)).await;
         let result = match self.write {
-            None => Completion::Loaded(match pool {
-                Ok(pool) => Store::load(pool, &environment).await,
-                Err(error) => Err(error),
-            }),
+            None => Completion::Loaded(store.load(&environment).await),
             Some(write) => {
-                let result = match pool {
-                    Ok(pool) => Store::write(pool, &environment, &write).await,
-                    Err(error) => Err(error),
-                };
+                let result = store.write(&environment, &write).await;
                 Completion::Saved(write, result)
             }
         };

@@ -87,6 +87,9 @@ struct Running {
 }
 
 async fn setup(start: Start) -> Result<Running, TuiError> {
+    let store = viz_client::draft::Store::open(&start.state_dir)
+        .await
+        .map_err(|error| TuiError::Fatal(error.to_string()))?;
     let (send_event, mut events) = mpsc::unbounded_channel();
     let handle = SessionHandle::start(Ok(start.endpoint), start.thread, move |event| {
         if let Err(error) = send_event.send(event) {
@@ -95,7 +98,6 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
     });
     let (updates, updates_rx) = mpsc::unbounded_channel();
     let mut app = App::new(start.cwd, start.settings, handle, updates);
-    let store = viz_client::draft::Store::new(start.state_dir);
     app.timers = viz_client::draft::DraftTasks::new(store.clone());
     app.editor.load_history(history::load());
     while app.core.online().is_none() {

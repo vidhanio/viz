@@ -186,7 +186,7 @@ impl Setup {
                 autostart::ensure(self.config.as_deref(), &self.endpoint()?)?;
                 let launch_dir = std::env::current_dir()
                     .map_err(|source| Error::Read("the current directory", source))?;
-                viz_desktop::run(self.config.as_deref(), launch_dir, args);
+                viz_desktop::run(Self::runtime()?, self.config.as_deref(), launch_dir, args);
                 Ok(Exit::Success)
             }
             Command::Config { json } => self.print_config(json),

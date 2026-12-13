@@ -5954,7 +5954,7 @@ struct Editor {
     core: Core,
     handle: SessionHandle,
     events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
-    text: String,
+    data: DraftData,
     due: Option<DraftMsg>,
 }
 
@@ -5968,11 +5968,13 @@ impl Editor {
             }
         });
         let mut editor = Self {
-            store: Store::new(viz_config::Paths::client_state_dir(Some(&daemon.config))?),
+            store: Store::open(&viz_config::Paths::client_state_dir(Some(&daemon.config))?)
+                .await
+                .map_err(anyhow::Error::from_boxed)?,
             core: Core::default(),
             handle,
             events,
-            text: String::new(),
+            data: DraftData::default(),
             due: None,
         };
         while editor.core.online().is_none() {
@@ -5994,7 +5996,7 @@ impl Editor {
                     let reply = job.run(&self.store).await;
                     work.extend(self.core.update(Msg::Draft(Box::new(reply))));
                 }
-                DraftEffect::Show(data) => self.text = data.text,
+                DraftEffect::Show(data) => self.data = data,
                 DraftEffect::Run(job) => {
                     let reply = job.run(self.handle.live().context("editor offline")?).await;
                     work.extend(self.core.update(Msg::Draft(Box::new(reply))));
@@ -6028,12 +6030,9 @@ impl Editor {
     }
 
     async fn type_text(&mut self, text: &str) -> Result<()> {
-        self.text = text.to_owned();
+        self.data.text = text.to_owned();
         self.act(Msg::Draft(Box::new(DraftMsg::Edit(Edit {
-            data: DraftData {
-                text: self.text.clone(),
-                ..DraftData::default()
-            },
+            data: self.data.clone(),
             launch: self.core.thread().is_none().then(Box::default),
             now: unix_ms(),
             surface: if self.core.online().is_none() {
@@ -6057,7 +6056,7 @@ impl Editor {
     }
 
     async fn shows(&mut self, text: &str) -> Result<()> {
-        while self.text != text {
+        while self.data.text != text {
             self.follow().await?;
         }
         Ok(())
@@ -6107,11 +6106,18 @@ async fn offline_launch_survives_a_lost_reply_and_a_newer_edit() -> Result<()> {
         while tui.core.online().is_some() {
             tui.follow().await?;
         }
+        let file = viz_client::draft::DraftAttachment::new(
+            "note.txt".into(),
+            "text/plain".into(),
+            "hello".into(),
+        );
+        tui.data.attachments.push(file.clone());
         tui.type_and_save("launch once").await?;
         drop(tui);
         server = daemon.spawn()?;
         let mut desktop = Editor::open(&daemon, Msg::Launch(id)).await?;
-        ensure!(desktop.text == "launch once");
+        ensure!(desktop.data.text == "launch once");
+        ensure!(desktop.data.attachments == [file]);
         let socket = daemon.root.path().join("drop.sock");
         let listener = tokio::net::UnixListener::bind(&socket)?;
         let upstream = daemon.socket.clone();
@@ -6130,7 +6136,7 @@ async fn offline_launch_survives_a_lost_reply_and_a_newer_edit() -> Result<()> {
         };
         let mut retry = Editor::open(&daemon, Msg::Draft(Box::new(resume))).await?;
         ensure!(retry.core.drafts().open_id() == Some(id));
-        ensure!(retry.text == "keep this newer edit" && retry.core.retry_launch());
+        ensure!(retry.data.text == "keep this newer edit" && retry.core.retry_launch());
         let live = retry.handle.live().context("no retry connection")?;
         retry.submit(&live.client).await?;
         let threads = live.client.request(&ListThreads::default()).await?.threads;
@@ -6141,7 +6147,7 @@ async fn offline_launch_survives_a_lost_reply_and_a_newer_edit() -> Result<()> {
         );
         ensure!(retry.core.thread() == Some(thread));
         let reopened = Editor::open(&daemon, Msg::Launch(id)).await?;
-        ensure!(reopened.text == "keep this newer edit" && !reopened.core.retry_launch());
+        ensure!(reopened.data.text == "keep this newer edit" && !reopened.core.retry_launch());
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -6245,12 +6251,12 @@ async fn two_editors_follow_one_draft() -> Result<()> {
         {
             tui.follow().await?;
         }
-        ensure!(tui.text == "typed, not yet saved");
+        ensure!(tui.data.text == "typed, not yet saved");
         tui.type_and_save("typed, now saved").await?;
         desktop.shows("typed, now saved").await?;
 
         let reopened = Editor::open(&daemon, Msg::Open(thread)).await?;
-        ensure!(reopened.text == "typed, now saved");
+        ensure!(reopened.data.text == "typed, now saved");
         Ok::<_, anyhow::Error>(())
     })
     .await

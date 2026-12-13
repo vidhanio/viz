@@ -310,30 +310,12 @@ impl SessionHandle {
     /// resolves. Dropping it does not stop the loop.
     #[must_use]
     pub fn spawn(
+        runtime: tokio::runtime::Runtime,
         endpoint: std::result::Result<Endpoint, String>,
         selected: Option<ThreadId>,
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> (Self, std::sync::mpsc::Receiver<()>) {
         let (first_tx, first_rx) = std::sync::mpsc::channel();
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                tracing::error!(
-                    error = &error as &dyn std::error::Error,
-                    "could not start the connection runtime"
-                );
-                on_event(SessionEvent::Fatal(format!(
-                    "Couldn’t start the connection thread: {error}"
-                )));
-                if let Err(error) = first_tx.send(()) {
-                    tracing::debug!(%error, "the session startup waiter was dropped");
-                }
-                return (Self::detached(), first_rx);
-            }
-        };
         let (handle, wiring) = Self::attach(runtime.handle().clone());
         let session = Session::new(
             wiring,
