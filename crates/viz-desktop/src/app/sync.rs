@@ -5,7 +5,10 @@ use rune::Tx;
 use viz_client::{
     Change, SessionEvent,
     catalog::{CatalogEffect, Choices, Request},
-    core::{Effect, GitEffect, Msg, Target},
+    core::{
+        Effect, GitEffect, Msg, Target,
+        directory::{DirectoryEffect, Job, Request as DirectoryRequest},
+    },
     protocol::{LiveDelta, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary},
     session::WatchRequest,
 };
@@ -35,7 +38,7 @@ impl Desktop {
         }
     }
 
-    fn apply_effect(&mut self, effect: Effect, mut tx: Option<&mut Tx>) {
+    pub(crate) fn apply_effect(&mut self, effect: Effect, mut tx: Option<&mut Tx>) {
         match effect {
             Effect::Endpoint => self.finish_mutation(tx, true),
             Effect::Finished(thread) => self.notify_thread_finished(&thread),
@@ -63,11 +66,7 @@ impl Desktop {
                 }
             }
             Effect::Unwatch => self.unwatch_pane(tx),
-            Effect::MarkRead(params) => {
-                self.spawn_rpc_toast("Request failed", tx, move |live| async move {
-                    live.client.request(&params).await
-                });
-            }
+            Effect::DirectoryJob(effect) => self.on_directory_job(effect, tx),
             Effect::WatchThreadFailed(error) => {
                 if let Some(tx) = tx.as_deref_mut() {
                     self.show_toast(
@@ -85,6 +84,73 @@ impl Desktop {
 
     pub(crate) fn thread_action(&mut self, action: viz_client::action::Action, tx: &mut Tx) {
         self.update_core(Msg::Action(action), Some(tx));
+    }
+
+    pub(crate) fn run_directory(
+        &mut self,
+        job: Job,
+        tx: Option<&mut Tx>,
+        on_triage: impl Fn(&mut Self, ThreadId, viz_client::protocol::Lifecycle, &mut Tx)
+        + Send
+        + 'static,
+    ) {
+        let pending = job.clone();
+        if !self.spawn_rpc(
+            move |live| job.run(live.client),
+            move |desktop, tx, reply| {
+                let project = desktop.model.project_path().map(str::to_owned);
+                for effect in desktop
+                    .model
+                    .core
+                    .update(Msg::DirectoryReply(Box::new(reply), project))
+                {
+                    if let Effect::DirectoryJob(DirectoryEffect::Triaged(params, prior)) = effect {
+                        on_triage(desktop, params.thread, prior, tx);
+                    } else {
+                        desktop.apply_effect(effect, Some(tx));
+                    }
+                }
+            },
+        ) {
+            let project = self.model.project_path().map(str::to_owned);
+            self.update_core(
+                Msg::DirectoryReply(Box::new(pending.offline()), project),
+                tx,
+            );
+        }
+    }
+
+    fn on_directory_job(&mut self, effect: DirectoryEffect, tx: Option<&mut Tx>) {
+        use crate::state::PaletteSearch;
+        let completion = &mut self.model.composer.completion;
+        let (title, detail) = match effect {
+            DirectoryEffect::Run(job) => return self.run_directory(job, tx, |_, _, _, _| {}),
+            DirectoryEffect::Triaged(..) => return,
+            DirectoryEffect::Hits(_, hits) => {
+                self.model.palette.search = PaletteSearch::Complete(Ok(hits));
+                return;
+            }
+            DirectoryEffect::Files(query, files) => {
+                completion.files_query = Some(query);
+                completion.files = Some(Ok(files));
+                return;
+            }
+            DirectoryEffect::Failed(DirectoryRequest::Search(_), error) => {
+                self.model.palette.search =
+                    PaletteSearch::Complete(Err(viz_client::report(&error)));
+                return;
+            }
+            DirectoryEffect::Failed(DirectoryRequest::Files(params), error) => {
+                completion.files_query = Some(params.query);
+                completion.files = Some(Err(viz_client::report(&error)));
+                return;
+            }
+            DirectoryEffect::Failed(_, error) => ("Request failed", viz_client::report(&error)),
+            DirectoryEffect::Kept { path, error } => ("Worktree kept", format!("{path}: {error}")),
+        };
+        if let Some(tx) = tx {
+            self.show_toast(tx, title, Some(detail), crate::ui::Tone::Warning);
+        }
     }
 
     pub(crate) fn request_catalog(&mut self, request: Request, tx: Option<&mut Tx>) {
@@ -349,7 +415,6 @@ impl Desktop {
             preview.body =
                 crate::timeline::file_preview::FilePreviewBody::Error("Server disconnected".into());
         }
-        self.model.core.workspace_mut().clear_thread_edits();
 
         self.abort_draft_writes();
         self.model.connection.reset_session();

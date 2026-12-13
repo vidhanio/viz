@@ -7,9 +7,7 @@ use rune::{TextEdit, Tx};
 use viz_client::{
     action::Action,
     commands::Surface,
-    protocol::{
-        FileRoot, Launched, Prompt, PromptRef, SearchFiles, SendInput, StopScope, ThreadId,
-    },
+    protocol::{Launched, Prompt, PromptRef, SearchFiles, SendInput, StopScope, ThreadId},
 };
 
 use crate::{
@@ -186,6 +184,7 @@ impl Desktop {
         self.reconcile_completion_scope();
         if !self.model.connected() || self.model.composer.open_picker.is_some() {
             if self.model.composer.completion.token.is_some() {
+                self.model.core.cancel_files();
                 self.model.composer.completion.reset();
             }
             self.finish_mutation(Some(tx), true);
@@ -197,6 +196,7 @@ impl Desktop {
             &self.widgets.draft_outline.pills,
         ) else {
             if self.model.composer.completion.token.is_some() {
+                self.model.core.cancel_files();
                 self.model.composer.completion.reset();
             }
             self.finish_mutation(Some(tx), true);
@@ -205,6 +205,7 @@ impl Desktop {
         if !self.model.composer.completion.matches(&token) {
             let kind = token.kind;
             let query = token.query.clone();
+            self.model.core.cancel_files();
             self.model.composer.completion.advance(token);
             if kind == CompletionKind::File
                 && (self.model.selection.selected().is_some()
@@ -366,16 +367,13 @@ impl Desktop {
     }
 
     pub(crate) fn reconcile_completion_scope(&mut self) {
-        let root = self.model.selection.selected().map_or_else(
-            || {
-                self.model.project_path().map(|project| FileRoot::Project {
-                    project: project.to_owned(),
-                })
-            },
-            |thread| Some(FileRoot::Thread { thread }),
-        );
+        let root = self
+            .model
+            .core
+            .file_root(self.model.project_path().map(str::to_owned));
         let completion = &mut self.model.composer.completion;
         if completion.root != root {
+            self.model.core.cancel_files();
             completion.reset();
             completion.root = root;
         }
@@ -543,36 +541,16 @@ impl Desktop {
         let Some(root) = self.model.composer.completion.root.clone() else {
             return;
         };
-        let request = self.model.tickets.next();
-        self.model.composer.completion.request = Some(request);
-        let sent = self.spawn_rpc(
-            move |live| async move {
-                live.client
-                    .request(&SearchFiles {
-                        root,
-                        query,
-                        limit: Some(40),
-                    })
-                    .await
-                    .map(|reply| reply.files)
-                    .map_err(|err| viz_client::report(&err))
-            },
-            move |desktop, _tx, result| {
-                if desktop.model.composer.completion.request == Some(request) {
-                    desktop.model.composer.completion.files_query = desktop
-                        .model
-                        .composer
-                        .completion
-                        .token
-                        .as_ref()
-                        .map(|token| token.query.clone());
-                    desktop.model.composer.completion.files = Some(result);
-                }
-            },
+        self.update_core(
+            viz_client::core::Msg::Directory(viz_client::core::directory::Request::Files(
+                SearchFiles {
+                    root,
+                    query,
+                    limit: Some(40),
+                },
+            )),
+            None,
         );
-        if !sent {
-            self.model.composer.completion.request = None;
-        }
     }
 
     fn apply_completion_choice(

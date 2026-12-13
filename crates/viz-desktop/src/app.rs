@@ -713,11 +713,7 @@ impl Desktop {
             Some(DraftAction::Write(write)) => self.spawn_write_draft(write, Duration::ZERO),
             Some(DraftAction::Read(id)) => {
                 self.spawn_rpc(
-                    move |live| async move {
-                        live.client
-                            .request(&viz_client::protocol::ReadDraft { draft: id })
-                            .await
-                    },
+                    move |live| viz_client::draft::read_draft(live.client, id),
                     move |desktop, tx, result| match result {
                         Ok(body) => {
                             let current = desktop.open_draft_prompt();

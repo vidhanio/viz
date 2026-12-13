@@ -46,13 +46,10 @@ pub struct DraftCursor {
 pub struct CompletionState {
     /// Currently tracked token at the caret.
     pub token: Option<CompletionToken>,
-    /// Monotonic request id matching asynchronous file search
-    /// replies.
-    pub request: Option<super::Ticket>,
     pub root: Option<viz_client::protocol::FileRoot>,
     /// Clock deadline for debounced server search.
     pub due: Option<f64>,
-    /// Latest ranked file-search outcome for `request`.
+    /// Latest ranked file-search outcome.
     pub files: Option<Result<Vec<FileSearchMatch>, String>>,
     /// Query string that produced [`Self::files`], used to keep instant
     /// client-side filtered results visible while a fresh search runs.
@@ -70,7 +67,7 @@ impl CompletionState {
     /// Resets completion state and invalidates any in-flight search.
     pub fn reset(&mut self) {
         self.token = None;
-        self.request = None;
+
         self.due = None;
         self.files = None;
         self.files_query = None;
@@ -88,7 +85,7 @@ impl CompletionState {
             .is_some_and(|prev| prev.kind == token.kind);
         if same_kind {
             self.token = Some(token);
-            self.request = None;
+
             self.due = None;
             self.highlighted = 0;
             self.thinking_index = None;
@@ -217,7 +214,7 @@ pub enum PaletteSearch {
     /// Waiting for debounce deadline before querying the server.
     Debouncing(f64),
     /// Request in flight.
-    Pending(super::Ticket),
+    Pending,
     /// Completed with hits or an error message.
     Complete(Result<Vec<SearchHit>, String>),
 }
@@ -252,7 +249,7 @@ impl PaletteState {
             PaletteSearch::Complete(Ok(hits)) => hits,
             PaletteSearch::Idle
             | PaletteSearch::Debouncing(_)
-            | PaletteSearch::Pending(_)
+            | PaletteSearch::Pending
             | PaletteSearch::Complete(Err(_)) => &[],
         }
     }

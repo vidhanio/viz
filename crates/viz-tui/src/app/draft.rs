@@ -3,9 +3,7 @@ use std::time::{Duration, Instant};
 use viz_client::{
     Ticket,
     draft::{DraftAction, DraftReply, DraftSync, DraftWrite, decode, encode},
-    protocol::{
-        DraftBody, DraftId, DraftLaunch, DraftTarget, IdempotencyKey, Prompt, ReadDraft, ThreadId,
-    },
+    protocol::{DraftBody, DraftId, DraftLaunch, DraftTarget, IdempotencyKey, Prompt, ThreadId},
     time::now_ms,
 };
 
@@ -226,7 +224,7 @@ fn show_prompt(app: &mut App, prompt: &Prompt) {
 
 pub(super) fn read_draft(app: &mut App, draft: DraftId) {
     app.fetch("load the draft", move |client| async move {
-        let body = client.request(&ReadDraft { draft }).await?;
+        let body = viz_client::draft::read_draft(client, draft).await?;
         Ok(Update::Draft(DraftOutcome::Read { draft, body }))
     });
 }

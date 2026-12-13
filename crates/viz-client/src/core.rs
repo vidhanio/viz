@@ -4,9 +4,11 @@
 //! effects it returns. The core reads no clock, filesystem or socket, so a
 //! sequence of messages always folds to the same state.
 
+/// Thread management and search jobs.
+pub mod directory;
 use viz_protocol::{
-    DraftId, Environment, GitFailure, GitObservation, ThreadChange, ThreadId, ThreadStatus,
-    ThreadSummary, TriageAction, TriageThread, WorkspaceChange,
+    DraftId, Environment, FileRoot, GitFailure, GitObservation, ThreadChange, ThreadId,
+    ThreadStatus, ThreadSummary, TriageAction, TriageThread, WorkspaceChange,
 };
 
 use crate::{
@@ -37,6 +39,8 @@ pub struct Core {
     git: GitWatch,
     /// Current session catalog and picker requests.
     catalog: Catalog,
+    tickets: crate::Ticket,
+    searches: directory::Searches,
     back: Vec<ThreadId>,
     forward: Vec<ThreadId>,
 }
@@ -172,6 +176,10 @@ pub enum Msg {
     Action(crate::action::Action),
     /// Completion of a session-bound action.
     ActionReply(Box<crate::action::Reply>),
+    /// Start a directory operation.
+    Directory(directory::Request),
+    /// Receive its reply with the displayed launch project.
+    DirectoryReply(Box<directory::Reply>, Option<String>),
     /// Return a picker result with the project currently displayed.
     CatalogReply(Box<Reply>, Option<String>),
 }
@@ -199,7 +207,8 @@ pub enum Effect {
     Watch(ThreadId),
     Unwatch,
     Switch(String, Option<ThreadId>),
-    MarkRead(TriageThread),
+    /// Directory work and admitted results.
+    DirectoryJob(directory::DirectoryEffect),
     WatchThreadFailed(Error),
     /// The checkout whose Git status is shown changed, or reported.
     Git(GitEffect),
@@ -210,6 +219,25 @@ pub enum Effect {
 }
 
 impl Core {
+    /// Composer root for the current navigation target.
+    #[must_use]
+    pub fn file_root(&self, project: Option<String>) -> Option<FileRoot> {
+        self.thread().map_or_else(
+            || project.map(|project| FileRoot::Project { project }),
+            |thread| Some(FileRoot::Thread { thread }),
+        )
+    }
+
+    /// Retire a dismissed or edited transcript query.
+    pub const fn cancel_search(&mut self) {
+        self.searches.threads = None;
+    }
+
+    /// Retire an obsolete completion token.
+    pub const fn cancel_files(&mut self) {
+        self.searches.files = None;
+    }
+
     pub fn refresh_environments(&mut self, environments: Vec<Environment>) {
         self.environments = environments;
     }
@@ -235,7 +263,11 @@ impl Core {
         let target = self.target;
         let mut effects = self.fold(msg);
         if self.target != target {
+            self.searches = directory::Searches::default();
             self.catalog.reset_selection();
+        }
+        if self.online().is_none() {
+            self.workspace.clear_thread_edits();
         }
         if self.live().is_none() || self.pending().is_some() {
             self.ingestion.cancel_reads();
@@ -272,6 +304,8 @@ impl Core {
                 let (questions, mut reads) = self.question_reads();
                 questions.action_reply(*reply, session, &mut reads)
             }
+            Msg::Directory(request) => directory::Job::issue(self, request),
+            Msg::DirectoryReply(reply, project) => reply.apply(self, project),
             Msg::Catalog(request) => self.request_catalog(request),
             Msg::CatalogReply(reply, project) => self.catalog_reply(*reply, project.as_deref()),
             Msg::Retry => {
@@ -529,17 +563,23 @@ impl Core {
         Vec::new()
     }
 
-    fn read(&self, thread: ThreadId) -> Vec<Effect> {
+    fn read(&mut self, thread: ThreadId) -> Vec<Effect> {
         if self.online().is_some()
             && self
                 .workspace
                 .summary(thread)
                 .is_some_and(|summary| summary.lifecycle.unread)
         {
-            vec![Effect::MarkRead(TriageThread {
-                thread,
-                action: TriageAction::MarkRead,
-            })]
+            directory::Job::issue(
+                self,
+                directory::Request::Triage(
+                    TriageThread {
+                        thread,
+                        action: TriageAction::MarkRead,
+                    },
+                    0,
+                ),
+            )
         } else {
             Vec::new()
         }
@@ -810,7 +850,28 @@ impl Core {
         }
     }
 
+    fn fallback(&mut self, thread: ThreadId) -> Vec<Effect> {
+        if self.thread() != Some(thread) {
+            return Vec::new();
+        }
+        let parent = self
+            .workspace
+            .summary(thread)
+            .and_then(|old| WorkspaceReplica::local_parent(old, self.environment()));
+        self.follow_parent(parent)
+    }
+
+    fn follow_parent(&mut self, parent: Option<ThreadId>) -> Vec<Effect> {
+        match parent.filter(|id| self.workspace.summary(*id).is_some()) {
+            Some(id) => self.watch(id),
+            None => self.leave(Target::Home),
+        }
+    }
+
     fn directory(&mut self, seq: u64, changes: Vec<WorkspaceChange>) -> Vec<Effect> {
+        if seq <= self.workspace.rev() {
+            return Vec::new();
+        }
         let mut effects = Vec::new();
         let mut removed = Vec::new();
         let mut fallback = None;
@@ -839,11 +900,7 @@ impl Core {
                 });
         }
         if self.thread().is_some_and(|id| removed.contains(&id)) {
-            let next = fallback.filter(|id| self.workspace.summary(*id).is_some());
-            effects.extend(match next {
-                Some(id) => self.watch(id),
-                None => self.leave(Target::Home),
-            });
+            effects.extend(self.follow_parent(fallback));
         }
         effects.push(Effect::Directory { removed });
         effects

@@ -104,6 +104,7 @@ impl Model {
         let sidebar = &mut self.sidebar;
         match overlay {
             Overlay::Palette => {
+                self.core.cancel_search();
                 self.palette.open = false;
                 self.palette.pages.stack.clear();
                 self.palette.pages.request = None;

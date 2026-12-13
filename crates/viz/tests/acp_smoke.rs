@@ -6031,7 +6031,10 @@ impl Editor {
 /// its final record belongs to the watched thread rather than the workspace.
 #[tokio::test]
 async fn an_acknowledged_rename_clears_without_later_writes() -> Result<()> {
-    use viz_client::{Ticket, protocol::ThreadSummary, workspace::WorkspaceReplica};
+    use viz_client::{
+        Ticket,
+        workspace::{Edit, WorkspaceReplica},
+    };
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -6050,23 +6053,12 @@ async fn an_acknowledged_rename_clears_without_later_writes() -> Result<()> {
         client.watch_thread(thread).await?;
         let baseline = client.watch_workspace().await?;
         let mut replica = WorkspaceReplica::from_snapshot(baseline.seq, baseline.state);
-        let current = replica
-            .summary(thread)
-            .context("the baseline lacks the thread")?
-            .clone();
-
         // Clearing the title hands naming back to the prompt, with no
         // follow-up write to the harness. The optimistic title differs from
         // the one the server derives, so the summary shows which one the
         // replica holds.
         let ticket = Ticket::default().next();
-        replica.hold_thread_edit(
-            ticket,
-            ThreadSummary {
-                title: "Optimistic".into(),
-                ..current
-            },
-        );
+        replica.hold_thread_edit(ticket, thread, Edit::Title("Optimistic".into()));
         let reply = client
             .live_client()?
             .request_revisioned(&UpdateThread {

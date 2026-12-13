@@ -32,6 +32,27 @@ impl<T> Read<T> {
     }
 }
 
+impl Read<EntryAnchor> {
+    /// Fetch the issued page with the view's size limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport or server rejection.
+    pub async fn fetch(
+        self,
+        client: crate::Client,
+        limit: Option<u16>,
+    ) -> crate::Result<EntryPage> {
+        client
+            .request(&viz_protocol::ListEntries {
+                thread: self.watch.thread,
+                anchor: self.target,
+                limit,
+            })
+            .await
+    }
+}
+
 /// Facts about newly committed rows.
 #[derive(Debug, Default)]
 pub struct Committed {

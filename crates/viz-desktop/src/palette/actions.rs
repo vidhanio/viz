@@ -45,6 +45,7 @@ impl Desktop {
     }
 
     pub fn palette_query_changed(&mut self, text: String, clock: f64, tx: &mut Tx) {
+        self.model.core.cancel_search();
         self.model.palette.pages.clock = clock;
         if !self.model.palette.open {
             return;
@@ -99,39 +100,20 @@ impl Desktop {
                 self.finish_mutation(Some(tx), true);
             }
             PaletteSearch::Debouncing(due) if clock >= due => {
-                let request = self.model.tickets.next();
                 let query = self.model.palette.query.trim().to_owned();
-                self.model.palette.search = PaletteSearch::Pending(request);
-                let sent = self.spawn_rpc(
-                    move |live| async move {
-                        live.client
-                            .request(&SearchThreads {
-                                query,
-                                limit: Some(24),
-                            })
-                            .await
-                            .map(|reply| reply.hits)
-                            .map_err(|err| viz_client::report(&err))
-                    },
-                    move |desktop, _tx, result| {
-                        if desktop.model.palette.open
-                            && matches!(
-                                desktop.model.palette.search,
-                                PaletteSearch::Pending(ticket) if ticket == request
-                            )
-                        {
-                            desktop.model.palette.search = PaletteSearch::Complete(result);
-                        }
-                    },
+                self.model.palette.search = PaletteSearch::Pending;
+                self.update_core(
+                    viz_client::core::Msg::Directory(viz_client::core::directory::Request::Search(
+                        SearchThreads {
+                            query,
+                            limit: Some(24),
+                        },
+                    )),
+                    Some(tx),
                 );
-                if !sent {
-                    self.model.palette.search = PaletteSearch::Complete(Err("Offline".into()));
-                }
                 self.finish_mutation(Some(tx), true);
             }
-            PaletteSearch::Debouncing(_)
-            | PaletteSearch::Pending(_)
-            | PaletteSearch::Complete(_) => {}
+            PaletteSearch::Debouncing(_) | PaletteSearch::Pending | PaletteSearch::Complete(_) => {}
         }
     }
 

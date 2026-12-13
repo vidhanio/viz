@@ -13,16 +13,18 @@ use viz_client::{
     SubmissionOutcome,
     catalog::{CatalogEffect, Choices, Reply, Request},
     content,
-    core::{Core, Effect, GitEffect, Msg},
+    core::{
+        Core, Effect, GitEffect, Msg,
+        directory::{DirectoryEffect, Request as DirectoryRequest},
+    },
     draft::{DraftAttachment, DraftData, encode},
     fingerprint, placement,
     protocol::{
-        EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch,
-        FormValue, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey, Launched,
-        ListEntries, ListEnvironments, Method, OptionValue, PromptRef, RemoveWorktree,
-        RequestBodyView, RunRequest, SearchFiles, SearchHit, SearchThreads, SendInput, StopScope,
-        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree,
-        WorktreeTarget, limits,
+        EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileSearchMatch, FormValue,
+        GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey, Launched, ListEnvironments,
+        OptionValue, PromptRef, RemoveWorktree, RequestBodyView, RunRequest, SearchThreads,
+        SendInput, StopScope, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary,
+        UsageCost, Worktree, WorktreeTarget, limits,
     },
     session::WatchRequest,
     submission_id,
@@ -91,11 +93,8 @@ pub enum Update {
     },
     Catalog(Box<Reply>),
     Environments(Vec<Environment>),
-    Files {
-        generation: u64,
-        files: Vec<FileSearchMatch>,
-    },
     Action(Box<Msg>),
+    Directory(Box<viz_client::core::directory::Reply>),
     Hydrated {
         read: Hydration,
         data: Option<(u64, Box<EntryData>)>,
@@ -105,10 +104,6 @@ pub enum Update {
     },
     WorktreeDirty {
         path: String,
-    },
-    Search {
-        query: String,
-        hits: Vec<SearchHit>,
     },
     Draft(DraftOutcome),
     Done,
@@ -184,7 +179,7 @@ pub struct App {
     pub git: Option<GitStatus>,
     /// Keep rendering data for the live predecessor while the new pane loads.
     pub previous: Option<(ThreadState, Transcript)>,
-    pub files_generation: u64,
+
     pub screen: Screen,
     pub control: Vec<String>,
     pub launching: bool,
@@ -255,7 +250,7 @@ impl App {
             model_tab: 0,
             git: None,
             previous: None,
-            files_generation: 0,
+
             screen: Screen::Keep,
             control: Vec::new(),
             launching: false,
@@ -458,7 +453,7 @@ impl App {
                 }
             }
             Effect::Unwatch => self.handle.unwatch_thread(),
-            Effect::MarkRead(params) => self.done_request("mark read", params),
+            Effect::DirectoryJob(effect) => self.on_directory_job(effect),
             Effect::WatchThreadFailed(error) => {
                 if let Some(live) = self.core.live()
                     && let Some((state, transcript)) = self.previous.take()
@@ -571,11 +566,14 @@ impl App {
                 self.core.refresh_environments(environments);
                 self.environments_ready();
             }
-            Update::Files { generation, files } => self.on_files(generation, files),
             Update::Action(msg) => {
                 self.update_core(*msg);
                 self.open_pending();
             }
+            Update::Directory(reply) => self.update_core(Msg::DirectoryReply(
+                reply,
+                options::registered_project(self),
+            )),
             Update::Hydrated { read, data } => {
                 let data = data.map(|(rev, data)| (rev, *data));
                 let outcome = self.core.reads().finish_entry(read, None, data);
@@ -585,7 +583,7 @@ impl App {
             }
             Update::Done => {}
             Update::WorktreeDirty { path } => options::confirm_force_remove_worktree(self, path),
-            Update::Search { query, hits } => options::pick_search(self, &query, hits),
+
             Update::WorktreeRemoved { path } => {
                 self.say(Line::styled(
                     format!("Removed worktree {path}"),
@@ -673,9 +671,54 @@ impl App {
         }
     }
 
-    fn on_files(&mut self, generation: u64, files: Vec<FileSearchMatch>) {
-        if generation == self.files_generation
-            && let Some(token) = self.editor.completion_token()
+    fn on_directory_job(&mut self, effect: DirectoryEffect) {
+        match effect {
+            DirectoryEffect::Run(job) => {
+                if self.live().is_none() {
+                    self.update_core(Msg::DirectoryReply(
+                        Box::new(job.offline()),
+                        options::registered_project(self),
+                    ));
+                } else {
+                    self.fetch("update workspace", move |client| async move {
+                        Ok(Update::Directory(Box::new(job.run(client).await)))
+                    });
+                }
+            }
+            DirectoryEffect::Hits(query, hits) => options::pick_search(self, &query, hits),
+            DirectoryEffect::Files(_, files) => self.on_files(files),
+            DirectoryEffect::Triaged(params, _) => {
+                use viz_client::protocol::TriageAction;
+                match params.action {
+                    TriageAction::Settle => self.flash("Marked done"),
+                    TriageAction::Archive => self.flash("Archived"),
+                    TriageAction::Reopen
+                    | TriageAction::Unarchive
+                    | TriageAction::MarkUnread
+                    | TriageAction::MarkRead
+                    | TriageAction::Restore { .. } => {}
+                }
+            }
+            DirectoryEffect::Kept { path, error } => self.on_failed(
+                "remove the deleted thread's worktree",
+                &format!("{path}: {error}"),
+            ),
+            DirectoryEffect::Failed(request, error) => self.on_failed(
+                match request {
+                    DirectoryRequest::Search(_) => "search",
+                    DirectoryRequest::Files(_) => "search files",
+                    DirectoryRequest::Delete(_) => "delete the thread",
+                    DirectoryRequest::Update(_) | DirectoryRequest::Triage(..) => {
+                        "update the thread"
+                    }
+                },
+                &viz_client::report(&error),
+            ),
+        }
+    }
+
+    fn on_files(&mut self, files: Vec<FileSearchMatch>) {
+        if let Some(token) = self.editor.completion_token()
             && token.trigger == Trigger::File
         {
             let items = completion::match_files(files);
@@ -841,29 +884,13 @@ impl App {
         });
     }
 
-    pub fn done_request<M>(&mut self, action: &'static str, params: M)
-    where
-        M: Method + Send + 'static,
-    {
-        self.fetch(action, move |client| async move {
-            client.request(&params).await?;
-            Ok(Update::Done)
-        });
-    }
-
     fn load_history(&mut self, thread: ThreadId, before: EntryId) {
         let anchor = EntryAnchor::Before { entry: before };
         let Some(read) = self.core.reads().request_page(thread, anchor) else {
             return;
         };
         self.fetch("load earlier history", move |client| async move {
-            let page = client
-                .request(&ListEntries {
-                    thread,
-                    anchor,
-                    limit: Some(limits::MAX_PAGE_LIMIT),
-                })
-                .await;
+            let page = read.fetch(client, Some(limits::MAX_PAGE_LIMIT)).await;
             Ok(Update::History { read, page })
         });
     }
@@ -885,35 +912,11 @@ impl App {
         });
     }
 
-    fn fetch_files(&mut self, root: FileRoot, query: String, generation: u64) {
-        self.fetch("search files", move |client| async move {
-            let list = client
-                .request(&SearchFiles {
-                    root,
-                    query,
-                    limit: Some(FILE_LIMIT),
-                })
-                .await?;
-            Ok(Update::Files {
-                generation,
-                files: list.files,
-            })
-        });
-    }
-
     fn search_threads(&mut self, query: String) {
-        self.fetch("search", move |client| async move {
-            let found = client
-                .request(&SearchThreads {
-                    query: query.clone(),
-                    limit: Some(50),
-                })
-                .await?;
-            Ok(Update::Search {
-                query,
-                hits: found.hits,
-            })
-        });
+        self.update_core(Msg::Directory(DirectoryRequest::Search(SearchThreads {
+            query,
+            limit: Some(50),
+        })));
     }
 
     fn fetch_environments(&mut self) {
@@ -1038,6 +1041,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.core.cancel_search();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return self.interrupt_key();
         }
@@ -1396,6 +1400,7 @@ impl App {
     }
 
     fn refresh_completion(&mut self) {
+        self.core.cancel_files();
         let Some(token) = self.editor.completion_token() else {
             self.completion = None;
             return;
@@ -1433,10 +1438,14 @@ impl App {
                 self.completion = Completion::new(Trigger::Thread, range, items);
             }
             Trigger::File => {
-                self.files_generation += 1;
-                let generation = self.files_generation;
-                if let Some(root) = self.file_root() {
-                    self.fetch_files(root, query, generation);
+                if let Some(root) = self.core.file_root(options::registered_project(self)) {
+                    self.update_core(Msg::Directory(DirectoryRequest::Files(
+                        viz_client::protocol::SearchFiles {
+                            root,
+                            query,
+                            limit: Some(FILE_LIMIT),
+                        },
+                    )));
                 } else {
                     self.completion = None;
                 }
@@ -1455,13 +1464,6 @@ impl App {
             completion.selected = selected.min(completion.items.len().saturating_sub(1));
             completion
         });
-    }
-
-    fn file_root(&self) -> Option<FileRoot> {
-        if let Some(thread) = self.core.thread() {
-            return Some(FileRoot::Thread { thread });
-        }
-        options::registered_project(self).map(|project| FileRoot::Project { project })
     }
 
     pub fn edited(&mut self, text: String) {

@@ -999,6 +999,15 @@ pub async fn write_draft(
     Ok(DraftReply { written, staged })
 }
 
+/// Read the draft requested by the synchronizer.
+///
+/// # Errors
+///
+/// Returns the transport or server rejection.
+pub async fn read_draft(client: crate::Client, draft: DraftId) -> crate::Result<Option<DraftBody>> {
+    client.request(&viz_protocol::ReadDraft { draft }).await
+}
+
 /// Stores the bytes of each attachment `prompt` names.
 ///
 /// # Errors

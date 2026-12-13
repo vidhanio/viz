@@ -3,10 +3,8 @@
 
 use rune::Tx;
 use viz_client::{
-    protocol::{
-        DeleteThread, Patch, ThreadDeleted, ThreadId, TriageAction, TriageThread, UpdateThread,
-        WorktreeTarget,
-    },
+    core::{Msg, directory::Request},
+    protocol::{DeleteThread, Patch, ThreadId, TriageAction, UpdateThread, WorktreeTarget},
     triage::{Shelf, ThreadTriage as _},
 };
 
@@ -213,85 +211,79 @@ impl Desktop {
             self.finish_mutation(Some(tx), true);
             return;
         }
-        // Pick the neighbor from the order the user sees now, not from
-        // whatever the outline looks like when the reply lands.
-        let next = (matches!(action, TriageAction::Settle)
-            && self.model.selection.selected() == Some(thread))
-        .then(|| self.widgets.sidebar_outline.neighbor_of(thread));
-        let sent = self.spawn_rpc(
-            move |live| async move { live.client.request(&TriageThread { thread, action }).await },
-            move |desktop, tx, res| match res {
-                Ok(reply) => {
-                    if let Some(next) = next
-                        && desktop.model.selection.selected() == Some(thread)
-                    {
-                        match next.filter(|id| desktop.model.summary(*id).is_some()) {
-                            Some(next) => desktop.select_thread(next, Some(tx)),
-                            None => desktop.clear_selection(),
-                        }
-                    }
-                    if let Some(title) = undo_title {
-                        let detail = desktop
-                            .model
-                            .summary(thread)
-                            .map(|summary| thread_title(summary).to_owned());
-                        desktop.show_undo_toast(
-                            tx,
-                            title.to_owned(),
-                            detail,
-                            UndoTriage {
-                                thread,
-                                prior: reply.prior,
-                            },
-                            UNDO_TOAST_SECS,
-                        );
-                    }
+        let next = (action == TriageAction::Settle && self.model.core.thread() == Some(thread))
+            .then(|| self.widgets.sidebar_outline.neighbor_of(thread));
+        let on_triage = move |desktop: &mut Self, id, prior, tx: &mut Tx| {
+            if let Some(next) = next
+                && desktop.model.core.thread() == Some(id)
+            {
+                match next.filter(|id| desktop.model.summary(*id).is_some()) {
+                    Some(id) => desktop.select_thread(id, Some(tx)),
+                    None => desktop.clear_selection(),
                 }
-                Err(viz_client::Error::Closed(_)) => {}
-                Err(err) => desktop.show_toast(
-                    tx,
-                    "Request failed",
-                    Some(viz_client::report(&err)),
-                    crate::ui::Tone::Warning,
-                ),
-            },
-        );
-        if !sent {
-            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
+            }
+            if let Some(title) = undo_title {
+                desktop.offer_undo(id, prior, title, tx);
+            }
+        };
+        let msg = Msg::Directory(Request::triage(thread, action));
+        for effect in self.model.core.update(msg) {
+            if let viz_client::core::Effect::DirectoryJob(
+                viz_client::core::directory::DirectoryEffect::Run(job),
+            ) = effect
+            {
+                self.run_directory(job, Some(tx), on_triage);
+            } else {
+                self.apply_effect(effect, Some(tx));
+            }
         }
         self.finish_mutation(Some(tx), true);
     }
 
     pub fn sidebar_undo_triage(&mut self, undo: UndoTriage, tx: &mut Tx) {
-        if !self.model.connected() {
-            return;
-        }
-        self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-            live.client
-                .request(&TriageThread {
-                    thread: undo.thread,
-                    action: TriageAction::Restore {
-                        lifecycle: undo.prior,
-                    },
-                })
-                .await
-        });
+        self.update_core(
+            Msg::Directory(Request::triage(
+                undo.thread,
+                TriageAction::Restore {
+                    lifecycle: undo.prior,
+                },
+            )),
+            Some(tx),
+        );
         self.finish_mutation(Some(tx), true);
     }
 
     pub fn sidebar_retitle_thread(&mut self, thread: ThreadId, tx: &mut Tx) {
         self.model.sidebar.menu = None;
-        if self.model.connected() {
-            self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                let retitle = UpdateThread {
-                    thread,
-                    title: Patch::Clear,
-                    project: Patch::Keep,
-                };
-                live.client.request(&retitle).await
-            });
-        }
+        self.update_core(
+            Msg::Directory(Request::Update(UpdateThread {
+                thread,
+                title: Patch::Clear,
+                project: Patch::Keep,
+            })),
+            Some(tx),
+        );
         self.finish_mutation(Some(tx), true);
+    }
+
+    fn offer_undo(
+        &mut self,
+        thread: ThreadId,
+        prior: viz_client::protocol::Lifecycle,
+        title: &str,
+        tx: &mut Tx,
+    ) {
+        let detail = self
+            .model
+            .summary(thread)
+            .map(|summary| thread_title(summary).to_owned());
+        self.show_undo_toast(
+            tx,
+            title.to_owned(),
+            detail,
+            UndoTriage { thread, prior },
+            UNDO_TOAST_SECS,
+        );
     }
 
     pub fn sidebar_copy_text(&mut self, label: &'static str, value: String, tx: &mut Tx) {
@@ -419,30 +411,13 @@ impl Desktop {
             SidebarEdit::DeleteThread(thread) => (thread, false),
             SidebarEdit::DeleteWithWorktree(thread) => (thread, true),
         };
-        let sent = self.spawn_rpc(
-            move |live| async move {
-                live.client
-                    .request(&DeleteThread {
-                        thread,
-                        remove_worktree,
-                    })
-                    .await
-            },
-            |desktop, tx, result| {
-                let (title, detail) = match result {
-                    Ok(ThreadDeleted::Kept | ThreadDeleted::Removed { .. })
-                    | Err(viz_client::Error::Closed(_)) => return,
-                    Ok(ThreadDeleted::RemovalFailed { path, error }) => {
-                        ("Worktree kept", format!("{path}: {error}"))
-                    }
-                    Err(error) => ("Request failed", viz_client::report(&error)),
-                };
-                desktop.show_toast(tx, title, Some(detail), crate::ui::Tone::Warning);
-            },
+        self.update_core(
+            Msg::Directory(Request::Delete(DeleteThread {
+                thread,
+                remove_worktree,
+            })),
+            Some(tx),
         );
-        if !sent {
-            self.show_toast(tx, "Offline", None, crate::ui::Tone::Warning);
-        }
         self.finish_mutation(Some(tx), false);
     }
 

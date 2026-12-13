@@ -387,15 +387,10 @@ impl Desktop {
     /// Applies an optimistic thread title update and commits it via
     /// `thread.update`.
     pub(crate) fn update_thread_title(&mut self, thread: ThreadId, title: String, tx: &mut Tx) {
-        let op_id = self.optimistic_thread_edit(thread, |summary| {
-            summary.title.clone_from(&title);
-        });
-        let params = UpdateThread {
-            thread,
-            title: Patch::Set(title),
-            project: Patch::Keep,
-        };
-        self.spawn_thread_mutation(op_id, params, tx);
+        self.update_core(
+            Msg::Directory(viz_client::core::directory::Request::rename(thread, title)),
+            Some(tx),
+        );
     }
 
     /// Applies an optimistic thread project update and commits it via
@@ -406,88 +401,15 @@ impl Desktop {
         project: Option<String>,
         tx: &mut Tx,
     ) {
-        let op_id = self.optimistic_thread_edit(thread, |summary| {
-            summary.project.clone_from(&project);
-        });
         let params = UpdateThread {
             thread,
             title: Patch::Keep,
             project: project.map_or(Patch::Clear, Patch::Set),
         };
-        self.spawn_thread_mutation(op_id, params, tx);
-    }
-
-    fn optimistic_thread_edit(
-        &mut self,
-        thread: ThreadId,
-        mutate: impl FnOnce(&mut viz_client::protocol::ThreadSummary),
-    ) -> Option<crate::state::Ticket> {
-        let mut summary = self.model.summary(thread).cloned()?;
-        mutate(&mut summary);
-        let ticket = self.model.tickets.next();
-        self.model
-            .core
-            .workspace_mut()
-            .hold_thread_edit(ticket, summary);
-        Some(ticket)
-    }
-
-    fn spawn_thread_mutation(
-        &mut self,
-        op_id: Option<crate::state::Ticket>,
-        params: UpdateThread,
-        tx: &mut Tx,
-    ) {
-        let watch = self.model.core.live();
-        let sent = self.spawn_rpc(
-            move |live| async move { live.client.request_revisioned(&params).await },
-            move |desktop, tx, res| {
-                if desktop.model.core.live() != watch {
-                    if let Some(ticket) = op_id {
-                        desktop
-                            .model
-                            .core
-                            .workspace_mut()
-                            .finish_thread_edit(ticket);
-                    }
-                    return;
-                }
-                match res {
-                    Ok(reply) => {
-                        if let Some(op_id) = op_id {
-                            desktop
-                                .model
-                                .core
-                                .workspace_mut()
-                                .acknowledge_thread_edit(op_id, reply.rev);
-                        }
-                    }
-                    Err(viz_client::Error::Closed(_)) => {}
-                    Err(err) => {
-                        if let Some(op_id) = op_id {
-                            desktop.model.core.workspace_mut().finish_thread_edit(op_id);
-                        }
-                        desktop.show_toast(
-                            tx,
-                            "Request failed",
-                            Some(viz_client::report(&err)),
-                            crate::ui::Tone::Danger,
-                        );
-                    }
-                }
-            },
+        self.update_core(
+            Msg::Directory(viz_client::core::directory::Request::Update(params)),
+            Some(tx),
         );
-        if !sent {
-            if let Some(op_id) = op_id {
-                self.model.core.workspace_mut().finish_thread_edit(op_id);
-            }
-            self.show_toast(
-                tx,
-                "Offline",
-                Some("Server disconnected".into()),
-                crate::ui::Tone::Warning,
-            );
-        }
     }
 
     // --- Home hero Project Picker & Draft Branch Picker ---

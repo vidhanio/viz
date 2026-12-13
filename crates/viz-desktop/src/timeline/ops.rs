@@ -10,7 +10,7 @@ use viz_client::{
     content::DownloadedContent,
     protocol::{
         BlobDigest, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent, FileRoot,
-        LineWindow, ListEntries, PromptAttachment, ReadFile, ThreadId, VizUri, WorkItem, limits,
+        LineWindow, PromptAttachment, ReadFile, ThreadId, VizUri, WorkItem, limits,
     },
     thread::{Installed, Paging, Read},
 };
@@ -202,15 +202,7 @@ impl Desktop {
             return;
         };
         let sent = self.spawn_rpc(
-            move |live| async move {
-                live.client
-                    .request(&ListEntries {
-                        thread,
-                        anchor,
-                        limit: None,
-                    })
-                    .await
-            },
+            move |live| request.fetch(live.client, None),
             move |desktop, tx, page| {
                 desktop.apply_history_loaded_direct(thread, request, page, tx);
             },

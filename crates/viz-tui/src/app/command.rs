@@ -4,9 +4,10 @@ use ratatui::{
 };
 use viz_client::{
     commands::CommandId,
+    core::{Msg, directory::Request},
     protocol::{
-        GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitFileKind, Patch,
-        ReadGitDiff, TriageAction, TriageThread, UpdateThread,
+        GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitFileKind, ReadGitDiff,
+        TriageAction,
     },
 };
 
@@ -35,7 +36,7 @@ pub(super) fn run(app: &mut App, command: CommandId, args: &str) {
         CommandId::Continue => continue_run(app),
         CommandId::Copy => copy(app),
         CommandId::Stop => app.stop(),
-        CommandId::Settle => triage(app, TriageAction::Settle, "Marked done"),
+        CommandId::Settle => triage(app, TriageAction::Settle),
         CommandId::Archive => archive(app),
         CommandId::Delete => super::options::confirm_delete(app),
         CommandId::Hotkeys => hotkeys(app),
@@ -60,9 +61,7 @@ pub(super) fn search(app: &mut App, args: &str) {
 pub(super) fn continue_run(app: &mut App) {
     match app.core.thread() {
         Some(_) if app.working() => app.flash("A turn is already running"),
-        Some(thread) => app.update_core(viz_client::core::Msg::Action(
-            viz_client::action::Action::Continue(thread),
-        )),
+        Some(thread) => app.update_core(Msg::Action(viz_client::action::Action::Continue(thread))),
         None => app.flash("Nothing to continue yet"),
     }
 }
@@ -79,8 +78,7 @@ pub(super) fn copy(app: &mut App) {
 
 pub(super) fn archive(app: &mut App) {
     if app.core.thread().is_some() {
-        triage(app, TriageAction::Archive, "Archived");
-        start_new(app, "── archived; new thread ──");
+        triage(app, TriageAction::Archive);
     } else {
         app.flash("Nothing to archive yet");
     }
@@ -98,19 +96,18 @@ pub(super) fn hotkeys(app: &mut App) {
 }
 
 pub(super) fn start_new(app: &mut App, label: &str) {
-    app.navigate(viz_client::core::Msg::Home);
+    app.navigate(Msg::Home);
     app.settings.title = None;
     app.say(Line::styled(label.to_owned(), theme::dim()));
     super::draft::load_launch_draft(app);
 }
 
-pub(super) fn triage(app: &mut App, action: TriageAction, done: &str) {
+pub(super) fn triage(app: &mut App, action: TriageAction) {
     let Some(thread) = app.core.thread() else {
         app.flash("Nothing to update yet");
         return;
     };
-    app.done_request("update the thread", TriageThread { thread, action });
-    app.flash(done.to_owned());
+    app.update_core(Msg::Directory(Request::triage(thread, action)));
 }
 
 pub(super) fn diff(app: &mut App) {
@@ -214,14 +211,7 @@ pub(super) fn rename(app: &mut App, title: &str) {
         return;
     }
     match app.core.thread() {
-        Some(thread) => app.done_request(
-            "rename the thread",
-            UpdateThread {
-                thread,
-                title: Patch::Set(title.to_owned()),
-                project: Patch::Keep,
-            },
-        ),
+        Some(thread) => app.update_core(Msg::Directory(Request::rename(thread, title.to_owned()))),
         None => app.settings.title = Some(title.to_owned()),
     }
     app.flash(format!("Renamed to “{title}”"));

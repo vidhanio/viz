@@ -113,7 +113,7 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
                 | Effect::Watch(_)
                 | Effect::Switch(..)
                 | Effect::Unwatch
-                | Effect::MarkRead(_)
+                | Effect::DirectoryJob(_)
                 | Effect::Git(_)
                 | Effect::Action(_)
                 | Effect::Catalog(_) => {}

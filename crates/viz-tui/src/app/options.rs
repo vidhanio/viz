@@ -5,14 +5,14 @@ use viz_client::{
     options::{ModelLevels, OptionRole, model_name},
     protocol::{
         ConfigOption, DeleteThread, EnvironmentStatus, GitBranch, Harness, OptionChange,
-        OptionChoice, OptionControl, OptionValue, RemoveWorktree, SearchHit, ThreadDeleted,
-        ThreadStatus, ThreadSummary, Worktree, WorktreeTarget,
+        OptionChoice, OptionControl, OptionValue, RemoveWorktree, SearchHit, ThreadStatus,
+        ThreadSummary, Worktree, WorktreeTarget,
     },
     triage::{Attention, Shelf, ThreadQuery, ThreadTriage as _},
 };
 use viz_transcript::present;
 
-use super::{App, Choice, Pick, THREADS, Update, Waiting};
+use super::{App, Choice, Pick, THREADS, Waiting};
 use crate::picker::{Item, Picker, TabMode, truncate};
 
 pub const HARNESS_MODELS: &str = "Harness & Model";
@@ -872,21 +872,12 @@ fn choose_detach(app: &mut App, index: Option<usize>) {
 }
 
 fn choose_delete(app: &mut App, thread: viz_client::protocol::ThreadId) {
-    app.fetch("delete the thread", move |client| async move {
-        let deleted = client
-            .request(&DeleteThread {
-                thread,
-                remove_worktree: true,
-            })
-            .await?;
-        Ok(match deleted {
-            ThreadDeleted::Kept | ThreadDeleted::Removed { .. } => Update::Done,
-            ThreadDeleted::RemovalFailed { path, error } => Update::Failed {
-                action: "remove the deleted thread's worktree",
-                error: format!("{path}: {error}"),
-            },
-        })
-    });
+    app.update_core(Msg::Directory(
+        viz_client::core::directory::Request::Delete(DeleteThread {
+            thread,
+            remove_worktree: true,
+        }),
+    ));
 }
 
 fn resume_item(

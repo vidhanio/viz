@@ -35,58 +35,55 @@ pub struct WorkspaceReplica {
     thread_order: Vec<ThreadId>,
     draft_summaries: BTreeMap<DraftId, viz_protocol::DraftSummary>,
     delegated: Vec<ChildThread>,
-    edits: Overlay,
+    edits: HashMap<ThreadId, Overlay>,
 }
 
-/// Pending thread values projected over authoritative workspace data.
+/// An optimistic field override. Independent edits compose over incoming rows.
+#[derive(Debug, Clone)]
+pub enum Edit {
+    /// User-provided name.
+    Title(String),
+    /// Project assignment.
+    Project(Option<String>),
+    /// Done or reopened.
+    Standing(viz_protocol::Standing),
+    /// Archive membership.
+    Archived(bool),
+    /// Attention marker.
+    Unread(bool),
+}
+
 #[derive(Debug, Clone)]
 struct PendingEdit {
     ticket: Ticket,
-    value: ThreadSummary,
-    /// Workspace revision that the edit's own acknowledgment reported, when
-    /// it has arrived.
+    field: Edit,
     acknowledged: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Overlay {
-    threads: HashMap<ThreadId, PendingEdit>,
+    value: ThreadSummary,
+    pending: Vec<PendingEdit>,
 }
 
 impl Overlay {
-    fn hold(&mut self, ticket: Ticket, value: ThreadSummary) {
-        let id = value.id;
-        self.threads.insert(
-            id,
-            PendingEdit {
-                ticket,
-                value,
-                acknowledged: None,
-            },
-        );
-    }
-
-    fn acknowledge(&mut self, ticket: Ticket, rev: u64, applied: u64) {
-        self.threads.retain(|_, edit| {
-            if edit.ticket != ticket {
-                return true;
+    fn project(&mut self, server: &ThreadSummary, rev: u64) -> bool {
+        self.pending
+            .retain(|edit| edit.acknowledged.is_none_or(|ack| rev < ack));
+        if self.pending.is_empty() {
+            return false;
+        }
+        self.value.clone_from(server);
+        for edit in &self.pending {
+            match &edit.field {
+                Edit::Title(title) => self.value.title.clone_from(title),
+                Edit::Project(project) => self.value.project.clone_from(project),
+                Edit::Standing(standing) => self.value.lifecycle.standing = *standing,
+                Edit::Archived(archived) => self.value.lifecycle.archived = *archived,
+                Edit::Unread(unread) => self.value.lifecycle.unread = *unread,
             }
-            edit.acknowledged = Some(rev);
-            applied < rev
-        });
-    }
-
-    fn advance(&mut self, rev: u64) {
-        self.threads
-            .retain(|_, edit| edit.acknowledged.is_none_or(|ack| rev < ack));
-    }
-
-    fn finish(&mut self, ticket: Ticket) {
-        self.threads.retain(|_, edit| edit.ticket != ticket);
-    }
-
-    fn clear(&mut self) {
-        self.threads.clear();
+        }
+        true
     }
 }
 
@@ -143,7 +140,11 @@ impl WorkspaceReplica {
     /// Advances the applied revision and expires reconciled optimistic edits.
     pub(crate) fn advance_rev(&mut self, rev: u64) {
         self.rev = rev;
-        self.edits.advance(rev);
+        self.edits.retain(|id, overlay| {
+            self.threads
+                .get(id)
+                .is_some_and(|server| overlay.project(server, rev))
+        });
     }
 
     /// Applies one incremental [`WorkspaceChange`] delta.
@@ -152,7 +153,7 @@ impl WorkspaceReplica {
             WorkspaceChange::ThreadUpsert { thread } => self.upsert_thread(*thread),
             WorkspaceChange::ThreadRemoved { thread } => {
                 // A deletion also invalidates any optimistic edit.
-                self.edits.threads.remove(&thread);
+                self.edits.remove(&thread);
                 self.threads.remove(&thread);
                 self.thread_order.retain(|id| *id != thread);
             }
@@ -249,26 +250,52 @@ impl WorkspaceReplica {
     #[must_use]
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
         self.edits
-            .threads
             .get(&id)
             .map(|edit| &edit.value)
             .or_else(|| self.threads.get(&id))
     }
 
-    /// Holds `summary` over the server value until its edit is acknowledged
-    /// and the matching workspace revision arrives.
-    pub fn hold_thread_edit(&mut self, ticket: Ticket, summary: ThreadSummary) {
-        self.edits.hold(ticket, summary);
+    /// Hold a field until both its acknowledgment and directory revision
+    /// arrive.
+    pub fn hold_thread_edit(&mut self, ticket: Ticket, id: ThreadId, field: Edit) {
+        let Some(server) = self.threads.get(&id) else {
+            return;
+        };
+        let overlay = self.edits.entry(id).or_insert_with(|| Overlay {
+            value: server.clone(),
+            pending: Vec::new(),
+        });
+        overlay.pending.push(PendingEdit {
+            ticket,
+            field,
+            acknowledged: None,
+        });
+        overlay.project(server, self.rev);
     }
 
-    /// Records that the server accepted edit `ticket` at revision `rev`.
+    /// An accepted write supersedes earlier intentions for the same field.
     pub fn acknowledge_thread_edit(&mut self, ticket: Ticket, rev: u64) {
-        self.edits.acknowledge(ticket, rev, self.rev);
+        for overlay in self.edits.values_mut() {
+            let mut accepted = Vec::new();
+            for edit in &mut overlay.pending {
+                if edit.ticket == ticket {
+                    edit.acknowledged = Some(rev);
+                    accepted.push(std::mem::discriminant(&edit.field));
+                }
+            }
+            overlay.pending.retain(|edit| {
+                edit.ticket >= ticket || !accepted.contains(&std::mem::discriminant(&edit.field))
+            });
+        }
+        self.advance_rev(self.rev);
     }
 
-    /// Drops edit `ticket` after a failed request.
-    pub fn finish_thread_edit(&mut self, ticket: Ticket) {
-        self.edits.finish(ticket);
+    /// Revert just the rejected write.
+    pub(crate) fn finish_thread_edit(&mut self, ticket: Ticket) {
+        for overlay in self.edits.values_mut() {
+            overlay.pending.retain(|edit| edit.ticket != ticket);
+        }
+        self.advance_rev(self.rev);
     }
 
     /// Drops every optimistic edit after a disconnect.
