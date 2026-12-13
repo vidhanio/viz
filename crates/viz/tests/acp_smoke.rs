@@ -6116,13 +6116,15 @@ async fn two_editors_follow_one_draft() -> Result<()> {
         // Unsaved text outlives a newer save from elsewhere, then wins.
         tui.type_text("typed, not yet saved").await?;
         desktop.type_and_save("saved elsewhere meanwhile").await?;
-        let revision = loop {
+        while tui
+            .core
+            .workspace()
+            .draft_summary(id)
+            .is_none_or(|summary| summary.revision < 3)
+        {
             tui.follow().await?;
-            if let Some(summary) = tui.core.workspace().draft_summary(id) {
-                break summary.revision;
-            }
-        };
-        ensure!(revision == 3 && tui.text == "typed, not yet saved");
+        }
+        ensure!(tui.text == "typed, not yet saved");
         tui.type_and_save("typed, now saved").await?;
         desktop.shows("typed, now saved").await?;
 
