@@ -1,7 +1,7 @@
 //! Editor placement, local attachments and asynchronous draft work.
 use std::{collections::BTreeMap, time::Duration};
 
-use viz_protocol::{DraftBody, DraftId, DraftLaunch, DraftWritten, ReadDraft};
+use viz_protocol::{DraftBody, DraftId, DraftWritten, ReadDraft};
 
 use super::{DraftData, DraftWrite, write_draft};
 use crate::{
@@ -15,7 +15,7 @@ pub struct Edit {
     /// Text, marks and attachment bytes.
     pub data: DraftData,
     /// Settings for a launch composer.
-    pub launch: Option<Box<DraftLaunch>>,
+    pub launch: Option<Box<LaunchSettings>>,
     /// Unix milliseconds of the edit.
     pub now: i64,
     /// Command parsing surface for this editor.
@@ -25,6 +25,8 @@ pub struct Edit {
 /// Input from the visible editor or completion of a draft effect.
 #[derive(Debug)]
 pub enum DraftMsg {
+    /// Local storage completed, even if the connection has gone away.
+    Local(Box<super::LocalReply>),
     /// The requested pane is now visible.
     Present,
     /// Resume the newest launch for this project, falling back to a fresh id.
@@ -60,6 +62,8 @@ pub enum DraftMsg {
 /// Work performed by the frontend.
 #[derive(Debug)]
 pub enum DraftEffect {
+    /// Run on the client machine, independent of the session.
+    Local(Box<super::LocalJob>),
     /// Replace the editor contents.
     Show(DraftData),
     /// Apply inherited settings to the displayed launch.
@@ -111,8 +115,20 @@ impl Job {
 
 /// Timer handles owned by the frontend runtime.
 #[derive(Debug, Default)]
-pub struct DraftTasks(BTreeMap<(DraftId, Ticket), tokio::task::AbortHandle>);
+pub struct DraftTasks {
+    timers: BTreeMap<(DraftId, Ticket), tokio::task::AbortHandle>,
+    store: Option<super::Store>,
+}
 impl DraftTasks {
+    /// Attach the local database to this frontend's task runner.
+    #[must_use]
+    pub const fn new(store: super::Store) -> Self {
+        Self {
+            timers: BTreeMap::new(),
+            store: Some(store),
+        }
+    }
+
     /// Run draft requests and timers on the frontend session runtime.
     pub fn perform(
         &mut self,
@@ -122,13 +138,20 @@ impl DraftTasks {
         send: impl FnOnce(DraftMsg) + Send + 'static,
     ) {
         match effect {
+            DraftEffect::Local(job) => {
+                if let (Some(rt), Some(store)) = (handle.runtime(), self.store.clone()) {
+                    rt.spawn(async move {
+                        send(job.run(&store).await);
+                    });
+                }
+            }
             DraftEffect::Schedule {
                 draft,
                 ticket,
                 delay,
             } => {
                 let Some(rt) = handle.runtime() else { return };
-                self.0.insert(
+                self.timers.insert(
                     (draft, ticket),
                     rt.spawn(async move {
                         tokio::time::sleep(delay).await;
@@ -138,7 +161,7 @@ impl DraftTasks {
                 );
             }
             DraftEffect::Cancel(id, ticket) => {
-                if let Some(task) = self.0.remove(&(id, ticket)) {
+                if let Some(task) = self.timers.remove(&(id, ticket)) {
                     task.abort();
                 }
             }

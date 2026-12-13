@@ -1,5 +1,6 @@
 //! Keep the editor intact until acceptance. A later edit owns the draft even
 //! if the submitted prompt is still in flight in another environment.
+use serde::{Deserialize, Serialize};
 use viz_protocol::{DraftId, IdempotencyKey, SendInput};
 
 use super::{DraftAttachment, DraftData, DraftEffect, decode, encode};
@@ -37,7 +38,7 @@ type Job = crate::job::Job<Frozen>;
 type Attempt = crate::job::Job<DraftId>;
 
 /// A submission and its original local files, retained for retries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Frozen {
     draft: DraftId,
     request: Submission,
@@ -46,108 +47,12 @@ pub struct Frozen {
 }
 
 impl Frozen {
-    fn prompt(&self) -> Option<&viz_protocol::Prompt> {
-        match &self.request {
-            Submission::Launch { launch, .. } => launch.prompt.as_ref(),
-            Submission::Send(input) => input.prompt.as_ref(),
-        }
-    }
-}
-
-impl Job {
-    const fn attempt(&self) -> Attempt {
-        Attempt::new(self.session, self.ticket, self.request.draft)
-    }
-
-    /// Execute registration, uploads and the keyed RPC in order.
-    pub async fn run(self, client: &Client) -> SubmissionMsg {
-        let attempt = self.attempt();
-        let frozen = self.request;
-        let result = frozen
-            .request
-            .submit(client, frozen.key, &frozen.files)
-            .await;
-        SubmissionMsg::Outcome(Reply(attempt, result))
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Contents {
-    Submitted,
-    Edited,
-}
-
-/// Frozen request and the only attempt that may settle it.
-#[derive(Debug)]
-pub struct PendingSubmission {
-    frozen: Frozen,
-    contents: Contents,
-    active: Option<Ticket>,
-}
-
-impl PendingSubmission {
-    pub(super) const fn edited(&mut self) {
-        self.contents = Contents::Edited;
-    }
-
-    pub(crate) const fn active(&self) -> bool {
-        self.active.is_some()
-    }
-
-    pub(crate) fn retryable(&self) -> bool {
-        self.active.is_none() && self.contents == Contents::Submitted
-    }
-
-    pub(super) fn original(&self) -> Option<&viz_protocol::Prompt> {
-        match self.contents {
-            Contents::Submitted => self.frozen.prompt(),
-            Contents::Edited => None,
-        }
-    }
-
-    pub(super) fn files_changed(&self, data: &DraftData) -> bool {
-        self.frozen.files != data.attachments
-    }
-
-    pub(super) fn issue(&mut self, session: SessionId, ticket: Ticket) -> Effect {
-        self.active = Some(ticket);
-        let job = Job::new(session, ticket, self.frozen.clone());
-        Effect::Submission(SubmissionEffect::Run(Box::new(job)))
-    }
-}
-
-impl SubmissionMsg {
-    pub(crate) fn apply(self, core: &mut Core) -> Vec<Effect> {
-        let Some(session) = core.current_session() else {
-            return Vec::new();
-        };
-        match self {
-            Self::Submit(launch) => Self::submit(core, session, launch.as_deref())
-                .into_iter()
-                .collect(),
-            Self::Outcome(reply) => Self::settle(core, session, reply),
-        }
-    }
-
-    fn submit(
-        core: &mut Core,
-        session: SessionId,
+    fn new(
+        core: &Core,
+        draft: DraftId,
+        data: DraftData,
         launch: Option<&LaunchSettings>,
-    ) -> Option<Effect> {
-        let open = core.drafts.open.as_ref()?;
-        let draft = open.id;
-        let data = core
-            .drafts
-            .local
-            .get(&draft)
-            .cloned()
-            .unwrap_or_else(|| decode(&open.prompt));
-        if !core.can_submit(&data.text, data.attachments.len(), launch) {
-            return None;
-        }
-        if let Some(pending) = core.drafts.submissions.get_mut(&draft) {
-            return Some(pending.issue(session, core.drafts.tickets.next()));
-        }
+    ) -> Option<Self> {
         let mut prompt = encode(&data);
         for file in &data.attachments {
             if !data.pills.iter().any(|pill| pill.reference.id == file.id) {
@@ -180,17 +85,163 @@ impl SubmissionMsg {
             }
             _ => return None,
         };
-        let frozen = Frozen {
+        Some(Self {
             draft,
             request,
             key: IdempotencyKey::generate(),
             files: data.attachments,
+        })
+    }
+
+    fn prompt(&self) -> Option<&viz_protocol::Prompt> {
+        match &self.request {
+            Submission::Launch { launch, .. } => launch.prompt.as_ref(),
+            Submission::Send(input) => input.prompt.as_ref(),
+        }
+    }
+}
+
+impl Job {
+    const fn attempt(&self) -> Attempt {
+        Attempt::new(self.session, self.ticket, self.request.draft)
+    }
+
+    /// Execute registration, uploads and the keyed RPC in order.
+    pub async fn run(self, client: &Client) -> SubmissionMsg {
+        let attempt = self.attempt();
+        let frozen = self.request;
+        let result = frozen
+            .request
+            .submit(client, frozen.key, &frozen.files)
+            .await;
+        SubmissionMsg::Outcome(Reply(attempt, result))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Contents {
+    Submitted,
+    Edited,
+}
+
+/// Frozen request and the only attempt that may settle it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Delivery {
+    Saving,
+    #[default]
+    Restored,
+    Attempt(Option<Ticket>),
+}
+
+/// A delivery is retried only after its key is durable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingSubmission {
+    frozen: Frozen,
+    contents: Contents,
+    #[serde(skip)]
+    delivery: Delivery,
+}
+
+impl PendingSubmission {
+    pub(super) const fn edited(&mut self) {
+        self.contents = Contents::Edited;
+    }
+
+    pub(crate) const fn active(&self) -> bool {
+        matches!(self.delivery, Delivery::Saving | Delivery::Attempt(Some(_)))
+    }
+
+    pub(crate) fn retryable(&self) -> bool {
+        !self.active()
+            && (matches!(self.frozen.request, Submission::Launch { .. })
+                || self.contents == Contents::Submitted)
+    }
+
+    pub(super) const fn saving(&self) -> bool {
+        matches!(self.delivery, Delivery::Saving)
+    }
+
+    pub(super) fn committed(&mut self, sent: &Self) -> bool {
+        if self.saving() && self.frozen.key == sent.frozen.key {
+            self.delivery = Delivery::Attempt(None);
+            return true;
+        }
+        false
+    }
+
+    pub(super) const fn reconnect(&self) -> bool {
+        matches!(self.delivery, Delivery::Attempt(_))
+    }
+
+    pub(super) fn original(&self) -> Option<&viz_protocol::Prompt> {
+        match self.contents {
+            Contents::Submitted => self.frozen.prompt(),
+            Contents::Edited => None,
+        }
+    }
+
+    pub(super) fn files_changed(&self, data: &DraftData) -> bool {
+        self.frozen.files != data.attachments
+    }
+
+    pub(super) fn issue(&mut self, session: SessionId, ticket: Ticket) -> Effect {
+        self.delivery = Delivery::Attempt(Some(ticket));
+        let job = Job::new(session, ticket, self.frozen.clone());
+        Effect::Submission(SubmissionEffect::Run(Box::new(job)))
+    }
+}
+
+impl SubmissionMsg {
+    pub(crate) fn apply(self, core: &mut Core) -> Vec<Effect> {
+        let Some(session) = core.current_session() else {
+            return Vec::new();
         };
+        match self {
+            Self::Submit(launch) => {
+                let mut out = Vec::new();
+                if let Some(effect) = Self::submit(core, session, launch.as_deref(), &mut out) {
+                    out.push(effect);
+                }
+                out
+            }
+            Self::Outcome(reply) => Self::settle(core, session, reply),
+        }
+    }
+
+    fn submit(
+        core: &mut Core,
+        session: SessionId,
+        launch: Option<&LaunchSettings>,
+        out: &mut Vec<Effect>,
+    ) -> Option<Effect> {
+        let open = core.drafts.open.as_ref()?;
+        let draft = open.id;
+        let data = core
+            .drafts
+            .launches
+            .rows
+            .get(&draft)
+            .map(|row| &row.data)
+            .or_else(|| core.drafts.local.get(&draft))
+            .cloned()
+            .unwrap_or_else(|| decode(&open.prompt));
+        if !core.can_submit(&data.text, data.attachments.len(), launch) {
+            return None;
+        }
+        if let Some(pending) = core.drafts.submissions.get_mut(&draft) {
+            return Some(pending.issue(session, core.drafts.tickets.next()));
+        }
+        let frozen = Frozen::new(core, draft, data, launch)?;
         let mut pending = PendingSubmission {
             frozen,
             contents: Contents::Submitted,
-            active: None,
+            delivery: Delivery::Saving,
         };
+        if launch.is_some() {
+            core.drafts.submissions.insert(draft, pending);
+            core.drafts.persist(draft, out);
+            return None;
+        }
         let effect = pending.issue(session, core.drafts.tickets.next());
         core.drafts.submissions.insert(draft, pending);
         Some(effect)
@@ -204,24 +255,50 @@ impl SubmissionMsg {
         let Some(pending) = core.drafts.submissions.get_mut(&reply.0.request) else {
             return Vec::new();
         };
-        let Some((id, result)) = reply.admit(Some(session), pending.active) else {
+        let Delivery::Attempt(ticket) = pending.delivery else {
+            return Vec::new();
+        };
+        let Some((id, result)) = reply.admit(Some(session), ticket) else {
             return Vec::new();
         };
         if matches!(result, SubmissionOutcome::Unknown) {
-            pending.active = None;
+            pending.delivery = Delivery::Attempt(None);
             return vec![Effect::Submission(SubmissionEffect::Unknown)];
         }
         let unchanged = pending.contents == Contents::Submitted;
+        let launch = matches!(pending.frozen.request, Submission::Launch { .. });
         core.drafts.submissions.remove(&id);
-        if let SubmissionOutcome::Rejected(error) = result {
-            return vec![Effect::Submission(SubmissionEffect::Failed(error))];
-        }
         let mut out = Vec::new();
+        if launch && (!unchanged || matches!(result, SubmissionOutcome::Rejected(_))) {
+            if core
+                .drafts
+                .launches
+                .rows
+                .get(&id)
+                .is_some_and(|row| row.data.is_empty())
+            {
+                core.drafts.clear_launch(id, &mut out);
+            } else {
+                core.drafts.persist(id, &mut out);
+            }
+        }
+        if let SubmissionOutcome::Rejected(error) = result {
+            out.push(Effect::Submission(SubmissionEffect::Failed(error)));
+            return out;
+        }
         if unchanged {
             if core.drafts.open_id() == Some(id) {
                 out.push(Effect::Draft(DraftEffect::Show(DraftData::default())));
             }
-            out.extend(core.fold(Msg::Draft(Box::new(super::DraftMsg::Discard(id)))));
+            if launch {
+                core.drafts.clear_launch(id, &mut out);
+            } else {
+                let revision = core
+                    .workspace()
+                    .draft_summary(id)
+                    .map(|summary| summary.revision);
+                core.drafts.discard_thread(id, revision, &mut out);
+            }
         }
         if let SubmissionOutcome::Created(created) = result
             && core.target() == Target::Launch(id)
@@ -323,11 +400,22 @@ mod tests {
 
         fn issue(&mut self) -> Option<Job> {
             let launch = self.core.thread().is_none().then(Box::default);
-            for effect in self
+            let first_launch = launch.is_some() && !self.core.retry_launch();
+            let mut effects = self
                 .core
-                .update(Msg::Submission(SubmissionMsg::Submit(launch)))
-            {
-                if let Effect::Submission(SubmissionEffect::Run(job)) = effect {
+                .update(Msg::Submission(SubmissionMsg::Submit(launch)));
+            if first_launch {
+                assert!(
+                    !effects.iter().any(|effect| matches!(
+                        effect,
+                        Effect::Submission(SubmissionEffect::Run(_))
+                    ))
+                );
+            }
+            while let Some(effect) = effects.pop() {
+                if let Effect::Draft(DraftEffect::Local(job)) = effect {
+                    effects.extend(self.core.update(Msg::Draft(Box::new(job.succeed()))));
+                } else if let Effect::Submission(SubmissionEffect::Run(job)) = effect {
                     return Some(*job);
                 }
             }
@@ -363,6 +451,15 @@ mod tests {
                 .update(Msg::Submission(SubmissionMsg::Outcome(Reply(
                     attempt, outcome,
                 ))));
+            let mut admitted = Vec::new();
+            for effect in effects {
+                if let Effect::Draft(DraftEffect::Local(job)) = effect {
+                    admitted.extend(self.core.update(Msg::Draft(Box::new(job.succeed()))));
+                } else if !matches!(effect, Effect::Draft(DraftEffect::Cancel(..))) {
+                    admitted.push(effect);
+                }
+            }
+            let effects = admitted;
             if !current {
                 assert!(effects.is_empty());
             } else if action == 7 {

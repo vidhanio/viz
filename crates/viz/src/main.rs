@@ -279,8 +279,8 @@ impl Setup {
         }
         // The TUI owns the screen, so diagnostics go to a file while stderr
         // is the terminal.
+        let dir = viz_config::Paths::client_state_dir(self.config.as_deref())?;
         if io::stderr().is_terminal() {
-            let dir = viz_config::Paths::from_env()?.state_dir;
             let path = dir.join("tui.log");
             let log = std::fs::create_dir_all(&dir)
                 .and_then(|()| {
@@ -298,6 +298,7 @@ impl Setup {
         let endpoint = self.endpoint()?;
         autostart::ensure(self.config.as_deref(), &endpoint)?;
         let start = viz_tui::Start {
+            state_dir: dir,
             endpoint,
             settings: args.target.launch.settings(),
             thread: args.target.thread,

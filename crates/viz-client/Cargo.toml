@@ -11,12 +11,14 @@ publish.workspace = true
 infer.workspace = true
 mime_guess.workspace = true
 nucleo-matcher.workspace = true
-bytes.workspace = true
+bytes = { workspace = true, features = ["serde"] }
+sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
+  "fs",
   "io-util",
   "macros",
   "net",

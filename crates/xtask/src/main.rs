@@ -177,6 +177,17 @@ impl Workspace {
             &["migrate", "run", "--source", MIGRATIONS_DIR],
             &extra_env,
         )?;
+        if !self.run_step(
+            "client schema",
+            "sqlite3",
+            &[
+                DATABASE_PATH,
+                ".read crates/viz-client/migrations/0001_launches.sql",
+            ],
+            &[],
+        ) {
+            return Err("loading the client schema".into());
+        }
         Ok(database_url)
     }
 

@@ -350,7 +350,7 @@ impl Core {
             return;
         }
         if self.drafts.dirty() {
-            if self.online().is_none() {
+            if self.online().is_none() && self.drafts.needs_server() {
                 effects.push(Effect::Draft(DraftEffect::Failed(
                     "Offline. Reconnect to save your drafts.".into(),
                 )));
@@ -397,6 +397,17 @@ impl Core {
             .is_some_and(PendingSubmission::active)
     }
 
+    /// Whether submitting retries a frozen launch instead of the visible edits.
+    #[must_use]
+    pub fn retry_launch(&self) -> bool {
+        let Target::Launch(id) = self.target else {
+            return false;
+        };
+        self.drafts
+            .submission(id)
+            .is_some_and(PendingSubmission::retryable)
+    }
+
     /// Whether the current composer can submit, before any local file reads.
     #[must_use]
     pub fn can_submit(
@@ -405,6 +416,9 @@ impl Core {
         files: usize,
         launch: Option<&crate::placement::LaunchSettings>,
     ) -> bool {
+        if self.retry_launch() {
+            return self.online().is_some();
+        }
         if self.online().is_none()
             || text.chars().count() > crate::draft::PROMPT_CHAR_LIMIT
             || (text.trim().is_empty() && files == 0)
@@ -435,6 +449,11 @@ impl Core {
     }
 
     fn draft(&mut self, msg: DraftMsg) -> Vec<Effect> {
+        if let DraftMsg::Local(reply) = &msg
+            && let Some(parked) = self.parked.get_mut(reply.environment())
+        {
+            return parked.update(msg, Target::Home, &self.workspace, None);
+        }
         if matches!(msg, DraftMsg::Quit) {
             return self.flush(AfterFlush::Quit);
         }
@@ -449,8 +468,8 @@ impl Core {
             }
             let id = self
                 .drafts
-                .launches(&self.workspace)
-                .filter(|draft| draft.settings.placement.project == project)
+                .launches()
+                .filter(|draft| draft.settings.project == project)
                 .max_by_key(|draft| draft.updated_at)
                 .map_or(fresh, |draft| draft.id);
             return self.launch(id, &overrides);
@@ -828,6 +847,8 @@ impl Core {
                 self.questions = crate::action::Questions::default();
                 self.latest = Some(session);
                 self.wanted.get_or_insert_with(|| hello.environment.clone());
+                let mut effects = Vec::new();
+                self.drafts.load_launches(&hello.environment, &mut effects);
                 self.link = Link::Online(Online {
                     session,
                     environment: hello.environment,
@@ -837,7 +858,6 @@ impl Core {
                 if let Some(roster) = environments {
                     self.refresh_environments(roster);
                 }
-                let mut effects = Vec::new();
                 for summary in &workspace.state.threads {
                     self.finished(summary, &mut effects);
                 }
@@ -876,6 +896,7 @@ impl Core {
                     }
                 }
                 self.replace_catalog(harnesses);
+
                 effects.push(Effect::Connected);
                 self.drafts
                     .connected(session, &self.workspace, &previous, &mut effects);
@@ -1629,10 +1650,9 @@ pub(crate) mod tests {
                     directory = BTreeSet::from([item.path.clone()]);
                     revision = 1;
                     let event = baseline(session, environment, item);
-                    assert!(matches!(
-                        core.update(Msg::Session(Box::new(event))).as_slice(),
-                        [Effect::Connected]
-                    ));
+                    let effects = core.update(Msg::Session(Box::new(event)));
+                    assert!(matches!(effects.last(), Some(Effect::Connected)));
+                    assert_eq!(core.environment(), Some(environment));
                 }
                 2 => disconnect(&mut core, online.take()),
                 3 => {

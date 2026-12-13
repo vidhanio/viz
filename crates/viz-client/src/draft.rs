@@ -5,7 +5,8 @@
 //! between them, while [`DraftSync`] decides when the server's saved prompt
 //! may replace local text.
 //!
-//! The rules live here once for every client:
+//! Launches and their pending submissions live in the client database.
+//! Thread drafts follow the server revision stream:
 //!
 //! - Local edits are never lost. While the editor's prompt differs from the one
 //!   it last loaded or wrote, or a write is unacknowledged, nothing from the
@@ -31,6 +32,8 @@ use std::{
 };
 
 mod lifecycle;
+mod store;
+pub use store::{LocalJob, LocalReply, Store};
 mod submit;
 use bytes::Bytes;
 pub use lifecycle::{DraftEffect, DraftMsg, DraftTasks, Edit, Job};
@@ -38,8 +41,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) use submit::PendingSubmission;
 pub use submit::{PROMPT_CHAR_LIMIT, SubmissionEffect, SubmissionMsg};
 use viz_protocol::{
-    BlobDigest, DeleteDraft, Draft, DraftBody, DraftId, DraftTarget, DraftWritten, Prompt,
-    PromptAttachment, PromptRef, SaveDraft, ThreadId,
+    BlobDigest, DeleteDraft, Draft, DraftBody, DraftId, DraftWritten, Prompt, PromptAttachment,
+    PromptRef, SaveDraft, ThreadId,
 };
 
 use crate::{
@@ -118,7 +121,7 @@ impl PillRef {
 }
 
 /// A typed mark and the byte range occupied by its visible label.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftPill {
     pub range: Range<usize>,
     pub reference: PillRef,
@@ -126,7 +129,7 @@ pub struct DraftPill {
 
 /// Local unsent or fetched raw-byte attachment held in memory without base64
 /// encoding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftAttachment {
     pub id: RefId,
     /// Display filename.
@@ -138,10 +141,18 @@ pub struct DraftAttachment {
 
 /// An attachment's bytes and the digest that names them, computed together
 /// so the digest is always theirs.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
 pub struct Content {
     bytes: Bytes,
+    #[serde(skip)]
     digest: BlobDigest,
+}
+
+impl<'de> Deserialize<'de> for Content {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Bytes::deserialize(deserializer).map(Self::new)
+    }
 }
 
 impl Content {
@@ -216,7 +227,7 @@ impl DraftAttachment {
 
 /// Unsent composer text, atomic pills, and prepared attachments for one thread
 /// or draft.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftData {
     /// Markdown prompt text (including pill label spans).
     pub text: String,
@@ -477,7 +488,7 @@ enum WriteState {
 #[derive(Debug)]
 struct Open {
     id: DraftId,
-    target: Option<DraftTarget>,
+    target: Target,
     prompt: Prompt,
     saved: Base,
 }
@@ -491,8 +502,7 @@ pub struct DraftSync {
     timers: BTreeMap<DraftId, Ticket>,
     reads: BTreeMap<DraftId, Ticket>,
     local: BTreeMap<DraftId, DraftData>,
-    /// A launch containing only local files has no server summary.
-    file_launches: BTreeMap<DraftId, Draft>,
+    launches: store::Launches,
     tickets: Ticket,
 }
 
@@ -508,62 +518,24 @@ impl DraftSync {
         if let Some(pending) = self.submissions.get_mut(&id) {
             pending.edited();
         }
+        if let Some(row) = self.launches.rows.get_mut(&id) {
+            return &mut row.data;
+        }
         self.local.entry(id).or_default()
     }
 
-    /// Launches in the directory, overlaid with unsaved local changes.
-    pub fn launches<'a>(
-        &'a self,
-        workspace: &'a WorkspaceReplica,
-    ) -> impl Iterator<Item = LaunchDraft<'a>> {
-        let listed = workspace
-            .draft_summaries()
-            .filter(|summary| !self.writes.contains_key(&summary.id))
-            .filter_map(|summary| {
-                self.launch(
-                    summary.id,
-                    &summary.target,
-                    summary.updated_at,
-                    summary.preview.clone(),
-                )
-            });
-        let local = self.writes.values().filter_map(|pending| {
-            let draft = pending.draft.as_ref()?;
-            self.launch(
-                draft.id,
-                &draft.target,
-                draft.updated_at,
-                draft.prompt.preview(),
-            )
-        });
-        let files = self
-            .file_launches
-            .values()
-            .filter(|draft| {
-                workspace.draft_summary(draft.id).is_none() || self.writes.contains_key(&draft.id)
-            })
-            .filter_map(|draft| {
-                self.launch(draft.id, &draft.target, draft.updated_at, String::new())
-            });
-        listed.chain(local).chain(files)
+    pub(crate) fn load_launches(&mut self, environment: &str, out: &mut Vec<Effect>) {
+        self.launches.load(environment, out);
     }
 
-    fn launch<'a>(
-        &self,
-        id: DraftId,
-        target: &'a DraftTarget,
-        updated_at: i64,
-        preview: String,
-    ) -> Option<LaunchDraft<'a>> {
-        let DraftTarget::Launch(settings) = target else {
-            return None;
-        };
-        Some(LaunchDraft {
+    /// Saved launches and unsaved edits for this environment.
+    pub fn launches(&self) -> impl Iterator<Item = LaunchDraft<'_>> {
+        self.launches.rows.iter().map(|(&id, row)| LaunchDraft {
             id,
-            settings,
-            updated_at,
-            preview,
-            attachments: self.local.get(&id).map_or(0, |data| data.attachments.len()),
+            settings: &row.settings,
+            updated_at: row.updated_at,
+            preview: row.data.wire_prompt().preview(),
+            attachments: row.data.attachments.len(),
         })
     }
 
@@ -587,12 +559,13 @@ impl DraftSync {
         }
         self.close();
         let pending = self.writes.get(&id);
-        let draft = pending
-            .and_then(|pending| pending.draft.as_ref())
-            .or_else(|| self.file_launches.get(&id));
+        let launch = self.launches.rows.get(&id);
         let mut data = self.local.get(&id).cloned().unwrap_or_default();
-        if data.is_empty()
-            && let Some(prompt) = draft
+        if let Some(row) = launch {
+            data = row.data.clone();
+        } else if data.is_empty()
+            && let Some(prompt) = pending
+                .and_then(|pending| pending.draft.as_ref())
                 .map(|draft| &draft.prompt)
                 .or_else(|| self.submission(id)?.original())
         {
@@ -600,29 +573,18 @@ impl DraftSync {
         }
         self.open = Some(Open {
             id,
-            target: match target {
-                Target::Thread(thread) => Some(DraftTarget::Thread { thread }),
-                Target::Launch(_) | Target::Home => {
-                    draft.map(|draft| draft.target.clone()).or_else(|| {
-                        workspace
-                            .draft_summary(id)
-                            .map(|summary| summary.target.clone())
-                    })
-                }
-            },
+            target,
             prompt: data.wire_prompt(),
             saved: pending
                 .map(|pending| pending.base.clone())
                 .unwrap_or_default(),
         });
-        if let Some(DraftTarget::Launch(saved)) =
-            self.open.as_ref().and_then(|open| open.target.as_ref())
-        {
+        if let Some(row) = launch {
             let mut settings = LaunchSettings {
-                project: saved.placement.project.clone(),
+                project: row.settings.project.clone(),
                 ..LaunchSettings::default()
             };
-            overrides.apply(&mut settings, *saved.clone());
+            overrides.apply(&mut settings, row.settings.clone());
             out.push(Effect::Draft(DraftEffect::Launch(Box::new(settings))));
         }
         if !data.is_empty() {
@@ -645,13 +607,23 @@ impl DraftSync {
             .is_some_and(|pending| matches!(pending.state, WriteState::Reconciling))
     }
 
-    pub(crate) fn dirty(&self) -> bool {
+    /// Only thread edits require a connection to flush.
+    pub(crate) fn needs_server(&self) -> bool {
         !self.writes.is_empty()
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        !self.writes.is_empty() || !self.launches.dirty.is_empty()
     }
 
     pub(crate) fn flush(&mut self) -> Vec<Effect> {
         let mut out = Vec::new();
-        let ids: Vec<_> = self.writes.keys().copied().collect();
+        let ids: Vec<_> = self
+            .writes
+            .keys()
+            .chain(self.launches.dirty.keys())
+            .copied()
+            .collect();
         for id in ids {
             self.cancel(id, &mut out);
             self.dispatch(id, &mut out);
@@ -698,7 +670,11 @@ impl DraftSync {
             .filter(|id| workspace.summary(*id).is_none())
             .collect();
         self.follow(workspace, &removed, out);
-        for pending in self.submissions.values_mut() {
+        for pending in self
+            .submissions
+            .values_mut()
+            .filter(|pending| pending.reconnect())
+        {
             out.push(pending.issue(session, self.tickets.next()));
         }
         let ids: Vec<_> = self.writes.keys().copied().collect();
@@ -723,7 +699,7 @@ impl DraftSync {
 
     fn refresh(&mut self, workspace: &WorkspaceReplica, out: &mut Vec<Effect>) {
         let Some(open) = &self.open else { return };
-        if self.writes.contains_key(&open.id) {
+        if matches!(open.target, Target::Launch(_)) || self.writes.contains_key(&open.id) {
             return;
         }
         match workspace.draft_summary(open.id) {
@@ -747,6 +723,53 @@ impl DraftSync {
         }
     }
 
+    fn track_launch(&mut self, id: DraftId, row: store::Row, out: &mut Vec<Effect>) {
+        if self
+            .launches
+            .rows
+            .get(&id)
+            .is_some_and(|old| old.settings == row.settings && old.data == row.data)
+        {
+            return;
+        }
+        if let Some(open) = &mut self.open {
+            open.prompt = row.data.wire_prompt();
+        }
+        if let Some(pending) = self.submissions.get_mut(&id) {
+            pending.edited();
+        }
+        if row.data.is_empty() && !self.submissions.contains_key(&id) {
+            if self.launches.rows.remove(&id).is_none() {
+                return;
+            }
+        } else {
+            self.launches.rows.insert(id, row);
+        }
+        self.launches.dirty.insert(id, self.tickets.next());
+        self.schedule(id, out);
+    }
+
+    fn clear_launch(&mut self, id: DraftId, out: &mut Vec<Effect>) {
+        if let Some(open) = self.open.as_mut().filter(|open| open.id == id) {
+            open.prompt = Prompt::default();
+        }
+        if let Some(pending) = self.submissions.get_mut(&id) {
+            pending.edited();
+            if let Some(row) = self.launches.rows.get_mut(&id) {
+                row.data = DraftData::default();
+            }
+        } else {
+            self.launches.rows.remove(&id);
+        }
+        self.persist(id, out);
+    }
+
+    fn persist(&mut self, id: DraftId, out: &mut Vec<Effect>) {
+        self.cancel(id, out);
+        self.launches.dirty.insert(id, self.tickets.next());
+        self.dispatch(id, out);
+    }
+
     fn track(&mut self, edit: Edit, out: &mut Vec<Effect>) {
         let Edit {
             data,
@@ -756,34 +779,38 @@ impl DraftSync {
         } = edit;
         let Some(open) = &mut self.open else { return };
         let id = open.id;
-        let target = match (&open.target, launch) {
-            (Some(DraftTarget::Thread { thread }), None) => DraftTarget::Thread { thread: *thread },
-            (None | Some(DraftTarget::Launch(_)), Some(settings)) => DraftTarget::Launch(settings),
-            _ => return,
-        };
-        let prompt = if surface == commands::Surface::TuiSlash
-            && commands::parse(data.text.trim(), surface).is_some()
-        {
+        let command = surface == commands::Surface::TuiSlash
+            && commands::parse(data.text.trim(), surface).is_some();
+        if matches!(open.target, Target::Launch(_)) {
+            let Some(settings) = launch else { return };
+            let data = if command { DraftData::default() } else { data };
+            self.track_launch(
+                id,
+                store::Row {
+                    data,
+                    settings: *settings,
+                    updated_at: now,
+                },
+                out,
+            );
+            return;
+        }
+        if launch.is_some() {
+            return;
+        }
+        let prompt = if command {
             Prompt::default()
         } else {
             data.wire_prompt()
         };
         let draft = Draft {
             id,
-            target,
             prompt,
             updated_at: now,
         };
         let blank = draft.prompt.is_blank();
-        if !data.attachments.is_empty() && blank && matches!(draft.target, DraftTarget::Launch(_)) {
-            self.file_launches.insert(id, draft.clone());
-        } else {
-            self.file_launches.remove(&id);
-        }
         if let Some(pending) = self.submissions.get_mut(&id)
-            && (open.prompt != draft.prompt
-                || pending.files_changed(&data)
-                || open.target.as_ref() != Some(&draft.target))
+            && (open.prompt != draft.prompt || pending.files_changed(&data))
         {
             pending.edited();
         }
@@ -792,14 +819,16 @@ impl DraftSync {
         } else {
             self.local.insert(id, data);
         }
-        if open.prompt == draft.prompt && (blank || open.target.as_ref() == Some(&draft.target)) {
-            open.target = Some(draft.target);
+        if open.prompt == draft.prompt {
             return;
         }
         open.prompt.clone_from(&draft.prompt);
-        open.target = Some(draft.target.clone());
         let base = open.saved.clone();
         self.record(id, (!blank).then_some(draft), base);
+        self.schedule(id, out);
+    }
+
+    fn schedule(&mut self, id: DraftId, out: &mut Vec<Effect>) {
         self.cancel(id, out);
         let ticket = self.tickets.next();
         self.timers.insert(id, ticket);
@@ -822,38 +851,37 @@ impl DraftSync {
         pending.draft = draft;
     }
 
-    fn discard(&mut self, id: DraftId, workspace: &WorkspaceReplica, out: &mut Vec<Effect>) {
+    fn discard_thread(&mut self, id: DraftId, revision: Option<u64>, out: &mut Vec<Effect>) {
         self.cancel(id, out);
-        self.file_launches.remove(&id);
         self.local.remove(&id);
-        let base = match self.open.as_mut().filter(|open| open.id == id) {
-            Some(open) => {
-                open.prompt = Prompt::default();
-                let mut base = open.saved.clone();
-                if base.revision.is_none() {
-                    base.revision = workspace.draft_summary(id).map(|summary| summary.revision);
-                }
-                base
-            }
-            None => Base {
-                revision: workspace.draft_summary(id).map(|summary| summary.revision),
-                prompt: None,
-            },
-        };
+        let mut base =
+            self.open
+                .as_mut()
+                .filter(|open| open.id == id)
+                .map_or_else(Base::default, |open| {
+                    open.prompt = Prompt::default();
+                    open.saved.clone()
+                });
+        base.revision = base.revision.or(revision);
         self.record(id, None, base);
         self.dispatch(id, out);
     }
 
     fn dispatch(&mut self, id: DraftId, out: &mut Vec<Effect>) {
+        if self.timers.contains_key(&id) {
+            return;
+        }
+        if self.launches.dirty.contains_key(&id) {
+            self.launches.dispatch(id, self.submissions.get(&id), out);
+            return;
+        }
         let Some(pending) = self.writes.get_mut(&id) else {
             return;
         };
-        if self.timers.contains_key(&id)
-            || matches!(
-                pending.state,
-                WriteState::Sending(_) | WriteState::Reconciling
-            )
-        {
+        if matches!(
+            pending.state,
+            WriteState::Sending(_) | WriteState::Reconciling
+        ) {
             return;
         }
         let write = DraftWrite {
@@ -1013,6 +1041,7 @@ impl DraftSync {
     ) -> Vec<Effect> {
         let mut out = Vec::new();
         match msg {
+            DraftMsg::Local(reply) => reply.apply(self, online, &mut out),
             DraftMsg::Present => {
                 self.present(target, workspace, &LaunchOverrides::default(), &mut out);
             }
@@ -1023,13 +1052,7 @@ impl DraftSync {
                     self.dispatch(id, &mut out);
                 }
             }
-            DraftMsg::Discard(id) => {
-                if let Some(pending) = self.submissions.get_mut(&id) {
-                    pending.edited();
-                }
-                self.discard(id, workspace, &mut out);
-            }
-
+            DraftMsg::Discard(id) => self.clear_launch(id, &mut out),
             DraftMsg::Saved {
                 draft,
                 ticket,
@@ -1060,13 +1083,13 @@ impl DraftSync {
     }
 }
 
-/// A launch in the directory or a local edit awaiting acknowledgement.
+/// A local launch for the sidebar or project picker.
 #[derive(Debug)]
 pub struct LaunchDraft<'a> {
     /// Stable launch identity.
     pub id: DraftId,
     /// Saved placement and harness options.
-    pub settings: &'a viz_protocol::DraftLaunch,
+    pub settings: &'a LaunchSettings,
     /// Time of the last edit.
     pub updated_at: i64,
     /// Sidebar text.
@@ -1151,6 +1174,7 @@ mod tests {
         confirmed: BTreeMap<DraftId, String>,
         reads: Vec<DraftMsg>,
         writes: BTreeMap<DraftId, DraftWrite>,
+        saving: Option<Box<LocalJob>>,
         shown: Option<DraftData>,
         exits: usize,
     }
@@ -1167,6 +1191,14 @@ mod tests {
 
         fn perform(&mut self, effect: DraftEffect) {
             match effect {
+                DraftEffect::Local(job) => {
+                    if let Some((id, text)) = job.draft() {
+                        assert_eq!(text, self.latest[&id]);
+                        assert!(self.saving.replace(job).is_none());
+                    } else {
+                        self.send(job.succeed());
+                    }
+                }
                 DraftEffect::Run(job) => match *job {
                     Job::Read(draft, ticket) => {
                         let text = self
@@ -1184,11 +1216,7 @@ mod tests {
                     Job::Write(write) => {
                         let draft = write.draft.as_ref().expect("nonblank edit");
                         assert_eq!(draft.id, write.id);
-                        if let DraftTarget::Thread { thread } = draft.target {
-                            assert_eq!(draft.id, DraftId::for_thread(thread));
-                        } else {
-                            assert_eq!(draft.id, DraftId::from_u128(4));
-                        }
+                        assert_ne!(draft.id, DraftId::from_u128(4));
                         assert!(draft.prompt.text.starts_with(&draft.id.to_string()));
                         if self.timers.contains_key(&draft.id) {
                             // A reconnect may replay the predecessor of a
@@ -1235,16 +1263,10 @@ mod tests {
             let SessionEvent::Connected { workspace, .. } = &mut event else {
                 return;
             };
-            for key in 1..=4 {
+            for key in 1..=3 {
                 let thread = ThreadId::from_u128(key);
-                let target = if key == 4 {
-                    DraftTarget::Launch(Box::default())
-                } else {
-                    DraftTarget::Thread { thread }
-                };
                 workspace.state.draft_summaries.push(DraftSummary {
                     id: DraftId::for_thread(thread),
-                    target,
                     preview: String::new(),
                     updated_at: 0,
                     revision: 1,
@@ -1261,7 +1283,7 @@ mod tests {
                 overrides.0.model = Some("explicit".into());
                 self.send(DraftMsg::Resume {
                     project: None,
-                    fresh: DraftId::from_u128(5),
+                    fresh: DraftId::from_u128(4),
                     overrides: Box::new(overrides),
                 });
             } else {
@@ -1305,6 +1327,14 @@ mod tests {
         }
 
         fn settle(&mut self, id: DraftId, result: crate::Result<DraftWritten>) {
+            if id == DraftId::from_u128(4)
+                && let Some(job) = self.saving.take()
+            {
+                let (_, text) = job.draft().expect("save");
+                self.confirmed.insert(id, text);
+                self.send(job.succeed());
+                return;
+            }
             let Some(write) = self.writes.remove(&id) else {
                 return;
             };
@@ -1357,6 +1387,10 @@ mod tests {
                     4 => if let Some(ticket) = editor.timers.get(&id).copied() {
                         let busy = editor.writes.contains_key(&id);
                         editor.send(DraftMsg::Due(id, ticket));
+                        if key == 4 {
+                            assert!(editor.saving.is_some());
+                            continue;
+                        }
                         let write = &editor.writes[&id];
                         if !busy {
                             assert_eq!(write.draft.as_ref().expect("edit").prompt.text, editor.latest[&id]);
@@ -1376,7 +1410,8 @@ mod tests {
             editor.send(DraftMsg::Quit);
             // Each draft has at most one outstanding write and its successor.
             for revision in 100..108 {
-                let Some(id) = editor.writes.keys().next().copied() else { break };
+                let local = editor.saving.as_ref().map(|_| DraftId::from_u128(4));
+                let Some(id) = editor.writes.keys().next().copied().or(local) else { break };
                 editor.settle(id, Ok(DraftWritten::Saved { revision }));
             }
             assert_eq!(editor.exits, 1);

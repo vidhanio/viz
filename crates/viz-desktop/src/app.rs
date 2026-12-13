@@ -222,7 +222,7 @@ pub struct Desktop {
     pub(crate) widgets: ShellWidgets,
     pub(crate) session: SessionHandle,
     pub(crate) ui: Option<AppHandle<Self>>,
-    draft_tasks: viz_client::draft::DraftTasks,
+    pub(crate) draft_tasks: viz_client::draft::DraftTasks,
     pub(crate) prefs_saver: Option<PrefsSaver>,
     /// The preferences last handed to [`Self::prefs_saver`] (or restored).
     /// `PaneState` has no change callback, so the frame poll compares the

@@ -426,8 +426,8 @@ impl Write {
             Self::Draft(index, text) => {
                 let thread = thread(*index);
                 sqlx::query(
-                    "INSERT INTO drafts (id, target, thread, prompt_text, updated_at)
-                 VALUES (?1, 'thread', ?1, ?2, 0)
+                    "INSERT INTO drafts (id, prompt_text, updated_at)
+                 VALUES (?1, ?2, 0)
                  ON CONFLICT (id) DO UPDATE SET prompt_text = excluded.prompt_text",
                 )
                 .bind(&thread)

@@ -39,6 +39,8 @@ const TICK: Duration = Duration::from_millis(80);
 
 #[derive(Debug)]
 pub struct Start {
+    /// Configured client database directory.
+    pub state_dir: PathBuf,
     pub endpoint: Endpoint,
     pub settings: Settings,
     pub thread: Option<ThreadId>,
@@ -93,6 +95,8 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
     });
     let (updates, updates_rx) = mpsc::unbounded_channel();
     let mut app = App::new(start.cwd, start.settings, handle, updates);
+    let store = viz_client::draft::Store::new(start.state_dir);
+    app.timers = viz_client::draft::DraftTasks::new(store.clone());
     app.editor.load_history(history::load());
     while app.core.online().is_none() {
         let event = events
@@ -101,6 +105,10 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
             .ok_or_else(|| Error::Closed("the session ended".into()))?;
         for effect in app.core.update(Msg::Session(Box::new(event))) {
             match effect {
+                Effect::Draft(viz_client::draft::DraftEffect::Local(job)) => {
+                    app.draft_msg(job.run(&store).await);
+                    continue;
+                }
                 Effect::Connected => app.resolve_project(),
                 Effect::Lost { error, .. } if error.is_permanent() => return Err(error.into()),
                 Effect::Fatal(detail) => return Err(TuiError::Fatal(detail)),

@@ -351,8 +351,8 @@ mod tests {
                         prop_assert_eq!(applied, choices == Some(index));
                         if applied { choices = None; }
                         prop_assert_eq!(&core.catalog().harnesses()[0].name, &expected);
-                        let mut saved = settings.draft();
-                        saved.placement.model = Some(expected.clone());
+                        let mut saved = settings.clone();
+                        saved.model = Some(expected.clone());
                         explicit.apply(&mut settings, saved);
                         prop_assert_eq!(settings.model.as_deref(), Some("haiku"));
                         continue;

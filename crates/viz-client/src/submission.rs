@@ -21,7 +21,7 @@ pub enum AttachmentTarget {
 }
 
 /// A prompt on its way to the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Submission {
     /// Launches a thread; `register` first registers its
     /// `placement.project`, for a directory not yet a project.

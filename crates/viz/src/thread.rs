@@ -9,8 +9,8 @@ use viz_client::{
     HydrateThreadState as _, Submission,
     protocol::{
         AnswerRequest, Body, CancelWork, ConfigureThread, DeleteDraft, DeleteThread, Draft,
-        DraftBody, DraftId, DraftTarget, DraftWritten, Empty, Entry, EntryAnchor, EntryData,
-        EntryPage, ForkThread, HarnessRequestId, Launched, ListEntries, ListHarnesses, ListThreads,
+        DraftBody, DraftId, DraftWritten, Empty, Entry, EntryAnchor, EntryData, EntryPage,
+        ForkThread, HarnessRequestId, Launched, ListEntries, ListHarnesses, ListThreads,
         MoveThread, Moved, OptionChange, OptionControl, OptionValue, Patch, Prompt, ReadDraft,
         ReadThreadState, RetrySetup, RunId, SaveDraft, SearchHits, SearchThreads, SendInput,
         StopScope, StopThread, Stopped, ThreadDeleted, ThreadId, ThreadList, ThreadState,
@@ -917,7 +917,6 @@ impl Leaf for SaveDraft {
         ready(Ok(Self {
             draft: Draft {
                 id: DraftId::for_thread(thread),
-                target: DraftTarget::Thread { thread },
                 prompt: Prompt::new(args.text.join(" ")),
                 updated_at: now_ms(),
             },

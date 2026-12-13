@@ -477,11 +477,6 @@ impl WorkspaceReplica {
         self.draft_summaries.get(&id)
     }
 
-    /// Every saved draft, without prompts.
-    pub fn draft_summaries(&self) -> impl Iterator<Item = &viz_protocol::DraftSummary> {
-        self.draft_summaries.values()
-    }
-
     // ----- Tasks -------------------------------------------------------
 
     /// Inserts or updates one delegated task (newest first on insert).

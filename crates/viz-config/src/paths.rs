@@ -34,6 +34,21 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// Client and server databases share the configured state directory.
+    ///
+    /// # Errors
+    /// Returns configuration or state directory resolution errors.
+    pub fn client_state_dir(config: Option<&Path>) -> Result<PathBuf> {
+        #[derive(Default, serde::Deserialize)]
+        struct Storage {
+            state_dir: Option<PathBuf>,
+        }
+        crate::Component::Server
+            .load::<Storage>(config)?
+            .state_dir
+            .map_or_else(state_dir, Ok)
+    }
+
     /// Resolves paths from the process environment. Empty variables count as
     /// unset.
     ///

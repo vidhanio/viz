@@ -26,10 +26,9 @@ use std::{
 
 use tokio::sync::Barrier;
 use viz_protocol::{
-    CancelDelivery, DeleteDraft, DeliveryCancelled, Draft, DraftId, DraftTarget, DraftWritten,
-    IdempotencyKey, LaunchIdentity, LaunchThread, Launched, OptionChange, OptionValue, Prompt,
-    RunId, RunStatus, SaveDraft, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitUntil,
-    WorkspaceChange,
+    CancelDelivery, DeleteDraft, DeliveryCancelled, Draft, DraftId, DraftWritten, IdempotencyKey,
+    LaunchIdentity, LaunchThread, Launched, OptionChange, OptionValue, Prompt, RunId, RunStatus,
+    SaveDraft, SendInput, StopScope, StopThread, ThreadId, WaitEnd, WaitUntil, WorkspaceChange,
 };
 
 use super::{
@@ -452,7 +451,6 @@ async fn stop_races_autosave_and_reconnect_without_losing_text() {
         .save_draft(SaveDraft {
             draft: Draft {
                 id: draft_id,
-                target: DraftTarget::Thread { thread },
                 prompt: Prompt::new("local note"),
                 updated_at: 1,
             },
@@ -498,7 +496,6 @@ async fn stop_races_autosave_and_reconnect_without_losing_text() {
         .save_draft(SaveDraft {
             draft: Draft {
                 id: draft_id,
-                target: DraftTarget::Thread { thread },
                 prompt: Prompt::new("stale autosave overwrite"),
                 updated_at: 2,
             },
@@ -587,7 +584,7 @@ async fn first_ever_stop_creates_visible_thread_draft() {
         | WorkspaceChange::Resync => None,
     });
     let summary = summary.expect("draft summary visible in workspace snapshot");
-    assert_eq!(summary.target, DraftTarget::Thread { thread });
+    assert_eq!(summary.id, draft_id);
     assert_eq!(summary.revision, body.revision);
 
     // Subsequent edit at that revision succeeds and persists.
@@ -596,7 +593,6 @@ async fn first_ever_stop_creates_visible_thread_draft() {
         .save_draft(SaveDraft {
             draft: Draft {
                 id: draft_id,
-                target: DraftTarget::Thread { thread },
                 prompt: Prompt::new("recover me edited"),
                 updated_at: 10,
             },

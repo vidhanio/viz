@@ -11,6 +11,9 @@ use viz_protocol::{
     UsageCost, WorkItem,
 };
 
+/// The editor holds a launch with an unknown outcome.
+pub const RETRY_LAUNCH: &str = "Retry original launch (Enter)";
+
 /// A prompt is awaiting acknowledgement under its original key.
 pub const DELIVERY_UNCONFIRMED: &str = "Delivery unconfirmed. Retrying on reconnect.";
 

@@ -240,10 +240,6 @@ const TABLES: &[(&str, Disposition)] = &[
     ("search_entries", Unobserved),
     ("drafts", Projected(&[("id", Names::Draft)])),
     ("draft_prompt_refs", Projected(&[("draft", Names::Draft)])),
-    (
-        "draft_launch_options",
-        Projected(&[("draft", Names::Draft)]),
-    ),
     // Blobs are content, read by digest.
     ("blobs", Unobserved),
     // A delivery is read back only by a retry of its key.

@@ -866,7 +866,7 @@ impl App {
                 .core
                 .thread()
                 .is_none()
-                .then(|| Box::new(self.settings.draft())),
+                .then(|| Box::new(self.settings.clone())),
             now: viz_client::time::now_ms(),
             surface: viz_client::commands::Surface::TuiSlash,
         }));
@@ -880,10 +880,7 @@ impl App {
                 self.completion = None;
             }
             DraftEffect::Launch(settings) => {
-                self.settings = Settings {
-                    title: self.settings.title.take(),
-                    ..*settings
-                };
+                self.settings = *settings;
                 self.fetch_levels();
             }
             DraftEffect::Exit => self.quit = Quit::Exit,
@@ -891,7 +888,8 @@ impl App {
                 self.quit = Quit::Running;
                 self.on_failed("sync draft", &error);
             }
-            task @ (DraftEffect::Run(_)
+            task @ (DraftEffect::Local(_)
+            | DraftEffect::Run(_)
             | DraftEffect::Schedule { .. }
             | DraftEffect::Cancel(..)) => {
                 let updates = self.draft_tx.clone();
@@ -1500,6 +1498,12 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.core.retry_launch() {
+            self.update_core(Msg::Submission(SubmissionMsg::Submit(Some(Box::new(
+                self.settings.clone(),
+            )))));
+            return;
+        }
         if self.editor.text().trim().is_empty() && self.attachments.is_empty() {
             return;
         }

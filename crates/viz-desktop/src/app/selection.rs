@@ -210,7 +210,7 @@ impl Desktop {
             .model
             .selection
             .new_thread()
-            .map(|thread| Box::new(thread.launch.draft()));
+            .map(|thread| Box::new(thread.launch.clone()));
         self.draft_msg(DraftMsg::Edit(viz_client::draft::Edit {
             data,
             launch,

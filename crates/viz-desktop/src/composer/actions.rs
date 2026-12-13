@@ -63,7 +63,11 @@ pub(super) fn primary_actions(desktop: &Desktop, theme: &Theme) -> El {
     let mut send = circle_action(
         "send",
         "Send",
-        "Send (Enter)",
+        if model.core.retry_launch() {
+            viz_transcript::present::RETRY_LAUNCH
+        } else {
+            "Send (Enter)"
+        },
         &ui::ARROW_UP,
         fill,
         ink,

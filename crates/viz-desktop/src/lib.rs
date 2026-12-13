@@ -333,14 +333,19 @@ pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
     let scene_theme = preview
         .then(|| std::env::var("VIZ_SCENE_THEME").ok())
         .flatten();
+    let mut drafts = None;
     let (theme_error, endpoint) = if preview {
         let _ = theme::install(&ThemeConfig::default(), scene_theme.as_deref());
         (None, Err(String::new()))
     } else {
         match Component::Client.load::<viz_config::Client>(config) {
             Ok(client) => {
-                let endpoint =
-                    Endpoint::from_connection(&client.server).map_err(|error| error.to_string());
+                let endpoint = viz_config::Paths::client_state_dir(config)
+                    .map_err(|error| error.to_string())
+                    .and_then(|dir| {
+                        drafts = Some(viz_client::draft::Store::new(dir));
+                        Endpoint::from_connection(&client.server).map_err(|error| error.to_string())
+                    });
                 (
                     theme::install(&client.theme, scene_theme.as_deref()),
                     endpoint,
@@ -406,6 +411,9 @@ pub fn run(config: Option<&Path>, launch_dir: PathBuf, rune_args: Vec<String>) {
     let app = app
         .init(move || {
             let mut desktop = Desktop::new(session, Some(ui));
+            if let Some(store) = drafts {
+                desktop.draft_tasks = viz_client::draft::DraftTasks::new(store);
+            }
             desktop.model.launch_dir = launch_dir;
             if !preview {
                 desktop.restore_prefs();

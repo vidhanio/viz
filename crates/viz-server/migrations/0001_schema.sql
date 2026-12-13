@@ -815,36 +815,11 @@ CREATE TRIGGER entry_search_delete AFTER DELETE ON entries BEGIN
 END;
 
 CREATE TABLE drafts (
-    id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
-    target TEXT NOT NULL CHECK (target IN ('thread', 'launch')),
-    thread BLOB UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
-    -- The prompt's Markdown; its references are `draft_prompt_refs`.
+    id BLOB NOT NULL UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
     prompt_text TEXT NOT NULL,
-    -- How a launch draft's thread launches; its options are
-    -- `draft_launch_options`.
-    launch_project TEXT,
-    launch_worktree TEXT CHECK (launch_worktree IN ('local', 'new', 'existing')),
-    launch_worktree_base TEXT,
-    launch_worktree_branch TEXT,
-    launch_worktree_path TEXT,
-    launch_harness TEXT,
-    launch_model TEXT,
-    launch_thinking TEXT,
-    launch_remote_base INTEGER CHECK (launch_remote_base IN (0, 1)),
     updated_at INTEGER NOT NULL,
     -- Delete/recreate cannot reuse an acknowledged draft revision.
-    revision INTEGER PRIMARY KEY AUTOINCREMENT,
-    CHECK ((target = 'thread') = (thread IS NOT NULL)),
-    CHECK ((target = 'launch') = (launch_remote_base IS NOT NULL)),
-    CHECK (target = 'launch' OR (
-        launch_project IS NULL AND launch_worktree IS NULL AND launch_harness IS NULL
-        AND launch_model IS NULL AND launch_thinking IS NULL
-    )),
-    CHECK ((launch_worktree_base IS NULL AND launch_worktree_branch IS NULL)
-        OR launch_worktree IS 'new'),
-    CHECK ((launch_worktree_path IS NOT NULL) = (launch_worktree IS 'existing')),
-    -- A thread's draft is addressed by the thread's own UUID.
-    CHECK (thread IS NULL OR id = thread)
+    revision INTEGER PRIMARY KEY AUTOINCREMENT
 ) STRICT;
 
 -- A draft's prompt references, in `ref:N` order.
@@ -878,16 +853,6 @@ CREATE TABLE draft_prompt_refs (
 ) STRICT;
 
 CREATE INDEX draft_prompt_refs_blob ON draft_prompt_refs(blob_id) WHERE blob_id IS NOT NULL;
-
--- The options a launch draft's thread asks its session for.
-CREATE TABLE draft_launch_options (
-    draft BLOB NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
-    option TEXT NOT NULL,
-    value_select TEXT,
-    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
-    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
-    PRIMARY KEY (draft, option)
-) STRICT, WITHOUT ROWID;
 
 CREATE TABLE blobs (
     id TEXT PRIMARY KEY,

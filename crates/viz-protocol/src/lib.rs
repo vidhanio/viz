@@ -51,10 +51,7 @@ pub use connections::{
     ThreadWaited, ThreadsWaited, Unwatch, WaitChild, WaitEnd, WaitResult, WaitThread, WaitThreads,
     WaitUntil, Watch, WorkspaceChange,
 };
-pub use drafts::{
-    DeleteDraft, Draft, DraftBody, DraftLaunch, DraftSummary, DraftTarget, DraftWritten, ReadDraft,
-    SaveDraft,
-};
+pub use drafts::{DeleteDraft, Draft, DraftBody, DraftSummary, DraftWritten, ReadDraft, SaveDraft};
 pub use encoding::{
     Encoded, Json, JsonNumber, JsonObject, JsonValue, WireBytes, decode, encode, encoded_len,
 };
@@ -115,7 +112,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 54;
+pub const PROTOCOL_VERSION: u32 = 55;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";

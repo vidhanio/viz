@@ -1,40 +1,16 @@
-//! Unsent prompts kept on the server, so leaving a draft or switching clients
-//! keeps it.
-
-use std::collections::BTreeMap;
+//! Revisioned thread drafts.
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DraftId, OptionValue, Placement, Prompt, ThreadId};
+use crate::{DraftId, Prompt};
 
-/// An unsent prompt: in an existing thread's composer, or for a thread not yet
-/// launched.
+/// An unsent thread prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     pub id: DraftId,
-    pub target: DraftTarget,
     pub prompt: Prompt,
     /// Unix milliseconds of the last edit.
     pub updated_at: i64,
-}
-
-/// What a draft will be sent to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DraftTarget {
-    /// An existing thread; it has at most one draft.
-    Thread { thread: ThreadId },
-    /// A new thread, launched with these settings.
-    Launch(Box<DraftLaunch>),
-}
-
-/// How a draft's new thread launches.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DraftLaunch {
-    pub placement: Placement,
-    /// A new worktree bases on the remote-tracking ref.
-    pub remote_base: bool,
-    pub options: BTreeMap<String, OptionValue>,
 }
 
 /// Create or replace a draft, if it is still at `expected_revision`. A
@@ -61,7 +37,6 @@ pub struct DeleteDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSummary {
     pub id: DraftId,
-    pub target: DraftTarget,
     /// [`Prompt::preview`] of the draft's prompt.
     pub preview: String,
     /// Unix milliseconds of the last edit.

@@ -89,6 +89,7 @@
               ./crates/viz-config/themes
               ./crates/viz-desktop/icons
               ./crates/viz-server/migrations
+              ./crates/viz-client/migrations
             ];
           };
           commonArgs = {
@@ -140,6 +141,7 @@
             rm -f "${database}"*
             sqlx database create
             sqlx migrate run --source crates/viz-server/migrations
+            ${pkgs.sqlite}/bin/sqlite3 "${database}" < crates/viz-client/migrations/0001_launches.sql
           '';
           sqlxPreBuild = sqlxDatabase "$TMPDIR/sqlx-build.sqlite3";
           desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });
@@ -252,6 +254,7 @@
               pkgs.nil
               pkgs.python3
               pkgs.sqlx-cli
+              pkgs.sqlite
               config.treefmt.build.wrapper
             ]
             ++ linkedLibs;

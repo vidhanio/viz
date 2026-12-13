@@ -112,6 +112,8 @@ fn status(app: &App, width: u16) -> Vec<Line<'static>> {
             Span::styled(format!("{spinner} "), theme::warning()),
             Span::styled(format!("Reconnecting · {reason}"), theme::warning()),
         ])
+    } else if app.core.retry_launch() {
+        Line::styled(present::RETRY_LAUNCH, theme::warning())
     } else if app.core.launching() {
         Line::from(vec![
             Span::styled(format!("{spinner} "), theme::accent()),

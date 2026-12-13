@@ -8,8 +8,8 @@ use std::{
 };
 
 use viz_protocol::{
-    ConfigOption, DraftLaunch, Harness, LaunchThread, OptionChange, OptionValue, Placement,
-    Project, Prompt, ThreadId, ThreadSummary, WorktreeTarget,
+    ConfigOption, Harness, LaunchThread, OptionChange, OptionValue, Placement, Project, Prompt,
+    ThreadId, ThreadSummary, WorktreeTarget,
 };
 
 use crate::options::{ModelLevels, OptionRole, select_option};
@@ -20,7 +20,7 @@ use crate::options::{ModelLevels, OptionRole, select_option};
 /// The model and thinking level travel as `placement.model` and
 /// `placement.thinking`, never in `options`: the server applies them by role,
 /// whatever the harness calls its options.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchSettings {
     /// The project directory new threads run in.
     pub project: Option<String>,
@@ -51,17 +51,18 @@ impl LaunchOverrides {
     }
 
     /// Replace inherited values while retaining explicit choices.
-    pub fn apply(&self, settings: &mut LaunchSettings, saved: DraftLaunch) {
+    pub fn apply(&self, settings: &mut LaunchSettings, saved: LaunchSettings) {
         let chosen = &self.0;
-        settings.harness = chosen.harness.clone().or(saved.placement.harness);
-        settings.model = chosen.model.clone().or(saved.placement.model);
-        settings.thinking = chosen.thinking.clone().or(saved.placement.thinking);
+        settings.title = chosen.title.clone().or(saved.title);
+        settings.harness = chosen.harness.clone().or(saved.harness);
+        settings.model = chosen.model.clone().or(saved.model);
+        settings.thinking = chosen.thinking.clone().or(saved.thinking);
         settings.remote_base = if chosen.worktree.is_some() {
             chosen.remote_base
         } else {
             saved.remote_base
         };
-        settings.worktree = chosen.worktree.clone().or(saved.placement.worktree);
+        settings.worktree = chosen.worktree.clone().or(saved.worktree);
         settings.options = saved.options;
         settings.options.extend(chosen.options.clone());
     }
@@ -111,28 +112,6 @@ impl LaunchSettings {
         }
     }
 
-    /// Settings a saved launch draft describes.
-    #[must_use]
-    pub fn from_draft(launch: DraftLaunch) -> Self {
-        let Placement {
-            project,
-            worktree,
-            harness,
-            model,
-            thinking,
-        } = launch.placement;
-        Self {
-            project,
-            harness,
-            model,
-            thinking,
-            worktree,
-            remote_base: launch.remote_base,
-            options: launch.options,
-            ..Self::default()
-        }
-    }
-
     /// Where the thread runs and with which harness and model.
     #[must_use]
     pub fn placement(&self) -> Placement {
@@ -142,16 +121,6 @@ impl LaunchSettings {
             harness: self.harness.clone(),
             model: self.model.clone(),
             thinking: self.thinking.clone(),
-        }
-    }
-
-    /// The settings a launch draft saves.
-    #[must_use]
-    pub fn draft(&self) -> DraftLaunch {
-        DraftLaunch {
-            placement: self.placement(),
-            remote_base: self.remote_base,
-            options: self.options.clone(),
         }
     }
 
@@ -450,7 +419,6 @@ pub(crate) mod tests {
         assert_eq!(request.placement.model.as_deref(), Some("opus"));
         assert_eq!(request.placement.thinking.as_deref(), Some("max"));
         assert_eq!(request.options.keys().collect::<Vec<_>>(), ["speed"]);
-        assert_eq!(LaunchSettings::from_draft(launch.draft()), launch);
     }
 
     #[test]

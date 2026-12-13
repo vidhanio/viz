@@ -550,7 +550,8 @@ impl Desktop {
                 self.model.composer.draft = data;
                 self.widgets.draft.focused = focused;
             }
-            task @ (DraftEffect::Run(_)
+            task @ (DraftEffect::Local(_)
+            | DraftEffect::Run(_)
             | DraftEffect::Schedule { .. }
             | DraftEffect::Cancel(..)) => {
                 let Some(ui) = self.ui() else {

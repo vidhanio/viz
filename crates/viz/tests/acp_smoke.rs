@@ -33,7 +33,7 @@ use tokio::{
 use viz_client::{
     Change, Client, Endpoint, Error, HydrateThreadState, PeerIdentity, SessionEvent, SessionHandle,
     core::{Core, Effect, Msg},
-    draft::{DraftData, DraftEffect, DraftMsg, Edit},
+    draft::{DraftData, DraftEffect, DraftMsg, Edit, Store, SubmissionEffect, SubmissionMsg},
     protocol::{
         AnswerRequest, Body, Caller, ConfigOption, ConfigureThread, CreateProject, DeleteThread,
         Entry, EntryAnchor, EntryData, EntryId, EnvironmentList, FormValue, HELLO, Harness,
@@ -4862,7 +4862,7 @@ async fn stop_into_an_empty_composer_creates_the_thread_draft() -> Result<()> {
 }
 
 async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &str) -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftTarget, DraftWritten, ReadDraft, SaveDraft};
+    use viz_client::protocol::{Draft, DraftId, DraftWritten, ReadDraft, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -4877,7 +4877,6 @@ async fn stop_pending_input_into_draft(existing: Option<&str>, expected: &str) -
                 .request(&SaveDraft {
                     draft: Draft {
                         id: draft_id,
-                        target: DraftTarget::Thread { thread },
                         prompt: Prompt::new(existing),
                         updated_at: 1,
                     },
@@ -5721,7 +5720,7 @@ fn toml_string(path: &Path) -> Result<String> {
 
 #[tokio::test]
 async fn workspace_bootstrap_lists_large_drafts_after_restart() -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftTarget, ReadDraft, SaveDraft};
+    use viz_client::protocol::{Draft, DraftId, ReadDraft, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -5730,13 +5729,12 @@ async fn workspace_bootstrap_lists_large_drafts_after_restart() -> Result<()> {
         let mut driver = connect(&mut server, &endpoint).await?;
         let mut ids = Vec::new();
         for index in 0..3 {
-            let id = DraftId::new();
+            let id = DraftId::for_thread(driver.request(&LaunchThread::default()).await?.thread);
             ids.push(id);
             driver
                 .request(&SaveDraft {
                     draft: Draft {
                         id,
-                        target: DraftTarget::Launch(Box::default()),
                         prompt: Prompt::new("D".repeat(800_000)),
                         updated_at: index,
                     },
@@ -5754,6 +5752,12 @@ async fn workspace_bootstrap_lists_large_drafts_after_restart() -> Result<()> {
                 .all(|summary| summary.preview.len() < 1_000),
             "the directory lists drafts without their prompts"
         );
+        drop(driver);
+        stop(&mut server).await?;
+        server = daemon.spawn()?;
+        let mut driver = connect(&mut server, &endpoint).await?;
+        let restarted = driver.watch_workspace().await?;
+        ensure!(restarted.state.draft_summaries == directory.state.draft_summaries);
         for draft in ids {
             let loaded = driver
                 .request(&ReadDraft { draft })
@@ -5761,12 +5765,6 @@ async fn workspace_bootstrap_lists_large_drafts_after_restart() -> Result<()> {
                 .context("draft missing")?;
             ensure!(loaded.prompt.text.len() == 800_000);
         }
-        drop(driver);
-        stop(&mut server).await?;
-        server = daemon.spawn()?;
-        let mut driver = connect(&mut server, &endpoint).await?;
-        let restarted = driver.watch_workspace().await?;
-        ensure!(restarted.state == directory.state);
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -5952,6 +5950,7 @@ async fn deleting_a_watched_thread_releases_its_subscription_slot() -> Result<()
 
 /// A real editor that advances debounce timers explicitly.
 struct Editor {
+    store: Store,
     core: Core,
     handle: SessionHandle,
     events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
@@ -5960,7 +5959,8 @@ struct Editor {
 }
 
 impl Editor {
-    async fn open(endpoint: &Endpoint, id: viz_client::protocol::DraftId) -> Result<Self> {
+    async fn open(daemon: &Daemon, target: Msg) -> Result<Self> {
+        let endpoint = daemon.endpoint();
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
         let handle = SessionHandle::start(Ok(endpoint.clone()), None, move |event| {
             if send.send(event).is_err() {
@@ -5968,6 +5968,7 @@ impl Editor {
             }
         });
         let mut editor = Self {
+            store: Store::new(viz_config::Paths::client_state_dir(Some(&daemon.config))?),
             core: Core::default(),
             handle,
             events,
@@ -5977,7 +5978,8 @@ impl Editor {
         while editor.core.online().is_none() {
             editor.follow().await?;
         }
-        editor.act(Msg::Launch(id)).await?;
+        editor.act(target).await?;
+        editor.act(Msg::Draft(Box::new(DraftMsg::Present))).await?;
         Ok(editor)
     }
 
@@ -5988,6 +5990,10 @@ impl Editor {
                 continue;
             };
             match effect {
+                DraftEffect::Local(job) => {
+                    let reply = job.run(&self.store).await;
+                    work.extend(self.core.update(Msg::Draft(Box::new(reply))));
+                }
                 DraftEffect::Show(data) => self.text = data.text,
                 DraftEffect::Run(job) => {
                     let reply = job.run(self.handle.live().context("editor offline")?).await;
@@ -6004,6 +6010,23 @@ impl Editor {
         Ok(())
     }
 
+    async fn submit(&mut self, client: &Client) -> Result<()> {
+        let mut effects = self
+            .core
+            .update(Msg::Submission(SubmissionMsg::Submit(Some(Box::default()))));
+        while let Some(effect) = effects.pop() {
+            if let Effect::Draft(DraftEffect::Local(job)) = effect {
+                let reply = job.run(&self.store).await;
+                effects.extend(self.core.update(Msg::Draft(Box::new(reply))));
+            } else if let Effect::Submission(SubmissionEffect::Run(job)) = effect {
+                return self.act(Msg::Submission(job.run(client).await)).await;
+            } else if let Effect::Draft(DraftEffect::Failed(error)) = effect {
+                bail!(error);
+            }
+        }
+        bail!("no launch issued")
+    }
+
     async fn type_text(&mut self, text: &str) -> Result<()> {
         self.text = text.to_owned();
         self.act(Msg::Draft(Box::new(DraftMsg::Edit(Edit {
@@ -6011,9 +6034,13 @@ impl Editor {
                 text: self.text.clone(),
                 ..DraftData::default()
             },
-            launch: Some(Box::default()),
+            launch: self.core.thread().is_none().then(Box::default),
             now: unix_ms(),
-            surface: viz_client::commands::Surface::DesktopSlash,
+            surface: if self.core.online().is_none() {
+                viz_client::commands::Surface::TuiSlash
+            } else {
+                viz_client::commands::Surface::DesktopSlash
+            },
         }))))
         .await
     }
@@ -6035,6 +6062,91 @@ impl Editor {
         }
         Ok(())
     }
+}
+
+async fn drop_launch_reply(
+    listener: tokio::net::UnixListener,
+    upstream: viz_config::SocketPath,
+) -> Result<ThreadId> {
+    let (mut client, _) = listener.accept().await?;
+    let mut server = tokio::net::UnixStream::connect(upstream).await?;
+    loop {
+        let frame = read_raw_frame(&mut client)
+            .await?
+            .context("missing request")?;
+        let request = decode::<RequestFrame>(&frame)?;
+        write_raw_frame(&mut server, &frame).await?;
+        let reply = read_raw_frame(&mut server)
+            .await?
+            .context("missing response")?;
+        if request.method == LaunchThread::NAME {
+            let ServerFrame::Response(response) = decode::<ServerFrame>(&reply)? else {
+                bail!("no launch response")
+            };
+            ensure!(response.id == request.id);
+            let payload = response
+                .result
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            return Ok::<_, anyhow::Error>(decode::<Launched>(&payload.0)?.thread);
+        }
+        write_raw_frame(&mut client, &reply).await?;
+    }
+}
+
+/// A dedicated launch connection forwards the handshake and drops the
+/// successful reply before the submitting client can observe it.
+#[tokio::test]
+async fn offline_launch_survives_a_lost_reply_and_a_newer_edit() -> Result<()> {
+    use viz_client::protocol::DraftId;
+    let daemon = Daemon::new()?;
+    let mut server = daemon.spawn()?;
+    time::timeout(Duration::from_secs(30), async {
+        let id = DraftId::new();
+        let mut tui = Editor::open(&daemon, Msg::Launch(id)).await?;
+        stop(&mut server).await?;
+        while tui.core.online().is_some() {
+            tui.follow().await?;
+        }
+        tui.type_and_save("launch once").await?;
+        drop(tui);
+        server = daemon.spawn()?;
+        let mut desktop = Editor::open(&daemon, Msg::Launch(id)).await?;
+        ensure!(desktop.text == "launch once");
+        let socket = daemon.root.path().join("drop.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let upstream = daemon.socket.clone();
+        let bridge = tokio::spawn(drop_launch_reply(listener, upstream));
+        let connection =
+            Client::connect(&Endpoint::Unix(viz_config::SocketPath::new(socket)?), None).await?;
+        desktop.submit(&connection.client).await?;
+        let thread = bridge.await??;
+        ensure!(desktop.core.thread().is_none());
+        desktop.type_and_save("keep this newer edit").await?;
+        drop(desktop);
+        let resume = DraftMsg::Resume {
+            project: None,
+            fresh: DraftId::new(),
+            overrides: Box::default(),
+        };
+        let mut retry = Editor::open(&daemon, Msg::Draft(Box::new(resume))).await?;
+        ensure!(retry.core.drafts().open_id() == Some(id));
+        ensure!(retry.text == "keep this newer edit" && retry.core.retry_launch());
+        let live = retry.handle.live().context("no retry connection")?;
+        retry.submit(&live.client).await?;
+        let threads = live.client.request(&ListThreads::default()).await?.threads;
+        ensure!(
+            threads.len() == 1,
+            "retry launched {} threads",
+            threads.len()
+        );
+        ensure!(retry.core.thread() == Some(thread));
+        let reopened = Editor::open(&daemon, Msg::Launch(id)).await?;
+        ensure!(reopened.text == "keep this newer edit" && !reopened.core.retry_launch());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("offline launch timed out")??;
+    stop(&mut server).await
 }
 
 /// A rename's optimistic edit clears as soon as the revision its
@@ -6108,9 +6220,11 @@ async fn two_editors_follow_one_draft() -> Result<()> {
     let mut server = daemon.spawn()?;
     time::timeout(Duration::from_secs(30), async {
         let endpoint = daemon.endpoint();
-        let id = viz_client::protocol::DraftId::new();
-        let mut tui = Editor::open(&endpoint, id).await?;
-        let mut desktop = Editor::open(&endpoint, id).await?;
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let id = viz_client::protocol::DraftId::for_thread(thread);
+        let mut tui = Editor::open(&daemon, Msg::Open(thread)).await?;
+        let mut desktop = Editor::open(&daemon, Msg::Open(thread)).await?;
 
         tui.type_and_save("plan the release").await?;
         desktop.shows("plan the release").await?;
@@ -6135,7 +6249,7 @@ async fn two_editors_follow_one_draft() -> Result<()> {
         tui.type_and_save("typed, now saved").await?;
         desktop.shows("typed, now saved").await?;
 
-        let reopened = Editor::open(&endpoint, id).await?;
+        let reopened = Editor::open(&daemon, Msg::Open(thread)).await?;
         ensure!(reopened.text == "typed, now saved");
         Ok::<_, anyhow::Error>(())
     })
@@ -6146,7 +6260,7 @@ async fn two_editors_follow_one_draft() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftTarget, DraftWritten, SaveDraft};
+    use viz_client::protocol::{Draft, DraftId, DraftWritten, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -6156,7 +6270,7 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
         let (mut session, gate) = SlowSession::start(&endpoint, None);
         session.wait_connected().await?;
 
-        let id = DraftId::new();
+        let id = DraftId::for_thread(writer.request(&LaunchThread::default()).await?.thread);
         let mut latest = 0;
         let mut revision = None;
         for updated_at in 1..=1100 {
@@ -6164,7 +6278,6 @@ async fn notification_overflow_reconnects_to_the_latest_workspace_state() -> Res
                 .request(&SaveDraft {
                     draft: Draft {
                         id,
-                        target: DraftTarget::Launch(Box::default()),
                         prompt: Prompt::new(format!("draft {updated_at}")),
                         updated_at,
                     },
@@ -6272,7 +6385,7 @@ async fn notification_overflow_closes_the_connection_and_reconnect_rebaselines()
 /// on equals a fresh one, revision included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_baseline_overflowing_between_pages_reconnects_to_a_fresh_replica() -> Result<()> {
-    use viz_client::protocol::{Draft, DraftId, DraftTarget, DraftWritten, SaveDraft};
+    use viz_client::protocol::{Draft, DraftId, DraftWritten, SaveDraft};
 
     let daemon = Daemon::new()?;
     let mut server = daemon.spawn()?;
@@ -6306,14 +6419,13 @@ async fn a_baseline_overflowing_between_pages_reconnects_to_a_fresh_replica() ->
 
         held.await
             .context("the session never asked for a second baseline page")?;
-        let draft = DraftId::new();
+        let draft = DraftId::for_thread(writer.request(&LaunchThread::default()).await?.thread);
         let mut revision = None;
         for updated_at in 1..=300 {
             let saved = writer
                 .request(&SaveDraft {
                     draft: Draft {
                         id: draft,
-                        target: DraftTarget::Launch(Box::default()),
                         prompt: Prompt::new(format!("draft {updated_at}")),
                         updated_at,
                     },

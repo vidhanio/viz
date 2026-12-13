@@ -1,20 +1,20 @@
 //! Property tests for `viz-protocol` wire round-trips, independent
 //! `snake_case` JSON shapes, and invalid-input rejection.
 
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::num::NonZeroU32;
 
 use proptest::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use viz_protocol::{
     AgentInfo, AnswerRequest, AnsweredBy, BlobDigest, Body, CancelDelivery, CancelWork,
-    DeliveryCancelled, Draft, DraftId, DraftLaunch, DraftTarget, DraftWritten, EntryId, FieldKind,
-    FieldOption, FileChange, ForkThread, FormValue, HarnessRequestId, HostId, IdempotencyKey, Json,
-    Launched, NoticeSeverity, Patch, Placement, Plan, PlanContent, ProjectId, Prompt,
-    PromptAttachment, QuestionField, RequestAnswer, RequestBody, RequestBodyView, RequestState,
-    RunId, RunState, RunStatus, SaveDraft, SessionMessageRecord, SessionNotice, StopReason,
-    StopScope, StopThread, SubagentInfo, SubagentState, ThreadChange, ThreadId, ToolContent,
-    ToolDiff, VizUri, WireBytes, Withdrawal, WorkItem, WorktreeTarget, decode, encode,
+    DeliveryCancelled, Draft, DraftId, DraftWritten, EntryId, FieldKind, FieldOption, FileChange,
+    ForkThread, FormValue, HarnessRequestId, HostId, IdempotencyKey, Json, Launched,
+    NoticeSeverity, Patch, Plan, PlanContent, ProjectId, Prompt, PromptAttachment, QuestionField,
+    RequestAnswer, RequestBody, RequestBodyView, RequestState, RunId, RunState, RunStatus,
+    SaveDraft, SessionMessageRecord, SessionNotice, StopReason, StopScope, StopThread,
+    SubagentInfo, SubagentState, ThreadChange, ThreadId, ToolContent, ToolDiff, VizUri, WireBytes,
+    Withdrawal, WorkItem, decode, encode,
 };
 
 fn assert_round_trip<T>(value: &T) -> Value
@@ -241,16 +241,6 @@ fn arb_file_change() -> impl Strategy<Value = FileChange> {
     ]
 }
 
-fn arb_worktree_target() -> impl Strategy<Value = WorktreeTarget> {
-    prop_oneof![
-        Just(WorktreeTarget::Local),
-        prop::option::of(arb_segment()).prop_map(|base| WorktreeTarget::New { base, branch: None }),
-        arb_segment().prop_map(|path| WorktreeTarget::Existing {
-            path: format!("/tmp/{path}"),
-        }),
-    ]
-}
-
 proptest! {
     /// Cancelling one piece of live work and a hunk of a multi-file edit
     /// cross the wire unchanged.
@@ -319,7 +309,7 @@ proptest! {
         key in arb_idempotency_key(),
         run_state in arb_run_state(),
         req_state in arb_request_state(),
-        worktree in arb_worktree_target(),
+
         revision in prop::option::of(1_u64..10_000),
     ) {
         let mut prompt = Prompt::new("hello world");
@@ -335,31 +325,12 @@ proptest! {
         let save_draft = SaveDraft {
             draft: Draft {
                 id: DraftId::for_thread(thread),
-                target: DraftTarget::Thread { thread },
                 prompt: prompt.clone(),
                 updated_at: 1_700_000_000_000,
             },
             expected_revision: revision,
         };
         assert_snake_case_keys(&assert_round_trip(&save_draft), &[]);
-
-        let launch_draft = Draft {
-            id: DraftId::from_u128(thread.as_uuid().as_u128()),
-            target: DraftTarget::Launch(Box::new(DraftLaunch {
-                placement: Placement {
-                    harness: Some("echo".to_owned()),
-                    project: Some("/repo".to_owned()),
-                    worktree: Some(worktree),
-                    model: None,
-                    thinking: None,
-                },
-                remote_base: revision.is_some(),
-                options: BTreeMap::new(),
-            })),
-            prompt,
-            updated_at: 42,
-        };
-        assert_snake_case_keys(&assert_round_trip(&launch_draft), &["options"]);
 
         let cancel = CancelDelivery { thread, request_id: key };
         assert_snake_case_keys(&assert_round_trip(&cancel), &[]);
@@ -648,11 +619,6 @@ fn independent_expected_draft_wire_shapes() {
     let expected_save = json!({
         "draft": {
             "id": draft_id.to_string(),
-            "target": {
-                "thread": {
-                    "thread": thread.to_string(),
-                }
-            },
             "prompt": { "text": "draft text", "refs": [] },
             "updated_at": 100,
         },
@@ -662,7 +628,6 @@ fn independent_expected_draft_wire_shapes() {
         serde_json::to_value(SaveDraft {
             draft: Draft {
                 id: draft_id,
-                target: DraftTarget::Thread { thread },
                 prompt: Prompt::new("draft text"),
                 updated_at: 100,
             },
