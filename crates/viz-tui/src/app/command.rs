@@ -26,7 +26,7 @@ pub(super) fn run(app: &mut App, command: CommandId, args: &str) {
         CommandId::Branch => super::options::open_branches(app),
         CommandId::Attach => app.attach_command(args),
         CommandId::Detach => super::options::open_detach(app),
-        CommandId::Env => super::options::open_environments(app),
+        CommandId::Env => app.fetch_environments(),
         CommandId::Name => rename(app, args),
         CommandId::Session => describe(app),
         CommandId::Diff => diff(app),

@@ -256,6 +256,7 @@ impl Core {
         self.searches.files = None;
     }
 
+    /// Replaces the roster with a gateway reply.
     pub fn refresh_environments(&mut self, environments: Vec<Environment>) {
         self.environments = environments;
     }
@@ -378,6 +379,7 @@ impl Core {
             wanted: Some(environment.clone()),
             latest: self.latest,
             endpoint: self.endpoint.take(),
+            environments: std::mem::take(&mut self.environments),
             target: thread.map_or(Target::Home, Target::Thread),
             ..Self::default()
         };
@@ -832,7 +834,9 @@ impl Core {
                     version: hello.version,
                     same_host,
                 });
-                self.environments = environments;
+                if let Some(roster) = environments {
+                    self.refresh_environments(roster);
+                }
                 let mut effects = Vec::new();
                 for summary in &workspace.state.threads {
                     self.finished(summary, &mut effects);
@@ -1171,7 +1175,7 @@ pub(crate) mod tests {
                 host: "test".parse().expect("valid host"),
             },
             same_host: true,
-            environments: Vec::new(),
+            environments: None,
             harnesses: Vec::new(),
             workspace: Snapshot {
                 stream: WatchGeneration(1),
@@ -1190,7 +1194,13 @@ pub(crate) mod tests {
     proptest! {
         #[test]
         fn session_directory(steps in prop::collection::vec((0..9u8,0..8u8),1..100)) {
-            simulate(steps);
+            let mut core = Core::default();
+            core.refresh_environments(vec![Environment {
+                id: "local".into(),
+                url: None,
+                status: viz_protocol::EnvironmentStatus::Local,
+            }]);
+            simulate(core, steps);
         }
 
         #[test]
@@ -1603,8 +1613,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn simulate(steps: Vec<(u8, u8)>) {
-        let mut core = Core::default();
+    fn simulate(mut core: Core, steps: Vec<(u8, u8)>) {
         let mut directory = BTreeSet::new();
         let mut environment = "local";
         let mut generation = 0;
@@ -1662,6 +1671,7 @@ pub(crate) mod tests {
                     }
                 }
             }
+            assert_eq!(core.environments()[0].id, "local");
             check(&core, online, revision, &directory);
         }
     }

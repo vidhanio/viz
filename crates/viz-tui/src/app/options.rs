@@ -12,7 +12,7 @@ use viz_client::{
 };
 use viz_transcript::present;
 
-use super::{App, Choice, Pick, THREADS, Waiting};
+use super::{App, Choice, Pick, THREADS};
 use crate::picker::{Item, Picker, TabMode, truncate};
 
 pub const HARNESS_MODELS: &str = "Harness & Model";
@@ -578,14 +578,10 @@ fn choose_worktree(app: &mut App, target: WorktreeTarget) {
     });
 }
 
-pub fn open_environments(app: &mut App) {
+pub(super) fn show_environments(app: &mut App) {
     if app.core.environments().is_empty() {
-        app.waiting = Waiting::Environments;
-        app.fetch_environments();
-        app.flash("Loading environments…");
         return;
     }
-    app.waiting = Waiting::None;
     let items: Vec<Item<Choice>> = app
         .core
         .environments()

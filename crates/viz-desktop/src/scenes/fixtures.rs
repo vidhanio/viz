@@ -212,11 +212,11 @@ pub fn connected(
             host: "preview".parse().expect("scene host"),
         },
         same_host: true,
-        environments: vec![Environment {
+        environments: Some(vec![Environment {
             id: "local".into(),
             url: None,
             status: EnvironmentStatus::Local,
-        }],
+        }]),
         harnesses: Vec::new(),
         workspace: Snapshot {
             stream: WatchGeneration(1),

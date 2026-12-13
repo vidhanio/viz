@@ -20,10 +20,9 @@ use viz_client::{
     placement,
     protocol::{
         EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileSearchMatch, FormValue,
-        GitDiff, GitStatus, Harness, HarnessRequestId, ListEnvironments, OptionValue, PromptRef,
-        RemoveWorktree, RequestBodyView, RunRequest, SearchThreads, StopScope, ThreadChange,
-        ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree, WorktreeTarget,
-        limits,
+        GitDiff, GitStatus, Harness, HarnessRequestId, OptionValue, PromptRef, RemoveWorktree,
+        RequestBodyView, RunRequest, SearchThreads, StopScope, ThreadChange, ThreadId, ThreadState,
+        ThreadStatus, ThreadSummary, UsageCost, Worktree, WorktreeTarget, limits,
     },
     session::WatchRequest,
     thread::{Committed, Hydration, Paging, Read},
@@ -78,7 +77,7 @@ pub enum Update {
         diff: GitDiff,
     },
     Catalog(Box<Reply>),
-    Environments(Vec<Environment>),
+    Environments(viz_client::Result<Vec<Environment>>),
     Action(Box<viz_client::action::Reply>),
     Directory(Box<viz_client::core::directory::Reply>),
     Hydrated {
@@ -159,7 +158,6 @@ pub struct App {
     pub transcript: Transcript,
     pub editor: Editor,
     pub pick: Option<Pick>,
-    pub waiting: Waiting,
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
     pub options: render::Options,
@@ -202,13 +200,6 @@ pub enum Quit {
     Exit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Waiting {
-    #[default]
-    None,
-    Environments,
-}
-
 impl App {
     pub fn new(
         cwd: PathBuf,
@@ -228,7 +219,6 @@ impl App {
             transcript: Transcript::default(),
             editor: Editor::default(),
             pick: None,
-            waiting: Waiting::None,
             completion: None,
             answering: None,
 
@@ -526,7 +516,6 @@ impl App {
             options::open_threads(self);
         }
         self.fetch_levels();
-        self.environments_ready();
     }
 
     pub fn on_update(&mut self, session: viz_client::SessionId, update: Update) {
@@ -549,9 +538,12 @@ impl App {
             Update::Catalog(reply) => {
                 self.update_core(Msg::CatalogReply(reply, options::registered_project(self)));
             }
-            Update::Environments(environments) => {
-                self.core.refresh_environments(environments);
-                self.environments_ready();
+            Update::Environments(result) => {
+                match result {
+                    Ok(roster) => self.core.refresh_environments(roster),
+                    Err(error) => self.on_failed("list environments", &viz_client::report(&error)),
+                }
+                options::show_environments(self);
             }
             Update::Action(msg) => {
                 self.update_core(Msg::ActionReply(msg));
@@ -646,14 +638,6 @@ impl App {
                 },
                 &viz_client::catalog::report(&error),
             ),
-        }
-    }
-
-    fn environments_ready(&mut self) {
-        let open = self.waiting == Waiting::Environments;
-        self.waiting = Waiting::None;
-        if open {
-            options::open_environments(self);
         }
     }
 
@@ -828,11 +812,19 @@ impl App {
     where
         F: Future<Output = Result<Update, Error>> + Send + 'static,
     {
+        self.fetch_live(action, |live| start(live.client));
+    }
+
+    fn fetch_live<F>(&mut self, action: &'static str, start: impl FnOnce(LiveConnection) -> F)
+    where
+        F: Future<Output = Result<Update, Error>> + Send + 'static,
+    {
         let Some(live) = self.live() else {
             self.on_failed(action, "not connected");
             return;
         };
-        let future = start(live.client);
+        let session = live.session;
+        let future = start(live);
         let updates = self.updates.clone();
         tokio::spawn(async move {
             let update = match future.await {
@@ -842,7 +834,7 @@ impl App {
                     error: viz_client::report(&error),
                 },
             };
-            if updates.send((live.session, update)).is_err() {
+            if updates.send((session, update)).is_err() {
                 tracing::debug!("the TUI event loop has ended");
             }
         });
@@ -949,9 +941,8 @@ impl App {
     }
 
     fn fetch_environments(&mut self) {
-        self.fetch("list environments", |client| async move {
-            let list = client.request(&ListEnvironments {}).await?;
-            Ok(Update::Environments(list.environments))
+        self.fetch_live("list environments", |live| async move {
+            Ok(Update::Environments(live.environments().await))
         });
     }
 

@@ -16,8 +16,8 @@ use tokio::{
     time::timeout,
 };
 use viz_protocol::{
-    Caller, HELLO, Hello, HelloRequest, ListEnvironments, Method, Notification, PROTOCOL_VERSION,
-    PeerHello, decode, encode,
+    Caller, HELLO, Hello, HelloRequest, Method, Notification, PROTOCOL_VERSION, PeerHello, decode,
+    encode,
     rpc::{RequestFrame, ResponseFrame, ServerFrame},
 };
 
@@ -62,12 +62,14 @@ impl PeerIdentity<'_> {
 /// A connected client. Cheap to clone; calls may run concurrently.
 #[derive(Debug, Clone)]
 pub struct Client {
-    transport: Transport,
-    /// Unproxied gateway used for `environments.list` on a remote selection.
-    ///
-    /// The catalog must come from the gateway because a peer only knows its
-    /// own environment and cannot describe the rest of the network.
-    catalog: Option<Arc<Self>>,
+    /// Bounded admission queue for calls.
+    calls: mpsc::Sender<Call>,
+    /// Close and cancellation never block behind calls.
+    control: mpsc::UnboundedSender<Control>,
+    /// The close reason, once the actor exits.
+    status: watch::Sender<Option<Arc<str>>>,
+    /// Call ids are unique for the connection and never reused.
+    next_id: Arc<AtomicU64>,
 }
 
 /// A fresh connection: the client, its notifications, and the handshake.
@@ -143,60 +145,6 @@ enum Control {
     /// Drop the pending call with this id; a call that has not reached the
     /// actor yet is skipped when it is dequeued.
     Cancel(u64),
-}
-
-/// The sending half of one connection, shared by every cloned [`Client`].
-#[derive(Debug, Clone)]
-struct Transport {
-    /// Bounded admission queue for calls.
-    calls: mpsc::Sender<Call>,
-    /// Close and cancellation never block behind calls.
-    control: mpsc::UnboundedSender<Control>,
-    /// The close reason, once the actor exits.
-    status: watch::Sender<Option<Arc<str>>>,
-    /// Call ids are unique for the connection and never reused.
-    next_id: Arc<AtomicU64>,
-}
-
-impl Transport {
-    fn close_error(&self) -> Error {
-        Error::Closed(
-            self.status
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| "the connection task exited".into()),
-        )
-    }
-
-    fn close(&self, reason: impl Into<Arc<str>>) {
-        let _sent = self.control.send(Control::Close(reason.into()));
-    }
-
-    async fn closed(&self) {
-        let mut status = self.status.subscribe();
-        let _waited = status.wait_for(Option::is_some).await;
-    }
-
-    async fn call(&self, method: &'static str, frame: Vec<u8>, id: u64) -> Result<Vec<u8>> {
-        let (reply, result) = oneshot::channel();
-        let mut cancel = Cancel {
-            control: self.control.clone(),
-            id: None,
-        };
-        self.calls
-            .send(Call {
-                id,
-                method,
-                frame,
-                reply,
-            })
-            .await
-            .map_err(|_error| self.close_error())?;
-        cancel.id = Some(id);
-        let result = result.await;
-        cancel.id = None;
-        result.map_err(|_error| self.close_error())?
-    }
 }
 
 /// Why the handshake did not complete.
@@ -429,9 +377,6 @@ pub async fn handshake(
 impl Client {
     /// Connects and reports the serving environment.
     ///
-    /// A named environment goes through its gateway; a remote selection also
-    /// opens an unproxied gateway connection for [`ListEnvironments`].
-    ///
     /// # Errors
     ///
     /// Returns a transport, handshake, or protocol error.
@@ -441,21 +386,7 @@ impl Client {
             environment: environment.map(str::to_owned),
             caller: Caller::Operator,
         };
-        let mut connection = Self::connect_once(endpoint, &hello, true).await?;
-        if environment.is_some() {
-            let gateway = Self::connect_once(
-                endpoint,
-                &HelloRequest {
-                    protocol: PROTOCOL_VERSION,
-                    environment: None,
-                    caller: Caller::Operator,
-                },
-                false,
-            )
-            .await?;
-            connection.client.catalog = Some(Arc::new(gateway.client));
-        }
-        Ok(connection)
+        Self::connect_once(endpoint, &hello).await
     }
 
     /// Opens the peer scope, naming the environment the endpoint must serve.
@@ -469,7 +400,7 @@ impl Client {
         peer: PeerIdentity<'_>,
     ) -> Result<Self> {
         let hello = peer.hello(Some(destination));
-        Self::connect_once(endpoint, &hello, false)
+        Self::connect_once(endpoint, &hello)
             .await
             .map(|connection| connection.client)
     }
@@ -486,27 +417,20 @@ impl Client {
         peer: PeerIdentity<'_>,
     ) -> Result<Self> {
         let (opened, hello) = Opened::over(io, &peer.hello(Some(destination))).await?;
-        Self::start(opened, hello, false)
+        Self::start(opened, hello)
             .await
             .map(|connection| connection.client)
     }
 
     /// Opens one connection and starts its reader and writer tasks.
-    ///
-    /// `deliver` is false for peer and catalog connections, which must not
-    /// consume subscription notifications.
-    async fn connect_once(
-        endpoint: &Endpoint,
-        hello: &HelloRequest,
-        deliver: bool,
-    ) -> Result<Connection> {
+    async fn connect_once(endpoint: &Endpoint, hello: &HelloRequest) -> Result<Connection> {
         let (opened, hello) = Opened::connect(endpoint, hello).await?;
         tracing::debug!(%endpoint, environment = %hello.environment, "connected to viz server");
-        Self::start(opened, hello, deliver).await
+        Self::start(opened, hello).await
     }
 
     /// Starts a handshaken connection's reader and writer tasks.
-    async fn start(opened: Opened, hello: Hello, deliver: bool) -> Result<Connection> {
+    async fn start(opened: Opened, hello: Hello) -> Result<Connection> {
         // The first lookup reads the machine id; later calls use the cache.
         let local = tokio::task::spawn_blocking(viz_config::local_host_fingerprint)
             .await
@@ -518,7 +442,7 @@ impl Client {
         let (control, control_rx) = mpsc::unbounded_channel();
         let (status, _) = watch::channel(None);
         let (notes, notifications) = mpsc::channel(NOTIFICATION_CAPACITY);
-        let transport = Transport {
+        let client = Self {
             calls,
             control: control.clone(),
             status,
@@ -547,17 +471,13 @@ impl Client {
             control: control_rx,
             writer: outgoing,
             permit: None,
-            status: transport.status.clone(),
+            status: client.status.clone(),
             notifications: notes,
-            deliver,
             pending: HashMap::new(),
         };
         tokio::spawn(actor.run(writer));
         Ok(Connection {
-            client: Self {
-                transport,
-                catalog: None,
-            },
+            client,
             notifications: Notifications {
                 receiver: notifications,
             },
@@ -569,27 +489,26 @@ impl Client {
     /// Whether this connection has disconnected.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.transport.status.borrow().is_some()
+        self.status.borrow().is_some()
     }
 
     /// The reason published when this connection closed.
     #[must_use]
     pub fn close_reason(&self) -> Option<Arc<str>> {
-        self.transport.status.borrow().clone()
+        self.status.borrow().clone()
     }
 
     /// Completes once this connection closes.
     pub async fn closed(&self) {
-        self.transport.closed().await;
+        let mut status = self.status.subscribe();
+        let _waited = status.wait_for(Option::is_some).await;
     }
 
-    /// Closes the connection and any catalog connection it owns, failing
-    /// calls still pending on either.
+    /// Closes the connection and fails pending calls.
     pub fn close(&self) {
-        if let Some(catalog) = &self.catalog {
-            catalog.close();
-        }
-        self.transport.close("the client closed the connection");
+        let _sent = self
+            .control
+            .send(Control::Close("the client closed the connection".into()));
     }
 
     /// Calls the method `params` belong to and decodes its result.
@@ -614,19 +533,43 @@ impl Client {
     }
 
     async fn request_wire<M: Method>(&self, params: &M) -> Result<M::WireResponse> {
-        // A remote selection answers the environment catalog from the
-        // unproxied gateway, never from the selected peer.
-        let transport = match &self.catalog {
-            Some(catalog) if M::NAME == ListEnvironments::NAME => &catalog.transport,
-            _ => &self.transport,
-        };
         let method = M::NAME;
-        let id = transport.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = RequestFrame::new(id, method, params)
             .and_then(|frame| encode(&frame))
             .map_err(|source| Error::Encode { method, source })?;
-        let result = transport.call(method, frame, id).await?;
+        let result = self.call(method, frame, id).await?;
         decode(&result).map_err(|source| Error::Decode { method, source })
+    }
+
+    fn close_error(&self) -> Error {
+        Error::Closed(
+            self.status
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "the connection task exited".into()),
+        )
+    }
+
+    async fn call(&self, method: &'static str, frame: Vec<u8>, id: u64) -> Result<Vec<u8>> {
+        let (reply, result) = oneshot::channel();
+        let mut cancel = Cancel {
+            control: self.control.clone(),
+            id: None,
+        };
+        self.calls
+            .send(Call {
+                id,
+                method,
+                frame,
+                reply,
+            })
+            .await
+            .map_err(|_error| self.close_error())?;
+        cancel.id = Some(id);
+        let result = result.await;
+        cancel.id = None;
+        result.map_err(|_error| self.close_error())?
     }
 }
 
@@ -647,8 +590,6 @@ struct Actor {
     status: watch::Sender<Option<Arc<str>>>,
     /// Bounded notification queue; overflow closes the connection.
     notifications: mpsc::Sender<Notification>,
-    /// False for peer and catalog connections.
-    deliver: bool,
     /// Calls written and awaiting a reply, keyed by id.
     pending: HashMap<u64, Pending>,
 }
@@ -751,9 +692,6 @@ impl Actor {
 
     /// Delivers one notification, or returns a close reason on overflow.
     fn notification(&self, note: Notification) -> Option<Arc<str>> {
-        if !self.deliver {
-            return None;
-        }
         match self.notifications.try_send(note) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
             Err(mpsc::error::TrySendError::Full(_)) => {

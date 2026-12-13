@@ -71,18 +71,11 @@ impl From<Exit> for ExitCode {
 pub struct ClientOptions {
     /// Print JSON instead of text.
     #[arg(long, global = true)]
-    json: bool,
+    pub json: bool,
     /// Run against this peer environment, through the configured server.
     /// `viz env list` still lists the configured server's environments.
     #[arg(long = "on", value_name = "ENVIRONMENT", global = true)]
-    environment: Option<String>,
-}
-
-impl ClientOptions {
-    /// The environment to select, or `None` for the configured server's own.
-    pub fn environment(&self) -> Option<&str> {
-        self.environment.as_deref()
-    }
+    pub environment: Option<String>,
 }
 
 /// A connected command's server and output format.

@@ -164,6 +164,20 @@ impl Desktop {
     pub fn sidebar_toggle_footer_menu(&mut self, menu: FooterMenu, tx: Option<&mut Tx>) {
         let footer_menu = &mut self.model.sidebar.footer_menu;
         *footer_menu = (*footer_menu != Some(menu)).then_some(menu);
+        if *footer_menu == Some(FooterMenu::Environments) {
+            self.spawn_rpc(
+                |live| async move { live.environments().await },
+                |desktop, tx, result| match result {
+                    Ok(roster) => desktop.model.core.refresh_environments(roster),
+                    Err(error) => desktop.show_toast(
+                        tx,
+                        "Couldn’t list environments",
+                        Some(viz_client::report(&error)),
+                        crate::ui::Tone::Warning,
+                    ),
+                },
+            );
+        }
         self.finish_mutation(tx, true);
     }
 

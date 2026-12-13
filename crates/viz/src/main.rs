@@ -212,7 +212,11 @@ impl Setup {
             Command::Harness { command, options } => {
                 self.connect(&options, async |context| command.run(context).await)
             }
-            Command::Env { command, options } => {
+            Command::Env {
+                command,
+                mut options,
+            } => {
+                options.environment = None;
                 self.connect(&options, async |context| command.run(context).await)
             }
         }
@@ -255,7 +259,7 @@ impl Setup {
         let endpoint = self.endpoint()?;
         autostart::ensure(self.config.as_deref(), &endpoint)?;
         Self::runtime()?.block_on(async {
-            let connection = Client::connect(&endpoint, options.environment()).await?;
+            let connection = Client::connect(&endpoint, options.environment.as_deref()).await?;
             command(&Context::new(connection, options, endpoint)).await
         })
     }

@@ -699,7 +699,7 @@ struct RestoredWatches {
 /// task still while another connection commits enough changes overflows the
 /// real notification inbox and exercises the session's own reconnect path.
 struct SlowSession {
-    _handle: SessionHandle,
+    handle: SessionHandle,
     events: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
 }
 
@@ -723,7 +723,7 @@ impl SlowSession {
         });
         (
             Self {
-                _handle: handle,
+                handle,
                 events: receiver,
             },
             gate,
@@ -2728,10 +2728,9 @@ async fn malformed_ssh_handshake_is_permanent() -> Result<()> {
     result.context("malformed SSH handshake test timed out")?
 }
 
-/// A selected remote environment proxies calls, but its catalog comes from the
-/// gateway, and the gateway refuses a peer that answers as another environment.
+/// CLI and picker discovery use the gateway while proxied calls reach the peer.
 #[tokio::test]
-async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
+async fn a_proxied_client_discovers_the_gateway_explicitly() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
     let path = origin.fake_ssh(&format!("#!/bin/sh\nexec {}\n", ssh_forward()))?;
@@ -2756,15 +2755,23 @@ async fn a_proxied_client_uses_the_gateway_catalog() -> Result<()> {
         );
         let list = remote.client.request(&ListEnvironments {}).await?;
         ensure!(
+            matches!(list.environments.as_slice(), [only] if only.id == "peer"),
+            "unexpected peer roster: {:?}",
             list.environments
+        );
+        let (mut session, gate) = SlowSession::start(&origin.endpoint(), None);
+        gate.store(true, Ordering::Release);
+        session.wait_connected().await?;
+        let _watch = session.handle.switch_environment("peer".into(), None);
+        session.wait_connected().await?;
+        let live = session.handle.live().context("missing peer session")?;
+        ensure!(live.environment == "peer");
+        ensure!(
+            live.environments()
+                .await?
                 .iter()
-                .any(|environment| environment.id == "smoke")
-                && list
-                    .environments
-                    .iter()
-                    .any(|environment| environment.id == "alias"),
-            "the catalog was answered by the peer instead of the gateway: {:?}",
-            list.environments
+                .any(|env| env.id == "alias"),
+            "the picker lost the gateway roster on the peer"
         );
         // The proxy must preserve bytes read alongside the gateway hello too:
         // write the handshake and a peer-served call in the same packet.

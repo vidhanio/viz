@@ -54,6 +54,23 @@ pub struct LiveConnection {
     pub same_host: bool,
     /// The serving environment.
     pub environment: String,
+    /// Gateway to dial for discovery when this session selects a named
+    /// environment.
+    pub gateway_endpoint: Option<Endpoint>,
+}
+
+impl LiveConnection {
+    /// Fetches the configured gateway's roster for an environment picker.
+    ///
+    /// # Errors
+    /// Returns gateway connection or request errors.
+    pub async fn environments(&self) -> Result<Vec<Environment>> {
+        let client = match &self.gateway_endpoint {
+            Some(endpoint) => Client::connect(endpoint, None).await?.client,
+            None => self.client.clone(),
+        };
+        Ok(client.request(&ListEnvironments {}).await?.environments)
+    }
 }
 
 /// Monotonic identity for one watch request.
@@ -111,8 +128,8 @@ pub enum SessionEvent {
         hello: Hello,
         /// Whether workspace paths are local to this machine.
         same_host: bool,
-        /// Every environment this server knows.
-        environments: Vec<Environment>,
+        /// Gateway roster on an unproxied connection.
+        environments: Option<Vec<Environment>>,
         /// Every harness this server knows.
         harnesses: Vec<Harness>,
         /// The full workspace baseline.
@@ -554,7 +571,7 @@ impl WatchCursor {
 
 /// Everything a fresh connection starts with, before it becomes live.
 struct Established {
-    environments: Vec<Environment>,
+    environments: Option<Vec<Environment>>,
     harnesses: Vec<Harness>,
     workspace: Snapshot<WorkspaceSnapshot>,
     selected: Option<WatchRequest>,
@@ -613,7 +630,7 @@ impl Session {
                 Dialed::Connected(connection) => connection,
             };
             let connected_at = Instant::now();
-            match self.drive(connection).await {
+            match self.drive(connection, &endpoint).await {
                 Ended::Quit => return,
                 Ended::SwitchEnvironment {
                     environment,
@@ -749,7 +766,7 @@ impl Session {
     }
 
     /// Runs one connection from handshake to loss.
-    async fn drive(&mut self, connection: Connection) -> Ended {
+    async fn drive(&mut self, connection: Connection, endpoint: &Endpoint) -> Ended {
         let client = connection.client.clone();
         let established = match self.setup(&client).await {
             Ok(established) => established,
@@ -775,6 +792,7 @@ impl Session {
             client: client.clone(),
             same_host: connection.same_host,
             environment: connection.hello.environment.clone(),
+            gateway_endpoint: self.environment.as_ref().map(|_| endpoint.clone()),
         };
         self.publish(Some(live));
         self.emit(SessionEvent::Connected {
@@ -798,7 +816,12 @@ impl Session {
     /// Establishes baselines, cancelling the attempt if a control replaces it.
     async fn setup(&mut self, client: &Client) -> std::result::Result<Established, Ended> {
         let mut stream = self.stream;
-        let mut setup = Box::pin(establish(client, self.selected, &mut stream));
+        let mut setup = Box::pin(establish(
+            client,
+            self.environment.is_none().then_some(client),
+            self.selected,
+            &mut stream,
+        ));
         let established = tokio::select! {
             result = &mut setup => result,
             control = self.control.recv() => {
@@ -1288,15 +1311,20 @@ impl Session {
 /// for a new connection.
 async fn establish(
     client: &Client,
+    gateway: Option<&Client>,
     selected: Option<WatchRequest>,
     stream: &mut u64,
 ) -> Result<Established> {
-    let (harness_list, environment_list) = tokio::try_join!(
-        client.request(&ListHarnesses {}),
-        client.request(&ListEnvironments {}),
-    )?;
+    let (harness_list, environments) =
+        tokio::try_join!(client.request(&ListHarnesses {}), async {
+            match gateway {
+                Some(gateway) => Ok(Some(
+                    gateway.request(&ListEnvironments {}).await?.environments,
+                )),
+                None => Ok(None),
+            }
+        },)?;
     let harnesses = harness_list.harnesses;
-    let environments = environment_list.environments;
     let workspace = workspace_baseline(client).await?;
     let mut selection = selected;
     let thread = match selected {
