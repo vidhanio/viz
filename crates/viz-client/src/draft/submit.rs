@@ -6,6 +6,7 @@ use super::{DraftAttachment, DraftData, DraftEffect, decode, encode};
 use crate::{
     Client, Error, SessionId, Submission, SubmissionOutcome, Ticket,
     core::{Core, Effect, Msg, Target},
+    job::Reply,
     placement::LaunchSettings,
 };
 
@@ -18,7 +19,7 @@ pub enum SubmissionMsg {
     /// Submit the open editor with its launch choices, if any.
     Submit(Option<Box<LaunchSettings>>),
     /// Result of one attempt.
-    Outcome(Attempt, SubmissionOutcome),
+    Outcome(Reply<DraftId, SubmissionOutcome>),
 }
 
 /// Work and feedback for the composer.
@@ -32,23 +33,13 @@ pub enum SubmissionEffect {
     Unknown,
 }
 
-/// Identifies a single delivery of a logical request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Attempt {
-    draft: DraftId,
-    session: SessionId,
-    ticket: Ticket,
-}
+type Job = crate::job::Job<Frozen>;
+type Attempt = crate::job::Job<DraftId>;
 
-/// One delivery, including the original local files.
-#[derive(Debug)]
-pub struct Job {
-    attempt: Attempt,
-    frozen: Frozen,
-}
-
+/// A submission and its original local files, retained for retries.
 #[derive(Debug, Clone)]
-struct Frozen {
+pub struct Frozen {
+    draft: DraftId,
     request: Submission,
     key: IdempotencyKey,
     files: Vec<DraftAttachment>,
@@ -64,14 +55,19 @@ impl Frozen {
 }
 
 impl Job {
+    const fn attempt(&self) -> Attempt {
+        Attempt::new(self.session, self.ticket, self.request.draft)
+    }
+
     /// Execute registration, uploads and the keyed RPC in order.
     pub async fn run(self, client: &Client) -> SubmissionMsg {
-        let frozen = self.frozen;
+        let attempt = self.attempt();
+        let frozen = self.request;
         let result = frozen
             .request
             .submit(client, frozen.key, &frozen.files)
             .await;
-        SubmissionMsg::Outcome(self.attempt, result)
+        SubmissionMsg::Outcome(Reply(attempt, result))
     }
 }
 
@@ -86,7 +82,7 @@ enum Contents {
 pub struct PendingSubmission {
     frozen: Frozen,
     contents: Contents,
-    active: Option<Attempt>,
+    active: Option<Ticket>,
 }
 
 impl PendingSubmission {
@@ -113,33 +109,23 @@ impl PendingSubmission {
         self.frozen.files != data.attachments
     }
 
-    pub(super) fn issue(&mut self, draft: DraftId, session: SessionId, ticket: Ticket) -> Effect {
-        let attempt = Attempt {
-            draft,
-            session,
-            ticket,
-        };
-        self.active = Some(attempt);
-        Effect::Submission(SubmissionEffect::Run(Box::new(Job {
-            attempt,
-            frozen: self.frozen.clone(),
-        })))
+    pub(super) fn issue(&mut self, session: SessionId, ticket: Ticket) -> Effect {
+        self.active = Some(ticket);
+        let job = Job::new(session, ticket, self.frozen.clone());
+        Effect::Submission(SubmissionEffect::Run(Box::new(job)))
     }
 }
 
 impl SubmissionMsg {
     pub(crate) fn apply(self, core: &mut Core) -> Vec<Effect> {
-        let Some(session) = core.online().map(|online| online.session) else {
+        let Some(session) = core.current_session() else {
             return Vec::new();
         };
         match self {
             Self::Submit(launch) => Self::submit(core, session, launch.as_deref())
                 .into_iter()
                 .collect(),
-            Self::Outcome(attempt, result) if attempt.session == session => {
-                Self::settle(core, attempt, result)
-            }
-            Self::Outcome(..) => Vec::new(),
+            Self::Outcome(reply) => Self::settle(core, session, reply),
         }
     }
 
@@ -160,7 +146,7 @@ impl SubmissionMsg {
             return None;
         }
         if let Some(pending) = core.drafts.submissions.get_mut(&draft) {
-            return Some(pending.issue(draft, session, core.drafts.tickets.next()));
+            return Some(pending.issue(session, core.drafts.tickets.next()));
         }
         let mut prompt = encode(&data);
         for file in &data.attachments {
@@ -195,6 +181,7 @@ impl SubmissionMsg {
             _ => return None,
         };
         let frozen = Frozen {
+            draft,
             request,
             key: IdempotencyKey::generate(),
             files: data.attachments,
@@ -204,19 +191,22 @@ impl SubmissionMsg {
             contents: Contents::Submitted,
             active: None,
         };
-        let effect = pending.issue(draft, session, core.drafts.tickets.next());
+        let effect = pending.issue(session, core.drafts.tickets.next());
         core.drafts.submissions.insert(draft, pending);
         Some(effect)
     }
 
-    fn settle(core: &mut Core, attempt: Attempt, result: SubmissionOutcome) -> Vec<Effect> {
-        let id = attempt.draft;
-        let Some(pending) = core.drafts.submissions.get_mut(&id) else {
+    fn settle(
+        core: &mut Core,
+        session: SessionId,
+        reply: Reply<DraftId, SubmissionOutcome>,
+    ) -> Vec<Effect> {
+        let Some(pending) = core.drafts.submissions.get_mut(&reply.0.request) else {
             return Vec::new();
         };
-        if pending.active != Some(attempt) {
+        let Some((id, result)) = reply.admit(Some(session), pending.active) else {
             return Vec::new();
-        }
+        };
         if matches!(result, SubmissionOutcome::Unknown) {
             pending.active = None;
             return vec![Effect::Submission(SubmissionEffect::Unknown)];
@@ -255,6 +245,7 @@ mod tests {
         commands::Surface,
         core::tests::{checkouts, disconnect},
         draft::{DraftData, DraftMsg, Edit},
+        job::Reply,
         placement::tests::harness,
     };
 
@@ -286,19 +277,19 @@ mod tests {
         }
 
         fn record(&mut self, job: Job) {
-            let id = job.attempt.draft;
-            assert_eq!(job.attempt.session, self.session);
+            let id = job.request.draft;
+            assert_eq!(job.session, self.session);
             if let Some(old) = self.outstanding.get(&id) {
-                assert_eq!(old.frozen.key, job.frozen.key);
-                assert_eq!(old.frozen.request, job.frozen.request);
+                assert_eq!(old.request.key, job.request.key);
+                assert_eq!(old.request.request, job.request.request);
             } else {
-                assert!(self.keys.insert(job.frozen.key.clone()));
-                if let Submission::Send(input) = &job.frozen.request {
+                assert!(self.keys.insert(job.request.key.clone()));
+                if let Submission::Send(input) = &job.request.request {
                     assert_eq!(DraftId::for_thread(input.thread), id);
                 }
-                assert_eq!(job.frozen.prompt().expect("prompt").text, self.text[&id]);
+                assert_eq!(job.request.prompt().expect("prompt").text, self.text[&id]);
             }
-            self.attempts.push(job.attempt);
+            self.attempts.push(job.attempt());
             self.outstanding.insert(id, job);
         }
 
@@ -346,17 +337,17 @@ mod tests {
         fn submit(&mut self) {
             if let Some(job) = self.issue() {
                 assert!(self.core.online().is_some());
-                assert!(!self.outstanding.contains_key(&job.attempt.draft));
+                assert!(!self.outstanding.contains_key(&job.request.draft));
                 self.record(job);
             }
         }
 
         fn reply(&mut self, index: usize, action: u8) {
             let attempt = self.attempts[index % self.attempts.len()];
-            let id = attempt.draft;
+            let id = attempt.request;
             let job = self.outstanding.get(&id);
             let current = self.core.is_current(attempt.session)
-                && job.is_some_and(|job| job.attempt == attempt);
+                && job.is_some_and(|job| job.attempt() == attempt);
             let mut target = self.core.target();
             let thread = ThreadId::from_u128(1);
             let outcome = match action {
@@ -369,7 +360,9 @@ mod tests {
             };
             let effects = self
                 .core
-                .update(Msg::Submission(SubmissionMsg::Outcome(attempt, outcome)));
+                .update(Msg::Submission(SubmissionMsg::Outcome(Reply(
+                    attempt, outcome,
+                ))));
             if !current {
                 assert!(effects.is_empty());
             } else if action == 7 {
@@ -381,7 +374,7 @@ mod tests {
             } else if action != 6 {
                 let job = self.outstanding.remove(&id).expect("active");
 
-                if self.text[&id] == job.frozen.prompt().expect("prompt").text {
+                if self.text[&id] == job.request.prompt().expect("prompt").text {
                     self.text.remove(&id);
                 }
                 if target == Target::Launch(id) {

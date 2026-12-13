@@ -22,6 +22,7 @@ pub mod draft;
 pub mod editor;
 pub mod filter;
 pub mod git;
+mod job;
 pub mod links;
 pub mod options;
 pub mod pill;

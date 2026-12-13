@@ -698,8 +698,8 @@ impl DraftSync {
             .filter(|id| workspace.summary(*id).is_none())
             .collect();
         self.follow(workspace, &removed, out);
-        for (&draft, pending) in &mut self.submissions {
-            out.push(pending.issue(draft, session, self.tickets.next()));
+        for pending in self.submissions.values_mut() {
+            out.push(pending.issue(session, self.tickets.next()));
         }
         let ids: Vec<_> = self.writes.keys().copied().collect();
         for id in ids {

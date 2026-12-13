@@ -43,21 +43,25 @@ pub enum ActionEffect {
     Rejected(HarnessRequestId, RequestAnswer),
 }
 
-/// A session-bound operation.
-#[derive(Debug, Clone)]
-pub struct Job {
-    session: SessionId,
-    operation: Operation,
-}
+type Job = crate::job::Job<Operation>;
+/// A completed request awaiting admission.
+pub type Reply = crate::job::Reply<Operation, crate::Result<Option<RequestBody>>>;
 
 #[derive(Debug, Clone)]
-enum Operation {
+/// An issued thread command or question read.
+pub enum Operation {
+    /// Stop a thread.
     Stop(StopThread),
+    /// Continue a turn.
     Continue(SendInput),
+    /// Cancel a subagent.
     Child(CancelChild),
+    /// Cancel a work item.
     Work(CancelWork),
+    /// Read the pending question.
     Body(Read<HarnessRequestId>),
-    Answer(Ticket, AnswerRequest),
+    /// Answer a pending request.
+    Answer(AnswerRequest),
 }
 
 impl Operation {
@@ -73,47 +77,28 @@ impl Operation {
     }
 }
 
-/// The original job and its outcome.
-#[derive(Debug)]
-pub struct Reply(Job, crate::Result<Option<RequestBody>>);
+impl From<Reply> for Msg {
+    fn from(reply: Reply) -> Self {
+        Self::ActionReply(Box::new(reply))
+    }
+}
 
 impl Job {
     /// Execute outside the synchronous fold.
-    pub async fn run(self, client: Client) -> Msg {
-        let result = self.execute(&client).await;
-        Msg::ActionReply(Box::new(Reply(self, result)))
-    }
-
-    /// Release the claim when the adapter cannot dispatch it.
-    #[must_use]
-    pub fn offline(self) -> Msg {
-        Msg::ActionReply(Box::new(Reply(self, Err(Error::Closed("Offline".into())))))
-    }
-
-    async fn execute(&self, client: &Client) -> crate::Result<Option<RequestBody>> {
-        match &self.operation {
-            Operation::Stop(params) => {
-                client.request(params).await?;
-            }
-            Operation::Continue(params) => {
-                client.request(params).await?;
-            }
-            Operation::Child(params) => {
-                client.request(params).await?;
-            }
-            Operation::Work(params) => {
-                client.request(params).await?;
-            }
-            Operation::Answer(_, params) => {
-                client.request(params).await?;
-            }
+    pub async fn run(self, client: Client) -> Reply {
+        let result = match &self.request {
+            Operation::Stop(params) => client.request(params).await.map(|_| None),
+            Operation::Continue(params) => client.request(params).await.map(|_| None),
+            Operation::Child(params) => client.request(params).await.map(|_| None),
+            Operation::Work(params) => client.request(params).await.map(|_| None),
+            Operation::Answer(params) => client.request(params).await.map(|_| None),
             Operation::Body(read) => {
-                return crate::content::request_body(client, read.watch.thread, read.target)
+                crate::content::request_body(&client, read.watch.thread, read.target)
                     .await
-                    .map(Some);
+                    .map(Some)
             }
-        }
-        Ok(None)
+        };
+        crate::job::Reply(self, result)
     }
 }
 
@@ -188,10 +173,8 @@ impl Questions {
             && let Some(read) = reads.begin_read(thread, id)
         {
             self.loading = Some(read);
-            effects.push(Effect::Action(ActionEffect::Run(Job {
-                session: read.session,
-                operation: Operation::Body(read),
-            })));
+            let job = Job::new(read.session, self.tickets.next(), Operation::Body(read));
+            effects.push(Effect::Action(ActionEffect::Run(job)));
         }
     }
 
@@ -228,16 +211,12 @@ impl Questions {
                 {
                     return Vec::new();
                 }
-                let ticket = self.tickets.next();
-                Operation::Answer(
-                    ticket,
-                    AnswerRequest {
-                        thread,
-                        request: id,
-                        answer,
-                        on_behalf_of: None,
-                    },
-                )
+                Operation::Answer(AnswerRequest {
+                    thread,
+                    request: id,
+                    answer,
+                    on_behalf_of: None,
+                })
             }
         };
         let Some(session) = session else {
@@ -246,27 +225,31 @@ impl Questions {
                 Error::Closed("Offline".into()),
             ))];
         };
-        if let Operation::Answer(ticket, params) = &operation {
-            self.sending.insert(params.request, *ticket);
+        let ticket = self.tickets.next();
+        if let Operation::Answer(params) = &operation {
+            self.sending.insert(params.request, ticket);
         }
-        vec![Effect::Action(ActionEffect::Run(Job {
-            session,
-            operation,
-        }))]
+        let job = Job::new(session, ticket, operation);
+        vec![Effect::Action(ActionEffect::Run(job))]
     }
 
     pub(crate) fn action_reply(
         &mut self,
-        Reply(job, result): Reply,
+        reply: Reply,
         session: Option<SessionId>,
         reads: &mut Reads<'_>,
     ) -> Vec<Effect> {
-        if session != Some(job.session) {
+        let expected = if let Operation::Answer(params) = &reply.0.request {
+            self.sending.get(&params.request).copied()
+        } else {
+            Some(reply.0.ticket)
+        };
+        let Some((operation, result)) = reply.admit(session, expected) else {
             return Vec::new();
-        }
+        };
         let mut effects = Vec::new();
-        let description = job.operation.description();
-        match job.operation {
+        let description = operation.description();
+        match operation {
             Operation::Body(read) => {
                 if self.loading != Some(read) || !read.current(reads) {
                     return effects;
@@ -283,11 +266,8 @@ impl Questions {
                     return effects;
                 }
             }
-            Operation::Answer(ticket, params) => {
+            Operation::Answer(params) => {
                 let id = params.request;
-                if self.sending.get(&id) != Some(&ticket) {
-                    return effects;
-                }
                 self.sending.remove(&id);
                 if result.is_ok() {
                     if self.pending().any(|request| request.id == id) {
@@ -345,7 +325,7 @@ mod tests {
             message: message.into(),
             fields: vec![],
         };
-        Msg::ActionReply(Box::new(Reply(job, Ok(Some(body)))))
+        crate::job::Reply(job, Ok(Some(body))).into()
     }
 
     proptest! {
@@ -393,7 +373,7 @@ mod tests {
                 continue;
             }
             if action == 1 {
-                assert!(!core.update(read.clone().offline()).is_empty());
+                assert!(!core.update(read.clone().offline().into()).is_empty());
             }
             let current = job(core.update(Msg::Action(Action::Retry)));
             assert!(core.update(body(read, "superseded")).is_empty());
@@ -421,14 +401,11 @@ mod tests {
         assert!(core.update(send()).is_empty());
         command(core, action, key, text);
         if transition == 3 {
-            assert!(
-                !core
-                    .update(Msg::ActionReply(Box::new(Reply(submission, Ok(None)))))
-                    .is_empty()
-            );
+            let reply = crate::job::Reply(submission, Ok(None));
+            assert!(!core.update(reply.into()).is_empty());
             assert!(core.questions().pending().next().is_none());
         } else {
-            let effects = core.update(submission.offline());
+            let effects = core.update(submission.offline().into());
             let rejected = effects.iter().find_map(|effect| {
                 if let Effect::Action(ActionEffect::Rejected(request, value)) = effect {
                     Some((*request, value))
@@ -524,7 +501,7 @@ mod tests {
             _ => Action::CancelWork(origin, WorkItem::Terminal { id: text }),
         };
         let cmd = job(core.update(Msg::Action(command)));
-        let target = match &cmd.operation {
+        let target = match &cmd.request {
             Operation::Stop(params) => {
                 assert_eq!(
                     params.scope,
@@ -543,7 +520,7 @@ mod tests {
         };
         assert_eq!(target, origin);
         assert!(matches!(
-            core.update(cmd.offline()).as_slice(),
+            core.update(cmd.offline().into()).as_slice(),
             [Effect::Action(ActionEffect::Failed(..))]
         ));
     }

@@ -453,12 +453,8 @@ impl Core {
                 .map_or(fresh, |draft| draft.id);
             return self.launch(id, &overrides);
         }
-        self.drafts.update(
-            msg,
-            self.target,
-            &self.workspace,
-            self.online().map(|online| online.session),
-        )
+        self.drafts
+            .update(msg, self.target, &self.workspace, self.current_session())
     }
 
     fn launch(
@@ -475,12 +471,12 @@ impl Core {
     pub(crate) fn fold(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
             Msg::Action(action) => {
-                let session = self.online().map(|online| online.session);
+                let session = self.current_session();
                 let (questions, mut reads) = self.question_reads();
                 questions.action(action, session, &mut reads)
             }
             Msg::ActionReply(reply) => {
-                let session = self.online().map(|online| online.session);
+                let session = self.current_session();
                 let (questions, mut reads) = self.question_reads();
                 questions.action_reply(*reply, session, &mut reads)
             }
@@ -658,19 +654,18 @@ impl Core {
     }
 
     fn catalog_reply(&mut self, reply: Reply, project: Option<&str>) -> Vec<Effect> {
-        self.online()
-            .map(|online| online.session)
-            .and_then(|session| self.catalog.finish(session, reply, project))
+        self.catalog
+            .finish(self.current_session(), reply, project)
             .map(Effect::Catalog)
             .into_iter()
             .collect()
     }
 
     fn request_catalog(&mut self, request: Request) -> Vec<Effect> {
-        let Some(session) = self.online().map(|online| online.session) else {
+        let Some(session) = self.current_session() else {
             return vec![Effect::Catalog(CatalogEffect::Failed(
                 request,
-                "Offline".into(),
+                Error::Closed("Offline".into()),
             ))];
         };
         vec![Effect::Catalog(self.catalog.start(session, request))]
@@ -1089,8 +1084,11 @@ impl Core {
 
     #[must_use]
     pub fn is_current(&self, session: SessionId) -> bool {
-        self.online()
-            .is_some_and(|online| online.session == session)
+        self.current_session() == Some(session)
+    }
+
+    pub(crate) fn current_session(&self) -> Option<SessionId> {
+        self.online().map(|online| online.session)
     }
 
     /// The server endpoint, once the session resolved it.

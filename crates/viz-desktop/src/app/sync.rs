@@ -173,9 +173,9 @@ impl Desktop {
                 let pending = job.clone();
                 if !self.spawn_rpc(
                     move |live| job.run(live.client),
-                    |app, tx, msg| app.update_core(msg, Some(tx)),
+                    |app, tx, msg| app.update_core(msg.into(), Some(tx)),
                 ) {
-                    self.update_core(pending.offline(), tx.as_deref_mut());
+                    self.update_core(pending.offline().into(), tx.as_deref_mut());
                 }
             }
             ActionEffect::Rejected(..) => {}
@@ -231,6 +231,7 @@ impl Desktop {
             }
             CatalogEffect::Choices(..) => {}
             CatalogEffect::Failed(request, error) => {
+                let error = viz_client::catalog::report(&error);
                 if let Request::Choices(project, kind) = request {
                     match kind {
                         Choices::Both => self

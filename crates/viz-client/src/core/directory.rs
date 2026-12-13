@@ -5,7 +5,7 @@ use viz_protocol::{
 };
 
 use super::{Core, Effect};
-use crate::{Client, Error, SessionId, Ticket, workspace::Edit};
+use crate::{Client, Error, Ticket, workspace::Edit};
 
 /// Work requested by a directory or composer view.
 #[derive(Debug, Clone)]
@@ -40,24 +40,23 @@ impl Request {
     }
 }
 
-/// An issued request bound to its connection.
-#[derive(Debug, Clone)]
-pub struct Job {
-    session: SessionId,
-    ticket: Ticket,
-    request: Request,
-}
-
-/// A completed job awaiting admission.
-#[derive(Debug)]
-pub struct Reply(Job, crate::Result<Outcome>);
+/// A directory request issued by Core.
+pub type Job = crate::job::Job<Request>;
+/// A completed request awaiting admission.
+pub type Reply = crate::job::Reply<Request, crate::Result<Outcome>>;
 
 #[derive(Debug)]
-enum Outcome {
+/// Directory changes and search results.
+pub enum Outcome {
+    /// Revision of an edit.
     Updated(u64),
+    /// Revision and prior lifecycle for undo.
     Triaged(u64, Lifecycle),
+    /// Deletion result.
     Deleted(ThreadDeleted),
+    /// Transcript matches.
     Hits(Vec<SearchHit>),
+    /// Path matches.
     Files(Vec<FileSearchMatch>),
 }
 
@@ -80,7 +79,7 @@ pub enum DirectoryEffect {
 
 impl Job {
     pub(super) fn issue(core: &mut Core, request: Request) -> Vec<Effect> {
-        let Some(session) = core.online().map(|online| online.session) else {
+        let Some(session) = core.current_session() else {
             return vec![Effect::DirectoryJob(DirectoryEffect::Failed(
                 request,
                 Error::Closed("Offline".into()),
@@ -130,23 +129,14 @@ impl Job {
                 }
             }
         }
-        vec![Effect::DirectoryJob(DirectoryEffect::Run(Self {
-            session,
-            ticket,
-            request,
-        }))]
+        let job = Self::new(session, ticket, request);
+        vec![Effect::DirectoryJob(DirectoryEffect::Run(job))]
     }
 
     /// Execute the issued RPC.
     pub async fn run(self, client: Client) -> Reply {
         let result = self.fetch(client).await;
-        Reply(self, result)
-    }
-
-    /// Complete a job that could not be dispatched.
-    #[must_use]
-    pub fn offline(self) -> Reply {
-        Reply(self, Err(Error::Closed("Offline".into())))
+        crate::job::Reply(self, result)
     }
 
     async fn fetch(&self, client: Client) -> crate::Result<Outcome> {
@@ -173,19 +163,19 @@ pub(super) struct Searches {
 
 impl Reply {
     pub(super) fn apply(self, core: &mut Core, project: Option<String>) -> Vec<Effect> {
-        let Self(job, result) = self;
         let mut effects = Vec::new();
-        if !core.is_current(job.session) {
+        let ticket = self.0.ticket;
+        let expected = match &self.0.request {
+            Request::Search(_) => core.searches.threads,
+            Request::Files(_) => core.searches.files,
+            Request::Update(_) | Request::Triage(..) | Request::Delete(_) => Some(ticket),
+        };
+        let Some((request, result)) = self.admit(core.current_session(), expected) else {
             return effects;
-        }
-        let ticket = job.ticket;
-        match &job.request {
-            Request::Search(_) if core.searches.threads != Some(ticket) => return effects,
+        };
+        match &request {
             Request::Search(_) => core.cancel_search(),
             Request::Files(params) => {
-                if core.searches.files != Some(ticket) {
-                    return effects;
-                }
                 core.cancel_files();
                 if core.file_root(project).as_ref() != Some(&params.root) {
                     return effects;
@@ -193,7 +183,7 @@ impl Reply {
             }
             Request::Update(_) | Request::Triage(..) | Request::Delete(_) => {}
         }
-        let display = match (job.request, result) {
+        let display = match (request, result) {
             (request, Err(error)) => {
                 core.workspace.finish_thread_edit(ticket);
                 DirectoryEffect::Failed(request, error)
@@ -236,6 +226,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        SessionId,
         core::{Msg, tests::restore},
         workspace::tests::thread,
     };
@@ -252,7 +243,7 @@ mod tests {
 
     fn answer(core: &mut Core, job: Job, result: crate::Result<Outcome>) -> Vec<Effect> {
         core.update(Msg::DirectoryReply(
-            Box::new(Reply(job, result)),
+            Box::new(crate::job::Reply(job, result)),
             Some("project".into()),
         ))
     }

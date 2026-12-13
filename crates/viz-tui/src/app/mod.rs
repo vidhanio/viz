@@ -79,7 +79,7 @@ pub enum Update {
     },
     Catalog(Box<Reply>),
     Environments(Vec<Environment>),
-    Action(Box<Msg>),
+    Action(Box<viz_client::action::Reply>),
     Directory(Box<viz_client::core::directory::Reply>),
     Hydrated {
         read: Hydration,
@@ -554,7 +554,7 @@ impl App {
                 self.environments_ready();
             }
             Update::Action(msg) => {
-                self.update_core(*msg);
+                self.update_core(Msg::ActionReply(msg));
                 self.open_pending();
             }
             Update::Directory(reply) => self.update_core(Msg::DirectoryReply(
@@ -604,7 +604,7 @@ impl App {
                         Ok(Update::Action(Box::new(job.run(client).await)))
                     });
                 } else {
-                    self.update_core(job.offline());
+                    self.update_core(job.offline().into());
                 }
             }
             ActionEffect::Answered(_) => {}
@@ -644,7 +644,7 @@ impl App {
                     Request::List | Request::Levels(_) => "load harness options",
                     Request::Choices(..) => "list checkouts",
                 },
-                &error,
+                &viz_client::catalog::report(&error),
             ),
         }
     }

@@ -34,23 +34,20 @@ pub enum Choices {
     Page(String, Option<usize>),
 }
 
-/// A request bound to the issuing session.
-#[derive(Debug, Clone)]
-pub struct Job {
-    session: SessionId,
-    id: Ticket,
-    request: Request,
-}
-
-/// A completion, including failures, to feed back to Core.
-#[derive(Debug)]
-pub struct Reply(Job, Result<Data, String>);
+type Job = crate::job::Job<Request>;
+/// A completed request awaiting admission.
+pub type Reply = crate::job::Reply<Request, crate::Result<Data>>;
 
 #[derive(Debug)]
-enum Data {
+/// Catalog data returned by the harness or checkout service.
+pub enum Data {
+    /// Available harnesses.
     List(Vec<Harness>),
+    /// Resolved thinking levels.
     Levels(Harness),
+    /// Branch and worktree choices.
     Choices(Option<BranchList>, Vec<Worktree>),
+    /// Completed configuration or move.
     Done,
 }
 
@@ -64,24 +61,25 @@ pub enum CatalogEffect {
     /// Checkout results in response to the indicated menu request.
     Choices(String, Choices, Option<BranchList>, Vec<Worktree>),
     /// An admitted request failed.
-    Failed(Request, String),
+    Failed(Request, Error),
+}
+
+/// Display a picker failure, keeping the offline notice brief.
+#[must_use]
+pub fn report(error: &Error) -> String {
+    if let Error::Closed(reason) = error
+        && reason.as_ref() == "Offline"
+    {
+        return reason.to_string();
+    }
+    crate::report(error)
 }
 
 impl Job {
     /// Perform the RPC outside Core.
     pub async fn run(self, client: Client) -> Reply {
-        let result = self
-            .request
-            .fetch(&client)
-            .await
-            .map_err(|error| crate::report(&error));
-        Reply(self, result)
-    }
-
-    /// Complete a request that could not be scheduled.
-    #[must_use]
-    pub fn offline(self) -> Reply {
-        Reply(self, Err("Offline".into()))
+        let result = self.request.fetch(&client).await;
+        crate::job::Reply(self, result)
     }
 }
 
@@ -240,33 +238,27 @@ impl Catalog {
     }
 
     pub(crate) fn start(&mut self, session: SessionId, request: Request) -> CatalogEffect {
-        let job = Job {
-            session,
-            id: self.tickets.next(),
-            request,
-        };
+        let job = Job::new(session, self.tickets.next(), request);
         *self.slot(&job.request) = Some(job.clone());
         CatalogEffect::Run(job)
     }
 
     pub(crate) fn finish(
         &mut self,
-        session: SessionId,
-        Reply(job, result): Reply,
+        session: Option<SessionId>,
+        reply: Reply,
         project: Option<&str>,
     ) -> Option<CatalogEffect> {
-        if job.session != session {
-            return None;
-        }
-        self.slot(&job.request)
-            .take_if(|pending| pending.id == job.id)?;
-        if let Request::Choices(path, _) = &job.request
+        let slot = self.slot(&reply.0.request);
+        let (request, result) = reply.admit(session, slot.as_ref().map(|job| job.ticket))?;
+        *slot = None;
+        if let Request::Choices(path, _) = &request
             && project != Some(path)
         {
             return None;
         }
         match result {
-            Err(error) => Some(CatalogEffect::Failed(job.request, error)),
+            Err(error) => Some(CatalogEffect::Failed(request, error)),
             Ok(Data::List(entries)) => {
                 self.harnesses = entries;
                 Some(CatalogEffect::Listed)
@@ -280,7 +272,7 @@ impl Catalog {
                 None
             }
             Ok(Data::Choices(branches, trees)) => {
-                let Request::Choices(path, kind) = job.request else {
+                let Request::Choices(path, kind) = request else {
                     return None;
                 };
                 Some(CatalogEffect::Choices(path, kind, branches, trees))
@@ -349,7 +341,7 @@ mod tests {
                             Request::Choices(..) => Data::Choices(None, vec![]),
                             Request::Move(..) | Request::Configure(..) => Data::Done,
                         };
-                        let reply = Box::new(Reply(job, Ok(data)));
+                        let reply = Box::new(crate::job::Reply(job, Ok(data)));
                         let effects = core.update(Msg::CatalogReply(reply, Some("/1".into())));
                         if probe == Some(index) {
                             expected = name;
