@@ -328,5 +328,6 @@ pub(super) fn question(desktop: &mut Desktop) {
         }),
         state: RequestState::Pending,
     });
+    desktop.model.core.set_questions(&state.requests);
     finish_scene(desktop);
 }

@@ -1,49 +1,54 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use viz_client::{
-    protocol::{
-        AnswerRequest, FieldKind, FormValue, RequestAnswer, RequestBody, RunRequest, ThreadId,
-    },
+    protocol::{FieldKind, FormValue, HarnessRequestId, RequestAnswer, RequestBody},
     question::{parse_field_text, validate_answer},
 };
 
 use super::App;
 
 pub(super) fn request_key(app: &mut App, key: KeyEvent) -> bool {
-    let (Some(request), Some(thread)) = (app.request().cloned(), app.core.thread()) else {
-        app.answering = None;
+    let Some(form) = &app.answering else {
         return false;
     };
-    if app
-        .answering
-        .as_ref()
-        .is_some_and(|answering| matches!(answering.body, RequestBody::Url { .. }))
-    {
-        return url_request_key(app, thread, &request, key);
-    }
-    let choices = app
-        .answering
-        .as_ref()
-        .and_then(|answering| request_choices(&answering.body, answering.field));
-    let Some(choices) = choices else {
-        if key.code == KeyCode::Esc {
-            answer(app, thread, &request, RequestAnswer::Decline);
-            return true;
-        }
-        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-            let text = app.editor.submit();
-            answer_field(app, thread, &request, Some(text), None);
-            return true;
-        }
-        return false;
-    };
-    if key.code == KeyCode::Esc {
-        answer(app, thread, &request, RequestAnswer::Decline);
+    let request = form.request;
+    if app.core.questions().sending(request) || app.core.online().is_none() {
         return true;
     }
+    if key.code == KeyCode::Esc {
+        answer(app, request, RequestAnswer::Decline);
+        return true;
+    }
+    let Some(body) = app.request().and_then(|pending| pending.body.inline()) else {
+        return false;
+    };
+    let Some(choices) = request_choices(body, form.field) else {
+        let url = matches!(body, RequestBody::Url { .. });
+        if key.code != KeyCode::Enter || !key.modifiers.is_empty() {
+            return url;
+        }
+        if url {
+            answer(
+                app,
+                request,
+                RequestAnswer::Accept {
+                    fields: std::collections::BTreeMap::new(),
+                },
+            );
+        } else {
+            let text = app.editor.submit();
+            answer_field(app, request, Some(text), None);
+        }
+        return true;
+    };
+    choice_key(app, request, key, &choices);
+    true
+}
+
+fn choice_key(app: &mut App, request: HarnessRequestId, key: KeyEvent, choices: &Choices) {
     let count = choices.labels.len();
     let multiple = choices.multiple;
     let Some(answering) = &mut app.answering else {
-        return false;
+        return;
     };
     if key.code == KeyCode::Up {
         answering.selected = answering.selected.saturating_sub(1);
@@ -61,61 +66,46 @@ pub(super) fn request_key(app: &mut App, key: KeyEvent) -> bool {
         let index = usize::from(digit as u8 - b'1');
         if index < count {
             answering.selected = index;
-            choose(app, thread, &request);
+            choose(app, request, choices);
         }
     } else if key.code == KeyCode::Enter {
-        choose(app, thread, &request);
+        choose(app, request, choices);
     }
-    true
 }
 
-fn url_request_key(app: &mut App, thread: ThreadId, request: &RunRequest, key: KeyEvent) -> bool {
-    if key.code == KeyCode::Esc {
-        answer(app, thread, request, RequestAnswer::Decline);
-    } else if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-        answer(
-            app,
-            thread,
-            request,
-            RequestAnswer::Accept {
-                fields: std::collections::BTreeMap::new(),
-            },
-        );
-    }
-    true
-}
-
-pub(super) fn choose(app: &mut App, thread: ThreadId, request: &RunRequest) {
+fn choose(app: &mut App, request: HarnessRequestId, choices: &Choices) {
     let Some(answering) = &app.answering else {
-        return;
-    };
-    let Some(choices) = request_choices(&answering.body, answering.field) else {
         return;
     };
     if choices.multiple {
         let chosen = answering.chosen.clone();
-        answer_field(app, thread, request, None, Some(FormValue::Choices(chosen)));
+        answer_field(app, request, None, Some(FormValue::Choices(chosen)));
     } else if let Some(value) = choices.values.get(answering.selected).cloned() {
         let value = if choices.boolean {
             FormValue::Boolean(value == "true")
         } else {
             FormValue::Text(value)
         };
-        answer_field(app, thread, request, None, Some(value));
+        answer_field(app, request, None, Some(value));
     }
 }
 
-pub(super) fn answer_field(
+fn answer_field(
     app: &mut App,
-    thread: ThreadId,
-    request: &RunRequest,
+    request: HarnessRequestId,
     text: Option<String>,
     value: Option<FormValue>,
 ) {
     let Some(answering) = &mut app.answering else {
         return;
     };
-    let RequestBody::Question { fields, .. } = &answering.body else {
+    let Some(RequestBody::Question { fields, .. }) = app
+        .core
+        .questions()
+        .pending()
+        .next()
+        .and_then(|pending| pending.body.inline())
+    else {
         return;
     };
     let fields: Vec<_> = fields
@@ -125,6 +115,7 @@ pub(super) fn answer_field(
     let Some(field) = fields.get(answering.field) else {
         return;
     };
+    let raw = text.clone();
     let value = text
         .map_or(Ok(value), |text| parse_field_text(field, text))
         .and_then(|value| {
@@ -135,31 +126,33 @@ pub(super) fn answer_field(
         Ok(value) => {
             if let Some(value) = value {
                 answering.values.insert(field.name.clone(), value);
+            } else {
+                answering.values.remove(&field.name);
+            }
+            answering.error = None;
+            if answering.field + 1 == fields.len() {
+                answering.submitted = raw;
+                let fields = answering.values.clone();
+                answer(app, request, RequestAnswer::Accept { fields });
+                return;
             }
             answering.field += 1;
-            answering.error = None;
+            answering.selected = 0;
+            answering.chosen.clear();
         }
-        Err(error) => answering.error = Some(viz_client::report(&error)),
-    }
-    answering.selected = 0;
-    answering.chosen.clear();
-    if answering.field >= fields.len() {
-        let fields = std::mem::take(&mut answering.values);
-        answer(app, thread, request, RequestAnswer::Accept { fields });
+        Err(error) => {
+            answering.error = Some(viz_client::report(&error));
+            if let Some(text) = raw {
+                app.editor.set_text(text);
+            }
+        }
     }
 }
 
-pub(super) fn answer(app: &mut App, thread: ThreadId, request: &RunRequest, answer: RequestAnswer) {
-    app.done_request(
-        "answer the request",
-        AnswerRequest {
-            thread,
-            request: request.id,
-            answer,
-            on_behalf_of: None,
-        },
-    );
-    app.answering = None;
+fn answer(app: &mut App, request: HarnessRequestId, answer: RequestAnswer) {
+    app.update_core(viz_client::core::Msg::Action(
+        viz_client::action::Action::Answer(request, answer),
+    ));
 }
 
 #[derive(Debug)]

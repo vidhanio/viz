@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use rune::Tx;
 use viz_client::{
+    action::Action,
     commands::{CommandId, Surface},
-    protocol::{SearchThreads, StopScope, StopThread, TriageAction},
+    protocol::{SearchThreads, StopScope, TriageAction},
     triage::{Shelf, ThreadTriage as _},
 };
 
@@ -267,14 +268,7 @@ impl Desktop {
                     && self.model.busy()
                     && let Some(id) = self.model.selection.selected()
                 {
-                    self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                        live.client
-                            .request(&StopThread {
-                                thread: id,
-                                scope: StopScope::All,
-                            })
-                            .await
-                    });
+                    self.thread_action(Action::Stop(id, StopScope::All), tx);
                 }
             }
         }

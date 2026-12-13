@@ -833,8 +833,10 @@ pub fn chose(app: &mut App, pick: Pick) {
         Choice::Detach(index) => choose_detach(app, index),
         Choice::Delete(thread) => choose_delete(app, thread),
         Choice::ChildThread(task) => super::agents::describe_subagent(app, task),
-        Choice::CancelChild(task) => super::agents::cancel_subagent(app, task),
-        Choice::CancelWork(item) => super::agents::cancel_work(app, item),
+        Choice::CancelAction(action) => {
+            app.update_core(Msg::Action(action));
+            app.flash("Cancelling…");
+        }
         Choice::Cancel => {}
     }
 }

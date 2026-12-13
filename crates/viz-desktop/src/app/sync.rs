@@ -6,10 +6,7 @@ use viz_client::{
     Change, SessionEvent,
     catalog::{CatalogEffect, Choices, Request},
     core::{Effect, GitEffect, Msg, Target},
-    protocol::{
-        LiveDelta, RequestBodyView, ThreadChange, ThreadId, ThreadState, ThreadStatus,
-        ThreadSummary,
-    },
+    protocol::{LiveDelta, ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary},
     session::WatchRequest,
 };
 
@@ -55,6 +52,7 @@ impl Desktop {
                 self.follow_draft_directory();
                 self.finish_mutation(tx, false);
             }
+            Effect::Action(effect) => self.on_action(effect, tx),
             Effect::Catalog(effect) => self.on_catalog(effect, tx),
             Effect::Watched(change, _) => self.on_session_change(change, tx),
             Effect::Watch(thread) => self.watch_pane(thread, tx),
@@ -85,6 +83,10 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn thread_action(&mut self, action: viz_client::action::Action, tx: &mut Tx) {
+        self.update_core(Msg::Action(action), Some(tx));
+    }
+
     pub(crate) fn request_catalog(&mut self, request: Request, tx: Option<&mut Tx>) {
         self.update_core(Msg::Catalog(request), tx);
     }
@@ -92,6 +94,34 @@ impl Desktop {
     fn catalog_reply(&mut self, reply: viz_client::catalog::Reply, tx: Option<&mut Tx>) {
         let project = self.model.project_path().map(str::to_owned);
         self.update_core(Msg::CatalogReply(Box::new(reply), project), tx);
+    }
+
+    fn on_action(&mut self, effect: viz_client::action::ActionEffect, mut tx: Option<&mut Tx>) {
+        use viz_client::action::ActionEffect;
+        match effect {
+            ActionEffect::Run(job) => {
+                let pending = job.clone();
+                if !self.spawn_rpc(
+                    move |live| job.run(live.client),
+                    |app, tx, msg| app.update_core(msg, Some(tx)),
+                ) {
+                    self.update_core(pending.offline(), tx.as_deref_mut());
+                }
+            }
+            ActionEffect::Rejected(..) => {}
+            ActionEffect::Answered(id) => self.model.requests.forget(&[id]),
+            ActionEffect::Failed(action, error) => {
+                if let Some(tx) = tx.as_deref_mut() {
+                    self.show_toast(
+                        tx,
+                        format!("Couldn’t {action}"),
+                        Some(viz_client::report(&error)),
+                        crate::ui::Tone::Danger,
+                    );
+                }
+            }
+        }
+        self.finish_mutation(tx, true);
     }
 
     fn on_catalog(&mut self, effect: CatalogEffect, tx: Option<&mut Tx>) {
@@ -359,59 +389,6 @@ impl Desktop {
         if deck_changed && let Some(tx) = &mut tx {
             tx.animated();
         }
-        self.load_request_bodies(thread);
-    }
-
-    /// Fetches projected question bodies only when their form is on screen.
-    /// Thread-state hydration stays on the bounded projection; only the open
-    /// form reads its full body through `request.body`.
-    pub(crate) fn load_request_bodies(&mut self, thread: ThreadId) {
-        let Some(id) = self
-            .model
-            .cache
-            .open_thread(thread)
-            .and_then(|open| open.state.as_ref())
-            .and_then(|state| {
-                state.requests.iter().find_map(|request| {
-                    (matches!(request.body, RequestBodyView::Deferred { .. })
-                        && request.state == viz_client::protocol::RequestState::Pending)
-                        .then_some(request.id)
-                })
-            })
-        else {
-            return;
-        };
-        if !self.model.requests.loading.insert(id) {
-            return;
-        }
-        let sent =
-            self.spawn_rpc(
-                move |live| async move {
-                    viz_client::content::request_body(&live.client, thread, id).await
-                },
-                move |desktop, tx, result| {
-                    desktop.model.requests.loading.remove(&id);
-                    match result {
-                        Ok(body) => {
-                            if let Some(request) = desktop.model.pending_request_mut(thread, id) {
-                                request.body = RequestBodyView::Inline(body);
-                            }
-                        }
-                        Err(error) if !matches!(error, viz_client::Error::Closed(_)) => {
-                            desktop.show_toast(
-                                tx,
-                                "Couldn’t load question",
-                                Some(viz_client::report(&error)),
-                                crate::ui::Tone::Warning,
-                            );
-                        }
-                        Err(_) => {}
-                    }
-                },
-            );
-        if !sent {
-            self.model.requests.loading.remove(&id);
-        }
     }
 
     fn rescue_unsent_answers(
@@ -424,6 +401,7 @@ impl Desktop {
         }
         let text = gone
             .iter()
+            .filter(|id| !self.model.core.questions().sending(**id))
             .filter_map(|id| self.model.requests.unsent_text(*id))
             .collect::<Vec<_>>()
             .join("\n\n");

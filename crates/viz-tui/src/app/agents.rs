@@ -1,5 +1,5 @@
 use ratatui::text::{Line, Span};
-use viz_client::protocol::{CancelChild, CancelWork, ThreadId, WorkItem};
+use viz_client::protocol::{ThreadId, WorkItem};
 pub use viz_transcript::present::AgentStanding as Standing;
 use viz_transcript::present::{delegation_preview, live_work};
 
@@ -103,10 +103,10 @@ pub(super) fn open_cancel(app: &mut App) {
             detail: agent.standing.label(false).to_owned(),
             label: agent.title,
             current: false,
-            value: Choice::CancelChild(agent.id),
+            value: Choice::CancelAction(viz_client::action::Action::CancelChild(agent.id)),
         })
         .collect();
-    if let Some(state) = &app.state {
+    if let (Some(state), Some(thread)) = (&app.state, app.core.thread()) {
         items.extend(
             live_work(state)
                 .into_iter()
@@ -120,7 +120,10 @@ pub(super) fn open_cancel(app: &mut App) {
                     .to_owned(),
                     label: work.label,
                     current: false,
-                    value: Choice::CancelWork(work.item.clone()),
+                    value: Choice::CancelAction(viz_client::action::Action::CancelWork(
+                        thread,
+                        work.item.clone(),
+                    )),
                 }),
         );
     }
@@ -129,21 +132,6 @@ pub(super) fn open_cancel(app: &mut App) {
         return;
     }
     app.pick = Some(Picker::new("Cancel", items));
-}
-
-/// Cancels one terminal or tool call of the open thread, leaving its turn
-/// running.
-pub(super) fn cancel_work(app: &mut App, item: WorkItem) {
-    let Some(thread) = app.core.thread() else {
-        return;
-    };
-    app.done_request("cancel the work", CancelWork { thread, item });
-    app.flash("Cancelling…");
-}
-
-pub(super) fn cancel_subagent(app: &mut App, task: ThreadId) {
-    app.done_request("cancel the subagent", CancelChild { thread: task });
-    app.flash("Cancelling the subagent…");
 }
 
 pub(super) fn describe_subagent(app: &mut App, task: ThreadId) {

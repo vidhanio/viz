@@ -58,10 +58,9 @@ pub fn document(app: &mut App, width: u16) -> Document {
         let typing = app.answering.is_none()
             || app
                 .request()
+                .and_then(|request| request.body.inline())
                 .zip(app.answering.as_ref())
-                .is_some_and(|(_, answering)| {
-                    request_choices(&answering.body, answering.field).is_none()
-                });
+                .is_some_and(|(body, answering)| request_choices(body, answering.field).is_none());
         let thinking =
             super::app::options::current_value(app, viz_client::protocol::OptionRole::Thinking);
         bottom.extend(attachments_strip(app, width));
@@ -220,12 +219,12 @@ fn request(app: &App, width: u16) -> Vec<Line<'static>> {
     if let RequestBodyView::Deferred { message_preview } = &request.body {
         return deferred_request(app, message_preview);
     }
-    let Some(answering) = app.answering.as_ref() else {
+    let Some((answering, body)) = app.answering.as_ref().zip(request.body.inline()) else {
         return Vec::new();
     };
-    let lines = match &answering.body {
+    let lines = match body {
         RequestBody::Question { message, fields } => {
-            let choices = request_choices(&answering.body, answering.field);
+            let choices = request_choices(body, answering.field);
             let mut lines = vec![Line::from(vec![
                 Span::styled("◆ ", theme::warning()),
                 Span::styled(message.clone(), theme::bold()),

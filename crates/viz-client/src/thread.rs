@@ -9,11 +9,11 @@ use crate::{SessionId, session::WatchRequest};
 /// Identity of a read, including the stream whose rows it may update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Read<T> {
-    session: SessionId,
-    watch: WatchRequest,
+    pub(crate) session: SessionId,
+    pub(crate) watch: WatchRequest,
     sequence: u64,
     /// Page anchor or entry and requested revision.
-    target: T,
+    pub(crate) target: T,
 }
 
 /// Reads bound to the current target and installed watch.
@@ -27,7 +27,7 @@ pub struct Reads<'a> {
 pub type Hydration = Read<(EntryId, u64)>;
 
 impl<T> Read<T> {
-    fn current(&self, reads: &Reads<'_>) -> bool {
+    pub(crate) fn current(&self, reads: &Reads<'_>) -> bool {
         reads.stream == Some((self.session, self.watch))
     }
 }
@@ -147,7 +147,7 @@ impl Ingestion {
 }
 
 impl Reads<'_> {
-    fn begin_read<T>(&mut self, thread: ThreadId, target: T) -> Option<Read<T>> {
+    pub(crate) fn begin_read<T>(&mut self, thread: ThreadId, target: T) -> Option<Read<T>> {
         let (session, watch) = self.stream.filter(|(_, watch)| watch.thread == thread)?;
         self.ingestion.sequence += 1;
         Some(Read {

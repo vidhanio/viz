@@ -11,6 +11,7 @@
 //! drafts, [`submission`] makes prompts idempotent, and the rest cover
 //! content, commands, completion, links, placement, and presentation copy.
 
+pub mod action;
 pub mod attachments;
 pub mod catalog;
 pub mod commands;

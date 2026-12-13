@@ -1,10 +1,8 @@
-//! Direct harness request form and RPC methods on [`Desktop`].
+//! Harness request form methods on [`Desktop`].
 
 use rune::Tx;
 use viz_client::{
-    protocol::{
-        AnswerRequest, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
-    },
+    protocol::{FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody},
     question::{parse_field_text, validate_answer},
 };
 
@@ -16,62 +14,6 @@ enum StepInput {
 }
 
 impl Desktop {
-    /// Submits an answer to a pending harness request directly over
-    /// `viz-client`.
-    pub fn answer_request(
-        &mut self,
-        id: HarnessRequestId,
-        answer: RequestAnswer,
-        mut tx: Option<&mut Tx>,
-    ) {
-        if !self.model.connected() || self.model.requests.sending.contains(&id) {
-            return;
-        }
-        let Some(thread) = pending(&self.model)
-            .find(|request| request.id == id)
-            .map(|request| request.thread)
-        else {
-            return;
-        };
-        self.model.requests.sending.insert(id);
-        let params = AnswerRequest {
-            thread,
-            on_behalf_of: None,
-            request: id,
-            answer,
-        };
-        let sent = self.spawn_rpc(
-            move |live| async move { live.client.request(&params).await },
-            move |desktop, tx, res| {
-                desktop.model.requests.sending.remove(&id);
-                match res {
-                    Ok(_) => desktop.model.requests.mark_resolved(id),
-                    Err(err) if !matches!(err, viz_client::Error::Closed(_)) => {
-                        desktop.show_toast(
-                            tx,
-                            "Couldn’t answer request",
-                            Some(viz_client::report(&err)),
-                            crate::ui::Tone::Danger,
-                        );
-                    }
-                    Err(_) => {}
-                }
-            },
-        );
-        if !sent {
-            self.model.requests.sending.remove(&id);
-            if let Some(tx) = tx.as_deref_mut() {
-                self.show_toast(
-                    tx,
-                    "Couldn’t answer request",
-                    Some("Offline".into()),
-                    crate::ui::Tone::Danger,
-                );
-            }
-        }
-        self.finish_mutation(tx, true);
-    }
-
     pub fn toggle_request_collapse(&mut self, id: HarnessRequestId, tx: &mut Tx) {
         let form = self.model.requests.form_mut(id);
         form.collapsed = !form.collapsed;
@@ -136,7 +78,7 @@ impl Desktop {
     }
 
     fn step_question(&mut self, id: HarnessRequestId, input: StepInput, tx: &mut Tx) {
-        if !self.model.connected() || self.model.requests.sending.contains(&id) {
+        if !self.model.connected() || self.model.core.questions().sending(id) {
             return;
         }
         let Some(steps) = question_fields(&self.model, id) else {
@@ -192,7 +134,10 @@ impl Desktop {
             return;
         }
         let fields = form.fields.clone();
-        self.answer_request(id, RequestAnswer::Accept { fields }, Some(tx));
+        self.thread_action(
+            viz_client::action::Action::Answer(id, RequestAnswer::Accept { fields }),
+            tx,
+        );
     }
 
     pub(crate) fn reconcile_requests(&mut self) {
@@ -202,9 +147,6 @@ impl Desktop {
                 environment: environment.to_owned(),
                 ..Default::default()
             };
-        }
-        if !self.model.connected() {
-            self.model.requests.sending.clear();
         }
     }
 }

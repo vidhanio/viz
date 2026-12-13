@@ -31,6 +31,7 @@ pub struct Core {
     watch: Watch,
     /// Committed history of the installed thread watch.
     ingestion: crate::thread::Ingestion,
+    questions: crate::action::Questions,
     /// The working directory the live thread watch last reported.
     cwd: Option<(ThreadId, String)>,
     git: GitWatch,
@@ -167,6 +168,10 @@ pub enum Msg {
     GitIssued(WatchId),
     /// Start a picker request.
     Catalog(Request),
+    /// A thread command or question interaction.
+    Action(crate::action::Action),
+    /// Completion of a session-bound action.
+    ActionReply(Box<crate::action::Reply>),
     /// Return a picker result with the project currently displayed.
     CatalogReply(Box<Reply>, Option<String>),
 }
@@ -200,6 +205,8 @@ pub enum Effect {
     Git(GitEffect),
     /// Perform a picker RPC or display its admitted result.
     Catalog(CatalogEffect),
+    /// Thread commands and question changes.
+    Action(crate::action::ActionEffect),
 }
 
 impl Core {
@@ -232,6 +239,22 @@ impl Core {
         }
         if self.live().is_none() || self.pending().is_some() {
             self.ingestion.cancel_reads();
+            self.questions.loading = None;
+        } else if effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Watched(
+                    Change::ThreadSnapshot { .. }
+                        | Change::Thread {
+                            change: ThreadChange::State(_),
+                            ..
+                        },
+                    _
+                ) | Effect::WatchThreadFailed(_)
+            )
+        }) {
+            let (questions, mut reads) = self.question_reads();
+            questions.load_question(&mut reads, &mut effects);
         }
         self.follow_checkout(&mut effects);
         effects
@@ -239,6 +262,16 @@ impl Core {
 
     fn fold(&mut self, msg: Msg) -> Vec<Effect> {
         match msg {
+            Msg::Action(action) => {
+                let session = self.online().map(|online| online.session);
+                let (questions, mut reads) = self.question_reads();
+                questions.action(action, session, &mut reads)
+            }
+            Msg::ActionReply(reply) => {
+                let session = self.online().map(|online| online.session);
+                let (questions, mut reads) = self.question_reads();
+                questions.action_reply(*reply, session, &mut reads)
+            }
             Msg::Catalog(request) => self.request_catalog(request),
             Msg::CatalogReply(reply, project) => self.catalog_reply(*reply, project.as_deref()),
             Msg::Retry => {
@@ -256,18 +289,7 @@ impl Core {
                 vec![Effect::Switch(environment, thread)]
             }
             Msg::Switch(_, None) => Vec::new(),
-            Msg::Parent => {
-                let Some(summary) = self.thread().and_then(|id| self.workspace.summary(id)) else {
-                    return Vec::new();
-                };
-                let Some(parent) = summary.parent else {
-                    return Vec::new();
-                };
-                self.fold(summary.parent_environment.as_ref().map_or_else(
-                    || Msg::Open(parent),
-                    |env| Msg::Switch(env.clone(), Some(parent)),
-                ))
-            }
+            Msg::Parent => self.parent(),
             Msg::Back | Msg::Forward => self.travel(&msg),
             Msg::Switch(_, Some(thread)) | Msg::Open(thread) => {
                 if self.thread() == Some(thread) {
@@ -297,6 +319,30 @@ impl Core {
             Msg::Launch(id) => self.leave(Target::Launch(id)),
             Msg::Session(event) => self.session(*event),
         }
+    }
+
+    fn parent(&mut self) -> Vec<Effect> {
+        let Some(summary) = self.thread().and_then(|id| self.workspace.summary(id)) else {
+            return Vec::new();
+        };
+        let Some(parent) = summary.parent else {
+            return Vec::new();
+        };
+        self.fold(summary.parent_environment.as_ref().map_or_else(
+            || Msg::Open(parent),
+            |env| Msg::Switch(env.clone(), Some(parent)),
+        ))
+    }
+
+    /// Pending forms and answer claims.
+    #[must_use]
+    pub const fn questions(&self) -> &crate::action::Questions {
+        &self.questions
+    }
+
+    /// Seed the question deck for a headless scene.
+    pub fn set_questions(&mut self, requests: &[viz_protocol::RunRequest]) {
+        self.questions.install(requests);
     }
 
     /// Committed history and live tail of the installed watch.
@@ -335,15 +381,22 @@ impl Core {
 
     /// Bind a demand or reply to the selected live watch.
     pub fn reads(&mut self) -> crate::thread::Reads<'_> {
+        self.question_reads().1
+    }
+
+    fn question_reads(&mut self) -> (&mut crate::action::Questions, crate::thread::Reads<'_>) {
         let stream = self
             .online()
             .zip(self.live())
             .filter(|(_, watch)| Some(watch.thread) == self.thread())
             .map(|(online, watch)| (online.session, watch));
-        crate::thread::Reads {
-            stream,
-            ingestion: &mut self.ingestion,
-        }
+        (
+            &mut self.questions,
+            crate::thread::Reads {
+                stream,
+                ingestion: &mut self.ingestion,
+            },
+        )
     }
 
     /// The requested destination. A frontend can keep displaying the live
@@ -501,6 +554,7 @@ impl Core {
         let watching = self.thread().is_some();
         self.target = target;
         self.ingestion = crate::thread::Ingestion::default();
+        self.set_questions(&[]);
         self.watch = Watch::Off;
         if watching {
             vec![Effect::Unwatch]
@@ -559,6 +613,7 @@ impl Core {
                 }
                 let initial =
                     self.latest.is_none() && self.wanted.is_none() && self.target == Target::Home;
+                self.questions = crate::action::Questions::default();
                 self.latest = Some(session);
                 self.wanted.get_or_insert_with(|| hello.environment.clone());
                 self.link = Link::Online(Online {
@@ -684,9 +739,20 @@ impl Core {
 
     fn watched(&mut self, change: Change) -> Effect {
         let committed = match &change {
-            Change::ThreadSnapshot { state, .. } => self
-                .ingestion
-                .baseline(&state.page, state.state.live.as_ref()),
+            Change::ThreadSnapshot { state, .. } => {
+                self.questions.loading = None;
+                self.questions.install(&[]);
+                self.questions.install(&state.state.requests);
+                self.ingestion
+                    .baseline(&state.page, state.state.live.as_ref())
+            }
+            Change::Thread {
+                change: ThreadChange::State(state),
+                ..
+            } => {
+                self.questions.install(&state.requests);
+                crate::thread::Committed::default()
+            }
             Change::Thread {
                 change: ThreadChange::Upsert(entries),
                 ..
@@ -1084,7 +1150,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn snapshot() -> Box<viz_protocol::ThreadSnapshot> {
+    pub fn snapshot() -> Box<viz_protocol::ThreadSnapshot> {
         use viz_protocol::{AttachmentCapabilities, ThreadSnapshot, ThreadState};
         Box::new(ThreadSnapshot {
             page: EntryPage {
@@ -1118,7 +1184,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn reply(
+    pub fn reply(
         session: SessionId,
         answer: WatchRequest,
         previous: Option<WatchRequest>,
@@ -1147,7 +1213,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn restore(session: SessionId, installed: Option<WatchRequest>) -> SessionEvent {
+    pub fn restore(session: SessionId, installed: Option<WatchRequest>) -> SessionEvent {
         use crate::workspace::tests::thread;
         let mut event = baseline(session, "local", project(0));
         if let SessionEvent::Connected {
@@ -1383,7 +1449,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn disconnect(core: &mut Core, online: Option<SessionId>) {
+    pub fn disconnect(core: &mut Core, online: Option<SessionId>) {
         let lost = || SessionEvent::Disconnected {
             error: Error::Closed("lost".into()),
             was_connected: true,

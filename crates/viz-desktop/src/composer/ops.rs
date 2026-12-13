@@ -5,10 +5,10 @@ use std::{mem, time::Duration};
 
 use rune::{TextEdit, Tx};
 use viz_client::{
+    action::Action,
     commands::Surface,
     protocol::{
-        FileRoot, Launched, Prompt, PromptRef, SearchFiles, SendInput, StopScope, StopThread,
-        ThreadId,
+        FileRoot, Launched, Prompt, PromptRef, SearchFiles, SendInput, StopScope, ThreadId,
     },
 };
 
@@ -74,15 +74,7 @@ impl Desktop {
             && let Some(id) = self.model.selection.selected()
         {
             self.model.composer.stop_guard_until = Some(clock + STOP_GUARD_SECS);
-            self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                live.client
-                    .request(&StopThread {
-                        thread: id,
-                        scope: StopScope::Turn,
-                    })
-                    .await
-            });
-            self.finish_mutation(Some(tx), true);
+            self.thread_action(Action::Stop(id, StopScope::Turn), tx);
         }
     }
 

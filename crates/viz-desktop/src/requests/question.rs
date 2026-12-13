@@ -2,9 +2,12 @@
 
 use rune::{El, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
 use rune_kit::{ButtonVariant, IconButtonVariant, Markdown};
-use viz_client::protocol::{
-    FieldKind, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
-    RequestBodyView, ThreadId,
+use viz_client::{
+    action::Action,
+    protocol::{
+        FieldKind, FormValue, HarnessRequestId, QuestionField, RequestAnswer, RequestBody,
+        RequestBodyView,
+    },
 };
 
 use super::{Digits, choice_button, on_digit};
@@ -92,7 +95,7 @@ pub fn on_draft_key(app: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         let form = app.model.requests.forms.get(&request.id);
         if !form.is_some_and(|form| form.collapsed)
-            && !app.model.requests.sending.contains(&request.id)
+            && !app.model.core.questions().sending(request.id)
         {
             let id = request.id;
             let Some(field) = fields.get(form.map_or(0, |form| form.step)) else {
@@ -253,13 +256,7 @@ fn editor(
 pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
     let request = pending(&app.model).next()?;
     if let RequestBodyView::Deferred { message_preview } = &request.body {
-        return Some(deferred(
-            app,
-            request.id,
-            request.thread,
-            message_preview,
-            theme,
-        ));
+        return Some(deferred(app, request.id, message_preview, theme));
     }
     let body = request.body.inline()?;
     if let RequestBody::Url { message, url, .. } = body {
@@ -272,7 +269,7 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
     let form = app.model.requests.forms.get(&id);
     let step = form.map_or(0, |form| form.step);
     let collapsed = form.is_some_and(|form| form.collapsed);
-    let sending = app.model.requests.sending.contains(&id);
+    let sending = app.model.core.questions().sending(id);
     let disabled = sending || !app.model.connected();
     let header = row()
         .key("question-header")
@@ -362,7 +359,7 @@ fn url_drawer(app: &Desktop, id: HarnessRequestId, message: &str, url: &str, the
         .forms
         .get(&id)
         .is_some_and(|form| form.collapsed);
-    let sending = app.model.requests.sending.contains(&id);
+    let sending = app.model.core.questions().sending(id);
     let disabled = sending || !app.model.connected();
     let header_title = if sending {
         "Sending confirmation…"
@@ -465,7 +462,7 @@ fn url_controls(id: HarnessRequestId, disabled: bool, theme: &Theme) -> El {
             ButtonVariant::Ghost,
             disabled,
             theme,
-            move |app, tx| app.answer_request(id, RequestAnswer::Decline, Some(tx)),
+            move |app, tx| app.thread_action(Action::Answer(id, RequestAnswer::Decline), tx),
         ))
         .child(rune::el().grow(1.0))
         .child(action(
@@ -474,25 +471,21 @@ fn url_controls(id: HarnessRequestId, disabled: bool, theme: &Theme) -> El {
             disabled,
             theme,
             move |app, tx| {
-                app.answer_request(
-                    id,
-                    RequestAnswer::Accept {
-                        fields: std::collections::BTreeMap::new(),
-                    },
-                    Some(tx),
+                app.thread_action(
+                    Action::Answer(
+                        id,
+                        RequestAnswer::Accept {
+                            fields: std::collections::BTreeMap::new(),
+                        },
+                    ),
+                    tx,
                 );
             },
         ))
 }
 
-fn deferred(
-    app: &Desktop,
-    id: HarnessRequestId,
-    thread: ThreadId,
-    message: &str,
-    theme: &Theme,
-) -> El {
-    let loading = app.model.requests.loading.contains(&id);
+fn deferred(app: &Desktop, id: HarnessRequestId, message: &str, theme: &Theme) -> El {
+    let loading = app.model.core.questions().loading();
     let status = if loading {
         row().gap(S8).center_y().child(ui::spinner(theme)).child(
             text("Loading question…")
@@ -508,7 +501,9 @@ fn deferred(
                 ButtonVariant::Ghost,
                 !app.model.connected(),
                 theme,
-                move |app, _tx| app.load_request_bodies(thread),
+                move |app, tx| {
+                    app.thread_action(Action::Retry, tx);
+                },
             ))
             .child(
                 text("The full question could not be loaded.")
@@ -557,7 +552,7 @@ fn controls(
             disabled,
             theme,
             move |app, tx| {
-                app.answer_request(id, RequestAnswer::Decline, Some(tx));
+                app.thread_action(Action::Answer(id, RequestAnswer::Decline), tx);
             },
         ))
         .child(rune::el().grow(1.0))

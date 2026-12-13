@@ -10,7 +10,7 @@ use ratatui::text::Line;
 use tokio::sync::mpsc;
 use viz_client::{
     Change, Client, Error, LiveConnection, SessionEvent, SessionHandle, Submission,
-    SubmissionOutcome, WatchId,
+    SubmissionOutcome,
     catalog::{CatalogEffect, Choices, Reply, Request},
     content,
     core::{Core, Effect, GitEffect, Msg},
@@ -19,10 +19,10 @@ use viz_client::{
     protocol::{
         EntryAnchor, EntryData, EntryId, EntryPage, Environment, FileRoot, FileSearchMatch,
         FormValue, GitDiff, GitStatus, Harness, HarnessRequestId, IdempotencyKey, Launched,
-        ListEntries, ListEnvironments, Method, OptionValue, PromptRef, RemoveWorktree, RequestBody,
-        RequestBodyView, RequestState, RunRequest, SearchFiles, SearchHit, SearchThreads,
-        SendInput, StopScope, StopThread, ThreadChange, ThreadId, ThreadState, ThreadStatus,
-        ThreadSummary, UsageCost, Worktree, WorktreeTarget, limits,
+        ListEntries, ListEnvironments, Method, OptionValue, PromptRef, RemoveWorktree,
+        RequestBodyView, RunRequest, SearchFiles, SearchHit, SearchThreads, SendInput, StopScope,
+        ThreadChange, ThreadId, ThreadState, ThreadStatus, ThreadSummary, UsageCost, Worktree,
+        WorktreeTarget, limits,
     },
     session::WatchRequest,
     submission_id,
@@ -95,12 +95,7 @@ pub enum Update {
         generation: u64,
         files: Vec<FileSearchMatch>,
     },
-    RequestBody {
-        watch: WatchId,
-        thread: ThreadId,
-        request: HarnessRequestId,
-        body: Result<RequestBody, String>,
-    },
+    Action(Box<Msg>),
     Hydrated {
         read: Hydration,
         data: Option<(u64, Box<EntryData>)>,
@@ -154,18 +149,17 @@ pub enum Choice {
     Detach(Option<usize>),
     Delete(ThreadId),
     ChildThread(ThreadId),
-    CancelChild(ThreadId),
-    CancelWork(viz_client::protocol::WorkItem),
+    CancelAction(viz_client::action::Action),
     Cancel,
 }
 
 #[derive(Debug)]
 pub struct Answering {
     pub request: HarnessRequestId,
-    pub body: RequestBody,
     pub selected: usize,
     pub field: usize,
     pub chosen: Vec<String>,
+    pub submitted: Option<String>,
     pub values: BTreeMap<String, FormValue>,
     pub error: Option<String>,
 }
@@ -183,7 +177,6 @@ pub struct App {
     pub waiting: Waiting,
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
-    pub loading_request: Option<HarnessRequestId>,
     pub options: render::Options,
     pub attachments: Vec<DraftAttachment>,
     pub resume_view: ResumeView,
@@ -252,7 +245,7 @@ impl App {
             waiting: Waiting::None,
             completion: None,
             answering: None,
-            loading_request: None,
+
             options: render::Options {
                 thinking: false,
                 tools: false,
@@ -315,16 +308,15 @@ impl App {
     }
 
     pub fn request(&self) -> Option<&RunRequest> {
-        self.state
-            .as_ref()?
-            .requests
-            .iter()
-            .find(|request| matches!(request.state, RequestState::Pending))
+        self.core
+            .questions()
+            .pending()
+            .next()
+            .filter(|request| Some(request.thread) == self.core.thread())
     }
 
-    pub fn request_loading(&self) -> bool {
-        self.request()
-            .is_some_and(|request| self.loading_request == Some(request.id))
+    pub const fn request_loading(&self) -> bool {
+        self.core.questions().loading()
     }
 
     pub fn harness(&self) -> Option<&Harness> {
@@ -440,6 +432,7 @@ impl App {
             Effect::Connected => self.connected(),
             Effect::Watched(change, committed) => self.on_change(change, committed),
             Effect::Directory { .. } => draft::on_directory(self),
+            Effect::Action(effect) => self.on_action(effect),
             Effect::Catalog(effect) => self.on_catalog(effect),
             Effect::Watch(thread) => {
                 let id = self.handle.watch_thread(thread);
@@ -520,7 +513,6 @@ impl App {
     }
 
     fn disconnected(&mut self) {
-        self.loading_request = None;
         self.pending_prompt = None;
         self.previous = None;
         self.launching = false;
@@ -559,7 +551,7 @@ impl App {
         if !self.core.is_current(session) {
             return;
         }
-        let live = self.core.live_id();
+
         match update {
             Update::Submitted { id, outcome } => self.on_submitted(id, outcome),
             Update::History { read, page } => {
@@ -580,12 +572,10 @@ impl App {
                 self.environments_ready();
             }
             Update::Files { generation, files } => self.on_files(generation, files),
-            Update::RequestBody {
-                watch,
-                thread,
-                request,
-                body,
-            } if live == Some(watch) => self.on_request_body(thread, request, body),
+            Update::Action(msg) => {
+                self.update_core(*msg);
+                self.open_pending();
+            }
             Update::Hydrated { read, data } => {
                 let data = data.map(|(rev, data)| (rev, *data));
                 let outcome = self.core.reads().finish_entry(read, None, data);
@@ -593,7 +583,7 @@ impl App {
                     self.last_answer = Some(answer);
                 }
             }
-            Update::RequestBody { .. } | Update::Done => {}
+            Update::Done => {}
             Update::WorktreeDirty { path } => options::confirm_force_remove_worktree(self, path),
             Update::Search { query, hits } => options::pick_search(self, &query, hits),
             Update::WorktreeRemoved { path } => {
@@ -618,6 +608,35 @@ impl App {
             && let Some(request) = self.core.catalog().levels(&self.settings)
         {
             self.update_core(Msg::Catalog(request));
+        }
+    }
+
+    fn on_action(&mut self, effect: viz_client::action::ActionEffect) {
+        use viz_client::action::ActionEffect;
+        match effect {
+            ActionEffect::Run(job) => {
+                if self.live().is_some() {
+                    self.fetch("perform action", move |client| async move {
+                        Ok(Update::Action(Box::new(job.run(client).await)))
+                    });
+                } else {
+                    self.update_core(job.offline());
+                }
+            }
+            ActionEffect::Answered(_) => {}
+            ActionEffect::Failed(action, error) => {
+                self.on_failed(action, &viz_client::report(&error));
+            }
+            ActionEffect::Rejected(id, answer) => {
+                if let Some(form) = self.answering.as_mut().filter(|form| form.request == id)
+                    && let viz_client::protocol::RequestAnswer::Accept { fields } = answer
+                {
+                    form.values = fields;
+                    if let Some(text) = form.submitted.take() {
+                        self.editor.set_text(text);
+                    }
+                }
+            }
         }
     }
 
@@ -691,66 +710,28 @@ impl App {
     }
 
     fn open_pending(&mut self) {
-        let Some(thread) = self.core.thread() else {
-            self.loading_request = None;
-            self.answering = None;
-            return;
-        };
         let Some(request) = self.request() else {
-            self.loading_request = None;
             self.answering = None;
             return;
         };
         let id = request.id;
-        let Some(body) = request.body.inline().cloned() else {
+        let Some(body) = request.body.inline() else {
             self.answering = None;
-            if self.loading_request != Some(id) && self.fetch_request_body(thread, id) {
-                self.loading_request = Some(id);
-            }
             return;
         };
-        self.loading_request = None;
+
         if self.answering.as_ref().map(|answering| answering.request) != Some(id) {
             let message = body.message().to_owned();
             self.answering = Some(Answering {
                 request: id,
-                body,
                 selected: 0,
                 field: 0,
                 chosen: Vec::new(),
+                submitted: None,
                 values: BTreeMap::new(),
                 error: None,
             });
             self.notify(&message);
-        }
-    }
-
-    fn on_request_body(
-        &mut self,
-        thread: ThreadId,
-        request: HarnessRequestId,
-        body: Result<RequestBody, String>,
-    ) {
-        if self.loading_request != Some(request) {
-            return;
-        }
-        self.loading_request = None;
-        if self.core.thread() != Some(thread) {
-            return;
-        }
-        match body {
-            Ok(body) => {
-                if let Some(stored) = self.state.as_mut().and_then(|state| {
-                    state
-                        .requests
-                        .iter_mut()
-                        .find(|stored| stored.id == request)
-                }) {
-                    stored.body = RequestBodyView::Inline(body);
-                }
-                self.open_pending();
-            }
-            Err(error) => self.on_failed("load the question", &error),
         }
     }
 
@@ -870,37 +851,6 @@ impl App {
         });
     }
 
-    fn fetch_request_body(&mut self, thread: ThreadId, request: HarnessRequestId) -> bool {
-        let Some(watch) = self.core.live_id() else {
-            return false;
-        };
-        let Some(live) = self.live() else {
-            self.on_failed("load the question", "not connected");
-            return false;
-        };
-        let updates = self.updates.clone();
-        tokio::spawn(async move {
-            let body = content::request_body(&live.client, thread, request)
-                .await
-                .map_err(|error| viz_client::report(&error));
-            if updates
-                .send((
-                    live.session,
-                    Update::RequestBody {
-                        watch,
-                        thread,
-                        request,
-                        body,
-                    },
-                ))
-                .is_err()
-            {
-                tracing::debug!("the TUI event loop has ended");
-            }
-        });
-        true
-    }
-
     fn load_history(&mut self, thread: ThreadId, before: EntryId) {
         let anchor = EntryAnchor::Before { entry: before };
         let Some(read) = self.core.reads().request_page(thread, anchor) else {
@@ -991,7 +941,7 @@ impl App {
     fn reset_view(&mut self) {
         draft::close_draft(self);
         self.answering = None;
-        self.loading_request = None;
+
         self.run_started = None;
         self.cost = None;
         self.last_answer = None;
@@ -1106,7 +1056,7 @@ impl App {
                 .request()
                 .is_some_and(|request| matches!(request.body, RequestBodyView::Deferred { .. }))
         {
-            self.open_pending();
+            self.update_core(Msg::Action(viz_client::action::Action::Retry));
             return Action::None;
         }
         self.editor_key(key)
@@ -1686,13 +1636,10 @@ impl App {
 
     fn stop(&mut self) {
         if let Some(thread) = self.core.thread() {
-            self.done_request(
-                "interrupt",
-                StopThread {
-                    thread,
-                    scope: StopScope::Turn,
-                },
-            );
+            self.update_core(Msg::Action(viz_client::action::Action::Stop(
+                thread,
+                StopScope::Turn,
+            )));
             self.flash("Interrupting…");
         }
     }

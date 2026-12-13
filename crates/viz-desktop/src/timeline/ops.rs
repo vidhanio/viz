@@ -6,11 +6,11 @@ use std::{mem, ops::Range, path::PathBuf};
 use rune::Tx;
 use viz_client::{
     Client,
+    action::Action,
     content::DownloadedContent,
     protocol::{
-        BlobDigest, CancelChild, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent,
-        FileRoot, LineWindow, ListEntries, PromptAttachment, ReadFile, SendInput, ThreadId, VizUri,
-        WorkItem, limits,
+        BlobDigest, EntryAnchor, EntryData, EntryId, EntryPage, FileBody, FileContent, FileRoot,
+        LineWindow, ListEntries, PromptAttachment, ReadFile, ThreadId, VizUri, WorkItem, limits,
     },
     thread::{Installed, Paging, Read},
 };
@@ -30,10 +30,7 @@ const FILE_PREVIEW_WINDOW: u32 = 192;
 impl Desktop {
     /// Cancels a task; its new state arrives with the workspace's deltas.
     pub fn timeline_cancel_child(&mut self, task: ThreadId, tx: &mut Tx) {
-        self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-            live.client.request(&CancelChild { thread: task }).await
-        });
-        self.finish_mutation(Some(tx), true);
+        self.thread_action(Action::CancelChild(task), tx);
     }
 
     pub fn timeline_toggle_fold(
@@ -608,15 +605,7 @@ impl Desktop {
             && !self.model.busy()
             && let Some(thread) = self.model.selection.selected()
         {
-            self.spawn_rpc_toast("Request failed", Some(tx), move |live| async move {
-                let resume = SendInput {
-                    thread,
-                    prompt: None,
-                    request_id: None,
-                };
-                live.client.request(&resume).await
-            });
-            self.finish_mutation(Some(tx), true);
+            self.thread_action(Action::Continue(thread), tx);
         }
     }
 
@@ -630,16 +619,7 @@ impl Desktop {
         if self.model.connected()
             && let Some(thread) = self.model.selection.selected()
         {
-            let failure = match item {
-                WorkItem::Subagent { .. } => "Couldn’t cancel subagent",
-                WorkItem::Terminal { .. } => "Couldn’t cancel terminal",
-                WorkItem::ToolCall { .. } => "Couldn’t cancel tool call",
-            };
-            self.spawn_rpc_toast(failure, Some(tx), move |live| async move {
-                let cancel = viz_client::protocol::CancelWork { thread, item };
-                live.client.request(&cancel).await
-            });
-            self.finish_mutation(Some(tx), true);
+            self.thread_action(Action::CancelWork(thread, item), tx);
         }
     }
 

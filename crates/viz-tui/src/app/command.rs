@@ -6,7 +6,7 @@ use viz_client::{
     commands::CommandId,
     protocol::{
         GitChangePaths, GitChanges, GitChangesFile, GitCheckout, GitDiff, GitFileKind, Patch,
-        ReadGitDiff, SendInput, TriageAction, TriageThread, UpdateThread,
+        ReadGitDiff, TriageAction, TriageThread, UpdateThread,
     },
 };
 
@@ -60,14 +60,9 @@ pub(super) fn search(app: &mut App, args: &str) {
 pub(super) fn continue_run(app: &mut App) {
     match app.core.thread() {
         Some(_) if app.working() => app.flash("A turn is already running"),
-        Some(thread) => app.done_request(
-            "continue the turn",
-            SendInput {
-                thread,
-                prompt: None,
-                request_id: None,
-            },
-        ),
+        Some(thread) => app.update_core(viz_client::core::Msg::Action(
+            viz_client::action::Action::Continue(thread),
+        )),
         None => app.flash("Nothing to continue yet"),
     }
 }
