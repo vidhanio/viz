@@ -70,7 +70,7 @@ pub(super) fn combobox(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     .build(&theme.kit)
     .key(PROJECT_FILTER_INPUT);
 
-    let filters: Rc<[ProjectFilter]> = options.iter().map(|option| option.to_filter()).collect();
+    let filters: Rc<[ProjectFilter]> = options.iter().map(|option| option.filter.clone()).collect();
     let empty = options.is_empty();
     let items: Vec<PopupItem> = options
         .into_iter()
@@ -131,39 +131,31 @@ fn on_filter_key(desktop: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn filter_item(
     desktop: &Desktop,
     index: usize,
-    option: ProjectFilterOption<'_>,
+    option: ProjectFilterOption,
     highlighted: bool,
     theme: &Theme,
 ) -> PopupItem {
-    let selected = desktop.model.sidebar.project_filter == option.to_filter();
-    let (label, count, leading) = match option {
-        ProjectFilterOption::All { count } => (
-            "All projects",
-            count,
-            icon(&ui::FOLDER, ICON_MD)
-                .color(if selected {
-                    theme.accent_text
-                } else {
-                    theme.muted
-                })
-                .a11y_hidden(),
-        ),
-        ProjectFilterOption::Project { project, count } => (
-            project.name.as_str(),
-            count,
-            ui::project_mark(Some(project), 16.0, theme),
-        ),
-        ProjectFilterOption::NoProject { count } => (
-            "No project",
-            count,
-            icon(&ui::MESSAGE_SQUARE_DASHED, ICON_MD)
-                .color(if selected {
-                    theme.accent_text
-                } else {
-                    theme.faint
-                })
-                .a11y_hidden(),
-        ),
+    let ProjectFilterOption { filter, count } = option;
+    let selected = desktop.model.sidebar.project_filter == filter;
+    let mark = |symbol| {
+        icon(symbol, ICON_MD)
+            .color(if selected {
+                theme.accent_text
+            } else {
+                theme.muted
+            })
+            .a11y_hidden()
+    };
+    let (label, leading) = match &filter {
+        ProjectFilter::All => ("All projects", mark(&ui::FOLDER)),
+        ProjectFilter::NoProject(_) => ("No project", mark(&ui::MESSAGE_SQUARE_DASHED)),
+        ProjectFilter::Project(owner, path) => {
+            let project = desktop.model.core.replica(owner).project(path);
+            (
+                project.map_or(path.as_str(), |project| project.name.as_str()),
+                ui::project_mark(project, 16.0, theme),
+            )
+        }
     };
     let count = (count > 0).then(|| count.to_string());
     PopupItem::new(index.to_string(), label)
@@ -177,9 +169,9 @@ fn filter_item(
 pub(super) fn active_chip_parts<'a>(desktop: &'a Desktop, theme: &Theme) -> Option<(El, &'a str)> {
     match &desktop.model.sidebar.project_filter {
         ProjectFilter::All => None,
-        ProjectFilter::NoProject => Some((ui::project_mark(None, ICON_MD, theme), "No project")),
-        ProjectFilter::Project(path) => {
-            let project = desktop.model.core.workspace().project(path);
+        ProjectFilter::NoProject(_) => Some((ui::project_mark(None, ICON_MD, theme), "No project")),
+        ProjectFilter::Project(owner, path) => {
+            let project = desktop.model.core.replica(owner).project(path);
             let name = project.map_or(path.as_str(), |project| project.name.as_str());
             Some((ui::project_mark(project, ICON_MD, theme), name))
         }

@@ -5,19 +5,13 @@
 //! summaries carry optimistic overrides: an edit stays visible until both its
 //! own acknowledgment and the workspace revision that includes it arrive.
 
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, HashMap, HashSet},
-};
+use std::collections::{BTreeMap, HashMap};
 
 use viz_protocol::{
     ChildThread, DraftId, Project, ThreadId, ThreadSummary, WorkspaceChange, WorkspaceSnapshot,
 };
 
-use crate::{
-    Ticket,
-    triage::{ThreadQuery, ThreadTriage as _},
-};
+use crate::Ticket;
 
 /// Indexed client replica of one environment's `workspace.watch` state.
 ///
@@ -87,17 +81,77 @@ impl Overlay {
     }
 }
 
-/// One row per child, joined with the local owner's summary when available.
-#[derive(Debug, Clone, Copy)]
+/// A directory owner. The handshake identifies the gateway by name too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Owner {
+    /// Endpoint before its first handshake.
+    #[default]
+    Gateway,
+    /// Environment identified by the server.
+    Named(String),
+}
+
+/// An execution destination within the directory.
+pub type ThreadTarget = (Owner, ThreadId);
+
+impl Owner {
+    /// Server name for navigation, once known.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Gateway => None,
+            Self::Named(name) => Some(name),
+        }
+    }
+
+    /// Switch destination when this owner differs from the current one.
+    #[must_use]
+    pub fn remote_from(&self, current: &Self) -> Option<&str> {
+        self.name().filter(|_| self != current)
+    }
+
+    pub(crate) fn replica<'a>(
+        &self,
+        replicas: &'a BTreeMap<Self, WorkspaceReplica>,
+    ) -> &'a WorkspaceReplica {
+        static EMPTY: std::sync::LazyLock<WorkspaceReplica> =
+            std::sync::LazyLock::new(WorkspaceReplica::default);
+        replicas.get(self).unwrap_or(&EMPTY)
+    }
+
+    /// Parent within this owner's selection.
+    #[must_use]
+    pub(crate) fn local_parent(&self, thread: &ThreadSummary) -> Option<ThreadId> {
+        thread.parent.filter(|_| {
+            thread
+                .parent_environment
+                .as_deref()
+                .is_none_or(|name| Some(name) == self.name())
+        })
+    }
+}
+
+/// One child joined to its execution owner's summary when available.
+#[derive(Debug, Clone)]
 pub struct Subagent<'a> {
-    pub id: ThreadId,
+    /// Execution destination.
+    pub target: ThreadTarget,
+    /// Current title or delivery label.
     pub title: &'a str,
+    /// Execution state.
     pub summary: Option<&'a ThreadSummary>,
+    /// Origin's delivery record.
     pub delivery: Option<&'a ChildThread>,
-    /// The peer that owns this child, when it is not local.
-    pub environment: Option<&'a str>,
-    /// Whether the child has started and its owning server can be reached.
+    /// Whether navigation can open the child.
     pub can_open: bool,
+}
+
+impl Subagent<'_> {
+    /// Combined delivery and execution status for directory views.
+    #[must_use]
+    pub fn standing(&self) -> viz_transcript::present::AgentStanding {
+        viz_transcript::present::AgentStanding::for_subagent(self.delivery, self.summary)
+    }
 }
 
 impl WorkspaceReplica {
@@ -313,156 +367,6 @@ impl WorkspaceReplica {
         self.thread_order.iter().filter_map(|id| self.summary(*id))
     }
 
-    /// The thread `thread` nests under: its parent, when that parent is in
-    /// this replica, belongs to this environment, and is not archived.
-    ///
-    /// This is the one visibility policy for delegated children: lists
-    /// (the desktop sidebar, the palette's recent threads, TUI `/resume`,
-    /// and project counts) show a nested child under its parent rather than
-    /// on its own, and a child whose parent is gone, archived, or elsewhere
-    /// stands on its own. Text search still finds every thread.
-    #[must_use]
-    pub fn nesting_parent(
-        &self,
-        thread: &ThreadSummary,
-        environment: Option<&str>,
-    ) -> Option<&ThreadSummary> {
-        Self::local_parent(thread, environment)
-            .and_then(|parent| self.summary(parent))
-            .filter(|parent| !parent.lifecycle.archived)
-    }
-
-    pub(crate) fn local_parent(
-        thread: &ThreadSummary,
-        environment: Option<&str>,
-    ) -> Option<ThreadId> {
-        thread.parent.filter(|_| {
-            thread
-                .parent_environment
-                .as_deref()
-                .is_none_or(|origin| Some(origin) == environment)
-        })
-    }
-
-    /// The threads `query` lists, in its order. `environment` is the one this
-    /// replica serves, which decides whether a parent is nested under.
-    #[must_use]
-    pub fn list_threads(
-        &self,
-        environment: Option<&str>,
-        query: ThreadQuery<'_>,
-    ) -> Vec<&ThreadSummary> {
-        let mut threads: Vec<&ThreadSummary> = self
-            .threads()
-            .filter(|thread| {
-                query.accepts(thread, self)
-                    && (query.stands_alone(thread)
-                        || !self
-                            .nesting_parent(thread, environment)
-                            .is_some_and(|parent| query.accepts(parent, self)))
-            })
-            .collect();
-        match query {
-            ThreadQuery::Triage { .. } => threads.sort_by_key(|thread| thread.triage_order()),
-            ThreadQuery::Resume { here, .. } => {
-                let mut latest: HashMap<Option<&str>, i64> = HashMap::new();
-                for thread in &threads {
-                    let time = latest
-                        .entry(thread.project.as_deref())
-                        .or_insert(thread.updated_at);
-                    *time = (*time).max(thread.updated_at);
-                }
-                threads.sort_by_key(|thread| {
-                    let project = thread.project.as_deref();
-                    (
-                        Reverse(here.is_some() && project == here),
-                        Reverse(latest.get(&project).copied().unwrap_or_default()),
-                        project,
-                        Reverse(thread.updated_at),
-                    )
-                });
-            }
-        }
-        threads
-    }
-
-    /// Whether `thread` stands on its own in lists; see
-    /// [`Self::nesting_parent`].
-    #[must_use]
-    pub fn is_top_level(&self, thread: &ThreadSummary, environment: Option<&str>) -> bool {
-        self.nesting_parent(thread, environment).is_none()
-    }
-
-    /// Visible child threads whose parent belongs to this environment.
-    pub fn children<'a>(
-        &'a self,
-        parent: ThreadId,
-        environment: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a ThreadSummary> {
-        self.threads().filter(move |child| {
-            child.parent == Some(parent)
-                && child
-                    .parent_environment
-                    .as_deref()
-                    .is_none_or(|origin| Some(origin) == environment)
-                && !child.lifecycle.archived
-        })
-    }
-
-    /// Combines the origin's delivery records with ordinary local children.
-    /// A pending or unreachable delivery remains visible without an open
-    /// target.
-    #[must_use]
-    pub fn subagents<'a>(
-        &'a self,
-        parent: ThreadId,
-        environment: Option<&'a str>,
-    ) -> Vec<Subagent<'a>> {
-        let mut seen = HashSet::new();
-        let mut rows: Vec<_> = self
-            .delegated
-            .iter()
-            .filter(|child| child.parent == parent && seen.insert(child.id))
-            .map(|child| {
-                let peer = (Some(child.environment.as_str()) != environment)
-                    .then_some(child.environment.as_str());
-                let summary = child
-                    .open_thread()
-                    .filter(|_| peer.is_none())
-                    .and_then(|id| self.summary(id));
-                let title = summary
-                    .map(|summary| summary.title.as_str())
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or(child.title.as_str());
-                Subagent {
-                    id: child.id,
-                    title,
-                    summary,
-                    delivery: Some(child),
-                    environment: peer,
-                    can_open: child.started && child.reachable,
-                }
-            })
-            .collect();
-        rows.extend(
-            self.children(parent, environment)
-                .filter(|child| seen.insert(child.id))
-                .map(|child| Subagent {
-                    id: child.id,
-                    title: if child.title.is_empty() {
-                        "New thread"
-                    } else {
-                        &child.title
-                    },
-                    summary: Some(child),
-                    delivery: None,
-                    environment: None,
-                    can_open: true,
-                }),
-        );
-        rows
-    }
-
     /// Number of cached threads.
     #[must_use]
     pub fn thread_count(&self) -> usize {
@@ -500,6 +404,7 @@ pub(crate) mod tests {
     use viz_protocol::{Lifecycle, ProjectId, ThreadStatus};
 
     use super::*;
+    use crate::{core::Core, triage::ThreadQuery};
 
     fn project(path: &str, name: &str) -> Project {
         Project {
@@ -567,9 +472,18 @@ pub(crate) mod tests {
         assert!(replica.summary(ThreadId::from_u128(1)).is_none());
     }
 
-    #[test]
-    fn subagent_view_joins_a_local_delivery_and_keeps_unreachable_peers_visible() {
-        let parent = ThreadId::from_u128(1);
+    fn root(title: &str, updated_at: i64) -> ThreadSummary {
+        ThreadSummary {
+            project: Some("/repo".into()),
+            worktree: Some(viz_protocol::ThreadWorktree {
+                path: "/tree".into(),
+                head: viz_protocol::CheckoutHead::Git { branch: None },
+            }),
+            updated_at,
+            ..thread(1, title)
+        }
+    }
+    fn origin(parent: ThreadId) -> Core {
         let local = ThreadId::from_u128(2);
         let peer = ThreadId::from_u128(3);
         let record = |id, environment: &str, reachable| ChildThread {
@@ -588,9 +502,10 @@ pub(crate) mod tests {
             1,
             WorkspaceSnapshot {
                 draft_summaries: Vec::new(),
-                projects: Vec::new(),
+                projects: vec![project("/repo", "Local")],
                 threads: vec![
-                    thread(1, "Parent"),
+                    root("Parent", 1),
+                    thread(3, "Unrelated"),
                     ThreadSummary {
                         parent: Some(parent),
                         ..thread(2, "Renamed child")
@@ -600,18 +515,81 @@ pub(crate) mod tests {
             },
         );
 
-        let rows = replica.subagents(parent, Some("local"));
+        let mut core = Core::default();
+        core.owner = Owner::Named("local".into());
+        *core.workspace_mut() = replica;
+        core
+    }
+
+    #[test]
+    fn subagent_view_joins_deliveries_across_owners() {
+        let parent = ThreadId::from_u128(1);
+        let mut core = origin(parent);
+        let rows = core.subagents(parent);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "Renamed child");
         assert!(rows[0].summary.is_some() && rows[0].can_open);
-        assert_eq!(rows[1].environment, Some("peer"));
-        assert!(!rows[1].can_open);
+        assert_eq!(rows[1].target.0.name(), Some("peer"));
+        assert!(!rows[1].can_open && rows[1].summary.is_none());
         assert_eq!(
             rows[1]
                 .delivery
                 .and_then(|delivery| delivery.result.as_deref()),
             Some("answer")
         );
+        join_peer(&mut core, parent);
+    }
+
+    fn join_peer(core: &mut Core, parent: ThreadId) {
+        let remote = Owner::Named("peer".into());
+        let child = ThreadSummary {
+            parent: Some(parent),
+            parent_environment: Some("local".into()),
+            ..thread(3, "Remote child")
+        };
+        core.replicas.insert(
+            remote.clone(),
+            WorkspaceReplica::from_snapshot(
+                1,
+                WorkspaceSnapshot {
+                    projects: vec![project("/repo", "Remote")],
+                    threads: vec![root("Other parent", 9), child.clone()],
+                    ..WorkspaceSnapshot::default()
+                },
+            ),
+        );
+        assert_eq!(core.subagents(parent)[1].title, "Remote child");
+        let filter = crate::triage::ProjectFilter::Project(remote.clone(), "/repo".into());
+        let query = ThreadQuery::Triage {
+            filter: &filter,
+            open: None,
+        };
+        let resume = ThreadQuery::Resume {
+            view: crate::triage::ResumeView::Active,
+            here: None,
+        };
+        assert_eq!(core.list_threads(resume)[0].0, &remote);
+        let check_group = |core: &Core| {
+            let group = core.list_threads(query);
+            assert_eq!(group.len(), 1);
+            assert_eq!(group[0].1.title, "Other parent");
+            assert_eq!(
+                core.nesting_parent(&remote, &child)
+                    .expect("parent")
+                    .1
+                    .title,
+                "Parent"
+            );
+        };
+        check_group(core);
+        core.workspace_mut().apply_batch(
+            2,
+            [WorkspaceChange::ProjectRemoved {
+                project: "/repo".into(),
+            }],
+        );
+        check_group(core);
+        assert_eq!(core.projects().count(), 1);
     }
 
     #[test]
@@ -642,10 +620,12 @@ pub(crate) mod tests {
                 delegated: Vec::new(),
             },
         );
-        let top: Vec<ThreadId> = replica
+        let mut core = Core::default();
+        *core.workspace_mut() = replica;
+        let top: Vec<ThreadId> = core
             .threads()
-            .filter(|thread| replica.is_top_level(thread, Some("local")))
-            .map(|thread| thread.id)
+            .filter(|&(owner, thread)| core.nesting_parent(owner, thread).is_none())
+            .map(|(_, thread)| thread.id)
             .collect();
         let expected: Vec<ThreadId> = [1, 2, 11, 12, 13]
             .into_iter()

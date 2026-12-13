@@ -167,14 +167,14 @@ pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
                     .build(&theme.kit)
             }),
         ),
-        ProjectFilter::NoProject => (
+        ProjectFilter::NoProject(_) => (
             "No threads without a project".to_owned(),
             Some(clear_filter_button(theme)),
         ),
-        ProjectFilter::Project(path) => {
+        ProjectFilter::Project(owner, path) => {
             let name = model
                 .core
-                .workspace()
+                .replica(owner)
                 .project(path)
                 .map_or(path.as_str(), |project| project.name.as_str());
             (

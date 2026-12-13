@@ -179,7 +179,12 @@ fn popover(
             };
             desktop.choose_draft_branch(choice.name.clone(), choice.upstream.as_deref(), tx);
         });
-    let (empty_text, loading) = match desktop.model.cache.checkouts.get(&project.path) {
+    let (empty_text, loading) = match desktop
+        .model
+        .cache
+        .checkouts
+        .get(&(desktop.model.core.owner().clone(), project.path.clone()))
+    {
         None => ("Loading refs…", true),
         Some(Err(error)) => (error.as_str(), false),
         Some(Ok(_)) => ("No matching refs", false),

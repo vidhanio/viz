@@ -92,14 +92,14 @@ impl Job {
             Request::Delete(_) => {}
             Request::Update(params) => {
                 if let Patch::Set(title) = &params.title {
-                    core.workspace.hold_thread_edit(
+                    core.workspace_mut().hold_thread_edit(
                         ticket,
                         params.thread,
                         Edit::Title(title.clone()),
                     );
                 }
                 if params.project != Patch::Keep {
-                    core.workspace.hold_thread_edit(
+                    core.workspace_mut().hold_thread_edit(
                         ticket,
                         params.thread,
                         Edit::Project(params.project.clone().apply(None)),
@@ -108,7 +108,7 @@ impl Job {
             }
             Request::Triage(params, at) => {
                 let mut hold = |field| {
-                    core.workspace
+                    core.workspace_mut()
                         .hold_thread_edit(ticket, params.thread, field);
                 };
                 match &params.action {
@@ -185,15 +185,15 @@ impl Reply {
         }
         let display = match (request, result) {
             (request, Err(error)) => {
-                core.workspace.finish_thread_edit(ticket);
+                core.workspace_mut().finish_thread_edit(ticket);
                 DirectoryEffect::Failed(request, error)
             }
             (_, Ok(Outcome::Updated(rev))) => {
-                core.workspace.acknowledge_thread_edit(ticket, rev);
+                core.workspace_mut().acknowledge_thread_edit(ticket, rev);
                 return effects;
             }
             (Request::Triage(params, _), Ok(Outcome::Triaged(rev, prior))) => {
-                core.workspace.acknowledge_thread_edit(ticket, rev);
+                core.workspace_mut().acknowledge_thread_edit(ticket, rev);
                 if params.action == TriageAction::Archive {
                     effects = core.fallback(params.thread);
                 }

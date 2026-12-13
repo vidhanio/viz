@@ -43,9 +43,8 @@ pub fn has_timeline_status(model: &crate::state::Model) -> bool {
     crate::state::requests::pending(model).next().is_none()
         && model
             .core
-            .workspace()
-            .children(selected, model.core.environment())
-            .any(|thread| matches!(thread.attention(), Some(Attention::Question)))
+            .children(selected)
+            .any(|(_, thread)| matches!(thread.attention(), Some(Attention::Question)))
 }
 
 /// Renders the stack of active bottom-of-chat status lines for the currently
@@ -92,17 +91,17 @@ fn attention_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Optio
     if crate::state::requests::pending(model).next().is_some() {
         return None;
     }
-    let waiting: Vec<&ThreadSummary> = model
+    let waiting: Vec<_> = model
         .core
-        .workspace()
-        .children(selected, model.core.environment())
-        .filter(|thread| matches!(thread.attention(), Some(Attention::Question)))
+        .children(selected)
+        .filter(|(_, thread)| matches!(thread.attention(), Some(Attention::Question)))
         .collect();
-    let first = *waiting.first()?;
+    let (owner, first) = *waiting.first()?;
+    let env = owner.remote_from(model.core.owner()).map(str::to_owned);
     let title = viz_transcript::present::subagent_waiting_heading(waiting.len());
     let description = waiting
         .iter()
-        .map(|child| child.title.as_str())
+        .map(|(_, child)| child.title.as_str())
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
@@ -118,7 +117,7 @@ fn attention_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Optio
             "Open question",
             false,
             move |desktop: &mut Desktop, tx: &mut Tx| {
-                desktop.timeline_open_thread_link(target, None, tx);
+                desktop.timeline_open_thread_link(target, env.clone(), tx);
             },
             theme,
         )],
@@ -176,8 +175,7 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
     }
     let active: Vec<_> = model
         .core
-        .workspace()
-        .subagents(selected, model.core.environment())
+        .subagents(selected)
         .into_iter()
         .filter_map(|child| {
             child
@@ -188,8 +186,8 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
                 .map(|delivery| (child, delivery.status))
         })
         .collect();
-    let (first, status) = *active.first()?;
-    let standing = if status == RunStatus::Queued {
+    let (first, status) = active.first()?;
+    let standing = if *status == RunStatus::Queued {
         viz_transcript::present::AgentStanding::Queued
     } else {
         viz_transcript::present::AgentStanding::Working
@@ -204,8 +202,12 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
     let mut actions = Vec::new();
     if active.len() == 1 {
         if first.can_open {
-            let child = first.id;
-            let env = first.environment.map(str::to_owned);
+            let child = first.target.1;
+            let env = first
+                .target
+                .0
+                .remote_from(model.core.owner())
+                .map(str::to_owned);
             actions.push(inline_action(
                 "open-delegated-task",
                 "Open",
@@ -217,7 +219,7 @@ fn work_line(desktop: &Desktop, selected: ThreadId, theme: &Theme) -> Option<El>
             ));
         }
         if !model.busy() {
-            let task_id = first.id;
+            let task_id = first.target.1;
             actions.push(inline_action(
                 "stop-delegated-task",
                 "Stop",

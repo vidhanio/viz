@@ -79,9 +79,7 @@ pub use self::{
     sidebar::{
         ContextSubmenu, InlineRename, ProjectFilter, SETTLED_PAGE_SIZE, SHELF_SETTLED, UndoTriage,
     },
-    sidebar_outline::{
-        DraftPreview, ProjectFilterOption, SidebarOutline, project_filter_options, top_level,
-    },
+    sidebar_outline::{DraftPreview, ProjectFilterOption, SidebarOutline, project_filter_options},
     subagents::{
         AgentStanding, SubagentCall, child_link, delegated_child, local_child, subagent_call,
         subagent_title,
@@ -304,7 +302,7 @@ impl Model {
     pub fn checkouts(&self, project_path: &str) -> Option<&Checkouts> {
         self.cache
             .checkouts
-            .get(project_path)
+            .get(&(self.core.owner().clone(), project_path.to_owned()))
             .and_then(|result| result.as_ref().ok())
     }
 
@@ -490,25 +488,6 @@ impl Model {
         }
     }
 
-    /// Whether `thread` was delegated, directly or indirectly, by `ancestor`.
-    #[must_use]
-    pub fn descends(&self, thread: ThreadId, ancestor: ThreadId) -> bool {
-        let mut seen = 0;
-        let limit = self.core.workspace().thread_count();
-        let mut at = self.summary(thread).and_then(|summary| summary.parent);
-        while let Some(parent) = at {
-            if parent == ancestor {
-                return true;
-            }
-            seen += 1;
-            if seen > limit {
-                return false;
-            }
-            at = self.summary(parent).and_then(|summary| summary.parent);
-        }
-        false
-    }
-
     /// Spatial travel direction for switching from `from` to `to`, by where
     /// their top-level threads sit in the rendered `outline`.
     #[must_use]
@@ -518,16 +497,33 @@ impl Model {
         from: ThreadId,
         to: ThreadId,
     ) -> PaneSwitch {
-        if self.descends(to, from) {
+        let owner = self.core.owner();
+        let limit = self
+            .core
+            .owners()
+            .map(|key| self.core.replica(key).thread_count())
+            .sum();
+        let lineage = |id| {
+            std::iter::successors(Some((owner, id)), |&(origin, id)| {
+                let thread = self.core.replica(origin).summary(id)?;
+                self.core
+                    .nesting_parent(origin, thread)
+                    .map(|(origin, parent)| (origin, parent.id))
+            })
+            .take(limit)
+        };
+        if lineage(to).skip(1).any(|parent| parent == (owner, from)) {
             return PaneSwitch::Into;
         }
-        if self.descends(from, to) {
+        if lineage(from).skip(1).any(|parent| parent == (owner, to)) {
             return PaneSwitch::Out;
         }
-        let environment = self.core.environment();
-        let from = top_level(self.core.workspace(), from, environment);
-        let to = top_level(self.core.workspace(), to, environment);
-        match outline.positions(from, to) {
+        let position = |id| {
+            lineage(id)
+                .last()
+                .and_then(|target| outline.position(target))
+        };
+        match (position(from), position(to)) {
             (Some(previous), Some(next)) if next > previous => PaneSwitch::Down,
             (Some(previous), Some(next)) if next < previous => PaneSwitch::Up,
             _ => PaneSwitch::Fade,

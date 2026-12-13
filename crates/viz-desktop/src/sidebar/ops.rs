@@ -33,10 +33,10 @@ impl Desktop {
     /// current thread's project, else placed where the desktop started.
     pub fn sidebar_new_thread(&mut self, tx: &mut Tx) {
         let draft = match &self.model.sidebar.project_filter {
-            ProjectFilter::Project(path) => {
-                NewThread::new(self.model.core.workspace().project(path))
+            ProjectFilter::Project(owner, path) => {
+                NewThread::new(self.model.core.replica(owner).project(path))
             }
-            ProjectFilter::NoProject => NewThread::new(None),
+            ProjectFilter::NoProject(_) => NewThread::new(None),
             ProjectFilter::All => self.model.project().map_or_else(
                 || self.model.draft_here(),
                 |project| NewThread::new(Some(project)),
@@ -119,7 +119,7 @@ impl Desktop {
                     .filter_active
                     .min(options.len().saturating_sub(1));
                 if let Some(chosen) = options.get(idx) {
-                    self.model.sidebar.project_filter = chosen.to_filter();
+                    self.model.sidebar.project_filter = chosen.filter.clone();
                     self.sidebar_close_project_filter(Some(tx));
                     self.sync_sidebar_outline();
                 }
@@ -226,12 +226,20 @@ impl Desktop {
             return;
         }
         let next = (action == TriageAction::Settle && self.model.core.thread() == Some(thread))
-            .then(|| self.widgets.sidebar_outline.neighbor_of(thread));
+            .then(|| {
+                self.widgets
+                    .sidebar_outline
+                    .neighbor_of(&(self.model.core.owner().clone(), thread))
+            });
         let on_triage = move |desktop: &mut Self, id, prior, tx: &mut Tx| {
-            if let Some(next) = next
+            if let Some(next) = &next
                 && desktop.model.core.thread() == Some(id)
             {
-                match next.filter(|id| desktop.model.summary(*id).is_some()) {
+                match next
+                    .as_ref()
+                    .filter(|(owner, id)| desktop.model.core.replica(owner).summary(*id).is_some())
+                    .map(|(_, id)| *id)
+                {
                     Some(id) => desktop.select_thread(id, Some(tx)),
                     None => desktop.clear_selection(),
                 }
@@ -246,7 +254,7 @@ impl Desktop {
                 viz_client::core::directory::DirectoryEffect::Run(job),
             ) = effect
             {
-                self.run_directory(job, Some(tx), on_triage);
+                self.run_directory(job, Some(tx), on_triage.clone());
             } else {
                 self.apply_effect(effect, Some(tx));
             }
@@ -340,12 +348,11 @@ impl Desktop {
             return;
         }
         self.widgets.sidebar_pane.set_open(true);
-        if !self
-            .model
-            .sidebar
-            .project_filter
-            .accepts(summary.project.as_deref(), self.model.core.workspace())
-        {
+        if !self.model.sidebar.project_filter.accepts(
+            summary.project.as_deref(),
+            self.model.core.owner(),
+            &self.model.core,
+        ) {
             self.model.sidebar.project_filter = ProjectFilter::All;
         }
         match current_shelf {
@@ -451,8 +458,8 @@ impl Desktop {
     }
 
     pub fn sidebar_jump_to_index(&mut self, index: usize, tx: &mut Tx) {
-        if let Some(id) = self.widgets.sidebar_outline.nth_primary(index) {
-            self.select_thread(id, Some(tx));
+        if let Some((_, id)) = self.widgets.sidebar_outline.nth_primary(index) {
+            self.select_thread(*id, Some(tx));
         }
     }
 }

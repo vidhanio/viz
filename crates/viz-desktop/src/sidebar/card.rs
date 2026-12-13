@@ -30,8 +30,8 @@ const HOVER_CARD_DELAY: Duration = Duration::from_millis(450);
 )]
 pub(super) fn thread_card(
     desktop: &Desktop,
+    (owner, thread): (&viz_client::workspace::Owner, &ThreadSummary),
     outline: &SidebarOutline,
-    thread: &ThreadSummary,
     shelf: Shelf,
     window_width: f32,
     theme: &Theme,
@@ -40,12 +40,12 @@ pub(super) fn thread_card(
     let model = &desktop.model;
     let now = model.clock_ms();
     let id = thread.id;
-    let selected = outline.open == Some(id);
+    let selected = owner == model.core.owner() && outline.open == Some(id);
     let key = format!("thread-{id}");
     let project = thread
         .project
         .as_deref()
-        .and_then(|path| model.core.workspace().project(path));
+        .and_then(|path| model.core.replica(owner).project(path));
     let renaming = model
         .sidebar
         .inline_rename

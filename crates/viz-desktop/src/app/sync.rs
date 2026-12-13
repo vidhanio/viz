@@ -211,7 +211,7 @@ impl Desktop {
             CatalogEffect::Listed => self.fetch_levels(),
             CatalogEffect::Choices(project, Choices::Both, Some(page), worktrees) => {
                 self.model.cache.insert_checkout(
-                    project,
+                    (self.model.core.owner().clone(), project),
                     Ok(Checkouts {
                         branches: page.branches,
                         worktrees,
@@ -234,10 +234,10 @@ impl Desktop {
                 let error = viz_client::catalog::report(&error);
                 if let Request::Choices(project, kind) = request {
                     match kind {
-                        Choices::Both => self
-                            .model
-                            .cache
-                            .insert_checkout(project, Err(error.clone())),
+                        Choices::Both => self.model.cache.insert_checkout(
+                            (self.model.core.owner().clone(), project),
+                            Err(error.clone()),
+                        ),
                         Choices::Page(..) => self.model.git.error = Some(error.clone()),
                         Choices::Branches | Choices::Worktrees => {}
                     }

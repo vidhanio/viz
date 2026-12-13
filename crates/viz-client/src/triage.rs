@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 
 use viz_protocol::{Standing, ThreadId, ThreadStatus, ThreadSummary};
 
-use crate::workspace::WorkspaceReplica;
+use crate::{core::Core, workspace::Owner};
 
 /// The part of the thread list a thread belongs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -83,21 +83,21 @@ pub enum ProjectFilter {
     #[default]
     All,
     /// Only threads in this project path.
-    Project(String),
+    Project(Owner, String),
     /// Only projectless threads. A thread whose project is no longer
     /// registered counts as projectless.
-    NoProject,
+    NoProject(Owner),
 }
 
 impl ProjectFilter {
     /// Whether a thread in `project` passes this filter in `workspace`.
     #[must_use]
-    pub fn accepts(&self, project: Option<&str>, workspace: &WorkspaceReplica) -> bool {
-        let registered = project.filter(|path| workspace.project(path).is_some());
+    pub fn accepts(&self, project: Option<&str>, owner: &Owner, core: &Core) -> bool {
+        let registered = project.filter(|path| core.replica(owner).project(path).is_some());
         match self {
             Self::All => true,
-            Self::Project(path) => registered == Some(path.as_str()),
-            Self::NoProject => registered.is_none(),
+            Self::Project(origin, path) => origin == owner && registered == Some(path.as_str()),
+            Self::NoProject(origin) => origin == owner && registered.is_none(),
         }
     }
 }
@@ -136,16 +136,19 @@ pub enum ThreadQuery<'a> {
 }
 
 impl ThreadQuery<'_> {
-    pub(crate) fn accepts(self, thread: &ThreadSummary, workspace: &WorkspaceReplica) -> bool {
+    pub(crate) fn accepts(self, owner: &Owner, thread: &ThreadSummary, core: &Core) -> bool {
         let project = thread.project.as_deref();
         let place = thread.shelf();
         match self {
             Self::Triage { filter, .. } => {
-                place != Shelf::Archived && filter.accepts(project, workspace)
+                place != Shelf::Archived && filter.accepts(project, owner, core)
             }
             Self::Resume { view, here } => match view {
                 ResumeView::Project => {
-                    place != Shelf::Archived && here.is_some() && project == here
+                    place != Shelf::Archived
+                        && owner == core.owner()
+                        && here.is_some()
+                        && project == here
                 }
                 ResumeView::Active => matches!(place, Shelf::Working | Shelf::Active),
                 ResumeView::Done => place == Shelf::Settled,
@@ -165,6 +168,7 @@ mod tests {
     use viz_protocol::{Lifecycle, Project, ProjectId, WorkspaceSnapshot};
 
     use super::*;
+    use crate::workspace::WorkspaceReplica;
 
     /// One generated thread: its parent among the threads before it, and its
     /// project, archive and settled state.
@@ -229,16 +233,18 @@ mod tests {
     /// A thread is reachable in a list when it is listed or nested under a
     /// listed thread.
     fn reachable(
-        workspace: &WorkspaceReplica,
-        listed: &[&ThreadSummary],
+        workspace: &Core,
+        listed: &[(&Owner, &ThreadSummary)],
         thread: &ThreadSummary,
     ) -> bool {
         let mut current = Some(thread);
         while let Some(thread) = current {
-            if listed.iter().any(|listed| listed.id == thread.id) {
+            if listed.iter().any(|(_, listed)| listed.id == thread.id) {
                 return true;
             }
-            current = workspace.nesting_parent(thread, None);
+            current = workspace
+                .nesting_parent(workspace.owner(), thread)
+                .map(|(_, parent)| parent);
         }
         false
     }
@@ -255,11 +261,11 @@ mod tests {
             ),
             filter in prop_oneof![
                 Just(ProjectFilter::All),
-                Just(ProjectFilter::NoProject),
-                Just(ProjectFilter::Project("/a".into())),
+                Just(ProjectFilter::NoProject(Owner::Gateway)),
+                Just(ProjectFilter::Project(Owner::Gateway,"/a".into())),
             ],
         ) {
-            let workspace = workspace(&shapes);
+            let mut core = Core::default(); *core.workspace_mut() = workspace(&shapes);
             let triage = ThreadQuery::Triage { filter: &filter, open: None };
             let queries = [
                 triage,
@@ -269,19 +275,19 @@ mod tests {
                 ThreadQuery::Resume { view: ResumeView::Archived, here: None },
             ];
             for query in queries {
-                let listed = workspace.list_threads(None, query);
-                let mut ids: Vec<_> = listed.iter().map(|thread| thread.id).collect();
+                let listed = core.list_threads(query);
+                let mut ids: Vec<_> = listed.iter().map(|(_,thread)| thread.id).collect();
                 ids.sort_unstable();
                 ids.dedup();
                 prop_assert_eq!(ids.len(), listed.len(), "a thread listed twice");
-                for thread in workspace.threads().filter(|thread| query.accepts(thread, &workspace)) {
-                    prop_assert!(reachable(&workspace, &listed, thread), "{} dropped out of {:?}", thread.title, query);
+                for thread in core.workspace().threads().filter(|thread| query.accepts(core.owner(),thread, &core)) {
+                    prop_assert!(reachable(&core, &listed, thread), "{} dropped out of {:?}", thread.title, query);
                 }
             }
-            for thread in workspace.threads() {
+            for thread in core.workspace().threads() {
                 let tabs = [ResumeView::Active, ResumeView::Done, ResumeView::Archived]
                     .into_iter()
-                    .filter(|view| ThreadQuery::Resume { view: *view, here: None }.accepts(thread, &workspace))
+                    .filter(|view| ThreadQuery::Resume { view: *view, here: None }.accepts(core.owner(),thread, &core))
                     .count();
                 prop_assert_eq!(tabs, 1);
             }

@@ -181,11 +181,11 @@ fn filter_trigger(desktop: &Desktop, theme: &Theme) -> El {
     let filter_active = filtered || model.sidebar.filter_open;
     let filter_tip = match &model.sidebar.project_filter {
         ProjectFilter::All => "Filter by project".to_owned(),
-        ProjectFilter::NoProject => "Filtered: No project".to_owned(),
-        ProjectFilter::Project(path) => {
+        ProjectFilter::NoProject(_) => "Filtered: No project".to_owned(),
+        ProjectFilter::Project(owner, path) => {
             let name = model
                 .core
-                .workspace()
+                .replica(owner)
                 .project(path)
                 .map_or(path.as_str(), |project| project.name.as_str());
             format!("Filtered: {name}")

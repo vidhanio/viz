@@ -44,12 +44,12 @@ pub(super) fn primary_shelves(
             .map(|preview| motion::fold_row(draft::draft_card(desktop, preview, theme))),
     );
 
-    let mut card = |id, shelf| {
-        model.summary(id).map(|thread| {
+    let mut card = |(owner, id): &viz_client::workspace::ThreadTarget, shelf| {
+        model.core.replica(owner).summary(*id).map(|thread| {
             motion::fold_row(card::thread_card(
                 desktop,
+                (owner, thread),
                 outline,
-                thread,
                 shelf,
                 window_width,
                 theme,
@@ -61,7 +61,7 @@ pub(super) fn primary_shelves(
         outline
             .working
             .iter()
-            .filter_map(|&id| card(id, Shelf::Working)),
+            .filter_map(|id| card(id, Shelf::Working)),
     );
     if !outline.working.is_empty() && !outline.active.is_empty() {
         stack = stack.child(shelf_divider("working-divider", theme));
@@ -70,7 +70,7 @@ pub(super) fn primary_shelves(
         outline
             .active
             .iter()
-            .filter_map(|&id| card(id, Shelf::Active)),
+            .filter_map(|id| card(id, Shelf::Active)),
     );
     if outline.primary_empty() {
         stack = stack.child(draft::empty_primary_state(desktop, theme));
@@ -122,12 +122,12 @@ pub(super) fn settled_drawer(
                     .py(S8),
             );
         } else {
-            inner = inner.children(outline.settled[..visible].iter().filter_map(|&id| {
-                model.summary(id).map(|thread| {
+            inner = inner.children(outline.settled[..visible].iter().filter_map(|(owner, id)| {
+                model.core.replica(owner).summary(*id).map(|thread| {
                     card::thread_card(
                         desktop,
+                        (owner, thread),
                         outline,
-                        thread,
                         Shelf::Settled,
                         window_width,
                         theme,

@@ -6,6 +6,11 @@
 
 /// Thread management and search jobs.
 pub mod directory;
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
+
 use viz_protocol::{
     DraftId, Environment, FileRoot, GitFailure, GitObservation, ThreadChange, ThreadId,
     ThreadStatus, ThreadSummary, TriageAction, TriageThread, WorkspaceChange,
@@ -16,7 +21,8 @@ use crate::{
     catalog::{Catalog, CatalogEffect, Reply, Request},
     draft::{DraftEffect, DraftMsg, DraftSync, PendingSubmission},
     session::{Change, SessionEvent, WatchId, WatchRequest},
-    workspace::WorkspaceReplica,
+    triage::{ThreadQuery, ThreadTriage as _},
+    workspace::{Owner, Subagent, WorkspaceReplica},
 };
 
 /// What a frontend knows of its server, folded from [`Msg`]s.
@@ -27,13 +33,13 @@ pub struct Core {
     latest: Option<SessionId>,
     /// The environment the frontend switched to, if any. A baseline from
     /// another environment comes from a connection made before the switch.
-    wanted: Option<String>,
+    pub(crate) owner: Owner,
     environments: Vec<Environment>,
-    workspace: WorkspaceReplica,
+    pub(crate) replicas: std::collections::BTreeMap<Owner, WorkspaceReplica>,
     target: Target,
     pub(crate) drafts: DraftSync,
     after_flush: Option<AfterFlush>,
-    parked: std::collections::HashMap<String, DraftSync>,
+    parked: HashMap<String, DraftSync>,
     watch: Watch,
     /// Committed history of the installed thread watch.
     ingestion: crate::thread::Ingestion,
@@ -286,8 +292,10 @@ impl Core {
             self.searches = directory::Searches::default();
             self.catalog.reset_selection();
         }
-        if self.online().is_none() {
-            self.workspace.clear_thread_edits();
+        if self.online().is_none()
+            && let Some(replica) = self.replicas.get_mut(&self.owner)
+        {
+            replica.clear_thread_edits();
         }
         if self.live().is_none() || self.pending().is_some() {
             self.ingestion.cancel_reads();
@@ -368,7 +376,7 @@ impl Core {
     }
 
     fn switch(&mut self, environment: String, thread: Option<ThreadId>) -> Effect {
-        if let Some(previous) = self.wanted.take() {
+        if let Owner::Named(previous) = std::mem::take(&mut self.owner) {
             self.drafts.close();
             self.parked
                 .insert(previous, std::mem::take(&mut self.drafts));
@@ -376,7 +384,7 @@ impl Core {
         *self = Self {
             drafts: self.parked.remove(&environment).unwrap_or_default(),
             parked: std::mem::take(&mut self.parked),
-            wanted: Some(environment.clone()),
+            owner: Owner::Named(environment.clone()),
             latest: self.latest,
             endpoint: self.endpoint.take(),
             environments: std::mem::take(&mut self.environments),
@@ -452,7 +460,8 @@ impl Core {
         if let DraftMsg::Local(reply) = &msg
             && let Some(parked) = self.parked.get_mut(reply.environment())
         {
-            return parked.update(msg, Target::Home, &self.workspace, None);
+            let replica = Owner::Named(reply.environment().to_owned()).replica(&self.replicas);
+            return parked.update(msg, Target::Home, replica, None);
         }
         if matches!(msg, DraftMsg::Quit) {
             return self.flush(AfterFlush::Quit);
@@ -474,8 +483,12 @@ impl Core {
                 .map_or(fresh, |draft| draft.id);
             return self.launch(id, &overrides);
         }
-        self.drafts
-            .update(msg, self.target, &self.workspace, self.current_session())
+        self.drafts.update(
+            msg,
+            self.target,
+            self.owner.replica(&self.replicas),
+            self.current_session(),
+        )
     }
 
     fn launch(
@@ -484,8 +497,12 @@ impl Core {
         overrides: &crate::placement::LaunchOverrides,
     ) -> Vec<Effect> {
         let mut effects = self.leave(Target::Launch(id));
-        self.drafts
-            .present(self.target, &self.workspace, overrides, &mut effects);
+        self.drafts.present(
+            self.target,
+            self.owner.replica(&self.replicas),
+            overrides,
+            &mut effects,
+        );
         effects
     }
 
@@ -548,7 +565,7 @@ impl Core {
     }
 
     fn parent(&mut self) -> Vec<Effect> {
-        let Some(summary) = self.thread().and_then(|id| self.workspace.summary(id)) else {
+        let Some(summary) = self.thread().and_then(|id| self.workspace().summary(id)) else {
             return Vec::new();
         };
         let Some(parent) = summary.parent else {
@@ -696,8 +713,8 @@ impl Core {
     /// repository.
     fn checkout(&self) -> Option<Checkout> {
         let thread = self.thread()?;
-        let summary = self.workspace.summary(thread)?;
-        let project = self.workspace.project(summary.project.as_deref()?)?;
+        let summary = self.workspace().summary(thread)?;
+        let project = self.workspace().project(summary.project.as_deref()?)?;
         if !project.head.is_git() {
             return None;
         }
@@ -746,7 +763,7 @@ impl Core {
             (&mut self.forward, &mut self.back)
         };
         while let Some(next) = from.pop() {
-            if Some(next) != current && self.workspace.summary(next).is_some() {
+            if Some(next) != current && self.owner.replica(&self.replicas).summary(next).is_some() {
                 to.extend(current);
                 return self.watch(next);
             }
@@ -757,7 +774,7 @@ impl Core {
     fn read(&mut self, thread: ThreadId) -> Vec<Effect> {
         if self.online().is_some()
             && self
-                .workspace
+                .workspace()
                 .summary(thread)
                 .is_some_and(|summary| summary.lifecycle.unread)
         {
@@ -836,17 +853,17 @@ impl Core {
             } => {
                 if self.latest.is_some_and(|latest| session.0 <= latest.0)
                     || self
-                        .wanted
-                        .as_ref()
-                        .is_some_and(|wanted| *wanted != hello.environment)
+                        .environment()
+                        .is_some_and(|wanted| wanted != hello.environment)
                 {
                     return Vec::new();
                 }
-                let initial =
-                    self.latest.is_none() && self.wanted.is_none() && self.target == Target::Home;
+                let initial = self.latest.is_none()
+                    && self.environment().is_none()
+                    && self.target == Target::Home;
                 self.questions = crate::action::Questions::default();
                 self.latest = Some(session);
-                self.wanted.get_or_insert_with(|| hello.environment.clone());
+                self.owner = Owner::Named(hello.environment.clone());
                 let mut effects = Vec::new();
                 self.drafts.load_launches(&hello.environment, &mut effects);
                 self.link = Link::Online(Online {
@@ -865,7 +882,7 @@ impl Core {
                     left.name.cmp(&right.name).then(left.path.cmp(&right.path))
                 });
                 let previous = std::mem::replace(
-                    &mut self.workspace,
+                    self.workspace_mut(),
                     WorkspaceReplica::from_snapshot(workspace.seq, workspace.state),
                 );
                 let received_baseline = thread.is_some();
@@ -886,7 +903,7 @@ impl Core {
                 if thread.is_none()
                     && let Some(id) = self.thread()
                 {
-                    if self.workspace.summary(id).is_some()
+                    if self.workspace().summary(id).is_some()
                         && (self.pending().is_some() || received_baseline)
                     {
                         self.watch = Watch::Off;
@@ -898,8 +915,12 @@ impl Core {
                 self.replace_catalog(harnesses);
 
                 effects.push(Effect::Connected);
-                self.drafts
-                    .connected(session, &self.workspace, &previous, &mut effects);
+                self.drafts.connected(
+                    session,
+                    self.owner.replica(&self.replicas),
+                    &previous,
+                    &mut effects,
+                );
                 if let Some(baseline) = thread {
                     effects.push(self.watched(Change::ThreadSnapshot {
                         request: baseline.request,
@@ -922,7 +943,7 @@ impl Core {
                 && self.pending() == Some(WatchRequest::new(request, thread)) =>
             {
                 let mut effects = vec![Effect::WatchThreadFailed(error)];
-                match previous.filter(|old| self.workspace.summary(old.thread).is_some()) {
+                match previous.filter(|old| self.workspace().summary(old.thread).is_some()) {
                     Some(old) if self.live() == Some(old) => {
                         self.watch = Watch::Live(old);
                         self.target = Target::Thread(old.thread);
@@ -969,7 +990,7 @@ impl Core {
         if thread.parent.is_none()
             && thread.status != ThreadStatus::Working
             && self
-                .workspace
+                .workspace()
                 .summary(thread.id)
                 .is_some_and(|old| old.status == ThreadStatus::Working)
         {
@@ -1055,21 +1076,21 @@ impl Core {
             return Vec::new();
         }
         let parent = self
-            .workspace
+            .workspace()
             .summary(thread)
-            .and_then(|old| WorkspaceReplica::local_parent(old, self.environment()));
+            .and_then(|old| self.owner.local_parent(old));
         self.follow_parent(parent)
     }
 
     fn follow_parent(&mut self, parent: Option<ThreadId>) -> Vec<Effect> {
-        match parent.filter(|id| self.workspace.summary(*id).is_some()) {
+        match parent.filter(|id| self.workspace().summary(*id).is_some()) {
             Some(id) => self.watch(id),
             None => self.leave(Target::Home),
         }
     }
 
     fn directory(&mut self, seq: u64, changes: Vec<WorkspaceChange>) -> Vec<Effect> {
-        if seq <= self.workspace.rev() {
+        if seq <= self.workspace().rev() {
             return Vec::new();
         }
         let mut effects = Vec::new();
@@ -1079,18 +1100,18 @@ impl Core {
             if let WorkspaceChange::ThreadRemoved { thread } = &change {
                 if self.thread() == Some(*thread) {
                     fallback = self
-                        .workspace
+                        .workspace()
                         .summary(*thread)
-                        .and_then(|old| WorkspaceReplica::local_parent(old, self.environment()));
+                        .and_then(|old| self.owner.local_parent(old));
                 }
                 removed.push(*thread);
             } else if let WorkspaceChange::ThreadUpsert { thread } = &change {
                 self.finished(thread, &mut effects);
             }
-            self.workspace.apply_change(change);
+            self.workspace_mut().apply_change(change);
         }
-        self.workspace.advance_rev(seq);
-        removed.retain(|id| self.workspace.summary(*id).is_none());
+        self.workspace_mut().advance_rev(seq);
+        removed.retain(|id| self.workspace().summary(*id).is_none());
         if self.live().is_some_and(|old| removed.contains(&old.thread)) {
             self.watch = self
                 .pending()
@@ -1102,7 +1123,8 @@ impl Core {
         if self.thread().is_some_and(|id| removed.contains(&id)) {
             effects.extend(self.follow_parent(fallback));
         }
-        self.drafts.follow(&self.workspace, &removed, &mut effects);
+        self.drafts
+            .follow(self.owner.replica(&self.replicas), &removed, &mut effects);
         effects.push(Effect::Directory { removed });
         effects
     }
@@ -1140,7 +1162,13 @@ impl Core {
     /// one serving it.
     #[must_use]
     pub fn environment(&self) -> Option<&str> {
-        self.wanted.as_deref()
+        self.owner.name()
+    }
+
+    /// Owner of the selected workspace.
+    #[must_use]
+    pub const fn owner(&self) -> &Owner {
+        &self.owner
     }
 
     /// Every environment the server knows.
@@ -1151,13 +1179,159 @@ impl Core {
 
     /// The directory of the environment shown.
     #[must_use]
-    pub const fn workspace(&self) -> &WorkspaceReplica {
-        &self.workspace
+    pub fn workspace(&self) -> &WorkspaceReplica {
+        self.owner.replica(&self.replicas)
     }
 
     /// The directory, for the optimistic edits a frontend overlays on it.
-    pub const fn workspace_mut(&mut self) -> &mut WorkspaceReplica {
-        &mut self.workspace
+    pub fn workspace_mut(&mut self) -> &mut WorkspaceReplica {
+        self.replicas.entry(self.owner.clone()).or_default()
+    }
+
+    /// Owners with a directory baseline.
+    pub fn owners(&self) -> impl Iterator<Item = &Owner> {
+        self.replicas.keys()
+    }
+
+    /// All summaries tagged by their execution owner.
+    pub fn threads(&self) -> impl Iterator<Item = (&Owner, &ThreadSummary)> {
+        self.replicas
+            .iter()
+            .flat_map(|(owner, replica)| replica.threads().map(move |thread| (owner, thread)))
+    }
+
+    /// Registered projects tagged by owner.
+    pub fn projects(&self) -> impl Iterator<Item = (&Owner, &viz_protocol::Project)> {
+        self.replicas
+            .iter()
+            .flat_map(|(owner, replica)| replica.projects().map(move |project| (owner, project)))
+    }
+
+    /// Directory for a particular owner.
+    #[must_use]
+    pub fn replica(&self, owner: &Owner) -> &WorkspaceReplica {
+        owner.replica(&self.replicas)
+    }
+
+    /// Visible parent, resolved on the delegating server.
+    #[must_use]
+    pub fn nesting_parent(
+        &self,
+        owner: &Owner,
+        thread: &ThreadSummary,
+    ) -> Option<(&Owner, &ThreadSummary)> {
+        let id = thread.parent?;
+        let origin = thread.parent_environment.clone().map(Owner::Named);
+        let (owner, replica) = self
+            .replicas
+            .get_key_value(origin.as_ref().unwrap_or(owner))?;
+        Some((
+            owner,
+            replica
+                .summary(id)
+                .filter(|parent| !parent.lifecycle.archived)?,
+        ))
+    }
+
+    /// Nested children stand alone when the query excludes their parent.
+    #[must_use]
+    pub fn list_threads(&self, query: ThreadQuery<'_>) -> Vec<(&Owner, &ThreadSummary)> {
+        let mut threads: Vec<_> = self
+            .threads()
+            .filter(|&(owner, thread)| {
+                query.accepts(owner, thread, self)
+                    && ((owner == self.owner() && query.stands_alone(thread))
+                        || !self
+                            .nesting_parent(owner, thread)
+                            .is_some_and(|(origin, parent)| query.accepts(origin, parent, self)))
+            })
+            .collect();
+        match query {
+            ThreadQuery::Triage { .. } => threads.sort_by_key(|(_, thread)| thread.triage_order()),
+            ThreadQuery::Resume { here, .. } => {
+                let mut latest = HashMap::new();
+                for &(owner, thread) in &threads {
+                    let time = latest
+                        .entry((owner, thread.project.as_deref()))
+                        .or_insert(thread.updated_at);
+                    *time = (*time).max(thread.updated_at);
+                }
+                threads.sort_by_key(|&(owner, thread)| {
+                    let project = (owner, thread.project.as_deref());
+                    (
+                        Reverse(here.is_some() && project == (self.owner(), here)),
+                        Reverse(latest.get(&project).copied()),
+                        project,
+                        Reverse(thread.updated_at),
+                    )
+                });
+            }
+        }
+        threads
+    }
+
+    /// Children of the selected owner's thread.
+    pub fn children(&self, parent: ThreadId) -> impl Iterator<Item = (&Owner, &ThreadSummary)> {
+        self.threads().filter(move |&(owner, child)| {
+            child.parent == Some(parent)
+                && !child.lifecycle.archived
+                && child.parent_environment.as_deref().map_or_else(
+                    || owner == self.owner(),
+                    |name| Some(name) == self.environment(),
+                )
+        })
+    }
+
+    /// Combines the origin's delivery records with ordinary children.
+    /// A pending or unreachable delivery remains visible without an open
+    /// target.
+    #[must_use]
+    pub fn subagents(&self, parent: ThreadId) -> Vec<Subagent<'_>> {
+        let mut seen = HashSet::new();
+        let mut rows: Vec<_> = self
+            .workspace()
+            .delegated()
+            .iter()
+            .filter(|child| child.parent == parent)
+            .map(|child| {
+                let owner = Owner::Named(child.environment.clone());
+                seen.insert((child.environment.as_str(), child.id));
+                let summary = child
+                    .open_thread()
+                    .and_then(|id| self.replica(&owner).summary(id));
+                let title = summary
+                    .map(|summary| summary.title.as_str())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(child.title.as_str());
+                Subagent {
+                    target: (owner, child.id),
+                    title,
+                    summary,
+                    delivery: Some(child),
+                    can_open: child.started && child.reachable,
+                }
+            })
+            .collect();
+        rows.extend(
+            self.children(parent)
+                .filter(|&(owner, child)| {
+                    owner
+                        .name()
+                        .is_none_or(|name| !seen.contains(&(name, child.id)))
+                })
+                .map(|(owner, child)| Subagent {
+                    target: (owner.clone(), child.id),
+                    title: if child.title.is_empty() {
+                        "New thread"
+                    } else {
+                        &child.title
+                    },
+                    summary: Some(child),
+                    delivery: None,
+                    can_open: true,
+                }),
+        );
+        rows
     }
 }
 
@@ -1533,7 +1707,7 @@ pub(crate) mod tests {
             let child = ThreadId::from_u128(2);
             let id = if matches!(step, 1 | 7) { child } else { parent };
             Some(match step {
-                0..=2 if self.core.workspace.summary(id).is_some() => {
+                0..=2 if self.core.workspace().summary(id).is_some() => {
                     self.wanted = Some(id);
                     Msg::Open(id)
                 }
@@ -1550,7 +1724,7 @@ pub(crate) mod tests {
                 6 | 7 if self.core.online().is_some() => {
                     if self.wanted == Some(id) {
                         self.wanted = (id == child
-                            && self.core.workspace.summary(parent).is_some())
+                            && self.core.workspace().summary(parent).is_some())
                         .then_some(parent);
                         self.latest = None;
                     }
@@ -1560,7 +1734,7 @@ pub(crate) mod tests {
                     Msg::Session(Box::new(SessionEvent::Change {
                         session: self.session,
                         change: Change::Workspace {
-                            seq: self.core.workspace.rev() + 1,
+                            seq: self.core.workspace().rev() + 1,
                             changes: vec![WorkspaceChange::ThreadRemoved { thread: id }],
                         },
                     }))
@@ -1837,7 +2011,7 @@ pub(crate) mod tests {
                 9 if self.core.online().is_some() => event(SessionEvent::Change {
                     session,
                     change: Change::Workspace {
-                        seq: self.core.workspace.rev() + 1,
+                        seq: self.core.workspace().rev() + 1,
                         changes: vec![WorkspaceChange::ThreadRemoved { thread }],
                     },
                 }),

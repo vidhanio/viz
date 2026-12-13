@@ -52,13 +52,15 @@ pub(super) const MAX_HISTORY_THREADS: usize = 64;
 /// Maximum sent prompts retained per thread.
 pub(super) const MAX_HISTORY_PER_THREAD: usize = 50;
 
+type ProjectKey = (viz_client::workspace::Owner, String);
+
 /// Disposable server-synchronized state for the active environment.
 #[derive(Debug, Clone, Default)]
 pub struct EnvState {
     /// Active open transcript and live state (at most one thread at a time).
     pub open_thread: Option<(ThreadId, OpenThread)>,
-    /// Branches and worktrees keyed by project path.
-    pub checkouts: BTreeMap<String, Result<Checkouts, String>>,
+    /// Branches and worktrees keyed by owner and project path.
+    pub checkouts: BTreeMap<ProjectKey, Result<Checkouts, String>>,
 
     /// Editor state carried across connections to this environment.
     pub local: EnvironmentView,
@@ -88,7 +90,7 @@ impl EnvState {
 
     /// Inserts a checkout slot for `project` while keeping [`Self::checkouts`]
     /// bounded to [`MAX_CHECKOUT_CACHE`].
-    pub fn insert_checkout(&mut self, project: String, slot: Result<Checkouts, String>) {
+    pub fn insert_checkout(&mut self, project: ProjectKey, slot: Result<Checkouts, String>) {
         if !self.checkouts.contains_key(&project) {
             while self.checkouts.len() >= MAX_CHECKOUT_CACHE {
                 self.checkouts.pop_first();

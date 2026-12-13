@@ -718,7 +718,8 @@ impl Desktop {
             .find(|item| item.id == project)
             .map(|item| item.path.clone());
         if let Some(path) = found {
-            self.model.sidebar.project_filter = crate::state::ProjectFilter::Project(path);
+            self.model.sidebar.project_filter =
+                crate::state::ProjectFilter::Project(self.model.core.owner().clone(), path);
             self.widgets.sidebar_pane.set_open(true);
             self.finish_mutation(Some(tx), false);
         } else {

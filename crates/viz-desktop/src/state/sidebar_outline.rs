@@ -4,8 +4,9 @@
 use std::{cmp::Reverse, collections::HashMap};
 
 use viz_client::{
-    protocol::{DraftId, Project, ThreadId, WorktreeTarget},
+    protocol::{DraftId, ThreadId, WorktreeTarget},
     triage::{Shelf, ThreadQuery, ThreadTriage as _},
+    workspace::{Owner, ThreadTarget},
 };
 
 use super::{
@@ -35,37 +36,12 @@ pub struct DraftPreview {
 }
 
 /// One selectable option in the Project Filter Combobox.
-#[derive(Debug, Clone, Copy)]
-pub enum ProjectFilterOption<'a> {
-    /// Clear filter and show threads from all projects.
-    All {
-        /// Total non-archived, non-settled thread count.
-        count: usize,
-    },
-    /// Filter to one registered project.
-    Project {
-        /// Project record.
-        project: &'a Project,
-        /// Non-archived, non-settled thread count in this project.
-        count: usize,
-    },
-    /// Filter to projectless threads.
-    NoProject {
-        /// Non-archived, non-settled projectless thread count.
-        count: usize,
-    },
-}
-
-impl ProjectFilterOption<'_> {
-    /// Filter value applied when this option is chosen.
-    #[must_use]
-    pub fn to_filter(self) -> ProjectFilter {
-        match self {
-            Self::All { .. } => ProjectFilter::All,
-            Self::Project { project, .. } => ProjectFilter::Project(project.path.clone()),
-            Self::NoProject { .. } => ProjectFilter::NoProject,
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct ProjectFilterOption {
+    /// Scope applied when chosen.
+    pub filter: ProjectFilter,
+    /// Unsettled top-level threads in this scope.
+    pub count: usize,
 }
 
 /// Owned unified triage shelves synced on sidebar-affecting state transitions
@@ -77,11 +53,11 @@ pub struct SidebarOutline {
     /// Unlaunched threads' drafts at the top of the list, newest first.
     pub drafts: Vec<DraftPreview>,
     /// Running, waiting-on-children, or attention-awaiting top-level threads.
-    pub working: Vec<ThreadId>,
+    pub working: Vec<ThreadTarget>,
     /// Main unsettled triage queue, most recently used first.
-    pub active: Vec<ThreadId>,
+    pub active: Vec<ThreadTarget>,
     /// Settled threads ordered most recently settled/updated first.
-    pub settled: Vec<ThreadId>,
+    pub settled: Vec<ThreadTarget>,
 }
 
 impl SidebarOutline {
@@ -100,56 +76,49 @@ impl SidebarOutline {
             drafts: derive_drafts(model, text, filter),
             ..Self::default()
         };
-        for thread in model.core.workspace().list_threads(
-            model.core.environment(),
-            ThreadQuery::Triage { filter, open },
-        ) {
+        for (owner, thread) in model
+            .core
+            .list_threads(ThreadQuery::Triage { filter, open })
+        {
             match thread.shelf() {
                 Shelf::Archived => {}
-                Shelf::Working => outline.working.push(thread.id),
-                Shelf::Active => outline.active.push(thread.id),
-                Shelf::Settled => outline.settled.push(thread.id),
+                Shelf::Working => outline.working.push((owner.clone(), thread.id)),
+                Shelf::Active => outline.active.push((owner.clone(), thread.id)),
+                Shelf::Settled => outline.settled.push((owner.clone(), thread.id)),
             }
         }
         outline
     }
 
-    /// Threads in display order: Working, Active, then Settled.
-    fn ordered(&self) -> impl Iterator<Item = ThreadId> {
+    /// Position in display order for spatial thread-switch motion.
+    pub(super) fn position(&self, target: (&Owner, ThreadId)) -> Option<usize> {
         self.working
             .iter()
             .chain(&self.active)
             .chain(&self.settled)
-            .copied()
-    }
-
-    /// Where `from` and `to` sit in display order, for spatial thread-switch
-    /// motion. Both should already be [`top_level`] ids.
-    #[must_use]
-    pub fn positions(&self, from: ThreadId, to: ThreadId) -> (Option<usize>, Option<usize>) {
-        let position = |target| self.ordered().position(|id| id == target);
-        (position(from), position(to))
+            .position(|(owner, id)| (owner, *id) == target)
     }
 
     /// The `index`-th (0-based) Working or Active thread, for the
     /// `mod+1`..`mod+9` quick-jump.
     #[must_use]
-    pub fn nth_primary(&self, index: usize) -> Option<ThreadId> {
-        self.working.iter().chain(&self.active).nth(index).copied()
+    pub fn nth_primary(&self, index: usize) -> Option<&ThreadTarget> {
+        self.working.iter().chain(&self.active).nth(index)
     }
 
     /// The Working or Active thread after `id`, or the one before it when
     /// `id` is last: where selection goes when `id` is settled.
     #[must_use]
-    pub fn neighbor_of(&self, id: ThreadId) -> Option<ThreadId> {
-        let visible: Vec<ThreadId> = self.working.iter().chain(&self.active).copied().collect();
+    pub fn neighbor_of(&self, id: &ThreadTarget) -> Option<ThreadTarget> {
+        let visible: Vec<_> = self.working.iter().chain(&self.active).collect();
         let Some(index) = visible.iter().position(|&other| other == id) else {
-            return visible.first().copied();
+            return visible.first().copied().cloned();
         };
         visible
             .get(index + 1)
             .or_else(|| index.checked_sub(1).and_then(|prev| visible.get(prev)))
             .copied()
+            .cloned()
     }
 
     /// Whether all primary shelves above Settled are empty.
@@ -177,7 +146,11 @@ fn derive_drafts(model: &Model, text: &str, filter: &ProjectFilter) -> Vec<Draft
         .into_iter()
         .chain(waiting)
         .filter(|(thread, ..)| {
-            filter.accepts(thread.launch.project.as_deref(), model.core.workspace())
+            filter.accepts(
+                thread.launch.project.as_deref(),
+                model.core.owner(),
+                &model.core,
+            )
         })
         .map(|(thread, text, attachments, open)| {
             draft_preview(model, thread, text, attachments, open)
@@ -194,7 +167,6 @@ fn draft_preview(
     attachments: usize,
     open: bool,
 ) -> DraftPreview {
-    let cache = &model.cache;
     let project = new_thread
         .launch
         .project
@@ -214,10 +186,8 @@ fn draft_preview(
             .clone()
             .or_else(|| base.clone())
             .or_else(|| Some("new worktree".into())),
-        Some(WorktreeTarget::Existing { path }) => cache
-            .checkouts
-            .get(new_thread.launch.project.as_deref().unwrap_or_default())
-            .and_then(|result| result.as_ref().ok())
+        Some(WorktreeTarget::Existing { path }) => project
+            .and_then(|project| model.checkouts(&project.path))
             .and_then(|checkouts| {
                 checkouts
                     .worktrees
@@ -245,81 +215,63 @@ fn draft_preview(
 /// Derives searchable options for the Project Filter Combobox: `"All
 /// projects"`, registered projects alphabetically, and `"No project"`.
 #[must_use]
-pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption<'_>> {
-    let cache = model.core.workspace();
-    let mut total = 0usize;
-    let mut no_project = 0usize;
-    let mut by_project: HashMap<&str, usize> = HashMap::new();
-    let environment = model.core.environment();
-    for thread in cache.threads() {
-        if !cache.is_top_level(thread, environment) {
+pub fn project_filter_options(model: &Model) -> Vec<ProjectFilterOption> {
+    let mut counts = HashMap::<_, usize>::new();
+    for (owner, thread) in model.core.threads() {
+        if matches!(thread.shelf(), Shelf::Archived | Shelf::Settled)
+            || model.core.nesting_parent(owner, thread).is_some()
+        {
             continue;
         }
-        if matches!(thread.shelf(), Shelf::Archived | Shelf::Settled) {
-            continue;
-        }
-        total += 1;
-        match thread
+        let path = thread
             .project
             .as_deref()
-            .filter(|project| cache.project(project).is_some())
-        {
-            Some(path) => *by_project.entry(path).or_default() += 1,
-            None => no_project += 1,
-        }
+            .filter(|path| model.core.replica(owner).project(path).is_some());
+        *counts.entry((owner, path)).or_default() += 1;
     }
-
     let mut options = Vec::new();
     let ranker = FuzzyRanker::new(&model.sidebar.filter_query, true);
     if ranker.score("All projects").is_some() {
-        options.push(ProjectFilterOption::All { count: total });
+        options.push(ProjectFilterOption {
+            filter: ProjectFilter::All,
+            count: counts.values().sum(),
+        });
     }
-    let mut projects: Vec<(u32, &Project)> = cache
+    let mut projects: Vec<_> = model
+        .core
         .projects()
-        .filter_map(|project| {
-            Some((
-                ranker.best([project.name.as_str(), project.path.as_str()])?,
-                project,
-            ))
+        .filter_map(|(owner, project)| {
+            let score = ranker.best([project.name.as_str(), project.path.as_str()])?;
+            Some((score, owner, project))
         })
         .collect();
-    projects.sort_by(|(a_score, left), (b_score, right)| {
-        b_score
-            .cmp(a_score)
-            .then_with(|| cmp_ignore_case(&left.name, &right.name))
-            .then_with(|| left.path.cmp(&right.path))
-    });
-    for (_, project) in projects {
-        let count = by_project.get(project.path.as_str()).copied().unwrap_or(0);
-        options.push(ProjectFilterOption::Project { project, count });
+    projects.sort_by(
+        |(a_score, left_owner, left), (b_score, right_owner, right)| {
+            b_score
+                .cmp(a_score)
+                .then_with(|| cmp_ignore_case(&left.name, &right.name))
+                .then_with(|| left.path.cmp(&right.path))
+                .then_with(|| left_owner.cmp(right_owner))
+        },
+    );
+    for (_, owner, project) in projects {
+        let count = counts
+            .get(&(owner, Some(project.path.as_str())))
+            .copied()
+            .unwrap_or(0);
+        options.push(ProjectFilterOption {
+            filter: ProjectFilter::Project(owner.clone(), project.path.clone()),
+            count,
+        });
     }
     if ranker.score("No project").is_some() {
-        options.push(ProjectFilterOption::NoProject { count: no_project });
+        for owner in model.core.owners() {
+            let count = counts.get(&(owner, None)).copied().unwrap_or(0);
+            options.push(ProjectFilterOption {
+                filter: ProjectFilter::NoProject(owner.clone()),
+                count,
+            });
+        }
     }
     options
-}
-
-/// The topmost parent available in this environment.
-#[must_use]
-pub fn top_level(
-    cache: &viz_client::workspace::WorkspaceReplica,
-    id: ThreadId,
-    environment: Option<&str>,
-) -> ThreadId {
-    let mut top = id;
-    while let Some(parent) = cache
-        .summary(top)
-        .and_then(|thread| {
-            thread.parent.filter(|_| {
-                thread
-                    .parent_environment
-                    .as_deref()
-                    .is_none_or(|parent| Some(parent) == environment)
-            })
-        })
-        .filter(|parent| *parent < top && cache.summary(*parent).is_some())
-    {
-        top = parent;
-    }
-    top
 }

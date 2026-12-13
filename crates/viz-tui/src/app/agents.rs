@@ -9,44 +9,16 @@ use crate::{
     theme,
 };
 
-#[derive(Debug, Clone)]
-pub struct Agent {
-    pub title: String,
-    pub standing: Standing,
-    pub thread: Option<ThreadId>,
-    pub id: ThreadId,
-    pub delegated: bool,
-    pub environment: Option<String>,
-    pub outcome: Option<String>,
-}
-
-pub fn agents(app: &App) -> Vec<Agent> {
-    let workspace = app.core.workspace();
-    let Some(id) = app.core.thread() else {
-        return Vec::new();
-    };
-    workspace
-        .subagents(id, app.core.environment())
-        .into_iter()
-        .map(|child| Agent {
-            title: child.title.to_owned(),
-            standing: Standing::for_subagent(child.delivery, child.summary),
-            thread: child.can_open.then_some(child.id),
-            id: child.id,
-            delegated: child.delivery.is_some(),
-            environment: child.environment.map(str::to_owned),
-            outcome: child
-                .delivery
-                .and_then(delegation_preview)
-                .map(str::to_owned),
-        })
-        .collect()
+pub fn agents(app: &App) -> Vec<viz_client::workspace::Subagent<'_>> {
+    app.core
+        .thread()
+        .map_or_else(Vec::new, |id| app.core.subagents(id))
 }
 
 pub fn active_agents(app: &App) -> usize {
     agents(app)
         .iter()
-        .filter(|agent| agent.standing.active())
+        .filter(|agent| agent.standing().active())
         .count()
 }
 
@@ -60,30 +32,28 @@ pub(super) fn open_agents(app: &mut App) {
         .into_iter()
         .map(|agent| {
             let detail = [
-                Some(agent.standing.label(false).to_owned()),
+                Some(agent.standing().label(false).to_owned()),
                 agent
-                    .environment
-                    .as_ref()
+                    .target
+                    .0
+                    .remote_from(app.core.owner())
                     .map(|environment| format!("on {environment}")),
                 agent
-                    .outcome
-                    .as_deref()
+                    .delivery
+                    .and_then(delegation_preview)
                     .map(|outcome| truncate(outcome, 80)),
             ]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
-            let value = match (agent.thread, agent.environment) {
-                (Some(thread), None) => Choice::Thread(thread),
-                (Some(thread), Some(environment)) => Choice::PeerThread {
-                    environment,
-                    thread,
-                },
-                (None, _) => Choice::ChildThread(agent.id),
+            let value = if agent.can_open {
+                Choice::Thread(agent.target)
+            } else {
+                Choice::ChildThread(agent.target.1)
             };
             Item {
-                label: agent.title,
+                label: agent.title.to_owned(),
                 detail,
                 current: false,
                 value,
@@ -98,12 +68,12 @@ pub(super) fn open_agents(app: &mut App) {
 pub(super) fn open_cancel(app: &mut App) {
     let mut items: Vec<Item<Choice>> = agents(app)
         .into_iter()
-        .filter(|agent| agent.standing.active() && agent.delegated)
+        .filter(|agent| agent.standing().active() && agent.delivery.is_some())
         .map(|agent| Item {
-            detail: agent.standing.label(false).to_owned(),
-            label: agent.title,
+            detail: agent.standing().label(false).to_owned(),
+            label: agent.title.to_owned(),
             current: false,
-            value: Choice::CancelAction(viz_client::action::Action::CancelChild(agent.id)),
+            value: Choice::CancelAction(viz_client::action::Action::CancelChild(agent.target.1)),
         })
         .collect();
     if let (Some(state), Some(thread)) = (&app.state, app.core.thread()) {

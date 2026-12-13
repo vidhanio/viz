@@ -6,8 +6,9 @@ use std::time::Duration;
 use rune::{El, Tx, col, row, text};
 use rune_kit::{IconButtonVariant, Placement};
 use viz_client::{
-    protocol::{ThreadId, ThreadSummary},
+    protocol::ThreadId,
     triage::{Attention, ThreadTriage as _},
+    workspace::Subagent,
 };
 use viz_transcript::present::delegation_preview;
 
@@ -33,26 +34,15 @@ pub(super) fn section(
     let mut rows = Vec::new();
     let mut active_count = 0usize;
 
-    for child in model
-        .core
-        .workspace()
-        .subagents(id, model.core.environment())
-    {
-        let standing = AgentStanding::for_subagent(child.delivery, child.summary);
+    for child in model.core.subagents(id) {
+        let standing = child.standing();
         active_count += usize::from(standing.active());
         rows.push(
             SubagentRow {
-                key: format!("details-{id}-thread-{}", child.id),
-                title: child.title,
+                key: format!("details-{id}-thread-{}", child.target.1),
                 standing,
                 subtitle: child.delivery.and_then(delegation_preview),
-                target: child
-                    .can_open
-                    .then(|| (child.id, child.environment.map(str::to_owned))),
-                child: child.summary,
-                environment: child.delivery.map(|delivery| delivery.environment.as_str()),
-                cancel_subagent: (standing.active() && child.delivery.is_some())
-                    .then_some(child.id),
+                agent: child,
             }
             .build(desktop, theme, layer),
         );
@@ -89,19 +79,16 @@ pub(super) fn section(
 
 struct SubagentRow<'a> {
     key: String,
-    title: &'a str,
+    agent: Subagent<'a>,
     standing: AgentStanding,
     subtitle: Option<&'a str>,
-    target: Option<(ThreadId, Option<String>)>,
-    child: Option<&'a ThreadSummary>,
-    environment: Option<&'a str>,
-    cancel_subagent: Option<ThreadId>,
 }
 
 impl SubagentRow<'_> {
     fn status_display(&self, theme: &Theme) -> (&'static str, rune::Color, bool) {
         let waiting = self
-            .child
+            .agent
+            .summary
             .is_some_and(|child| matches!(child.attention(), Some(Attention::Question)));
         if waiting {
             return ("Waiting", theme.info, true);
@@ -116,10 +103,8 @@ impl SubagentRow<'_> {
     }
 
     fn subtitle_text(&self, desktop: &Desktop) -> Option<String> {
-        let remote_env = self
-            .environment
-            .filter(|env| Some(*env) != desktop.model.core.environment());
-        let branch = self.child.and_then(|child| {
+        let remote_env = self.agent.target.0.remote_from(desktop.model.core.owner());
+        let branch = self.agent.summary.and_then(|child| {
             child
                 .worktree
                 .as_ref()
@@ -128,7 +113,7 @@ impl SubagentRow<'_> {
                     desktop
                         .model
                         .core
-                        .workspace()
+                        .replica(&self.agent.target.0)
                         .project(child.project.as_deref()?)?
                         .head
                         .branch()
@@ -149,14 +134,14 @@ impl SubagentRow<'_> {
         ink: rune::Color,
         theme: &Theme,
     ) -> El {
-        self.child.map_or_else(
+        self.agent.summary.map_or_else(
             || {
                 col()
                     .w(PREVIEW_WIDTH)
                     .padding(S12)
                     .gap(S8)
                     .child(
-                        text(self.title)
+                        text(self.agent.title)
                             .font(theme.panel_row)
                             .color(theme.text_strong)
                             .wrap()
@@ -164,7 +149,10 @@ impl SubagentRow<'_> {
                     )
                     .child(text(status_word).font(theme.small).color(ink))
                     .children(
-                        self.environment
+                        self.agent
+                            .target
+                            .0
+                            .name()
                             .map(|env| text(env).font(theme.small).color(theme.muted)),
                     )
                     .children(self.subtitle.map(|summary| {
@@ -179,10 +167,29 @@ impl SubagentRow<'_> {
         )
     }
 
+    fn stop_button(&self, desktop: &Desktop, theme: &Theme) -> Option<El> {
+        let task_id = self.agent.target.1;
+        (self.standing.active() && self.agent.delivery.is_some() && desktop.model.connected()).then(
+            || {
+                rune_kit::IconButton::new(&ui::STOP)
+                    .help("Stop subagent")
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(Size::Micro.kit())
+                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                        desktop.timeline_cancel_child(task_id, tx);
+                    })
+                    .build(&theme.kit)
+                    .key(format!("{}-stop", self.key))
+                    .group_opacity(0.50, 1.0)
+            },
+        )
+    }
+
     fn build(self, desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
         let (status_word, ink, waiting_question) = self.status_display(theme);
         let mark = self
-            .child
+            .agent
+            .summary
             .map_or(&ui::BOT, |child| ui::harness_icon(&child.harness));
 
         // Keyed so the status word keeps its identity as the dot or spinner
@@ -195,33 +202,23 @@ impl SubagentRow<'_> {
         }
         status = status.child(text(status_word).key("word").font(theme.micro).color(ink));
 
-        if let Some(task_id) = self.cancel_subagent
-            && desktop.model.connected()
-        {
-            status = status.child(
-                rune_kit::IconButton::new(&ui::STOP)
-                    .help("Stop subagent")
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(Size::Micro.kit())
-                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
-                        desktop.timeline_cancel_child(task_id, tx);
-                    })
-                    .build(&theme.kit)
-                    .key(format!("{}-stop", self.key))
-                    .group_opacity(0.50, 1.0),
-            );
-        }
-
-        let mut row_builder = ui::list_row(&self.key, self.title)
+        let task_id = self.agent.target.1;
+        let mut row_builder = ui::list_row(&self.key, self.agent.title)
             .leading_icon(mark)
-            .trailing(status);
+            .trailing(status.children(self.stop_button(desktop, theme)));
         if let Some(subtitle) = self.subtitle_text(desktop) {
             row_builder = row_builder.subtitle(subtitle);
         }
-        if let Some((thread, environment)) = self.target.clone() {
+        if self.agent.can_open {
+            let environment = self
+                .agent
+                .target
+                .0
+                .remote_from(desktop.model.core.owner())
+                .map(str::to_owned);
             row_builder = row_builder.on_press_tx(move |desktop: &mut Desktop, tx| {
                 desktop.widgets.subagent_hover = None;
-                desktop.timeline_open_thread_link(thread, environment.clone(), tx);
+                desktop.timeline_open_thread_link(task_id, environment.clone(), tx);
             });
         }
         let hovered = desktop.widgets.subagent_hover.as_deref() == Some(self.key.as_str());

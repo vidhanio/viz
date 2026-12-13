@@ -9,7 +9,7 @@ use viz_client::protocol::{QuestionField, RequestBody, RequestBodyView, Worktree
 use viz_transcript::present;
 
 use super::{
-    app::{Agent, Answering, App, Standing, request_choices},
+    app::{Answering, App, Standing, request_choices},
     editor::Trigger,
     markdown,
     picker::truncate,
@@ -167,19 +167,19 @@ fn setup_failure(app: &App, width: u16) -> Vec<Line<'static>> {
 
 fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
     let agents = super::app::agents::agents(app);
-    let waiting: Vec<&Agent> = agents
+    let waiting: Vec<_> = agents
         .iter()
-        .filter(|agent| agent.standing == Standing::Question)
+        .filter(|agent| agent.standing() == Standing::Question)
         .collect();
-    let running: Vec<&Agent> = agents
+    let running: Vec<_> = agents
         .iter()
-        .filter(|agent| matches!(agent.standing, Standing::Working | Standing::Queued))
+        .filter(|agent| matches!(agent.standing(), Standing::Working | Standing::Queued))
         .collect();
     let mut lines = Vec::new();
     if !waiting.is_empty() {
         let hint = " · /agents";
         let heading = present::subagent_waiting_heading(waiting.len());
-        let titles: Vec<&str> = waiting.iter().map(|agent| agent.title.as_str()).collect();
+        let titles: Vec<&str> = waiting.iter().map(|agent| agent.title).collect();
         let detail = format!("{heading}: {}", titles.join(", "));
         let prefix = "◆ ";
         let room = usize::from(width).saturating_sub(prefix.width() + hint.width());
@@ -192,14 +192,14 @@ fn agents(app: &App, width: u16) -> Vec<Line<'static>> {
     if !running.is_empty() {
         let spinner = SPINNER[app.frame % SPINNER.len()];
         let prefix = format!("{spinner} ");
-        let has_delegation = running.iter().any(|agent| agent.delegated);
+        let has_delegation = running.iter().any(|agent| agent.delivery.is_some());
         let hint = if has_delegation {
             " · /agents · /cancel"
         } else {
             " · /agents"
         };
-        let heading = present::subagent_active_heading(running.len(), running[0].standing);
-        let titles: Vec<&str> = running.iter().map(|agent| agent.title.as_str()).collect();
+        let heading = present::subagent_active_heading(running.len(), running[0].standing());
+        let titles: Vec<&str> = running.iter().map(|agent| agent.title).collect();
         let label = format!("{heading}: {}", titles.join(", "));
         let room = usize::from(width).saturating_sub(prefix.width() + hint.width());
         lines.push(Line::from(vec![

@@ -94,20 +94,21 @@ pub(super) fn thread_context_menu(
     let unread = thread.lifecycle.unread;
     let archived = thread.lifecycle.archived;
 
+    let owner = model.core.owner().clone();
     let (filter_label, target_filter) = match project {
-        Some(project)
-            if model.sidebar.project_filter == ProjectFilter::Project(project.path.clone()) =>
-        {
-            ("Clear project filter".to_owned(), ProjectFilter::All)
-        }
         Some(project) => (
             format!("Filter by {}", project.name),
-            ProjectFilter::Project(project.path.clone()),
+            ProjectFilter::Project(owner, project.path.clone()),
         ),
-        None if model.sidebar.project_filter == ProjectFilter::NoProject => {
-            ("Clear project filter".to_owned(), ProjectFilter::All)
-        }
-        None => ("Filter by No project".to_owned(), ProjectFilter::NoProject),
+        None => (
+            "Filter by No project".to_owned(),
+            ProjectFilter::NoProject(owner),
+        ),
+    };
+    let (filter_label, target_filter) = if model.sidebar.project_filter == target_filter {
+        ("Clear project filter".to_owned(), ProjectFilter::All)
+    } else {
+        (filter_label, target_filter)
     };
 
     let mut entries = vec![

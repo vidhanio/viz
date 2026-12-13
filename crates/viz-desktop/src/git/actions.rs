@@ -170,7 +170,10 @@ impl Desktop {
     }
 
     pub(crate) fn load_project_checkouts(&mut self, project: String) {
-        self.model.cache.checkouts.remove(&project);
+        self.model
+            .cache
+            .checkouts
+            .remove(&(self.model.core.owner().clone(), project.clone()));
         self.request_catalog(Request::Choices(project, Choices::Both), None);
     }
 

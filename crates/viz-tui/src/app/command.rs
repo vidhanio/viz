@@ -269,7 +269,7 @@ fn describe_agents(app: &App) -> Option<(&'static str, String)> {
     }
     let active = agents
         .iter()
-        .filter(|agent| agent.standing.active())
+        .filter(|agent| agent.standing().active())
         .count();
     let count = if active > 0 {
         format!("{} ({active} active)", agents.len())

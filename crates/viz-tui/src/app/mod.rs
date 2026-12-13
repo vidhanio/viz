@@ -37,10 +37,7 @@ pub mod requests;
 
 use options::ResumeView;
 
-pub use self::{
-    agents::{Agent, Standing},
-    requests::request_choices,
-};
+pub use self::{agents::Standing, requests::request_choices};
 use super::{
     attachments::{self, ClipboardContent},
     commands,
@@ -100,12 +97,7 @@ pub type Pick = Picker<Choice>;
 
 #[derive(Debug, Clone)]
 pub enum Choice {
-    Thread(ThreadId),
-    /// A thread another environment owns.
-    PeerThread {
-        environment: String,
-        thread: ThreadId,
-    },
+    Thread(viz_client::workspace::ThreadTarget),
     Option {
         id: String,
         value: OptionValue,

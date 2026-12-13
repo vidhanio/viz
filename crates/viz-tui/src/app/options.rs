@@ -648,7 +648,7 @@ pub fn pick_search(app: &mut App, query: &str, hits: Vec<SearchHit>) {
                 .map_or_else(|| hit.thread.short(), |thread| thread.title.clone()),
             detail: truncate(hit.snippet.trim(), 120),
             current: Some(hit.thread) == app.core.thread(),
-            value: Choice::Thread(hit.thread),
+            value: Choice::Thread((app.core.owner().clone(), hit.thread)),
         })
         .collect();
     if items.is_empty() {
@@ -716,18 +716,14 @@ pub fn open_threads(app: &mut App) {
 }
 
 pub(super) fn resume_items(app: &App, view: ResumeView) -> Vec<Item<Choice>> {
-    let workspace = app.core.workspace();
-    let threads = workspace.list_threads(
-        app.core.environment(),
-        ThreadQuery::Resume {
-            view,
-            here: app.settings.project.as_deref(),
-        },
-    );
+    let threads = app.core.list_threads(ThreadQuery::Resume {
+        view,
+        here: app.settings.project.as_deref(),
+    });
     let now = viz_client::time::now_ms();
     threads
         .into_iter()
-        .map(|thread| resume_item(thread, workspace, view, now, app.core.thread()))
+        .map(|(owner, thread)| resume_item(app, owner, thread, view, now))
         .collect()
 }
 
@@ -808,13 +804,10 @@ pub fn chose(app: &mut App, pick: Pick) {
         return;
     };
     match choice {
-        Choice::Thread(thread) => app.navigate(Msg::Open(thread)),
-        Choice::PeerThread {
-            environment,
-            thread,
-        } => {
-            app.navigate(Msg::Switch(environment, Some(thread)));
-        }
+        Choice::Thread((owner, thread)) => match owner.remote_from(app.core.owner()) {
+            Some(name) => app.navigate(Msg::Switch(name.to_owned(), Some(thread))),
+            None => app.navigate(Msg::Open(thread)),
+        },
         Choice::Option { id, value } => set_option(app, id, value),
         Choice::Setting(id) => open_setting(app, &id),
         Choice::HarnessModel {
@@ -880,14 +873,15 @@ fn choose_delete(app: &mut App, thread: viz_client::protocol::ThreadId) {
 }
 
 fn resume_item(
+    app: &App,
+    owner: &viz_client::workspace::Owner,
     thread: &ThreadSummary,
-    workspace: &viz_client::workspace::WorkspaceReplica,
     view: ResumeView,
     now: i64,
-    current_thread: Option<viz_client::protocol::ThreadId>,
 ) -> Item<Choice> {
     let project_name = thread.project.as_deref().map(|path| {
-        workspace
+        app.core
+            .replica(owner)
             .project(path)
             .map_or(path, |project| project.name.as_str())
     });
@@ -913,8 +907,8 @@ fn resume_item(
     Item {
         label: format!("{glyph} {}", thread.title),
         detail,
-        current: Some(thread.id) == current_thread,
-        value: Choice::Thread(thread.id),
+        current: owner == app.core.owner() && Some(thread.id) == app.core.thread(),
+        value: Choice::Thread((owner.clone(), thread.id)),
     }
 }
 

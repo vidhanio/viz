@@ -103,8 +103,8 @@ pub fn palette_rows(model: &Model, recent: bool) -> Vec<PaletteRow<'_>> {
                     || !thread.lifecycle.archived
                         && model
                             .core
-                            .workspace()
-                            .is_top_level(thread, model.core.environment())
+                            .nesting_parent(model.core.owner(), thread)
+                            .is_none()
             })
             .filter_map(|thread| {
                 let title = thread_title(thread);
