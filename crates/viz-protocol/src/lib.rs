@@ -70,8 +70,8 @@ pub use history::{
     SearchHits, SearchThreads, StopReason, TaskOutcome, TurnTokens, TurnUsage, UsageCost,
 };
 pub use ids::{
-    BlobDigest, BotHandle, DraftId, DreamId, EntryId, HarnessRequestId, HostId, IdParseError,
-    IdempotencyKey, InvalidKey, ProjectId, ReminderId, RunId, ThreadId,
+    BlobDigest, BotHandle, DraftId, DreamId, EntryId, EnvironmentId, HarnessRequestId, HostId,
+    IdParseError, IdempotencyKey, InvalidKey, ProjectId, ReminderId, RunId, ThreadId,
 };
 pub use interactions::{
     AnswerRequest, AnsweredBy, AnsweredRequest, FormValue, RequestAnswer, RequestBody,
@@ -112,7 +112,7 @@ pub use transcript::{
 pub use uri::{EntityRef, UriParseError, VizUri};
 
 /// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 55;
+pub const PROTOCOL_VERSION: u32 = 56;
 
 /// The first request on every connection: the client's handshake.
 pub const HELLO: &str = "hello";
@@ -417,6 +417,8 @@ pub struct Hello {
     pub version: String,
     /// The selected environment.
     pub environment: String,
+    /// The environment's persistent identity, minted with its database.
+    pub environment_id: EnvironmentId,
     /// Identity of the machine serving workspace paths.
     pub host: HostId,
 }

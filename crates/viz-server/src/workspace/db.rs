@@ -31,6 +31,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use viz_protocol::EnvironmentId;
 
 use super::{
     broadcast::{Batch, Change, LiveViews, Publication, Record, Views},
@@ -67,6 +68,7 @@ pub(crate) struct Database {
     live: watch::Receiver<Arc<LiveViews>>,
     readers: SqlitePool,
     path: PathBuf,
+    environment_id: EnvironmentId,
 }
 
 /// A write transaction dereferences to its connection for queries.
@@ -197,6 +199,8 @@ pub enum DatabaseError {
         #[source]
         source: MigrateError,
     },
+    #[error("reading the environment id from {path}: {problem}")]
+    Environment { path: PathBuf, problem: String },
     #[error("the change capture does not match {path}: {problem}")]
     Capture { path: PathBuf, problem: String },
     #[error("starting the database writer")]
@@ -223,6 +227,7 @@ impl Database {
                 path: path.to_owned(),
                 source,
             })?;
+        let environment_id = ensure_environment(&mut writer, path).await?;
         // Seed SQLite query-planner statistics once at startup per SQLite's
         // `PRAGMA optimize` guidance for long-lived connections.
         sqlx::query("PRAGMA optimize = 0x10002")
@@ -257,7 +262,13 @@ impl Database {
             live,
             readers,
             path: path.to_owned(),
+            environment_id,
         })
+    }
+
+    /// The environment's persistent identity, minted with its database.
+    pub(super) const fn environment_id(&self) -> EnvironmentId {
+        self.environment_id
     }
 
     /// Runs `read` against one snapshot of the database.
@@ -388,6 +399,38 @@ impl Database {
         }
         self.readers.close().await;
     }
+}
+
+/// Reads the environment's id, minting it on the database's first open.
+async fn ensure_environment(
+    writer: &mut SqliteConnection,
+    path: &Path,
+) -> Result<EnvironmentId, DatabaseError> {
+    let opening = |source| DatabaseError::Open {
+        path: path.to_owned(),
+        source,
+    };
+    if let Some(id) = sqlx::query_scalar!("SELECT id FROM environment")
+        .fetch_optional(&mut *writer)
+        .await
+        .map_err(opening)?
+    {
+        return EnvironmentId::from_stored(&id).map_err(|error| DatabaseError::Environment {
+            path: path.to_owned(),
+            problem: error.to_string(),
+        });
+    }
+    let environment_id = EnvironmentId::new();
+    let environment_key = environment_id.stored();
+    sqlx::query!(
+        "INSERT INTO environment (id, created_at) VALUES (?1, ?2)",
+        environment_key,
+        super::now(),
+    )
+    .execute(&mut *writer)
+    .await
+    .map_err(opening)?;
+    Ok(environment_id)
 }
 
 /// Installs the writer's preupdate hook, which copies the keys of every row a

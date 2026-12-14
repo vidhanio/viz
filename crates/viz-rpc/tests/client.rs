@@ -6,7 +6,7 @@ use tokio::{net::UnixListener, task::JoinSet, time};
 use viz_rpc::{
     Client, Endpoint, Frames,
     protocol::{
-        Hello, HostId, PROTOCOL_VERSION, PutBlob, WireBytes, encode,
+        EnvironmentId, Hello, HostId, PROTOCOL_VERSION, PutBlob, WireBytes, encode,
         rpc::{ResponseFrame, ServerFrame},
     },
 };
@@ -29,6 +29,7 @@ async fn concurrent_calls_wait_for_writer_capacity() -> Result<(), Box<dyn std::
                     protocol: PROTOCOL_VERSION,
                     version: "test".into(),
                     environment: "test".into(),
+                    environment_id: EnvironmentId::from_u128(1),
                     host: HostId::try_from("test".to_owned()).expect("valid host id"),
                 })
                 .expect("encode hello"),

@@ -1,6 +1,14 @@
 -- The complete workspace schema. One migration file: single-user development
 -- squashes rather than accreting incremental migrations.
 
+-- The environment's own identity: one row, minted when the database is
+-- created and kept for its lifetime.
+CREATE TABLE environment (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    created_at INTEGER NOT NULL,
+    CHECK (rowid = 1)
+) STRICT;
+
 CREATE TABLE projects (
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     path TEXT PRIMARY KEY,

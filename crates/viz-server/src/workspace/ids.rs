@@ -2,7 +2,8 @@
 
 use uuid::Uuid;
 use viz_protocol::{
-    DraftId, DreamId, EntryId, HarnessRequestId, ProjectId, ReminderId, RunId, ThreadId,
+    DraftId, DreamId, EntryId, EnvironmentId, HarnessRequestId, ProjectId, ReminderId, RunId,
+    ThreadId,
 };
 
 use crate::error::Error;
@@ -35,6 +36,7 @@ macro_rules! stored_ids {
 }
 
 stored_ids!(
+    EnvironmentId,
     ThreadId,
     RunId,
     EntryId,

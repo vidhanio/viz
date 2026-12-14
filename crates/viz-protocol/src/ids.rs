@@ -170,6 +170,8 @@ macro_rules! ids {
 }
 
 ids! {
+    /// An environment's id.
+    EnvironmentId => "env_", "environment";
     /// A thread id.
     ThreadId => "thr_", "thread";
     /// A run id.

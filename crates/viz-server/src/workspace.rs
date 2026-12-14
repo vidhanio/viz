@@ -52,7 +52,9 @@ use std::{
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use tokio::time;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use viz_protocol::{EntryId, RunId, ThreadId, ThreadWait, ThreadWaitEnd, ThreadWaited};
+use viz_protocol::{
+    EntryId, EnvironmentId, RunId, ThreadId, ThreadWait, ThreadWaitEnd, ThreadWaited,
+};
 
 pub(crate) use self::{
     broadcast::{Change, WatchLease},
@@ -299,6 +301,11 @@ impl Workspace {
         self.jobs.spawn(supervisor);
         self.jobs.spawn(Arc::clone(self).reconcile_forever());
         self.jobs.spawn(Arc::clone(self).watch_branches());
+    }
+
+    /// The environment's persistent identity, minted with its database.
+    pub(crate) fn environment_id(&self) -> EnvironmentId {
+        self.db.environment_id()
     }
 
     pub(crate) async fn list_projects(&self) -> Result<viz_protocol::ProjectList, Error> {

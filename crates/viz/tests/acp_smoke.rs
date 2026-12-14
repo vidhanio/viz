@@ -36,13 +36,13 @@ use viz_client::{
     draft::{DraftData, DraftEffect, DraftMsg, Edit, Store, SubmissionEffect, SubmissionMsg},
     protocol::{
         AnswerRequest, Body, Caller, ConfigOption, ConfigureThread, CreateProject, DeleteThread,
-        Entry, EntryAnchor, EntryData, EntryId, EnvironmentList, FormValue, HELLO, Harness,
-        HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId, IdempotencyKey,
-        LaunchIdentity, LaunchThread, Launched, ListEntries, ListEnvironments, ListHarnesses,
-        ListRequests, ListThreads, LiveTurn, Method as _, OptionChange, OptionRole, OptionValue,
-        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef, ReadThreadState,
-        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
-        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        Entry, EntryAnchor, EntryData, EntryId, EnvironmentId, EnvironmentList, FormValue, HELLO,
+        Harness, HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId,
+        IdempotencyKey, LaunchIdentity, LaunchThread, Launched, ListEntries, ListEnvironments,
+        ListHarnesses, ListRequests, ListThreads, LiveTurn, Method as _, OptionChange, OptionRole,
+        OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef,
+        ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
+        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
         SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
         ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread,
         WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode,
@@ -1308,6 +1308,49 @@ async fn the_hello_is_the_handshake() -> Result<()> {
     result.context("handshake test timed out")?
 }
 
+/// Every database mints one environment id: a restarted daemon reports the
+/// same id, and a fresh database reports a different one.
+#[tokio::test]
+async fn environment_id_survives_restart_and_is_unique_per_database() -> Result<()> {
+    let result = time::timeout(Duration::from_secs(30), async {
+        let daemon = Daemon::new()?;
+        let endpoint = daemon.endpoint();
+        let mut server = daemon.spawn()?;
+        let first = connect(&mut server, &endpoint)
+            .await?
+            .hello()
+            .environment_id;
+        stop(&mut server).await?;
+
+        let mut server = daemon.spawn()?;
+        let restarted = connect(&mut server, &endpoint)
+            .await?
+            .hello()
+            .environment_id;
+        stop(&mut server).await?;
+        ensure!(
+            restarted == first,
+            "the restarted daemon changed its environment id from {first} to {restarted}"
+        );
+
+        let fresh = Daemon::new()?;
+        let fresh_endpoint = fresh.endpoint();
+        let mut server = fresh.spawn()?;
+        let other = connect(&mut server, &fresh_endpoint)
+            .await?
+            .hello()
+            .environment_id;
+        stop(&mut server).await?;
+        ensure!(
+            other != first,
+            "a fresh database reused the environment id {first}"
+        );
+        Ok(())
+    })
+    .await;
+    result.context("environment id test timed out")?
+}
+
 /// A reply whose header cannot be parsed closes the connection, so its caller
 /// gets an error instead of waiting forever.
 #[tokio::test]
@@ -1324,6 +1367,7 @@ async fn an_unreadable_reply_fails_the_call() -> Result<()> {
                 protocol: PROTOCOL_VERSION,
                 version: "test".into(),
                 environment: "fake".into(),
+                environment_id: EnvironmentId::from_u128(1),
                 host: HostId::try_from("00000000-0000-0000-0000-000000000000".to_owned())?,
             })?)),
         }))?;

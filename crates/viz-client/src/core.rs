@@ -1341,8 +1341,8 @@ pub(crate) mod tests {
 
     use proptest::prelude::*;
     use viz_protocol::{
-        Entry, EntryAnchor, EntryData, EntryId, EntryPage, Hello, PROTOCOL_VERSION, Project,
-        ProjectId, Prompt, PromptCause, Snapshot, WatchGeneration, WorkspaceSnapshot,
+        Entry, EntryAnchor, EntryData, EntryId, EntryPage, EnvironmentId, Hello, PROTOCOL_VERSION,
+        Project, ProjectId, Prompt, PromptCause, Snapshot, WatchGeneration, WorkspaceSnapshot,
     };
 
     use super::*;
@@ -1367,6 +1367,7 @@ pub(crate) mod tests {
                 protocol: PROTOCOL_VERSION,
                 version: "test".into(),
                 environment: environment.into(),
+                environment_id: EnvironmentId::from_u128(1),
                 host: "test".parse().expect("valid host"),
             },
             same_host: true,

@@ -136,6 +136,8 @@ use Disposition::{Projected, Unobserved};
 /// Every application table, by name. A new table needs a row here; opening
 /// the database fails until it has one.
 const TABLES: &[(&str, Disposition)] = &[
+    // Read once at startup; the environment's identity never changes.
+    ("environment", Unobserved),
     // Startup reconciles unfinished checkouts before accepting requests.
     ("unbound_checkouts", Unobserved),
     (

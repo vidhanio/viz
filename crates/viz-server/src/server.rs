@@ -407,6 +407,7 @@ impl Server {
             protocol: PROTOCOL_VERSION,
             version: VERSION.into(),
             environment: self.environment.clone(),
+            environment_id: self.workspace.environment_id(),
             host: self.host.clone(),
         }
     }
