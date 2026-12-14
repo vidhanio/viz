@@ -10,7 +10,7 @@ This document is the governing redesign and execution plan for `viz`. It replace
 
 `viz` is a single-user workspace for:
 - Running ACP coding harnesses (Claude, Codex, opencode, etc.) as ordered threads with mid-thread model/harness switching.
-- Owning per-environment durable state in SQLite and federating across machines over SSH.
+- Owning per-environment durable state in SQLite and federating across the owner's machines over their Tailscale tailnet (host `tailscaled`; no SSH).
 - Running persistent, Git-backed, editable bots with a single home thread, Discord DM bridge, schedules, reminders, and worktree dreams.
 - Exposing one typed operation vocabulary across RPC, CLI, completions, and MCP.
 - Driving two thin frontends — a fullscreen Vim TUI and an OpenCode-Rune–style native Rune desktop app — from one headless client core and one shared base16 design palette.
@@ -33,7 +33,7 @@ These decisions are settled and binding across all waves:
 | **Environment identity & handshake** | Each server database generates a persistent `EnvironmentId` UUID stored in SQLite. `Hello` returns a static descriptor (`protocol`, `environment_id`, `name`, `version`, `harnesses`, `bots`) — deleting `harnesses.list`, `bots.list`, and `environments.list` polling. |
 | **Wire model** | **Rows + Scopes + Presence.** Clients sync typed `{id, rev, doc}` rows via SQL-predicate scopes (`Workspace`, `Thread(id)`, `Bot(handle)`) with max-`rev` merge and reply-after-rows ordering. Ephemeral observations (`Session`, `Platform`, `Notice`, streaming deltas) travel as latest-wins `Presence`. Deletes `ThreadState`, `ThreadSummary`, `ThreadChange`, `WorkspaceChange`, and bespoke projections. |
 | **Wire framing & codec** | Length-prefixed typed frames `[u32 len][u8 kind][payload]`: `kind = 0` UTF-8 JSON (splicing SQLite `doc` JSON verbatim via `Box<RawValue>`, deleting `postcard` and `encoding.rs` hacks); `kind = 1` raw binary chunks (≤ 256 KiB) for blobs/files (zero base64 bloat, zero control-plane head-of-line blocking). Receipt digests hash a canonical domain struct, never wire bytes. |
-| **Peer transport & federation** | Client-side federation with direct dial per configured environment via `ssh -W <remote_socket> <host>` (relying on Nix-managed SSH `ControlMaster`/`ProxyJump`), deleting `mux.rs`, `Caller::Link`, and gateway proxying; daemons keep one direct peer RPC connection for delegation only. **W0 gate:** confirm `ssh -W` over `ControlMaster` concurrency in a sandbox spike; if OpenSSH `MaxSessions` blocks it, fall back to gateway proxying using **`yamux`** over one `ssh -W` pipe (still deleting custom `mux.rs`). |
+| **Peer transport & federation** | Client-side federation: every process dials each configured environment directly. Local daemons over the 0600 Unix socket; remote daemons over plain TCP on the owner's tailnet (host `tailscaled`, WireGuard-encrypted, MagicDNS names, `endpoint = "tailnet://host[:port]"`). **Admission:** both ends call LocalAPI `whois` on the accepted/dialed socket and admit only a *distinct, untagged node owned by the same Tailscale user* (`TailnetIdentity::admit`, re-derived per connection, never cached) before any frame is exchanged. Daemons dial peers the same way for delegation; blob/file transfers use their own short-lived admitted connection. No SSH, no TLS, no Serve, no embedded node, no tailnet discovery. Deletes `ssh.rs`, `mux.rs`, `Caller::Link`, and gateway proxying. **Revisit** embedded `tailscale-rs` only after 1.0 *and* peer identity lookup lands, and only if viz must run where `tailscaled` cannot; admission sits behind one `accept → TailnetIdentity` seam so the swap touches nothing above `viz-rpc`. Rejected: mTLS (cert lifecycle for no gain over today's SSH trust model), Serve (HTTP-only identity), tailcat (owns keys/relays), Go `tsnet` (Go toolchain + second device per host). |
 | **Drafts & submissions** | **Client-local only** in `$XDG_STATE_HOME/viz/client/client.sqlite` (`drafts`, `outbox`, `outbox_blobs` keyed by `EnvironmentId`) + content-addressed disk blobs (`client/blobs/<sha256>`). Shared by TUI and Desktop on the same machine. **Submit is an atomic local move** (`INSERT outbox` + `DELETE draft`): editor clears immediately; failed sends stay as visible Retry/Edit bubbles; stopped queued prompts stay in queue with an *Edit* action. Deletes server `drafts` table and all server-to-editor merge logic. Keep strict server request-digest validation. |
 | **Client runtime** | Replace Elm `Core::update(Msg) -> Vec<Effect>` with a headless Tokio `WorkspaceActor` + per-environment `EnvActor`s inside `viz-client`. **Replies never mutate client state; only rows and presence do.** Ephemeral queries use view-owned latest-wins requests (`rune::Latest` / cancel-on-replace). |
 | **Desktop availability during W3–W5** | Land W3 (wire + `viz-client` + CLI) and W4 (fullscreen TUI) cleanly on `main` first, parking `viz-desktop` as a minimal compiling stub until W5 rebuilds it — zero throwaway compatibility shims while keeping `cargo xtask verify` and `nix build .#viz` green on `main`. |
@@ -62,7 +62,7 @@ viz-client :: WorkspaceActor -> per-env EnvActor (Tokio, headless)
   │ on Live: Hello -> static Descriptor; reconcile desired scopes; drain local outbox
   │ merges Rows (max-rev) & Presence -> notifies UI via Waker
   │
-  │ Local: Unix socket  |  Remote: ssh -W <remote_socket> <host>  (fallback: gateway + yamux)
+  │ Local: Unix socket (0600)  |  Remote: TCP over tailnet (tailnet://host:7650), whois-admitted at both ends
   ▼
 Environment Daemon (viz-server)
   │ dispatch (operations!) -> authorize (tier + target) -> receipt check
@@ -83,7 +83,9 @@ Represent filesystem access in Rust types (`ConfigRoot` exposes read-only path l
 
 ```text
 $XDG_CONFIG_HOME/viz/                       # IMMUTABLE / READ-ONLY (Nix / Home Manager symlinks)
-├── config.toml                             # [server], [environments.<name>], [harnesses.<id>],
+├── config.toml                             # [server] (+ optional [server.tailnet] listen/localapi),
+│                                           # [environments.<name>] endpoint = "local" | "unix:/abs" | "tailnet://host[:port]",
+│                                           # [harnesses.<id>],
 │                                           # [bots.<handle>] (name, avatar, harness, model,
 │                                           #   instructions, [discord] token/owner, [dream], [[schedule]])
 ├── USER.md                                 # Shared owner profile (read-only)
@@ -112,6 +114,7 @@ $XDG_STATE_HOME/viz/                        # ALL MUTABLE STATE (or $STATE_DIREC
 └── logs/
 ```
 
+- viz stores no Tailscale state: the host's `tailscaled` owns `/var/lib/tailscale`; `ConfigRoot` gains no auth keys.
 - `Secret` accepts only `{ file = "..." }` and `{ env = "..." }` — never inline secrets (which would leak into `/nix/store`).
 - A bot exists iff declared in `config.toml`; its state repo is initialized idempotently on daemon startup (`git init` + initial commit). Removing a bot from config preserves its state repo and surfaces it as "undeclared" rather than deleting memory.
 
@@ -292,7 +295,10 @@ Decoupled from `runs.rs`/`runtime.rs` behind a narrow `BotHooks` trait (`prepare
 | Bot modifying its own credentials or Discord owner | Trusted config lives in read-only `$XDG_CONFIG_HOME/viz` outside the bot's state repo |
 | Leaked dream worktree after crash | Dream state derived from facts; worktree registered in `checkouts` before Git creation |
 | Late Discord resend past nonce dedup window | `deliver_next` awaits `connected()` first, then checks `NONCE_WINDOW` & stamps `attempted_at` |
-| Control frames starved by 20 MiB blob transfers | Separate 256 KiB raw binary chunk frames + per-channel SSH / `yamux` flow control |
+| Control frames starved by 20 MiB blob transfers | Blob/file bytes travel on their own short-lived admitted connection per transfer; the control connection carries JSON only |
+| Frames sent to or accepted from a non-owner host | Mutual `whois` admission before the first frame; tagged, foreign-user, and same-node peers refused (`Refused(reason)` is terminal, `Unidentified` retries) |
+| Half-open remote link after sleep or roaming | TCP keepalive + `TCP_USER_TIMEOUT` on tailnet sockets drive the link to `Offline(retry_at)` |
+| Sandbox reachable from the tailnet or colliding with the real daemon | Sandboxes write no `[server.tailnet]`; multi-env sandboxes peer over `unix:` endpoints |
 
 ---
 
@@ -304,31 +310,32 @@ Legend: ✅ landed on `main` and verified · ◐ in progress · — not started.
 
 | Wave | State | Summary |
 |---|---|---|
-| **W0 · Ground rules, Rune bump & SSH spike** | — | Commit `PLAN.md`; abandon `db776ec`; bump Rune to `46722b5ab`; run `ssh -W` ControlMaster spike |
-| **W1 · Strict XDG/Nix & static `Hello`** | — | `ConfigRoot`/`StateRoot`, config-declared envs & bots, `Secret::{File, Env}`, `EnvironmentId`, static `Hello` |
+| **W0 · Ground rules, Rune bump & tailnet preflight** | — | Commit `PLAN.md`; abandon `db776ec`; bump Rune to `46722b5ab`; confirm untagged same-user nodes + non-root `whois` |
+| **W1 · Strict XDG/Nix, static `Hello` & tailnet transport** | — | `ConfigRoot`/`StateRoot`, config-declared envs & bots, `Secret::{File, Env}`, `EnvironmentId`, static `Hello`, `Endpoint::{Local, Unix, Tailnet}` + `whois` admission replacing SSH |
 | **W2 · Server collapse, FIFO, transcript & bots** | — | ~18-table schema, `receipts`, single FIFO, frozen `delivery`, `Dirty` on `Tx`, WAL reads, `viz-acp` split, unified `EntryId` + `Presence`, complete `BotHooks`/dreams/`outbound`/`attach` |
-| **W3 · Wire cut & clean-slate `viz-client`** | — | Rows + Scopes + `Presence`, JSON+binary frames, direct SSH (or `yamux`), Tokio `WorkspaceActor`/`EnvActor`, local outbox, `ComposerDoc`, commands, CLI port |
+| **W3 · Wire cut & clean-slate `viz-client`** | — | Rows + Scopes + `Presence`, JSON+binary frames, direct tailnet dial + per-transfer bulk connections, Tokio `WorkspaceActor`/`EnvActor`, local outbox, `ComposerDoc`, commands, CLI port |
 | **W4 · Clean-slate fullscreen Vim `viz-tui`** | — | Guarded alternate-screen Ratatui over `viz-client` (lands with W3 on `main`; `viz-desktop` parked as minimal stub until W5) |
 | **W5 · OpenCode-Rune `viz-desktop` rewrite** | — | `Kernel` + `Tracked`/`Selector`/`region_with` + `rune-kit-core` widgets, OpenCode-Rune timeline/sidebar/tabs/composer/review/bot pages |
 | **W6 · Measure, split tests & finalize docs** | — | Profile writer/reconnect/streaming/scroll, split `acp_smoke.rs`, refresh `AGENTS.md` |
 
 ---
 
-### W0 — Ground Rules, Rune Bump & Transport Spike
+### W0 — Ground Rules, Rune Bump & Tailnet Preflight
 - **Work:**
   1. Commit this `PLAN.md` to `main` and retire `db776ec` (keep only its two-owner collision scenarios as reference for W3 tests).
-  2. Run a short sandbox spike testing `ssh -W <remote_socket> <host>` over OpenSSH `ControlMaster` with ≥ 16 concurrent client/delegation streams to confirm whether `MaxSessions` triggers; record the verified transport choice (direct SSH dial vs. gateway + `yamux`) in this file.
+  2. Tailnet preflight (read-only, on each host): `tailscale status --json` shows `Self.Tags` empty and every viz host under the same user; `tailscale whois --json` on a peer IP and on the host's own IP succeeds as the non-root viz user. (Checked on vortex 2026-12-14: untagged; vortex/voyager/vega share one user; shared-in devices are other users and will be refused.) If any host enrolls tagged, swap the admission rule for an app-capability grant (`<domain>/cap/viz` in `whois` `CapMap`) before W1 — swap, not add.
   3. Bump `anomalyco/rune` in `Cargo.toml`/`Cargo.lock` to latest `dev` (`46722b5ab`), switch `viz-desktop` to `rune-kit-core` (`default-features = false, features = ["syntax", "markdown", "mermaid", "ansi-log", "code-editor"]`), drop obsolete `accesskit_*` patches, add required `wgpu`/`naga` patches, and verify `cargo xtask verify` + `nix build .#viz`.
 - **Deletes:** `db776ec` path, obsolete Cargo patches.
-- **Exit invariant:** Transport choice empirically verified; workspace compiles and verifies cleanly against latest Rune `dev`.
+- **Exit invariant:** Tailnet admission rule confirmed; workspace compiles and verifies cleanly against latest Rune `dev`.
 
 ### W1 — Strict XDG / Nix & Persistent Environment Identity
 - **Work:**
   1. Introduce `ConfigRoot` (read-only) and `StateRoot` (writable) in `viz-config/src/paths.rs`. Enforce `Secret::{File, Env}` only (reject inline secrets).
   2. Move `[environments.<name>]` and `[bots.<handle>]` (identity, defaults, `[discord]`, `[dream]`, `[[schedule]]`) into `config.toml`; read `USER.md`, avatars, and optional base instructions from `ConfigRoot`. Initialize bot Git repos idempotently under `<state>/<env>/bots/<handle>/` at startup; surface removed bots' repos as "undeclared".
   3. Add SQLite `environment(id, created_at)` table generating a persistent `EnvironmentId` UUID per database; return static `Hello { protocol, environment_id, name, version, harnesses, bots }` on handshake.
-- **Deletes:** `Paths::data_dir` (`$XDG_DATA_HOME`), `bot.create` / `viz bot new`, `bot.toml` inside bot repos, inline `Secret`, `harnesses.list` / `bots.list` / `environments.list` polling.
-- **Proofs:** Read-only Nix-symlinked `ConfigRoot` test (every daemon/bot write confined to `StateRoot`); removed bot preserves state repo as undeclared; reprovisioned DB generates distinct `EnvironmentId`.
+  4. **Transport swap** (here because W1 already redefines `[environments]`; defining it with SSH fields would be throwaway): `Endpoint::{Local, Unix(AbsolutePath), Tailnet(TailnetAddr)}` parsed from one `endpoint` string; optional `[server.tailnet] { listen = "[::]:7650", localapi = "/var/run/tailscale/tailscaled.sock" }`. New `viz-rpc/src/tailnet.rs`: hyper LocalAPI `whois` client over the Unix socket (canonicalize IPv4-mapped addresses first), pure `TailnetIdentity::admit(&own) -> Result<(), Refusal::{Unidentified, SameNode, Tagged, OtherUser}>`, accept/dial with keepalive + `TCP_USER_TIMEOUT` via `socket2`. A refused caller gets one `{"refused": reason}` frame and is closed; the frame parser never sees its bytes. Link machine gains terminal `Refused(reason)` beside `Incompatible`. `PeerLink`'s existing mux runs over the TCP stream until W3 deletes it.
+- **Deletes:** `Paths::data_dir` (`$XDG_DATA_HOME`), `bot.create` / `viz bot new`, `bot.toml` inside bot repos, inline `Secret`, `harnesses.list` / `bots.list` / `environments.list` polling, `viz-rpc/src/ssh.rs`, `SshEndpoint` + the five SSH `ResolveEndpointError` variants, `[client.server] ssh`/`remote_socket`, `[server.peers]` (folded into `[environments]`), `Error::Ssh`, `viz-rpc/src/ssh_forward.py`, the `fake_ssh` test fixture.
+- **Proofs:** Read-only Nix-symlinked `ConfigRoot` test (every daemon/bot write confined to `StateRoot`); removed bot preserves state repo as undeclared; reprovisioned DB generates distinct `EnvironmentId`; proptest that `admit` accepts exactly distinct, untagged, same-user pairs; fixture-LocalAPI E2E (`listen = "127.0.0.1:0"`): refused caller never reaches the frame parser, `Unidentified` retries while `OtherUser` is terminal `Refused`, delegation round-trips over a `tailnet://` endpoint.
 - **Exit invariant:** Zero runtime writes to `$XDG_CONFIG_HOME`; trusted config is structurally unreachable from bot state repos.
 
 ### W2 — Server Storage Collapse, Single FIFO, Unified Transcript & Complete Bots
@@ -348,12 +355,12 @@ Develop on a feature branch and merge cleanly to `main` together (Option A: `viz
 - **W3 (Wire + `viz-client` + CLI):**
   - Collections & scopes (`Workspace`, `Thread(id)`, `Bot(handle)`) + `Presence` + reply-after-rows ordering.
   - `[u32 len][u8 kind]` framing (JSON w/ `RawValue` + 256 KiB raw binary chunks).
-  - Peer transport locked in W0 (direct `ssh -W` deleting `mux.rs`/proxy, or gateway + `yamux`); delegation driver as a headless `Thread` scope subscriber (deleting 2 s batched `threads.wait`).
+  - Direct dial per environment over W1 endpoints, deleting `mux.rs`, link sessions, `Caller::Link`, and the gateway proxy; blob/file transfers on their own short-lived admitted connection (binary frames appear only there); delegation driver as a headless `Thread` scope subscriber (deleting 2 s batched `threads.wait`).
   - Clean-slate headless Tokio `viz-client`: `WorkspaceActor` + per-env `EnvActor`, `Ref<T>`, pure selectors (`sidebar`, `turns`, `roster`, `bot_status`, `questions`), `client.sqlite` local drafts + atomic outbox move, `ComposerDoc` (atomic `PromptRef` spans: `@` threads/bots, `^model[:thinking]`, leading `/` commands, explicit path triggers), `CommandResolution::{Action, Interaction, Disabled}`, `/model`/`/handoff`/`/compact`/`/bot`/`/dream`, parallel all-env search. Port `viz` CLI.
 - **W4 (Clean-slate `viz-tui`):**
   - Guarded alternate-screen Ratatui (~3k LOC): Normal/Insert/Overlay modes, item-anchored `(EntryId, line_offset)` virtual timeline, `ComposerDoc` pills, questions, unified roster, Git review, bot views, attachments, `$EDITOR` escape hatch, `viz-config` base16 colors.
 - **Deletes:** `postcard` + `encoding.rs` dual-format hacks + `wire_types_write_every_field`, `ThreadState`/`ThreadSummary`/`ThreadChange`/`WorkspaceChange`, `broadcast.rs` bespoke projectors, server `drafts` table, `mux.rs` (432 LOC), `Caller::Link`, 2 s batched `threads.wait`, old `viz-client` (`core.rs`, `session.rs`, `job.rs`, `draft/{lifecycle,store,submit}.rs`, `Switch`, parked drafts — ~7.7k LOC), old inline `viz-tui` (~7.2k LOC).
-- **Proofs:** Generic `fold(baseline + stream) == fresh baseline` proptest over every collection; 20 MiB blob transfer concurrent with `stop`/permission answer; two-server collision E2E (identical paths/handles/IDs: A saves while viewing B, B disconnects mid-page while A stays live, cross-env child navigation with zero redial, offline submit + edit + restart + retry); Ratatui scene snapshots + PTY E2E (streaming, questions, narrow width, suspend, panic/write-error restoration, quit).
+- **Proofs:** Generic `fold(baseline + stream) == fresh baseline` proptest over every collection; 20 MiB blob on its bulk connection while `stop`/permission answers flow on the control connection; two-server collision E2E (identical paths/handles/IDs: A saves while viewing B, B disconnects mid-page while A stays live, cross-env child navigation with zero redial, offline submit + edit + restart + retry); Ratatui scene snapshots + PTY E2E (streaming, questions, narrow width, suspend, panic/write-error restoration, quit).
 - **Exit invariant:** Client state changes *only* via rows & presence; TUI and CLI are thin, bug-free projections over federated environments.
 
 ### W5 — OpenCode-Rune–Style `viz-desktop` Rewrite
@@ -380,13 +387,13 @@ Develop on a feature branch and merge cleanly to `main` together (Option A: `viz
 | Crate | Disposition | Rough Target |
 |---|---|---:|
 | `viz-protocol` | Rewrite wire contracts (rows, scopes, presence, JSON+bytes framing); keep `operations!` macro & IDs | 6.3k → ~4k |
-| `viz-rpc` | Shrink: delete custom `mux.rs` & link sessions (direct SSH or thin `yamux`); add frame kind | 1.8k → ~1.1k |
+| `viz-rpc` | Replace `ssh.rs` with `tailnet.rs` (`whois` admission, W1); delete `mux.rs` & link sessions (W3); add frame kind | 1.8k → ~0.9k |
 | `viz-server` | Refactor in W1–W2 (XDG, schema collapse, single FIFO, typed `Dirty`, `BotHooks`), replace publication in W3 | 32.5k → ~20k |
 | `viz-acp` | Refactor: 4-owner split (`Connection`, `BoundSession`, `TurnDriver`, `Normalizer`); keep `tool.rs` | 12.2k → ~9k |
 | `viz-transcript` | Rewrite fold as unified `EntryId` + `Turn` selector; keep `present.rs` and bounded `seed.rs` | 4.9k → ~2.5k |
 | `viz-client` | **Rewrite from scratch** (Tokio `WorkspaceActor`/`EnvActor`, local outbox); keep pure leaf helpers | 11.6k → ~4.5k |
 | `viz-tui` | **Rewrite from scratch** (fullscreen modal Ratatui) | 7.2k → ~3k |
 | `viz-desktop` | **Rewrite app/state/timeline/composer** on latest Rune `dev` + `rune-kit-core`; keep base16 theme, SVGs, scene runner | 34.3k → ~14k |
-| `viz-config` | Keep; add `ConfigRoot`/`StateRoot`, `[environments]`/`[bots]`, `Secret::{File, Env}` | ~2k |
+| `viz-config` | Keep; add `ConfigRoot`/`StateRoot`, `[environments]`/`[bots]`, `Secret::{File, Env}`, `Endpoint::{Local, Unix, Tailnet}`, `[server.tailnet]` | ~2k |
 | `viz-git`, `viz-platform`, `viz-draft-markdown`, `xtask` | Keep | — |
 | `viz` (binary) | Keep; port CLI to new `viz-client`; split `acp_smoke.rs` | ~4k |
