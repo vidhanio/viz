@@ -135,7 +135,7 @@ pub fn list_row(key: impl Into<String>, title: impl Into<String>) -> ListRow {
 }
 
 /// Standard `24pt` section header row for grouped listboxes and pickers.
-pub fn list_header(key: impl Into<String>, label: &str, theme: &Theme) -> El {
+pub fn list_header(key: impl rune::IntoMemoKey, label: &str, theme: &Theme) -> El {
     row()
         .key(key)
         .w_full()
@@ -235,7 +235,7 @@ impl ListRow {
     }
 
     /// Registers a transaction-aware click/activation callback.
-    pub fn on_press_tx(mut self, on_press: impl Fn(&mut Desktop, &mut Tx) + 'static) -> Self {
+    pub fn on_press(mut self, on_press: impl Fn(&mut Desktop, &mut Tx) + 'static) -> Self {
         self.press = Some(Box::new(on_press));
         self
     }
@@ -378,7 +378,7 @@ impl ListRow {
         if self.disabled {
             item.layer_opacity(0.50)
         } else if let Some(press) = self.press.take() {
-            item.on_press_tx(press)
+            item.on_press(press)
         } else {
             item
         }

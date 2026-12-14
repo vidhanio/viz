@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use rune::{El, KeyEvent, Tx, icon, row};
-use rune_kit::{Placement, PopupItem, PopupList};
+use rune_kit_core::{Placement, PopupItem, PopupList};
 
 use super::PROJECT_TRIGGER_KEY;
 use crate::{
@@ -36,7 +36,7 @@ pub(super) fn popover(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
         .min(options.len().saturating_sub(1));
     let active_key = (!options.is_empty()).then(|| ui::option_key(HOME_PROJECT_LIST, active_idx));
 
-    let search = rune_kit::TextInput::new(&desktop.widgets.home_project_query)
+    let search = rune_kit_core::TextInput::new(&desktop.widgets.home_project_query)
         .placeholder("Search projects...")
         .leading_icon(&ui::SEARCH)
         .width(None)
@@ -115,7 +115,7 @@ pub(super) fn popover(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
 fn add_project_row(theme: &Theme) -> El {
     ui::list_row("home-project-add", "Add project")
         .leading_icon(&ui::FOLDER_PLUS)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut Tx| {
             desktop.close_home_project_picker(Some(tx));
             desktop.project_pick_folder(tx);
         })
@@ -159,8 +159,8 @@ fn picker_item(
             let mut trailing = row().gap(S4).center_y();
             if let Some(env) = remote_env {
                 trailing = trailing.child(
-                    rune_kit::Badge::new(env)
-                        .variant(rune_kit::BadgeVariant::Subtle)
+                    rune_kit_core::Badge::new(env)
+                        .variant(rune_kit_core::BadgeVariant::Subtle)
                         .build(&theme.kit)
                         .a11y_hidden(),
                 );

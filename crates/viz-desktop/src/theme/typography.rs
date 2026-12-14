@@ -1,7 +1,7 @@
 //! Typography scale and syntax highlighting for [`Theme`](super::Theme).
 
 use rune::{Color, TextStyle};
-use rune_kit::{
+use rune_kit_core::{
     Kit,
     syntax::{Syntax, SyntaxTheme},
 };
@@ -25,7 +25,7 @@ pub(super) struct Typography {
 }
 
 impl Typography {
-    /// Maps the scheme's syntax roles onto every token kind `rune-kit`
+    /// Maps the scheme's syntax roles onto every token kind `rune-kit-core`
     /// highlights.
     pub(super) fn highlight(kit: &Kit, syntax: &viz_config::theme::Syntax<Color>) -> SyntaxTheme {
         [

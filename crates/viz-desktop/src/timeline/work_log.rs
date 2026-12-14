@@ -3,7 +3,7 @@
 //! driven by [`viz_transcript::present`].
 
 use rune::{El, Icon, Tx, col, el, icon, row, text};
-use rune_kit::{ButtonVariant, ProgressCircle};
+use rune_kit_core::{ButtonVariant, ProgressCircle};
 use viz_transcript::present::{
     ToolAction, describe_tool, format_clock_hm, format_session_reference, format_thought_label,
 };
@@ -217,7 +217,7 @@ pub fn work_group_header_row(
     let mut trigger = ui::disclosure(base, open, theme)
         .hover(rune::Color::TRANSPARENT)
         .label(group.summary.clone())
-        .on_press_tx(super::toggle_fold(toggle_key, default_open, Some(anchor)))
+        .on_press(super::toggle_fold(toggle_key, default_open, Some(anchor)))
         .child(
             row()
                 .gap(S4)
@@ -333,7 +333,7 @@ impl ThoughtHeader<'_> {
             head = ui::disclosure(head, self.expansion == Expansion::Expanded, theme)
                 .hover(rune::Color::TRANSPARENT)
                 .label(self.label)
-                .on_press_tx(super::toggle_fold(
+                .on_press(super::toggle_fold(
                     self.key.to_owned(),
                     false,
                     Some(header_key),
@@ -462,7 +462,7 @@ fn tool_header(desktop: &Desktop, tool: &ToolRow, expansion: Expansion, theme: &
     let mut lead = tool_lead(tool, &pres, &full_label, expansion, theme);
     for session_id in tool.record.sessions() {
         lead = lead.child(
-            rune_kit::Badge::new(format_session_reference(session_id, subagents))
+            rune_kit_core::Badge::new(format_session_reference(session_id, subagents))
                 .build(&theme.kit)
                 .key(format!("session-{session_id}")),
         );
@@ -513,7 +513,7 @@ fn attach_tool_header_action(
         return ui::disclosure(head, expansion == Expansion::Expanded, theme)
             .hover(rune::Color::TRANSPARENT)
             .label(full_label)
-            .on_press_tx(super::toggle_fold(
+            .on_press(super::toggle_fold(
                 tool.key.clone(),
                 false,
                 Some(format!("{}-row", tool.key)),
@@ -530,7 +530,7 @@ fn attach_tool_header_action(
         .hover_group()
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-        .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.timeline_open_file_preview(preview_path.clone(), preview_lines, tx);
         })
         .child(file_preview::row_preview_cue(theme))
@@ -565,11 +565,11 @@ fn wrap_subagent_cancel_actions(
     for session_id in cancellable {
         let cancel_id = session_id.clone();
         line = line.child(
-            rune_kit::Button::new("Cancel")
+            rune_kit_core::Button::new("Cancel")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .icon(&ui::CIRCLE_STOP)
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_cancel_subagent(cancel_id.clone(), tx);
                 })
                 .build(&theme.kit)

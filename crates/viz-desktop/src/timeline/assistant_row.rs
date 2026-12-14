@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use rune::{Color, El, TextStyle, Tx, col, icon, row, text};
-use rune_kit::{IconButtonVariant, Markdown, MarkdownStyle};
+use rune_kit_core::{IconButtonVariant, Markdown, MarkdownStyle};
 use viz_transcript::present::{format_clock_hm, format_cost, format_duration};
 
 use super::user_row::copy_morph_button;
@@ -122,11 +122,11 @@ pub fn turn_footer(
     if !answer.is_empty() {
         let reply_source = answer.clone();
         bar = bar.child(
-            rune_kit::IconButton::new(&ui::REPLY)
+            rune_kit_core::IconButton::new(&ui::REPLY)
                 .help("Reply to this response")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_reply_to(&reply_source, tx);
                 })
                 .build(&theme.kit)
@@ -233,7 +233,7 @@ fn assistant_markdown_style(theme: &Theme) -> MarkdownStyle {
 )]
 fn code_frame_card(
     card: El,
-    frame: &rune_kit::CodeFrame<'_>,
+    frame: &rune_kit_core::CodeFrame<'_>,
     msg_key: &str,
     copied_key: Option<&str>,
     theme: &Theme,
@@ -272,7 +272,7 @@ fn code_frame_card(
                 .truncate(),
         )
         .child(
-            rune_kit::IconButton::new(&ui::TEXT_WRAP)
+            rune_kit_core::IconButton::new(&ui::TEXT_WRAP)
                 .help(if frame.wrapped {
                     "Disable word wrap"
                 } else {
@@ -288,11 +288,11 @@ fn code_frame_card(
                 .key("wrap"),
         )
         .child(
-            rune_kit::IconButton::new(if is_copied { &ui::CHECK } else { &ui::COPY })
+            rune_kit_core::IconButton::new(if is_copied { &ui::CHECK } else { &ui::COPY })
                 .help("Copy code")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_copy_with_feedback(copy_id.clone(), code_source.clone(), tx);
                 })
                 .build(&theme.kit)

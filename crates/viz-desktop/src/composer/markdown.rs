@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use rune::{Color, Key, KeyEvent, Span, TextEdit};
-use rune_kit::syntax::highlight;
+use rune_kit_core::syntax::Highlighter;
 use viz_draft_markdown::{
     EnterMode, IndentDirection, Outline, SpanKind, TabOutcome, TextReplacement, toggle_wrap,
     wrap_selection,
@@ -65,7 +65,8 @@ impl DraftOutline {
             if !fence.body.is_empty()
                 && let Some(body) = edit.text.get(fence.body.clone())
             {
-                let syntax = highlight(fence.info.split_whitespace().next(), body);
+                let syntax =
+                    Highlighter::builtin().highlight(fence.info.split_whitespace().next(), body);
                 decorations.spans.extend(
                     theme
                         .highlight

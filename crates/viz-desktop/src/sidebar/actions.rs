@@ -1,7 +1,7 @@
 //! Sidebar delete confirmation dialogs.
 
 use rune::El;
-use rune_kit::ButtonVariant;
+use rune_kit_core::ButtonVariant;
 
 use crate::{app::Desktop, state::SidebarEdit, theme::Theme, ui::DialogForm};
 

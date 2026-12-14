@@ -4,7 +4,7 @@ mod actions;
 mod page;
 
 use rune::{El, Icon, KeyEvent, ScrollSpec, Span, Tx, col, el, icon, rich, row, text};
-use rune_kit::TextInput;
+use rune_kit_core::TextInput;
 use viz_client::commands::CommandId;
 
 use crate::{
@@ -119,7 +119,7 @@ fn result_row(result: PaletteRow<'_>, active: bool, desktop: &Desktop, theme: &T
         .leading(mark)
         .highlighted(active)
         .focus_ring_for(FIELD)
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.palette_choose(choice, tx);
         });
     if let PaletteRow::Message(hit) = result {
@@ -279,7 +279,7 @@ fn sheet<S: 'static>(
     .transition(motion::dialog())
     .modal(true, close);
     layer.push(
-        rune_kit::scrim("palette-scrim", |_: &mut S| {})
+        rune_kit_core::scrim("palette-scrim", |_: &mut S| {})
             .fill(theme.scrim)
             .transition(motion::scrim())
             .a11y_hidden(),

@@ -2,7 +2,7 @@
 //! elements.
 
 use rune::{El, GrowthSpec, Icon, TextStyle, Tx, icon, row};
-use rune_kit::{Kit, RollingText};
+use rune_kit_core::{Kit, RollingText};
 
 use super::tokens::{FOLD_FEATHER, QUICK, REFLOW, SETTLE, SNAP};
 use crate::theme::{S6, Theme};
@@ -50,7 +50,7 @@ pub enum RollingAlign {
     Trailing,
 }
 
-/// Zero-bounce rolling numeric label built on [`rune_kit::RollingText`].
+/// Zero-bounce rolling numeric label built on [`rune_kit_core::RollingText`].
 pub struct RollingCount {
     key: String,
     label: String,

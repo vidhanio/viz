@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use rune::{AppHandle, ImageCache, TextEdit, Tx, image::Image};
-use rune_kit::{ImageZoom, ToastStack, shell::PaneState};
+use rune_kit_core::{ImageZoom, ToastStack, shell::PaneState};
 use viz_client::{
     LiveConnection, SessionHandle,
     protocol::{BlobDigest, ThreadId},
@@ -106,7 +106,7 @@ impl OpenThreadMedia {
     }
 }
 
-/// Stateful Rune and `rune-kit` widget controllers kept outside the pure
+/// Stateful Rune and `rune-kit-core` widget controllers kept outside the pure
 /// [`Model`].
 pub struct ShellWidgets {
     pub request_edit: TextEdit,
@@ -130,7 +130,7 @@ pub struct ShellWidgets {
     /// Attachment image lightbox zoom and pan controller.
     pub image_zoom: ImageZoom,
     /// Open file or attachment preview overlay, if any. Its text is tokenized
-    /// with `rune_kit::syntax`, so it is view state, not replica state.
+    /// with `rune_kit_core::syntax`, so it is view state, not replica state.
     pub file_preview: Option<crate::timeline::file_preview::FilePreview>,
     /// Resizable, collapsible sidebar pane: the only runtime copy of its
     /// open state and width. [`Prefs`] persists it across launches.
@@ -141,7 +141,7 @@ pub struct ShellWidgets {
     /// Coalesced toast stack with hover and hidden-window timer pause.
     pub toasts: ToastStack<ToastContent>,
     /// Toasts whose close button was pressed, dismissed on the next poll
-    /// (`rune_kit::Toast::on_close` runs without a [`Tx`]).
+    /// (`rune_kit_core::Toast::on_close` runs without a [`Tx`]).
     pub closed_toasts: Vec<u64>,
     /// Context menu Rune asked the app to draw because the platform has no
     /// native pop-up menus (Linux): text-field Cut/Copy/Paste, selected-text

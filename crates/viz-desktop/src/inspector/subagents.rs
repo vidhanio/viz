@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use rune::{El, Tx, col, row, text};
-use rune_kit::{IconButtonVariant, Placement};
+use rune_kit_core::{IconButtonVariant, Placement};
 use viz_client::{
     protocol::ThreadId,
     triage::{Attention, ThreadTriage as _},
@@ -171,11 +171,11 @@ impl SubagentRow<'_> {
         let task_id = self.agent.target.1;
         (self.standing.active() && self.agent.delivery.is_some() && desktop.model.connected()).then(
             || {
-                rune_kit::IconButton::new(&ui::STOP)
+                rune_kit_core::IconButton::new(&ui::STOP)
                     .help("Stop subagent")
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(Size::Micro.kit())
-                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                         desktop.timeline_cancel_child(task_id, tx);
                     })
                     .build(&theme.kit)
@@ -216,7 +216,7 @@ impl SubagentRow<'_> {
                 .0
                 .remote_from(desktop.model.core.owner())
                 .map(str::to_owned);
-            row_builder = row_builder.on_press_tx(move |desktop: &mut Desktop, tx| {
+            row_builder = row_builder.on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.widgets.subagent_hover = None;
                 desktop.timeline_open_thread_link(task_id, environment.clone(), tx);
             });

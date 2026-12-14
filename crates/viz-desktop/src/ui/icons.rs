@@ -242,8 +242,8 @@ pub fn harness_mark(harness: Option<(&str, &str)>, active: bool, theme: &Theme) 
     }
 }
 
-/// Maps `rune-kit`'s internal glyphs onto Lucide icons.
-pub fn kit_glyphs(glyph: &mut rune_kit::Glyphs) {
+/// Maps `rune-kit-core`'s internal glyphs onto Lucide icons.
+pub fn kit_glyphs(glyph: &mut rune_kit_core::Glyphs) {
     glyph.check = &CHECK;
     glyph.check_small = &CHECK;
     glyph.chevron_down = &CHEVRON_OPEN;
@@ -262,8 +262,8 @@ pub fn kit_glyphs(glyph: &mut rune_kit::Glyphs) {
     glyph.dash = &MINUS;
 }
 
-/// Swaps `rune-kit`'s shell sidebar icon for Lucide's [`SIDEBAR`] glyph.
+/// Swaps `rune-kit-core`'s shell sidebar icon for Lucide's [`SIDEBAR`] glyph.
 #[must_use]
 pub fn swap_kit_icon(icon: &Icon) -> Option<&'static Icon> {
-    (icon.name == rune_kit::shell::SIDEBAR.name).then_some(&SIDEBAR)
+    (icon.name == rune_kit_core::shell::SIDEBAR.name).then_some(&SIDEBAR)
 }

@@ -1,7 +1,7 @@
 //! Presence, directional view-switch, popover, and pane-slide transitions.
 
 use rune::{El, SpringPair, Transition};
-use rune_kit::shell::PaneMotion;
+use rune_kit_core::shell::PaneMotion;
 
 use super::tokens::{
     OVERLAY_SCALE, PANE_FADE_TAIL, PANE_MAX_DURATION, PANE_MIN_DURATION, PANE_REDUCED_FADE,

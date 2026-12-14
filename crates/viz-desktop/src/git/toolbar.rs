@@ -2,7 +2,7 @@
 //! or a linked worktree.
 
 use rune::{El, Icon, Tx, icon, text};
-use rune_kit::{Menu, MenuItem, Placement};
+use rune_kit_core::{Menu, MenuItem, Placement};
 use viz_client::protocol::{Project, ThreadId, WorktreeTarget};
 
 use crate::{
@@ -68,7 +68,7 @@ pub fn thread(desktop: &Desktop, theme: &'static Theme, layer: &mut Vec<El>) -> 
     };
     let mut trigger = trigger(THREAD_CHECKOUT, label, glyph, state, theme);
     if state != TriggerState::Disabled {
-        trigger = trigger.on_press_tx(toggle(Picker::ThreadCheckout, &project.path));
+        trigger = trigger.on_press(toggle(Picker::ThreadCheckout, &project.path));
     }
     let mismatch = worktree.is_none() && current_branch != branch;
     let trigger = if model.busy() {

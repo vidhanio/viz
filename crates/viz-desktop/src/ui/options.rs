@@ -1,10 +1,10 @@
 //! Option lists for [`super::combobox_shell`] pickers, on
-//! [`rune_kit::PopupList`]: the list builds only its mounted rows, scrolls the
+//! [`rune_kit_core::PopupList`]: the list builds only its mounted rows, scrolls the
 //! highlighted one into view, and moves the highlight with the pointer, while
 //! focus and typing stay in the picker's search field.
 
 use rune::{El, icon, row, text};
-use rune_kit::{PopupList, PopupRowMetrics};
+use rune_kit_core::{PopupList, PopupRowMetrics};
 
 use super::{CHECK, MENU_INSET};
 use crate::{
@@ -23,6 +23,7 @@ pub fn option_list(
 ) -> El {
     let mut kit = theme.overlay.clone();
     kit.metrics.popup_row = Some(PopupRowMetrics {
+        selected_fill: None,
         height: row_height,
         radius: RADIUS_XS,
     });

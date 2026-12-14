@@ -16,7 +16,7 @@ pub use ops::{INLINE_RENAME_INPUT, PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST};
 mod shelves;
 
 use rune::{El, TextStyle, col, row, text};
-use rune_kit::{ButtonVariant, IconButtonVariant};
+use rune_kit_core::{ButtonVariant, IconButtonVariant};
 
 use crate::{
     app::Desktop,
@@ -80,13 +80,13 @@ pub fn overlays(desktop: &Desktop, window_width: f32, theme: &Theme, layer: &mut
 /// main toolbar while the sidebar is collapsed.
 pub fn new_thread_button(desktop: &Desktop, size: Size, theme: &Theme) -> El {
     let model = &desktop.model;
-    rune_kit::IconButton::new(&ui::COMPOSE)
+    rune_kit_core::IconButton::new(&ui::COMPOSE)
         .help("New thread")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(size.kit())
         .shortcut(Bind::NewThread.label())
         .disabled(!model.connected() || model.selection.new_thread().is_some())
-        .on_press_tx(|desktop: &mut Desktop, tx| desktop.sidebar_new_thread(tx))
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| desktop.sidebar_new_thread(tx))
         .build(&theme.kit)
         .key("new-thread")
 }
@@ -129,12 +129,12 @@ fn utility_bar(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
     let model = &desktop.model;
     filter::combobox(desktop, theme, layer);
 
-    let add_project = rune_kit::IconButton::new(&ui::FOLDER_PLUS)
+    let add_project = rune_kit_core::IconButton::new(&ui::FOLDER_PLUS)
         .help("Add project")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .disabled(!model.connected())
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.project_pick_folder(tx);
         })
         .build(&theme.kit)
@@ -159,11 +159,11 @@ fn utility_bar(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
 }
 
 fn search_trigger(theme: &Theme) -> El {
-    let button = rune_kit::Button::new("Search")
+    let button = rune_kit_core::Button::new("Search")
         .icon(&ui::SEARCH)
         .variant(ButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.palette_toggle(tx);
         })
         .build(&theme.kit)
@@ -191,12 +191,12 @@ fn filter_trigger(desktop: &Desktop, theme: &Theme) -> El {
             format!("Filtered: {name}")
         }
     };
-    let button = rune_kit::IconButton::new(&ui::LIST_FILTER)
+    let button = rune_kit_core::IconButton::new(&ui::LIST_FILTER)
         .label(filter_tip.clone())
         .help(filter_tip)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.sidebar_toggle_project_filter(tx);
         })
         .build(&theme.kit)
@@ -237,11 +237,11 @@ fn active_filter_chip(desktop: &Desktop, theme: &Theme) -> Option<El> {
                     .truncate(),
             )
             .child(
-                rune_kit::IconButton::new(&ui::CLOSE)
+                rune_kit_core::IconButton::new(&ui::CLOSE)
                     .help("Clear filter")
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(Size::Tiny.kit())
-                    .on_press_tx(|desktop: &mut Desktop, tx| {
+                    .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
                         tx.instant();
                         desktop.sidebar_set_project_filter(ProjectFilter::All, tx);
                     })

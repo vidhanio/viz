@@ -15,7 +15,7 @@
 mod project_picker;
 
 use rune::{Align, Color, El, TextStyle, Transition, col, el, row, text};
-use rune_kit::ButtonVariant;
+use rune_kit_core::ButtonVariant;
 use viz_client::protocol::Project;
 
 use crate::{
@@ -128,7 +128,7 @@ fn state_a_hero(desktop: &Desktop, narrow: bool, theme: &Theme, layer: &mut Vec<
         .hover_group()
         .radius(RADIUS_SM)
         .px(S4)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.toggle_home_project_picker(tx);
         })
         .child(
@@ -207,7 +207,7 @@ fn state_b_hero(
         .hover_group()
         .radius(RADIUS_SM)
         .px(S4)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.start_without_project(tx);
         })
         .child(
@@ -247,7 +247,7 @@ fn state_b_inline_heading(project: &Project, open: bool, theme: &Theme) -> El {
         .hover_group()
         .radius(RADIUS_SM)
         .px(S4)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.toggle_home_project_picker(tx);
         })
         .child(
@@ -314,7 +314,7 @@ fn state_b_stacked_heading(
         .radius(RADIUS_SM)
         .px(S6)
         .py(S2)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.toggle_home_project_picker(tx);
         })
         .child(
@@ -357,21 +357,21 @@ fn state_b_stacked_heading(
 
 /// State C: Zero projects configured on first launch.
 fn zero_projects_hero(theme: &Theme) -> El {
-    let add = rune_kit::Button::new("Add project")
+    let add = rune_kit_core::Button::new("Add project")
         .variant(ButtonVariant::Submit)
         .control_size(Size::Default.kit())
         .icon(&ui::PLUS)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.project_pick_folder(tx);
         })
         .build(&theme.kit)
         .key("hero-add-project");
 
-    let without = rune_kit::Button::new("Start without a project")
+    let without = rune_kit_core::Button::new("Start without a project")
         .variant(ButtonVariant::Neutral)
         .control_size(Size::Default.kit())
         .icon(&ui::MESSAGE_SQUARE_DASHED)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.sidebar_new_thread_in(None, None, tx);
         })
         .build(&theme.kit)

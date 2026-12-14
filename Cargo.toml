@@ -99,7 +99,7 @@ viz-transcript = { path = "crates/viz-transcript" }
 viz-tui = { path = "crates/viz-tui" }
 
 rune = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-rune-kit = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+rune-kit-core = { default-features = false, git = "https://github.com/anomalyco/rune", branch = "dev" }
 rune-notify = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
 [workspace.lints.clippy]
@@ -155,9 +155,9 @@ unsafe_code = "deny"
 unused_qualifications = "warn"
 
 [patch.crates-io]
-accesskit_macos = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+naga = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 parley_engine = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+wgpu = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 winit = { git = "https://github.com/anomalyco/rune", branch = "dev" }

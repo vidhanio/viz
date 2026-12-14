@@ -211,11 +211,11 @@ fn legend(folder: bool, theme: &Theme) -> El {
 }
 
 fn header(title: &str, theme: &Theme) -> El {
-    let back = rune_kit::IconButton::new(&ui::ARROW_LEFT)
+    let back = rune_kit_core::IconButton::new(&ui::ARROW_LEFT)
         .help("Back")
-        .variant(rune_kit::IconButtonVariant::Ghost)
+        .variant(rune_kit_core::IconButtonVariant::Ghost)
         .control_size(Size::Compact.kit())
-        .on_press_tx(|desktop: &mut Desktop, tx| desktop.project_back(tx))
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| desktop.project_back(tx))
         .build(&theme.overlay);
     row()
         .px(S8)

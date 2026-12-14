@@ -2,7 +2,7 @@
 //! Markdown detail and drill-down link to the child thread.
 
 use rune::{El, Tx, col, icon, row, text};
-use rune_kit::{ButtonVariant, Markdown};
+use rune_kit_core::{ButtonVariant, Markdown};
 use viz_client::protocol::RunStatus;
 use viz_transcript::present::delegation_status;
 
@@ -140,7 +140,7 @@ fn task_result_heading(
 
     if has_detail {
         heading = ui::disclosure(heading, open, theme)
-            .on_press_tx(super::toggle_fold(fold_key, false, Some(header_key)))
+            .on_press(super::toggle_fold(fold_key, false, Some(header_key)))
             .child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
 
@@ -149,10 +149,10 @@ fn task_result_heading(
             .map(|child| (child, task.environment.clone()))
     }) {
         heading = heading.child(
-            rune_kit::Button::new("Open")
+            rune_kit_core::Button::new("Open")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_open_thread_link(child, Some(environment.clone()), tx);
                 })
                 .build(&theme.kit)

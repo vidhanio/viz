@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use rune::{Color, El, Key, KeyEvent, Tx, col, icon, row, text, text_input};
-use rune_kit::{IconButtonVariant, Placement};
+use rune_kit_core::{IconButtonVariant, Placement};
 use viz_client::{
     protocol::{ThreadStatus, ThreadSummary, TriageAction},
     triage::{Attention, Shelf, ThreadTriage as _},
@@ -103,7 +103,7 @@ pub(super) fn thread_card(
         card = card.description("Unread");
     }
     if !renaming {
-        card = card.on_press_tx(move |desktop: &mut Desktop, tx| {
+        card = card.on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.sidebar_hover_card(None, Some(tx));
             desktop.select_thread(id, Some(tx));
         });
@@ -216,11 +216,11 @@ fn hover_actions(thread: &ThreadSummary, shelf: Shelf, theme: &Theme) -> Option<
     let id = thread.id;
     let action_btn =
         |glyph: &'static rune::Icon, label: &'static str, action: TriageAction, undo| {
-            rune_kit::IconButton::new(glyph)
+            rune_kit_core::IconButton::new(glyph)
                 .help(label)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |desktop: &mut Desktop, tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.sidebar_triage(id, action.clone(), undo, tx);
                 })
                 .build(&theme.kit)

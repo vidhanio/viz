@@ -2,7 +2,7 @@
 //! search tool rows.
 
 use rune::{El, ScrollSpec, Tx, col, icon, row, text};
-use rune_kit::{ScrollBar, ScrollBarStyle};
+use rune_kit_core::{ScrollBar, ScrollBarStyle};
 use viz_client::protocol::SearchMatch;
 
 use super::file_preview::line_range;
@@ -27,8 +27,8 @@ pub fn search_inspector(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El 
         .center_y()
         .fill(theme.surface_recessed)
         .child(
-            rune_kit::Badge::new(&tool.summary)
-                .variant(rune_kit::BadgeVariant::Subtle)
+            rune_kit_core::Badge::new(&tool.summary)
+                .variant(rune_kit_core::BadgeVariant::Subtle)
                 .build(&theme.kit)
                 .key("query"),
         )
@@ -124,7 +124,7 @@ fn search_hit_row(desktop: &Desktop, index: usize, hit: &SearchMatch, theme: &Th
             .hover(theme.hover_wash)
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_open_url(&url, tx);
             });
     } else if let SearchMatch::File { target, .. } = hit {
@@ -136,7 +136,7 @@ fn search_hit_row(desktop: &Desktop, index: usize, hit: &SearchMatch, theme: &Th
             .hover(theme.hover_wash)
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_open_file_preview(path.clone(), lines, tx);
             });
     }

@@ -2,7 +2,7 @@
 //! and inline pickers.
 
 use rune::{Color, El, ScrollFade, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Keybind, Menu, MenuItem, Placement, ScrollBar, ScrollBarStyle, scrim};
+use rune_kit_core::{Keybind, Menu, MenuItem, Placement, ScrollBar, ScrollBarStyle, scrim};
 
 use super::rule;
 use crate::{
@@ -24,7 +24,7 @@ pub const MENU_WIDTH: f32 = 196.0;
 /// The shell every picker trigger shares: a ghost combobox row of `size` height
 /// that washes while hovered or open. Callers add the glyph, label, and
 /// [`picker_chevron`].
-pub fn picker_trigger(key: impl Into<String>, open: bool, size: Size, theme: &Theme) -> El {
+pub fn picker_trigger(key: impl rune::IntoMemoKey, open: bool, size: Size, theme: &Theme) -> El {
     row()
         .key(key)
         .role("combobox")
@@ -81,7 +81,7 @@ pub fn overlay_surface(el: El, radius: f32, theme: &Theme) -> El {
 ///
 /// The [`RADIUS_CONTROL`] corner is concentric with [`RADIUS_XS`] rows inset
 /// by [`MENU_INSET`], so list bodies should pad by exactly that inset.
-pub fn popover_frame(key: impl Into<String>, width: f32, theme: &Theme) -> El {
+pub fn popover_frame(key: impl rune::IntoMemoKey, width: f32, theme: &Theme) -> El {
     overlay_surface(
         col().key(key).w(width).clip_rounded(RADIUS_CONTROL),
         RADIUS_CONTROL,
@@ -95,7 +95,7 @@ pub fn popover_frame(key: impl Into<String>, width: f32, theme: &Theme) -> El {
 /// Dark mode steps up to `theme.surface_nested` so the child separates from its
 /// parent without an outer border; light mode relies on its `theme.hairline`
 /// edge.
-pub fn nested_popover_frame(key: impl Into<String>, width: f32, theme: &Theme) -> El {
+pub fn nested_popover_frame(key: impl rune::IntoMemoKey, width: f32, theme: &Theme) -> El {
     overlay_fill_surface(
         col().key(key).w(width).clip_rounded(RADIUS_CONTROL),
         RADIUS_CONTROL,
@@ -174,8 +174,8 @@ impl ComboboxShell {
         self
     }
 
-    /// Sets the top search input slot (typically `rune_kit::TextInput` with
-    /// `.plain()`).
+    /// Sets the top search input slot (typically `rune_kit_core::TextInput`
+    /// with `.plain()`).
     #[must_use]
     pub fn search(mut self, input: El) -> Self {
         self.search = Some(input);
@@ -276,7 +276,7 @@ impl ComboboxShell {
             .focus_return(anchor.key)
             .modal(true, close);
         layer.push(scrim(scrim_key, close));
-        layer.push(rune_kit::popover::anchored(
+        layer.push(rune_kit_core::popover::anchored(
             &theme.overlay,
             dialog,
             anchor.key,
@@ -286,7 +286,7 @@ impl ComboboxShell {
     }
 }
 
-/// Keyboard shortcut hint footer bar using `rune_kit::Keybind`.
+/// Keyboard shortcut hint footer bar using `rune_kit_core::Keybind`.
 ///
 /// Renders `hints` left-aligned; when `trailing` is `Some`, pushes that hint
 /// to the trailing edge with a flexible spacer.
@@ -328,7 +328,7 @@ fn hint_pair(keys: &[&str], name: &str, font: rune::TextStyle, theme: &Theme) ->
 
 /// Flat drawer tucked cleanly behind the composer's top border (`@`/`$`/`/`
 /// completion menus, approvals, questions).
-pub fn tucked_drawer(key: impl Into<String>, order: i16, body: El, theme: &Theme) -> El {
+pub fn tucked_drawer(key: impl rune::IntoMemoKey, order: i16, body: El, theme: &Theme) -> El {
     col()
         .key(key)
         .paint_order(order)
@@ -354,7 +354,12 @@ pub enum ScrollMode {
 
 /// Standard scroll viewport with linear `16pt` scroll edge fades, scroll
 /// anchoring, `12pt` reveal margin, and themed overlay scrollbar.
-pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, theme: &Theme) -> El {
+pub fn scroll_viewport(
+    key: impl rune::IntoMemoKey,
+    mode: ScrollMode,
+    content: El,
+    theme: &Theme,
+) -> El {
     col()
         .key(key)
         .w_full()
@@ -370,7 +375,7 @@ pub fn scroll_viewport(key: impl Into<String>, mode: ScrollMode, content: El, th
         .scroll_bar_styled(ScrollBarStyle::scroll_view(&theme.kit))
 }
 
-/// A full-screen flat image lightbox backed by `rune_kit::Preview`, zoomed
+/// A full-screen flat image lightbox backed by `rune_kit_core::Preview`, zoomed
 /// through [`crate::app::ShellWidgets::image_zoom`].
 pub struct Lightbox {
     pub scrim_key: &'static str,
@@ -395,7 +400,7 @@ impl Lightbox {
                 .fill(theme.scrim)
                 .transition(motion::scrim()),
         );
-        let viewer = rune_kit::Preview::new(
+        let viewer = rune_kit_core::Preview::new(
             |desktop: &mut Desktop| &mut desktop.widgets.image_zoom,
             self.natural,
             self.picture,

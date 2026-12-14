@@ -2,7 +2,7 @@
 //! word-level change highlights and `"Open diff"` actions.
 
 use rune::{El, ScrollSpec, Span, Tx, col, icon, rich, row, text};
-use rune_kit::{
+use rune_kit_core::{
     IconButtonVariant, ScrollBar, ScrollBarStyle,
     diff::{FileDiff, LineKind},
 };
@@ -181,22 +181,22 @@ fn diff_header(
         )
         .child(ui::diff_stat(diff.added, diff.removed, theme))
         .child(
-            rune_kit::Button::new("Open file")
-                .variant(rune_kit::ButtonVariant::GhostMuted)
+            rune_kit_core::Button::new("Open file")
+                .variant(rune_kit_core::ButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .icon(&ui::FILE)
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_open_file_preview(open_path.clone(), None, tx);
                 })
                 .build(&theme.kit)
                 .key("open-file"),
         )
         .child(
-            rune_kit::IconButton::new(&ui::COPY)
+            rune_kit_core::IconButton::new(&ui::COPY)
                 .help("Copy patch")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     let Some(transcript) = desktop.model.transcript() else {
                         return;
                     };
@@ -237,7 +237,7 @@ fn diff_header(
         )
 }
 
-fn diff_line(line: &rune_kit::diff::Line, theme: &Theme) -> El {
+fn diff_line(line: &rune_kit_core::diff::Line, theme: &Theme) -> El {
     let (sign, sign_ink, wash, word_wash, ink) = match line.kind {
         LineKind::Added => (
             "+",

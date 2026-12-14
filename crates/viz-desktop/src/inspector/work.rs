@@ -3,7 +3,7 @@
 //! one without stopping the turn.
 
 use rune::{El, Tx, row, text};
-use rune_kit::IconButtonVariant;
+use rune_kit_core::IconButtonVariant;
 use viz_client::protocol::WorkItem;
 use viz_transcript::present::{WorkRow, live_work, live_work_heading};
 
@@ -59,11 +59,11 @@ fn work_row(desktop: &Desktop, work: &WorkRow<'_>, index: usize, theme: &Theme) 
     if work.cancellable && desktop.model.connected() {
         let item = work.item.clone();
         trailing = trailing.child(
-            rune_kit::IconButton::new(&ui::STOP)
+            rune_kit_core::IconButton::new(&ui::STOP)
                 .help("Cancel without stopping the turn")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_cancel_work(item.clone(), tx);
                 })
                 .build(&theme.kit)

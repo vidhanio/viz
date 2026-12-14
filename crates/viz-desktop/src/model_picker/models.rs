@@ -27,7 +27,7 @@ pub(super) fn column(desktop: &Desktop, list: &PickerList<'_>, theme: &Theme) ->
     let preview = list.preview(state).map(|row| row.model.clone());
     let keyboard = state.column == PickerColumn::Models;
     let search = {
-        let input = rune_kit::TextInput::new(&desktop.widgets.model_query)
+        let input = rune_kit_core::TextInput::new(&desktop.widgets.model_query)
             .placeholder("Search models…")
             .leading_icon(&ui::SEARCH)
             .width(None)
@@ -125,7 +125,7 @@ fn model_row(
     let key = model.model.row_key();
     let mut trailing = row().gap(S6).center_y();
     if model.disabled {
-        trailing = trailing.child(rune_kit::Badge::new("Unavailable").build(&theme.kit));
+        trailing = trailing.child(rune_kit_core::Badge::new("Unavailable").build(&theme.kit));
     }
     let star = if model.favorite {
         &ui::STAR_FILLED
@@ -139,15 +139,15 @@ fn model_row(
     };
     let fav_model = model.model.clone();
     trailing = trailing.child(
-        rune_kit::IconButton::new(star)
+        rune_kit_core::IconButton::new(star)
             .label(if model.favorite {
                 "Remove from favorites"
             } else {
                 "Add to favorites"
             })
-            .variant(rune_kit::IconButtonVariant::GhostMuted)
+            .variant(rune_kit_core::IconButtonVariant::GhostMuted)
             .control_size(crate::theme::Size::Micro.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                 desktop.model_picker_toggle_favorite(&fav_model, tx);
             })
             .build(&theme.kit)
@@ -162,7 +162,8 @@ fn model_row(
             .group_opacity(rest, 1.0),
     );
     if let Some(hint) = hint {
-        trailing = trailing.child(rune_kit::Keybind::new(&[hint.to_string()]).build(&theme.kit));
+        trailing =
+            trailing.child(rune_kit_core::Keybind::new(&[hint.to_string()]).build(&theme.kit));
     }
     let mut item = ui::list_row(key, model.label)
         .leading(
@@ -182,7 +183,7 @@ fn model_row(
     }
     if !model.disabled {
         let chosen = model.model.clone();
-        item = item.on_press_tx(move |desktop: &mut Desktop, tx| {
+        item = item.on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.model_picker_choose(&chosen, tx);
         });
     }
@@ -216,7 +217,7 @@ fn fold(key: &str, expanded: bool, hidden: usize, theme: &Theme) -> El {
         .label(&label)
         .focusable(false)
         .preserve_focus_on_press(true)
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.model_picker_toggle_fold(fold_key.clone(), tx);
         })
         .child(ui::disclosure_chevron(expanded, ICON_SMALL, theme))

@@ -22,7 +22,7 @@ mod rail;
 
 use actions::{MODEL_FIELD as FIELD, MODEL_LIST, PickerKey};
 use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
-use rune_kit::{Placement, scrim};
+use rune_kit_core::{Placement, scrim};
 
 use crate::{
     app::Desktop,
@@ -83,7 +83,7 @@ pub fn trigger_button(
         .label("Model")
         .a11y_value(label)
         .shrink()
-        .on_press_tx(|desktop: &mut Desktop, tx| desktop.model_picker_toggle(Some(tx)))
+        .on_press(|desktop: &mut Desktop, tx: &mut Tx| desktop.model_picker_toggle(Some(tx)))
         .child(
             icon(ui::harness_icon(scope.harness), ICON_SMALL + S4)
                 .color(theme.text)
@@ -182,7 +182,7 @@ fn popover(desktop: &Desktop, window: [f32; 2], theme: &Theme, layer: &mut Vec<E
             .gap(S8)
             .center_y()
             .child(
-                rune_kit::SegmentedControl::new(
+                rune_kit_core::SegmentedControl::new(
                     &["Standard", "Fast"],
                     Some(usize::from(speed.is_fast)),
                 )
@@ -200,7 +200,7 @@ fn popover(desktop: &Desktop, window: [f32; 2], theme: &Theme, layer: &mut Vec<E
         .modal(true, close)
         .focus_return(TRIGGER);
     layer.push(scrim("model-scrim", close));
-    layer.push(rune_kit::popover::anchored(
+    layer.push(rune_kit_core::popover::anchored(
         &theme.overlay,
         frame,
         TRIGGER,

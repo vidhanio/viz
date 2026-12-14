@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use rune::{Color, El, Tx, col, el, icon, row, text};
-use rune_kit::{FileNode, FileTree, IconButtonVariant, TreeModel};
+use rune_kit_core::{FileNode, FileTree, IconButtonVariant, TreeModel};
 use viz_client::protocol::{GitChangesFile, GitFileKind, GitLineStats};
 
 use super::collapsible_section;
@@ -212,7 +212,7 @@ fn section_trailing(
             .all(|key| desktop.model.is_fold_open(key, true));
         let next_expand = !all_open;
         strip = strip.child(
-            rune_kit::IconButton::new(if all_open {
+            rune_kit_core::IconButton::new(if all_open {
                 &ui::MINIMIZE2
             } else {
                 &ui::FOLDER_TREE
@@ -224,7 +224,7 @@ fn section_trailing(
             })
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_toggle_changed_folders(folder_keys.clone(), next_expand, tx);
             })
             .build(&theme.kit)
@@ -314,7 +314,7 @@ fn change_group(
         theme,
     )
     .label(format!("{title} ({})", files.len()))
-    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+    .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
         desktop.timeline_toggle_fold(&toggle_key, true, None, Some(tx));
     })
     .child(ui::disclosure_chevron(open, ICON_SMALL, theme))
@@ -437,7 +437,7 @@ fn folder_row(
         .radius(RADIUS_SM);
     ui::disclosure(base, open, theme)
         .label(format!("Folder {}", node.name))
-        .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.timeline_toggle_fold(&toggle_key, true, Some(anchor.clone()), Some(tx));
         })
         .child(ui::disclosure_chevron(open, ICON_SMALL, theme))
@@ -512,7 +512,7 @@ fn file_row(
             .hover_group()
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_open_file_preview(open_path.clone(), None, tx);
             });
     }

@@ -3,7 +3,7 @@
 //! lightbox for images), plus `file://` link parsing.
 
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, rich, row, text};
-use rune_kit::{IconButtonVariant, ScrollBar, ScrollBarStyle};
+use rune_kit_core::{IconButtonVariant, ScrollBar, ScrollBarStyle};
 
 use crate::{
     app::Desktop,
@@ -64,15 +64,15 @@ pub struct PreviewLines {
 #[derive(Debug, Clone)]
 pub struct PreviewLine {
     pub text: String,
-    pub highlights: Vec<rune_kit::syntax::Highlight>,
+    pub highlights: Vec<rune_kit_core::syntax::Highlight>,
 }
 
 impl PreviewLines {
     /// Tokenizes a received window and assigns theme-independent spans to
     /// lines.
     pub fn new(path: &str, text: &str, start: usize, count: usize) -> Self {
-        let language = rune_kit::syntax::lang_for_path(path);
-        let highlights = rune_kit::syntax::builtin(language, text);
+        let language = rune_kit_core::syntax::lang_for_path(path);
+        let highlights = rune_kit_core::syntax::Highlighter::builtin().highlight(language, text);
         let mut highlights = highlights.iter().peekable();
         let mut offset = 0;
         let rows = text
@@ -189,7 +189,7 @@ pub fn modal(
     };
 
     layer.push(
-        rune_kit::scrim_tx("file-preview-scrim", |desktop: &mut Desktop, tx| {
+        rune_kit_core::scrim_tx("file-preview-scrim", |desktop: &mut Desktop, tx| {
             desktop.timeline_close_file_preview(Some(tx));
         })
         .fill(theme.scrim)
@@ -410,7 +410,7 @@ fn header(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> El {
     }
 
     bar = bar.child(
-        rune_kit::IconButton::new(if copied { &ui::CHECK } else { &ui::COPY })
+        rune_kit_core::IconButton::new(if copied { &ui::CHECK } else { &ui::COPY })
             .help(if is_output {
                 "Copy full text"
             } else {
@@ -418,7 +418,7 @@ fn header(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> El {
             })
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 let source = if is_output {
                     match desktop
                         .widgets
@@ -442,11 +442,11 @@ fn header(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> El {
     bar = bar.children(file_action(desktop, preview, theme));
 
     bar.child(
-        rune_kit::IconButton::new(&ui::CLOSE)
+        rune_kit_core::IconButton::new(&ui::CLOSE)
             .help("Close (Esc)")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
-            .on_press_tx(|desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(|desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_close_file_preview(Some(tx));
             })
             .build(&theme.kit)
@@ -473,11 +473,11 @@ fn file_action(desktop: &Desktop, preview: &FilePreview, theme: &Theme) -> Optio
     };
     let request = preview.request;
     Some(
-        rune_kit::IconButton::new(glyph)
+        rune_kit_core::IconButton::new(glyph)
             .help(label)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Compact.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 if local {
                     desktop.timeline_open_local_file(request, tx);
                 } else {

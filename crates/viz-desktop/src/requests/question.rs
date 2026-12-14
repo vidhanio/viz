@@ -1,7 +1,7 @@
 //! Composer-attached editor for an ACP elicitation form.
 
 use rune::{El, KeyEvent, ScrollSpec, TextEdit, Tx, col, icon, row, text};
-use rune_kit::{ButtonVariant, IconButtonVariant, Markdown};
+use rune_kit_core::{ButtonVariant, IconButtonVariant, Markdown};
 use viz_client::{
     action::Action,
     protocol::{
@@ -131,11 +131,11 @@ fn action(
     theme: &Theme,
     handler: impl Fn(&mut Desktop, &mut Tx) + 'static,
 ) -> El {
-    rune_kit::Button::new(label)
+    rune_kit_core::Button::new(label)
         .variant(variant)
         .control_size(Size::Compact.kit())
         .disabled(disabled)
-        .on_press_tx(handler)
+        .on_press(handler)
         .build(&theme.kit)
 }
 
@@ -169,7 +169,7 @@ fn editor(
             );
     }
     if options.is_empty() {
-        let input = rune_kit::TextInput::new(&app.widgets.request_edit)
+        let input = rune_kit_core::TextInput::new(&app.widgets.request_edit)
             .label(label)
             .placeholder("Enter an answer")
             .width(None)
@@ -184,7 +184,7 @@ fn editor(
                 app.request_next(id, value, tx);
             })
             .build(&theme.kit);
-        return rune_kit::Field::new()
+        return rune_kit_core::Field::new()
             .label(label)
             .control(input)
             .build(&theme.kit);
@@ -217,13 +217,13 @@ fn editor(
                         .variant(ButtonVariant::Ghost)
                         .control_size(Size::Small.kit())
                         .state(if disabled {
-                            rune_kit::State::Disabled
+                            rune_kit_core::State::Disabled
                         } else if active {
-                            rune_kit::State::Pressed
+                            rune_kit_core::State::Pressed
                         } else {
-                            rune_kit::State::Rest
+                            rune_kit_core::State::Rest
                         })
-                        .on_press_tx(move |app: &mut Desktop, tx| {
+                        .on_press(move |app: &mut Desktop, tx: &mut Tx| {
                             select(app, id, kind, &value, tx);
                         })
                         .build(&theme.kit)
@@ -293,7 +293,7 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
         }))
         .child(rune::el().grow(1.0))
         .child(
-            rune_kit::IconButton::new(if collapsed {
+            rune_kit_core::IconButton::new(if collapsed {
                 &ui::CHEVRON_OPEN
             } else {
                 &ui::CHEVRON_UP
@@ -305,7 +305,7 @@ pub fn drawer(app: &Desktop, theme: &Theme) -> Option<El> {
             })
             .variant(IconButtonVariant::Ghost)
             .control_size(Size::Compact.kit())
-            .on_press_tx(move |app: &mut Desktop, tx| app.toggle_request_collapse(id, tx))
+            .on_press(move |app: &mut Desktop, tx: &mut Tx| app.toggle_request_collapse(id, tx))
             .build(&theme.kit),
         );
     let mut content = col()
@@ -390,7 +390,7 @@ fn url_header(id: HarnessRequestId, title: &str, collapsed: bool, theme: &Theme)
         .child(text(title).font(theme.small).color(theme.text))
         .child(rune::el().grow(1.0))
         .child(
-            rune_kit::IconButton::new(if collapsed {
+            rune_kit_core::IconButton::new(if collapsed {
                 &ui::CHEVRON_OPEN
             } else {
                 &ui::CHEVRON_UP
@@ -402,7 +402,7 @@ fn url_header(id: HarnessRequestId, title: &str, collapsed: bool, theme: &Theme)
             })
             .variant(IconButtonVariant::Ghost)
             .control_size(Size::Compact.kit())
-            .on_press_tx(move |app: &mut Desktop, tx| app.toggle_request_collapse(id, tx))
+            .on_press(move |app: &mut Desktop, tx: &mut Tx| app.toggle_request_collapse(id, tx))
             .build(&theme.kit),
         )
 }

@@ -1,7 +1,7 @@
 //! Unlaunched thread draft cards and empty/loading primary shelf states.
 
 use rune::{Align, El, col, icon, row, text};
-use rune_kit::IconButtonVariant;
+use rune_kit_core::IconButtonVariant;
 
 use crate::{
     app::Desktop,
@@ -57,11 +57,11 @@ pub(super) fn draft_card(desktop: &Desktop, draft: &DraftPreview, theme: &Theme)
                         .min_w(0.0),
                 )
                 .child(
-                    rune_kit::IconButton::new(&ui::CLOSE)
+                    rune_kit_core::IconButton::new(&ui::CLOSE)
                         .help("Discard draft")
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(Size::Tiny.kit())
-                        .on_press_tx(move |desktop: &mut Desktop, tx| {
+                        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                             desktop.discard_draft(id, tx);
                         })
                         .build(&theme.kit)
@@ -116,7 +116,7 @@ pub(super) fn draft_card(desktop: &Desktop, draft: &DraftPreview, theme: &Theme)
             .press(theme.pressed_wash)
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-            .on_press_tx(move |desktop: &mut Desktop, tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                 desktop.open_draft(id, tx);
             });
     }
@@ -158,10 +158,10 @@ pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
         ProjectFilter::All => (
             "No active threads".to_owned(),
             model.connected().then(|| {
-                rune_kit::Button::new("Start a new thread")
-                    .variant(rune_kit::ButtonVariant::Ghost)
+                rune_kit_core::Button::new("Start a new thread")
+                    .variant(rune_kit_core::ButtonVariant::Ghost)
                     .control_size(Size::Micro.kit())
-                    .on_press_tx(|desktop: &mut Desktop, tx| {
+                    .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
                         desktop.sidebar_new_thread(tx);
                     })
                     .build(&theme.kit)
@@ -202,10 +202,10 @@ pub(super) fn empty_primary_state(desktop: &Desktop, theme: &Theme) -> El {
 }
 
 fn clear_filter_button(theme: &Theme) -> El {
-    rune_kit::Button::new("Clear filter")
-        .variant(rune_kit::ButtonVariant::Ghost)
+    rune_kit_core::Button::new("Clear filter")
+        .variant(rune_kit_core::ButtonVariant::Ghost)
         .control_size(Size::Micro.kit())
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             tx.instant();
             desktop.sidebar_set_project_filter(ProjectFilter::All, tx);
         })

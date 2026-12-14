@@ -2,7 +2,7 @@
 //! (`416pt` max height with bottom fade) Markdown plans with overflow actions.
 
 use rune::{El, Tx, col, el, icon, row, text};
-use rune_kit::{IconButtonVariant, Markdown, Menu, MenuItem, Placement};
+use rune_kit_core::{IconButtonVariant, Markdown, Menu, MenuItem, Placement};
 use viz_client::protocol::{PlanContent, PlanEntry, PlanPriority, PlanStatus};
 
 use crate::{
@@ -36,8 +36,8 @@ pub fn plan_card(desktop: &Desktop, plan: &PlanRow, theme: &Theme) -> El {
         .center_y()
         .fill(theme.surface_recessed)
         .child(
-            rune_kit::Badge::new("Plan")
-                .variant(rune_kit::BadgeVariant::Accent)
+            rune_kit_core::Badge::new("Plan")
+                .variant(rune_kit_core::BadgeVariant::Accent)
                 .build(&theme.kit)
                 .key("plan-badge"),
         )
@@ -116,7 +116,7 @@ fn plan_menu_key(plan_key: &str) -> String {
 fn plan_menu_trigger(desktop: &Desktop, plan: &PlanRow, theme: &Theme) -> El {
     let menu_open = desktop.model.timeline.open_plan_menu.as_deref() == Some(plan.key.as_str());
     let toggle_key = plan.key.clone();
-    rune_kit::IconButton::new(&ui::MORE)
+    rune_kit_core::IconButton::new(&ui::MORE)
         .help("Plan actions")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
@@ -212,7 +212,7 @@ fn checklist_body(steps: &[PlanEntry], theme: &Theme) -> El {
                 );
             if step.priority == PlanPriority::High && step.status != PlanStatus::Completed {
                 step_row = step_row.child(
-                    rune_kit::Badge::new("High")
+                    rune_kit_core::Badge::new("High")
                         .build(&theme.kit)
                         .key("priority"),
                 );
@@ -264,19 +264,19 @@ fn markdown_body(desktop: &Desktop, key: &str, source: &str, theme: &Theme) -> E
         .py(S6)
         .center()
         .child(
-            rune_kit::Button::new(if expanded {
+            rune_kit_core::Button::new(if expanded {
                 "Collapse plan"
             } else {
                 "Expand plan"
             })
-            .variant(rune_kit::ButtonVariant::GhostMuted)
+            .variant(rune_kit_core::ButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
             .icon(if expanded {
                 &ui::CHEVRON_UP
             } else {
                 &ui::CHEVRON_OPEN
             })
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_toggle_fold(
                     &toggle_key,
                     false,

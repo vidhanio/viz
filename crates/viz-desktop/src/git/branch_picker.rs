@@ -1,7 +1,7 @@
 //! Paged checkout ref search and worktree base selection.
 
 use rune::{El, ScrollSpec, col};
-use rune_kit::Placement;
+use rune_kit_core::Placement;
 
 use crate::{
     app::Desktop,
@@ -40,7 +40,7 @@ fn picker(desktop: &Desktop, theme: &'static Theme) -> ui::ComboboxShell {
     let git = &desktop.model.git;
     let count = git.branch_choice_count();
     let active = git.branch_target_key();
-    let search = rune_kit::TextInput::new(&desktop.widgets.git_query)
+    let search = rune_kit_core::TextInput::new(&desktop.widgets.git_query)
         .placeholder("Search refs…")
         .leading_icon(&ui::SEARCH)
         .width(None)
@@ -78,7 +78,7 @@ fn picker(desktop: &Desktop, theme: &'static Theme) -> ui::ComboboxShell {
         ))
     };
     shell = shell.footer(
-        rune_kit::Switch::new(git.remote_base)
+        rune_kit_core::Switch::new(git.remote_base)
             .label("Start from remote")
             .on_toggle_tx(|desktop: &mut Desktop, tx| desktop.git_toggle_remote_base(tx))
             .build(&theme.kit),
@@ -171,7 +171,7 @@ fn branch_row(desktop: &Desktop, choice: &BranchChoice, theme: &Theme) -> El {
         row = row.leading_icon(&ui::GIT_BRANCH_PLUS);
     }
     let action = choice.action.clone();
-    row.on_press_tx(move |desktop: &mut Desktop, tx| {
+    row.on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
         apply_choice(desktop, &action, tx);
     })
     .build(theme)

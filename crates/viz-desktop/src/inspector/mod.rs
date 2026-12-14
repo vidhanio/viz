@@ -8,7 +8,7 @@ mod subagents;
 mod work;
 
 use rune::{El, Tx, col, el, icon, row, text};
-use rune_kit::IconButtonVariant;
+use rune_kit_core::IconButtonVariant;
 use viz_client::protocol::{PlanContent, PlanPriority, PlanStatus};
 use viz_transcript::present::format_tokens;
 
@@ -83,12 +83,12 @@ fn header(theme: &Theme) -> El {
                 .truncate(),
         )
         .child(
-            rune_kit::IconButton::new(&ui::CLOSE)
+            rune_kit_core::IconButton::new(&ui::CLOSE)
                 .help("Close inspector")
                 .shortcut(Bind::Inspector.label())
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(|desktop: &mut Desktop, tx| desktop.inspector_toggle_pane(tx))
+                .on_press(|desktop: &mut Desktop, tx: &mut Tx| desktop.inspector_toggle_pane(tx))
                 .build(&theme.kit)
                 .key("inspector-close")
                 .no_window_drag(),
@@ -127,7 +127,7 @@ fn collapsible_section(
         theme,
     )
     .label(format!("{label} section"))
-    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+    .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
         desktop.timeline_toggle_fold(&toggle_key, default_open, None, Some(tx));
     })
     .child(ui::disclosure_chevron(open, ICON_SMALL, theme))
@@ -361,18 +361,18 @@ fn workspace(desktop: &Desktop, theme: &Theme) -> Option<El> {
             &ui::FOLDER
         })
         .trailing(ui::lead(icon(copy_glyph, ICON_MD).color(copy_color), 18.0))
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.timeline_copy_with_feedback(COPY_CWD_KEY.into(), copy_path.clone(), tx);
         })
         .build(theme);
 
     let trailing = desktop.model.core.same_host().then(|| {
         let open_path = path.clone();
-        rune_kit::IconButton::new(&ui::EXTERNAL_LINK)
+        rune_kit_core::IconButton::new(&ui::EXTERNAL_LINK)
             .help("Open folder")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.inspector_open_local_dir(open_path.clone(), tx);
             })
             .build(&theme.kit)

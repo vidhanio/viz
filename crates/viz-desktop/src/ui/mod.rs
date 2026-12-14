@@ -19,7 +19,7 @@ mod row;
 mod surface;
 
 use rune::{Color, El, Key, KeyEvent, Tx, el, text};
-use rune_kit::Loader;
+use rune_kit_core::Loader;
 
 pub use self::{
     badge::{Tone, diff_stat, diff_stat_rolling, dot, toggle_tint, with_tooltip},
@@ -75,7 +75,7 @@ pub enum NavKey {
 /// Keycaps for `chord` in an overlay surface.
 #[must_use]
 pub fn keybind(chord: Bind, theme: &Theme) -> El {
-    rune_kit::Keybind::new(&chord.keycaps()).build(&theme.overlay)
+    rune_kit_core::Keybind::new(&chord.keycaps()).build(&theme.overlay)
 }
 
 /// A horizontal hairline across its parent, snapped to whole device pixels.
@@ -114,7 +114,7 @@ pub fn drag_guard(key: &str) -> El {
     el().key(key).no_window_drag().a11y_hidden()
 }
 
-/// Circular ring spinner (`rune_kit::Loader`), paused at 12 o'clock under
+/// Circular ring spinner (`rune_kit_core::Loader`), paused at 12 o'clock under
 /// reduced motion.
 #[must_use]
 pub fn radar(size: f32, color: Color, theme: &Theme) -> El {

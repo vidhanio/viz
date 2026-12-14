@@ -1,7 +1,7 @@
 //! Thread toolbar.
 
 use rune::{El, icon, row, text};
-use rune_kit::shell::Toolbar;
+use rune_kit_core::shell::Toolbar;
 use viz_client::protocol::ThreadId;
 
 use crate::{
@@ -87,19 +87,23 @@ pub fn toolbar(desktop: &Desktop, theme: &'static Theme, overlays: &mut Vec<El>)
                 .press(theme.pressed_wash)
                 .focusable(true)
                 .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-                .on_press_tx(|desktop: &mut Desktop, tx| desktop.inspector_open_pane(tx))
+                .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
+                    desktop.inspector_open_pane(tx);
+                })
                 .child(git::stat(status.changes.stats, theme)),
         );
     }
     if model.selection.selected().is_some() {
         toolbar = toolbar.trailing(
-            rune_kit::IconButton::new(&ui::PANEL_RIGHT)
+            rune_kit_core::IconButton::new(&ui::PANEL_RIGHT)
                 .help("Toggle inspector")
                 .shortcut(Bind::Inspector.label())
-                .variant(rune_kit::IconButtonVariant::GhostMuted)
+                .variant(rune_kit_core::IconButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
                 .expanded(desktop.widgets.inspector_pane.is_open())
-                .on_press_tx(|desktop: &mut Desktop, tx| desktop.inspector_toggle_pane(tx))
+                .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
+                    desktop.inspector_toggle_pane(tx);
+                })
                 .build(&theme.kit)
                 .a11y_value(if desktop.widgets.inspector_pane.is_open() {
                     "Open"
@@ -234,7 +238,7 @@ fn breadcrumb(desktop: &Desktop, parent: ThreadId, environment: Option<&str>, th
         .hover_group()
         .focusable(true)
         .focus_ring(HAIRLINE, S2, theme.accent)
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.timeline_open_thread_link(parent, target.clone(), tx);
         })
         .children(mark)

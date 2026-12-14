@@ -2,7 +2,7 @@
 //! files, `^` models & thinking levels, `&` threads, and `/` commands.
 
 use rune::{Color, El, col, icon, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Placement, PopupItem, PopupList};
+use rune_kit_core::{Badge, BadgeVariant, Placement, PopupItem, PopupList};
 use viz_client::{
     protocol::{FileSearchKind, FileSearchMatch, RunStatus, ThreadStatus},
     triage::{Attention, Shelf},
@@ -170,7 +170,7 @@ pub(super) fn popup(desktop: &Desktop, window_width: f32, theme: &Theme, layer: 
     }
 
     let frame = shell.build(theme).preserve_focus_on_press(true);
-    layer.push(rune_kit::popover::anchored(
+    layer.push(rune_kit_core::popover::anchored(
         &theme.overlay,
         frame,
         ANCHOR,
@@ -496,11 +496,12 @@ fn thinking_chip(
     } else {
         chip.hover(theme.hover_wash).press(theme.pressed_wash)
     };
-    chip.label(format!("Thinking: {label}"))
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+    chip.label(format!("Thinking: {label}")).on_press(
+        move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             let cursor = desktop.draft_cursor();
             desktop.composer_choose_completion_thinking(row_index, thinking, &cursor, tx);
-        })
+        },
+    )
 }
 
 #[expect(

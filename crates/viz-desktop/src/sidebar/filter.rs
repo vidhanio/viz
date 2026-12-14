@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use rune::{El, KeyEvent, Tx, icon};
-use rune_kit::{Placement, PopupItem, PopupList};
+use rune_kit_core::{Placement, PopupItem, PopupList};
 
 use super::{PROJECT_FILTER_INPUT, PROJECT_FILTER_LIST};
 use crate::{
@@ -41,7 +41,7 @@ pub(super) fn combobox(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     let active_key = (!options.is_empty()).then(|| ui::option_key(PROJECT_FILTER_LIST, active_idx));
 
     let search = {
-        let input = rune_kit::TextInput::new(&desktop.widgets.project_filter_query)
+        let input = rune_kit_core::TextInput::new(&desktop.widgets.project_filter_query)
             .placeholder("Search projects…")
             .leading_icon(&ui::SEARCH)
             .width(None)

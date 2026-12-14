@@ -1,8 +1,8 @@
 //! Thread context menu (used from both sidebar cards and the top chat title)
-//! on `rune_kit::Menu`, with nested submenus (Move to project, Copy).
+//! on `rune_kit_core::Menu`, with nested submenus (Move to project, Copy).
 
 use rune::{El, Icon};
-use rune_kit::{Menu, MenuEntry, MenuItem};
+use rune_kit_core::{Menu, MenuEntry, MenuItem};
 use viz_client::{
     protocol::{Project, ThreadId, ThreadSummary, TriageAction},
     triage::{Shelf, ThreadTriage as _},

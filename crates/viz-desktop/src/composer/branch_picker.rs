@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use rune::{El, KeyEvent, Tx};
-use rune_kit::{Placement, PopupItem, PopupList};
+use rune_kit_core::{Placement, PopupItem, PopupList};
 use viz_client::protocol::{GitBranch, Project, WorktreeTarget};
 
 use super::context_strip::{PillState, StripPill, close_picker};
@@ -71,8 +71,8 @@ pub(super) fn selector(
         PillState::active(open)
     };
     let shown = (!compact).then_some(label.as_str());
-    let trigger = branch_pill(&label, shown, state, true, theme).on_press_tx(
-        move |desktop: &mut Desktop, tx| {
+    let trigger = branch_pill(&label, shown, state, true, theme).on_press(
+        move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.toggle_draft_branch_picker(path.clone(), tx);
         },
     );
@@ -137,7 +137,7 @@ fn popover(
         .highlighted
         .min(branches.len().saturating_sub(1));
     let active_key = (!branches.is_empty()).then(|| ui::option_key(DRAFT_BRANCH_LIST, active_idx));
-    let search = rune_kit::TextInput::new(&desktop.widgets.draft_branch_query)
+    let search = rune_kit_core::TextInput::new(&desktop.widgets.draft_branch_query)
         .placeholder("Search refs…")
         .leading_icon(&ui::SEARCH)
         .width(None)
@@ -199,7 +199,7 @@ fn popover(
     };
     if is_new_worktree {
         shell = shell.footer(
-            rune_kit::Switch::new(remote_base)
+            rune_kit_core::Switch::new(remote_base)
                 .label("Start from remote")
                 .on_toggle_tx(|desktop: &mut Desktop, tx| {
                     desktop.toggle_draft_remote_base(tx);

@@ -3,7 +3,7 @@
 //! retry button, and read-only shortcuts/config info popover.
 
 use rune::{El, col, icon, row, text};
-use rune_kit::{ButtonVariant, IconButtonVariant, Menu, MenuItem, Placement, Popover};
+use rune_kit_core::{ButtonVariant, IconButtonVariant, Menu, MenuItem, Placement, Popover};
 use viz_client::protocol::EnvironmentStatus;
 
 use crate::{
@@ -45,10 +45,10 @@ pub(super) fn footer(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> E
 
     if show_retry {
         bar = bar.child(
-            rune_kit::Button::new("Retry")
+            rune_kit_core::Button::new("Retry")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Small.kit())
-                .on_press_tx(|desktop: &mut Desktop, tx| {
+                .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
                     desktop.reconnect(tx);
                 })
                 .build(&theme.kit)
@@ -297,12 +297,12 @@ fn environment_items<'a>(
 
 fn info_button(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -> El {
     let open = desktop.model.sidebar.footer_menu == Some(FooterMenu::Info);
-    let trigger = rune_kit::IconButton::new(&ui::SETTINGS)
+    let trigger = rune_kit_core::IconButton::new(&ui::SETTINGS)
         .help("Shortcuts & config")
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .expanded(open)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.sidebar_toggle_footer_menu(FooterMenu::Info, Some(tx));
         })
         .build(&theme.kit)

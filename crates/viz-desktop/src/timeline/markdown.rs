@@ -1,4 +1,4 @@
-//! Shared `rune_kit::Markdown` linkification, pill styling (`file://` and
+//! Shared `rune_kit_core::Markdown` linkification, pill styling (`file://` and
 //! canonical `viz://` entity URIs), and click handlers used across user
 //! bubbles, assistant prose, plans, task results, and tool inspectors.
 
@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{LinkPaint, Span, Tx};
-use rune_kit::Markdown;
+use rune_kit_core::Markdown;
 use viz_client::{
     pill::Pill,
     protocol::{EntityRef, VizUri},
@@ -146,20 +146,20 @@ pub fn prepare_entity_markdown<'a>(source: &'a str, model: &Model) -> PreparedMa
 }
 
 /// Applies the shared flat horizontal-rule table styling onto a
-/// `rune_kit::MarkdownStyle` for both user bubbles and assistant prose.
+/// `rune_kit_core::MarkdownStyle` for both user bubbles and assistant prose.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
     reason = "the table style threads its palette, spacing, and border choices through one builder"
 )]
 pub fn with_table_style(
-    style: rune_kit::MarkdownStyle,
+    style: rune_kit_core::MarkdownStyle,
     font: rune::TextStyle,
     cell_pad: (f32, f32),
     margin: (f32, f32),
     full_width: bool,
     theme: &Theme,
-) -> rune_kit::MarkdownStyle {
+) -> rune_kit_core::MarkdownStyle {
     let style = style
         .table_outline(None)
         .table_header_fill(rune::Color::TRANSPARENT)

@@ -2,7 +2,7 @@
 //! conversation items yet.
 
 use rune::{El, col, text};
-use rune_kit::ButtonVariant;
+use rune_kit_core::ButtonVariant;
 
 use crate::{
     app::Desktop,
@@ -44,10 +44,10 @@ pub fn empty_state(desktop: &Desktop, theme: &Theme) -> El {
             } else {
                 message.as_str()
             };
-            let retry = rune_kit::Button::new("Retry")
+            let retry = rune_kit_core::Button::new("Retry")
                 .variant(ButtonVariant::Neutral)
                 .control_size(Size::Default.kit())
-                .on_press_tx(|desktop: &mut Desktop, tx| {
+                .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
                     desktop.reconnect(tx);
                 })
                 .build(&theme.kit)

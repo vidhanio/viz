@@ -12,7 +12,7 @@ mod typography;
 use std::{ops::Deref, sync::OnceLock};
 
 use rune::{Color, HelpLook, Shadow, TextStyle};
-use rune_kit::{
+use rune_kit_core::{
     Kit, MarkdownStyle, Palette, PaletteFocus, PaletteSeed, StateColors, syntax::SyntaxTheme,
 };
 use viz_config::theme::{Appearance, Rgba, Roles, Scheme, ThemeConfig};
@@ -45,11 +45,11 @@ pub fn families() -> (&'static str, &'static str) {
     (sans, "ui-monospace")
 }
 
-/// Resolved color roles, typography scale, and `rune-kit` configurations for
-/// one appearance (dark or light). Dereferences to its color roles.
+/// Resolved color roles, typography scale, and `rune-kit-core` configurations
+/// for one appearance (dark or light). Dereferences to its color roles.
 #[derive(Debug)]
 pub struct Theme {
-    /// Primary `rune-kit` theme tokens.
+    /// Primary `rune-kit-core` theme tokens.
     pub kit: Kit,
     /// `kit` with square main-pane corners for flush `SplitView` layouts.
     pub shell: Kit,
@@ -148,7 +148,7 @@ impl Theme {
     fn from_scheme(scheme: &Scheme) -> Self {
         let roles = Roles::derive(scheme);
         let dark = scheme.appearance() == Appearance::Dark;
-        // `rune_kit::popover::raised` and `Menu` paint overlay frames with
+        // `rune_kit_core::popover::raised` and `Menu` paint overlay frames with
         // `k.alpha(colors.std_border, 0.5)`, which replaces alpha rather than
         // multiplying it, so the kit's borders are opaque composites.
         let solid = |under: Rgba, opacity: f32| paint(under.over(roles.text, opacity));
@@ -266,7 +266,7 @@ impl Theme {
             inset: true,
             ..Shadow::default()
         };
-        kit.elevation = rune_kit::Elevation::default().with_input(vec![input_ring]);
+        kit.elevation = rune_kit_core::Elevation::default().with_input(vec![input_ring]);
         kit.elevation.button_neutral = vec![neutral_ring];
         kit.elevation.button_contrast = Vec::new();
         kit.elevation.raised = Vec::new();
@@ -323,14 +323,17 @@ impl Theme {
         }
     }
 
-    /// Flat base16 tooltip appearance built via `rune_kit::TooltipStyle` for
-    /// `Cx::help_look`.
+    /// Flat base16 tooltip appearance built via `rune_kit_core::TooltipStyle`
+    /// for `Cx::help_look`.
     #[must_use]
     pub fn help_look(&self) -> HelpLook {
-        rune_kit::TooltipStyle::from_kit(&self.overlay, rune_kit::TooltipAppearance::Compact)
-            .radius(RADIUS_SM)
-            .font(self.small)
-            .help_look()
+        rune_kit_core::TooltipStyle::from_kit(
+            &self.overlay,
+            rune_kit_core::TooltipAppearance::Compact,
+        )
+        .radius(RADIUS_SM)
+        .font(self.small)
+        .help_look()
     }
 
     /// Assistant prose typography and flat code block styling.

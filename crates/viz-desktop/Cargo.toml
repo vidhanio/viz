@@ -14,7 +14,13 @@ lucide-static-svg.workspace = true
 pulldown-cmark.workspace = true
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 rune = { workspace = true, features = ["native-file-dialog"] }
-rune-kit = { workspace = true, features = ["markdown", "mermaid"] }
+rune-kit-core = { workspace = true, features = [
+  "syntax",
+  "markdown",
+  "mermaid",
+  "ansi-log",
+  "code-editor",
+] }
 rune-notify.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

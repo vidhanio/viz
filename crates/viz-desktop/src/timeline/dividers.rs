@@ -3,7 +3,7 @@
 //! banners.
 
 use rune::{El, Tx, col, icon, row, text};
-use rune_kit::ButtonVariant;
+use rune_kit_core::ButtonVariant;
 use viz_client::protocol::{CompactionStatus, ContentKind};
 
 use crate::{
@@ -176,7 +176,7 @@ fn compaction_pill(notice: &CompactionRow, fold: Option<SummaryFold>, theme: &Th
     if let Some(SummaryFold { key, open }) = fold {
         pill = ui::disclosure(pill, open, theme)
             .label(label)
-            .on_press_tx(super::toggle_fold(key, false, None))
+            .on_press(super::toggle_fold(key, false, None))
             .child(ui::disclosure_chevron(open, ICON_SMALL, theme));
     }
     pill
@@ -240,7 +240,11 @@ pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
         .fill(theme.surface)
         .border(HAIRLINE, theme.hairline)
         .child(icon(glyph, ICON_MD).color(theme.muted).a11y_hidden())
-        .child(rune_kit::Badge::new(label).build(&theme.kit).key("kind"))
+        .child(
+            rune_kit_core::Badge::new(label)
+                .build(&theme.kit)
+                .key("kind"),
+        )
         .child(
             text(name)
                 .font(theme.small)
@@ -255,11 +259,11 @@ pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
         let id = blob.id.clone();
         let preview_name = name.to_owned();
         card = card.child(
-            rune_kit::Button::new("Preview")
+            rune_kit_core::Button::new("Preview")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .icon(&ui::EYE)
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_open_attachment_preview(id.clone(), preview_name.clone(), tx);
                 })
                 .build(&theme.kit)
@@ -269,11 +273,11 @@ pub fn media_card(desktop: &Desktop, media: &MediaRow, theme: &Theme) -> El {
 
     if let Some(url) = uri {
         card = card.child(
-            rune_kit::Button::new("Open")
+            rune_kit_core::Button::new("Open")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .icon(&ui::EXTERNAL_LINK)
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_open_url(&url, tx);
                 })
                 .build(&theme.kit)
@@ -374,11 +378,11 @@ pub fn error_banner(
         && failure.map(|failure| failure.reason) != Some(FailureReason::Auth)
     {
         actions = actions.child(
-            rune_kit::Button::new("Continue")
+            rune_kit_core::Button::new("Continue")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .icon(&ui::ROTATE_CCW)
-                .on_press_tx(|desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(|desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_resume(tx);
                 })
                 .build(&theme.kit)
@@ -386,11 +390,11 @@ pub fn error_banner(
         );
     }
     actions = actions.child(
-        rune_kit::IconButton::new(&ui::CLOSE)
+        rune_kit_core::IconButton::new(&ui::CLOSE)
             .help("Dismiss")
-            .variant(rune_kit::IconButtonVariant::GhostMuted)
+            .variant(rune_kit_core::IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_dismiss_error(dismiss_key.clone(), tx);
             })
             .build(&theme.kit)

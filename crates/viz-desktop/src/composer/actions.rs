@@ -75,7 +75,7 @@ pub(super) fn primary_actions(desktop: &Desktop, theme: &Theme) -> El {
         theme,
     );
     if enabled {
-        send = send.on_press_tx(|desktop: &mut Desktop, tx| {
+        send = send.on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.composer_send_input(tx);
         });
     }
@@ -104,7 +104,7 @@ fn busy_actions(actions: El, desktop: &Desktop, theme: &Theme) -> El {
             .focusable(model.connected())
             .focus_ring(HAIRLINE, S2, theme.accent)
             .press_scale(motion::PRESS_SCALE)
-            .on_press_tx(|desktop: &mut Desktop, tx| {
+            .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
                 desktop.composer_abort(tx);
             })
             .child(
@@ -130,7 +130,7 @@ fn busy_actions(actions: El, desktop: &Desktop, theme: &Theme) -> El {
         .focusable(model.connected())
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .press_scale(motion::PRESS_SCALE)
-        .on_press_tx(|desktop: &mut Desktop, tx| {
+        .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.composer_abort(tx);
         })
         .child(
@@ -150,7 +150,7 @@ fn busy_actions(actions: El, desktop: &Desktop, theme: &Theme) -> El {
         true,
         theme,
     )
-    .on_press_tx(|desktop: &mut Desktop, tx| {
+    .on_press(|desktop: &mut Desktop, tx: &mut rune::Tx| {
         desktop.composer_send_input(tx);
     });
 

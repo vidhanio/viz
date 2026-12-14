@@ -1,5 +1,5 @@
 //! viz desktop app: threads in a sidebar, the selected one's timeline,
-//! and a composer, in viz's own theme (`theme`) through `rune-kit`. `viz
+//! and a composer, in viz's own theme (`theme`) through `rune-kit-core`. `viz
 //! desktop` opens the window; `viz desktop --snap out.png --scene <name>`
 //! renders a scene headless.
 //!

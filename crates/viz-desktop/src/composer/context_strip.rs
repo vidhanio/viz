@@ -2,7 +2,7 @@
 //! selector, and branch / base-ref selector.
 
 use rune::{Color, El, Icon, icon, row, text};
-use rune_kit::{Menu, MenuItem, Placement};
+use rune_kit_core::{Menu, MenuItem, Placement};
 use viz_client::protocol::{EnvironmentStatus, Project, WorktreeTarget};
 
 use super::branch_picker;
@@ -254,7 +254,7 @@ fn worktree_mode_selector(
         show_chevron: true,
     }
     .build(theme)
-    .on_press_tx(move |desktop: &mut Desktop, tx| {
+    .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
         desktop.composer_toggle_checkout_picker(Picker::DraftCheckout, path.clone(), tx);
     });
     ui::menu_items(Menu::new("draft-checkout"), mode_items(checkouts, &current))

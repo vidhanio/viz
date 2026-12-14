@@ -29,7 +29,7 @@ use std::{
 };
 
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, icon, row, text};
-use rune_kit::{ScrollBar, ScrollBarStyle, diff::FileDiff};
+use rune_kit_core::{ScrollBar, ScrollBarStyle, diff::FileDiff};
 use viz_client::{
     protocol::{PromptAttachment, RunStatus, StopReason, ToolDiff, limits},
     triage::{Attention, ThreadTriage as _},
@@ -1215,11 +1215,11 @@ fn render_item(desktop: &Desktop, item: &TimelineItem, stack: StackPos, theme: &
         return lane(card);
     };
     let key = item.key().to_owned();
-    let action = rune_kit::Button::new(format!("View full {}", title.to_lowercase()))
-        .variant(rune_kit::ButtonVariant::GhostMuted)
+    let action = rune_kit_core::Button::new(format!("View full {}", title.to_lowercase()))
+        .variant(rune_kit_core::ButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
         .disabled(!desktop.model.connected())
-        .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.timeline_open_entry_preview(key.clone(), entry, title.into(), tx);
         })
         .build(&theme.kit)
@@ -1304,7 +1304,7 @@ fn scroll_to_end_button(unseen: bool, theme: &Theme) -> El {
     .hover(theme.hover_wash)
     .focusable(true)
     .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-    .on_press_tx(|desktop: &mut Desktop, tx: &mut Tx| {
+    .on_press(|desktop: &mut Desktop, tx: &mut Tx| {
         desktop.timeline_scroll_to_end(Some(tx));
     });
     // Keyed so the arrow and label hold still as the unseen dot comes and goes.

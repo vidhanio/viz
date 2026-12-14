@@ -110,7 +110,7 @@ pub fn completed_fold_header(desktop: &Desktop, turn: &ProjectedTurn, theme: &Th
     let mut header = ui::disclosure(base, open, theme)
         .hover(rune::Color::TRANSPARENT)
         .label(label.clone())
-        .on_press_tx(super::toggle_fold(toggle_key, default_open, Some(anchor)))
+        .on_press(super::toggle_fold(toggle_key, default_open, Some(anchor)))
         .child(
             row()
                 .gap(S4)

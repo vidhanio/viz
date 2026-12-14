@@ -200,7 +200,7 @@ fn level_row(
             let model = model.clone();
             let option = option.to_owned();
             let value = level.value.to_owned();
-            item.on_press_tx(move |desktop: &mut Desktop, tx| {
+            item.on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                 desktop.model_picker_choose_level(&model, option.clone(), value.clone(), tx);
             })
         }
@@ -253,10 +253,10 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, theme: &
             };
             item.role("switch")
                 .checked(on)
-                .on_press_tx(toggle.clone())
+                .on_press(toggle.clone())
                 .child(stack(&option.name, if on { "On" } else { "Off" }, theme))
                 .child(
-                    rune_kit::Switch::new(on)
+                    rune_kit_core::Switch::new(on)
                         .disabled(!editable)
                         .on_toggle_tx(toggle)
                         .build(&theme.kit)
@@ -267,7 +267,7 @@ fn extra_row(extra: ExtraOption<'_>, highlighted: bool, editable: bool, theme: &
             let opt_id = option.id.clone();
             item.role("button")
                 .a11y_value(value.map_or("", |choice| choice.name.as_str()))
-                .on_press_tx(move |desktop: &mut Desktop, tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                     desktop.model_picker_open_submenu(opt_id.clone(), tx);
                 })
                 .child(stack(
@@ -314,7 +314,7 @@ pub(super) fn submenu(
             .selected(checked)
             .highlighted(state.submenu_cursor == index)
             .focus_ring_for(FIELD)
-            .on_press_tx(move |desktop: &mut Desktop, tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                 desktop.model_picker_set_option(
                     id.clone(),
                     viz_client::protocol::OptionValue::Select(picked.clone()),
@@ -333,7 +333,7 @@ pub(super) fn submenu(
             .min_h(0.0)
             .max_w((window[0] - S16).max(0.0))
             .max_h((window[1] - S16).max(0.0))
-            .child(rune_kit::popover::fit_scroll(items))
+            .child(rune_kit_core::popover::fit_scroll(items))
             .anchored_fit(option_key(&option.id), Side::Right, Align::Start, S4)
             .instant_changes()
             .motion_intent(rune::MotionIntent::CUT)

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use rune::{El, col, el};
-use rune_kit::{
+use rune_kit_core::{
     Toast, ToastRegion,
     shell::{SidebarPeek, SidebarToggle, SplitView, Toolbar},
 };
@@ -132,7 +132,7 @@ pub fn build(
     let split = split.build(&theme.shell);
     overlays.extend(toasts(desktop, theme));
     popup_menu(desktop, theme, &mut overlays);
-    rune_kit::root(split, overlays).hover_motion_within(motion::INSTANT, motion::HOVER_OUT)
+    rune_kit_core::root(split, overlays).hover_motion_within(motion::INSTANT, motion::HOVER_OUT)
 }
 
 /// Holds a context menu Rune can't show natively, replacing any still open.
@@ -145,7 +145,7 @@ fn popup_menu(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) {
     let Some(request) = &desktop.widgets.popup_menu else {
         return;
     };
-    let anchor = rune_kit::Menu::from_popup_menu(
+    let anchor = rune_kit_core::Menu::from_popup_menu(
         "popup-menu",
         request,
         |desktop: &mut Desktop, picked, tx: &mut rune::Tx| {
@@ -163,7 +163,9 @@ fn toasts(desktop: &Desktop, theme: &Theme) -> Option<El> {
     if entries.is_empty() {
         return None;
     }
-    let start = entries.len().saturating_sub(rune_kit::toast_stack::VISIBLE);
+    let start = entries
+        .len()
+        .saturating_sub(rune_kit_core::toast_stack::VISIBLE);
     let region = entries[start..]
         .iter()
         .fold(ToastRegion::new(), |region, entry| {

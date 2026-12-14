@@ -152,7 +152,9 @@ fn button(
         item = item
             .hover(theme.hover_wash)
             .hover_group()
-            .on_press_tx(move |desktop: &mut Desktop, tx| desktop.model_picker_tab(tab.clone(), tx))
+            .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
+                desktop.model_picker_tab(tab.clone(), tx);
+            })
             .child(
                 icon(glyph, size)
                     .color(ink)

@@ -64,7 +64,7 @@ pub fn squircle_radius(side: f32) -> f32 {
 }
 
 /// Shell title band height shared by `SplitView` and its sidebar toggle.
-pub const TOOLBAR_HEIGHT: f32 = rune_kit::shell::TOOLBAR_HEIGHT;
+pub const TOOLBAR_HEIGHT: f32 = rune_kit_core::shell::TOOLBAR_HEIGHT;
 /// Horizontal padding at the ends of the toolbar band.
 pub const TOOLBAR_PAD: f32 = S12;
 
@@ -160,16 +160,16 @@ impl Size {
         }
     }
 
-    /// Nearest `rune_kit::ControlSize` height for shell widgets
+    /// Nearest `rune_kit_core::ControlSize` height for shell widgets
     /// (`SidebarToggle`).
     #[must_use]
-    pub const fn kit(self) -> rune_kit::ControlSize {
+    pub const fn kit(self) -> rune_kit_core::ControlSize {
         match self {
-            Self::Tiny => rune_kit::ControlSize::Mini,
-            Self::Micro => rune_kit::ControlSize::Small,
-            Self::Small => rune_kit::ControlSize::Regular,
-            Self::Compact | Self::Default => rune_kit::ControlSize::Large,
-            Self::Large => rune_kit::ControlSize::ExtraLarge,
+            Self::Tiny => rune_kit_core::ControlSize::Mini,
+            Self::Micro => rune_kit_core::ControlSize::Small,
+            Self::Small => rune_kit_core::ControlSize::Regular,
+            Self::Compact | Self::Default => rune_kit_core::ControlSize::Large,
+            Self::Large => rune_kit_core::ControlSize::ExtraLarge,
         }
     }
 }

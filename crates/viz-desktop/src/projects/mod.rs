@@ -3,7 +3,7 @@
 mod actions;
 pub use actions::page;
 use rune::{El, Icon, col, row, text};
-use rune_kit::ButtonVariant;
+use rune_kit_core::ButtonVariant;
 use viz_client::protocol::{EnvironmentStatus, FolderIssue};
 
 use crate::{
@@ -73,12 +73,12 @@ impl OptionRow {
                 row().gap(S4).children(
                     self.badges
                         .into_iter()
-                        .map(|tag| rune_kit::Badge::new(tag).build(&theme.kit)),
+                        .map(|tag| rune_kit_core::Badge::new(tag).build(&theme.kit)),
                 ),
             );
         }
         if let Some(action) = self.action {
-            item = item.on_press_tx(move |desktop: &mut Desktop, tx| {
+            item = item.on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                 desktop.project_action(action.clone(), tx);
             });
         }
@@ -215,11 +215,11 @@ fn button(
     disabled: bool,
     theme: &Theme,
 ) -> El {
-    rune_kit::Button::new(label)
+    rune_kit_core::Button::new(label)
         .variant(variant)
         .control_size(Size::Compact.kit())
         .disabled(disabled)
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.project_action(action.clone(), tx);
         })
         .build(&theme.overlay)
@@ -275,7 +275,7 @@ fn folders_context(
         git: data.git,
         project: data.project,
     }) {
-        location = location.child(rune_kit::Badge::new(tag).build(&theme.kit));
+        location = location.child(rune_kit_core::Badge::new(tag).build(&theme.kit));
     }
     body = body.child(location);
     let mut tools = row().gap(S4);

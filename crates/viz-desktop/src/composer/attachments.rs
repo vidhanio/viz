@@ -3,7 +3,7 @@
 //! non-media file rows).
 
 use rune::{El, SurfaceFit, col, el, icon, row, text};
-use rune_kit::IconButtonVariant;
+use rune_kit_core::IconButtonVariant;
 
 use crate::{
     app::Desktop,
@@ -112,7 +112,7 @@ fn media_tile(desktop: &Desktop, index: usize, attachment: &DraftAttachment, the
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .transition(motion::chip_enter())
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.widgets.image_zoom.reset();
             desktop.composer_open_lightbox(Some(index), Some(tx));
         })
@@ -132,7 +132,7 @@ fn media_tile(desktop: &Desktop, index: usize, attachment: &DraftAttachment, the
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .group_opacity(0.0, 1.0)
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.composer_remove_attachment(index, tx);
         })
         .child(
@@ -151,11 +151,11 @@ fn media_tile(desktop: &Desktop, index: usize, attachment: &DraftAttachment, the
 }
 
 fn insert_reference(index: usize, name: &str, theme: &Theme) -> El {
-    rune_kit::IconButton::new(&ui::LINK)
+    rune_kit_core::IconButton::new(&ui::LINK)
         .help(format!("Insert {name} at cursor"))
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             desktop.composer_insert_attachment_ref(index, tx);
         })
         .build(&theme.kit)
@@ -202,11 +202,11 @@ fn file_row(index: usize, attachment: &DraftAttachment, theme: &Theme) -> El {
     }
 
     item.child(
-        rune_kit::IconButton::new(&ui::CLOSE)
+        rune_kit_core::IconButton::new(&ui::CLOSE)
             .help("Remove attachment")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
                 desktop.composer_remove_attachment(index, tx);
             })
             .build(&theme.kit)
@@ -214,7 +214,7 @@ fn file_row(index: usize, attachment: &DraftAttachment, theme: &Theme) -> El {
     )
 }
 
-/// Mounts the full-size `rune_kit::Preview` lightbox overlay when an image
+/// Mounts the full-size `rune_kit_core::Preview` lightbox overlay when an image
 /// attachment thumbnail is open.
 pub fn lightbox(
     desktop: &Desktop,
@@ -279,7 +279,7 @@ fn image_decode_error(desktop: &Desktop, index: usize) -> Option<String> {
 /// bottom-right so it never overlaps the bottom-left insert button or top-right
 /// close badge.
 fn retry_thumbnail(index: usize, message: &str, theme: &Theme) -> El {
-    rune_kit::IconButton::new(&ui::ROTATE_CW)
+    rune_kit_core::IconButton::new(&ui::ROTATE_CW)
         .label("Retry attachment")
         .help(format!("Retry ({message})"))
         .variant(IconButtonVariant::GhostMuted)

@@ -85,7 +85,7 @@ pub fn subagent_interaction_row(
             .hover_group()
             .focusable(true)
             .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_open_thread_link(child, environment.clone(), tx);
             })
             .child(

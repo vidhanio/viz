@@ -7,7 +7,7 @@
 use std::{collections::HashMap, fmt::Write as _, path::Path};
 
 use rune::{El, Image, TextStyle, Transition, Tx, col, icon, row, text};
-use rune_kit::{Markdown, MarkdownStyle};
+use rune_kit_core::{Markdown, MarkdownStyle};
 use viz_client::protocol::{Prompt, PromptCause, PromptRef, ThreadId, VizUri};
 use viz_transcript::{EntryProvenance, present};
 
@@ -250,10 +250,10 @@ fn bubble(
         };
         card = card.child(
             row().justify_start().child(
-                rune_kit::Button::new(label)
-                    .variant(rune_kit::ButtonVariant::GhostMuted)
+                rune_kit_core::Button::new(label)
+                    .variant(rune_kit_core::ButtonVariant::GhostMuted)
                     .control_size(Size::Micro.kit())
-                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                         if let Some(entry) = preview_entry {
                             desktop.timeline_open_entry_preview(
                                 anchor_key.clone(),
@@ -343,7 +343,7 @@ fn user_markdown_body(
                     .radius(RADIUS_CONTROL)
                     .clip_rounded(RADIUS_CONTROL)
                     .border(HAIRLINE, border)
-                    .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                    .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                         desktop.timeline_open_url(&open_src, tx);
                     })
             });
@@ -535,7 +535,7 @@ pub fn copy_morph_button(
         .focusable(true)
         .focus_ring(HAIRLINE, -HAIRLINE, theme.accent)
         .press_scale(motion::PRESS_SCALE)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child({
             let glyph_size = Size::Small.icon_size();
             let morph = Transition::scale(motion::MORPH_SCALE)

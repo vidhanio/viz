@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use rune::{ClipboardContent, El, ImageCache, TextEdit, Tx, image::Image};
-use rune_kit::IconButtonVariant;
+use rune_kit_core::IconButtonVariant;
 
 use crate::{
     app::Desktop,
@@ -57,12 +57,12 @@ pub fn button(desktop: &Desktop, theme: &Theme) -> El {
         _ => "Attach files",
     };
     let can_attach = desktop.model.can_attach_here();
-    rune_kit::IconButton::new(&ui::PAPERCLIP)
+    rune_kit_core::IconButton::new(&ui::PAPERCLIP)
         .help(title)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(Size::Compact.kit())
         .disabled(!can_attach)
-        .on_press_tx(choose)
+        .on_press(choose)
         .build(&theme.kit)
         .key("attach")
 }

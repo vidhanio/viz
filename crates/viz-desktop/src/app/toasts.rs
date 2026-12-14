@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use rune::Tx;
-use rune_kit::{ToastEffect, ToastEvent, ToastPage};
+use rune_kit_core::{ToastEffect, ToastEvent, ToastPage};
 
 use super::Desktop;
 use crate::{state::UndoTriage, ui::Tone};

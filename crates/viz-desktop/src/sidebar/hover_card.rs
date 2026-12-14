@@ -1,9 +1,9 @@
 //! Shared centered, animated thread hover preview card built on
-//! [`rune_kit::HoverCard`] for both left sidebar thread cards and right
+//! [`rune_kit_core::HoverCard`] for both left sidebar thread cards and right
 //! subagent cards.
 
 use rune::{El, Icon, col, icon, row, text};
-use rune_kit::{HoverCard, Placement};
+use rune_kit_core::{HoverCard, Placement};
 use viz_client::protocol::{ThreadStatus, ThreadSummary};
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
 /// Fixed width of the floating hover preview card (points).
 const HOVER_CARD_WIDTH: f32 = 248.0;
 
-/// Wraps `trigger` in a center-aligned, animated [`rune_kit::HoverCard`]
+/// Wraps `trigger` in a center-aligned, animated [`rune_kit_core::HoverCard`]
 /// positioned on `placement` (`Placement::Right` for the left sidebar,
 /// `Placement::Left` for the right subagent panel).
 #[expect(

@@ -1,8 +1,9 @@
-//! Dialog body layout on top of `rune_kit::Dialog`, confirmation forms, and
-//! the frameless command-palette sheet (the kit dialog always draws a header).
+//! Dialog body layout on top of `rune_kit_core::Dialog`, confirmation forms,
+//! and the frameless command-palette sheet (the kit dialog always draws a
+//! header).
 
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune_kit_core::{Button, ButtonVariant};
 
 use crate::{
     app::Desktop,
@@ -71,10 +72,10 @@ impl DialogForm<'_> {
             Button::new(self.action)
                 .variant(self.variant)
                 .control_size(Size::Default.kit())
-                .on_press_tx(submit)
+                .on_press(submit)
                 .build(&theme.kit),
         ]);
-        let mut dialog = rune_kit::Dialog::new("edit", self.title)
+        let mut dialog = rune_kit_core::Dialog::new("edit", self.title)
             .open(true)
             .fit()
             .on_close(close);

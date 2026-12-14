@@ -2,7 +2,7 @@
 //! search matches, MCP structured I/O, and reasoning traces).
 
 use rune::{Color, El, ScrollSpec, Tx, col, icon, rich, row, text};
-use rune_kit::{ButtonVariant, IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
+use rune_kit_core::{ButtonVariant, IconButtonVariant, Markdown, ScrollBar, ScrollBarStyle};
 use viz_transcript::present::subagent_state_label;
 
 use super::{ansi::parse_ansi, diff_card::file_diffs_inspector, search_card::search_inspector};
@@ -237,11 +237,11 @@ fn cmd_header(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> El {
         );
 
     header.child(
-        rune_kit::IconButton::new(if copied { &ui::CHECK } else { &ui::COPY })
+        rune_kit_core::IconButton::new(if copied { &ui::CHECK } else { &ui::COPY })
             .help("Copy command")
             .variant(IconButtonVariant::GhostMuted)
             .control_size(Size::Micro.kit())
-            .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+            .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                 desktop.timeline_copy_with_feedback(copy_id.clone(), cmd_copy.clone(), tx);
             })
             .build(&theme.kit)
@@ -354,7 +354,7 @@ fn session_reference_head(
         );
     if let Some(state) = info.and_then(|subagent| subagent.state.as_ref()) {
         head = head.child(
-            rune_kit::Badge::new(subagent_state_label(state))
+            rune_kit_core::Badge::new(subagent_state_label(state))
                 .build(&theme.kit)
                 .key("state"),
         );
@@ -362,11 +362,11 @@ fn session_reference_head(
     if info.is_some_and(|subagent| subagent.can_cancel) && desktop.model.connected() {
         let cancel_id = session_id.to_owned();
         head = head.child(
-            rune_kit::Button::new("Cancel")
+            rune_kit_core::Button::new("Cancel")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
                 .icon(&ui::CIRCLE_STOP)
-                .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
                     desktop.timeline_cancel_subagent(cancel_id.clone(), tx);
                 })
                 .build(&theme.kit)
@@ -444,11 +444,11 @@ fn plain_output_inspector(desktop: &Desktop, tool: &ToolRow, mono: bool, theme: 
                 .truncate(),
         )
         .child(
-            rune_kit::IconButton::new(&ui::COPY)
+            rune_kit_core::IconButton::new(&ui::COPY)
                 .help("Copy output")
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(Size::Micro.kit())
-                .on_press_tx(move |_: &mut Desktop, tx: &mut Tx| {
+                .on_press(move |_: &mut Desktop, tx: &mut Tx| {
                     tx.copy(copied.clone());
                 })
                 .build(&theme.kit)
@@ -531,14 +531,14 @@ fn full_output_status(desktop: &Desktop, tool: &ToolRow, theme: &Theme) -> Optio
     let key = tool.key.clone();
     let title = format!("{} output", tool.name);
     Some(
-        rune_kit::Button::new(format!(
+        rune_kit_core::Button::new(format!(
             "View full output ({})",
             viz_transcript::present::format_bytes(full)
         ))
         .variant(ButtonVariant::GhostMuted)
         .control_size(Size::Micro.kit())
         .disabled(!desktop.model.connected())
-        .on_press_tx(move |desktop: &mut Desktop, tx: &mut Tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut Tx| {
             desktop.timeline_open_entry_preview(key.clone(), entry, title.clone(), tx);
         })
         .build(&theme.kit)

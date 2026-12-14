@@ -2,7 +2,7 @@
 //! tasks, connection status, and settled / archived lifecycle controls.
 
 use rune::{El, Tx, col, el, icon, row, text};
-use rune_kit::ButtonVariant;
+use rune_kit_core::ButtonVariant;
 use viz_client::{
     protocol::{RetrySetup, RunStatus, Standing, ThreadId, ThreadSummary, TriageAction},
     triage::{Attention, Shelf, ThreadTriage as _},
@@ -413,11 +413,11 @@ fn inline_action(
     on_press: impl Fn(&mut Desktop, &mut Tx) + 'static,
     theme: &Theme,
 ) -> El {
-    rune_kit::Button::new(label)
+    rune_kit_core::Button::new(label)
         .variant(ButtonVariant::Outline)
         .control_size(Size::Micro.kit())
         .disabled(disabled)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .build(&theme.kit)
         .key(key)
 }

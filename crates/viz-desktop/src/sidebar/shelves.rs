@@ -2,7 +2,7 @@
 //! bottom-anchored Settled drawer.
 
 use rune::{El, Icon, ScrollFade, ScrollSpec, col, icon, row, text};
-use rune_kit::{ScrollBar, ScrollBarStyle};
+use rune_kit_core::{ScrollBar, ScrollBarStyle};
 use viz_client::triage::Shelf;
 
 use super::{card, draft};
@@ -143,8 +143,8 @@ pub(super) fn settled_drawer(
                         .pt(S4)
                         .center()
                         .child(
-                            rune_kit::Button::new(format!("Load more ({remaining})"))
-                                .variant(rune_kit::ButtonVariant::GhostMuted)
+                            rune_kit_core::Button::new(format!("Load more ({remaining})"))
+                                .variant(rune_kit_core::ButtonVariant::GhostMuted)
                                 .control_size(crate::theme::Size::Micro.kit())
                                 .on_press(|desktop: &mut Desktop| {
                                     desktop.sidebar_load_more_settled();
@@ -206,7 +206,7 @@ fn collapsible_shelf_header(
     let mut header = ui::disclosure(base, open, theme)
         .label(format!("{label} ({count})"))
         .press(theme.pressed_wash)
-        .on_press_tx(move |desktop: &mut Desktop, tx| {
+        .on_press(move |desktop: &mut Desktop, tx: &mut rune::Tx| {
             motion::toggle_anchored(header_key, tx);
             desktop.sidebar_toggle_shelf(shelf_key, tx);
         });

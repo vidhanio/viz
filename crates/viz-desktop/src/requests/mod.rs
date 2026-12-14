@@ -83,8 +83,13 @@ fn on_digit<T>(
 }
 
 /// An option button that shows the chord choosing it, for the first nine.
-fn choice_button(label: &str, index: usize, disabled: bool, digits: Digits) -> rune_kit::Button {
-    let button = rune_kit::Button::new(label).disabled(disabled);
+fn choice_button(
+    label: &str,
+    index: usize,
+    disabled: bool,
+    digits: Digits,
+) -> rune_kit_core::Button {
+    let button = rune_kit_core::Button::new(label).disabled(disabled);
     if index < 9 {
         let digit = index + 1;
         button
