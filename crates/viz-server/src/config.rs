@@ -9,7 +9,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use viz_config::{Component, ConfigRoot, Environment, SocketPath, StateRoot, Tailnet, default_socket};
+use viz_config::{
+    Component, ConfigRoot, Environment, SocketPath, StateRoot, Tailnet, default_socket,
+};
 use viz_rpc::Endpoint;
 
 use crate::workspace::bots::platforms::{Connector, Discord};
