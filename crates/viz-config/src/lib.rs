@@ -20,6 +20,6 @@ pub use crate::{
     endpoint::{Endpoint, ResolveEndpointError, SshEndpoint},
     error::{Error, Result},
     file::{CONFIG_ENV, Component, config_path},
-    paths::{MAX_UNIX_SOCKET_PATH, Paths, SocketPath, default_socket, runtime_dir},
+    paths::{ConfigRoot, MAX_UNIX_SOCKET_PATH, SocketPath, StateRoot, default_socket, runtime_dir},
     secret::{MAX_SECRET_BYTES, ResolveSecretError, Secret},
 };

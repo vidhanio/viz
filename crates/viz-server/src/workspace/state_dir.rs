@@ -8,9 +8,9 @@
 //!   non-blocking exclusive lock on `.lock` and fails if another server holds
 //!   it, since a second process could run workspace effects independently.
 //! - A database is only created in a directory with no managed files. A missing
-//!   `workspace.sqlite3` next to blobs, attachments, or scratch folders is a
-//!   restore gone wrong or an unmounted volume, and is refused rather than
-//!   replaced by an empty database that would authorize deleting them.
+//!   `viz.sqlite` next to blobs, attachments, or scratch folders is a restore
+//!   gone wrong or an unmounted volume, and is refused rather than replaced by
+//!   an empty database that would authorize deleting them.
 //! - [`DbIdentity`] records the file the server opened. Destructive sweeps
 //!   check it first, so a database replaced or hidden by a late mount stops
 //!   cleanup instead of steering it.
@@ -23,7 +23,7 @@ use std::{
 };
 
 /// The database file inside a state directory.
-const DATABASE: &str = "workspace.sqlite3";
+const DATABASE: &str = "viz.sqlite";
 
 /// Folders whose contents the database owns and reconciliation deletes.
 const MANAGED: [&str; 3] = ["blobs/sha256", "attachments", "scratch"];

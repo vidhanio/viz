@@ -1,7 +1,7 @@
 //! Bots' Discord connections.
 //!
 //! One task owns every connection. Whenever it looks, and at least every
-//! [`POLL`], it reads each bot's `[discord]` table, keeps one connection
+//! [`POLL`], it resolves each declared Discord token, keeps one connection
 //! per account that resolves, and restarts one whose account changed. A
 //! connection that fails is retried after a pause that grows until it
 //! connects again. Connections are live state only: nothing about them is
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::error::Error;
 
-/// The longest the owner goes without rereading bots' settings.
+/// The longest the owner goes without resolving the configured tokens.
 const POLL: Duration = Duration::from_secs(60);
 
 /// The pause after a connection first fails; each failure after doubles it.
@@ -38,7 +38,7 @@ const TYPING: Duration = Duration::from_secs(8);
 /// The longest pause between attempts to connect.
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 
-/// A `[discord]` table as the bot's files spell it.
+/// A `[discord]` table in a bot declaration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DiscordFile {
@@ -218,7 +218,7 @@ impl Workspace {
             connector,
         };
         loop {
-            self.reconcile_links(&mut links).await;
+            self.reconcile_links(&mut links);
             let tick = tokio::time::sleep(POLL);
             tokio::pin!(tick);
             loop {
@@ -227,7 +227,7 @@ impl Workspace {
                     () = &mut tick => break,
                     Some(ask) = asks.recv() => match ask {
                         Ask::Connections { reply } => {
-                            self.reconcile_links(&mut links).await;
+                            self.reconcile_links(&mut links);
                             let connections = links
                                 .by_bot
                                 .iter()
@@ -245,18 +245,11 @@ impl Workspace {
     }
 
     /// Starts, restarts and stops connections to match bots' settings now.
-    async fn reconcile_links(self: &Arc<Self>, links: &mut Links) {
-        let settings = match self.bots.settings().await {
-            Ok(settings) => settings,
-            Err(error) => {
-                tracing::warn!(%error, "reading bots' settings for their connections");
-                return;
-            }
-        };
+    fn reconcile_links(self: &Arc<Self>, links: &mut Links) {
         let mut wanted = BTreeMap::new();
-        for (bot, settings) in settings {
-            if let Some(discord) = settings.discord {
-                wanted.insert(bot, discord.account());
+        for (bot, settings) in &self.bots.declarations.settings {
+            if let Some(discord) = &settings.discord {
+                wanted.insert(bot.clone(), discord.account());
             }
         }
         links.by_bot.retain(|bot, _| wanted.contains_key(bot));

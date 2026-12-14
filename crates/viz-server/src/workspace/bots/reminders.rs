@@ -67,6 +67,7 @@ impl Workspace {
         at: Timestamp,
         text: String,
     ) -> Result<Reminder, Error> {
+        self.bots.declared(&bot)?;
         let text = text.trim().to_owned();
         if text.is_empty() || text.len() > TEXT_BYTES {
             return Err(Error::invalid(format!(
@@ -174,7 +175,11 @@ impl Workspace {
             .await?;
         let mut failed = None;
         for row in due {
-            if let Err(error) = self.fire(&row.id, &row.bot).await {
+            let bot = row.bot.parse().map_err(Error::corrupt)?;
+            if !self.bots.declarations.settings.contains_key(&bot) {
+                continue;
+            }
+            if let Err(error) = self.fire(&row.id, bot).await {
                 tracing::warn!(%error, bot = row.bot, "firing a reminder");
                 failed = Some(retry);
             }
@@ -199,9 +204,9 @@ impl Workspace {
 
     /// Queues the run of reminder `id` in `bot`'s home, unless it was
     /// cancelled first.
-    async fn fire(&self, id: &[u8], bot: &str) -> Result<(), Error> {
+    async fn fire(&self, id: &[u8], bot: BotHandle) -> Result<(), Error> {
         let reminder = ReminderId::from_stored(id)?;
-        let home = self.bot_home(bot.parse().map_err(Error::corrupt)?).await?;
+        let home = self.bot_home(bot).await?;
         self.db
             .write(async move |tx| {
                 let key = reminder.stored();

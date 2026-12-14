@@ -1,7 +1,7 @@
 //! Locating and loading viz's single TOML configuration file.
 //!
 //! Every component reads the same file and deserializes only its own top-level
-//! table: `[server]`, or the `[client]` table every client shares. The file
+//! table: `[server]`, `[bots]`, or the shared `[client]` table. The file
 //! location is, in order: an
 //! explicit `--config` path, [`CONFIG_ENV`] (`$VIZ_CONFIG`), then
 //! `$XDG_CONFIG_HOME/viz/config.toml` (default `~/.config/viz/config.toml`).
@@ -29,6 +29,8 @@ pub const CONFIG_ENV: &str = "VIZ_CONFIG";
 pub enum Component {
     /// `viz server`, table `[server]`.
     Server,
+    /// The server’s bot declarations.
+    Bots,
     /// The desktop app, the terminal client, and one-shot commands, which
     /// share the table `[client]`.
     Client,
@@ -137,6 +139,7 @@ impl Component {
     pub const fn table(self) -> &'static str {
         match self {
             Self::Server => "server",
+            Self::Bots => "bots",
             Self::Client => "client",
         }
     }

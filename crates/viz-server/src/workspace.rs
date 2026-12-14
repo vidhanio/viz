@@ -184,7 +184,7 @@ impl Workspace {
         config: &Config,
         tool_calls: tokio::sync::mpsc::UnboundedSender<ToolCall>,
     ) -> Result<(Arc<Self>, impl Future<Output = ()> + Send + use<>), OpenError> {
-        let dir = config.state_dir.join(&config.environment);
+        let dir = config.state.environment(&config.environment);
         tokio::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -248,7 +248,9 @@ impl Workspace {
         })
         .await
         .map_err(OpenError::Recover)?;
-        let (bots, bots_owner) = bots::Bots::new(&config.data_dir, closing.clone());
+        let (bots, bots_owner) = bots::Bots::open(&dir, config, closing.clone())
+            .await
+            .map_err(OpenError::Recover)?;
         let (platforms, platform_asks) = bots::platforms::Platforms::new();
         let (supervisor, inbox) = tokio::sync::mpsc::unbounded_channel();
         let (checks, check_inbox) = tokio::sync::mpsc::unbounded_channel();

@@ -406,12 +406,10 @@ impl Desktop {
         }
     }
 
-    /// Loads persisted preferences from `$XDG_STATE_HOME/viz/desktop.json`
-    /// once at startup and enables asynchronous debounced saving there.
-    pub fn restore_prefs(&mut self) {
-        let Some(path) = crate::prefs::default_path() else {
-            return;
-        };
+    /// Loads persisted preferences from
+    /// `$XDG_STATE_HOME/viz/client/desktop.json` once at startup and enables
+    /// asynchronous debounced saving there.
+    pub fn restore_prefs(&mut self, path: std::path::PathBuf) {
         let prefs = crate::prefs::load(&path);
         self.prefs_saver = Some(PrefsSaver::spawn(path));
         self.apply_prefs(&prefs);

@@ -522,8 +522,10 @@ mod tests {
             let config = Config {
                 environment: "test".to_owned(),
                 cwd,
-                state_dir: state,
-                data_dir: dir.path().join("data"),
+                state: viz_config::StateRoot::new(Some(state)).expect("state"),
+                root: viz_config::ConfigRoot::resolve(Some(&dir.path().join("config.toml")))
+                    .expect("config root"),
+                bots: Arc::default(),
                 socket: viz_config::SocketPath::new(dir.path().join("viz.sock"))
                     .expect("a socket path"),
                 default_harness: None,

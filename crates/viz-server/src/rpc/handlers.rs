@@ -7,7 +7,7 @@ use std::{future::ready, path::Path, time::Duration};
 use viz_protocol::{
     AnswerChild, AnswerRequest, AnsweredRequest, BlobContent, BlobInfo, Bot, BotCommit, BotHistory,
     BotHome, BotList, BranchList, BrowseFolders, CancelChild, CancelDelivery, CancelReminder,
-    CancelWork, ChildQuestion, ChildThread, ChildThreads, ChildWaited, ConfigureThread, CreateBot,
+    CancelWork, ChildQuestion, ChildThread, ChildThreads, ChildWaited, ConfigureThread,
     CreateProject, DeleteDraft, DeleteThread, DeliveryCancelled, DraftBody, DraftWritten, Dream,
     DreamList, Empty, EntryContent, EntryPage, EnvironmentList, FileBytes, FileContent, FileList,
     FileRoot, FolderEntries, ForkThread, GitDiff, GitStatus, HarnessList, HarnessOptions,
@@ -572,13 +572,6 @@ impl Handle<ListBots> for Server {
 impl Handle<ShowBot> for Server {
     async fn handle(&self, _: &CallCtx, input: ShowBot) -> Result<Bot, Error> {
         self.workspace.show_bot(input.handle).await
-    }
-}
-
-impl Handle<CreateBot> for Server {
-    async fn handle(&self, _: &CallCtx, input: CreateBot) -> Result<Bot, Error> {
-        let name = input.name.unwrap_or_else(|| input.handle.to_string());
-        self.workspace.bots.create(input.handle, name).await
     }
 }
 

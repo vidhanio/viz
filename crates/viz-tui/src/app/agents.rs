@@ -172,6 +172,7 @@ mod tests {
         let (updates, _updates) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             std::env::temp_dir(),
+            std::env::temp_dir(),
             Settings::default(),
             SessionHandle::detached(),
             updates,

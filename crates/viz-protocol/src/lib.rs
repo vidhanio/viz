@@ -34,10 +34,10 @@ mod uri;
 pub use binding::{InvalidBinding, ThreadBinding};
 pub use bots::{
     Bot, BotCommit, BotDefinition, BotHistory, BotHome, BotList, BotSchedule, BotSettings,
-    CancelReminder, CreateBot, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList,
-    DreamSettings, DreamState, InvalidMessageRef, ListBots, ListDreams, ListReminders, MessageRef,
-    OpenBotHome, React, ReadBotHistory, Reminder, ReminderList, ReminderState, Reply, RevertBot,
-    ScheduleTiming, SetReminder, ShowBot, StartDream, TokenSource, UnsentPart, UnsentState,
+    CancelReminder, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamSettings,
+    DreamState, InvalidMessageRef, ListBots, ListDreams, ListReminders, MessageRef, OpenBotHome,
+    React, ReadBotHistory, Reminder, ReminderList, ReminderState, Reply, RevertBot, ScheduleTiming,
+    SetReminder, ShowBot, StartDream, TokenSource, UnsentPart, UnsentState,
 };
 pub use catalog::{
     AgentInfo, CheckoutHead, ContextUsage, Harness, HarnessIcon, Project, ThreadWorktree,
@@ -244,7 +244,7 @@ macro_rules! operations {
             cli "bot" BotOperation {
                 List: service $crate::ListBots => "bots.list", BotList, OP, plain;
                 Show: service $crate::ShowBot => "bot.show", Bot, OP, plain;
-                New: service $crate::CreateBot => "bot.create", Bot, OP, plain;
+
                 History: service $crate::ReadBotHistory => "bot.history", BotHistory, OP, plain;
                 Revert: service $crate::RevertBot => "bot.revert", BotCommit, OP, plain;
                 Home: service $crate::OpenBotHome => "bot.home", BotHome, OP, plain;

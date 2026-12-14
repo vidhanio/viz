@@ -176,25 +176,33 @@ async fn connected() -> (
     ThreadId,
 ) {
     let (connections, opened) = mpsc::unbounded_channel();
-    let sim = Sim::open_connected(
+    let mut sim = Sim::open_connected(
         |dir| Sim::echo_harness(dir, &[]),
         Arc::new(FakeDiscord { connections }),
     )
     .await;
     let keeper: BotHandle = "keeper".parse().expect("a handle");
-    let bot = sim
-        .ws
-        .bots
-        .create(keeper.clone(), "Keeper".to_owned())
-        .await
-        .expect("create the bot");
-    let settings = std::path::Path::new(&bot.path).join("bot.toml");
-    let mut text = fs::read_to_string(&settings).expect("read bot.toml");
-    text.push_str("\n[discord]\ntoken = \"fake\"\nowner = \"42\"\n");
-    fs::write(&settings, text).expect("write bot.toml");
-    let home = sim.ws.bot_home(keeper.clone()).await.expect("the home");
-    // Owners run only once resumed.
+    let config = sim.dir.path().join("config.toml");
+    let token = sim.dir.path().join("token");
+    fs::write(&token, "fake").expect("test token");
+    fs::write(
+        &config,
+        format!(
+            r#"[bots.keeper.discord]
+token = {{ file = "{}" }}
+owner = "42"
+"#,
+            token.display()
+        ),
+    )
+    .expect("bot declaration");
+    sim.config.bots = Arc::new(
+        crate::workspace::bots::Declarations::load(Some(&config), &sim.config.root)
+            .expect("load bots"),
+    );
     let (sim, supervisor) = sim.restart().await;
+    let home = sim.ws.bot_home(keeper.clone()).await.expect("the home");
+
     sim.ws.resume(supervisor);
     (sim, opened, keeper, home)
 }

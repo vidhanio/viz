@@ -419,7 +419,7 @@ BEGIN
 END;
 
 -- Each occurrence of a bot's schedule that fired, at most once: the
--- schedules themselves live only in the bot's `bot.toml`. `scheduled` is
+-- schedules themselves live only in the bot's declaration. `scheduled` is
 -- the occurrence (Unix milliseconds), and the latest one per schedule is
 -- where the next is counted from. Its run is gone once its thread is.
 CREATE TABLE schedule_firings (

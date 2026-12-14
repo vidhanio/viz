@@ -6,7 +6,7 @@
 //! unsettled dreams again, does what is due, and sleeps until the soonest
 //! next one. A commit that sets or settles a reminder, changes a dream, or
 //! touches the work of a dreaming thread or of a home that may dream wakes
-//! it early, and it looks at least every [`POLL`] for edited settings.
+//! it early. Periodic checks account for wall clock changes.
 
 use std::{sync::Arc, time::Duration};
 
@@ -18,7 +18,7 @@ use super::{
     schedules::FirstSeen,
 };
 
-/// The longest the task sleeps, so an edit to a schedule takes effect.
+/// Maximum delay before rechecking wall time.
 const POLL: SignedDuration = SignedDuration::from_mins(1);
 
 /// How long a timer that could not fire waits before it is tried again.

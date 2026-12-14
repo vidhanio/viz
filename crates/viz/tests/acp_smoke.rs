@@ -161,15 +161,14 @@ impl Daemon {
         let root = tempfile::tempdir()?;
         let socket = viz_config::SocketPath::new(root.path().join("viz.sock"))?;
         let state = root.path().join("state");
-        let database = state.join(environment).join("workspace.sqlite3");
+        let database = state.join(environment).join("viz.sqlite");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.path().join("config.toml");
         let mut contents = format!(
-            "[client.server]\nsocket = {}\n[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ndata_dir = {}\ncwd = {}\n{server_extra}",
+            "[client.server]\nsocket = {}\n[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n{server_extra}",
             toml_string(socket.as_path())?,
             toml_string(socket.as_path())?,
             toml_string(&state)?,
-            toml_string(&root.path().join("data"))?,
             toml_string(root.path())?,
         );
         write!(
@@ -205,6 +204,12 @@ impl Daemon {
             socket,
             database,
         })
+    }
+
+    fn declare(&self, declarations: &str) -> Result<()> {
+        let config = fs::read_to_string(&self.config)?;
+        fs::write(&self.config, format!("{config}\n{declarations}\n"))?;
+        Ok(())
     }
 
     fn endpoint(&self) -> Endpoint {
@@ -1906,18 +1911,17 @@ async fn cancel_a_wait(daemon: &Daemon, wait: &str) -> Result<()> {
     result.context("cancelled wait test timed out")?
 }
 
-/// A bot is the repository its files live in. Creating one commits starter
-/// files; the user's edits become commits too; reverting one restores the
-/// files with a new commit; and a `bot.toml` that cannot be read is
-/// reported, not hidden.
+/// Edits and reverts survive removal of a declaration and reactivation.
 #[tokio::test]
 async fn a_bots_history_is_its_undo() -> Result<()> {
     let daemon = Daemon::new()?;
+    let original = fs::read_to_string(&daemon.config)?;
+    daemon.declare("[bots.reviewer]\nname = \"Reviewer\"")?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         connect(&mut server, &daemon.endpoint()).await?;
         let (_, created) = daemon
-            .cli_json(&["bot", "new", "--json", "reviewer", "--name", "Reviewer"])
+            .cli_json(&["bot", "show", "--json", "reviewer"])
             .await?;
         ensure!(
             created["definition"]["valid"]["name"] == "Reviewer",
@@ -1925,9 +1929,6 @@ async fn a_bots_history_is_its_undo() -> Result<()> {
         );
         let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
         let starter = fs::read_to_string(repo.join("SOUL.md"))?;
-        let again = daemon.cli_status(&["bot", "new", "reviewer"]).await?;
-        ensure!(!again.status.success(), "a second bot took the same handle");
-
         fs::write(repo.join("SOUL.md"), "You are terse.\n")?;
         let (_, history) = daemon
             .cli_json(&["bot", "history", "--json", "reviewer"])
@@ -1956,12 +1957,28 @@ async fn a_bots_history_is_its_undo() -> Result<()> {
             "the revert is not a commit of its own: {history}"
         );
 
-        fs::write(repo.join("bot.toml"), "name = 3\n")?;
+        stop(&mut server).await?;
+        fs::write(&daemon.config, original)?;
+        server = daemon.spawn()?;
+        connect(&mut server, &daemon.endpoint()).await?;
         let (_, listed) = daemon.cli_json(&["bot", "list", "--json"]).await?;
+        ensure!(listed[0]["definition"] == "undeclared", "{listed}");
         ensure!(
-            listed[0]["definition"]["invalid"]["error"].is_string(),
-            "an unreadable bot.toml was not reported: {listed}"
+            !daemon
+                .cli_status(&["bot", "home", "reviewer"])
+                .await?
+                .status
+                .success()
         );
+        ensure!(fs::read_to_string(repo.join("SOUL.md"))? == starter);
+        stop(&mut server).await?;
+        daemon.declare("[bots.reviewer]")?;
+        server = daemon.spawn()?;
+        connect(&mut server, &daemon.endpoint()).await?;
+        let (_, restored) = daemon
+            .cli_json(&["bot", "history", "--json", "reviewer"])
+            .await?;
+        ensure!(history == restored);
         Ok(())
     })
     .await;
@@ -1978,16 +1995,46 @@ async fn a_bot_home_keeps_and_is_told_its_files() -> Result<()> {
     let logs = tempfile::tempdir()?;
     let log = logs.path().join("prompts");
     let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
-    let daemon = Daemon::configured("local", "", &harness)?;
+    let mut daemon = Daemon::configured("local", "", &harness)?;
+    let store = daemon.root.path().join("store");
+    let config = daemon.root.path().join("config");
+    fs::create_dir(&store)?;
+    fs::create_dir(&config)?;
+    fs::create_dir(store.join("avatars"))?;
+    fs::create_dir(store.join("bots"))?;
+    fs::write(store.join("avatars/keeper.png"), [1, 2, 3])?;
+    fs::write(store.join("bots/base.md"), "Respect deadlines.")?;
+    fs::write(store.join("USER.md"), "Prefers brevity.")?;
+    daemon.declare(
+        r#"[bots.keeper]
+avatar = "keeper.png"
+instructions = { file = "base.md" }"#,
+    )?;
+    fs::rename(&daemon.config, store.join("config.toml"))?;
+    daemon.config = config.join("config.toml");
+    for name in ["config.toml", "USER.md", "avatars", "bots"] {
+        std::os::unix::fs::symlink(store.join(name), config.join(name))?;
+    }
+    for name in [
+        "config.toml",
+        "USER.md",
+        "avatars/keeper.png",
+        "bots/base.md",
+    ] {
+        fs::set_permissions(store.join(name), fs::Permissions::from_mode(0o444))?;
+    }
+    for dir in [&config, &store, &store.join("avatars"), &store.join("bots")] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
+    }
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         connect(&mut server, &daemon.endpoint()).await?;
-        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let (_, created) = daemon
+            .cli_json(&["bot", "show", "--json", "keeper"])
+            .await?;
         let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
-        fs::write(
-            daemon.root.path().join("data/USER.md"),
-            "Prefers brevity.\n",
-        )?;
+        ensure!(repo == daemon.database.with_file_name("bots/keeper"));
+        ensure!(created["definition"]["valid"]["avatar"] == serde_json::json!([1, 2, 3]));
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
             .await?;
@@ -2040,9 +2087,14 @@ async fn a_bot_home_keeps_and_is_told_its_files() -> Result<()> {
                 .is_some_and(|(seq, rest)| seq.parse::<u64>().is_ok() && rest == text)
         };
         ensure!(
-            ["## SOUL.md", "Prefers brevity.", "## MEMORY.md"]
-                .iter()
-                .all(|part| first.contains(part))
+            [
+                "## SOUL.md",
+                "Respect deadlines.",
+                "Prefers brevity.",
+                "## MEMORY.md"
+            ]
+            .iter()
+            .all(|part| first.contains(part))
                 && introduced(first, "hello"),
             "the first prompt was not told the bot's files: {first:?}"
         );
@@ -2064,6 +2116,9 @@ async fn a_bot_home_keeps_and_is_told_its_files() -> Result<()> {
     })
     .await;
     stop(&mut server).await?;
+    for dir in [&config, &store, &store.join("avatars"), &store.join("bots")] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    }
     result.context("bot home test timed out")?
 }
 
@@ -2078,13 +2133,14 @@ async fn a_bots_reminder_fires_once_in_its_home_unless_cancelled_first() -> Resu
     let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
     let daemon = Daemon::configured("local", "", &harness)?;
     let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
     let mut server = daemon.spawn()?;
     let soon = |millis: i64| -> String {
         (jiff::Timestamp::now() + jiff::SignedDuration::from_millis(millis)).to_string()
     };
     let result = time::timeout(Duration::from_secs(60), async {
         let client = connect(&mut server, &endpoint).await?;
-        daemon.cli(&["bot", "new", "keeper"]).await?;
+
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
             .await?;
@@ -2201,24 +2257,28 @@ async fn a_bots_reminder_fires_once_in_its_home_unless_cancelled_first() -> Resu
     result.context("reminder test timed out")?
 }
 
-/// A bot's schedule lives in its `bot.toml`: an unreadable one is reported
+/// A malformed schedule is reported
 /// and skipped, and a readable one fires into the bot's home, each
 /// occurrence once. After downtime only the latest missed occurrence fires.
 #[tokio::test]
 async fn a_bots_schedule_fires_each_occurrence_once_and_only_the_latest_missed() -> Result<()> {
     let daemon = Daemon::new()?;
     let endpoint = daemon.endpoint();
+    daemon.declare(
+        r#"[[bots.clock.schedule]]
+name = "tick"
+cron = "* * * * * *"
+tz = "UTC"
+prompt = "tick"
+
+[[bots.clock.schedule]]
+name = "broken"
+cron = "not a cron"
+prompt = "never""#,
+    )?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
         connect(&mut server, &endpoint).await?;
-        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "clock"]).await?;
-        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
-        fs::write(
-            repo.join("bot.toml"),
-            "name = \"Clock\"\n\n\
-             [[schedule]]\nname = \"tick\"\ncron = \"* * * * * *\"\ntz = \"UTC\"\nprompt = \"tick\"\n\n\
-             [[schedule]]\nname = \"broken\"\ncron = \"not a cron\"\nprompt = \"never\"\n",
-        )?;
         let (_, shown) = daemon.cli_json(&["bot", "show", "--json", "clock"]).await?;
         let schedules = &shown["definition"]["valid"]["schedules"];
         ensure!(
@@ -2311,10 +2371,13 @@ async fn a_bots_dream_merges_back_and_retells_only_what_is_new() -> Result<()> {
     let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
     let daemon = Daemon::configured("local", "", &harness)?;
     let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
         let client = connect(&mut server, &endpoint).await?;
-        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let (_, created) = daemon
+            .cli_json(&["bot", "show", "--json", "keeper"])
+            .await?;
         let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
@@ -2391,10 +2454,13 @@ async fn a_bots_dream_merges_back_and_retells_only_what_is_new() -> Result<()> {
 async fn a_conflicting_dream_keeps_both_sides_and_notes_it() -> Result<()> {
     let daemon = Daemon::new()?;
     let endpoint = daemon.endpoint();
+    daemon.declare("[bots.keeper]")?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
         let client = connect(&mut server, &endpoint).await?;
-        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
+        let (_, created) = daemon
+            .cli_json(&["bot", "show", "--json", "keeper"])
+            .await?;
         let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
@@ -2447,14 +2513,17 @@ async fn a_conflicting_dream_keeps_both_sides_and_notes_it() -> Result<()> {
 async fn a_bot_dreams_after_untold_activity_and_on_its_cron() -> Result<()> {
     let daemon = Daemon::new()?;
     let endpoint = daemon.endpoint();
+    daemon.declare(
+        r#"[bots.keeper.dream]
+after_idle = "1s"
+[bots.sleeper.dream]
+after_idle = "never"
+cron = "* * * * * *"
+tz = "UTC""#,
+    )?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
         let client = connect(&mut server, &endpoint).await?;
-        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
-        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
-        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
-        settings.push_str("\n[dream]\nafter_idle = \"1s\"\n");
-        fs::write(repo.join("bot.toml"), settings)?;
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
             .await?;
@@ -2476,16 +2545,6 @@ async fn a_bot_dreams_after_untold_activity_and_on_its_cron() -> Result<()> {
             "activity a dream was told of dreamt again: {listed}"
         );
 
-        let (_, created) = daemon
-            .cli_json(&["bot", "new", "--json", "sleeper"])
-            .await?;
-        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
-        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
-        settings
-            .push_str("\n[dream]\nafter_idle = \"never\"\ncron = \"* * * * * *\"\ntz = \"UTC\"\n");
-        fs::write(repo.join("bot.toml"), settings)?;
-        // Settings are read when the timer task looks: within a minute, or
-        // at once when a commit wakes it, as a new home does.
         daemon.cli(&["bot", "home", "sleeper"]).await?;
         let scheduled = settled_dreams(&daemon, "sleeper", 2).await?;
         ensure!(
@@ -2507,14 +2566,13 @@ async fn a_bot_dreams_after_untold_activity_and_on_its_cron() -> Result<()> {
 async fn a_bot_dreams_once_after_its_home_compacts() -> Result<()> {
     let daemon = Daemon::new()?;
     let endpoint = daemon.endpoint();
+    daemon.declare(
+        r#"[bots.keeper.dream]
+after_idle = "never""#,
+    )?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         let client = connect(&mut server, &endpoint).await?;
-        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
-        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
-        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
-        settings.push_str("\n[dream]\nafter_idle = \"never\"\n");
-        fs::write(repo.join("bot.toml"), settings)?;
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
             .await?;
@@ -2544,14 +2602,13 @@ async fn a_bot_dreams_once_after_its_home_compacts() -> Result<()> {
 async fn a_bot_dreams_once_after_its_home_rotates() -> Result<()> {
     let daemon = Daemon::with_other_harness()?;
     let endpoint = daemon.endpoint();
+    daemon.declare(
+        r#"[bots.keeper.dream]
+after_idle = "never""#,
+    )?;
     let mut server = daemon.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         let client = connect(&mut server, &endpoint).await?;
-        let (_, created) = daemon.cli_json(&["bot", "new", "--json", "keeper"]).await?;
-        let repo = PathBuf::from(created["path"].as_str().context("no bot path")?);
-        let mut settings = fs::read_to_string(repo.join("bot.toml"))?;
-        settings.push_str("\n[dream]\nafter_idle = \"never\"\n");
-        fs::write(repo.join("bot.toml"), settings)?;
         let (_, home) = daemon
             .cli_json(&["bot", "home", "--json", "keeper"])
             .await?;
@@ -5968,7 +6025,7 @@ impl Editor {
             }
         });
         let mut editor = Self {
-            store: Store::open(&viz_config::Paths::client_state_dir(Some(&daemon.config))?)
+            store: Store::open(&viz_config::StateRoot::load(Some(&daemon.config))?.client())
                 .await
                 .map_err(anyhow::Error::from_boxed)?,
             core: Core::default(),
@@ -8161,7 +8218,7 @@ async fn tui_diagnostics_go_to_a_log_while_it_owns_the_terminal() -> Result<()> 
         !shown.contains("connected to viz server"),
         "a diagnostic reached the screen: {shown}"
     );
-    let log = fs::read_to_string(state.join("viz/tui.log"))?;
+    let log = fs::read_to_string(state.join("viz/logs/tui.log"))?;
     ensure!(
         log.contains("connected to viz server"),
         "the log lacks the connection diagnostic: {log}"

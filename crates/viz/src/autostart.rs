@@ -31,7 +31,9 @@ pub fn ensure(config: Option<&Path>, endpoint: &Endpoint) -> Result<()> {
         return Ok(());
     }
     let path = path.as_path();
-    let log_path = path.with_extension("log");
+    let log_path = viz_config::StateRoot::load(config)?
+        .logs()?
+        .join("server.log");
     let log = File::create(&log_path).map_err(|source| Error::Write {
         path: log_path.clone(),
         source,

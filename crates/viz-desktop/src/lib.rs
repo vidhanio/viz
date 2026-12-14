@@ -339,15 +339,18 @@ pub fn run(
         .then(|| std::env::var("VIZ_SCENE_THEME").ok())
         .flatten();
     let mut drafts = None;
+    let mut prefs = None;
     let (theme_error, endpoint) = if preview {
         let _ = theme::install(&ThemeConfig::default(), scene_theme.as_deref());
         (None, Err(String::new()))
     } else {
         match Component::Client.load::<viz_config::Client>(config) {
             Ok(client) => {
-                let endpoint = viz_config::Paths::client_state_dir(config)
+                let endpoint = viz_config::StateRoot::load(config)
+                    .map(|state| state.client())
                     .map_err(|error| error.to_string())
                     .and_then(|dir| {
+                        prefs = Some(dir.join("desktop.json"));
                         drafts = Some(
                             runtime
                                 .block_on(viz_client::draft::Store::open(&dir))
@@ -424,8 +427,8 @@ pub fn run(
                 desktop.draft_tasks = viz_client::draft::DraftTasks::new(store);
             }
             desktop.model.launch_dir = launch_dir;
-            if !preview {
-                desktop.restore_prefs();
+            if let Some(path) = prefs {
+                desktop.restore_prefs(path);
             }
             desktop
         })

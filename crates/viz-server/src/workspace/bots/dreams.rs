@@ -40,10 +40,10 @@ use super::{
 use crate::error::Error;
 
 /// How long a bot's home stays idle after new activity before it dreams,
-/// unless its `bot.toml` says otherwise.
+/// unless its declaration says otherwise.
 const AFTER_IDLE: SignedDuration = SignedDuration::from_hours(2);
 
-/// A `[dream]` table as the bot's files spell it.
+/// A `[dream]` table in a bot declaration.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DreamFile {
@@ -468,7 +468,7 @@ impl Row {
 impl Workspace {
     /// Starts a dream of `bot`'s, unless it is dreaming already.
     pub(crate) async fn start_dream(&self, bot: BotHandle) -> Result<Dream, Error> {
-        self.bots.show(bot.clone()).await?;
+        self.bots.declared(&bot)?;
         let request = DreamId::new();
         self.begin_dream(bot.clone(), Trigger::Manual { request })
             .await?
@@ -488,18 +488,18 @@ impl Workspace {
         watch: &mut Vec<Work>,
     ) -> Result<Option<Timestamp>, Error> {
         let mut next: Option<Timestamp> = None;
-        for (bot, settings) in self.bots.settings().await? {
-            let dreaming = settings.dreams;
+        for (bot, settings) in &self.bots.declarations.settings {
+            let dreaming = &settings.dreams;
             let scheduled = match &dreaming.timing {
-                Some(timing) => self.scheduled_dream(&bot, timing, now, first_seen).await?,
+                Some(timing) => self.scheduled_dream(bot, timing, now, first_seen).await?,
                 None => Due::Never,
             };
-            let home = self.home_activity(&bot).await?;
+            let home = self.home_activity(bot).await?;
             if let Some(home) = &home {
                 watch.push(Work::Thread(home.thread));
             }
-            let idle = match (dreaming.idle, &home) {
-                (DreamIdle::After { after }, Some(home)) => home.idle(after, now),
+            let idle = match (&dreaming.idle, &home) {
+                (DreamIdle::After { after }, Some(home)) => home.idle(*after, now),
                 (DreamIdle::After { .. } | DreamIdle::Never | DreamIdle::Invalid { .. }, _) => {
                     Due::Never
                 }
@@ -692,6 +692,9 @@ impl Workspace {
             .await?;
         let mut watch = Vec::new();
         for dream in unsettled {
+            if !self.bots.declarations.settings.contains_key(&dream.bot) {
+                continue;
+            }
             let moved = match dream.state {
                 DreamState::Preparing => self.prepare_dream(&dream).await.map(Some),
                 DreamState::Dreaming { thread } => self.settle_dream(&dream, thread).await,
@@ -720,7 +723,7 @@ impl Workspace {
                 reply,
             })
             .await?;
-        let runner = self.bot_runner(bot.clone()).await?;
+        let runner = self.bot_runner(bot.clone())?;
         let path = self.bots.dreams().join(bot.as_str()).join(id.to_string());
         let thread = ThreadId::new();
         self.db

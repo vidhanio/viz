@@ -1,5 +1,5 @@
 //! Tolerant, atomic, off-UI-thread debounced persistence for
-//! `$XDG_STATE_HOME/viz/desktop.json`.
+//! `$XDG_STATE_HOME/viz/client/desktop.json`.
 
 use std::{
     fs,
@@ -14,14 +14,6 @@ use crate::state::Prefs;
 /// Coalesces rapid preference updates before writing atomically off the UI
 /// thread.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
-
-/// Returns `$XDG_STATE_HOME/viz/desktop.json` when XDG paths are available.
-#[must_use]
-pub fn default_path() -> Option<PathBuf> {
-    viz_config::Paths::from_env()
-        .ok()
-        .map(|paths| paths.state_dir.join("desktop.json"))
-}
 
 /// Reads and parses preferences from `path`, falling back to defaults when
 /// missing or unreadable.

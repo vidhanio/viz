@@ -97,9 +97,9 @@ async fn setup(start: Start) -> Result<Running, TuiError> {
         }
     });
     let (updates, updates_rx) = mpsc::unbounded_channel();
-    let mut app = App::new(start.cwd, start.settings, handle, updates);
+    let mut app = App::new(start.cwd, start.state_dir, start.settings, handle, updates);
     app.timers = viz_client::draft::DraftTasks::new(store.clone());
-    app.editor.load_history(history::load());
+    app.editor.load_history(history::load(&app.history_path));
     while app.core.online().is_none() {
         let event = events
             .recv()

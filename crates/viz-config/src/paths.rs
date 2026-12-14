@@ -21,50 +21,90 @@ pub const MAX_UNIX_SOCKET_PATH: usize = if cfg!(any(
     107
 };
 
-/// Filesystem locations viz uses, following the XDG base directory spec.
+/// Immutable files beside the selected config file. Keep paths private so
+/// callers only receive contents, even when Home Manager installs symlinks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Paths {
-    /// `$XDG_CONFIG_HOME/viz`.
-    pub config_dir: PathBuf,
-    /// `$STATE_DIRECTORY` (systemd `StateDirectory=`), default
-    /// `$XDG_STATE_HOME/viz`: databases and logs.
-    pub state_dir: PathBuf,
-    /// `$XDG_DATA_HOME/viz`: files the user owns and edits, such as bots.
-    pub data_dir: PathBuf,
+pub struct ConfigRoot(PathBuf);
+
+impl ConfigRoot {
+    /// # Errors
+    /// Returns an error if the config file cannot be located.
+    pub fn resolve(explicit: Option<&Path>) -> Result<Self> {
+        let mut path = crate::config_path(explicit)?;
+        path.pop();
+        Ok(Self(path))
+    }
+
+    /// # Errors
+    /// Returns errors reading an existing owner profile.
+    pub fn profile(&self) -> std::io::Result<Option<String>> {
+        match std::fs::read_to_string(self.0.join("USER.md")) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn asset(&self, directory: &str, name: &str) -> std::io::Result<PathBuf> {
+        if Path::new(name).file_name() != Some(name.as_ref()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("expected a filename in {directory}/, got {name:?}"),
+            ));
+        }
+        Ok(self.0.join(directory).join(name))
+    }
+
+    /// # Errors
+    /// Returns errors locating or reading the avatar.
+    pub fn avatar(&self, name: &str) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.asset("avatars", name)?)
+    }
+
+    /// # Errors
+    /// Returns errors locating or reading the base instructions.
+    pub fn instructions(&self, name: &str) -> std::io::Result<String> {
+        std::fs::read_to_string(self.asset("bots", name)?)
+    }
 }
 
-impl Paths {
-    /// Client and server databases share the configured state directory.
-    ///
+/// Writable storage shared by local clients and environments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateRoot(PathBuf);
+
+impl StateRoot {
+    /// # Errors
+    /// Returns errors resolving the XDG fallback.
+    pub fn new(directory: Option<PathBuf>) -> Result<Self> {
+        directory.map_or_else(state_dir, Ok).map(Self)
+    }
+
     /// # Errors
     /// Returns configuration or state directory resolution errors.
-    pub fn client_state_dir(config: Option<&Path>) -> Result<PathBuf> {
+    pub fn load(config: Option<&Path>) -> Result<Self> {
         #[derive(Default, serde::Deserialize)]
         struct Storage {
             state_dir: Option<PathBuf>,
         }
-        crate::Component::Server
-            .load::<Storage>(config)?
-            .state_dir
-            .map_or_else(state_dir, Ok)
+        Self::new(crate::Component::Server.load::<Storage>(config)?.state_dir)
     }
 
-    /// Resolves paths from the process environment. Empty variables count as
-    /// unset.
-    ///
+    #[must_use]
+    pub fn client(&self) -> PathBuf {
+        self.0.join("client")
+    }
+
     /// # Errors
-    ///
-    /// Returns [`Error::NoHome`] if a needed XDG variable and `$HOME` are both
-    /// unset.
-    pub fn from_env() -> Result<Self> {
-        let config_dir = config_dir()?;
-        let state_dir = state_dir()?;
-        let data_dir = xdg("XDG_DATA_HOME", ".local/share")?.join("viz");
-        Ok(Self {
-            config_dir,
-            state_dir,
-            data_dir,
-        })
+    /// Returns errors creating the shared log directory.
+    pub fn logs(&self) -> std::io::Result<PathBuf> {
+        let dir = self.0.join("logs");
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[must_use]
+    pub fn environment(&self, name: &str) -> PathBuf {
+        self.0.join(name)
     }
 }
 

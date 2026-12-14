@@ -149,6 +149,7 @@ pub struct App {
     pub state: Option<ThreadState>,
     pub transcript: Transcript,
     pub editor: Editor,
+    pub history_path: PathBuf,
     pub pick: Option<Pick>,
     pub completion: Option<Completion>,
     pub answering: Option<Answering>,
@@ -195,10 +196,12 @@ pub enum Quit {
 impl App {
     pub fn new(
         cwd: PathBuf,
+        mut state_dir: PathBuf,
         settings: Settings,
         handle: SessionHandle,
         updates: mpsc::UnboundedSender<(viz_client::SessionId, Update)>,
     ) -> Self {
+        state_dir.push("tui-history.jsonl");
         let (draft_tx, draft_rx) = mpsc::unbounded_channel();
         Self {
             draft_tx,
@@ -210,6 +213,7 @@ impl App {
             state: None,
             transcript: Transcript::default(),
             editor: Editor::default(),
+            history_path: state_dir,
             pick: None,
             completion: None,
             answering: None,
@@ -1502,7 +1506,7 @@ impl App {
         if let Some((command, args)) = commands::parse(self.editor.text().trim()) {
             let args = args.to_owned();
             let text = self.editor.submit();
-            crate::history::append(&text);
+            crate::history::append(&self.history_path, &text);
             self.completion = None;
             command::run(self, command, &args);
             return;
@@ -1523,7 +1527,7 @@ impl App {
             return;
         }
         if !self.editor.text().trim().is_empty() {
-            crate::history::append(self.editor.text());
+            crate::history::append(&self.history_path, self.editor.text());
         }
         self.completion = None;
         self.update_core(Msg::Submission(SubmissionMsg::Submit(launch)));

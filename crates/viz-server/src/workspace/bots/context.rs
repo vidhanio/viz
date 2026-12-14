@@ -198,27 +198,39 @@ impl<'a> Part<'a> {
     }
 }
 
-/// The shared owner profile, `USER.md`, as one run read it.
+/// The owner’s base instructions and shared profile for this run.
 struct Profile {
     text: Option<String>,
     digest: String,
 }
 
 impl Profile {
-    async fn read(path: &std::path::Path) -> Result<Self, Error> {
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+    async fn read(bots: &super::Bots, bot: &BotHandle) -> Result<Self, Error> {
+        let root = bots.root.clone();
+        let owner = tokio::task::spawn_blocking(move || root.profile())
+            .await
+            .map_err(Error::worker("reading USER.md"))??;
+        let instructions = bots
+            .declarations
+            .settings
+            .get(bot)
+            .and_then(|settings| settings.instructions.as_deref());
+        let text = match (instructions, owner) {
+            (Some(base), Some(owner)) => Some(format!(
+                "{base}\n\n## USER.md, your owner's profile\n\n{owner}"
+            )),
+            (Some(base), None) => Some(base.to_owned()),
+            (None, owner) => owner,
         };
         Ok(Self {
-            digest: BlobDigest::of_bytes(bytes.as_deref().unwrap_or_default()).to_string(),
-            text: bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            digest: BlobDigest::of_bytes(text.as_deref().unwrap_or_default().as_bytes())
+                .to_string(),
+            text,
         })
     }
 
     fn part(&self) -> Part<'_> {
-        Part::new("USER.md, your owner's profile", self.text.as_deref())
+        Part::new("Base instructions and owner profile", self.text.as_deref())
     }
 }
 
@@ -237,7 +249,7 @@ impl Workspace {
         let revision = self.bots.head(bot.clone()).await?;
         let repository = Repository::discover(&self.bots.path(&bot), &cancel).await?;
         let now = Capsule::at(&repository, &revision, &cancel).await?;
-        let profile = Profile::read(&self.bots.profile()).await?;
+        let profile = Profile::read(&self.bots, &bot).await?;
         let files = match &seen {
             None => Some(now.introduce(&bot, &profile)),
             Some(seen) => {

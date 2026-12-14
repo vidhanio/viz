@@ -1,11 +1,8 @@
 //! Prompts a bot's home gets on a schedule.
 //!
-//! A schedule lives only in its bot's `bot.toml`, read again whenever the
-//! timer task looks. Its next occurrence counts from its latest firing, so an
-//! edit takes effect at once. After downtime only the latest missed
-//! occurrence fires. One transaction records the occurrence and queues its
-//! run, and an occurrence fires at most once, so a repeated local time or a
-//! retry never queues it twice.
+//! After downtime only the latest missed occurrence fires. One transaction
+//! records the occurrence and queues its run, and an occurrence fires at most
+//! once, so a repeated local time or a retry never queues it twice.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -19,7 +16,7 @@ use crate::error::Error;
 /// The longest schedule name.
 const NAME_CHARS: usize = 64;
 
-/// A `[[schedule]]` table as the bot's files spell it.
+/// A `[[schedule]]` table in a bot declaration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ScheduleFile {
@@ -29,7 +26,7 @@ pub(super) struct ScheduleFile {
     prompt: String,
 }
 
-/// A bot's schedule, read from its `bot.toml`.
+/// A bot's schedule, read from its declaration.
 #[derive(Debug)]
 pub(super) struct Schedule {
     file: ScheduleFile,
@@ -195,10 +192,10 @@ impl Workspace {
         first_seen: &mut FirstSeen,
     ) -> Result<Option<Timestamp>, Error> {
         let mut next: Option<Timestamp> = None;
-        for (bot, settings) in self.bots.settings().await? {
-            for schedule in settings.schedules {
+        for (bot, settings) in &self.bots.declarations.settings {
+            for schedule in &settings.schedules {
                 let name = &schedule.file.name;
-                let since = self.last_firing(&bot, name).await?.unwrap_or_else(|| {
+                let since = self.last_firing(bot, name).await?.unwrap_or_else(|| {
                     *first_seen
                         .entry((bot.clone(), Timer::Schedule(name.clone())))
                         .or_insert(now)
@@ -207,7 +204,7 @@ impl Workspace {
                     continue;
                 };
                 let fired = match occurrences.due(now) {
-                    Some(due) => self.fire_schedule(&bot, &schedule, due).await,
+                    Some(due) => self.fire_schedule(bot, schedule, due).await,
                     None => Ok(()),
                 };
                 let soonest = match fired {

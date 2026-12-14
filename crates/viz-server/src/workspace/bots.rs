@@ -1,11 +1,8 @@
-//! Bots' repositories under `<data dir>/bots/<handle>/`.
-//!
-//! A bot is a directory holding `bot.toml`, read whenever it is asked for:
-//! the files are the truth, so nothing about a bot is stored in SQLite. Every
-//! change to a bot's files becomes a commit, so its history is the undo. One
-//! owner task makes every commit, so changes to one checkout never race.
+//! Config declares bots. Each bot owns a Git checkout in environment state.
+//! One task serializes commits after startup.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -37,25 +34,17 @@ mod replies;
 mod schedules;
 mod timers;
 
-/// The file that makes a directory a bot.
-const SETTINGS: &str = "bot.toml";
-
 /// The bots of this server, and the owner of their checkouts.
 #[derive(Debug)]
 pub(crate) struct Bots {
     dir: PathBuf,
-    /// The owner's profile every bot on this machine is told: `USER.md`.
-    profile: PathBuf,
+    root: viz_config::ConfigRoot,
+    declarations: Arc<Declarations>,
     owner: mpsc::UnboundedSender<Change>,
 }
 
 /// A change to bots' files, for the owner to make.
 enum Change {
-    Create {
-        handle: BotHandle,
-        name: String,
-        reply: oneshot::Sender<Result<(), Error>>,
-    },
     Revert {
         handle: BotHandle,
         revision: String,
@@ -83,11 +72,13 @@ enum Change {
     Dream(dreams::DreamChange),
 }
 
-/// `bot.toml` as the bot's files spell it.
+/// A `[bots.<handle>]` declaration.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsFile {
     name: Option<String>,
+    avatar: Option<String>,
+    instructions: Option<Instructions>,
     harness: Option<String>,
     model: Option<String>,
     #[serde(default)]
@@ -97,16 +88,67 @@ struct SettingsFile {
     discord: Option<DiscordFile>,
 }
 
-/// A bot's `bot.toml`, read.
-struct Definition {
-    handle: BotHandle,
-    path: PathBuf,
-    settings: Result<Settings, toml::de::Error>,
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Instructions {
+    Text(String),
+    File { file: String },
 }
 
-/// A bot's settings, its schedules read.
+#[derive(Debug, Default)]
+pub(crate) struct Declarations {
+    settings: BTreeMap<BotHandle, Settings>,
+}
+
+impl Declarations {
+    pub(crate) fn load(
+        explicit: Option<&Path>,
+        root: &viz_config::ConfigRoot,
+    ) -> Result<Self, crate::config::ConfigError> {
+        let files: BTreeMap<BotHandle, SettingsFile> =
+            viz_config::Component::Bots.load(explicit)?;
+        let mut settings = BTreeMap::new();
+        for (handle, file) in files {
+            let asset_error = |source| crate::config::ConfigError::BotAsset {
+                handle: handle.clone(),
+                source,
+            };
+            let avatar = file
+                .avatar
+                .map(|name| root.avatar(&name))
+                .transpose()
+                .map_err(asset_error)?;
+            let instructions = match file.instructions {
+                Some(Instructions::File { file }) => {
+                    Some(root.instructions(&file).map_err(asset_error)?)
+                }
+                Some(Instructions::Text(text)) => Some(text),
+                None => None,
+            };
+            let name = file.name.unwrap_or_else(|| handle.to_string());
+            settings.insert(
+                handle,
+                Settings {
+                    name,
+                    avatar,
+                    instructions,
+                    harness: file.harness,
+                    model: file.model,
+                    schedules: Schedule::read_all(file.schedule),
+                    dreams: Dreaming::read(file.dream),
+                    discord: file.discord,
+                },
+            );
+        }
+        Ok(Self { settings })
+    }
+}
+
+#[derive(Debug)]
 struct Settings {
     name: String,
+    avatar: Option<Vec<u8>>,
+    instructions: Option<String>,
     harness: Option<String>,
     model: Option<String>,
     schedules: Vec<Schedule>,
@@ -114,78 +156,70 @@ struct Settings {
     discord: Option<DiscordFile>,
 }
 
-impl Definition {
-    fn wire(&self) -> Bot {
-        Bot {
-            handle: self.handle.clone(),
-            path: self.path.display().to_string(),
-            definition: match &self.settings {
-                Ok(settings) => BotDefinition::Valid(BotSettings {
-                    name: settings.name.clone(),
-                    harness: settings.harness.clone(),
-                    model: settings.model.clone(),
-                    schedules: settings.schedules.iter().map(Schedule::wire).collect(),
-                    dreams: settings.dreams.wire(),
-                    discord: settings.discord.as_ref().map(DiscordFile::wire),
-                }),
-                Err(error) => BotDefinition::Invalid {
-                    error: error.to_string(),
-                },
-            },
-            discord: None,
-            unsent: Vec::new(),
-        }
-    }
-}
-
 impl Bots {
-    /// The bots under `data_dir`, and their owner, which first commits any
-    /// edits left uncommitted, then makes changes until `closing`.
-    pub(super) fn new(
-        data_dir: &Path,
+    pub(super) async fn open(
+        state: &Path,
+        config: &crate::config::Config,
         closing: CancellationToken,
-    ) -> (Self, impl Future<Output = ()> + Send + use<>) {
-        let dir = data_dir.join("bots");
+    ) -> Result<(Self, impl Future<Output = ()> + Send + use<>), Error> {
+        let dir = state.join("bots");
         let (owner, changes) = mpsc::unbounded_channel();
-        let owner_task = Owner { dir: dir.clone() }.run(changes, closing);
-        let profile = data_dir.join("USER.md");
-        (
+        let task = Owner {
+            dir: dir.clone(),
+            declarations: Arc::clone(&config.bots),
+        };
+        for (handle, settings) in &config.bots.settings {
+            task.initialize(handle, &settings.name, &closing).await?;
+        }
+        Ok((
             Self {
                 dir,
-                profile,
+                root: config.root.clone(),
+                declarations: Arc::clone(&config.bots),
                 owner,
             },
-            owner_task,
-        )
+            task.run(changes, closing),
+        ))
     }
 
-    /// Every bot, by handle.
+    fn declared(&self, handle: &BotHandle) -> Result<&Settings, Error> {
+        self.declarations
+            .settings
+            .get(handle)
+            .ok_or_else(|| Error::NoBot(handle.clone()))
+    }
+
+    /// Retain repositories for removed declarations without activating them.
     pub(crate) async fn list(&self) -> Result<Vec<Bot>, Error> {
         let mut bots = Vec::new();
         for handle in self.handles().await? {
-            if let Some(bot) = self.read(handle).await? {
-                bots.push(bot);
-            }
+            bots.push(self.show(handle).await?);
         }
         Ok(bots)
     }
 
-    /// The bot `handle`.
     pub(crate) async fn show(&self, handle: BotHandle) -> Result<Bot, Error> {
-        let missing = handle.clone();
-        self.read(handle).await?.ok_or(Error::NoBot(missing))
-    }
-
-    /// Creates the bot `handle` with starter files, committed.
-    pub(crate) async fn create(&self, handle: BotHandle, name: String) -> Result<Bot, Error> {
-        let created = handle.clone();
-        self.ask(|reply| Change::Create {
-            handle: created,
-            name,
-            reply,
+        let path = self.path(&handle);
+        let definition = match self.declarations.settings.get(&handle) {
+            Some(settings) => BotDefinition::Valid(Box::new(BotSettings {
+                name: settings.name.clone(),
+                avatar: settings.avatar.clone(),
+                harness: settings.harness.clone(),
+                model: settings.model.clone(),
+                schedules: settings.schedules.iter().map(Schedule::wire).collect(),
+                dreams: settings.dreams.wire(),
+                discord: settings.discord.as_ref().map(DiscordFile::wire),
+            })),
+            None if tokio::fs::try_exists(path.join(".git")).await? => BotDefinition::Undeclared,
+            None => return Err(Error::NoBot(handle)),
+        };
+        Ok(Bot {
+            handle,
+            path: path.display().to_string(),
+            definition,
+            discord: None,
+            unsent: Vec::new(),
         })
-        .await?;
-        self.show(handle).await
     }
 
     /// The latest `limit` commits of bot `handle`, newest first.
@@ -242,11 +276,6 @@ impl Bots {
         self.dir.join(".dreams")
     }
 
-    /// The owner's profile, `USER.md`.
-    pub(super) fn profile(&self) -> PathBuf {
-        self.profile.clone()
-    }
-
     /// Has the owner make `change`, and returns its outcome.
     async fn ask<T>(
         &self,
@@ -260,31 +289,6 @@ impl Bots {
         outcome.await.map_err(|_dropped| stopping())?
     }
 
-    /// The bot `handle`, when its directory holds a `bot.toml`.
-    async fn read(&self, handle: BotHandle) -> Result<Option<Bot>, Error> {
-        Ok(self
-            .definition(handle)
-            .await?
-            .as_ref()
-            .map(Definition::wire))
-    }
-
-    /// Every bot's settings, read now; a bot whose `bot.toml` cannot be
-    /// read is left out.
-    async fn settings(&self) -> Result<Vec<(BotHandle, Settings)>, Error> {
-        let mut all = Vec::new();
-        for handle in self.handles().await? {
-            if let Some(Definition {
-                settings: Ok(settings),
-                ..
-            }) = self.definition(handle.clone()).await?
-            {
-                all.push((handle, settings));
-            }
-        }
-        Ok(all)
-    }
-
     /// The handles of the directories under the bots' directory.
     async fn handles(&self) -> Result<Vec<BotHandle>, Error> {
         let mut entries = match tokio::fs::read_dir(&self.dir).await {
@@ -294,10 +298,12 @@ impl Bots {
         };
         let mut handles = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
-            if let Some(handle) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse().ok())
+            if entry.file_type().await?.is_dir()
+                && tokio::fs::try_exists(entry.path().join(".git")).await?
+                && let Some(handle) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse().ok())
             {
                 handles.push(handle);
             }
@@ -305,32 +311,8 @@ impl Bots {
         handles.sort();
         Ok(handles)
     }
-
-    /// Bot `handle`'s `bot.toml`, read, when its directory holds one.
-    async fn definition(&self, handle: BotHandle) -> Result<Option<Definition>, Error> {
-        let path = self.dir.join(handle.as_str());
-        let text = match tokio::fs::read_to_string(path.join(SETTINGS)).await {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let settings = toml::from_str::<SettingsFile>(&text).map(|file| Settings {
-            name: file.name.unwrap_or_else(|| handle.to_string()),
-            harness: file.harness,
-            model: file.model,
-            schedules: Schedule::read_all(file.schedule),
-            dreams: Dreaming::read(file.dream),
-            discord: file.discord,
-        });
-        Ok(Some(Definition {
-            handle,
-            path,
-            settings,
-        }))
-    }
 }
 
-/// How a bot runs, from its `bot.toml`.
 pub(super) struct Runner {
     handle: BotHandle,
     name: String,
@@ -360,14 +342,12 @@ impl Runner {
 
 /// The task that makes every change to bots' files.
 struct Owner {
+    declarations: Arc<Declarations>,
     dir: PathBuf,
 }
 
 impl Owner {
     async fn run(self, mut changes: mpsc::UnboundedReceiver<Change>, closing: CancellationToken) {
-        if let Err(error) = self.save_all(&closing).await {
-            tracing::warn!(%error, "saving bots' uncommitted edits");
-        }
         loop {
             let change = tokio::select! {
                 () = closing.cancelled() => return,
@@ -375,11 +355,6 @@ impl Owner {
             };
             match change {
                 None => return,
-                Some(Change::Create {
-                    handle,
-                    name,
-                    reply,
-                }) => drop(reply.send(self.create(&handle, &name, &closing).await)),
                 Some(Change::Revert {
                     handle,
                     revision,
@@ -403,29 +378,6 @@ impl Owner {
         }
     }
 
-    /// Commits edits made to any bot since its last commit, such as the
-    /// user's own, or a bot's from a run the server stopped during.
-    async fn save_all(&self, cancel: &CancellationToken) -> Result<(), Error> {
-        let mut entries = match tokio::fs::read_dir(&self.dir).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            let Some(handle) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<BotHandle>().ok())
-            else {
-                continue;
-            };
-            if let Err(error) = self.save(&handle, cancel).await {
-                tracing::warn!(%error, %handle, "saving a bot's uncommitted edits");
-            }
-        }
-        Ok(())
-    }
-
     /// Commits bot `handle`'s uncommitted edits, and returns its checkout.
     async fn save(
         &self,
@@ -444,10 +396,18 @@ impl Owner {
         cancel: &CancellationToken,
     ) -> Result<Repository, Error> {
         let path = self.dir.join(handle.as_str());
-        if !tokio::fs::try_exists(path.join(SETTINGS)).await? {
+        if !self.declarations.settings.contains_key(handle) {
             return Err(Error::NoBot(handle.clone()));
         }
         let repository = Repository::discover(&path, cancel).await?;
+        if repository.identity().checkout.as_ref() != Some(&path)
+            || repository.identity().git_dir != path.join(".git")
+        {
+            return Err(Error::invalid(format!(
+                "invalid bot checkout at {}",
+                path.display()
+            )));
+        }
         repository
             .commit_all(message, signature(handle), cancel)
             .await?;
@@ -457,7 +417,7 @@ impl Owner {
     /// Writes bot `handle`'s starter files and commits them. They are
     /// written beside the bots, then moved into place, so a bot either
     /// exists whole or not at all.
-    async fn create(
+    async fn initialize(
         &self,
         handle: &BotHandle,
         name: &str,
@@ -465,7 +425,18 @@ impl Owner {
     ) -> Result<(), Error> {
         let path = self.dir.join(handle.as_str());
         if tokio::fs::try_exists(&path).await? {
-            return Err(Error::BotExists(handle.clone()));
+            if !tokio::fs::symlink_metadata(&path).await?.is_dir()
+                || !tokio::fs::symlink_metadata(path.join(".git"))
+                    .await?
+                    .is_dir()
+            {
+                return Err(Error::invalid(format!(
+                    "expected a bot Git repository at {}",
+                    path.display()
+                )));
+            }
+            self.save(handle, cancel).await?;
+            return Ok(());
         }
         // A handle never starts with `.`, so this names no bot.
         let staging = self.dir.join(format!(".new-{handle}"));
@@ -473,39 +444,7 @@ impl Owner {
             tokio::fs::remove_dir_all(&staging).await?;
         }
         tokio::fs::create_dir_all(&staging).await?;
-        let name_line = toml::Value::String(name.to_owned());
         let files = [
-            (
-                SETTINGS,
-                format!(
-                    "name = {name_line}\n\
-                     # The harness and model it runs on; the server's defaults when unset.\n\
-                     # harness = \"claude\"\n\
-                     # model = \"claude-opus-5-5\"\n\
-                     \n\
-                     # A prompt your home gets on a schedule. `tz` is the server's when unset.\n\
-                     # [[schedule]]\n\
-                     # name = \"morning\"\n\
-                     # cron = \"0 9 * * 1-5\"\n\
-                     # tz = \"America/Toronto\"\n\
-                     # prompt = \"Check what needs me today.\"\n\
-                     \n\
-                     # When you dream: tidy your memory in a worktree that is merged back.\n\
-                     # You dream once your home is idle this long after new activity\n\
-                     # (\"never\" to turn it off), at each occurrence of `cron`, and\n\
-                     # when your home compacts or rotates its context.\n\
-                     # [dream]\n\
-                     # after_idle = \"2h\"\n\
-                     # cron = \"0 4 * * *\"\n\
-                     # tz = \"America/Toronto\"\n\
-                     \n\
-                     # Your own Discord application, which takes direct messages from `owner`\n\
-                     # (a Discord user ID) only. Keep the token out of this repository.\n\
-                     # [discord]\n\
-                     # token = {{ file = \"/run/secrets/discord-bot\" }}\n\
-                     # owner = \"123456789012345678\"\n"
-                ),
-            ),
             (
                 "SOUL.md",
                 format!("# {name}\n\nWho you are, how you speak and what you care about.\n"),
@@ -612,34 +551,25 @@ impl Workspace {
         Ok(CallCtx::agent(thread, bot))
     }
 
-    /// How bot `handle` runs, from its `bot.toml`.
-    pub(super) async fn bot_runner(&self, handle: BotHandle) -> Result<Runner, Error> {
-        let bot = self.bots.show(handle).await?;
-        let settings = match bot.definition {
-            BotDefinition::Valid(settings) => settings,
-            BotDefinition::Invalid { error } => {
-                return Err(Error::invalid(format!(
-                    "bot {}'s bot.toml is invalid: {error}",
-                    bot.handle
-                )));
-            }
-        };
+    /// How bot `handle` runs, from its declaration.
+    pub(super) fn bot_runner(&self, handle: BotHandle) -> Result<Runner, Error> {
+        let settings = self.bots.declared(&handle)?;
         Ok(Runner {
             harness: self.harness(settings.harness.as_deref())?.0.to_owned(),
             session: SavedSession {
-                selection: threads::selection(settings.model, None),
+                selection: threads::selection(settings.model.clone(), None),
                 ..SavedSession::default()
             },
-            name: settings.name,
-            handle: bot.handle,
-            path: bot.path,
+            name: settings.name.clone(),
+            path: self.bots.path(&handle).display().to_string(),
+            handle,
         })
     }
 
     /// Bot `handle`'s home thread, created in its repository the first time
     /// it is asked for.
     pub(crate) async fn bot_home(&self, handle: BotHandle) -> Result<ThreadId, Error> {
-        let runner = self.bot_runner(handle).await?;
+        let runner = self.bot_runner(handle)?;
         self.db
             .write(async move |tx| {
                 let key = runner.handle.as_str();

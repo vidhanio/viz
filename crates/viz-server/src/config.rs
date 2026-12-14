@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use viz_config::{Component, Connection, Paths, SocketPath, default_socket};
+use viz_config::{Component, ConfigRoot, Connection, SocketPath, StateRoot, default_socket};
 use viz_rpc::{Endpoint, ResolveEndpointError};
 
 use crate::workspace::bots::platforms::{Connector, Discord};
@@ -18,9 +18,9 @@ use crate::workspace::bots::platforms::{Connector, Discord};
 pub(crate) struct Config {
     pub(crate) environment: String,
     pub(crate) cwd: PathBuf,
-    pub(crate) state_dir: PathBuf,
-    /// Where the user's own files live: `bots/` and the shared `USER.md`.
-    pub(crate) data_dir: PathBuf,
+    pub(crate) state: StateRoot,
+    pub(crate) root: ConfigRoot,
+    pub(crate) bots: Arc<crate::workspace::bots::Declarations>,
     pub(crate) socket: SocketPath,
     pub(crate) default_harness: Option<String>,
     pub(crate) harnesses: BTreeMap<String, HarnessConfig>,
@@ -36,6 +36,12 @@ pub(crate) use viz_acp::HarnessConfig;
 pub enum ConfigError {
     #[error(transparent)]
     File(#[from] viz_config::Error),
+    #[error("reading assets for bot {handle}")]
+    BotAsset {
+        handle: viz_protocol::BotHandle,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid environment ID {0:?}")]
     EnvironmentId(String),
     #[error("invalid harness ID {0:?}")]
@@ -81,7 +87,7 @@ struct Server {
     environment: Option<String>,
     cwd: Option<PathBuf>,
     state_dir: Option<PathBuf>,
-    data_dir: Option<PathBuf>,
+
     socket: Option<PathBuf>,
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
@@ -114,7 +120,7 @@ fn check_harnesses(server: &Server) -> Result<()> {
 
 impl Config {
     pub(crate) fn load(explicit: Option<&Path>) -> Result<Self> {
-        let paths = Paths::from_env()?;
+        let root = ConfigRoot::resolve(explicit)?;
         let server: Server = Component::Server.load(explicit)?;
         check_harnesses(&server)?;
         let environment = server.environment.unwrap_or_else(|| String::from("local"));
@@ -137,8 +143,9 @@ impl Config {
         Ok(Self {
             environment,
             cwd,
-            state_dir: server.state_dir.unwrap_or(paths.state_dir),
-            data_dir: server.data_dir.unwrap_or(paths.data_dir),
+            state: StateRoot::new(server.state_dir)?,
+            bots: Arc::new(crate::workspace::bots::Declarations::load(explicit, &root)?),
+            root,
             socket,
             default_harness,
             harnesses: server.harnesses,

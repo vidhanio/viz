@@ -7,8 +7,8 @@ use viz_client::{
     editor::Editor,
     protocol::{
         Bot, BotCommit, BotDefinition, BotHandle, BotHistory, BotHome, BotList, CancelReminder,
-        CreateBot, DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamState,
-        ListBots, ListDreams, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
+        DiscordConnection, DiscordSettings, Dream, DreamIdle, DreamList, DreamState, ListBots,
+        ListDreams, ListReminders, OpenBotHome, ReadBotHistory, Reminder, ReminderList,
         ReminderState, RevertBot, ScheduleTiming, ShowBot, StartDream, TokenSource, UnsentState,
     },
 };
@@ -91,11 +91,9 @@ fn write_bot(out: &mut dyn io::Write, bot: &Bot) -> io::Result<()> {
             }
             Ok(())
         }
-        BotDefinition::Invalid { error } => writeln!(
-            out,
-            "{:<20} {:<24} {}\n  invalid bot.toml: {error}",
-            bot.handle, "?", bot.path
-        ),
+        BotDefinition::Undeclared => {
+            writeln!(out, "{:<20} {:<24} {}", bot.handle, "undeclared", bot.path)
+        }
     }
 }
 
@@ -193,18 +191,6 @@ impl Leaf for ListBots {
 }
 
 impl Leaf for ShowBot {
-    type Args = Self;
-
-    fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {
-        ready(Ok(args.clone()))
-    }
-
-    fn present(_: Self, _: Self, response: Bot, context: &Context) -> Result<Exit> {
-        context.print(&response, |out| write_bot(out, &response))
-    }
-}
-
-impl Leaf for CreateBot {
     type Args = Self;
 
     fn params(args: &Self, _: &Context) -> impl Future<Output = Result<Self>> {

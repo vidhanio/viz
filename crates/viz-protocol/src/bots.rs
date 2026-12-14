@@ -13,7 +13,7 @@ pub struct Bot {
     /// The bot's repository on its server.
     pub path: String,
     pub definition: BotDefinition,
-    /// Its Discord connection, when its `bot.toml` has a `[discord]` table.
+    /// Its Discord connection, when its declaration has a `[discord]` table.
     pub discord: Option<DiscordConnection>,
     /// The parts of its Discord answers not known to be sent, oldest first.
     pub unsent: Vec<UnsentPart>,
@@ -57,22 +57,22 @@ pub enum DiscordConnection {
     },
 }
 
-/// What a bot's `bot.toml` says, read when asked.
+/// What a bot's declaration says, read when asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotDefinition {
-    Valid(BotSettings),
-    /// The file cannot be read as a bot's settings.
-    Invalid {
-        error: String,
-    },
+    Valid(Box<BotSettings>),
+    /// A retained repository with no matching declaration.
+    Undeclared,
 }
 
-/// A bot's settings from its `bot.toml`.
+/// A bot's settings from its declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotSettings {
     /// Display name.
     pub name: String,
+    /// Configured avatar image bytes.
+    pub avatar: Option<Vec<u8>>,
     /// The harness it runs on, or the server's default.
     pub harness: Option<String>,
     /// The model it runs, or the harness's default.
@@ -86,7 +86,7 @@ pub struct BotSettings {
 }
 
 /// The Discord application a bot speaks through, from the `[discord]` table
-/// of its `bot.toml`.
+/// of its declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordSettings {
     /// The Discord user whose direct messages it accepts.
@@ -105,7 +105,7 @@ pub enum TokenSource {
 }
 
 /// When a bot dreams on its own, from the `[dream]` table of its
-/// `bot.toml`.
+/// declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DreamSettings {
     pub idle: DreamIdle,
@@ -126,7 +126,7 @@ pub enum DreamIdle {
 }
 
 /// A prompt a bot's home gets on a schedule, from a `[[schedule]]` table of
-/// its `bot.toml`.
+/// its declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotSchedule {
     /// Unique within the bot; its firings are kept under it.
@@ -177,16 +177,6 @@ pub struct BotList {
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ShowBot {
     pub handle: BotHandle,
-}
-
-/// Create a bot: a repository with starter files, committed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "cli", derive(clap::Args))]
-pub struct CreateBot {
-    pub handle: BotHandle,
-    /// Display name; defaults to the handle.
-    #[cfg_attr(feature = "cli", arg(long))]
-    pub name: Option<String>,
 }
 
 /// A bot's latest commits, newest first.

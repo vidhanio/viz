@@ -32,7 +32,6 @@ socket = "$dir/rpc.sock"
 environment = "sandbox"
 socket = "$dir/rpc.sock"
 state_dir = "$dir/state"
-data_dir = "$dir/data"
 cwd = "$dir/work"
 default_harness = "echo"
 

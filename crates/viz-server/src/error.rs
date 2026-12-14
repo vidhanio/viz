@@ -19,8 +19,7 @@ pub(crate) enum Error {
     NoProject(String),
     #[error("no bot {0}")]
     NoBot(viz_protocol::BotHandle),
-    #[error("bot {0} already exists")]
-    BotExists(viz_protocol::BotHandle),
+
     #[error("no reminder {0}")]
     NoReminder(viz_protocol::ReminderId),
     #[error("{0}")]
@@ -178,7 +177,6 @@ impl Error {
             | Self::NotFound(_)
             | Self::MissingBlob(_) => Kind::NotFound,
             Self::Busy(_)
-            | Self::BotExists(_)
             | Self::Thread(_)
             | Self::Answer(_)
             | Self::Triage(_)

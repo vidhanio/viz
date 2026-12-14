@@ -1,24 +1,15 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead as _, BufReader, Write as _},
-    path::PathBuf,
+    path::Path,
 };
 
 const KEEP: usize = 200;
 const COMPACT_AFTER: usize = 1_000;
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
 
-fn path() -> Option<PathBuf> {
-    viz_config::Paths::from_env()
-        .ok()
-        .map(|paths| paths.state_dir.join("tui-history.jsonl"))
-}
-
-pub fn load() -> Vec<String> {
-    let Some(path) = path() else {
-        return Vec::new();
-    };
-    let Ok(file) = File::open(&path) else {
+pub fn load(path: &Path) -> Vec<String> {
+    let Ok(file) = File::open(path) else {
         return Vec::new();
     };
     let lines: Vec<String> = BufReader::new(file)
@@ -28,7 +19,7 @@ pub fn load() -> Vec<String> {
         .collect();
     if lines.len() > COMPACT_AFTER {
         let kept = &lines[lines.len() - KEEP..];
-        if let Err(error) = rewrite(&path, kept) {
+        if let Err(error) = rewrite(path, kept) {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "couldn't compact prompt history"
@@ -39,18 +30,15 @@ pub fn load() -> Vec<String> {
     lines
 }
 
-pub fn append(prompt: &str) {
+pub fn append(path: &Path, prompt: &str) {
     if prompt.trim().is_empty() || prompt.len() > MAX_ENTRY_BYTES {
         return;
     }
-    let Some(path) = path() else {
-        return;
-    };
     let result = (|| -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = open(&path, false)?;
+        let mut file = open(path, false)?;
         writeln!(file, "{}", serde_json::to_string(prompt)?)
     })();
     if let Err(error) = result {
@@ -61,7 +49,7 @@ pub fn append(prompt: &str) {
     }
 }
 
-fn rewrite(path: &std::path::Path, prompts: &[String]) -> std::io::Result<()> {
+fn rewrite(path: &Path, prompts: &[String]) -> std::io::Result<()> {
     let mut file = open(path, true)?;
     for prompt in prompts {
         writeln!(file, "{}", serde_json::to_string(prompt)?)?;
@@ -69,7 +57,7 @@ fn rewrite(path: &std::path::Path, prompts: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn open(path: &std::path::Path, truncate: bool) -> std::io::Result<File> {
+fn open(path: &Path, truncate: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true);
     if truncate {
