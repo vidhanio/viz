@@ -51,7 +51,6 @@ impl DiscordFile {
         DiscordSettings {
             owner: self.owner.clone(),
             token: match &self.token {
-                Secret::Inline(_) => TokenSource::Inline,
                 Secret::File { file } => TokenSource::File {
                     path: file.display().to_string(),
                 },

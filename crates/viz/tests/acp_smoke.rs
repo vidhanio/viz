@@ -1801,7 +1801,8 @@ async fn authentication_failure_is_recorded(client: &TestClient, thread: ThreadI
 #[tokio::test]
 async fn delegation_through_the_tools_is_read_not_pushed() -> Result<()> {
     for transport in ["stdio", "acp"] {
-        let harness = format!("env.ECHO_ACP_MCP = \"{transport}\"\n");
+        let secrets = tempfile::tempdir()?;
+        let harness = env_secret_file(secrets.path(), "ECHO_ACP_MCP", transport)?;
         delegate_through_the_tools(&Daemon::configured("local", "", &harness)?)
             .await
             .with_context(|| format!("with the tools over {transport}"))?;
@@ -1916,7 +1917,8 @@ async fn a_binding_lapses_with_its_server() -> Result<()> {
 #[tokio::test]
 async fn a_cancelled_wait_ends_at_once_and_leaves_the_tools_answering() -> Result<()> {
     for (transport, wait) in [("acp", "error -32800"), ("stdio", "unanswered")] {
-        let harness = format!("env.ECHO_ACP_MCP = \"{transport}\"\n");
+        let secrets = tempfile::tempdir()?;
+        let harness = env_secret_file(secrets.path(), "ECHO_ACP_MCP", transport)?;
         cancel_a_wait(&Daemon::configured("local", "", &harness)?, wait)
             .await
             .with_context(|| format!("with the tools over {transport}"))?;
@@ -2038,7 +2040,11 @@ async fn a_bots_history_is_its_undo() -> Result<()> {
 async fn a_bot_home_keeps_and_is_told_its_files() -> Result<()> {
     let logs = tempfile::tempdir()?;
     let log = logs.path().join("prompts");
-    let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
+    let harness = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_PROMPT_LOG",
+        log.to_str().context("the prompt log path is UTF-8")?,
+    )?;
     let mut daemon = Daemon::configured("local", "", &harness)?;
     let store = daemon.root.path().join("store");
     let config = daemon.root.path().join("config");
@@ -2174,7 +2180,11 @@ instructions = { file = "base.md" }"#,
 async fn a_bots_reminder_fires_once_in_its_home_unless_cancelled_first() -> Result<()> {
     let logs = tempfile::tempdir()?;
     let log = logs.path().join("prompts");
-    let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
+    let harness = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_PROMPT_LOG",
+        log.to_str().context("the prompt log path is UTF-8")?,
+    )?;
     let daemon = Daemon::configured("local", "", &harness)?;
     let endpoint = daemon.endpoint();
     daemon.declare("[bots.keeper]")?;
@@ -2414,7 +2424,11 @@ async fn occurrences(client: &TestClient, home: ThreadId) -> Result<Vec<jiff::Ti
 async fn a_bots_dream_merges_back_and_retells_only_what_is_new() -> Result<()> {
     let logs = tempfile::tempdir()?;
     let log = logs.path().join("prompts");
-    let harness = format!("env.ECHO_ACP_PROMPT_LOG = {}\n", toml_string(&log)?);
+    let harness = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_PROMPT_LOG",
+        log.to_str().context("the prompt log path is UTF-8")?,
+    )?;
     let daemon = Daemon::configured("local", "", &harness)?;
     let endpoint = daemon.endpoint();
     daemon.declare("[bots.keeper]")?;
@@ -5821,6 +5835,17 @@ fn toml_string(path: &Path) -> Result<String> {
     serde_json::to_string(path.to_str().context("fixture path must be UTF-8")?).map_err(Into::into)
 }
 
+/// A harness config line setting environment variable `name` to a new secret
+/// file under `dir` holding `value`.
+fn env_secret_file(dir: &Path, name: &str, value: &str) -> Result<String> {
+    let path = dir.join(name);
+    fs::write(&path, value)?;
+    Ok(format!(
+        "env.{name} = {{ file = {} }}\n",
+        toml_string(&path)?
+    ))
+}
+
 #[tokio::test]
 async fn workspace_bootstrap_lists_large_drafts_after_restart() -> Result<()> {
     use viz_client::protocol::{Draft, DraftId, ReadDraft, SaveDraft};
@@ -7484,7 +7509,9 @@ async fn thread_fork_native_session_fork_and_handoff_fallback() -> Result<()> {
     stop(&mut server).await?;
 
     // Part B: Handoff fallback when `session/fork` is not supported.
-    let no_fork = Daemon::configured("no-fork", "", "env.ECHO_ACP_NO_FORK = \"1\"\n")?;
+    let secrets = tempfile::tempdir()?;
+    let harness = env_secret_file(secrets.path(), "ECHO_ACP_NO_FORK", "1")?;
+    let no_fork = Daemon::configured("no-fork", "", &harness)?;
     let mut server = no_fork.spawn()?;
     time::timeout(Duration::from_secs(30), async {
         let client = connect(&mut server, &no_fork.endpoint()).await?;

@@ -1,4 +1,4 @@
-//! Secrets given inline, in a file, or in an environment variable.
+//! Secrets read from a file or an environment variable.
 
 use std::{
     env, fmt,
@@ -8,46 +8,25 @@ use std::{
 };
 
 use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretBox, SecretString};
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{self, MapAccess, Visitor},
+};
 
 /// Maximum byte size accepted when reading a secret from disk.
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileSecret {
-    file: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EnvSecret {
-    env: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawSecret {
-    Inline(SecretString),
-    File(FileSecret),
-    Env(EnvSecret),
-}
-
-/// A secret given inline, read from a file, or read from an environment
-/// variable.
+/// A secret read from a file or an environment variable.
 ///
 /// ```toml
-/// token = "inline"                      # discouraged outside throwaway setups
 /// token = { file = "/run/secrets/viz" } # sops-nix, agenix, systemd credentials
 /// token = { env = "VIZ_TOKEN" }
 /// ```
 ///
-/// `Debug` never shows an inline value.
-#[derive(Clone, Deserialize)]
-#[serde(from = "RawSecret")]
+/// Inline string values are rejected so secrets never end up in a Nix store or
+/// a committed config file. `Debug` never shows a secret's value.
+#[derive(Clone)]
 pub enum Secret {
-    /// The secret value itself.
-    Inline(SecretString),
     /// A file whose contents (trailing newline trimmed) are the secret.
     File {
         /// Path to the file. `$CREDENTIALS_DIRECTORY`-relative paths are not
@@ -61,12 +40,63 @@ pub enum Secret {
     },
 }
 
-impl From<RawSecret> for Secret {
-    fn from(raw: RawSecret) -> Self {
-        match raw {
-            RawSecret::Inline(value) => Self::Inline(value),
-            RawSecret::File(FileSecret { file }) => Self::File { file },
-            RawSecret::Env(EnvSecret { env }) => Self::Env { env },
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(SecretVisitor)
+    }
+}
+
+struct SecretVisitor;
+
+impl<'de> Visitor<'de> for SecretVisitor {
+    type Value = Secret;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a secret source: { file = \"...\" } or { env = \"...\" }")
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Err(E::custom(
+            "inline secrets are not supported; use { file = \"...\" } or { env = \"...\" }",
+        ))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut file: Option<PathBuf> = None;
+        let mut env: Option<String> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "file" if file.is_some() => {
+                    return Err(de::Error::duplicate_field("file"));
+                }
+                "file" => file = Some(map.next_value()?),
+                "env" if env.is_some() => {
+                    return Err(de::Error::duplicate_field("env"));
+                }
+                "env" => env = Some(map.next_value()?),
+                other => {
+                    return Err(de::Error::unknown_field(other, &["file", "env"]));
+                }
+            }
+        }
+        match (file, env) {
+            (Some(file), None) => Ok(Secret::File { file }),
+            (None, Some(env)) => Ok(Secret::Env { env }),
+            (Some(_), Some(_)) => Err(de::Error::custom(
+                "a secret takes either `file` or `env`, not both",
+            )),
+            (None, None) => Err(de::Error::custom(
+                "a secret needs `file = \"...\"` or `env = \"...\"`",
+            )),
         }
     }
 }
@@ -74,7 +104,6 @@ impl From<RawSecret> for Secret {
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Inline(_) => f.write_str("Secret(<inline>)"),
             Self::File { file } => f.debug_struct("Secret").field("file", file).finish(),
             Self::Env { env } => f.debug_struct("Secret").field("env", env).finish(),
         }
@@ -91,7 +120,6 @@ impl Secret {
     /// value is empty.
     pub fn resolve(&self) -> Result<SecretString, ResolveSecretError> {
         let value = match self {
-            Self::Inline(value) => value.clone(),
             Self::File { file } => Self::read_file(file)?,
             Self::Env { env } => env::var(env)
                 .map_err(|error| ResolveSecretError::Env {

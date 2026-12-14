@@ -146,10 +146,14 @@ impl Sim {
     fn echo_harness(dir: &Path, flags: &[&str]) -> BTreeMap<String, HarnessConfig> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../viz/tests/fixtures/echo_acp.py");
-        let log: viz_config::Secret = serde_json::from_value(serde_json::Value::String(
-            dir.join(PROMPT_LOG).to_string_lossy().into_owned(),
-        ))
-        .expect("an inline secret");
+        let log = dir.join(PROMPT_LOG);
+        let log_secret = dir.join("prompt-log-path");
+        fs::write(
+            &log_secret,
+            log.to_str().expect("the prompt log path is UTF-8"),
+        )
+        .expect("write the prompt log path secret");
+        let log = viz_config::Secret::File { file: log_secret };
         let config = |name: &str| HarnessConfig {
             name: Some(name.to_owned()),
             command: "python3".to_owned(),

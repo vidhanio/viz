@@ -4,8 +4,8 @@
 # --config or $VIZ_*_CONFIG path must exist.
 # With Home Manager, use programs.viz.settings instead.
 #
-# Secrets accept "inline", { file = "/run/secrets/x" } (one trailing line ending
-# is removed), or { env = "NAME" }. Prefer file or env for real credentials.
+# Secrets are read from { file = "/run/secrets/x" } (one trailing line ending
+# is removed) or { env = "NAME" }; inline values are rejected.
 
 [client.server]
 # Shared by every client (desktop, CLI): the server to connect to.

@@ -58,7 +58,7 @@ Status: early.
 - One SQLite database per environment, with numbered migrations that upgrade existing databases.
 - Local clients use a private `0600` Unix socket, and remote clients reach that socket through `sshd` (`ssh -W`). The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
 - A Nix flake with a Home Manager module, plus a headless package without the desktop app or terminal client.
-- Secrets in the config can be inline, read from a file, or read from the environment.
+- Secrets in the config are read from a file or from the environment.
 
 ## Run
 
