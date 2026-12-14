@@ -2161,14 +2161,16 @@ async fn a_bots_reminder_fires_once_in_its_home_unless_cancelled_first() -> Resu
             &client,
             home,
             "remind",
-            json!({ "at": soon(1_000), "text": "tea" }),
+            json!({ "at": soon(5_500), "text": "tea" }),
         )
         .await?;
+        // Walk falls due before tea, so tea firing proves a cancelled walk
+        // never fires. Both are seconds away so the cancel wins under load.
         let walk = tool(
             &client,
             home,
             "remind",
-            json!({ "at": soon(1_500), "text": "walk" }),
+            json!({ "at": soon(5_000), "text": "walk" }),
         )
         .await?;
         let walk_id = walk["id"].as_str().context("no reminder id")?;
