@@ -218,7 +218,7 @@ reactions(entry BLOB NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
 
 ### 2.4 Execution, ACP, Unified Revisioned Transcript & MCP
 
-- **Single thread FIFO:** `SELECT * FROM runs WHERE thread = ? AND status = 'queued' ORDER BY priority DESC, seq ASC LIMIT 1`. `prompt` runs may carry atomic `^model`/option changes applied before dispatch. Stop, steer, and permission answers bypass the queue as immediate controls.
+- **Single thread FIFO:** `SELECT * FROM runs WHERE thread = ? AND status = 'queued' ORDER BY priority DESC, seq ASC LIMIT 1`. `prompt` runs may carry atomic model/option changes applied before dispatch. Stop, steer, and permission answers bypass the queue as immediate controls.
 - **Atomic launch admission:** `Placement::{Existing(ProjectId), Register(Path), Unattached(Path)}` resolves inside `LaunchThread`, removing the racy client-side `CreateProject`-before-launch sequence.
 - **Frozen `runs.delivery` at claim:** The claim transaction binds or opens the `segment` (using a pure 5-way transition classifier: `reuse | switch_model_in_session | restart_and_resume | create_with_handoff | reject`), renders the exact delivery envelope (handoff seed bounded to 64 KiB using only `Compaction` entries with known `covered_through`, bot capsule/delta, prompt, attachment manifest), and writes it into `runs.delivery` (immutable by trigger).
   - *Recovery:* No dispatch evidence → run `delivery`. Confirmed v2 acceptance → continue. Ambiguous v2 on same binding → replay exact `runs.delivery` under original key. Ambiguous v1 or lost binding → record visible uncertainty and enqueue a `priority = 1` `continue` run (capped at `MAX_CONTINUATION_CHAIN = 3` in 5m; graceful shutdown resets counter). Committed stop always wins.
@@ -262,7 +262,7 @@ Decoupled from `runs.rs`/`runtime.rs` behind a narrow `BotHooks` trait (`prepare
                digest TEXT NOT NULL, PRIMARY KEY (key, digest)) STRICT;
   ```
   Attachment bytes live in `$XDG_STATE_HOME/viz/client/blobs/sha256/<ab>/<hex>`. Submitting executes `INSERT outbox` + `DELETE draft` in one transaction.
-- Pure shared modules (zero I/O, proptest'd): `sidebar`, `turns`, `roster` (delegated rows + native presence), `bot_status`, `questions`, `ComposerDoc` (atomic `PromptRef` spans: `@` threads/bots, `^model[:thinking]`, leading `/` commands, explicit path triggers), `CommandResolution::{Action, Interaction, Disabled(Reason)}`, `/model`, `/handoff`, `/compact`, `/bot`, `/dream`, and parallel all-environment search with partial-failure attribution.
+- Pure shared modules (zero I/O, proptest'd): `sidebar`, `turns`, `roster` (delegated rows + native presence), `bot_status`, `questions`, `ComposerDoc` (atomic `PromptRef` spans: unified `@` completion for everything — files, threads, bots, models — plus leading `/` commands), `CommandResolution::{Action, Interaction, Disabled(Reason)}`, `/model`, `/handoff`, `/compact`, `/bot`, `/dream`, and parallel all-environment search with partial-failure attribution.
 
 **Fullscreen Vim `viz-tui` (clean rewrite, ~3k LOC):**
 - Guarded alternate-screen `ratatui::Terminal` (restores on panic, suspend, and output failure).
@@ -285,7 +285,7 @@ Decoupled from `runs.rs`/`runtime.rs` behind a narrow `BotHooks` trait (`prepare
 | Watch replacement races & rollback bugs | No watches; desired scope sets + id-keyed max-`rev` rows |
 | Live vs. committed transcript mismatch / frozen streaming prose | One `(EntryId, seq, rev)` identity; streaming deltas and committed upserts target the same item |
 | 75 ms SQLite fsync & `ThreadState` broadcast storms | Streaming deltas flow over ephemeral `Presence`; explicit `Dirty` eliminates column-blind `UPDATE` wakes |
-| Config change runs out of order with queued prompts | Single `(priority, seq)` FIFO on `runs`; `^model` + prompt is one atomic run |
+| Config change runs out of order with queued prompts | Single `(priority, seq)` FIFO on `runs`; model/option change + prompt is one atomic run |
 | Retry sends mutated prompt/seed/bot context | `runs.delivery` frozen at claim and locked immutable by trigger |
 | Duplicate launch after lost reply or thread deletion | Non-cascading 14-day `receipts` with strict canonical digest + local outbox key |
 | Reprovisioned machine silently consuming stale launch | Client outbox keyed by DB-generated `EnvironmentId` verified in `Hello` |
@@ -356,10 +356,10 @@ Develop on a feature branch and merge cleanly to `main` together (Option A: `viz
   - Collections & scopes (`Workspace`, `Thread(id)`, `Bot(handle)`) + `Presence` + reply-after-rows ordering.
   - `[u32 len][u8 kind]` framing (JSON w/ `RawValue` + 256 KiB raw binary chunks).
   - Direct dial per environment over W1 endpoints, deleting `mux.rs`, link sessions, `Caller::Link`, and the gateway proxy; blob/file transfers on their own short-lived admitted connection (binary frames appear only there); delegation driver as a headless `Thread` scope subscriber (deleting 2 s batched `threads.wait`).
-  - Clean-slate headless Tokio `viz-client`: `WorkspaceActor` + per-env `EnvActor`, `Ref<T>`, pure selectors (`sidebar`, `turns`, `roster`, `bot_status`, `questions`), `client.sqlite` local drafts + atomic outbox move, `ComposerDoc` (atomic `PromptRef` spans: `@` threads/bots, `^model[:thinking]`, leading `/` commands, explicit path triggers), `CommandResolution::{Action, Interaction, Disabled}`, `/model`/`/handoff`/`/compact`/`/bot`/`/dream`, parallel all-env search. Port `viz` CLI.
+  - Clean-slate headless Tokio `viz-client`: `WorkspaceActor` + per-env `EnvActor`, `Ref<T>`, pure selectors (`sidebar`, `turns`, `roster`, `bot_status`, `questions`), `client.sqlite` local drafts + atomic outbox move, `ComposerDoc` (atomic `PromptRef` spans: unified `@` completion for everything — files, threads, bots, models — plus leading `/` commands), `CommandResolution::{Action, Interaction, Disabled}`, `/model`/`/handoff`/`/compact`/`/bot`/`/dream`, parallel all-env search. Port `viz` CLI.
 - **W4 (Clean-slate `viz-tui`):**
   - Guarded alternate-screen Ratatui (~3k LOC): Normal/Insert/Overlay modes, item-anchored `(EntryId, line_offset)` virtual timeline, `ComposerDoc` pills, questions, unified roster, Git review, bot views, attachments, `$EDITOR` escape hatch, `viz-config` base16 colors.
-- **Deletes:** `postcard` + `encoding.rs` dual-format hacks + `wire_types_write_every_field`, `ThreadState`/`ThreadSummary`/`ThreadChange`/`WorkspaceChange`, `broadcast.rs` bespoke projectors, server `drafts` table, `mux.rs` (432 LOC), `Caller::Link`, 2 s batched `threads.wait`, old `viz-client` (`core.rs`, `session.rs`, `job.rs`, `draft/{lifecycle,store,submit}.rs`, `Switch`, parked drafts — ~7.7k LOC), old inline `viz-tui` (~7.2k LOC).
+- **Deletes:** `postcard` + `encoding.rs` dual-format hacks + `wire_types_write_every_field`, `ThreadState`/`ThreadSummary`/`ThreadChange`/`WorkspaceChange`, `broadcast.rs` bespoke projectors, server `drafts` table, `mux.rs` (432 LOC), `Caller::Link`, 2 s batched `threads.wait`, separate `^` and `&` completion triggers, old `viz-client` (`core.rs`, `session.rs`, `job.rs`, `draft/{lifecycle,store,submit}.rs`, `Switch`, parked drafts — ~7.7k LOC), old inline `viz-tui` (~7.2k LOC).
 - **Proofs:** Generic `fold(baseline + stream) == fresh baseline` proptest over every collection; 20 MiB blob on its bulk connection while `stop`/permission answers flow on the control connection; two-server collision E2E (identical paths/handles/IDs: A saves while viewing B, B disconnects mid-page while A stays live, cross-env child navigation with zero redial, offline submit + edit + restart + retry); Ratatui scene snapshots + PTY E2E (streaming, questions, narrow width, suspend, panic/write-error restoration, quit).
 - **Exit invariant:** Client state changes *only* via rows & presence; TUI and CLI are thin, bug-free projections over federated environments.
 
