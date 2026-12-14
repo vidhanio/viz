@@ -80,6 +80,32 @@ pub(crate) struct Server {
     pub(crate) stop: CancellationToken,
 }
 
+enum Incoming {
+    Unix(tokio::net::UnixStream),
+    Tailnet(tokio::net::TcpStream, viz_config::SocketPath),
+}
+
+impl Incoming {
+    async fn tailnet(
+        listener: Option<&(tokio::net::TcpListener, viz_config::SocketPath)>,
+    ) -> std::io::Result<Self> {
+        let Some((listener, path)) = listener else {
+            return std::future::pending().await;
+        };
+        let (stream, _) = listener.accept().await?;
+        Ok(Self::Tailnet(stream, path.clone()))
+    }
+
+    async fn admit(self) -> Result<Stream, viz_rpc::Error> {
+        match self {
+            Self::Unix(stream) => Ok(Box::new(stream)),
+            Self::Tailnet(stream, path) => {
+                Ok(Box::new(viz_rpc::tailnet::accept(stream, &path).await?))
+            }
+        }
+    }
+}
+
 impl Server {
     #[expect(
         clippy::too_many_arguments,
@@ -110,6 +136,18 @@ impl Server {
         config: &Config,
         unix: BoundListener,
     ) -> std::result::Result<(), crate::Failure> {
+        let tailnet = if let Some(settings) = &config.tailnet {
+            let listener = tokio::net::TcpListener::bind(settings.listen)
+                .await
+                .map_err(crate::Failure::Serve)?;
+            tracing::info!(
+                "tailnet listening on {}",
+                listener.local_addr().map_err(crate::Failure::Serve)?
+            );
+            Some((listener, settings.localapi.clone()))
+        } else {
+            None
+        };
         tracing::info!(
             environment = %self.environment,
             socket = %config.socket.as_path().display(),
@@ -121,16 +159,28 @@ impl Server {
         ))?;
         let connections = TaskTracker::new();
         let outcome = loop {
-            let stream = tokio::select! {
+            let accepted = tokio::select! {
                 () = self.stop.cancelled() => break Ok(()),
-                accepted = unix.accept() => match accepted {
-                    Ok(stream) => stream,
-                    Err(error) => break Err(crate::Failure::Serve(error)),
-                },
+                accepted = Incoming::tailnet(tailnet.as_ref()) => accepted,
+                accepted = unix.accept() => accepted.map(Incoming::Unix),
+            };
+            let incoming = match accepted {
+                Ok(incoming) => incoming,
+                Err(error) => break Err(crate::Failure::Serve(error)),
             };
             let server = Arc::clone(self);
             connections.spawn(async move {
-                if let Err(error) = server.connection(Box::new(stream), Arrival::Socket).await {
+                let stream = tokio::select! {
+                    () = server.stop.cancelled() => return,
+                    result = incoming.admit() => match result {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            tracing::debug!(%error, "tailnet admission failed");
+                            return;
+                        }
+                    },
+                };
+                if let Err(error) = server.connection(stream, Arrival::Socket).await {
                     tracing::debug!(
                         error = &error as &dyn std::error::Error,
                         "client disconnected"
@@ -436,20 +486,12 @@ impl DialFailure {
                     actual: actual.clone(),
                 }),
             },
-            viz_rpc::Error::Ssh {
-                message,
-                permanent: true,
-            } => Self {
+            viz_rpc::Error::Refused(reason) => Self {
                 code: ErrorCode::UNAVAILABLE,
-                message: message.clone(),
-                data: Some(HelloError::Ssh {
-                    message: message.clone(),
-                }),
+                message: reason.to_string(),
+                data: Some(HelloError::Refused(*reason)),
             },
             error @ (viz_rpc::Error::Connect { .. }
-            | viz_rpc::Error::Ssh {
-                permanent: false, ..
-            }
             | viz_rpc::Error::Rpc { .. }
             | viz_rpc::Error::Encode { .. }
             | viz_rpc::Error::Decode { .. }

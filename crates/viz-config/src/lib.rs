@@ -16,8 +16,8 @@ pub mod theme;
 pub use secrecy::{ExposeSecret, SecretString};
 
 pub use crate::{
-    connection::{Client, Connection},
-    endpoint::{Endpoint, ResolveEndpointError, SshEndpoint},
+    connection::Client,
+    endpoint::{Endpoint, Environment, ResolveEndpointError, Tailnet, TailnetAddr},
     error::{Error, Result},
     file::{CONFIG_ENV, Component, config_path},
     paths::{ConfigRoot, MAX_UNIX_SOCKET_PATH, SocketPath, StateRoot, default_socket, runtime_dir},

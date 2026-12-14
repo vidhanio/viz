@@ -24,7 +24,6 @@ use viz_protocol::{
 use crate::{
     Endpoint, Error, Result,
     frame::{Frames, write_frame},
-    ssh::{SshProcess, SshStream},
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -158,18 +157,10 @@ enum Failed {
     Error(Error),
 }
 
-/// The SSH process used to diagnose a failed handshake.
-struct SshDial {
-    destination: String,
-    process: SshProcess,
-}
-
 /// A byte stream opened to an endpoint, before or during the handshake.
 struct Opened {
     /// Buffered frames; bytes after the handshake stay buffered here.
     frames: Frames<Box<dyn Io>>,
-    /// Present for SSH endpoints, to explain handshake failures.
-    ssh: Option<SshDial>,
 }
 
 impl Opened {
@@ -180,33 +171,25 @@ impl Opened {
     /// not lose the notification.
     async fn connect(endpoint: &Endpoint, request: &HelloRequest) -> Result<(Self, Hello)> {
         let name = endpoint.to_string();
-        let (io, ssh): (Box<dyn Io>, _) = match endpoint {
-            Endpoint::Unix(path) => {
-                let stream = UnixStream::connect(path)
-                    .await
-                    .map_err(|source| Error::Connect {
-                        endpoint: name,
-                        source: Box::new(source),
-                    })?;
-                (Box::new(stream), None)
-            }
-            Endpoint::Ssh(ssh) => {
-                let (stream, process) = SshStream::spawn(ssh)?;
-                (
-                    Box::new(stream),
-                    Some(SshDial {
-                        destination: ssh.destination().to_owned(),
-                        process,
-                    }),
-                )
+        let socket = match endpoint {
+            Endpoint::Local => viz_config::default_socket().map_err(|source| Error::Connect {
+                endpoint: name.clone(),
+                source: Box::new(source),
+            })?,
+            Endpoint::Unix(path) => path.clone(),
+            Endpoint::Tailnet(addr) => {
+                return Self::over(Box::new(crate::tailnet::dial(addr).await?), request).await;
             }
         };
-        Self {
-            frames: Frames::new(io),
-            ssh,
-        }
-        .handshake(request)
-        .await
+        let io = Box::new(
+            UnixStream::connect(socket)
+                .await
+                .map_err(|source| Error::Connect {
+                    endpoint: name,
+                    source: Box::new(source),
+                })?,
+        );
+        Self::over(io, request).await
     }
 
     /// Completes the handshake over `io`, a stream already open, such as a
@@ -214,7 +197,6 @@ impl Opened {
     async fn over(io: Box<dyn Io>, request: &HelloRequest) -> Result<(Self, Hello)> {
         Self {
             frames: Frames::new(io),
-            ssh: None,
         }
         .handshake(request)
         .await
@@ -224,8 +206,8 @@ impl Opened {
         let result = timeout(HELLO_TIMEOUT, self.exchange_hello(request)).await;
         match result {
             Ok(Ok(hello)) => Ok((self, hello)),
-            Ok(Err(failed)) => Err(self.failure(failed).await),
-            Err(_) => Err(self.failure(Failed::Timeout).await),
+            Ok(Err(failed)) => Err(Self::failure(failed)),
+            Err(_) => Err(Self::failure(Failed::Timeout)),
         }
     }
 
@@ -284,63 +266,19 @@ impl Opened {
         Ok(hello)
     }
 
-    async fn failure(self, failed: Failed) -> Error {
+    fn failure(failed: Failed) -> Error {
         match failed {
             Failed::Error(error) => error,
-            Failed::Io(error) => {
-                self.io_failure(&format!("reading the handshake: {error}"))
-                    .await
-            }
-            Failed::Eof => {
-                self.io_failure("the server closed the connection during the handshake")
-                    .await
-            }
-            Failed::Timeout => {
-                self.io_failure("the server did not answer the handshake")
-                    .await
-            }
+            Failed::Io(error) => Error::Closed(format!("reading the handshake: {error}").into()),
+            Failed::Timeout => Error::Closed("handshake timed out".into()),
+            Failed::Eof => Error::Closed("connection closed during handshake".into()),
             Failed::Encode(source) => Error::Encode {
                 method: HELLO,
                 source,
             },
-            Failed::Malformed(detail) => match self.ssh {
-                Some(SshDial {
-                    destination,
-                    process,
-                }) => {
-                    let error = process
-                        .failure(&destination, &format!("invalid handshake: {detail}"))
-                        .await;
-                    match error {
-                        // A reply that is not a handshake reply is a
-                        // remote configuration or command error: retrying the
-                        // same SSH destination cannot repair it.
-                        Error::Ssh { message, .. } => Error::Ssh {
-                            message,
-                            permanent: true,
-                        },
-                        error @ (Error::Connect { .. }
-                        | Error::Rpc { .. }
-                        | Error::Encode { .. }
-                        | Error::Decode { .. }
-                        | Error::WriteContent(_)
-                        | Error::Closed(_)
-                        | Error::Environment { .. }
-                        | Error::Protocol { .. }) => error,
-                    }
-                }
-                None => Error::Closed(format!("invalid handshake: {detail}").into()),
-            },
-        }
-    }
-
-    async fn io_failure(self, detail: &str) -> Error {
-        match self.ssh {
-            Some(SshDial {
-                destination,
-                process,
-            }) => process.failure(&destination, detail).await,
-            None => Error::Closed(detail.to_owned().into()),
+            Failed::Malformed(detail) => {
+                Error::Closed(format!("invalid handshake: {detail}").into())
+            }
         }
     }
 }
@@ -351,7 +289,8 @@ impl Opened {
 ///
 /// # Errors
 ///
-/// Returns a typed transport, protocol, environment, or SSH handshake error.
+/// Returns a typed transport, protocol, environment, or tailnet handshake
+/// error.
 pub async fn dial(
     endpoint: &Endpoint,
     hello: &HelloRequest,

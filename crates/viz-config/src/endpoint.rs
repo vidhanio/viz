@@ -1,123 +1,170 @@
-//! Validated server endpoints for Unix sockets and OpenSSH.
-
+//! Validated local and tailnet endpoints.
 use std::{
     fmt,
-    path::{Path, PathBuf},
+    net::{Ipv6Addr, SocketAddr},
+    str::FromStr,
 };
 
-use crate::{Connection, SocketPath, default_socket};
+use serde::Deserialize;
 
-/// A validated server endpoint.
-#[derive(Debug, Clone)]
-pub enum Endpoint {
-    /// Local Unix domain socket authenticated by filesystem permissions.
-    Unix(SocketPath),
-    /// A server socket reached through OpenSSH forwarding.
-    Ssh(SshEndpoint),
+use crate::SocketPath;
+
+/// A configured environment.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Environment {
+    /// How to reach this daemon.
+    pub endpoint: Endpoint,
 }
 
-/// An OpenSSH destination and an absolute remote socket path accepted by `ssh
-/// -W`.
+/// A server endpoint.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Endpoint {
+    /// This machine's server.
+    Local,
+    /// A private Unix socket.
+    Unix(SocketPath),
+    /// A mutually admitted TCP connection.
+    Tailnet(TailnetAddr),
+}
+
+/// Listener and local identity service.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Tailnet {
+    /// TCP bind address.
+    pub listen: SocketAddr,
+    /// Host tailscaled Unix socket.
+    pub localapi: SocketPath,
+}
+
+const PORT: u16 = 7650;
+
+impl Default for Tailnet {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, PORT)),
+            localapi: SocketPath::tailscaled(),
+        }
+    }
+}
+
+/// TCP authority and the local socket used to authenticate it.
 #[derive(Debug, Clone)]
-pub struct SshEndpoint {
-    destination: String,
-    remote_socket: PathBuf,
+pub struct TailnetAddr {
+    authority: String,
+    localapi: SocketPath,
+}
+
+impl TailnetAddr {
+    /// Host and explicit port.
+    #[must_use]
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    /// Local identity service.
+    #[must_use]
+    pub const fn localapi(&self) -> &SocketPath {
+        &self.localapi
+    }
 }
 
 impl Endpoint {
-    /// Resolves connection settings, defaulting to the standard socket.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for conflicting settings or an invalid transport
-    /// address.
-    pub fn from_connection(connection: &Connection) -> Result<Self, ResolveEndpointError> {
-        match (&connection.ssh, &connection.remote_socket) {
-            (Some(_), _) if connection.socket.is_some() => Err(ResolveEndpointError::SshConflict),
-            (Some(destination), Some(remote_socket)) => {
-                Ok(Self::Ssh(SshEndpoint::new(destination, remote_socket)?))
-            }
-            (Some(_), None) => Err(ResolveEndpointError::MissingRemoteSocket),
-            (None, Some(_)) => Err(ResolveEndpointError::RemoteSocketWithoutSsh),
-            (None, None) => {
-                let path = match &connection.socket {
-                    Some(path) => SocketPath::new(path.clone())?,
-                    None => default_socket()?,
-                };
-                Ok(Self::Unix(path))
-            }
+    /// Bind a TCP destination to this machine's identity service.
+    #[must_use]
+    pub fn with_localapi(mut self, settings: Option<&Tailnet>) -> Self {
+        if let (Self::Tailnet(addr), Some(settings)) = (&mut self, settings) {
+            addr.localapi = settings.localapi.clone();
         }
+        self
     }
 }
 
-impl SshEndpoint {
-    fn new(destination: &str, remote_socket: &Path) -> Result<Self, ResolveEndpointError> {
-        if destination.is_empty()
-            || destination.starts_with('-')
-            || destination
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control())
+impl TryFrom<String> for Endpoint {
+    type Error = ResolveEndpointError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl FromStr for Endpoint {
+    type Err = ResolveEndpointError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "local" {
+            return Ok(Self::Local);
+        }
+        if let Some(path) = value.strip_prefix("unix:") {
+            return Ok(Self::Unix(SocketPath::new(path.into())?));
+        }
+        let raw = value
+            .strip_prefix("tailnet://")
+            .ok_or(ResolveEndpointError::Invalid)?;
+        let (host, port) = if raw.ends_with(']') {
+            (raw, PORT)
+        } else if let Some((host, port)) = raw.rsplit_once(':') {
+            (
+                host,
+                port.parse::<std::num::NonZeroU16>()
+                    .map_err(|_invalid| ResolveEndpointError::Invalid)?
+                    .get(),
+            )
+        } else {
+            (raw, PORT)
+        };
+        if let Some(ip) = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
         {
-            return Err(ResolveEndpointError::InvalidSshDestination);
+            ip.parse::<Ipv6Addr>()
+                .map_err(|_invalid| ResolveEndpointError::Invalid)?;
+        } else if host.len() > 254
+            || host
+                .strip_suffix('.')
+                .unwrap_or(host)
+                .split('.')
+                .any(|part| {
+                    part.is_empty()
+                        || part.len() > 63
+                        || part.starts_with('-')
+                        || part.ends_with('-')
+                        || !part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+        {
+            return Err(ResolveEndpointError::Invalid);
         }
-        let text = remote_socket.to_string_lossy();
-        if !text.starts_with('/') || text.contains(':') || text.chars().any(char::is_control) {
-            return Err(ResolveEndpointError::InvalidRemoteSocket);
-        }
-        Ok(Self {
-            destination: destination.to_owned(),
-            remote_socket: remote_socket.to_owned(),
-        })
-    }
-
-    /// The OpenSSH destination argument.
-    #[must_use]
-    pub fn destination(&self) -> &str {
-        &self.destination
-    }
-
-    /// The absolute socket path passed to `ssh -W`.
-    #[must_use]
-    pub fn remote_socket(&self) -> &Path {
-        &self.remote_socket
+        Ok(Self::Tailnet(TailnetAddr {
+            authority: format!("{host}:{port}"),
+            localapi: SocketPath::tailscaled(),
+        }))
     }
 }
 
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unix(path) => write!(f, "unix://{}", path.as_path().display()),
-            Self::Ssh(ssh) => {
-                let destination = ssh.destination();
-                write!(
-                    f,
-                    "ssh://{}",
-                    destination.strip_prefix("ssh://").unwrap_or(destination)
-                )
-            }
+            Self::Local => f.write_str("local"),
+            Self::Unix(path) => write!(f, "unix:{}", path.as_str()),
+            Self::Tailnet(addr) => write!(f, "tailnet://{}", addr.authority),
         }
     }
 }
 
-/// Why [`Endpoint::from_connection`] failed.
+/// Invalid endpoint configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveEndpointError {
-    /// `socket` names a local socket, which SSH does not use.
-    #[error("ssh cannot be combined with socket; set remote_socket instead")]
-    SshConflict,
-    /// The SSH destination is empty or contains invalid characters.
-    #[error("ssh must be a nonempty destination without whitespace or a leading '-'")]
-    InvalidSshDestination,
-    /// SSH needs to know which socket to reach on the remote host.
-    #[error("ssh requires remote_socket, the server's Unix socket path on that host")]
-    MissingRemoteSocket,
-    /// Only SSH uses a remote socket.
-    #[error("remote_socket requires ssh")]
-    RemoteSocketWithoutSsh,
-    /// `ssh -W` takes an absolute path, and reads `:` as a host:port separator.
-    #[error("remote_socket must be an absolute path without ':' or control characters")]
-    InvalidRemoteSocket,
-    /// The default or configured Unix socket path is invalid.
+    /// Invalid address.
+    #[error("expected local, unix:/absolute/path or tailnet://host[:port]")]
+    Invalid,
+    /// Invalid Unix socket.
     #[error(transparent)]
     Socket(#[from] crate::Error),
+    /// Unknown client target.
+    #[error("unknown environment {0}")]
+    Unknown(String),
 }

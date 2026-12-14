@@ -1,5 +1,4 @@
-"""Stands in for `ssh -W <socket>` carrying a peer link, dropping the link
-with one successful launch reply, then allowing reconnect."""
+"""Drop one successful launch reply on a Unix peer link."""
 import os
 from pathlib import Path
 import select
@@ -9,9 +8,6 @@ import sys
 import uuid
 
 dropped = Path(os.environ["VIZ_TEST_DROPPED"])
-resume = Path(os.environ["VIZ_TEST_RESUME"])
-if dropped.exists() and not resume.exists():
-    raise SystemExit(1)
 
 
 def read_varint(data: bytes, offset: int) -> tuple[int, int]:
@@ -103,14 +99,19 @@ class Direction:
 
 
 with socket.socket(socket.AF_UNIX) as peer:
-    peer.connect(sys.argv[sys.argv.index("-W") + 1])
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(sys.argv[1])
+        listener.listen()
+        client, _ = listener.accept()
+        Path(sys.argv[1]).unlink()
+    peer.connect(sys.argv[2])
     outgoing = Direction()
     incoming = Direction()
     launch_ids: set[tuple[int, int]] = set()
     while True:
-        readable, _, _ = select.select([0, peer], [], [])
-        if 0 in readable:
-            chunk = os.read(0, 65536)
+        readable, _, _ = select.select([client, peer], [], [])
+        if client in readable:
+            chunk = client.recv(65536)
             if not chunk:
                 break
             for frame, messages in outgoing.frames(chunk):
@@ -133,5 +134,5 @@ with socket.socket(socket.AF_UNIX) as peer:
                         thread_id = decode_launched_thread(message, req_id)
                         if thread_id is not None:
                             dropped.write_text(thread_id)
-                            raise SystemExit(1)
-            os.write(1, struct.pack(">I", len(frame)) + frame)
+                            raise SystemExit(0)
+            client.sendall(struct.pack(">I", len(frame)) + frame)

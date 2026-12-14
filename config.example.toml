@@ -7,21 +7,17 @@
 # Secrets are read from { file = "/run/secrets/x" } (one trailing line ending
 # is removed) or { env = "NAME" }; inline values are rejected.
 
-[client.server]
-# Shared by every client (desktop, CLI): the server to connect to.
-# Defaults to the local 0600 Unix domain socket ($XDG_RUNTIME_DIR/viz/rpc.sock,
-# falling back to /run/user/<uid>/viz/rpc.sock on Linux when available,
-# $TMPDIR/viz/rpc.sock on macOS, or <state_dir>/rpc.sock).
-# socket = "/run/user/1000/viz/rpc.sock"
+[client]
+# Default to this machine's [server] socket. Select a named environment
+# to connect directly to another daemon.
+# environment = "studio"
 
-# For SSH, use a destination or host alias from your OpenSSH config, and set
-# remote_socket to the server's socket path on that host (its [server] socket).
-# sshd connects straight to that socket (`ssh -W`): it runs no remote shell or
-# viz process, so the remote server must already be running (or be
-# socket-activated), and sshd must allow stream-local forwarding (the default).
-# socket names a local socket only; leave it unset when using ssh.
-# ssh = "user@workstation"
-# remote_socket = "/run/user/1000/viz/rpc.sock"
+# [environments.workstation]
+# endpoint = "local"
+# [environments.studio]
+# endpoint = "tailnet://studio" # MagicDNS or IP, default TCP port 7650
+# [environments.sandbox]
+# endpoint = "unix:/tmp/viz-dev/rpc.sock"
 
 [client.theme]
 # The desktop app and the terminal client paint with one base16 scheme per
@@ -40,7 +36,7 @@ light = "tokyo-night-light"
 
 [server]
 # Local clients connect over a private 0600 Unix socket by default
-# (same runtime-directory fallbacks as [client.server]).
+# ($XDG_RUNTIME_DIR/viz/rpc.sock when available).
 # socket = "/run/user/1000/viz/rpc.sock"
 # State storage: $STATE_DIRECTORY under systemd, otherwise $XDG_STATE_HOME/viz
 # (default ~/.local/state/viz).
@@ -54,11 +50,11 @@ light = "tokyo-night-light"
 # A sole harness is the implicit default. With several, set this or select per thread.
 # default_harness = "claude"
 
-# Configure a peer on the server that delegates to it. Peers are reached like
-# SSH clients reach a server: ssh plus the peer server's remote_socket.
-# [server.peers.studio]
-# ssh = "user@studio"
-# remote_socket = "/run/user/1000/viz/rpc.sock"
+# Enable incoming connections only on hosts running tailscaled.
+# Both ends require distinct untagged devices owned by the same user.
+# [server.tailnet]
+# listen = "[::]:7650"
+# localapi = "/var/run/tailscale/tailscaled.sock"
 
 # Trusted ACP runners run under the server account and own their model credentials.
 # viz does not add a sandbox or interactive permission policy.

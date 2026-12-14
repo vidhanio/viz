@@ -130,7 +130,7 @@ impl Error {
                     ..
                 }
                 | viz_client::Error::Connect { .. }
-                | viz_client::Error::Ssh { .. }
+                | viz_client::Error::Refused(_)
                 | viz_client::Error::Closed(_),
             )
             | Self::Unconfirmed { .. } => Exit::Unreachable,

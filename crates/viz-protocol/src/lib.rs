@@ -373,6 +373,38 @@ pub struct PeerHello {
     pub delegation: bool,
 }
 
+/// Tailnet admission outcome shared with proxied clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    /// `LocalAPI` could not identify both endpoints.
+    Unidentified,
+    /// Both addresses belong to one node.
+    SameNode,
+    /// At least one node has tags.
+    Tagged,
+    /// The nodes have different owners.
+    OtherUser,
+}
+
+impl Refusal {
+    /// Human-readable reason for a failed connection.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Unidentified => "Tailnet identity unavailable",
+            Self::SameNode => "Both endpoints belong to the same tailnet node",
+            Self::Tagged => "Tagged tailnet nodes cannot connect",
+            Self::OtherUser => "The tailnet nodes have different owners",
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 /// Data on the error that refuses a [`HelloRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -389,11 +421,8 @@ pub enum HelloError {
         /// The environment that answered.
         actual: String,
     },
-    /// The remote transport failed permanently and needs manual intervention.
-    Ssh {
-        /// OpenSSH diagnostic.
-        message: String,
-    },
+    /// Tailnet admission failed.
+    Refused(Refusal),
 }
 
 /// The protocol version leading an encoded [`HelloRequest`] or [`Hello`],

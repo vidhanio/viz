@@ -232,7 +232,7 @@ impl Setup {
             let path = viz_config::SocketPath::new(path.into()).map_err(Error::SocketEnv)?;
             return Ok(Endpoint::Unix(path));
         }
-        Ok(Endpoint::from_connection(&self.client_config()?.server)?)
+        Ok(self.client_config()?.endpoint(self.config.as_deref())?)
     }
 
     /// The shared `[client]` table.
@@ -326,14 +326,7 @@ impl Setup {
         }
         let state = if exists { "exists" } else { "missing" };
         writeln!(out, "config: {} ({state})", path.display())?;
-        writeln!(out, "\n[client.server]")?;
-        match endpoint {
-            Endpoint::Unix(path) => writeln!(out, "socket: {}", path.as_path().display())?,
-            Endpoint::Ssh(ssh) => {
-                writeln!(out, "ssh: {}", ssh.destination())?;
-                writeln!(out, "remote_socket: {}", ssh.remote_socket().display())?;
-            }
-        }
+        writeln!(out, "endpoint: {endpoint}")?;
         Ok(Exit::Success)
     }
 
@@ -392,29 +385,19 @@ struct ConfigView {
     endpoint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     socket: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ssh: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remote_socket: Option<PathBuf>,
 }
 
 impl ConfigView {
     fn new(config: PathBuf, exists: bool, endpoint: &Endpoint) -> Self {
-        let (socket, ssh, remote_socket) = match endpoint {
-            Endpoint::Unix(path) => (Some(path.as_path().to_owned()), None, None),
-            Endpoint::Ssh(ssh) => (
-                None,
-                Some(ssh.destination().to_owned()),
-                Some(ssh.remote_socket().to_owned()),
-            ),
+        let socket = match endpoint {
+            Endpoint::Unix(path) => Some(path.as_path().to_owned()),
+            Endpoint::Local | Endpoint::Tailnet(_) => None,
         };
         Self {
             config,
             exists,
             endpoint: endpoint.to_string(),
             socket,
-            ssh,
-            remote_socket,
         }
     }
 }

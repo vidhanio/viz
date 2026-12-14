@@ -25,9 +25,6 @@ config="$dir/config.toml"
 
 if [[ ! -e $config ]]; then
 	cat >"$config" <<EOF
-[client.server]
-socket = "$dir/rpc.sock"
-
 [server]
 environment = "sandbox"
 socket = "$dir/rpc.sock"

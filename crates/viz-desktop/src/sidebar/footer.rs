@@ -172,6 +172,7 @@ fn environment_switcher(desktop: &Desktop, theme: &Theme, layer: &mut Vec<El>) -
             Some("Connecting…"),
             model.core.endpoint().unwrap_or("Connecting…"),
         ),
+        Link::Refused(reason) => (theme.danger, Some("Refused"), reason.message()),
         Link::Incompatible(message) => (theme.danger, Some("Incompatible"), message.as_str()),
         Link::Failed(message) => (theme.danger, Some("Offline"), message.as_str()),
         Link::Online(_) => match active_env.map(|env| env.status) {
@@ -364,6 +365,7 @@ fn connection_summary<'a>(
             "Connected",
             model.core.endpoint().unwrap_or(online.version.as_str()),
         ),
+        Link::Refused(reason) => (theme.danger, "Refused", reason.message()),
         Link::Incompatible(message) => (theme.danger, "Incompatible", message.as_str()),
         Link::Failed(message) => (theme.danger, "Offline", message.as_str()),
     }

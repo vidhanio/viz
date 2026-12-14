@@ -520,6 +520,7 @@ mod tests {
             let cwd = dir.path().join("cwd");
             std::fs::create_dir_all(&cwd).expect("working directory");
             let config = Config {
+                tailnet: None,
                 environment: "test".to_owned(),
                 cwd,
                 state: viz_config::StateRoot::new(Some(state)).expect("state"),

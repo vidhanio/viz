@@ -16,14 +16,9 @@ pub enum Error {
         /// The underlying error.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// OpenSSH could not establish the remote transport.
-    #[error("SSH: {message}")]
-    Ssh {
-        /// OpenSSH diagnostic or handshake failure.
-        message: String,
-        /// Whether manual intervention is needed before reconnecting.
-        permanent: bool,
-    },
+    /// Tailnet admission failed.
+    #[error("tailnet refused: {0}")]
+    Refused(viz_protocol::Refusal),
     /// The server returned an error.
     #[error("{method}: server error {code}: {message}")]
     Rpc {
@@ -80,7 +75,7 @@ impl Error {
     #[must_use]
     pub const fn is_permanent(&self) -> bool {
         match self {
-            Self::Ssh { permanent, .. } => *permanent,
+            Self::Refused(reason) => !matches!(reason, viz_protocol::Refusal::Unidentified),
             Self::Protocol { .. } | Self::Environment { .. } => true,
             Self::Rpc { code, .. } => matches!(
                 code,
@@ -100,8 +95,7 @@ impl Error {
 
     /// Maps an RPC error to a typed transport error.
     ///
-    /// Hello carries structured rejection details; mapping them here keeps a
-    /// permanent SSH or protocol failure retryable-aware at the caller.
+    /// Preserve the peer's admission or protocol failure across a gateway.
     pub(crate) fn from_rpc(method: &'static str, error: RpcError) -> Self {
         let git_failure = match error.data {
             Some(RpcErrorData::Hello(reason)) if method == HELLO => {
@@ -110,10 +104,7 @@ impl Error {
                     HelloError::UnknownEnvironment { expected, actual } => {
                         Self::Environment { expected, actual }
                     }
-                    HelloError::Ssh { message } => Self::Ssh {
-                        message,
-                        permanent: true,
-                    },
+                    HelloError::Refused(reason) => Self::Refused(reason),
                 };
             }
             Some(RpcErrorData::Git(failure)) => Some(failure),

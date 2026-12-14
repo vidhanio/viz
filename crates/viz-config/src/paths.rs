@@ -164,10 +164,23 @@ pub fn default_socket() -> Result<SocketPath> {
 /// A path a Unix socket can be bound at: absolute, naming a file in a
 /// directory, UTF-8 (it travels in environment variables and config), with
 /// no NUL, and within the platform's address limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "PathBuf")]
 pub struct SocketPath(String);
 
+impl TryFrom<PathBuf> for SocketPath {
+    type Error = Error;
+
+    fn try_from(path: PathBuf) -> Result<Self> {
+        Self::new(path)
+    }
+}
+
 impl SocketPath {
+    pub(crate) fn tailscaled() -> Self {
+        Self("/var/run/tailscale/tailscaled.sock".into())
+    }
+
     /// # Errors
     ///
     /// Returns [`Error::InvalidSocket`] if `path` is not a valid Unix socket

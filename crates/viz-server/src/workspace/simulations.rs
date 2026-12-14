@@ -96,6 +96,7 @@ impl Sim {
         let harnesses = harnesses(dir.path());
         let default_harness = harnesses.keys().next().cloned();
         let config = Config {
+            tailnet: None,
             environment: "test".to_owned(),
             cwd,
             state: viz_config::StateRoot::new(Some(state)).expect("state"),

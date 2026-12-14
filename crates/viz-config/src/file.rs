@@ -31,6 +31,8 @@ pub enum Component {
     Server,
     /// The server’s bot declarations.
     Bots,
+    /// Named daemon endpoints.
+    Environments,
     /// The desktop app, the terminal client, and one-shot commands, which
     /// share the table `[client]`.
     Client,
@@ -140,6 +142,7 @@ impl Component {
         match self {
             Self::Server => "server",
             Self::Bots => "bots",
+            Self::Environments => "environments",
             Self::Client => "client",
         }
     }

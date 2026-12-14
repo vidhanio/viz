@@ -9,8 +9,8 @@ use std::{
 };
 
 use serde::Deserialize;
-use viz_config::{Component, ConfigRoot, Connection, SocketPath, StateRoot, default_socket};
-use viz_rpc::{Endpoint, ResolveEndpointError};
+use viz_config::{Component, ConfigRoot, Environment, SocketPath, StateRoot, Tailnet, default_socket};
+use viz_rpc::Endpoint;
 
 use crate::workspace::bots::platforms::{Connector, Discord};
 
@@ -22,6 +22,7 @@ pub(crate) struct Config {
     pub(crate) root: ConfigRoot,
     pub(crate) bots: Arc<crate::workspace::bots::Declarations>,
     pub(crate) socket: SocketPath,
+    pub(crate) tailnet: Option<Tailnet>,
     pub(crate) default_harness: Option<String>,
     pub(crate) harnesses: BTreeMap<String, HarnessConfig>,
     pub(crate) environments: BTreeMap<String, Endpoint>,
@@ -54,14 +55,6 @@ pub enum ConfigError {
     DefaultHarness(String),
     #[error("invalid peer environment ID {0:?}")]
     PeerId(String),
-    #[error("peer {0} requires ssh")]
-    PeerSsh(String),
-    #[error("invalid connection for peer {name}")]
-    PeerConnection {
-        name: String,
-        #[source]
-        source: ResolveEndpointError,
-    },
     #[error("HOME is unset, so the server has no default working directory")]
     NoHome,
     #[error("resolving working directory {path}")]
@@ -91,14 +84,7 @@ struct Server {
     socket: Option<PathBuf>,
     default_harness: Option<String>,
     harnesses: BTreeMap<String, HarnessConfig>,
-    peers: BTreeMap<String, PeerFile>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PeerFile {
-    ssh: Option<String>,
-    remote_socket: Option<PathBuf>,
+    tailnet: Option<Tailnet>,
 }
 
 fn check_harnesses(server: &Server) -> Result<()> {
@@ -138,7 +124,11 @@ impl Config {
             None => None,
         };
         let socket = resolve_socket(server.socket)?;
-        let environments = load_peers(server.peers, &environment)?;
+        let environments = load_peers(
+            Component::Environments.load(explicit)?,
+            &environment,
+            server.tailnet.as_ref(),
+        )?;
         let cwd = working_directory(server.cwd)?;
         Ok(Self {
             environment,
@@ -147,6 +137,7 @@ impl Config {
             bots: Arc::new(crate::workspace::bots::Declarations::load(explicit, &root)?),
             root,
             socket,
+            tailnet: server.tailnet,
             default_harness,
             harnesses: server.harnesses,
             environments,
@@ -175,24 +166,20 @@ fn resolve_socket(socket: Option<PathBuf>) -> Result<SocketPath> {
 }
 
 fn load_peers(
-    raw: BTreeMap<String, PeerFile>,
+    raw: BTreeMap<String, Environment>,
     local_env: &str,
+    tailnet: Option<&Tailnet>,
 ) -> Result<BTreeMap<String, Endpoint>> {
     let mut environments = BTreeMap::new();
     for (name, peer) in raw {
-        check(valid_name(&name) && name != local_env, || {
-            ConfigError::PeerId(name.clone())
-        })?;
-        check(peer.ssh.is_some(), || ConfigError::PeerSsh(name.clone()))?;
-        let endpoint = Endpoint::from_connection(&Connection {
-            ssh: peer.ssh,
-            remote_socket: peer.remote_socket,
-            ..Connection::default()
-        })
-        .map_err(|source| ConfigError::PeerConnection {
-            name: name.clone(),
-            source,
-        })?;
+        if name == local_env && matches!(peer.endpoint, Endpoint::Local) {
+            continue;
+        }
+        check(
+            valid_name(&name) && name != local_env && !matches!(peer.endpoint, Endpoint::Local),
+            || ConfigError::PeerId(name.clone()),
+        )?;
+        let endpoint = peer.endpoint.with_localapi(tailnet);
         environments.insert(name, endpoint);
     }
     Ok(environments)

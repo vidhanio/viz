@@ -479,6 +479,7 @@ impl Model {
             self.core.link(),
             self.thread_state().map(|thread| thread.status),
         ) {
+            (Link::Refused(_), _) => "viz — Refused",
             (Link::Incompatible(_), _) => "viz — Incompatible",
             (Link::Failed(_), _) => "viz — Offline",
             (Link::Connecting, _) => "viz — Connecting",

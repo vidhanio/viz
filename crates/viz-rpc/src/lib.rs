@@ -1,5 +1,5 @@
 //! The transport to a viz server: typed calls in length-prefixed postcard
-//! frames, carried by a Unix socket or an SSH command.
+//! frames, carried by a Unix socket or admitted tailnet TCP.
 //!
 //! The server uses it to reach its peers; `viz-client` builds subscriptions,
 //! replicas, and presentation on top of it.
@@ -8,7 +8,7 @@ mod client;
 mod error;
 mod frame;
 mod mux;
-mod ssh;
+pub mod tailnet;
 
 pub use viz_config::{Endpoint, ResolveEndpointError};
 pub use viz_protocol as protocol;

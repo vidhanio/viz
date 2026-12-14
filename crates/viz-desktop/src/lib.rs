@@ -58,7 +58,7 @@ use std::{
 
 use keymap::Bind;
 use rune::{App, AppSpec, Chrome, Cx, El, ImageCache, Key, KeyEvent, Tx, col};
-use viz_client::{Endpoint, SessionHandle};
+use viz_client::SessionHandle;
 use viz_config::{Component, theme::ThemeConfig};
 
 use crate::{
@@ -356,7 +356,7 @@ pub fn run(
                                 .block_on(viz_client::draft::Store::open(&dir))
                                 .map_err(|error| error.to_string())?,
                         );
-                        Endpoint::from_connection(&client.server).map_err(|error| error.to_string())
+                        client.endpoint(config).map_err(|error| error.to_string())
                     });
                 (
                     theme::install(&client.theme, scene_theme.as_deref()),

@@ -42,7 +42,7 @@ Status: early.
 ### Delegation and peers
 
 - A thread can delegate a self-contained task to a child thread, optionally in a new worktree or on another environment. Nothing is pushed into the parent: it waits on or lists its child threads by thread ID to read results, sees when a child is waiting on a question, and answers it wherever the child runs. A parent can cancel its subagents by thread ID.
-- Environments link to peers over SSH. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
+- Environments link to peers over the owner’s tailnet. A task can run on another environment, which owns its own harnesses, state, and history; progress and results flow back and survive reconnects.
 - Agents drive viz through MCP tools. Each session gets a `viz` MCP server, carried over its ACP connection when the harness supports that and otherwise run as `viz mcp`, bound to its thread by a proof only its server can mint, so every tool acts as that thread: `agent_spawn | agent_send | agent_list | agent_show | agent_wait | agent_question | agent_answer | agent_cancel` start and manage its own subagents, and `harnesses_list` and `environments_list` show where they can run. A one-line system prompt (sent ahead of the first message when a harness cannot take one) tells the agent its thread ID and environment.
 
 ### Clients
@@ -56,7 +56,7 @@ Status: early.
 ### Server and operations
 
 - One SQLite database per environment, with numbered migrations that upgrade existing databases.
-- Local clients use a private `0600` Unix socket, and remote clients reach that socket through `sshd` (`ssh -W`). The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
+- Local clients use a private `0600` Unix socket, and remote clients use mutually admitted tailnet TCP. The server supports systemd socket activation and `Type=notify`, and shuts down cleanly on SIGTERM.
 - A Nix flake with a Home Manager module, plus a headless package without the desktop app or terminal client.
 - Secrets in the config are read from a file or from the environment.
 
@@ -75,7 +75,7 @@ nix run .#viz
 
 One file configures everything: see [`config.example.toml`](config.example.toml). `viz server` reads `[server]`; every client reads the shared `[client]`, including the base16 theme the desktop app and terminal client share. Override the path with `--config` or `VIZ_CONFIG`.
 
-Clients default to a private Unix socket. To connect across hosts, configure an OpenSSH destination and the remote server's socket path (`ssh` and `remote_socket`); `sshd` forwards the connection straight to that socket (`ssh -W`) with no remote shell or `viz` process, so the remote server must already be running or socket-activated. Link peer environments in both directions in their server configs.
+Clients default to a private Unix socket. For remote access enable `[server.tailnet]` on the destination and set `endpoint = "tailnet://hostname"` under `[environments.<name>]` on the caller. Both machines must run tailscaled as distinct untagged nodes belonging to the same user. See [config.example.toml](config.example.toml).
 
 The server runs in the foreground, supports `Type=notify`, and shuts down on SIGTERM. A systemd socket activation unit can pass in one Unix listener with mode `0600`. Otherwise, the server binds and secures its socket itself. Configuration changes take effect on restart.
 

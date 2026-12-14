@@ -143,10 +143,7 @@
           desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });
           workspaceArtifacts = craneLib.buildDepsOnly (workspaceArgs // { doCheck = false; });
 
-          # The server runs harnesses and SSH peers, so both builds find ssh and
-          # git on PATH.
           serverBins = [
-            pkgs.openssh
             pkgs.git
           ];
           viz =

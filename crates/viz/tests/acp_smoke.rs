@@ -165,8 +165,7 @@ impl Daemon {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
         let config = root.path().join("config.toml");
         let mut contents = format!(
-            "[client.server]\nsocket = {}\n[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n{server_extra}",
-            toml_string(socket.as_path())?,
+            "[server]\nenvironment = \"{environment}\"\nsocket = {}\nstate_dir = {}\ncwd = {}\n{server_extra}",
             toml_string(socket.as_path())?,
             toml_string(&state)?,
             toml_string(root.path())?,
@@ -331,38 +330,19 @@ impl Daemon {
             .context("starting isolated viz server")
     }
 
-    /// Installs `script` as the `ssh` this daemon's server runs, and returns
-    /// a `PATH` that finds it first.
-    fn fake_ssh(&self, script: &str) -> Result<std::ffi::OsString> {
-        let bin = self.root.path().join("bin");
-        fs::create_dir(&bin)?;
-        let ssh = bin.join("ssh");
-        fs::write(&ssh, script)?;
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-        let path = env::var_os("PATH").context("Python 3 must be on PATH")?;
-        let paths = std::iter::once(bin).chain(env::split_paths(&path));
-        Ok(env::join_paths(paths)?)
+    fn link_peer(&self, name: &str, socket: &Path) -> Result<()> {
+        self.append(&format!(
+            "\n[environments.{name}]\nendpoint = \"unix:{}\"\n",
+            socket.display()
+        ))
     }
 
-    /// Links peer `name`, reached over SSH at `remote_socket` on its host.
-    fn link_peer(&self, name: &str, remote_socket: &Path) -> Result<()> {
+    fn append(&self, settings: &str) -> Result<()> {
         let mut config = fs::read_to_string(&self.config)?;
-        write!(
-            config,
-            "\n[server.peers.{name}]\nssh = \"fixture@peer\"\nremote_socket = {}\n",
-            toml_string(remote_socket)?
-        )?;
+        config.push_str(settings);
         fs::write(&self.config, config)?;
         Ok(())
     }
-}
-
-/// The shell command that stands in for `ssh -W <socket> -- <destination>`,
-/// forwarding the script's arguments.
-fn ssh_forward() -> String {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssh_forward.py");
-    let quoted = fixture.display().to_string().replace('\'', r"'\''");
-    format!("python3 '{quoted}' \"$@\"")
 }
 
 /// A test client: one direct RPC connection for commands, plus an optional
@@ -1392,8 +1372,7 @@ async fn an_unreadable_reply_fails_the_call() -> Result<()> {
     Ok(())
 }
 
-/// Half-closing a connection after pipelined requests, as `ssh -W` does when
-/// its input ends, still drains their replies before the server closes it.
+/// A half-close after pipelined requests still drains the replies.
 #[tokio::test]
 async fn a_half_closed_connection_drains_its_replies() -> Result<()> {
     let daemon = Daemon::new()?;
@@ -2779,70 +2758,182 @@ async fn fired(daemon: &Daemon, reminder: &str) -> Result<String> {
     }
 }
 
-/// An SSH authentication failure is permanent and carries OpenSSH's stderr,
-/// whether the gateway or a direct caller dials the peer.
-#[tokio::test]
-async fn peer_auth_failure_is_permanent_through_the_gateway() -> Result<()> {
-    let origin = Daemon::new()?;
-    let path =
-        origin.fake_ssh("#!/bin/sh\nprintf 'Permission denied (publickey).\\n' >&2\nexit 255\n")?;
-    origin.link_peer("peer", Path::new("/run/viz/rpc.sock"))?;
-    let mut server = origin.command()?.env("PATH", path).spawn()?;
-    let result = time::timeout(Duration::from_secs(30), async {
-        drop(connect(&mut server, &origin.endpoint()).await?);
-        let error = Client::connect(&origin.endpoint(), Some("peer"))
-            .await
-            .expect_err("an unauthenticated peer was accepted");
+/// One fake tailscaled per host. The listener port identifies the server
+/// node and each ephemeral source port belongs to the client node.
+async fn local_api(
+    listener: tokio::net::UnixListener,
+    server: std::net::SocketAddr,
+    mut caller: tokio::sync::watch::Receiver<Option<u64>>,
+) -> Result<()> {
+    loop {
+        let (socket, _) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            closed = caller.changed() => {
+                if closed.is_err() {return Ok(());}
+                continue;
+            }
+        };
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        let addr: std::net::SocketAddr = line
+            .trim()
+            .strip_prefix("GET /localapi/v0/whois?addr=")
+            .and_then(|request| request.strip_suffix(" HTTP/1.1"))
+            .context("bad whois request")?
+            .parse()?;
+        ensure!(addr.ip() == server.ip());
+        let mut headers = String::new();
+        loop {
+            line.clear();
+            ensure!(reader.read_line(&mut line).await? > 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
         ensure!(
-            error.is_permanent(),
-            "authentication failure was retryable: {error}"
+            headers
+                .to_lowercase()
+                .contains("host: local-tailscaled.sock\r\n")
         );
-        ensure!(
-            matches!(
-                &error,
-                Error::Ssh { message, permanent: true }
-                    if message.contains("Permission denied")
-            ),
-            "authentication failure lost its stderr: {error}"
+        let caller_user = *caller.borrow();
+        let (status, body) = if addr == server {
+            ("200 OK", json!({"Node":{"ID":1,"User":42}}))
+        } else if let Some(user) = caller_user {
+            ("200 OK", json!({"Node":{"ID":2,"User":user,"Tags":null}}))
+        } else {
+            ("404 Not Found", json!({}))
+        };
+        let body = body.to_string();
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await;
-    stop(&mut server).await?;
-    result.context("peer authentication test timed out")?
+        reader.get_mut().write_all(reply.as_bytes()).await?;
+    }
 }
 
-/// A complete but malformed pre-handshake line means the remote socket is not
-/// a viz server, so it is reported as permanent instead of retried.
 #[tokio::test]
-async fn malformed_ssh_handshake_is_permanent() -> Result<()> {
+async fn tailnet_admission_and_delegation() -> Result<()> {
     let origin = Daemon::new()?;
-    let path = origin.fake_ssh("#!/bin/sh\nprintf 'not a handshake reply\\n'\nsleep 30\n")?;
-    origin.link_peer("peer", Path::new("/run/viz/rpc.sock"))?;
-    let mut server = origin.command()?.env("PATH", path).spawn()?;
-    let result = time::timeout(Duration::from_secs(30), async {
-        let gateway = connect(&mut server, &origin.endpoint()).await?;
-        let error = Client::connect(&origin.endpoint(), Some("peer"))
-            .await
-            .expect_err("a malformed handshake was accepted");
-        ensure!(
-            error.is_permanent(),
-            "a malformed SSH handshake was retryable: {error}"
-        );
-        ensure!(
-            matches!(
-                &error,
-                Error::Ssh { message, permanent: true }
-                    if message.contains("invalid handshake")
-            ),
-            "the malformed handshake lost its classification: {error}"
-        );
-        drop(gateway);
-        Ok::<_, anyhow::Error>(())
-    })
-    .await;
+    let peer = Daemon::named("peer")?;
+    let fixture = |daemon: &Daemon| -> Result<_> {
+        let socket = daemon.root.path().join("tailscaled.sock");
+        daemon.append(&format!(
+            "\n[server.tailnet]\nlisten = \"127.0.0.1:0\"\nlocalapi = {}\n",
+            toml_string(&socket)?
+        ))?;
+        Ok(tokio::net::UnixListener::bind(socket)?)
+    };
+    let incoming = fixture(&peer)?;
+    let outgoing = fixture(&origin)?;
+    let mut owner = peer
+        .command()?
+        .env("RUST_LOG", "info")
+        .stderr(Stdio::piped())
+        .spawn()?;
+    time::timeout(
+        Duration::from_secs(45),
+        exercise_tailnet(&origin, &mut owner, incoming, outgoing),
+    )
+    .await
+    .context("tailnet test timed out")??;
+    stop(&mut owner).await
+}
+
+async fn exercise_tailnet(
+    origin: &Daemon,
+    owner: &mut Child,
+    incoming: tokio::net::UnixListener,
+    outgoing: tokio::net::UnixListener,
+) -> Result<()> {
+    use viz_client::{core::Link, protocol::Refusal};
+    let mut logs = BufReader::new(owner.stderr.take().context("missing log")?).lines();
+    let address = loop {
+        let line = logs
+            .next_line()
+            .await?
+            .context("listener failed to start")?;
+        if let Some((_, address)) = line.split_once("tailnet listening on ") {
+            break address.trim().parse::<std::net::SocketAddr>()?;
+        }
+    };
+    let (remote, policy) = tokio::sync::watch::channel(Some(99));
+    let (local, identity) = tokio::sync::watch::channel(Some(42));
+    let server_api = tokio::spawn(local_api(incoming, address, policy));
+    let client_api = tokio::spawn(local_api(outgoing, address, identity));
+    origin.append(&format!("\n[environments.peer]\nendpoint = \"tailnet://{address}\"\n[client]\nenvironment = \"peer\"\n"))?;
+    let config = Some(origin.config.as_path());
+    let endpoint = viz_config::Component::Client
+        .load::<viz_config::Client>(config)?
+        .endpoint(config)?;
+
+    // Even a pipelined invalid length gets only the admission decision.
+    let mut raw = tokio::net::TcpStream::connect(address).await?;
+    raw.write_u32(u32::MAX).await?;
+    let frame = read_raw_frame(&mut raw).await?.context("missing refusal")?;
+    ensure!(serde_json::from_slice::<serde_json::Value>(&frame)? == json!({"refused":"OtherUser"}));
+    match raw.read_u8().await {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        result => bail!("unexpected data after refusal: {result:?}"),
+    }
+    let (mut refused, gate) = SlowSession::start(&endpoint, None);
+    gate.store(true, Ordering::Release);
+    let mut core = Core::default();
+    loop {
+        let event = refused.events.recv().await.context("session ended")?;
+        if let SessionEvent::Disconnected { error, .. } = &event {
+            ensure!(
+                matches!(error, Error::Refused(Refusal::OtherUser)) && error.is_permanent(),
+                "{error}"
+            );
+            let effects = core.update(Msg::Session(Box::new(event)));
+            ensure!(matches!(effects.as_slice(), [Effect::Lost { .. }]));
+            ensure!(matches!(core.link(), Link::Refused(Refusal::OtherUser)));
+            break;
+        }
+    }
+    remote.send(Some(42))?;
+    local.send(None)?;
+    let (mut retry, gate) = SlowSession::start(&endpoint, None);
+    gate.store(true, Ordering::Release);
+    loop {
+        let event = retry.events.recv().await.context("session ended")?;
+        if let SessionEvent::Disconnected { error, .. } = event {
+            ensure!(
+                matches!(error, Error::Refused(Refusal::Unidentified)) && !error.is_permanent(),
+                "{error}"
+            );
+            break;
+        }
+    }
+    local.send(Some(42))?;
+    retry.wait_connected().await?;
+    ensure!(refused.events.try_recv().is_err());
+
+    let mut server = origin.spawn()?;
+    let client = connect(&mut server, &origin.endpoint()).await?;
+    let parent = client.request(&LaunchThread::default()).await?.thread;
+    let child = tool(
+        &client,
+        parent,
+        "agent_spawn",
+        json!({"text":"over TCP","environment":"peer"}),
+    )
+    .await?;
+    let id = child["id"].as_str().context("missing child")?.parse()?;
+    let completed = wait_task(&client, parent, id).await?;
+    ensure!(completed["result"] == "echo: over TCP", "{completed}");
     stop(&mut server).await?;
-    result.context("malformed SSH handshake test timed out")?
+    drop((remote, local));
+    server_api.await??;
+    client_api.await??;
+    Ok(())
 }
 
 /// CLI and picker discovery use the gateway while proxied calls reach the peer.
@@ -2850,11 +2941,10 @@ async fn malformed_ssh_handshake_is_permanent() -> Result<()> {
 async fn a_proxied_client_discovers_the_gateway_explicitly() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    let path = origin.fake_ssh(&format!("#!/bin/sh\nexec {}\n", ssh_forward()))?;
     origin.link_peer("peer", peer.socket.as_path())?;
     origin.link_peer("alias", peer.socket.as_path())?;
     let mut owner = peer.spawn()?;
-    let mut server = origin.command()?.env("PATH", path).spawn()?;
+    let mut server = origin.spawn()?;
     let result = time::timeout(Duration::from_secs(30), async {
         drop(connect(&mut owner, &peer.endpoint()).await?);
         let gateway = connect(&mut server, &origin.endpoint()).await?;
@@ -2947,26 +3037,15 @@ async fn a_proxied_client_discovers_the_gateway_explicitly() -> Result<()> {
 
 /// Proxied clients share their peer's one link, each on a session of its
 /// own that ends when the client closes: more clients than a link holds
-/// sessions, one after another, all connect and are answered, over one SSH
+/// sessions, one after another, all connect and are answered, over a peer
 /// connection.
 #[tokio::test]
 async fn proxied_clients_share_one_link_and_free_their_sessions() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    let dials = origin.root.path().join("ssh-dials");
-    let path = origin.fake_ssh(&format!(
-        "#!/bin/sh
-echo dial >> \"$VIZ_TEST_DIALS\"
-exec {}\n",
-        ssh_forward()
-    ))?;
     origin.link_peer("peer", peer.socket.as_path())?;
     let mut owner = peer.spawn()?;
-    let mut server = origin
-        .command()?
-        .env("PATH", path)
-        .env("VIZ_TEST_DIALS", &dials)
-        .spawn()?;
+    let mut server = origin.spawn()?;
     let result = time::timeout(Duration::from_secs(60), async {
         drop(connect(&mut owner, &peer.endpoint()).await?);
         let gateway = connect(&mut server, &origin.endpoint()).await?;
@@ -2978,8 +3057,6 @@ exec {}\n",
             );
             remote.client.request(&ListThreads::default()).await?;
         }
-        let dialed = fs::read_to_string(&dials)?.lines().count();
-        ensure!(dialed == 1, "the peer was dialed {dialed} times, not once");
         drop(gateway);
         Ok::<_, anyhow::Error>(())
     })
@@ -3001,10 +3078,9 @@ async fn many_remote_children_are_followed_without_holding_the_peer() -> Result<
     const PROMPTLY: Duration = Duration::from_secs(15);
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    let path = origin.fake_ssh(&format!("#!/bin/sh\nexec {}\n", ssh_forward()))?;
     origin.link_peer("peer", peer.socket.as_path())?;
     let mut owner = peer.spawn()?;
-    let mut server = origin.command()?.env("PATH", path).spawn()?;
+    let mut server = origin.spawn()?;
     let result = time::timeout(Duration::from_secs(120), async {
         drop(connect(&mut owner, &peer.endpoint()).await?);
         let client = connect(&mut server, &origin.endpoint()).await?;
@@ -3063,19 +3139,8 @@ async fn many_remote_children_are_followed_without_holding_the_peer() -> Result<
 async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
     let origin = Daemon::new()?;
     let peer = Daemon::named("peer")?;
-    // The peer host is unreachable until `up` exists, as ssh reports it.
-    let path = origin.fake_ssh(&format!(
-        "#!/bin/sh\n[ -e \"$VIZ_TEST_PEER_UP\" ] || exit 255\nexec {}\n",
-        ssh_forward()
-    ))?;
-    let up = peer.root.path().join("up");
     origin.link_peer("peer", peer.socket.as_path())?;
-    let mut server = origin
-        .command()?
-        .env("PATH", path)
-        .env("VIZ_TEST_PEER_UP", &up)
-        .spawn()?;
-
+    let mut server = origin.spawn()?;
     time::timeout(Duration::from_secs(70), async {
         let client = connect(&mut server, &origin.endpoint()).await?;
         let parent = client.request(&LaunchThread::default()).await?.thread;
@@ -3098,7 +3163,6 @@ async fn a_pending_remote_child_keeps_one_thread_id() -> Result<()> {
 
         let mut owner = peer.spawn()?;
         let peer_client = connect(&mut owner, &peer.endpoint()).await?;
-        fs::write(&up, "")?;
         let id: ThreadId = pending["id"].as_str().context("no child id")?.parse()?;
         let landed = wait_task(&client, parent, id).await?;
         ensure!(
@@ -3219,20 +3283,19 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
     let peer = Daemon::named("peer")?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drop_launch_reply.py");
     let dropped = origin.root.path().join("dropped");
-    let resume = origin.root.path().join("resume");
+    let bridge = origin.root.path().join("bridge.sock");
     let release = peer.root.path().join("release");
     let started = peer.root.path().join("release.started");
-    let path = origin.fake_ssh("#!/bin/sh\nexec python3 \"$VIZ_TEST_BRIDGE\" \"$@\"\n")?;
-    origin.link_peer("peer", peer.socket.as_path())?;
+    origin.link_peer("peer", &bridge)?;
     let mut owner = peer.spawn()?;
-    let mut server = origin
-        .command()?
-        .env("PATH", path)
-        .env("VIZ_TEST_BRIDGE", fixture)
+    let mut proxy = Command::new("python3")
+        .arg(fixture)
+        .arg(&bridge)
+        .arg(peer.socket.as_path())
         .env("VIZ_TEST_DROPPED", &dropped)
-        .env("VIZ_TEST_RESUME", &resume)
+        .kill_on_drop(true)
         .spawn()?;
-
+    let mut server = origin.spawn()?;
     time::timeout(Duration::from_secs(45), async {
         let peer_client = connect(&mut owner, &peer.endpoint()).await?;
         let client = connect(&mut server, &origin.endpoint()).await?;
@@ -3259,7 +3322,8 @@ async fn cancelling_after_a_lost_launch_reply_stops_the_remote_child() -> Result
         time::sleep(Duration::from_millis(1_200)).await;
         let pending = tool(&client, parent, "agent_show", json!({ "thread": child })).await?;
         ensure!(pending["status"] == "queued", "{pending}");
-        fs::write(&resume, "")?;
+        ensure!(proxy.wait().await?.success());
+        std::os::unix::fs::symlink(peer.socket.as_path(), &bridge)?;
         loop {
             let state = tool(&client, parent, "agent_show", json!({ "thread": child })).await?;
             if state["started"] == true {

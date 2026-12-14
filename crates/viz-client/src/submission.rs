@@ -96,7 +96,7 @@ impl Submission {
             } => SubmissionOutcome::Rejected(error),
             Error::Closed(_) => SubmissionOutcome::Unknown,
             Error::Connect { .. }
-            | Error::Ssh { .. }
+            | Error::Refused(_)
             | Error::Rpc { .. }
             | Error::Encode { .. }
             | Error::Decode { .. }

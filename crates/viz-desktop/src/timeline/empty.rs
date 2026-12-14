@@ -38,12 +38,12 @@ pub fn loading(theme: &Theme) -> El {
 pub fn empty_state(desktop: &Desktop, theme: &Theme) -> El {
     let model = &desktop.model;
     match model.core.link() {
-        Link::Failed(message) | Link::Incompatible(message) => {
-            let detail = if message.trim().is_empty() {
-                "Start `viz server` to reconnect."
-            } else {
-                message.as_str()
-            };
+        Link::Refused(_) | Link::Failed(_) | Link::Incompatible(_) => {
+            let detail = model
+                .core
+                .failure()
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("Start `viz server` to reconnect.");
             let retry = rune_kit_core::Button::new("Retry")
                 .variant(ButtonVariant::Neutral)
                 .control_size(Size::Default.kit())
@@ -59,13 +59,9 @@ pub fn empty_state(desktop: &Desktop, theme: &Theme) -> El {
                 .gap(S8)
                 .items_center()
                 .child(
-                    text(if matches!(model.core.link(), Link::Incompatible(_)) {
-                        "Incompatible protocol"
-                    } else {
-                        "Offline"
-                    })
-                    .font(theme.title)
-                    .color(theme.text),
+                    text(super::status_line::connection_title(model.core.link()))
+                        .font(theme.title)
+                        .color(theme.text),
                 )
                 .child(
                     text(detail)

@@ -150,6 +150,8 @@ pub enum Link {
     Online(Online),
     /// The server speaks an incompatible protocol or identity.
     Incompatible(String),
+    /// Tailnet policy permanently refused admission.
+    Refused(viz_protocol::Refusal),
     /// The connection failed or dropped for another reason; the session
     /// retries on its own.
     Failed(String),
@@ -275,6 +277,7 @@ impl Core {
     #[must_use]
     pub fn failure(&self) -> Option<&str> {
         match &self.link {
+            Link::Refused(reason) => Some(reason.message()),
             Link::Failed(reason) | Link::Incompatible(reason) => Some(reason),
             Link::Online(_) | Link::Connecting => None,
         }
@@ -834,6 +837,10 @@ impl Core {
                 }
                 self.link = if matches!(error, Error::Protocol { .. }) {
                     Link::Incompatible(crate::report(&error))
+                } else if let Error::Refused(reason) = &error
+                    && error.is_permanent()
+                {
+                    Link::Refused(*reason)
                 } else {
                     Link::Failed(crate::report(&error))
                 };
@@ -1154,7 +1161,7 @@ impl Core {
     pub const fn online(&self) -> Option<&Online> {
         match &self.link {
             Link::Online(online) => Some(online),
-            Link::Connecting | Link::Incompatible(_) | Link::Failed(_) => None,
+            Link::Connecting | Link::Refused(_) | Link::Incompatible(_) | Link::Failed(_) => None,
         }
     }
 

@@ -1,15 +1,15 @@
 //! Owning authenticated control and links between environments.
 //!
 //! Each configured remote peer is owned by a single [`PeerLink`] background
-//! actor tied to server shutdown. It keeps one SSH connection to the peer,
-//! carrying a [`viz_rpc::Link`]: delegation calls share one session on it,
-//! and each operator client proxied to the peer gets a session of its own.
+//! actor tied to server shutdown. It keeps one transport connection to the
+//! peer, carrying a [`viz_rpc::Link`]: delegation calls share one session on
+//! it, and each operator client proxied to the peer gets a session of its own.
 //! Callers observe its [`LinkState`] over a `watch` channel and reuse the
 //! live link. Failed dials
 //! back off exponentially with jitter (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`)
 //! and transition to a terminal [`LinkState::Stalled`] state after sustained
-//! failures or immediately on permanent SSH/auth/protocol/environment errors so
-//! unreachable peers do not spin SSH processes indefinitely.
+//! failures or immediately on permanent admission/protocol/environment errors
+//! so unreachable peers do not retry indefinitely.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 

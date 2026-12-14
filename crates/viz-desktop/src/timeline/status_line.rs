@@ -254,23 +254,28 @@ fn sync_line(desktop: &Desktop, theme: &Theme) -> Option<El> {
             Vec::new(),
             theme,
         )),
-        Link::Failed(reason) | Link::Incompatible(reason) => {
-            let detail = reason.trim();
+        Link::Refused(_) | Link::Failed(_) | Link::Incompatible(_) => {
+            let detail = desktop.model.core.failure().unwrap_or_default().trim();
             Some(status_line(
                 "status-sync",
                 Some("alert"),
                 icon_box(icon(&ui::CIRCLE_ALERT, ICON_MD).color(theme.warning)),
-                if matches!(desktop.model.core.link(), Link::Incompatible(_)) {
-                    "Incompatible protocol"
-                } else {
-                    "Offline"
-                }
-                .to_owned(),
+                connection_title(desktop.model.core.link()).to_owned(),
                 (!detail.is_empty()).then(|| detail.to_owned()),
                 Vec::new(),
                 theme,
             ))
         }
+    }
+}
+
+pub(super) const fn connection_title(link: &Link) -> &'static str {
+    match link {
+        Link::Refused(_) => "Connection refused",
+        Link::Incompatible(_) => "Incompatible protocol",
+        Link::Failed(_) => "Offline",
+        Link::Connecting => "Connecting",
+        Link::Online(_) => "Online",
     }
 }
 
