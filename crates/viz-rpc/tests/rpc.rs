@@ -1,22 +1,28 @@
-//! Integration tests for framing, Unix socket RPC multiplexing, events, and
+//! Integration tests for framing, Unix socket RPCs, events, cancellations, and
 //! disconnects.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
+use bytes::Bytes;
+use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
-    io::AsyncWriteExt as _,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf},
     net::UnixListener,
-    sync::{Notify, oneshot},
-    task::JoinSet,
+    sync::{broadcast::error::RecvError, oneshot},
     time,
 };
+use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_rpc::{
-    Client, Connection, Endpoint, Error, MAX_FRAME_BYTES, Responder, SocketPath,
+    Client, Connection, Endpoint, Error, JsonCodec, MAX_FRAME_BYTES, SocketPath,
     protocol::{
-        DeltaKind, EntryId, ErrorCode, Event, Hello, NoticeLevel, PROTOCOL_VERSION, Request,
-        Response, RpcError, ThreadId, WireMessage,
+        DeltaKind, EntryId, ErrorCode, Event, FileContent, Hello, NoticeLevel, PROTOCOL_VERSION,
+        Request, Response, RpcError, ThreadId, WireMessage,
     },
-    read_frame, read_message, write_frame,
 };
 
 fn hello(version: u32, environment: &str) -> Response {
@@ -24,57 +30,67 @@ fn hello(version: u32, environment: &str) -> Response {
         protocol_version: version,
         environment: environment.into(),
         version: version.to_string(),
-        harnesses: Vec::new(),
-        bots: Vec::new(),
     })
 }
 
-fn delayed_reply(gate: Arc<Notify>, responder: Responder, id: u64, response: Response) {
-    tokio::spawn(async move {
-        gate.notified().await;
-        let _sent = responder.ok(id, response).await;
-    });
+fn hello_for_request(request: &Request) -> Response {
+    if let Request::Hello { protocol_version } = request {
+        hello(*protocol_version, &format!("env-{protocol_version}"))
+    } else {
+        Response::Ok
+    }
 }
 
-fn response_frame(id: u64) -> Vec<u8> {
-    serde_json::to_vec(&WireMessage::Response {
-        id,
-        result: Ok(Response::Ok),
-    })
-    .expect("serialize response")
+async fn call_hello(client: Client, version: u32) -> Result<String, Error> {
+    let reply = client
+        .call(Request::Hello {
+            protocol_version: version,
+        })
+        .await?;
+    let Response::Hello(hello) = reply else {
+        return Err(Error::Protocol(format!("unexpected response: {reply:?}")));
+    };
+    Ok(hello.environment)
 }
 
 #[tokio::test]
 async fn frame_eof_truncation_and_size_limit() {
     let mut empty: &[u8] = &[];
-    assert_eq!(read_frame(&mut empty).await.expect("clean eof"), None);
+    let mut reader = FramedRead::new(&mut empty, JsonCodec::<Request>::new());
+    assert!(reader.next().await.is_none());
 
     let mut truncated: &[u8] = &[0, 0, 1];
-    let err = read_frame(&mut truncated)
+    let mut reader = FramedRead::new(&mut truncated, JsonCodec::<Request>::new());
+    let error = reader
+        .next()
         .await
-        .expect_err("truncated header");
-    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        .expect("truncated stream yields")
+        .expect_err("truncated frame must fail");
+    assert_ne!(error.to_string(), "");
 
     let oversized = u32::try_from(MAX_FRAME_BYTES + 1)
         .expect("fits in u32")
         .to_be_bytes();
     let mut oversized_slice: &[u8] = &oversized;
-    let err = read_message::<_, Request>(&mut oversized_slice)
+    let mut reader = FramedRead::new(&mut oversized_slice, JsonCodec::<Request>::new());
+    let error = reader
+        .next()
         .await
-        .expect_err("oversized frame");
-    assert!(matches!(err, Error::Protocol(_)));
+        .expect("oversized stream yields")
+        .expect_err("oversized frame must fail");
+    assert!(matches!(error, Error::Protocol(_)));
 
-    let mut sink = Vec::new();
     let payload = br#"{"type":"event","event":{"event":"threads_changed"}}"#;
-    write_frame(&mut sink, payload)
+    let mut sink = Vec::new();
+    let mut writer = FramedWrite::new(&mut sink, JsonCodec::<()>::new());
+    writer
+        .send(Bytes::from_static(payload))
         .await
         .expect("write valid frame");
-    let mut cursor = sink.as_slice();
-    let read = read_frame(&mut cursor)
-        .await
-        .expect("read frame")
-        .expect("some frame");
-    assert_eq!(read, payload);
+    drop(writer);
+    let length = u32::from_be_bytes(sink[..4].try_into().expect("four-byte header"));
+    assert_eq!(length as usize, payload.len());
+    assert_eq!(&sink[4..], payload);
 }
 
 #[tokio::test]
@@ -100,16 +116,7 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
                 Request::Hello { protocol_version } => {
                     assert_eq!(protocol_version, PROTOCOL_VERSION);
                     responder
-                        .ok(
-                            incoming.id,
-                            Response::Hello(Hello {
-                                protocol_version: PROTOCOL_VERSION,
-                                environment: "local".into(),
-                                version: "0.5.0".into(),
-                                harnesses: Vec::new(),
-                                bots: Vec::new(),
-                            }),
-                        )
+                        .ok(incoming.id, hello(PROTOCOL_VERSION, "local"))
                         .await
                         .expect("reply hello");
                 }
@@ -148,8 +155,8 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
 
     let endpoint = Endpoint::Unix(SocketPath::new(sock_path)?);
     let client = Client::connect(&endpoint).await?;
-    let mut sub_one = client.subscribe_events();
-    let mut sub_two = client.subscribe_events();
+    let mut sub_one = client.subscribe_events().expect("connected");
+    let mut sub_two = client.subscribe_events().expect("connected");
 
     let hello = client
         .call(Request::Hello {
@@ -206,51 +213,29 @@ async fn unix_rpc_and_event_streaming_roundtrip() -> Result<(), Box<dyn std::err
 }
 
 #[tokio::test]
-async fn concurrent_requests_multiplex_out_of_order() -> Result<(), Box<dyn std::error::Error>> {
+async fn concurrent_requests_correlate_out_of_order() -> Result<(), Box<dyn std::error::Error>> {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let server = tokio::spawn(async move {
         let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
-        let release_first = Arc::new(Notify::new());
-        let mut seen = 0_u32;
-
-        while let Some(incoming) = requests.recv().await {
-            seen += 1;
-            let responder = responder.clone();
-            let gate = Arc::clone(&release_first);
-            if seen == 1 {
-                // Delay the first request until the second arrives and replies.
-                delayed_reply(gate, responder, incoming.id, hello(1, "first"));
-            } else {
-                let _sent = responder.ok(incoming.id, hello(2, "second")).await;
-                gate.notify_one();
-            }
+        let mut pending = Vec::new();
+        while pending.len() < 2 {
+            let Some(incoming) = requests.recv().await else {
+                break;
+            };
+            pending.push(incoming);
+        }
+        for incoming in pending.into_iter().rev() {
+            let _sent = responder
+                .ok(incoming.id, hello_for_request(&incoming.request))
+                .await;
         }
     });
 
     let client = Client::from_stream(client_io);
-    let mut set = JoinSet::new();
-    for expected in [1_u32, 2_u32] {
-        let client = client.clone();
-        set.spawn(async move {
-            let reply = client
-                .call(Request::Hello {
-                    protocol_version: expected,
-                })
-                .await
-                .expect("call succeeds");
-            let Response::Hello(hello) = reply else {
-                panic!("unexpected response: {reply:?}");
-            };
-            hello.environment
-        });
-    }
-
-    let mut environments = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        environments.push(joined?);
-    }
-    environments.sort();
-    assert_eq!(environments, vec!["first", "second"]);
+    let (first, second) =
+        tokio::join!(call_hello(client.clone(), 1), call_hello(client.clone(), 2));
+    assert_eq!(first?, "env-1", "caller 1 must receive its own reply");
+    assert_eq!(second?, "env-2", "caller 2 must receive its own reply");
 
     drop(client);
     time::timeout(Duration::from_secs(2), server).await??;
@@ -258,49 +243,277 @@ async fn concurrent_requests_multiplex_out_of_order() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
-async fn partial_response_survives_concurrent_call() -> Result<(), Box<dyn std::error::Error>> {
-    let (client_io, mut server_io) = tokio::io::duplex(4096);
-    let (partial_tx, partial_rx) = oneshot::channel();
-
+async fn dropped_call_ignores_late_reply() -> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (first_seen_tx, first_seen_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
-        let first = read_message::<_, WireMessage>(&mut server_io)
+        let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
+        let first = requests.recv().await.expect("first request");
+        let _sent = first_seen_tx.send(());
+        let _released = release_rx.await;
+        let _sent = responder
+            .ok(first.id, hello_for_request(&first.request))
+            .await;
+        let second = requests.recv().await.expect("second request");
+        let _sent = responder
+            .ok(second.id, hello_for_request(&second.request))
+            .await;
+    });
+
+    let client = Client::from_stream(client_io);
+    let dropped_client = client.clone();
+    let dropped = tokio::spawn(async move {
+        dropped_client
+            .call(Request::Hello {
+                protocol_version: 1,
+            })
             .await
-            .expect("read first request")
-            .expect("first request frame");
+    });
+    first_seen_rx.await?;
+    dropped.abort();
+    let _cancelled = dropped.await;
+    let _released = release_tx.send(());
+
+    let second = call_hello(client.clone(), 2).await?;
+    assert_eq!(second, "env-2");
+    drop(client);
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_receivers_close_on_disconnect_while_client_clone_lives()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let client = Client::from_stream(client_io);
+    let clone = client.clone();
+    let mut events = client.subscribe_events().expect("connected");
+    drop(server_io);
+
+    let ended = time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Ok(_event) => {}
+                Err(RecvError::Lagged(_skipped)) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "event receiver must end on disconnect");
+    assert!(client.is_closed());
+    assert!(clone.is_closed());
+    let error = clone
+        .call(Request::WorkspaceSnapshot)
+        .await
+        .expect_err("closed connection");
+    assert!(matches!(error, Error::Closed(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_request_fails_only_its_caller() -> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (first_seen_tx, first_seen_rx) = oneshot::channel();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
+        let first = requests.recv().await.expect("first request");
+        let _sent = first_seen_tx.send(());
+        let _replied = reply_rx.await;
+        let _sent = responder.ok(first.id, Response::Ok).await;
+    });
+
+    let client = Client::from_stream(client_io);
+    let pending_client = client.clone();
+    let pending =
+        tokio::spawn(async move { pending_client.call(Request::WorkspaceSnapshot).await });
+    first_seen_rx.await?;
+    let oversized = Request::Search {
+        query: "x".repeat(MAX_FRAME_BYTES + 1),
+        thread_id: None,
+        limit: None,
+    };
+    let error = client
+        .call(oversized)
+        .await
+        .expect_err("oversized request must fail locally");
+    assert!(matches!(error, Error::Protocol(_)));
+    let _replied = reply_tx.send(());
+
+    let reply = pending.await??;
+    assert_eq!(reply, Response::Ok);
+    drop(client);
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_response_returns_rpc_error_without_disconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (mut requests, responder, _events) = Connection::spawn(server_io).into_parts();
+        let first = requests.recv().await.expect("first request");
+        let huge = Response::FileContent(FileContent {
+            path: "huge.txt".into(),
+            content: "x".repeat(MAX_FRAME_BYTES + 1),
+            truncated: false,
+        });
+        let _sent = responder.ok(first.id, huge).await;
+        let second = requests.recv().await.expect("second request");
+        let _sent = responder
+            .ok(second.id, hello_for_request(&second.request))
+            .await;
+    });
+
+    let client = Client::from_stream(client_io);
+    let error = client
+        .call(Request::WorkspaceSnapshot)
+        .await
+        .expect_err("oversized response becomes an RPC error");
+    let Error::Rpc(rpc) = error else {
+        panic!("expected RPC error, got {error:?}");
+    };
+    assert_eq!(rpc.code, ErrorCode::Internal);
+    assert!(rpc.message.contains("response"));
+
+    let reply = call_hello(client.clone(), PROTOCOL_VERSION).await?;
+    assert_eq!(reply, "env-1");
+    drop(client);
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_failure_tears_down_connection() -> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let mut connection = Connection::spawn(FailWrites(server_io));
+    let client = Client::from_stream(client_io);
+    let call_client = client.clone();
+    let call = tokio::spawn(async move { call_client.call(Request::WorkspaceSnapshot).await });
+
+    let incoming = connection.requests.recv().await.expect("request");
+    connection
+        .responder
+        .ok(incoming.id, Response::Ok)
+        .await
+        .expect("queue response");
+
+    let closed = time::timeout(Duration::from_secs(2), client.closed()).await;
+    assert!(closed.is_ok(), "client must observe disconnect");
+    let error = call.await?.expect_err("inflight call must fail");
+    assert!(matches!(error, Error::Closed(_)));
+    let requests_end = time::timeout(Duration::from_secs(2), connection.requests.recv()).await?;
+    assert!(
+        requests_end.is_none(),
+        "request stream must end when writer fails"
+    );
+    Ok(())
+}
+
+struct FailWrites<S>(S);
+
+impl<S: AsyncRead + Unpin> AsyncRead for FailWrites<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<S: Unpin> AsyncWrite for FailWrites<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "forced writer failure",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "manual partial-frame writer covers the codec's cancellation safety"
+)]
+async fn partial_response_survives_concurrent_call() -> Result<(), Box<dyn std::error::Error>> {
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (remote_read, mut remote_write) = tokio::io::split(server_io);
+    let (partial_tx, partial_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut requests = FramedRead::new(remote_read, JsonCodec::<WireMessage>::new());
+        let first = requests
+            .next()
+            .await
+            .expect("first request frame")
+            .expect("valid first request");
         let WireMessage::Request { id: first_id, .. } = first else {
             panic!("expected first request");
         };
-        let body = response_frame(first_id);
+        let body = serde_json::to_vec(&WireMessage::Response {
+            id: first_id,
+            result: Ok(Response::Ok),
+        })
+        .expect("serialize first response");
         let header = u32::try_from(body.len())
             .expect("response fits in u32")
             .to_be_bytes();
         let (first_chunk, rest) = body.split_at(body.len() / 2);
-        server_io
+        remote_write
             .write_all(&header)
             .await
             .expect("write response header");
-        server_io
+        remote_write
             .write_all(first_chunk)
             .await
             .expect("write partial response");
-        server_io.flush().await.expect("flush partial response");
+        remote_write.flush().await.expect("flush partial response");
         let _sent = partial_tx.send(());
 
-        let second = read_message::<_, WireMessage>(&mut server_io)
+        let second = requests
+            .next()
             .await
-            .expect("read second request")
-            .expect("second request frame");
+            .expect("second request frame")
+            .expect("valid second request");
         let WireMessage::Request { id: second_id, .. } = second else {
             panic!("expected second request");
         };
-        server_io
+        remote_write
             .write_all(rest)
             .await
             .expect("write remainder of first response");
-        let second_body = response_frame(second_id);
-        write_frame(&mut server_io, &second_body)
+        let second_body = serde_json::to_vec(&WireMessage::Response {
+            id: second_id,
+            result: Ok(Response::Ok),
+        })
+        .expect("serialize second response");
+        remote_write
+            .write_all(
+                &u32::try_from(second_body.len())
+                    .expect("fits")
+                    .to_be_bytes(),
+            )
             .await
-            .expect("write second response");
+            .expect("write second header");
+        remote_write
+            .write_all(&second_body)
+            .await
+            .expect("write second body");
     });
 
     let client = Client::from_stream(client_io);
@@ -323,17 +536,16 @@ async fn partial_response_survives_concurrent_call() -> Result<(), Box<dyn std::
 
 #[tokio::test]
 async fn disconnect_fails_inflight_and_future_calls() -> Result<(), Box<dyn std::error::Error>> {
-    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (remote_read, remote_write) = tokio::io::split(server_io);
     let (got_request_tx, got_request_rx) = oneshot::channel();
-
     let server = tokio::spawn(async move {
-        let msg = read_message::<_, WireMessage>(&mut server_io)
-            .await
-            .expect("read request");
-        assert!(msg.is_some());
+        let mut requests = FramedRead::new(remote_read, JsonCodec::<WireMessage>::new());
+        let msg = requests.next().await.expect("request frame");
+        let _message = msg.expect("valid request frame");
         let _sent = got_request_tx.send(());
-        let _shut = server_io.shutdown().await;
-        drop(server_io);
+        drop(requests);
+        drop(remote_write);
     });
 
     let client = Client::from_stream(client_io);

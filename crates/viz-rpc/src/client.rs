@@ -9,23 +9,25 @@ use std::{
     },
 };
 
+use bytes::Bytes;
+use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader},
+    io::{AsyncRead, AsyncWrite, ReadHalf},
     net::UnixStream,
     sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
 };
+use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_config::{Endpoint, TailnetAddr};
 use viz_protocol::{Event, Request, Response, WireMessage};
 
 use crate::{
     Error, Result,
-    frame::{read_message, write_message},
+    frame::{JsonCodec, encode_message},
     tailnet,
 };
 
 const CALL_QUEUE_CAPACITY: usize = 64;
-const INCOMING_QUEUE_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// Client for one viz server connection.
@@ -40,7 +42,7 @@ pub struct Client {
 struct ClientInner {
     calls: mpsc::Sender<OutgoingCall>,
     control: mpsc::UnboundedSender<Control>,
-    events: broadcast::Sender<Event>,
+    events: broadcast::WeakSender<Event>,
     closed: watch::Receiver<Option<Arc<str>>>,
     next_id: AtomicU64,
 }
@@ -55,7 +57,7 @@ impl Drop for ClientInner {
 
 struct OutgoingCall {
     id: u64,
-    request: Request,
+    frame: Bytes,
     reply: oneshot::Sender<Result<Response>>,
 }
 
@@ -132,18 +134,19 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (read, mut write) = tokio::io::split(stream);
+        let (read, write) = tokio::io::split(stream);
         let (calls, calls_rx) = mpsc::channel(CALL_QUEUE_CAPACITY);
         let (control, control_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let weak_events = events.downgrade();
         let (closed_tx, closed) = watch::channel(None);
-        let (writer_tx, mut writer_rx) = mpsc::channel::<WireMessage>(CALL_QUEUE_CAPACITY);
-        let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Bytes>(CALL_QUEUE_CAPACITY);
 
         let writer_control = control.clone();
         let writer = tokio::spawn(async move {
-            while let Some(message) = writer_rx.recv().await {
-                if let Err(error) = write_message(&mut write, &message).await {
+            let mut framed = FramedWrite::new(write, JsonCodec::<()>::new());
+            while let Some(frame) = writer_rx.recv().await {
+                if let Err(error) = framed.send(frame).await {
                     let _sent = writer_control
                         .send(Control::Close(format!("writing to server: {error}").into()));
                     return;
@@ -151,40 +154,23 @@ impl Client {
             }
         });
 
-        // A dedicated reader task keeps partial frames alive across RPC
-        // calls; `select!` below must only await cancellation-safe channels.
-        let reader = tokio::spawn(async move {
-            let mut reader = BufReader::new(read);
-            loop {
-                let incoming = match read_message::<_, WireMessage>(&mut reader).await {
-                    Ok(Some(message)) => Incoming::Message(Box::new(message)),
-                    Ok(None) => Incoming::Closed("server closed the connection".into()),
-                    Err(error) => Incoming::Closed(format!("reading from server: {error}").into()),
-                };
-                let closed = matches!(incoming, Incoming::Closed(_));
-                if incoming_tx.send(incoming).await.is_err() || closed {
-                    return;
-                }
-            }
-        });
-
         let actor = ClientActor {
-            incoming: incoming_rx,
+            reader: FramedRead::new(read, JsonCodec::<WireMessage>::new()),
             calls: calls_rx,
             control: control_rx,
             writer: writer_tx,
             permit: None,
-            events: events.clone(),
+            events,
             closed: closed_tx,
             pending: HashMap::new(),
         };
-        tokio::spawn(actor.run(reader, writer));
+        tokio::spawn(actor.run(writer));
 
         Self {
             inner: Arc::new(ClientInner {
                 calls,
                 control,
-                events,
+                events: weak_events,
                 closed,
                 next_id: AtomicU64::new(1),
             }),
@@ -193,12 +179,18 @@ impl Client {
 
     /// Sends an RPC request and awaits its correlated response.
     ///
+    /// Message encoding and size checks happen before the request reaches the
+    /// shared connection, so a locally invalid request only fails this caller.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Rpc`] if the server replies with an RPC error, or
-    /// [`Error::Closed`] if the connection terminates before a reply arrives.
+    /// Returns [`Error::Rpc`] if the server replies with an RPC error,
+    /// [`Error::Protocol`] if the request cannot be encoded within the frame
+    /// limit, or [`Error::Closed`] if the connection terminates before a reply
+    /// arrives.
     pub async fn call(&self, request: Request) -> Result<Response> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_message(&WireMessage::Request { id, request })?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut cancel = CancelGuard {
             control: &self.inner.control,
@@ -208,7 +200,7 @@ impl Client {
             .calls
             .send(OutgoingCall {
                 id,
-                request,
+                frame,
                 reply: reply_tx,
             })
             .await
@@ -220,9 +212,11 @@ impl Client {
     }
 
     /// Subscribes to asynchronous [`Event`] messages pushed by the server.
+    ///
+    /// Returns `None` once the connection has closed.
     #[must_use]
-    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
-        self.inner.events.subscribe()
+    pub fn subscribe_events(&self) -> Option<broadcast::Receiver<Event>> {
+        self.inner.events.upgrade().map(|events| events.subscribe())
     }
 
     /// Returns whether the underlying connection has closed.
@@ -259,31 +253,25 @@ impl Client {
     }
 }
 
-enum Incoming {
-    Message(Box<WireMessage>),
-    Closed(Arc<str>),
-}
-
-struct ClientActor {
-    incoming: mpsc::Receiver<Incoming>,
+struct ClientActor<S> {
+    reader: FramedRead<ReadHalf<S>, JsonCodec<WireMessage>>,
     calls: mpsc::Receiver<OutgoingCall>,
     control: mpsc::UnboundedReceiver<Control>,
-    writer: mpsc::Sender<WireMessage>,
-    permit: Option<mpsc::OwnedPermit<WireMessage>>,
+    writer: mpsc::Sender<Bytes>,
+    permit: Option<mpsc::OwnedPermit<Bytes>>,
     events: broadcast::Sender<Event>,
     closed: watch::Sender<Option<Arc<str>>>,
     pending: HashMap<u64, oneshot::Sender<Result<Response>>>,
 }
 
-impl ClientActor {
-    async fn run(mut self, reader: JoinHandle<()>, writer: JoinHandle<()>) {
+impl<S: AsyncRead + Unpin> ClientActor<S> {
+    async fn run(mut self, writer: JoinHandle<()>) {
         let reason = self.serve().await;
         tracing::debug!(reason = %reason, "rpc client disconnected");
         self.closed.send_replace(Some(Arc::clone(&reason)));
         for (_, reply) in self.pending.drain() {
             let _sent = reply.send(Err(Error::Closed(Arc::clone(&reason))));
         }
-        reader.abort();
         writer.abort();
     }
 
@@ -314,20 +302,17 @@ impl ClientActor {
                     let Some(permit) = self.permit.take() else {
                         return "missing writer permit".into();
                     };
-                    permit.send(WireMessage::Request {
-                        id: call.id,
-                        request: call.request,
-                    });
+                    permit.send(call.frame);
                 }
-                incoming = self.incoming.recv() => match incoming {
-                    Some(Incoming::Message(message)) => {
-                        if let Some(reason) = self.dispatch(*message) {
+                frame = self.reader.next() => match frame {
+                    Some(Ok(message)) => {
+                        if let Some(reason) = self.dispatch(message) {
                             return reason;
                         }
                     }
-                    Some(Incoming::Closed(reason)) => return reason,
-                    None => return "connection reader stopped".into(),
-                }
+                    Some(Err(error)) => return format!("reading from server: {error}").into(),
+                    None => return "server closed the connection".into(),
+                },
             }
         }
     }

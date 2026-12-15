@@ -1,20 +1,22 @@
 //! Mutual admission over the host's tailnet, before the RPC handshake.
 use std::{io, net::SocketAddr, num::NonZeroU64, time::Duration};
 
+use bytes::Bytes;
+use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Empty, Limited};
-use hyper::{Request, body::Bytes, client::conn::http1};
+use hyper::{Request, body::Bytes as HyperBytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::{
-    io::AsyncReadExt as _,
     net::{TcpStream, UnixStream},
     time::timeout,
 };
+use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_config::{SocketPath, TailnetAddr};
 pub use viz_protocol::Refusal;
 
-use crate::Error;
+use crate::{Error, frame::JsonCodec};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -65,7 +67,7 @@ async fn whois(
     let (mut sender, connection) = http1::handshake(TokioIo::new(socket)).await?;
     let request = Request::get(format!("/localapi/v0/whois?addr={addr}"))
         .header("Host", "local-tailscaled.sock")
-        .body(Empty::<Bytes>::new())?;
+        .body(Empty::<HyperBytes>::new())?;
     let lookup = async {
         let response = sender.send_request(request).await?;
         if !response.status().is_success() {
@@ -132,9 +134,9 @@ pub async fn accept(mut stream: TcpStream, path: &SocketPath) -> Result<TcpStrea
         Err(reason) => Decision::Refused(reason),
     };
     let bytes = serde_json::to_vec(&decision).map_err(closed)?;
-    crate::write_frame(&mut stream, &bytes)
-        .await
-        .map_err(closed)?;
+    let mut writer = FramedWrite::new(&mut stream, JsonCodec::<()>::new());
+    writer.send(Bytes::from(bytes)).await.map_err(closed)?;
+    drop(writer);
     result.map_err(Error::Refused)?;
     Ok(stream)
 }
@@ -157,13 +159,12 @@ pub(crate) async fn dial(addr: &TailnetAddr) -> Result<TcpStream, Error> {
         .map_err(Error::Refused)?;
     // Wait for the listener's decision before sending even the hello.
     let decision = timeout(DEADLINE, async {
-        let len = stream.read_u32().await?;
-        let mut buffer = [0; 128];
-        let bytes = buffer
-            .get_mut(..len as usize)
-            .ok_or_else(|| io::Error::other("oversized tailnet decision"))?;
-        stream.read_exact(bytes).await?;
-        serde_json::from_slice::<Decision>(bytes).map_err(io::Error::other)
+        let mut reader = FramedRead::new(&mut stream, JsonCodec::<Decision>::new());
+        match reader.next().await {
+            Some(Ok(decision)) => Ok(decision),
+            Some(Err(error)) => Err(error),
+            None => Err(Error::Closed("tailnet decision closed".into())),
+        }
     })
     .await
     .map_err(closed)?

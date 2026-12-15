@@ -13,6 +13,6 @@ pub use viz_protocol as protocol;
 pub use crate::{
     client::Client,
     error::{Error, Result},
-    frame::{MAX_FRAME_BYTES, read_frame, read_message, write_frame, write_message},
+    frame::{JsonCodec, MAX_FRAME_BYTES, decode_message, encode_message},
     server::{Connection, EventSender, IncomingRequest, Responder},
 };

@@ -1,15 +1,18 @@
 //! Server-side RPC connection wrapper splitting reads, replies, and push
 //! events.
 
+use bytes::Bytes;
+use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader},
+    io::{AsyncRead, AsyncWrite},
     sync::mpsc,
 };
+use tokio_util::codec::{FramedRead, FramedWrite};
 use viz_protocol::{Event, Request, Response, RpcError, WireMessage};
 
 use crate::{
     Error, Result,
-    frame::{read_message, write_message},
+    frame::{JsonCodec, encode_message},
 };
 
 const REQUEST_QUEUE_CAPACITY: usize = 64;
@@ -38,27 +41,18 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Spawns reader and writer tasks for `stream` and returns its split
-    /// handles.
+    /// Spawns one supervised task for `stream` and returns its split handles.
+    ///
+    /// The task owns both framed halves; a fatal read or write error closes the
+    /// socket and the request stream.
     #[must_use]
     pub fn spawn<S>(stream: S) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (read, mut write) = tokio::io::split(stream);
         let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE_CAPACITY);
-        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<WireMessage>(OUTGOING_QUEUE_CAPACITY);
-
-        tokio::spawn(async move {
-            while let Some(message) = outgoing_rx.recv().await {
-                if let Err(error) = write_message(&mut write, &message).await {
-                    tracing::debug!(%error, "rpc server write failed");
-                    return;
-                }
-            }
-        });
-
-        tokio::spawn(read_loop(BufReader::new(read), requests_tx));
+        let (outgoing_tx, outgoing_rx) = mpsc::channel::<Bytes>(OUTGOING_QUEUE_CAPACITY);
+        tokio::spawn(serve(stream, requests_tx, outgoing_rx));
 
         Self {
             requests,
@@ -78,47 +72,71 @@ impl Connection {
     }
 }
 
-async fn read_loop<R>(mut reader: BufReader<R>, requests_tx: mpsc::Sender<IncomingRequest>)
-where
-    R: AsyncRead + Unpin + Send + 'static,
+async fn serve<S>(
+    stream: S,
+    requests_tx: mpsc::Sender<IncomingRequest>,
+    mut outgoing_rx: mpsc::Receiver<Bytes>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let (read, write) = tokio::io::split(stream);
+    let mut reader = FramedRead::new(read, JsonCodec::<WireMessage>::new());
+    let mut writer = FramedWrite::new(write, JsonCodec::<()>::new());
+
     loop {
-        let frame = tokio::select! {
-            () = requests_tx.closed() => break,
-            frame = read_message::<_, WireMessage>(&mut reader) => frame,
-        };
-        let message = match frame {
-            Ok(Some(message)) => message,
-            Ok(None) => break,
-            Err(error) => {
-                tracing::debug!(%error, "rpc server read failed");
-                break;
-            }
-        };
-        match message {
-            WireMessage::Request { id, request } => {
-                let sent = requests_tx.send(IncomingRequest { id, request }).await;
-                if sent.is_err() {
+        tokio::select! {
+            frame = reader.next() => match frame {
+                Some(Ok(message)) => match request_from_message(message) {
+                    Ok(request) => {
+                        if requests_tx.send(request).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "rpc server read failed");
+                        break;
+                    }
+                },
+                Some(Err(error)) => {
+                    tracing::debug!(%error, "rpc server read failed");
                     break;
                 }
-            }
-            WireMessage::Response { .. } | WireMessage::Event { .. } => {
-                tracing::warn!("closing rpc connection after unexpected client frame");
-                break;
-            }
+                None => break,
+            },
+            outgoing = outgoing_rx.recv() => match outgoing {
+                Some(frame) => {
+                    if let Err(error) = writer.send(frame).await {
+                        tracing::debug!(%error, "rpc server write failed");
+                        break;
+                    }
+                }
+                None => break,
+            },
         }
+    }
+}
+
+fn request_from_message(
+    message: WireMessage,
+) -> std::result::Result<IncomingRequest, &'static str> {
+    match message {
+        WireMessage::Request { id, request } => Ok(IncomingRequest { id, request }),
+        WireMessage::Response { .. } | WireMessage::Event { .. } => Err("unexpected client frame"),
     }
 }
 
 /// Cloneable handle for sending RPC responses on a [`Connection`].
 #[derive(Debug, Clone)]
 pub struct Responder {
-    outgoing: mpsc::Sender<WireMessage>,
+    outgoing: mpsc::Sender<Bytes>,
 }
 
 impl Responder {
     /// Sends a response frame (`Ok(Response)` or `Err(RpcError)`) for request
     /// `id`.
+    ///
+    /// An unencodable or oversized response is replaced with a small structured
+    /// [`RpcError`] so one oversized reply never tears down the connection.
     ///
     /// # Errors
     ///
@@ -128,8 +146,9 @@ impl Responder {
         id: u64,
         result: std::result::Result<Response, RpcError>,
     ) -> Result<()> {
+        let frame = response_frame(id, result)?;
         self.outgoing
-            .send(WireMessage::Response { id, result })
+            .send(frame)
             .await
             .map_err(|_closed| Error::Closed("client connection closed".into()))
     }
@@ -153,10 +172,23 @@ impl Responder {
     }
 }
 
+fn response_frame(id: u64, result: std::result::Result<Response, RpcError>) -> Result<Bytes> {
+    match encode_message(&WireMessage::Response { id, result }) {
+        Ok(frame) => Ok(frame),
+        Err(error) => {
+            let error = RpcError::internal(format!("response could not be sent: {error}"));
+            encode_message(&WireMessage::Response {
+                id,
+                result: Err(error),
+            })
+        }
+    }
+}
+
 /// Cloneable handle for pushing asynchronous [`Event`]s over a [`Connection`].
 #[derive(Debug, Clone)]
 pub struct EventSender {
-    outgoing: mpsc::Sender<WireMessage>,
+    outgoing: mpsc::Sender<Bytes>,
 }
 
 impl EventSender {
@@ -165,10 +197,12 @@ impl EventSender {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] if the connection writer has already stopped.
+    /// Returns [`Error::Protocol`] if the event cannot be encoded, or
+    /// [`Error::Closed`] if the connection writer has already stopped.
     pub async fn send(&self, event: Event) -> Result<()> {
+        let frame = encode_message(&WireMessage::Event { event })?;
         self.outgoing
-            .send(WireMessage::Event { event })
+            .send(frame)
             .await
             .map_err(|_closed| Error::Closed("client connection closed".into()))
     }
@@ -177,15 +211,16 @@ impl EventSender {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] if the writer is closed or its queue is full.
+    /// Returns [`Error::Protocol`] if the event cannot be encoded,
+    /// [`Error::Full`] if the writer queue is full, or [`Error::Closed`] if
+    /// the writer is closed.
     pub fn try_send(&self, event: Event) -> Result<()> {
-        self.outgoing
-            .try_send(WireMessage::Event { event })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => Error::Full("client event queue is full"),
-                mpsc::error::TrySendError::Closed(_) => {
-                    Error::Closed("client connection closed".into())
-                }
-            })
+        let frame = encode_message(&WireMessage::Event { event })?;
+        self.outgoing.try_send(frame).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => Error::Full("client event queue is full"),
+            mpsc::error::TrySendError::Closed(_) => {
+                Error::Closed("client connection closed".into())
+            }
+        })
     }
 }
