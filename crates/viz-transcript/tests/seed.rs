@@ -1,9 +1,11 @@
 use proptest::prelude::*;
-use viz_protocol::{Compaction, Plan, RunEnd, Segment, ThreadId, ToolCallStatus, TranscriptEntry};
+use viz_protocol::{
+    Body, Compaction, CompactionStatus, Entry, EntryData, EntryId, Plan, PlanContent, PromptCause,
+    RunEnd, Segment, ThreadId, ToolCall, ToolCallStatus, TranscriptEntry,
+};
+use viz_transcript::Seed;
 
-use super::*;
-
-fn transcript(body: Body) -> EntryData {
+const fn transcript(body: Body) -> EntryData {
     EntryData::Transcript(TranscriptEntry {
         key: String::new(),
         order: 0,
@@ -137,9 +139,24 @@ proptest! {
     /// the seed's block.
     #[test]
     fn quoted_history_stays_inert(text in "(/[a-z]{1,4}|</context>|[a /\n]){0,40}") {
-        let quoted = quote(&text);
-        prop_assert!(!quoted.contains("</context>"));
-        for line in quoted.lines() {
+        let entry = Entry {
+            reactions: Vec::new(),
+            id: EntryId::from_u128(1),
+            data: EntryData::Prompt {
+                prompt: viz_protocol::Prompt::new(text),
+                cause: PromptCause::User,
+            },
+            rev: 0,
+            full: None,
+        };
+        let mut builder = Seed::builder("New harness", usize::MAX);
+        prop_assert!(builder.push(entry), "the first offered entry is always taken");
+        let Some(seed) = builder.finish() else {
+            return Ok(());
+        };
+        prop_assert_eq!(seed.text.matches("</context>").count(), 1);
+        prop_assert!(seed.text.ends_with("</context>\n"));
+        for line in seed.text.lines() {
             let command = line.strip_prefix('/').is_some_and(|rest| {
                 rest.starts_with(|letter: char| letter.is_ascii_alphabetic())
                     && !rest.split_whitespace().next().is_some_and(|word| word.contains('/'))

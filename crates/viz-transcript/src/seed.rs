@@ -274,6 +274,3 @@ fn tool_body(record: &ToolCall) -> String {
     }
     text
 }
-
-#[cfg(test)]
-mod tests;
