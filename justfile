@@ -1,5 +1,7 @@
-db_path := justfile_directory() / "target/sqlx-check.sqlite3"
-export DATABASE_URL := "sqlite:" + db_path
+server_db := justfile_directory() / "target/sqlx-server.sqlite3"
+client_db := justfile_directory() / "target/sqlx-client.sqlite3"
+export DATABASE_URL := "sqlite:" + server_db
+export CLIENT_DATABASE_URL := "sqlite:" + client_db
 
 nextest := "cargo nextest run --no-fail-fast --status-level pass --failure-output immediate"
 
@@ -7,14 +9,15 @@ nextest := "cargo nextest run --no-fail-fast --status-level pass --failure-outpu
 @default:
     just --list
 
-# Recreate the disposable SQLite database used by sqlx compile-time checks
+# Recreate the disposable SQLite databases used by sqlx compile-time checks
 [private]
 db:
     mkdir -p target
-    rm -f "{{ db_path }}" "{{ db_path }}-shm" "{{ db_path }}-wal"
-    sqlx database create
-    sqlx migrate run --source crates/viz-server/migrations
-    sqlite3 "{{ db_path }}" < crates/viz-client/migrations/0001_launches.sql
+    rm -f "{{ server_db }}" "{{ server_db }}-shm" "{{ server_db }}-wal" "{{ client_db }}" "{{ client_db }}-shm" "{{ client_db }}-wal"
+    sqlx database create --database-url "$DATABASE_URL"
+    sqlx migrate run --database-url "$DATABASE_URL" --source crates/viz-server/migrations
+    sqlx database create --database-url "$CLIENT_DATABASE_URL"
+    sqlx migrate run --database-url "$CLIENT_DATABASE_URL" --source crates/viz-client/migrations
 
 [private]
 run-clippy *flags:

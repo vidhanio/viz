@@ -91,6 +91,7 @@
               ./crates/viz-desktop/icons
               ./crates/viz-server/migrations
               ./crates/viz-client/migrations
+              ./crates/viz-client/sqlx.toml
             ];
           };
           commonArgs = {
@@ -131,16 +132,18 @@
           };
           headlessArtifacts = craneLib.buildDepsOnly (headlessArgs // { doCheck = false; });
 
-          # The `sqlx` query macros check against a live SQLite database built
-          # from the migrations at `database`.
-          sqlxDatabase = database: ''
-            export DATABASE_URL="sqlite:${database}"
-            rm -f "${database}"*
-            sqlx database create
-            sqlx migrate run --source crates/viz-server/migrations
-            ${pkgs.sqlite}/bin/sqlite3 "${database}" < crates/viz-client/migrations/0001_launches.sql
+          # The `sqlx` query macros check against disposable SQLite databases
+          # built from each crate's migrations under `dir`.
+          sqlxDatabases = dir: ''
+            export DATABASE_URL="sqlite:${dir}/sqlx-server.sqlite3"
+            export CLIENT_DATABASE_URL="sqlite:${dir}/sqlx-client.sqlite3"
+            rm -f "${dir}/sqlx-server.sqlite3"* "${dir}/sqlx-client.sqlite3"*
+            sqlx database create --database-url "$DATABASE_URL"
+            sqlx migrate run --database-url "$DATABASE_URL" --source crates/viz-server/migrations
+            sqlx database create --database-url "$CLIENT_DATABASE_URL"
+            sqlx migrate run --database-url "$CLIENT_DATABASE_URL" --source crates/viz-client/migrations
           '';
-          sqlxPreBuild = sqlxDatabase "$TMPDIR/sqlx-build.sqlite3";
+          sqlxPreBuild = sqlxDatabases "$TMPDIR";
           desktopArtifacts = craneLib.buildDepsOnly (desktopArgs // { doCheck = false; });
           workspaceArtifacts = craneLib.buildDepsOnly (workspaceArgs // { doCheck = false; });
 
@@ -259,7 +262,7 @@
             shellHook = ''
               mkdir -p target
             ''
-            + sqlxDatabase "$PWD/target/sqlx-check.sqlite3";
+            + sqlxDatabases "$PWD/target";
           };
 
           treefmt = {
