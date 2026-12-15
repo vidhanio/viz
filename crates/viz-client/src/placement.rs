@@ -17,9 +17,9 @@ use crate::options::{ModelLevels, OptionRole, select_option};
 /// Choices for a thread that has not been launched yet, and the rules for
 /// changing them.
 ///
-/// The model and thinking level travel as `placement.model` and
-/// `placement.thinking`, never in `options`: the server applies them by role,
-/// whatever the harness calls its options.
+/// The model and thinking level travel as `LaunchThread.model` and
+/// `LaunchThread.thinking`, never in `options`: the server applies them by
+/// role, whatever the harness calls its options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchSettings {
     /// The project directory new threads run in.
@@ -112,22 +112,18 @@ impl LaunchSettings {
         }
     }
 
-    /// Where the thread runs and with which harness and model.
+    /// Where the thread is admitted.
     #[must_use]
     pub fn placement(&self) -> Placement {
-        Placement {
-            project: self.project.clone(),
-            worktree: self.worktree.clone(),
-            harness: self.harness.clone(),
-            model: self.model.clone(),
-            thinking: self.thinking.clone(),
-        }
+        self.project.as_ref().map_or(Placement::Unattached, |path| {
+            Placement::Register(path.clone())
+        })
     }
 
     /// The checkout this launches in.
     #[must_use]
     pub fn checkout(&self) -> WorktreeTarget {
-        self.placement().checkout()
+        self.worktree.clone().unwrap_or(WorktreeTarget::Local)
     }
 
     /// The `thread.launch` request for `prompt`.
@@ -137,6 +133,10 @@ impl LaunchSettings {
             title: self.title.clone(),
             prompt,
             placement: self.placement(),
+            worktree: self.worktree.clone(),
+            harness: self.harness.clone(),
+            model: self.model.clone(),
+            thinking: self.thinking.clone(),
             options: self.options.clone(),
             ..LaunchThread::default()
         }
@@ -254,7 +254,8 @@ pub fn launch_harness<'a>(chosen: Option<&str>, harnesses: &'a [Harness]) -> Opt
     )
 }
 
-/// Chooses the project for new threads and whether it must be registered.
+/// Chooses the project for new threads: its path, or a directory the
+/// server registers on launch.
 ///
 /// An explicit project is matched by path, name, or id. Otherwise, when the
 /// server shares this machine, the innermost registered project containing
@@ -269,7 +270,7 @@ pub fn resolve<'a>(
     cwd: &Path,
     explicit: Option<&str>,
     same_host: bool,
-) -> (Option<String>, bool) {
+) -> Option<String> {
     let mut projects = projects.into_iter();
     if let Some(explicit) = explicit {
         if let Some(project) = projects.find(|project| {
@@ -277,32 +278,32 @@ pub fn resolve<'a>(
                 || project.name == explicit
                 || project.id.to_string() == explicit
         }) {
-            return (Some(project.path.clone()), false);
+            return Some(project.path.clone());
         }
         let path = same_host
             .then(|| std::fs::canonicalize(explicit).ok())
             .flatten()
             .map_or_else(|| explicit.to_owned(), |path| path.display().to_string());
-        return (Some(path), true);
+        return Some(path);
     }
     if !same_host {
-        return (None, false);
+        return None;
     }
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     if let Some(project) = projects
         .filter(|project| cwd.starts_with(&project.path))
         .max_by_key(|project| project.path.len())
     {
-        return (Some(project.path.clone()), false);
+        return Some(project.path.clone());
     }
     let root = git_root(&cwd).unwrap_or(cwd);
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
     if root.parent().is_none() || home.is_some_and(|home| home == root) {
-        return (None, false);
+        return None;
     }
-    (Some(root.display().to_string()), true)
+    Some(root.display().to_string())
 }
 
 /// The most recently updated top-level thread in `project`.

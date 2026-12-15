@@ -6,7 +6,7 @@ use serde::Serialize;
 use viz_client::{
     Submission, SubmissionOutcome, placement,
     placement::LaunchSettings,
-    protocol::{IdempotencyKey, ListProjects, Placement, Prompt, RunId, ThreadId, WorktreeTarget},
+    protocol::{IdempotencyKey, ListProjects, Prompt, RunId, ThreadId, WorktreeTarget},
 };
 
 use crate::{
@@ -59,14 +59,15 @@ pub struct PlacementArgs {
 }
 
 impl PlacementArgs {
-    /// Where a new thread runs, in `project` or the server's default.
-    pub fn placement(self, project: Option<String>) -> Placement {
-        Placement {
+    /// The launch settings for `project`, or the server's default.
+    pub fn settings(self, project: Option<String>) -> LaunchSettings {
+        LaunchSettings {
             project,
             worktree: self.checkout.target(),
             harness: self.harness,
             model: self.model,
             thinking: self.thinking,
+            ..LaunchSettings::default()
         }
     }
 }
@@ -85,21 +86,12 @@ pub struct LaunchArgs {
 impl LaunchArgs {
     /// The settings the terminal client starts new threads with.
     pub fn settings(self) -> LaunchSettings {
-        let placement = self.placement.placement(self.project);
-        LaunchSettings {
-            project: placement.project,
-            harness: placement.harness,
-            model: placement.model,
-            thinking: placement.thinking,
-            worktree: placement.worktree,
-            ..LaunchSettings::default()
-        }
+        self.placement.settings(self.project)
     }
 
-    /// The project a new thread runs in, and whether it must be registered
-    /// first: the one `--project` names, else the one containing the current
-    /// directory.
-    pub async fn project(&self, context: &Context) -> Result<(Option<String>, bool)> {
+    /// The project a new thread runs in: the one `--project` names, else the
+    /// one containing the current directory.
+    pub async fn project(&self, context: &Context) -> Result<Option<String>> {
         let cwd = std::env::current_dir()
             .map_err(|source| Error::Read("the current directory", source))?;
         let projects = context.client.request(&ListProjects {}).await?.projects;
@@ -114,18 +106,14 @@ impl LaunchArgs {
     /// Launching a new thread for `prompt`, placed in `project`.
     pub fn submission(
         self,
-        (project, register): (Option<String>, bool),
+        project: Option<String>,
         prompt: Option<Prompt>,
         title: Option<String>,
     ) -> Submission {
         let mut settings = self.settings();
         settings.title = title;
-        let mut launch = settings.launch(prompt);
-        launch.placement.project = project;
-        Submission::Launch {
-            launch: Box::new(launch),
-            register,
-        }
+        settings.project = project;
+        Submission::Launch(Box::new(settings.launch(prompt)))
     }
 }
 
@@ -169,7 +157,7 @@ impl Accepted {
     ) -> Result<Self> {
         let sent_to = match &submission {
             Submission::Send(input) => Some(input.thread),
-            Submission::Launch { .. } => None,
+            Submission::Launch(_) => None,
         };
         let outcome = submission.submit(&context.client, key.clone(), &[]).await;
         match (outcome, sent_to) {

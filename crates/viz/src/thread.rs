@@ -347,7 +347,7 @@ impl NewArgs {
         let text = self.text.join(" ");
         let prompt = (!text.trim().is_empty()).then(|| Prompt::new(text));
         let mut submission = self.launch.submission(project, prompt, self.title);
-        if let Submission::Launch { launch, .. } = &mut submission {
+        if let Submission::Launch(launch) = &mut submission {
             launch.additional_directories = self.add_dir;
         }
         let accepted = Accepted::submit(context, submission, self.key.key()).await?;

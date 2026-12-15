@@ -30,7 +30,7 @@ CREATE TABLE threads (
     unread INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
     updated_at INTEGER NOT NULL,
     -- Display labels of the chosen model and thinking level, counting
-    -- configuration batches still waiting to apply (`shown_options`).
+    -- configure runs still queued (`shown_options`), as summaries show them.
     model TEXT,
     thinking TEXT,
     settled_at INTEGER,
@@ -135,15 +135,6 @@ CREATE TABLE thread_work (
     CHECK (role = 'background' OR kind != 'subagent')
 ) STRICT;
 
--- A session open the thread asked for with no prompt to run: an empty launch
--- or a setup retry. Its task clears the request it read once that open
--- succeeds or records its failure, so a restart in between opens it again,
--- and a request made during the open (a higher `request`) stays.
-CREATE TABLE thread_preparations (
-    thread BLOB PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-    request INTEGER NOT NULL CHECK (request > 0)
-) STRICT, WITHOUT ROWID;
-
 -- The session's configuration options as the harness last reported them, in
 -- its order. An option value is a choice or a boolean, never both.
 CREATE TABLE thread_options (
@@ -223,38 +214,28 @@ CREATE TABLE thread_desired_options (
     PRIMARY KEY (thread, option)
 ) STRICT, WITHOUT ROWID;
 
--- Accepted configuration batches, pending until the thread's task reports
--- their outcome, in acceptance order. A batch takes its place among the
--- thread's inputs: it waits for `after_run`, the newest run queued or running
--- when it was accepted, and every run queued after it waits for it.
-CREATE TABLE thread_configurations (
-    seq INTEGER PRIMARY KEY,
+CREATE TABLE runs (
+    -- Durable ordering: a thread executes queued work by (priority DESC,
+    -- seq ASC). Internal work kinds (`configure`, `switch`, `open`) are
+    -- ordered in the same queue as prompts.
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id BLOB NOT NULL UNIQUE CHECK (length(id) = 16),
     thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    -- The harness a switch moves the thread to; its changes are then the
-    -- options the next session starts with.
-    harness TEXT,
-    after_run BLOB CHECK (length(after_run) = 16)
-) STRICT;
-
-CREATE INDEX thread_configurations_thread ON thread_configurations(thread, seq);
-
-CREATE TABLE thread_configuration_changes (
-    configuration BLOB NOT NULL REFERENCES thread_configurations(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    option TEXT NOT NULL,
-    value_select TEXT,
-    value_boolean INTEGER CHECK (value_boolean IN (0, 1)),
-    CHECK ((value_select IS NULL) <> (value_boolean IS NULL)),
-    PRIMARY KEY (configuration, position)
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE runs (
-    id BLOB PRIMARY KEY CHECK (length(id) = 16),
-    thread BLOB NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     kind TEXT NOT NULL
-        CHECK (kind IN ('prompt', 'resume', 'unprompted', 'reminder', 'schedule', 'message')),
+        CHECK (kind IN (
+            'prompt', 'resume', 'unprompted', 'reminder', 'schedule', 'message',
+            'configure', 'switch', 'open'
+        )),
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
+    -- 0 for normal work; 1 for a recovery continuation, which runs ahead.
+    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority IN (0, 1)),
+    -- The configuration a `configure` or `switch` run applies: a JSON
+    -- object `{ harness: string|null, changes: [{ option, value }] }`.
+    configuration TEXT CHECK (configuration IS NULL OR (
+        json_valid(configuration)
+        AND json_type(configuration) IS 'object'
+        AND json_type(configuration, '$.changes') IS 'array'
+    )),
     -- The prompt's Markdown; its references are `run_prompt_refs`.
     prompt_text TEXT NOT NULL,
     prompt_entry BLOB CHECK (length(prompt_entry) = 16),
@@ -305,9 +286,30 @@ CREATE TABLE runs (
     FOREIGN KEY (segment, thread) REFERENCES segments(id, thread),
     FOREIGN KEY (retries, thread) REFERENCES runs(id, thread),
     CHECK (retries IS NULL OR kind = 'resume'),
+    CHECK (priority = 0 OR kind = 'resume'),
+    CHECK ((kind IN ('configure', 'switch')) = (configuration IS NOT NULL)),
+    -- A switch names the harness it moves to; a configure changes options of
+    -- the current one and changes at least one.
+    CHECK (kind <> 'switch' OR json_type(configuration, '$.harness') IS 'text'),
+    CHECK (kind <> 'configure' OR (
+        json_type(configuration, '$.harness') IS 'null'
+        AND json_array_length(configuration, '$.changes') > 0
+    )),
+    -- Control work (`configure`, `switch`, `open`) carries no prompt and
+    -- never runs a turn: it goes from queued straight to its outcome.
+    CHECK (kind NOT IN ('configure', 'switch', 'open') OR (
+        status IN ('queued', 'completed', 'failed', 'cancelled')
+        AND prompt_text = '' AND prompt_entry IS NULL AND end_entry IS NULL
+        AND answer IS NULL AND segment IS NULL AND steers IS NULL
+        AND published = 0 AND accepted_message IS NULL AND failure_reason IS NULL
+        AND usage_context_used IS NULL AND usage_total_tokens IS NULL
+        AND usage_cost_amount IS NULL AND stop_requested_at IS NULL
+    )),
     CHECK (
         (status IN ('queued', 'running') AND end_entry IS NULL AND error IS NULL)
-        OR (status = 'completed' AND end_entry IS NOT NULL AND error IS NULL)
+        OR (status = 'completed' AND error IS NULL
+            AND ((kind IN ('configure', 'switch', 'open') AND end_entry IS NULL)
+                 OR (kind NOT IN ('configure', 'switch', 'open') AND end_entry IS NOT NULL)))
         OR (status = 'failed' AND error IS NOT NULL)
         OR status IN ('cancelled', 'interrupted')
     ),
@@ -325,17 +327,24 @@ CREATE TABLE runs (
 
 -- A thread runs one attempt at a time.
 CREATE UNIQUE INDEX runs_one_running_per_thread ON runs(thread) WHERE status = 'running';
-CREATE INDEX runs_thread ON runs(thread, id DESC);
-CREATE INDEX runs_queue ON runs(thread, id) WHERE status = 'queued';
+CREATE INDEX runs_thread ON runs(thread, seq DESC);
+CREATE INDEX runs_queue ON runs(thread, priority DESC, seq) WHERE status = 'queued';
 CREATE INDEX runs_settled ON runs(thread, end_entry DESC) WHERE end_entry IS NOT NULL;
 CREATE INDEX runs_steers ON runs(steers) WHERE steers IS NOT NULL;
 
--- Runs whose prompt the harness shows it took: it completed, a v2 harness
--- accepted it, or it published output. What a segment's session has seen
--- follows from these.
+-- Prompt-like runs queued or running: the thread is working on a turn. A
+-- summary and the detailed state both read status from this.
+CREATE VIEW runs_working AS
+SELECT id, thread FROM runs
+ WHERE status IN ('queued', 'running') AND kind NOT IN ('configure', 'switch', 'open');
+
+-- Prompt runs the harness shows it took: it completed, a v2 harness accepted
+-- it, or it published output. What a segment's session has seen follows from
+-- these.
 CREATE VIEW runs_taken AS
-SELECT id, thread, segment FROM runs
- WHERE status = 'completed' OR accepted_message IS NOT NULL OR published > 0;
+SELECT id, thread, segment, seq FROM runs
+ WHERE kind NOT IN ('configure', 'switch', 'open')
+   AND (status = 'completed' OR accepted_message IS NOT NULL OR published > 0);
 
 -- A run that ended keeps how it ended; recovery and settlement only move a
 -- run forward, and the first settlement wins.
@@ -365,6 +374,35 @@ BEFORE UPDATE OF retries ON runs
 WHEN new.retries IS NOT old.retries
 BEGIN
     SELECT RAISE(ABORT, 'a run keeps the prompt it retries');
+END;
+
+-- A run keeps its place in the queue, what it is, and the configuration it
+-- applies. The trigger fires on every update, since `seq` is the rowid and
+-- an update naming only `rowid` would slip past `UPDATE OF seq`.
+CREATE TRIGGER runs_order_is_fixed
+BEFORE UPDATE ON runs
+WHEN new.seq IS NOT old.seq OR new.priority IS NOT old.priority OR new.kind IS NOT old.kind
+  OR new.configuration IS NOT old.configuration
+BEGIN
+    SELECT RAISE(ABORT, 'a run keeps its kind, configuration and place in the queue');
+END;
+
+-- Each configuration change is `{ option: string, value: { select: string }
+-- | { boolean: bool } }`. A CHECK cannot read `json_each`, so the elements are
+-- checked here.
+CREATE TRIGGER runs_configuration_changes_are_well_formed
+BEFORE INSERT ON runs
+WHEN new.configuration IS NOT NULL
+ AND EXISTS (SELECT 1 FROM json_each(new.configuration, '$.changes')
+             WHERE json_type(value) IS NOT 'object'
+                OR json_type(value, '$.option') IS NOT 'text'
+                OR json_type(value, '$.value') IS NOT 'object'
+                OR (json_type(value, '$.value.select') IS NOT 'text'
+                    AND ifnull(json_type(value, '$.value.boolean'), '') NOT IN ('true', 'false'))
+                OR (json_type(value, '$.value.select') IS NOT NULL
+                    AND json_type(value, '$.value.boolean') IS NOT NULL))
+BEGIN
+    SELECT RAISE(ABORT, 'a configuration change names a text option and one value');
 END;
 
 CREATE TRIGGER runs_terminal_is_final
@@ -935,6 +973,10 @@ CREATE TABLE delegated_runs (
     dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1)),
     -- What the task asks of its child, kept while it is pending.
     input_text TEXT,
+    -- How a new child is admitted (`Placement`): `existing` and `register`
+    -- name `input_project`, which `unattached` has none of. A retry after a
+    -- crash relaunches with exactly this, so its receipt digest matches.
+    input_placement TEXT CHECK (input_placement IN ('existing', 'register', 'unattached')),
     input_project TEXT,
     input_worktree TEXT CHECK (input_worktree IN ('local', 'new', 'existing')),
     input_worktree_base TEXT,
@@ -947,8 +989,11 @@ CREATE TABLE delegated_runs (
     CHECK ((status = 'pending') = (input_text IS NOT NULL)),
     -- A placement only for a new child: a pending task whose child is
     -- already started follows up on it.
-    CHECK ((input_text IS NOT NULL AND started = 0) OR (
-        input_project IS NULL AND input_worktree IS NULL AND input_harness IS NULL
+    CHECK ((input_placement IS NOT NULL) = (input_text IS NOT NULL AND started = 0)),
+    CHECK ((input_project IS NOT NULL)
+        = (input_placement IS 'existing' OR input_placement IS 'register')),
+    CHECK (input_placement IS NOT NULL OR (
+        input_worktree IS NULL AND input_harness IS NULL
         AND input_model IS NULL AND input_thinking IS NULL
     )),
     CHECK ((input_worktree_base IS NULL AND input_worktree_branch IS NULL)

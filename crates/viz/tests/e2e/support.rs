@@ -37,14 +37,14 @@ pub use viz_client::{
         Entry, EntryAnchor, EntryData, EntryId, EnvironmentId, EnvironmentList, FormValue, HELLO,
         Harness, HarnessOptions, HarnessRequestId, Hello, HelloError, HelloRequest, HostId,
         IdempotencyKey, LaunchIdentity, LaunchThread, Launched, ListEntries, ListEnvironments,
-        ListRequests, ListThreads, LiveTurn, Method, OptionChange, OptionRole, OptionValue,
-        PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef, ReadThreadState,
-        RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup, RunEnd,
-        RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
+        ListProjects, ListRequests, ListThreads, LiveTurn, Method, OptionChange, OptionRole,
+        OptionValue, PROTOCOL_VERSION, Patch, Placement, Prompt, PromptCause, PromptRef,
+        ReadThreadState, RenameProject, RequestAnswer, RequestBody, RequestBodyView, RetrySetup,
+        RunEnd, RunFailureCertainty, RunFailureReason, RunId, RunState, RunStatus, SendInput,
         SetupFailureReason, StopReason, StopScope, StopThread, ThreadChange, ThreadId, ThreadList,
-        ThreadState, ThreadStatus, ToolCall, TranscriptEntry, UpdateThread, WaitEnd, WaitThread,
-        WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode, encode,
-        limits,
+        ThreadState, ThreadStatus, ThreadSummary, ToolCall, TranscriptEntry, UpdateThread, WaitEnd,
+        WaitThread, WaitUntil, WatchGeneration, WatchWorkspace, WireBytes, WorktreeTarget, decode,
+        encode, limits,
         rpc::{ErrorCode, RequestFrame, ResponseFrame, RpcErrorData, ServerFrame},
     },
 };
@@ -406,6 +406,46 @@ pub struct TestSession {
 }
 
 impl TestClient {
+    /// Reads `thread`'s summary and detailed state and checks that they agree
+    /// on its status and its model and thinking labels, as every client shows
+    /// them.
+    pub async fn agreeing_projections(
+        &self,
+        thread: ThreadId,
+    ) -> Result<(ThreadSummary, ThreadState)> {
+        let summary = self
+            .request(&ListThreads::default())
+            .await?
+            .threads
+            .into_iter()
+            .find(|summary| summary.id == thread)
+            .context("the thread is missing from the list")?;
+        let state = self.request(&ReadThreadState { thread }).await?.state;
+        let label = |role| {
+            state
+                .options
+                .iter()
+                .find(|option| option.role() == role)
+                .and_then(ConfigOption::selected_label)
+                .map(str::to_owned)
+        };
+        ensure!(
+            summary.status == state.status,
+            "the summary says {:?} while the state says {:?}",
+            summary.status,
+            state.status
+        );
+        ensure!(
+            summary.model == label(OptionRole::Model)
+                && summary.thinking == label(OptionRole::Thinking),
+            "the summary labels {:?}/{:?} differ from the state's options {:?}",
+            summary.model,
+            summary.thinking,
+            state.options
+        );
+        Ok((summary, state))
+    }
+
     pub async fn connect(endpoint: &Endpoint, environment: Option<&str>) -> Result<Self> {
         let connection = Client::connect(endpoint, environment).await?;
         Ok(Self {
@@ -2706,4 +2746,12 @@ pub async fn until_shown(
     })
     .await
     .with_context(|| format!("the TUI never showed {wanted:?}"))?
+}
+
+/// A change to the select option `id`.
+pub fn select_option(id: &str, value: &str) -> OptionChange {
+    OptionChange {
+        option: id.to_owned(),
+        value: OptionValue::Select(value.to_owned()),
+    }
 }

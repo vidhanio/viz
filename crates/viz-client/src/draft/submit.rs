@@ -67,21 +67,13 @@ impl Frozen {
             }),
             (Target::Launch(id), Some(settings)) if id == draft => {
                 let mut launch = settings.launch(Some(prompt));
-                launch.placement.harness = Some(
+                launch.harness = Some(
                     settings
                         .launch_harness(core.catalog().harnesses())?
                         .id
                         .clone(),
                 );
-                let register = launch
-                    .placement
-                    .project
-                    .as_deref()
-                    .is_some_and(|path| core.workspace().project(path).is_none());
-                Submission::Launch {
-                    launch: Box::new(launch),
-                    register,
-                }
+                Submission::Launch(Box::new(launch))
             }
             _ => return None,
         };
@@ -95,7 +87,7 @@ impl Frozen {
 
     fn prompt(&self) -> Option<&viz_protocol::Prompt> {
         match &self.request {
-            Submission::Launch { launch, .. } => launch.prompt.as_ref(),
+            Submission::Launch(launch) => launch.prompt.as_ref(),
             Submission::Send(input) => input.prompt.as_ref(),
         }
     }
@@ -153,7 +145,7 @@ impl PendingSubmission {
 
     pub(crate) fn retryable(&self) -> bool {
         !self.active()
-            && (matches!(self.frozen.request, Submission::Launch { .. })
+            && (matches!(self.frozen.request, Submission::Launch(_))
                 || self.contents == Contents::Submitted)
     }
 
@@ -266,7 +258,7 @@ impl SubmissionMsg {
             return vec![Effect::Submission(SubmissionEffect::Unknown)];
         }
         let unchanged = pending.contents == Contents::Submitted;
-        let launch = matches!(pending.frozen.request, Submission::Launch { .. });
+        let launch = matches!(pending.frozen.request, Submission::Launch(_));
         core.drafts.submissions.remove(&id);
         let mut out = Vec::new();
         if launch && (!unchanged || matches!(result, SubmissionOutcome::Rejected(_))) {

@@ -94,26 +94,14 @@ impl fmt::Debug for Account {
 /// One connection attempt, until `closing` or until it fails.
 pub(crate) type Connection = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
-/// How the server connects a bot's account: Discord itself, or a stand-in.
-pub(crate) trait Connector: fmt::Debug + Send + Sync {
-    /// Connects `account`, sending `events` what it reports and carrying out
-    /// `commands`.
-    fn connect(
-        &self,
-        account: Account,
-        events: mpsc::UnboundedSender<Event>,
-        commands: mpsc::UnboundedReceiver<Command>,
-        closing: CancellationToken,
-    ) -> Connection;
-}
-
 /// Connects through Discord's gateway.
 #[derive(Debug)]
 pub(crate) struct Discord;
 
-impl Connector for Discord {
-    fn connect(
-        &self,
+impl Discord {
+    /// Connects `account`, sending `events` what it reports and carrying out
+    /// `commands`.
+    pub(crate) fn connect(
         account: Account,
         events: mpsc::UnboundedSender<Event>,
         commands: mpsc::UnboundedReceiver<Command>,
@@ -198,7 +186,6 @@ struct Links {
     by_bot: BTreeMap<BotHandle, Link>,
     generations: u64,
     reports: mpsc::UnboundedSender<Report>,
-    connector: Arc<dyn Connector>,
 }
 
 impl Workspace {
@@ -206,7 +193,6 @@ impl Workspace {
     /// server closes.
     pub(in crate::workspace) async fn run_platforms(
         self: Arc<Self>,
-        connector: Arc<dyn Connector>,
         mut asks: mpsc::UnboundedReceiver<Ask>,
     ) {
         let (reports, mut inbox) = mpsc::unbounded_channel();
@@ -214,7 +200,6 @@ impl Workspace {
             by_bot: BTreeMap::new(),
             generations: 0,
             reports,
-            connector,
         };
         loop {
             self.reconcile_links(&mut links);
@@ -278,7 +263,6 @@ impl Workspace {
         let stop = self.closing.child_token();
         let task = LinkTask {
             workspace: Arc::clone(self),
-            connector: Arc::clone(&links.connector),
             account: account.clone(),
             bot,
             generation,
@@ -326,7 +310,6 @@ impl Workspace {
 /// One bot's connection and its outbound messages, run as its own task.
 struct LinkTask {
     workspace: Arc<Workspace>,
-    connector: Arc<dyn Connector>,
     account: Account,
     bot: BotHandle,
     generation: u64,
@@ -360,8 +343,7 @@ impl LinkTask {
             let (commands, orders) = mpsc::unbounded_channel();
             current.send_replace(Some(commands));
             let mut connection =
-                self.connector
-                    .connect(self.account.clone(), events, orders, self.stop.clone());
+                Discord::connect(self.account.clone(), events, orders, self.stop.clone());
             let ended = loop {
                 tokio::select! {
                     ended = &mut connection => break ended,

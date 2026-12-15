@@ -61,28 +61,18 @@ pub struct ThreadSummary {
     pub thinking: Option<String>,
 }
 
-/// Project, checkout, and initial runner options for a new thread.
+/// How a launch is admitted: an existing project, a directory registered as
+/// a project if absent, or a private projectless scratch directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
-pub struct Placement {
-    /// Registered project directory, if specified.
-    pub project: Option<String>,
-    /// Checkout selection. Omit to run in the project's own checkout.
-    pub worktree: Option<WorktreeTarget>,
-    /// Configured runner. Omit to use the workspace default.
-    pub harness: Option<String>,
-    /// Model, as the harness lists it. Omit for the harness's default.
-    pub model: Option<String>,
-    /// Thinking level, as the model lists it. Omit for the model's default.
-    pub thinking: Option<String>,
-}
-
-impl Placement {
-    /// The checkout a launch uses: the explicit target, else the project's
-    /// own directory.
-    #[must_use]
-    pub fn checkout(&self) -> WorktreeTarget {
-        self.worktree.clone().unwrap_or(WorktreeTarget::Local)
-    }
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// An already registered project directory, by path.
+    Existing(String),
+    /// A directory to register as a project if it is not one yet, by path.
+    Register(String),
+    /// A private scratch directory with no project.
+    #[default]
+    Unattached,
 }
 
 /// `thread.launch` params.
@@ -92,6 +82,14 @@ pub struct LaunchThread {
     pub title: Option<String>,
     pub prompt: Option<crate::Prompt>,
     pub placement: Placement,
+    /// Checkout selection. Omit to run in the project's own checkout.
+    pub worktree: Option<WorktreeTarget>,
+    /// Configured runner. Omit to use the workspace default.
+    pub harness: Option<String>,
+    /// Model, as the harness lists it. Omit for the harness's default.
+    pub model: Option<String>,
+    /// Thinking level, as the model lists it. Omit for the model's default.
+    pub thinking: Option<String>,
     /// Initial configuration by option id.
     pub options: std::collections::BTreeMap<String, OptionValue>,
     /// Additional absolute workspace directories to activate for the session.

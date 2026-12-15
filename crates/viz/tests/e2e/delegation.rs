@@ -525,3 +525,79 @@ async fn a_steered_subagent_task_follows_the_steering_input() -> Result<()> {
     stop(&mut server).await?;
     result.context("steered subagent test timed out")?
 }
+
+/// A task kept pending while its environment is down keeps how its child is
+/// placed across a restart: an `existing` placement never registers the
+/// directory it names, and a `register` placement does.
+#[tokio::test]
+async fn a_pending_remote_spawn_keeps_its_placement_across_a_restart() -> Result<()> {
+    let origin = Daemon::new()?;
+    let peer = Daemon::named("peer")?;
+    origin.link_peer("peer", peer.socket.as_path())?;
+    let existing = peer.root.path().join("existing-only");
+    let registered = peer.root.path().join("registered-by-spawn");
+    fs::create_dir_all(&existing)?;
+    fs::create_dir_all(&registered)?;
+    let existing = fs::canonicalize(&existing)?.to_string_lossy().into_owned();
+    let registered = fs::canonicalize(&registered)?
+        .to_string_lossy()
+        .into_owned();
+    let mut server = origin.spawn()?;
+    let mut owner = None;
+    let result = time::timeout(Duration::from_secs(90), async {
+        let endpoint = origin.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let parent = client.request(&LaunchThread::default()).await?.thread;
+        let mut tasks = Vec::new();
+        for (text, placement) in [
+            ("into an existing project", json!({ "existing": existing })),
+            (
+                "into a registered project",
+                json!({ "register": registered }),
+            ),
+        ] {
+            let arguments = json!({
+                "text": text,
+                "title": text,
+                "environment": "peer",
+                "placement": placement,
+            });
+            let pending = tool(&client, parent, "agent_spawn", arguments).await?;
+            ensure!(pending["status"] == "queued", "{pending}");
+            let id: ThreadId = pending["id"].as_str().context("no child id")?.parse()?;
+            tasks.push(id);
+        }
+
+        stop(&mut server).await?;
+        server = origin.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        // The parent's next session is seeded with its history once.
+        complete(&client, parent, "after the restart").await?;
+        let peer_server = owner.insert(peer.spawn()?);
+        let peer_client = connect(peer_server, &peer.endpoint()).await?;
+
+        let refused = wait_task(&client, parent, tasks[0]).await?;
+        ensure!(
+            refused["status"] == "failed",
+            "an existing placement launched into an unregistered directory: {refused}"
+        );
+        let landed = wait_task(&client, parent, tasks[1]).await?;
+        ensure!(
+            landed["status"] == "completed"
+                && landed["result"] == "echo: into a registered project",
+            "a register placement did not launch: {landed}"
+        );
+        let projects = peer_client.request(&ListProjects {}).await?.projects;
+        ensure!(
+            projects.len() == 1 && projects[0].path == registered,
+            "the peer registered other than the register placement: {projects:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    if let Some(owner) = &mut owner {
+        stop(owner).await?;
+    }
+    stop(&mut server).await?;
+    result.context("delegated placement test timed out")?
+}

@@ -12,28 +12,25 @@ use std::{
 };
 
 use sqlx::SqliteConnection;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use viz_protocol::{
     CancelDelivery, ConfigOption, DeliveryCancelled, ForkThread, HarnessRequestId, LaunchThread,
-    Launched, Lifecycle, OptionChange, OptionRole, Patch, RequestBodyView, RunId, RunRequest,
+    Launched, Lifecycle, OptionRole, Patch, Placement, RequestBodyView, RunId, RunRequest,
     RunStatus, SendInput, Sent, Standing, StopScope, StopThread, Stopped, SubagentInfo,
     ThreadDeleted, ThreadId, ThreadState, ThreadStatus, ThreadSummary, ThreadUpdated,
-    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, limits,
+    ThreadWorktree, TriageAction, TriageThread, Triaged, UpdateThread, Withdrawal, WorktreeTarget,
+    limits,
 };
 
 use super::{
-    OpenError, Workspace, blobs, canonical, delegations, drafts,
-    git::{self, Placement},
-    now, projects, receipts,
+    OpenError, Workspace, blobs, canonical, delegations, drafts, git, now, projects, receipts,
     receipts::{Cancellation, KeyedRequest, Launch, RequestKey},
     requests::{self, StoredRequest},
     reservations::Reservation,
     runs::{self, NewRun},
     segments,
     session_store::{self, SessionColumns},
-    supervisor::{ThreadMsg, supervisor_closed},
+    supervisor::{ThreadHold, ThreadMsg},
     transcript::{self, serialized_len, truncate_owned},
 };
 use crate::{
@@ -131,8 +128,8 @@ impl Workspace {
                 let parent_key = source.parent.map(StoredId::stored);
                 sqlx::query!(
                     "INSERT INTO threads (id, title, user_title, harness, cwd, project, worktree,
-                        parent, parent_environment, updated_at, model, thinking)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        parent, parent_environment, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     id_key,
                     title,
                     user_title,
@@ -143,12 +140,13 @@ impl Workspace {
                     parent_key,
                     source.parent_environment,
                     now_value,
-                    source.model,
-                    source.thinking,
                 )
                 .execute(&mut **tx)
                 .await?;
                 session_store::save(tx, new_thread, &session).await?;
+                // The fork's labels are its own session's, never the source's
+                // queued configuration.
+                session.relabel(tx, new_thread).await?;
                 session_store::save_additional_directories(
                     tx,
                     new_thread,
@@ -179,6 +177,9 @@ impl Workspace {
     ///
     /// A peer delegating ([`CallCtx::delegator`]) names a parent thread on
     /// its own side; every other caller's parent must be a thread here.
+    ///
+    /// A `Placement::Register` directory is registered as a project in the
+    /// same transaction that records the thread and its receipt.
     pub(crate) async fn launch(
         self: &Arc<Self>,
         ctx: CallCtx,
@@ -188,7 +189,13 @@ impl Workspace {
             Accepted::Replayed(launched) => return Ok(launched),
             Accepted::New(keyed) => keyed,
         };
-        let request = LaunchRequest { ctx, args, keyed };
+        let request = LaunchRequest {
+            ctx,
+            args,
+            keyed,
+            project: None,
+            registration: None,
+        };
         let workspace = Arc::clone(self);
         self.jobs
             .spawn(async move { workspace.place_and_launch(request).await })
@@ -226,39 +233,10 @@ impl Workspace {
             checkout: &binding.checkout,
             within: *within,
         });
-        let site = if let Some(shared) = request.inherit_placement(placed) {
-            LaunchSite::Checkout(self.hold(shared).await?)
-        } else if request.args.placement.project.is_none()
-            && request.args.placement.worktree.is_none()
-        {
-            // Without a project there is no checkout to choose.
-            LaunchSite::Scratch(self.scratch_dir(thread).await?)
-        } else {
-            // With a project, `place` resolves an inherited (`None`) target.
-            let named = request.args.placement.project.clone();
-            let (project, source) = child_worktree(named.as_deref(), placed)?;
-            let project = project.to_owned();
-            let source = source.to_owned();
-            request.args.placement.project = Some(project.clone());
-            let args = &request.args;
-            let title = args.title.clone().unwrap_or_else(|| {
-                from_prompt(args.prompt.as_ref().map_or("", |prompt| &prompt.text))
-            });
-            let target = args.placement.checkout();
-            LaunchSite::Checkout(
-                self.place(
-                    git::PlacementOwner {
-                        thread,
-                        title: &title,
-                    },
-                    &project,
-                    Path::new(&source),
-                    &target,
-                )
-                .await?,
-            )
-        };
-        self.launch_in(request, thread, site).await
+        let (site, adoption) = request.place(self, thread, placed).await?;
+        let result = self.launch_in(request, thread, site).await;
+        drop(adoption);
+        result
     }
 
     /// Keys the launch by its request ID and returns what an earlier launch
@@ -299,13 +277,24 @@ impl Workspace {
                 {
                     return Ok(Recorded::Replayed(found));
                 }
+                if let Some(registration) = &request.registration {
+                    if projects::StoredProject::find(tx, &registration.path)
+                        .await?
+                        .is_none()
+                    {
+                        projects::StoredProject::insert(tx, &registration.path, &registration.name)
+                            .await?;
+                    }
+                } else if let Some(project) = &request.project {
+                    projects::StoredProject::require(tx, project).await?;
+                }
                 request.create_thread(tx, &ws, thread, &checkout).await?;
                 let run = request.queue_prompt(tx, thread).await?;
                 if let Some(keyed) = &request.keyed {
                     keyed.accept(tx, Launched { thread, run }).await?;
                 }
                 if run.is_none() {
-                    request_preparation(tx, thread).await?;
+                    runs::ControlRun::open(tx, thread).await?;
                 }
                 Ok(Recorded::New(Launched { thread, run }))
             })
@@ -455,7 +444,8 @@ impl Workspace {
         self.db
             .write(async move |tx| {
                 require_thread(tx, thread).await?;
-                request_preparation(tx, thread).await
+                runs::ControlRun::open(tx, thread).await?;
+                Ok(())
             })
             .await
     }
@@ -583,24 +573,24 @@ impl Workspace {
         if !git::managed(&self.worktrees, &path).await {
             return Err(PlacementRejection::Unmanaged(path).into());
         }
+        // Only a turn may be writing in the worktree. Queued control work is
+        // deleted with the thread, and its waiting callers learn the thread
+        // is gone.
         self.db
-            .read(async move |db| runs::require_idle(db, thread).await)
+            .read(async move |db| runs::Pending::Turns.forbid(db, thread).await)
             .await?;
         let unused = path.clone();
         self.db
             .read(async move |db| Self::require_unused(db, &unused, Some(thread)).await)
             .await?;
-        self.close_thread(thread).await?;
+        // Held closed through the commit and Git cleanup, so no queued work
+        // restarts the harness in the worktree being removed.
+        let hold = self.quiesce(thread).await?;
         Ok(Removal {
             checkout: git::UnboundCheckout::of_worktree(path).await?,
             _reservation: reservation,
+            _hold: hold,
         })
-    }
-
-    async fn close_thread(&self, thread: ThreadId) -> Result<(), Error> {
-        let (reply, closed) = oneshot::channel();
-        self.post(thread, ThreadMsg::Close(reply));
-        thread_closed(closed).await
     }
 
     async fn delete_record(
@@ -616,7 +606,7 @@ impl Workspace {
                     if binding.checkout.worktree.as_deref() != Some(checkout.path.as_str()) {
                         return Err(TitleRejection::Moved.into());
                     }
-                    runs::require_idle(tx, thread).await?;
+                    runs::Pending::Turns.forbid(tx, thread).await?;
                     Self::require_unused(tx, &checkout.path, Some(thread)).await?;
                     checkout.record(tx, thread).await?;
                 }
@@ -631,17 +621,9 @@ impl Workspace {
                 Ok(binding)
             })
             .await?;
-        self.close_thread(thread).await?;
+        drop(self.quiesce(thread).await?);
         Ok(binding)
     }
-}
-
-/// Waits until the supervisor has closed a thread's task and its session.
-async fn thread_closed(closed: oneshot::Receiver<()>) -> Result<(), Error> {
-    closed.await.map_err(|error| {
-        tracing::debug!(%error, "the thread supervisor stopped before releasing its checkout");
-        supervisor_closed()
-    })
 }
 
 /// What a launch's transaction recorded.
@@ -655,7 +637,7 @@ enum Recorded {
 /// Where a launch runs its thread, held until its row commits.
 enum LaunchSite {
     /// A project checkout or worktree.
-    Checkout(Placement),
+    Checkout(git::Placement),
     /// A projectless thread's private directory.
     Scratch(ScratchDir),
 }
@@ -679,31 +661,106 @@ enum Accepted {
     New(Option<KeyedRequest<Launch>>),
 }
 
+/// A directory registered as a project in a launch transaction.
+struct Registration {
+    path: String,
+    name: String,
+}
+
 /// A launch on its way to the transaction that records it.
 struct LaunchRequest {
     ctx: CallCtx,
     args: LaunchThread,
     keyed: Option<KeyedRequest<Launch>>,
+    /// The project path the thread is filed under, after inheritance and
+    /// `Register` canonicalization.
+    project: Option<String>,
+    /// Set when the launch registers `project` in its recording transaction.
+    registration: Option<Registration>,
 }
 
 impl LaunchRequest {
-    /// Resolves where a child of a thread here runs when it asks for no
-    /// worktree of its own: the parent's checkout, which is returned to share,
-    /// or a project recorded in the request.
-    fn inherit_placement(&mut self, placed: Option<Placed<'_>>) -> Option<Checkout> {
-        let placed = placed.filter(|_| self.args.placement.worktree.is_none())?;
-        let named = self.args.placement.project.clone();
-        match child(named.as_deref(), Some(placed)) {
-            PlacementChoice::Parent(checkout) => {
-                self.args.placement.project = placed.project.map(str::to_owned);
-                Some(checkout.clone())
+    /// Canonicalizes a `Register` target and records what the launch
+    /// transaction must register, holding the target's scratch reservation.
+    async fn resolve_target(
+        &mut self,
+        ws: &Workspace,
+    ) -> Result<(Option<String>, Option<Reservation>), Error> {
+        match &self.args.placement {
+            Placement::Existing(project) => Ok((Some(project.clone()), None)),
+            Placement::Register(path) => {
+                let canonical = projects::directory(Path::new(path)).await?;
+                let path = projects::path_text(&canonical)?.to_owned();
+                let name = canonical
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let name = projects::validate_name(&name)?;
+                let adoption = ws.hold_scratch(&canonical).await?;
+                self.registration = Some(Registration {
+                    path: path.clone(),
+                    name,
+                });
+                Ok((Some(path), adoption))
             }
-            PlacementChoice::Project(project) => {
-                self.args.placement.project = Some(project.to_owned());
-                None
-            }
-            PlacementChoice::Default => None,
+            Placement::Unattached => Ok((None, None)),
         }
+    }
+
+    /// Chooses and holds the launch site, inheriting a local parent's
+    /// checkout when no placement or worktree was given.
+    async fn place(
+        &mut self,
+        ws: &Arc<Workspace>,
+        thread: ThreadId,
+        placed: Option<Placed<'_>>,
+    ) -> Result<(LaunchSite, Option<Reservation>), Error> {
+        let (mut target, adoption) = self.resolve_target(ws).await?;
+        let mut shared = None;
+        if target.is_none()
+            && self.args.worktree.is_none()
+            && let Some(placed) = placed
+        {
+            match child(None, Some(placed)) {
+                PlacementChoice::Parent(checkout) => {
+                    shared = Some(checkout.clone());
+                    target = placed.project.map(str::to_owned);
+                }
+                PlacementChoice::Project(project) => target = Some(project.to_owned()),
+                PlacementChoice::Default => {}
+            }
+        }
+        let site = if let Some(shared) = shared {
+            self.project = target;
+            LaunchSite::Checkout(ws.hold(shared).await?)
+        } else if target.is_none() && self.args.worktree.is_none() {
+            self.project = None;
+            LaunchSite::Scratch(ws.scratch_dir(thread).await?)
+        } else {
+            let (project, source) = child_worktree(target.as_deref(), placed)?;
+            let project = project.to_owned();
+            let source = source.to_owned();
+            self.project = Some(project.clone());
+            let args = &self.args;
+            let title = args.title.clone().unwrap_or_else(|| {
+                from_prompt(args.prompt.as_ref().map_or("", |prompt| &prompt.text))
+            });
+            let target = args.worktree.clone().unwrap_or(WorktreeTarget::Local);
+            LaunchSite::Checkout(
+                ws.place(
+                    git::PlacementOwner {
+                        thread,
+                        title: &title,
+                    },
+                    &project,
+                    Path::new(&source),
+                    &target,
+                )
+                .await?,
+            )
+        };
+        Ok((site, adoption))
     }
 
     /// Validates the request and inserts its thread row.
@@ -717,20 +774,14 @@ impl LaunchRequest {
         let args = &self.args;
         validate_title(args.title.as_deref())?;
         validate_additional_directories(&args.additional_directories)?;
-        let (harness, _) = ws.harness(args.placement.harness.as_deref())?;
-        if let Some(project) = args.placement.project.as_deref() {
-            projects::StoredProject::require(db, project).await?;
-        }
+        let (harness, _) = ws.harness(args.harness.as_deref())?;
         // A peer delegating names its thread; a parent here must exist.
         if let Some(parent) = self.local_parent() {
             require_thread(db, parent).await?;
         }
         let session = SavedSession {
             desired: args.options.clone(),
-            selection: selection(
-                args.placement.model.clone(),
-                args.placement.thinking.clone(),
-            ),
+            selection: selection(args.model.clone(), args.thinking.clone()),
             ..SavedSession::default()
         };
         create_thread_record(
@@ -739,7 +790,7 @@ impl LaunchRequest {
                 id: thread,
                 harness,
                 checkout,
-                project: args.placement.project.as_deref(),
+                project: self.project.as_deref(),
                 parent: args.identity.parent(),
                 parent_environment: self.ctx.delegator(),
                 title: args.title.as_deref(),
@@ -783,20 +834,6 @@ struct ForkedSession {
     native: Option<String>,
 }
 
-/// An accepted configuration batch, pending until its thread task reports the
-/// outcome.
-#[derive(Debug, Clone)]
-pub(in crate::workspace) struct Configuration {
-    pub id: Uuid,
-    /// The harness the thread moves to. Its session ends, and `changes` are
-    /// the options the next one starts with.
-    pub harness: Option<String>,
-    pub changes: Vec<OptionChange>,
-    /// The newest run queued or running when it was accepted, which it
-    /// waits for.
-    pub after: Option<RunId>,
-}
-
 /// What the server keeps about a thread's ACP session. The harness's options
 /// and commands are what it last reported.
 #[derive(Debug, Clone, Default)]
@@ -810,7 +847,6 @@ pub(in crate::workspace) struct SavedSession {
     /// Live work the harness last reported; a restart forgets it.
     pub(in crate::workspace) work: viz_acp::Work,
     pub(in crate::workspace) desired: Desired,
-    pub(in crate::workspace) configurations: Vec<Configuration>,
     pub(in crate::workspace) attachments: AttachmentCapabilities,
     pub(in crate::workspace) can_fork: bool,
     pub(in crate::workspace) usage: Option<Usage>,
@@ -889,8 +925,6 @@ pub(in crate::workspace) struct StoredThread {
     parent_environment: Option<String>,
     lifecycle: Lifecycle,
     session: SavedSession,
-    pub(in crate::workspace) model: Option<String>,
-    pub(in crate::workspace) thinking: Option<String>,
     /// Why setup failed. Its presence is the failure flag.
     setup_failure: Option<SetupFailure>,
 }
@@ -909,8 +943,6 @@ struct ThreadRow {
     parent_environment: Option<String>,
     archived: i64,
     unread: i64,
-    model: Option<String>,
-    thinking: Option<String>,
     settled_at: Option<i64>,
     session_id: Option<String>,
     session_images: i64,
@@ -962,8 +994,6 @@ impl ThreadRow {
             parent_environment: self.parent_environment,
             lifecycle: lifecycle_of(self.settled_at, self.archived, self.unread),
             session,
-            model: self.model,
-            thinking: self.thinking,
             setup_failure: session_store::setup_failure(
                 self.setup_failure_reason,
                 self.setup_failure_detail,
@@ -1002,13 +1032,6 @@ struct SummaryRow {
 
 impl SummaryRow {
     fn into_summary(self, activity: StoredActivity) -> Result<ThreadSummary, Error> {
-        let run_activity = if activity.working {
-            RunActivity::Active
-        } else {
-            RunActivity::Idle {
-                last_end: activity.last,
-            }
-        };
         Ok(ThreadSummary {
             id: ThreadId::from_stored(&self.id)?,
             title: self.title,
@@ -1025,7 +1048,7 @@ impl SummaryRow {
             }),
             harness_name: String::new(),
             harness: self.harness,
-            status: status(run_activity, self.setup_failed != 0),
+            status: activity.status(self.setup_failed != 0),
             awaiting_question: activity.awaiting_question,
             waiting_on: activity.waiting_on,
             last_input_at: self.last_input_at,
@@ -1046,7 +1069,7 @@ impl StoredThread {
         let row = sqlx::query_as!(
             ThreadRow,
             "SELECT t.id, t.title, t.user_title, t.harness, t.cwd, t.project, t.worktree,
-                    t.parent, t.parent_environment, t.archived, t.unread, t.model, t.thinking,
+                    t.parent, t.parent_environment, t.archived, t.unread,
                     t.settled_at, s.session_id, s.images AS session_images,
                     s.title AS session_title, s.context_used, s.context_size,
                     t.selection_model, t.selection_thinking,
@@ -1119,13 +1142,6 @@ impl StoredThread {
             parent_environment: self.parent_environment,
         }
     }
-}
-
-#[cfg(test)]
-pub(in crate::workspace) async fn pending_configurations(
-    db: &mut SqliteConnection,
-) -> Result<Vec<(ThreadId, Uuid)>, Error> {
-    session_store::pending_configurations(db).await
 }
 
 pub(in crate::workspace) async fn thread_exists(
@@ -1256,70 +1272,14 @@ pub(in crate::workspace) async fn mark_read(
     Ok(())
 }
 
-/// Asks the thread's task to open its session with no prompt to run. The
-/// request stays until the task clears it, so a restart opens it again.
-pub(in crate::workspace) async fn request_preparation(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<(), Error> {
-    let thread_key = thread.stored();
-    sqlx::query!(
-        "INSERT INTO thread_preparations (thread, request) VALUES (?1, 1)
-         ON CONFLICT (thread) DO UPDATE SET request = request + 1",
-        thread_key,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// The thread's latest request for its session to open, if one is pending.
-pub(in crate::workspace) async fn preparation_requested(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Option<i64>, Error> {
-    let thread_key = thread.stored();
-    Ok(sqlx::query_scalar!(
-        "SELECT request FROM thread_preparations WHERE thread = ?1",
-        thread_key,
-    )
-    .fetch_optional(db)
-    .await?)
-}
-
-/// Clears `request`, the open request a task just served. A later request
-/// stays for the next open.
-pub(in crate::workspace) async fn clear_preparation(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    request: i64,
-) -> Result<(), Error> {
-    let thread_key = thread.stored();
-    sqlx::query!(
-        "DELETE FROM thread_preparations WHERE thread = ?1 AND request = ?2",
-        thread_key,
-        request,
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// Every thread with durable work for its task: a run to claim, oldest
-/// first, or an open to prepare.
+/// Every thread with durable work for its task, oldest queued run first.
 pub(in crate::workspace) async fn with_work(
     db: &mut SqliteConnection,
 ) -> Result<Vec<ThreadId>, Error> {
     let threads = sqlx::query_scalar!(
-        r#"SELECT thread AS "thread!" FROM (
-               SELECT thread, MIN(id) AS first FROM runs
-               WHERE status IN ('queued', 'running') GROUP BY thread
-               UNION ALL
-               SELECT thread, NULL FROM thread_preparations
-               UNION ALL
-               SELECT thread, NULL FROM thread_configurations
-           )
-           GROUP BY thread ORDER BY MIN(first) IS NULL, MIN(first)"#
+        r#"SELECT thread AS "thread!" FROM runs
+           WHERE status IN ('queued', 'running')
+           GROUP BY thread ORDER BY MIN(seq)"#
     )
     .fetch_all(db)
     .await?;
@@ -1455,8 +1415,9 @@ pub(in crate::workspace) async fn state_row(
 ) -> Result<ThreadState, Error> {
     let record = StoredThread::require(db, thread).await?;
     let session = record.saved_session();
-    let shown = session.shown_options();
-    let status = runs::read_status(db, thread, record.setup_failed()).await?;
+    let pending = runs::Configuration::pending(db, thread).await?;
+    let shown = session.shown_options(&pending);
+    let status = activity(db, thread).await?.status(record.setup_failed());
     let (requests, requests_next) = request_page(
         requests::pending_requests(db, thread).await?,
         usize::MAX,
@@ -1487,8 +1448,7 @@ pub(in crate::workspace) async fn state_row(
 
 #[derive(Clone, Copy)]
 pub(super) struct StoredActivity {
-    working: bool,
-    last: Option<RunStatus>,
+    run: RunActivity,
     waiting_on: u32,
     awaiting_question: bool,
 }
@@ -1506,8 +1466,7 @@ pub(super) async fn activities(
     let project_value = project;
     let rows = sqlx::query!(
         "SELECT t.id,
-            EXISTS (SELECT 1 FROM runs WHERE thread = t.id AND status IN ('queued', 'running'))
-                AS \"working!: bool\",
+            EXISTS (SELECT 1 FROM runs_working WHERE thread = t.id) AS \"working!: bool\",
             (SELECT status FROM runs WHERE thread = t.id AND end_entry IS NOT NULL
                 ORDER BY end_entry DESC LIMIT 1) AS last,
             (SELECT count(DISTINCT child) FROM delegated_runs
@@ -1532,14 +1491,24 @@ pub(super) async fn activities(
         activities.insert(
             id,
             StoredActivity {
-                working: row.working,
-                last,
+                run: if row.working {
+                    RunActivity::Active
+                } else {
+                    RunActivity::Idle { last_end: last }
+                },
                 waiting_on: u32::try_from(row.waiting_on).unwrap_or(u32::MAX),
                 awaiting_question: row.awaiting_question,
             },
         );
     }
     Ok(activities)
+}
+
+impl StoredActivity {
+    /// The status a summary and the detailed state both show.
+    const fn status(self, setup_failed: bool) -> ThreadStatus {
+        status(self.run, setup_failed)
+    }
 }
 
 pub(super) async fn activity(
@@ -1567,6 +1536,40 @@ pub(in crate::workspace) async fn lifecycle(
 pub(crate) enum RunActivity {
     Active,
     Idle { last_end: Option<RunStatus> },
+}
+
+impl RunActivity {
+    /// Applies the user's triage `action` to `current`, for a thread with
+    /// this activity: one with a turn in flight cannot be settled.
+    ///
+    /// # Errors
+    /// See [`TriageRejection`].
+    pub(crate) fn triage(
+        self,
+        current: &Lifecycle,
+        action: TriageAction,
+        now: i64,
+    ) -> Result<Lifecycle, TriageRejection> {
+        let mut next = current.clone();
+        match action {
+            TriageAction::Settle => {
+                if self == Self::Active {
+                    return Err(TriageRejection::Working);
+                }
+                next.standing = Standing::Settled { at: now };
+                next.unread = false;
+            }
+            TriageAction::Reopen => {
+                next.standing = Standing::Open;
+            }
+            TriageAction::Archive => next.archived = true,
+            TriageAction::Unarchive => next.archived = false,
+            TriageAction::MarkUnread => next.unread = true,
+            TriageAction::MarkRead => next.unread = false,
+            TriageAction::Restore { lifecycle } => next = lifecycle,
+        }
+        Ok(next)
+    }
 }
 
 /// A queued or running input takes precedence over setup and prior run
@@ -1707,37 +1710,6 @@ pub(crate) fn update(
 pub(crate) enum TriageRejection {
     #[error("the thread is working; stop it first")]
     Working,
-}
-
-/// Apply an action by the user.
-///
-/// # Errors
-/// See [`TriageRejection`].
-pub(crate) fn triage(
-    current: &Lifecycle,
-    action: TriageAction,
-    working: bool,
-    now: i64,
-) -> Result<Lifecycle, TriageRejection> {
-    let mut next = current.clone();
-    match action {
-        TriageAction::Settle => {
-            if working {
-                return Err(TriageRejection::Working);
-            }
-            next.standing = Standing::Settled { at: now };
-            next.unread = false;
-        }
-        TriageAction::Reopen => {
-            next.standing = Standing::Open;
-        }
-        TriageAction::Archive => next.archived = true,
-        TriageAction::Unarchive => next.archived = false,
-        TriageAction::MarkUnread => next.unread = true,
-        TriageAction::MarkRead => next.unread = false,
-        TriageAction::Restore { lifecycle } => next = lifecycle,
-    }
-    Ok(next)
 }
 
 /// The user sent input.
@@ -2048,7 +2020,7 @@ impl Workspace {
             .db
             .write_revisioned(async move |tx| {
                 let (prior, activity) = lifecycle(tx, thread).await?;
-                let lifecycle = triage(&prior, action, activity.working, now())?;
+                let lifecycle = activity.run.triage(&prior, action, now())?;
                 save_lifecycle(tx, thread, &lifecycle).await?;
                 let housekeeping = if lifecycle.archived == prior.archived {
                     None
@@ -2175,6 +2147,7 @@ impl ScratchDir {
 struct Removal {
     checkout: git::UnboundCheckout,
     _reservation: Reservation,
+    _hold: ThreadHold,
 }
 
 /// The branch prefix of generated names.

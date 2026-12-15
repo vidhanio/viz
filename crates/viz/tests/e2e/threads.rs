@@ -555,10 +555,7 @@ async fn a_continued_thread_seeds_its_next_session_once() -> Result<()> {
         let launched = client
             .request(&LaunchThread {
                 prompt: Some(Prompt::new("remember gamma")),
-                placement: Placement {
-                    project: Some(project),
-                    ..Placement::default()
-                },
+                placement: Placement::Existing(project),
                 ..LaunchThread::default()
             })
             .await?;
@@ -643,10 +640,8 @@ async fn setup_failure_survives_restart_and_retry_opens_without_a_prompt() -> Re
         let client = connect(&mut server, &endpoint).await?;
         let thread = client
             .request(&LaunchThread {
-                placement: Placement {
-                    harness: Some("broken".into()),
-                    ..Placement::default()
-                },
+                placement: Placement::Unattached,
+                harness: Some("broken".into()),
                 ..LaunchThread::default()
             })
             .await?
@@ -744,10 +739,8 @@ async fn prompt_launch_records_setup_failure() -> Result<()> {
         let launched = client
             .request(&LaunchThread {
                 prompt: Some(Prompt::new("hello")),
-                placement: Placement {
-                    harness: Some("broken".into()),
-                    ..Placement::default()
-                },
+                placement: Placement::Unattached,
+                harness: Some("broken".into()),
                 ..LaunchThread::default()
             })
             .await?;
@@ -821,10 +814,8 @@ async fn setup_retry_survives_crash_before_the_session_opens() -> Result<()> {
         let client = connect(&mut server, &endpoint).await?;
         let thread = client
             .request(&LaunchThread {
-                placement: Placement {
-                    harness: Some("broken".into()),
-                    ..Placement::default()
-                },
+                placement: Placement::Unattached,
+                harness: Some("broken".into()),
                 ..LaunchThread::default()
             })
             .await?
@@ -898,10 +889,8 @@ async fn permanent_spawn_failure_is_an_invalid_option() -> Result<()> {
         let client = connect(&mut server, &endpoint).await?;
         let thread = client
             .request(&LaunchThread {
-                placement: Placement {
-                    harness: Some("missing".into()),
-                    ..Placement::default()
-                },
+                placement: Placement::Unattached,
+                harness: Some("missing".into()),
                 ..LaunchThread::default()
             })
             .await?
@@ -2396,10 +2385,7 @@ async fn embedded_context_embeds_small_files_and_attachments_and_falls_back_when
 
         let launched = client
             .request(&LaunchThread {
-                placement: Placement {
-                    project: Some(project_path),
-                    ..Placement::default()
-                },
+                placement: Placement::Existing(project_path),
                 prompt: Some(prompt),
                 ..LaunchThread::default()
             })
@@ -3100,4 +3086,345 @@ async fn a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice() ->
     .await
     .context("a_crashed_v2_prompt_is_retried_under_its_key_without_running_twice timed out")??;
     stop(&mut restarted).await
+}
+
+/// One ordered FIFO: a configuration queued behind a running prompt applies
+/// after that prompt and before the next, and a harness switch queued mid-
+/// flight keeps the same exact order. While the configuration waits, the
+/// summary and the detailed state agree on the thread's status and labels.
+#[tokio::test]
+async fn mid_queue_configuration_and_switch_keep_fifo_order() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        wait_for_state(&client, thread, Duration::from_secs(10), |state| {
+            !state.options.is_empty()
+        })
+        .await?;
+
+        let holds = hold_releases(daemon.root.path(), "config-hold", 1);
+        send(&client, thread, &format!("hold {}", holds[0].display())).await?;
+        wait_started(&holds).await?;
+        let before = send(&client, thread, "configured").await?;
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: None,
+                changes: vec![select_option("model", "deep")],
+            })
+            .await?;
+        let after = send(&client, thread, "configured").await?;
+        ensure!(
+            before != after,
+            "input after a queued configuration merged into the prompt before it"
+        );
+        let (summary, state) = client.agreeing_projections(thread).await?;
+        ensure!(
+            summary.status == ThreadStatus::Working && summary.model.as_deref() == Some("Deep"),
+            "the queued configuration was not shown while it waited: {summary:?} {:?}",
+            state.options
+        );
+        fs::write(&holds[0], "")?;
+        let answer = wait_answer(&client, thread, before).await?;
+        ensure!(
+            answer == "echo: echo",
+            "the prompt queued before the configuration ran under it: {answer:?}"
+        );
+        let answer = wait_answer(&client, thread, after).await?;
+        ensure!(
+            answer == "echo: deep/high",
+            "the prompt queued after the configuration did not wait for it: {answer:?}"
+        );
+        let (summary, _) = client.agreeing_projections(thread).await?;
+        ensure!(
+            summary.status != ThreadStatus::Working,
+            "the thread kept working after its queue drained: {summary:?}"
+        );
+
+        let holds = hold_releases(daemon.root.path(), "switch-hold", 1);
+        send(&client, thread, &format!("hold {}", holds[0].display())).await?;
+        wait_started(&holds).await?;
+        let before = send(&client, thread, "configured").await?;
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: Some("other".to_owned()),
+                changes: vec![select_option("model", "deep")],
+            })
+            .await?;
+        let after = send(&client, thread, "after the switch").await?;
+        ensure!(
+            before != after,
+            "input after a queued switch merged into the prompt before it"
+        );
+        client.agreeing_projections(thread).await?;
+        fs::write(&holds[0], "")?;
+        let answer = wait_answer(&client, thread, before).await?;
+        ensure!(
+            answer == "echo: deep/high",
+            "the prompt queued before the switch ran on the wrong session: {answer:?}"
+        );
+        let answer = wait_answer(&client, thread, after).await?;
+        ensure!(
+            answer.contains("changed from echo to other") && answer.ends_with("after the switch"),
+            "the prompt queued after the switch ran before it applied: {answer:?}"
+        );
+        let (_, state) = client.agreeing_projections(thread).await?;
+        ensure!(
+            state.harness == "other",
+            "the switch did not apply: {state:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("FIFO ordering test timed out")?
+}
+
+/// A configuration and a switch queued behind a running prompt survive a
+/// crash, and each still applies ahead of the prompt queued after it.
+#[tokio::test]
+async fn queued_configuration_and_switch_survive_a_crash() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(90), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let configured = client.request(&LaunchThread::default()).await?.thread;
+        let switched = client.request(&LaunchThread::default()).await?.thread;
+        for thread in [configured, switched] {
+            wait_for_state(&client, thread, Duration::from_secs(10), |state| {
+                !state.options.is_empty()
+            })
+            .await?;
+        }
+        let holds = hold_releases(daemon.root.path(), "crash-hold", 2);
+        send(&client, configured, &format!("hold {}", holds[0].display())).await?;
+        send(&client, switched, &format!("hold {}", holds[1].display())).await?;
+        wait_started(&holds).await?;
+        client
+            .request(&ConfigureThread {
+                thread: configured,
+                harness: None,
+                changes: vec![select_option("model", "deep")],
+            })
+            .await?;
+        client
+            .request(&ConfigureThread {
+                thread: switched,
+                harness: Some("other".to_owned()),
+                changes: vec![select_option("model", "deep")],
+            })
+            .await?;
+        let after_configure = send(&client, configured, "configured").await?;
+        let after_switch = send(&client, switched, "after the crash switch").await?;
+
+        server.kill().await?;
+        server.wait().await?;
+        for hold in &holds {
+            fs::write(hold, "")?;
+        }
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        let answer = wait_answer(&client, configured, after_configure).await?;
+        ensure!(
+            answer.ends_with("deep/high"),
+            "the queued configuration did not survive the crash ahead of its prompt: {answer:?}"
+        );
+        let answer = wait_answer(&client, switched, after_switch).await?;
+        ensure!(
+            answer.contains("changed from echo to other")
+                && answer.ends_with("after the crash switch"),
+            "the queued switch did not survive the crash ahead of its prompt: {answer:?}"
+        );
+        let (_, state) = client.agreeing_projections(switched).await?;
+        ensure!(
+            state.harness == "other",
+            "the switch did not apply after the crash: {state:?}"
+        );
+        client.agreeing_projections(configured).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("queued configuration crash test timed out")?
+}
+
+/// A recovery continuation joins the queue at a higher priority: after a
+/// crash, the interrupted turn continues before the input queued behind it.
+#[tokio::test]
+async fn a_recovery_continuation_runs_ahead_of_queued_input() -> Result<()> {
+    let logs = tempfile::tempdir()?;
+    let log = logs.path().join("prompts");
+    let harness = env_secret_file(
+        logs.path(),
+        "ECHO_ACP_PROMPT_LOG",
+        log.to_str().context("the prompt log path is UTF-8")?,
+    )?;
+    let daemon = Daemon::configured("recovery", "", &harness)?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let endpoint = daemon.endpoint();
+        let client = connect(&mut server, &endpoint).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let holds = hold_releases(daemon.root.path(), "recovery-hold", 1);
+        send(&client, thread, &format!("hold {}", holds[0].display())).await?;
+        wait_started(&holds).await?;
+        let queued = send(&client, thread, "queued behind the crash").await?;
+
+        server.kill().await?;
+        server.wait().await?;
+        fs::write(&holds[0], "")?;
+        server = daemon.spawn()?;
+        let client = connect(&mut server, &endpoint).await?;
+        wait_answer(&client, thread, queued).await?;
+        let prompts: Vec<String> = fs::read_to_string(&log)?
+            .lines()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line)?;
+                Ok(line["prompt"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect::<Result<_>>()?;
+        let position = |suffix: &str| {
+            prompts
+                .iter()
+                .position(|prompt| prompt.ends_with(suffix))
+                .with_context(|| format!("no prompt ending {suffix:?} in {prompts:?}"))
+        };
+        ensure!(
+            position("Continue from where you left off.")? < position("queued behind the crash")?,
+            "the queued input ran before the recovery continuation: {prompts:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("recovery priority test timed out")?
+}
+
+/// A launch with no prompt opens its session on its own, and a harness switch
+/// on an idle thread applies before its caller is answered, with no input;
+/// the next prompt then runs in the new session with the switch's options.
+#[tokio::test]
+async fn an_idle_thread_opens_and_switches_without_input() -> Result<()> {
+    let daemon = Daemon::with_other_harness()?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(60), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let opened = wait_for_state(&client, thread, Duration::from_secs(10), |state| {
+            !state.options.is_empty()
+        })
+        .await?;
+        ensure!(
+            opened.status != ThreadStatus::Working,
+            "opening a session counted as a turn: {opened:?}"
+        );
+        client.agreeing_projections(thread).await?;
+
+        client
+            .request(&ConfigureThread {
+                thread,
+                harness: Some("other".to_owned()),
+                changes: vec![select_option("model", "deep")],
+            })
+            .await?;
+        let (_, state) = client.agreeing_projections(thread).await?;
+        ensure!(
+            state.harness == "other",
+            "the idle switch did not apply before replying: {state:?}"
+        );
+        // The new harness's session opens with no input too.
+        wait_for_state(&client, thread, Duration::from_secs(10), |state| {
+            !state.options.is_empty()
+        })
+        .await?;
+        let seeded = send(&client, thread, "configured").await?;
+        let answer = wait_answer(&client, thread, seeded).await?;
+        ensure!(
+            answer.ends_with("deep/high"),
+            "the switched session did not start with the switch's model: {answer:?}"
+        );
+        client.agreeing_projections(thread).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("idle open and switch test timed out")?
+}
+
+/// Deleting a thread while a configuration it queued waits behind other work
+/// answers the waiting caller that the thread is gone, rather than leaving it
+/// waiting for an outcome that will never come.
+#[tokio::test]
+async fn deleting_a_thread_answers_its_waiting_configuration() -> Result<()> {
+    let (daemon, release) = Daemon::gated()?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo_acp.py");
+    let config = fs::read_to_string(&daemon.config)?.replacen(
+        "[server]\n",
+        "[server]\ndefault_harness = \"echo\"\n",
+        1,
+    );
+    fs::write(&daemon.config, config)?;
+    daemon.append(&format!(
+        "\n[server.harnesses.other]\ncommand = \"python3\"\nargs = [ {} ]\n",
+        toml_string(&fixture)?
+    ))?;
+    let mut server = daemon.spawn()?;
+    let result = time::timeout(Duration::from_secs(30), async {
+        let client = connect(&mut server, &daemon.endpoint()).await?;
+        // The session open is held at the gate, so the switch queues behind
+        // it and its caller waits.
+        let thread = client.request(&LaunchThread::default()).await?.thread;
+        let requests = client.requests();
+        let configure = ConfigureThread {
+            thread,
+            harness: Some("other".to_owned()),
+            changes: Vec::new(),
+        };
+        let waiting = requests.request(&configure);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            reply = &mut waiting => bail!("the switch returned while its queue was held: {reply:?}"),
+            () = time::sleep(Duration::from_millis(500)) => {}
+        }
+        // Nothing may move the thread out from under its queued work.
+        let moved = client
+            .request(&viz_client::protocol::MoveThread {
+                thread,
+                worktree: WorktreeTarget::Local,
+            })
+            .await;
+        ensure!(
+            matches!(&moved, Err(Error::Rpc { message, .. }) if message.contains("queued or running work")),
+            "a move overtook the queued switch: {moved:?}"
+        );
+        client
+            .request(&DeleteThread {
+                thread,
+                remove_worktree: false,
+            })
+            .await?;
+        let answered = time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .context("the configuration caller still waits after its thread was deleted")?;
+        ensure!(
+            matches!(
+                answered,
+                Err(Error::Rpc {
+                    code: ErrorCode::NOT_FOUND,
+                    ..
+                })
+            ),
+            "the configuration caller was not told its thread is gone: {answered:?}"
+        );
+        fs::write(&release, "")?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop(&mut server).await?;
+    result.context("configuration deletion test timed out")?
 }

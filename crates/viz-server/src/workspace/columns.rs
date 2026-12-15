@@ -42,10 +42,12 @@ impl OptionValueColumns {
     }
 }
 
-/// A launch placement as columns: the worktree target's mode names which of
-/// its fields apply.
+/// A launch placement as columns: `placement` names how the child is
+/// admitted and whether `project` applies, and the worktree target's mode
+/// names which of its fields apply.
 #[derive(Default)]
 pub(super) struct PlacementColumns {
+    pub(super) placement: Option<String>,
     pub(super) project: Option<String>,
     pub(super) worktree: Option<String>,
     pub(super) worktree_base: Option<String>,
@@ -56,16 +58,37 @@ pub(super) struct PlacementColumns {
     pub(super) thinking: Option<String>,
 }
 
+/// The launch choices a `delegated_runs` row kept while pending.
+pub(super) struct PlacementFields {
+    pub(super) placement: Placement,
+    pub(super) worktree: Option<WorktreeTarget>,
+    pub(super) harness: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) thinking: Option<String>,
+}
+
 impl PlacementColumns {
-    pub(super) fn of(placement: &Placement) -> Self {
+    pub(super) fn of(
+        placement: &Placement,
+        worktree: Option<&WorktreeTarget>,
+        harness: Option<&str>,
+        model: Option<&str>,
+        thinking: Option<&str>,
+    ) -> Self {
+        let (kind, project) = match placement {
+            Placement::Existing(project) => ("existing", Some(project.clone())),
+            Placement::Register(project) => ("register", Some(project.clone())),
+            Placement::Unattached => ("unattached", None),
+        };
         let mut columns = Self {
-            project: placement.project.clone(),
-            harness: placement.harness.clone(),
-            model: placement.model.clone(),
-            thinking: placement.thinking.clone(),
+            placement: Some(kind.to_owned()),
+            project,
+            harness: harness.map(str::to_owned),
+            model: model.map(str::to_owned),
+            thinking: thinking.map(str::to_owned),
             ..Self::default()
         };
-        match &placement.worktree {
+        match worktree {
             None => {}
             Some(WorktreeTarget::Local) => columns.worktree = Some("local".to_owned()),
             Some(WorktreeTarget::New { base, branch }) => {
@@ -81,7 +104,7 @@ impl PlacementColumns {
         columns
     }
 
-    pub(super) fn into_placement(self) -> Result<Placement, Error> {
+    pub(super) fn into_placement(self) -> Result<PlacementFields, Error> {
         let worktree = match (self.worktree.as_deref(), self.worktree_path) {
             (None, None) => None,
             (Some("local"), None) => Some(WorktreeTarget::Local),
@@ -92,8 +115,14 @@ impl PlacementColumns {
             (Some("existing"), Some(path)) => Some(WorktreeTarget::Existing { path }),
             _ => return Err(Error::corrupt("a stored worktree target is malformed")),
         };
-        Ok(Placement {
-            project: self.project,
+        let placement = match (self.placement.as_deref(), self.project) {
+            (Some("existing"), Some(project)) => Placement::Existing(project),
+            (Some("register"), Some(project)) => Placement::Register(project),
+            (Some("unattached"), None) => Placement::Unattached,
+            _ => return Err(Error::corrupt("a stored placement is malformed")),
+        };
+        Ok(PlacementFields {
+            placement,
             worktree,
             harness: self.harness,
             model: self.model,

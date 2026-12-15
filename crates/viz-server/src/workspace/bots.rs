@@ -636,7 +636,7 @@ impl Workspace {
                     },
                 )
                 .await?;
-                threads::request_preparation(tx, thread).await?;
+                super::runs::ControlRun::open(tx, thread).await?;
                 Ok(thread)
             })
             .await

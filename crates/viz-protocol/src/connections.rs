@@ -371,6 +371,18 @@ pub struct SpawnChild {
     /// Where the subagent runs; where you do when omitted.
     #[serde(default)]
     pub placement: crate::Placement,
+    /// Checkout selection. Omit to inherit the parent thread's checkout.
+    #[serde(default)]
+    pub worktree: Option<crate::WorktreeTarget>,
+    /// Configured runner. Omit to use the workspace default.
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// Model, as the harness lists it. Omit for the harness's default.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Thinking level, as the model lists it. Omit for the model's default.
+    #[serde(default)]
+    pub thinking: Option<String>,
     /// A key of yours for this task: a retry under the same key returns the
     /// same task rather than starting another.
     pub request_id: Option<crate::IdempotencyKey>,

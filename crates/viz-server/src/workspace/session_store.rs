@@ -1,22 +1,20 @@
 //! A thread's saved harness session: its current segment's binding and
-//! report, the launch selection on `threads`, and child tables
-//! for its options, commands, desired values, and pending configuration
-//! batches.
+//! report, the launch selection on `threads`, and child tables for its
+//! options, commands, and desired values.
 
 use std::collections::HashMap;
 
 use sqlx::SqliteConnection;
-use uuid::Uuid;
 use viz_protocol::{
-    ConfigOption, ContextUsage, DependentChoice, DependentOption, OptionChange, OptionChoice,
-    OptionControl, OptionValue, RunId, SetupFailure, SetupFailureReason, SlashCommand, StopReason,
-    SubagentInfo, SubagentState, ThreadId, WorkItem,
+    ConfigOption, ContextUsage, DependentChoice, DependentOption, OptionChoice, OptionControl,
+    OptionValue, SetupFailure, SetupFailureReason, SlashCommand, StopReason, SubagentInfo,
+    SubagentState, ThreadId, WorkItem,
 };
 
 use super::{
     StoredId,
     columns::{OptionValueColumns, count, integer},
-    threads::{Configuration, SavedSession},
+    threads::SavedSession,
 };
 use crate::{
     acp::{Desired, Selection},
@@ -63,7 +61,6 @@ pub(super) async fn load(
         subagents: subagents(db, thread).await?,
         work: work(db, thread).await?,
         desired: desired(db, thread).await?,
-        configurations: configurations(db, thread).await?,
         attachments: viz_protocol::AttachmentCapabilities {
             images: columns.images != 0,
             audio: columns.audio != 0,
@@ -121,8 +118,7 @@ pub(super) async fn save(
     save_commands(db, thread, &session.commands).await?;
     save_subagents(db, thread, &session.subagents).await?;
     save_work(db, thread, &session.work).await?;
-    save_desired(db, thread, &session.desired).await?;
-    save_configurations(db, thread, &session.configurations).await
+    save_desired(db, thread, &session.desired).await
 }
 
 /// Additional workspace directories exposed to `thread`'s harness, in order.
@@ -164,24 +160,6 @@ pub(super) async fn save_additional_directories(
         .await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) async fn pending_configurations(
-    db: &mut SqliteConnection,
-) -> Result<Vec<(ThreadId, Uuid)>, Error> {
-    let rows = sqlx::query!(
-        "SELECT thread, id FROM thread_configurations WHERE after_run IS NULL ORDER BY seq"
-    )
-    .fetch_all(db)
-    .await?;
-    rows.into_iter()
-        .map(|row| Ok((ThreadId::from_stored(&row.thread)?, uuid(&row.id)?)))
-        .collect()
-}
-
-fn uuid(bytes: &[u8]) -> Result<Uuid, Error> {
-    Uuid::from_slice(bytes).map_err(Error::corrupt)
 }
 
 fn position(index: usize) -> Result<i64, Error> {
@@ -639,95 +617,6 @@ async fn save_desired(
         )
         .execute(&mut *db)
         .await?;
-    }
-    Ok(())
-}
-
-async fn configurations(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Vec<Configuration>, Error> {
-    let thread_key = thread.stored();
-    let rows = sqlx::query!(
-        "SELECT id, harness, after_run FROM thread_configurations WHERE thread = ?1
-         ORDER BY seq",
-        thread_key,
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    let mut batches = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = row.id;
-        let changes = sqlx::query!(
-            "SELECT option, value_select, value_boolean FROM thread_configuration_changes
-             WHERE configuration = ?1 ORDER BY position",
-            id,
-        )
-        .fetch_all(&mut *db)
-        .await?
-        .into_iter()
-        .map(|row| {
-            Ok(OptionChange {
-                option: row.option,
-                value: OptionValueColumns::decode(row.value_select, row.value_boolean)?,
-            })
-        })
-        .collect::<Result<_, Error>>()?;
-        batches.push(Configuration {
-            id: uuid(&id)?,
-            harness: row.harness,
-            changes,
-            after: row
-                .after_run
-                .as_deref()
-                .map(RunId::from_stored)
-                .transpose()?,
-        });
-    }
-    Ok(batches)
-}
-
-async fn save_configurations(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    batches: &[Configuration],
-) -> Result<(), Error> {
-    let thread_key = thread.stored();
-    sqlx::query!(
-        "DELETE FROM thread_configurations WHERE thread = ?1",
-        thread_key
-    )
-    .execute(&mut *db)
-    .await?;
-    for batch in batches {
-        let id = batch.id.as_bytes().as_slice();
-        let after = batch.after.map(StoredId::stored);
-        sqlx::query!(
-            "INSERT INTO thread_configurations (id, thread, harness, after_run)
-             VALUES (?1, ?2, ?3, ?4)",
-            id,
-            thread_key,
-            batch.harness,
-            after,
-        )
-        .execute(&mut *db)
-        .await?;
-        for (index, change) in batch.changes.iter().enumerate() {
-            let change_position = position(index)?;
-            let value = OptionValueColumns::of(&change.value);
-            sqlx::query!(
-                "INSERT INTO thread_configuration_changes (configuration, position, option,
-                    value_select, value_boolean)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                id,
-                change_position,
-                change.option,
-                value.select,
-                value.boolean,
-            )
-            .execute(&mut *db)
-            .await?;
-        }
     }
     Ok(())
 }

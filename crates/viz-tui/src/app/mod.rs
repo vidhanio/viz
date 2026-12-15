@@ -491,7 +491,7 @@ impl App {
     }
 
     pub fn resolve_project(&mut self) {
-        (self.settings.project, _) = placement::resolve(
+        self.settings.project = placement::resolve(
             self.core.workspace().projects(),
             &self.cwd,
             self.settings.project.as_deref(),

@@ -185,7 +185,7 @@ impl Model {
     /// placed from [`Self::launch_dir`] as the TUI and CLI place theirs.
     #[must_use]
     pub fn draft_here(&self) -> NewThread {
-        let (project, _) = viz_client::placement::resolve(
+        let project = viz_client::placement::resolve(
             self.core.workspace().projects(),
             &self.launch_dir,
             None,

@@ -742,7 +742,7 @@ impl Workspace {
                 let title = format!("Dream · {}", runner.name);
                 threads::create_thread_record(tx, &runner.thread(thread, &checkout, &title))
                     .await?;
-                threads::request_preparation(tx, thread).await?;
+                runs::ControlRun::open(tx, thread).await?;
                 let prompt = Prompt::new(dream_prompt(&bot, told.as_deref()));
                 runs::enqueue_user_input(tx, thread, &prompt, None).await?;
                 let through = through.map(StoredId::stored);
@@ -775,9 +775,10 @@ impl Workspace {
             .read(async move |db| {
                 Ok(sqlx::query_scalar!(
                     "SELECT status FROM runs WHERE thread = ?1
+                       AND kind NOT IN ('configure', 'switch', 'open')
                        AND NOT EXISTS (SELECT 1 FROM runs WHERE thread = ?1
                                        AND status IN ('queued', 'running'))
-                     ORDER BY id DESC LIMIT 1",
+                     ORDER BY seq DESC LIMIT 1",
                     thread_key
                 )
                 .fetch_optional(&mut *db)

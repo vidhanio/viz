@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use sqlx::SqliteConnection;
-use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId};
+use viz_protocol::{ChildThread, Placement, RunId, RunStatus, ThreadId, WorktreeTarget};
 
 use super::{Workspace, columns::PlacementColumns, threads};
 use crate::{error::Error, workspace::StoredId};
@@ -14,6 +14,10 @@ pub(crate) enum Target {
     Spawn {
         environment: String,
         placement: Placement,
+        worktree: Option<WorktreeTarget>,
+        harness: Option<String>,
+        model: Option<String>,
+        thinking: Option<String>,
     },
     /// The parent's existing child, in its environment.
     FollowUp(ThreadId),
@@ -52,7 +56,20 @@ impl Target {
     /// The new child's placement; a follow-up has none.
     fn placement(&self) -> PlacementColumns {
         match self {
-            Self::Spawn { placement, .. } => PlacementColumns::of(placement),
+            Self::Spawn {
+                placement,
+                worktree,
+                harness,
+                model,
+                thinking,
+                ..
+            } => PlacementColumns::of(
+                placement,
+                worktree.as_ref(),
+                harness.as_deref(),
+                model.as_deref(),
+                thinking.as_deref(),
+            ),
             Self::FollowUp(_) => PlacementColumns::default(),
         }
     }
@@ -149,6 +166,7 @@ struct DelegatedRow {
     environment: String,
     title: String,
     input_text: Option<String>,
+    input_placement: Option<String>,
     input_project: Option<String>,
     input_worktree: Option<String>,
     input_worktree_base: Option<String>,
@@ -189,6 +207,37 @@ const fn encode(status: RunStatus) -> &'static str {
     }
 }
 
+impl DelegatedRow {
+    /// Where a pending task's child goes: the child it already started, or a
+    /// new one placed as the placement columns say.
+    fn target(&self) -> Result<Target, Error> {
+        let child = ThreadId::from_stored(&self.child)?;
+        if self.started != 0 {
+            return Ok(Target::FollowUp(child));
+        }
+        let fields = PlacementColumns {
+            placement: self.input_placement.clone(),
+            project: self.input_project.clone(),
+            worktree: self.input_worktree.clone(),
+            worktree_base: self.input_worktree_base.clone(),
+            worktree_branch: self.input_worktree_branch.clone(),
+            worktree_path: self.input_worktree_path.clone(),
+            harness: self.input_harness.clone(),
+            model: self.input_model.clone(),
+            thinking: self.input_thinking.clone(),
+        }
+        .into_placement()?;
+        Ok(Target::Spawn {
+            environment: self.environment.clone(),
+            placement: fields.placement,
+            worktree: fields.worktree,
+            harness: fields.harness,
+            model: fields.model,
+            thinking: fields.thinking,
+        })
+    }
+}
+
 fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
     let child = ThreadId::from_stored(&row.child)?;
     let started = row.started != 0;
@@ -203,27 +252,10 @@ fn decode(row: DelegatedRow) -> Result<DelegatedRun, Error> {
         "pending" => {
             // The schema keeps input exactly while a task is pending, and a
             // placement only for a child not yet started.
+            let target = row.target()?;
             let text = row
                 .input_text
                 .ok_or_else(|| Error::corrupt("a pending task has no input"))?;
-            let target = if started {
-                Target::FollowUp(child)
-            } else {
-                Target::Spawn {
-                    environment: row.environment.clone(),
-                    placement: PlacementColumns {
-                        project: row.input_project,
-                        worktree: row.input_worktree,
-                        worktree_base: row.input_worktree_base,
-                        worktree_branch: row.input_worktree_branch,
-                        worktree_path: row.input_worktree_path,
-                        harness: row.input_harness,
-                        model: row.input_model,
-                        thinking: row.input_thinking,
-                    }
-                    .into_placement()?,
-                }
-            };
             TaskState::Pending {
                 input: Delegation { text, target },
                 dispatch: if row.dispatched != 0 {
@@ -266,7 +298,8 @@ async fn select(
             let id_key = id.stored();
             sqlx::query_as!(
                 DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
+                    input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
                     input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
@@ -279,7 +312,8 @@ async fn select(
         Selection::Latest => {
             sqlx::query_as!(
                 DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
+                    input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
                     input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
@@ -297,7 +331,8 @@ async fn select(
             let child_key = child.stored();
             sqlx::query_as!(
                 DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
+                    input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
                     input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
@@ -316,7 +351,8 @@ async fn select(
             let parent_key = parent.map(StoredId::stored);
             sqlx::query_as!(
                 DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
+                    input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
                     input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
@@ -336,7 +372,8 @@ async fn select(
             let request_value = request;
             sqlx::query_as!(
                 DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
+                    input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
                     input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
@@ -352,7 +389,8 @@ async fn select(
             let run_key = run.stored();
             sqlx::query_as!(
                 DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
+                    input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
                     input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
@@ -366,7 +404,8 @@ async fn select(
         Selection::Unfinished => {
             sqlx::query_as!(
                 DelegatedRow,
-                "SELECT id, parent, environment, title, input_text, input_project, input_worktree,
+                "SELECT id, parent, environment, title, input_text, input_placement, input_project,
+                    input_worktree,
                     input_worktree_base, input_worktree_branch, input_worktree_path,
                     input_harness, input_model, input_thinking, started, status,
                     stop, result, error, child, run, dispatched
@@ -489,18 +528,19 @@ impl Workspace {
                 let child_key = child.stored();
                 sqlx::query!(
                     "INSERT INTO delegated_runs
-                     (id, parent, environment, request_id, title, input_text, input_project,
-                      input_worktree, input_worktree_base, input_worktree_branch,
+                     (id, parent, environment, request_id, title, input_text, input_placement,
+                      input_project, input_worktree, input_worktree_base, input_worktree_branch,
                       input_worktree_path, input_harness, input_model, input_thinking,
                       status, child, started)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                             'pending', ?15, ?16)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                             'pending', ?16, ?17)",
                     id_key,
                     parent_key,
                     environment,
                     request_id,
                     title,
                     delegation.text,
+                    placement.placement,
                     placement.project,
                     placement.worktree,
                     placement.worktree_base,
@@ -631,7 +671,8 @@ impl Workspace {
                 let launched_run_key = launched.run.map(StoredId::stored);
                 sqlx::query!(
                     "UPDATE delegated_runs SET child = ?2, started = 1, run = ?3,
-                     status = 'running', input_text = NULL, input_project = NULL,
+                     status = 'running', input_text = NULL, input_placement = NULL,
+                     input_project = NULL,
                      input_worktree = NULL, input_worktree_base = NULL,
                      input_worktree_branch = NULL, input_worktree_path = NULL,
                      input_harness = NULL, input_model = NULL, input_thinking = NULL
@@ -662,7 +703,7 @@ impl Workspace {
                 let ended = sqlx::query!(
                     "UPDATE delegated_runs
                      SET status = ?2, result = ?3, error = ?4, input_text = NULL,
-                     input_project = NULL, input_worktree = NULL, input_worktree_base = NULL,
+                     input_placement = NULL, input_project = NULL, input_worktree = NULL, input_worktree_base = NULL,
                      input_worktree_branch = NULL, input_worktree_path = NULL,
                      input_harness = NULL, input_model = NULL, input_thinking = NULL
                      WHERE id = ?1 AND status IN ('pending', 'running')

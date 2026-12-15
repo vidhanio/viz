@@ -14,8 +14,6 @@ use viz_config::{
 };
 use viz_rpc::Endpoint;
 
-use crate::workspace::bots::platforms::{Connector, Discord};
-
 #[derive(Debug)]
 pub(crate) struct Config {
     pub(crate) environment: String,
@@ -28,8 +26,6 @@ pub(crate) struct Config {
     pub(crate) default_harness: Option<String>,
     pub(crate) harnesses: BTreeMap<String, HarnessConfig>,
     pub(crate) environments: BTreeMap<String, Endpoint>,
-    /// How bots' Discord accounts connect.
-    pub(crate) connector: Arc<dyn Connector>,
 }
 
 pub(crate) use viz_acp::HarnessConfig;
@@ -148,7 +144,6 @@ impl Config {
             default_harness,
             harnesses: server.harnesses,
             environments,
-            connector: Arc::new(Discord),
         })
     }
 }

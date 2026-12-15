@@ -290,8 +290,7 @@ impl Workspace {
         let supervisor = Self::supervise(Arc::downgrade(&workspace), inbox, changes);
         let catalog = Arc::clone(&workspace).catalog(catalog_owner, check_inbox);
         let timers = Arc::clone(&workspace).run_timers(workspace.subscribe());
-        let platforms =
-            Arc::clone(&workspace).run_platforms(Arc::clone(&config.connector), platform_asks);
+        let platforms = Arc::clone(&workspace).run_platforms(platform_asks);
         let supervisor = async move {
             tokio::join!(supervisor, catalog, timers, platforms);
         };
@@ -470,7 +469,7 @@ impl Workspace {
                         (Some(run), done)
                     } else {
                         let run = runs::latest_run(db, thread).await?;
-                        (run, !runs::is_working(db, thread).await?)
+                        (run, !runs::Pending::Work.exists(db, thread).await?)
                     };
                     if done {
                         return Ok((run, Some(WaitEnd::Done)));

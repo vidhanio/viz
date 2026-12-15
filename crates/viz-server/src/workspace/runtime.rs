@@ -532,7 +532,6 @@ mod tests {
                 default_harness: None,
                 harnesses: BTreeMap::new(),
                 environments: BTreeMap::new(),
-                connector: Arc::new(crate::workspace::bots::platforms::Discord),
             };
             let (ws, _inbox) = Workspace::open(&config, tokio::sync::mpsc::unbounded_channel().0)
                 .await

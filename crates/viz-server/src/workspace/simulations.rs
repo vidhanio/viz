@@ -11,7 +11,6 @@
     reason = "multi-step deterministic concurrency simulations read top to bottom"
 )]
 
-mod discord;
 mod fold;
 mod machine;
 mod output;
@@ -77,18 +76,6 @@ impl Sim {
     }
 
     async fn open_with(harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>) -> Self {
-        Self::open_connected(
-            harnesses,
-            Arc::new(crate::workspace::bots::platforms::Discord),
-        )
-        .await
-    }
-
-    /// A simulation whose bots connect through `connector`.
-    async fn open_connected(
-        harnesses: impl FnOnce(&Path) -> BTreeMap<String, HarnessConfig>,
-        connector: Arc<dyn crate::workspace::bots::platforms::Connector>,
-    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = dir.path().join("state");
         let cwd = dir.path().join("cwd");
@@ -108,7 +95,6 @@ impl Sim {
             default_harness,
             harnesses,
             environments: BTreeMap::new(),
-            connector,
         };
         let (ws, _supervisor) = Workspace::open(&config, tokio::sync::mpsc::unbounded_channel().0)
             .await
@@ -737,26 +723,16 @@ async fn gc_races_same_digest_put_and_scratch_project_adoption() {
 async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     let sim = Sim::echo().await;
 
-    let pending_cfg = threads::Configuration {
+    let pending_cfg = runs::Configuration {
         harness: None,
-        id: uuid::Uuid::now_v7(),
         changes: vec![OptionChange {
             option: "model".to_owned(),
             value: OptionValue::Select("deep".to_owned()),
         }],
-        after: None,
     };
     let thread_a = sim
-        .seed_thread(
-            "echo",
-            threads::SavedSession {
-                configurations: vec![pending_cfg.clone()],
-                ..threads::SavedSession::default()
-            },
-        )
+        .seed_thread("echo", threads::SavedSession::default())
         .await;
-    let crashed_run = sim.seed_run(thread_a, "running", "crashed").await;
-
     let thread_b = sim
         .seed_thread("echo", threads::SavedSession::default())
         .await;
@@ -769,6 +745,16 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     let _run_b = sim.seed_run(thread_b, "queued", "first").await;
     let _run_c = sim.seed_run(thread_c, "queued", "second").await;
     let _run_d = sim.seed_run(thread_d, "queued", "third").await;
+    let queued_cfg = pending_cfg.clone();
+    sim.ws
+        .db
+        .write(async move |tx| {
+            queued_cfg.enqueue(tx, thread_a, RunId::new()).await?;
+            Ok(())
+        })
+        .await
+        .expect("queue the pending configuration");
+    let crashed_run = sim.seed_run(thread_a, "running", "crashed").await;
 
     let (sim, supervisor) = sim.restart().await;
 
@@ -781,17 +767,17 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
         .expect("read status");
     assert_eq!(crashed_status, Some(RunStatus::Interrupted));
 
-    // 2. Pending configuration on thread A survived restart.
+    // 2. The pending configuration on thread A survived restart.
     let pending = sim
         .ws
         .db
-        .read(async |db| threads::pending_configurations(db).await)
+        .read(async move |db| runs::Configuration::pending(db, thread_a).await)
         .await
         .expect("pending configs");
-    assert_eq!(pending, vec![(thread_a, pending_cfg.id)]);
+    assert_eq!(pending, vec![pending_cfg]);
 
     // 3. The queue restored in strict FIFO order: older queued runs [B, C, D]
-    // precede the recovery continuation queued for interrupted A.
+    // precede thread A's queued configuration and recovery continuation.
     let queued = sim
         .ws
         .db
@@ -801,7 +787,7 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     assert_eq!(queued, vec![thread_b, thread_c, thread_d, thread_a]);
 
     // 4. The restarted supervisor runs the threads concurrently, each queued
-    // input once; A's continuation runs only after its configuration applies.
+    // input once, and A's priority-1 continuation precedes its configuration.
     sim.ws.resume(supervisor);
     for thread in [thread_a, thread_b, thread_c, thread_d] {
         sim.settle(thread).await;
@@ -821,7 +807,7 @@ async fn clean_restart_restores_pending_configuration_and_queued_runs() {
     let pending = sim
         .ws
         .db
-        .read(async |db| threads::pending_configurations(db).await)
+        .read(async move |db| runs::Configuration::pending(db, thread_a).await)
         .await
         .expect("pending configs");
     assert!(
@@ -837,15 +823,16 @@ async fn restart_applies_an_idle_harness_switch_without_input() {
     let thread = sim
         .seed_thread("echo", threads::SavedSession::default())
         .await;
-    let batch = threads::Configuration {
-        id: uuid::Uuid::new_v4(),
+    let configuration = runs::Configuration {
         harness: Some("relay".to_owned()),
         changes: Vec::new(),
-        after: None,
     };
     sim.ws
         .db
-        .write(async move |tx| super::sessions::stage_configuration(tx, thread, batch).await)
+        .write(async move |tx| {
+            configuration.enqueue(tx, thread, RunId::new()).await?;
+            Ok(())
+        })
         .await
         .expect("commit switch without a supervisor");
 
@@ -1017,11 +1004,21 @@ async fn a_requested_open_survives_a_restart() {
                     )
                     .fetch_one(&mut *db)
                     .await?;
-                    Ok((threads::preparation_requested(db, thread).await?, failure))
+                    let requested = sqlx::query_scalar!(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM runs
+                             WHERE thread = ?1 AND kind = 'open'
+                               AND status IN ('queued', 'running')
+                         ) != 0",
+                        thread_key,
+                    )
+                    .fetch_one(&mut *db)
+                    .await?;
+                    Ok((requested != 0, failure))
                 })
                 .await
                 .expect("read the thread");
-            if requested.is_none() {
+            if !requested {
                 return failure;
             }
             Change::next_touching(&mut changes, &[Work::Thread(thread)]).await;
@@ -1155,11 +1152,10 @@ async fn recovery_stops_after_three_silent_interruptions() {
             .read(async move |db| runs::next(db, thread).await)
             .await
             .expect("read queue");
-        let head = head
-            .expect("work queued")
-            .stage(&sim.ws.blobs)
-            .await
-            .expect("stage");
+        let runs::Head::Prompt(head) = head.expect("work queued") else {
+            panic!("a prompt run was expected at the head");
+        };
+        let head = head.stage(&sim.ws.blobs).await.expect("stage");
         let claimed = sim
             .ws
             .db
@@ -1293,11 +1289,8 @@ async fn interrupted_placement_retries_with_one_checkout() {
             request_id: IdempotencyKey::generate(),
         },
         title: Some("retry".to_owned()),
-        placement: viz_protocol::Placement {
-            project: Some(project.to_owned()),
-            worktree: Some(target),
-            ..Default::default()
-        },
+        placement: viz_protocol::Placement::Existing(project.to_owned()),
+        worktree: Some(target),
         ..LaunchThread::default()
     };
     let peer = CallCtx::peer(Principal::Peer(Arc::from("origin")));
@@ -1354,14 +1347,11 @@ async fn interrupted_delete_finishes_once() {
                 CallCtx::peer(Principal::Peer(Arc::from("origin"))),
                 LaunchThread {
                     title: Some("remove".to_owned()),
-                    placement: viz_protocol::Placement {
-                        project: Some(project),
-                        worktree: Some(viz_protocol::WorktreeTarget::New {
-                            base: None,
-                            branch: None,
-                        }),
-                        ..Default::default()
-                    },
+                    placement: viz_protocol::Placement::Existing(project),
+                    worktree: Some(viz_protocol::WorktreeTarget::New {
+                        base: None,
+                        branch: None,
+                    }),
                     ..LaunchThread::default()
                 },
             )

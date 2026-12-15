@@ -1,16 +1,15 @@
-//! Durable runs: steering input, the single running slot, and how runs end.
+//! Durable runs: the single thread FIFO, steering input, and how work ends.
 //!
-//! A thread runs one attempt at a time. Its inputs queue in order with its
-//! configuration batches: a batch waits for the runs queued before it, and
-//! runs queued after it wait for the batch. Within that order user input runs
-//! before server-originated runs (resumes), and new user input joins the
-//! newest pending prompt unless a batch stands between them. Threads run
-//! independently of each other.
+//! A thread executes one queued run at a time, ordered by `(priority DESC,
+//! seq ASC)`. Prompts, recovery continuations, and internal work
+//! (`configure`, `switch`, `open`) share that one queue. New user input joins
+//! the newest pending prompt unless internal work stands between them.
+//! Threads run independently of each other.
 
 use sqlx::SqliteConnection;
 use viz_protocol::{
-    Prompt, PromptCause, ReminderId, RunEnd, RunFailure, RunFailureCertainty, RunFailureReason,
-    RunId, RunState, RunStatus, StopScope, ThreadId, ThreadStatus,
+    OptionChange, Prompt, PromptCause, ReminderId, RunEnd, RunFailure, RunFailureCertainty,
+    RunFailureReason, RunId, RunState, RunStatus, StopScope, ThreadId,
 };
 
 use super::{
@@ -26,12 +25,12 @@ use crate::{
     workspace::{StoredId, blobs::BlobStore},
 };
 
-/// Who queued a run, as stored in `runs.kind`.
+/// What a run is, as stored in `runs.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
     /// A user's input.
     Prompt,
-    /// The server asking the agent to continue after a stop.
+    /// The server asking the agent to continue after a stop or interruption.
     Resume,
     /// The agent continuing on its own after its turn ended.
     Unprompted,
@@ -41,6 +40,12 @@ pub(super) enum Origin {
     Schedule,
     /// A direct message from a bot's owner, received in its home.
     Message,
+    /// A model or option change applied in queue order.
+    Configure,
+    /// A harness switch applied in queue order.
+    Switch,
+    /// Opening the ACP session with no prompt to run.
+    Open,
 }
 
 impl Origin {
@@ -52,6 +57,9 @@ impl Origin {
             Self::Reminder => "reminder",
             Self::Schedule => "schedule",
             Self::Message => "message",
+            Self::Configure => "configure",
+            Self::Switch => "switch",
+            Self::Open => "open",
         }
     }
 
@@ -63,17 +71,226 @@ impl Origin {
             "reminder" => Self::Reminder,
             "schedule" => Self::Schedule,
             "message" => Self::Message,
+            "configure" => Self::Configure,
+            "switch" => Self::Switch,
+            "open" => Self::Open,
             _ => return Err(Error::corrupt(format_args!("unknown run kind {value}"))),
         })
     }
 
-    const fn wire(self) -> RunKind {
+    const fn wire(self) -> Option<RunKind> {
         match self {
             Self::Prompt | Self::Resume | Self::Reminder | Self::Schedule | Self::Message => {
-                RunKind::Prompt
+                Some(RunKind::Prompt)
             }
-            Self::Unprompted => RunKind::Unprompted,
+            Self::Unprompted => Some(RunKind::Unprompted),
+            Self::Configure | Self::Switch | Self::Open => None,
         }
+    }
+}
+
+/// The configuration an accepted `configure` or `switch` run applies.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::workspace) struct Configuration {
+    /// The harness a switch moves the thread to; its changes are the options
+    /// the next session starts with. `None` for an option-only change.
+    pub harness: Option<String>,
+    /// Changes to apply in order.
+    pub changes: Vec<OptionChange>,
+}
+
+/// Where a run joins its thread's queue, as stored in `runs.priority`: the
+/// queue runs by `(priority DESC, seq ASC)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Priority {
+    /// Behind all work queued before it.
+    Normal,
+    /// A recovery continuation, ahead of every normal run.
+    Recovery,
+}
+
+impl Priority {
+    const fn stored(self) -> i64 {
+        match self {
+            Self::Normal => 0,
+            Self::Recovery => 1,
+        }
+    }
+}
+
+/// A configuration run at the head of the queue, with what it applies.
+pub(super) struct ConfigurationRun {
+    pub(super) run: ControlRun,
+    pub(super) configuration: Configuration,
+}
+
+/// A harness switch at the head of the queue: the session ends, and the
+/// next opens on `harness` starting with `changes`.
+pub(super) struct SwitchRun {
+    pub(super) run: ControlRun,
+    pub(super) harness: String,
+    pub(super) changes: Vec<OptionChange>,
+}
+
+/// Ordered work with no prompt: a `configure`, `switch`, or `open` run. It
+/// goes from `queued` straight to `completed` or `failed`, settling in the
+/// transaction that applies its effect, so a crash before then runs it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::workspace) struct ControlRun {
+    thread: ThreadId,
+    id: RunId,
+}
+
+impl ControlRun {
+    pub(in crate::workspace) const fn thread(self) -> ThreadId {
+        self.thread
+    }
+
+    pub(in crate::workspace) const fn id(self) -> RunId {
+        self.id
+    }
+
+    async fn insert(
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        id: RunId,
+        kind: Origin,
+        configuration: Option<&Configuration>,
+    ) -> Result<Self, Error> {
+        let id_key = id.stored();
+        let thread_key = thread.stored();
+        let kind_text = kind.as_str();
+        let configuration = configuration.map(Configuration::encode).transpose()?;
+        sqlx::query!(
+            "INSERT INTO runs (id, thread, kind, status, configuration, prompt_text)
+             VALUES (?1, ?2, ?3, 'queued', ?4, '')",
+            id_key,
+            thread_key,
+            kind_text,
+            configuration,
+        )
+        .execute(&mut *db)
+        .await?;
+        Ok(Self { thread, id })
+    }
+
+    /// Queues an `open` run that opens the thread's ACP session with no
+    /// prompt to run.
+    pub(in crate::workspace) async fn open(
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<Self, Error> {
+        Self::insert(db, thread, RunId::new(), Origin::Open, None).await
+    }
+
+    /// Records that this run applied. Returns whether it was still queued:
+    /// `false` means it was already settled or its thread is gone, and its
+    /// effect must not be applied.
+    pub(super) async fn complete(self, db: &mut SqliteConnection) -> Result<bool, Error> {
+        let run_key = self.id.stored();
+        let thread_key = self.thread.stored();
+        let changed = sqlx::query!(
+            "UPDATE runs SET status = 'completed'
+             WHERE id = ?1 AND thread = ?2 AND status = 'queued'
+               AND kind IN ('configure', 'switch', 'open')",
+            run_key,
+            thread_key,
+        )
+        .execute(db)
+        .await?
+        .rows_affected();
+        Ok(changed == 1)
+    }
+
+    /// Records that this run failed with `error`. Returns whether it was
+    /// still queued, as [`Self::complete`] does.
+    pub(super) async fn fail(self, db: &mut SqliteConnection, error: &str) -> Result<bool, Error> {
+        let run_key = self.id.stored();
+        let thread_key = self.thread.stored();
+        let changed = sqlx::query!(
+            "UPDATE runs SET status = 'failed', error = ?3
+             WHERE id = ?1 AND thread = ?2 AND status = 'queued'
+               AND kind IN ('configure', 'switch', 'open')",
+            run_key,
+            thread_key,
+            error,
+        )
+        .execute(db)
+        .await?
+        .rows_affected();
+        Ok(changed == 1)
+    }
+
+    /// Whether this run's row still exists. Only deleting its thread removes
+    /// it.
+    pub(super) async fn exists(self, db: &mut SqliteConnection) -> Result<bool, Error> {
+        let run_key = self.id.stored();
+        Ok(sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE id = ?1) != 0",
+            run_key
+        )
+        .fetch_one(db)
+        .await?
+            != 0)
+    }
+}
+
+impl Configuration {
+    /// The run kind this configuration's queue position is stored under.
+    const fn origin(&self) -> Origin {
+        if self.harness.is_some() {
+            Origin::Switch
+        } else {
+            Origin::Configure
+        }
+    }
+
+    fn encode(&self) -> Result<String, Error> {
+        serde_json::to_string(self).map_err(Error::from)
+    }
+
+    fn decode(text: &str) -> Result<Self, Error> {
+        serde_json::from_str(text).map_err(Error::corrupt)
+    }
+
+    /// Queues this configuration as `id` in the thread's FIFO. A switch is
+    /// followed by an `open` run so the new harness opens as soon as it
+    /// reaches the queue head.
+    pub(in crate::workspace) async fn enqueue(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+        id: RunId,
+    ) -> Result<ControlRun, Error> {
+        let kind = self.origin();
+        let run = ControlRun::insert(db, thread, id, kind, Some(self)).await?;
+        if kind == Origin::Switch {
+            ControlRun::open(db, thread).await?;
+        }
+        Ok(run)
+    }
+
+    /// The queued configuration work of `thread`, in queue order.
+    pub(super) async fn pending(
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<Vec<Self>, Error> {
+        let thread_key = thread.stored();
+        let rows = sqlx::query_scalar!(
+            "SELECT configuration FROM runs
+             WHERE thread = ?1 AND status = 'queued' AND kind IN ('configure', 'switch')
+             ORDER BY priority DESC, seq ASC",
+            thread_key,
+        )
+        .fetch_all(db)
+        .await?;
+        rows.into_iter()
+            .map(|configuration| {
+                let configuration = configuration
+                    .ok_or_else(|| Error::corrupt("a configuration run has no configuration"))?;
+                Self::decode(&configuration)
+            })
+            .collect()
     }
 }
 
@@ -104,41 +321,59 @@ pub(super) fn decode_status(value: &str) -> Result<RunStatus, Error> {
     })
 }
 
-pub(super) async fn read_status(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    setup_failed: bool,
-) -> Result<ThreadStatus, Error> {
-    let working = is_working(db, thread).await?;
-    let activity = if working {
-        threads::RunActivity::Active
-    } else {
-        let thread_key = thread.stored();
-        let status: Option<String> = sqlx::query_scalar!(
-            "SELECT status FROM runs WHERE thread = ?1 AND end_entry IS NOT NULL
-             ORDER BY end_entry DESC LIMIT 1",
-            thread_key,
-        )
-        .fetch_optional(db)
-        .await?;
-        let last = status.as_deref().map(decode_status).transpose()?;
-        threads::RunActivity::Idle { last_end: last }
-    };
-    Ok(threads::status(activity, setup_failed))
+/// Which of a thread's queued or running runs a check counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pending {
+    /// Prompt-like runs (`runs_working`): the thread is working on a turn,
+    /// as its summary and detailed status both show.
+    Turns,
+    /// Every run, ordered configuration and session opens included: nothing
+    /// may overtake the queue until it is empty.
+    Work,
 }
 
-/// Whether a run is queued or running.
-pub(crate) async fn is_working(db: &mut SqliteConnection, thread: ThreadId) -> Result<bool, Error> {
-    let thread_key = thread.stored();
-    Ok(sqlx::query_scalar!(
-        "SELECT EXISTS (
-             SELECT 1 FROM runs WHERE thread = ?1 AND status IN ('queued', 'running')
-         ) != 0",
-        thread_key,
-    )
-    .fetch_one(db)
-    .await?
-        != 0)
+impl Pending {
+    /// Whether `thread` has work of this kind queued or running.
+    pub(crate) async fn exists(
+        self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<bool, Error> {
+        let thread_key = thread.stored();
+        let found = match self {
+            Self::Turns => {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS (SELECT 1 FROM runs_working WHERE thread = ?1) != 0",
+                    thread_key,
+                )
+                .fetch_one(db)
+                .await?
+            }
+            Self::Work => {
+                sqlx::query_scalar!(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM runs WHERE thread = ?1 AND status IN ('queued', 'running')
+                     ) != 0",
+                    thread_key,
+                )
+                .fetch_one(db)
+                .await?
+            }
+        };
+        Ok(found != 0)
+    }
+
+    /// Refuses with [`Busy`] while `thread` has work of this kind.
+    pub(super) async fn forbid(
+        self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<(), Error> {
+        if self.exists(db, thread).await? {
+            return Err(Busy.into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -180,7 +415,12 @@ impl RunRow {
         Ok(Run {
             id: RunId::from_stored(&self.id)?,
             thread,
-            kind: Origin::parse(&self.kind)?.wire(),
+            kind: Origin::parse(&self.kind)?.wire().ok_or_else(|| {
+                Error::corrupt(format_args!(
+                    "internal run kind {} is not a prompt",
+                    self.kind
+                ))
+            })?,
             state: run_state(decode_status(&self.status)?, self.answer, self.error),
             usage: usage.into_usage()?,
             failure: decode_failure(self.failure_reason, self.failure_certainty, self.retry_at)?,
@@ -204,8 +444,9 @@ pub(crate) async fn latest_run(
                 usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
                 usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
                 usage_cached_write_tokens, failure_reason, failure_certainty, retry_at
-         FROM runs WHERE thread = ?1
-         ORDER BY id DESC LIMIT 1",
+         FROM runs
+         WHERE thread = ?1 AND kind NOT IN ('configure', 'switch', 'open')
+         ORDER BY seq DESC LIMIT 1",
         thread_key,
     )
     .fetch_optional(db)
@@ -231,7 +472,8 @@ pub(crate) async fn require_run(
                 usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
                 usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
                 usage_cached_write_tokens, failure_reason, failure_certainty, retry_at
-         FROM runs WHERE thread = ?1 AND id = ?2",
+         FROM runs
+         WHERE thread = ?1 AND id = ?2 AND kind NOT IN ('configure', 'switch', 'open')",
         thread_key,
         run_key,
     )
@@ -249,6 +491,8 @@ pub(super) struct NewRun<'a> {
     steers: Option<RunId>,
     /// The interrupted prompt run of the same thread a resume retries first.
     retries: Option<RunId>,
+    /// Where it joins the queue.
+    priority: Priority,
 }
 
 impl<'a> NewRun<'a> {
@@ -259,6 +503,7 @@ impl<'a> NewRun<'a> {
             origin: Origin::Prompt,
             steers: None,
             retries: None,
+            priority: Priority::Normal,
         }
     }
 }
@@ -358,10 +603,12 @@ pub(super) async fn enqueue_user_input(
     let pending = sqlx::query!(
         "SELECT id, prompt_text FROM runs r
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
-           AND id = (SELECT max(id) FROM runs WHERE thread = ?1 AND status = 'queued'
-                     AND kind = 'prompt')
-           AND NOT EXISTS (SELECT 1 FROM thread_configurations c
-                           WHERE c.thread = r.thread AND c.after_run >= r.id)",
+           AND seq = (SELECT max(seq) FROM runs WHERE thread = ?1 AND status = 'queued'
+                      AND kind = 'prompt')
+           AND NOT EXISTS (SELECT 1 FROM runs c
+                           WHERE c.thread = r.thread AND c.seq > r.seq
+                             AND c.status IN ('queued', 'running')
+                             AND c.kind IN ('configure', 'switch', 'open'))",
         thread_key,
     )
     .fetch_optional(&mut *db)
@@ -410,12 +657,14 @@ pub(super) async fn enqueue(
     let origin_text = new.origin.as_str();
     let steers_key = new.steers.map(StoredId::stored);
     let retries_key = new.retries.map(StoredId::stored);
+    let priority = new.priority.stored();
     sqlx::query!(
-        "INSERT INTO runs (id, thread, kind, status, prompt_text, steers, retries)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
+        "INSERT INTO runs (id, thread, kind, status, priority, prompt_text, steers, retries)
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)",
         id_key,
         thread_key,
         origin_text,
+        priority,
         new.prompt.text,
         steers_key,
         retries_key,
@@ -509,7 +758,7 @@ pub(super) async fn latest_prompt(
     let thread_key = thread.stored();
     let row = sqlx::query!(
         "SELECT id, prompt_text FROM runs WHERE thread = ?1 AND kind = 'prompt'
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY seq DESC LIMIT 1",
         thread_key,
     )
     .fetch_optional(&mut *db)
@@ -537,8 +786,17 @@ pub(super) struct Retried {
     pub(super) prompt: Prompt,
 }
 
-/// The run at the head of a thread's queue, and the entry it starts with.
-pub(super) struct Head<Start = QueuedStart> {
+/// Work at the head of a thread's FIFO.
+pub(super) enum Head {
+    Prompt(PromptHead),
+    Configure(ConfigurationRun),
+    Switch(SwitchRun),
+    Open(ControlRun),
+}
+
+/// A prompt-like run at the head of a thread's queue, and the entry it
+/// starts with.
+pub(super) struct PromptHead<Start = QueuedStart> {
     id: RunId,
     prompt: Prompt,
     start: Start,
@@ -620,20 +878,118 @@ impl Sources {
             Origin::Message => PromptCause::Discord {
                 message: self.message.ok_or_else(missing)?,
             },
+            Origin::Configure | Origin::Switch | Origin::Open => {
+                return Err(Error::corrupt(format_args!(
+                    "a {} run has no prompt cause",
+                    origin.as_str()
+                )));
+            }
         })
     }
 }
 
-/// What an idle worker should do: the next runnable queued run, or an orphaned
-/// running run to settle.
+/// One raw row at the head of a thread's FIFO, with the rows that explain
+/// what queued a prompt-like run.
+#[derive(sqlx::FromRow)]
+struct QueuedHead {
+    id: Vec<u8>,
+    kind: String,
+    configuration: Option<String>,
+    prompt_text: String,
+    prompt_entry: Option<Vec<u8>>,
+    retries: Option<Vec<u8>>,
+    reminder: Option<Vec<u8>>,
+    schedule: Option<String>,
+    scheduled: Option<i64>,
+    message: Option<String>,
+}
+
+impl QueuedHead {
+    async fn into_head(self, db: &mut SqliteConnection, thread: ThreadId) -> Result<Head, Error> {
+        let id = RunId::from_stored(&self.id)?;
+        let run = ControlRun { thread, id };
+        match Origin::parse(&self.kind)? {
+            Origin::Configure => {
+                let configuration = self.configuration()?;
+                if configuration.harness.is_some() {
+                    return Err(Error::corrupt("a configure run names a harness"));
+                }
+                Ok(Head::Configure(ConfigurationRun { run, configuration }))
+            }
+            Origin::Switch => {
+                let Configuration { harness, changes } = self.configuration()?;
+                let harness =
+                    harness.ok_or_else(|| Error::corrupt("a switch run names no harness"))?;
+                Ok(Head::Switch(SwitchRun {
+                    run,
+                    harness,
+                    changes,
+                }))
+            }
+            Origin::Open => Ok(Head::Open(run)),
+            origin @ (Origin::Prompt
+            | Origin::Resume
+            | Origin::Unprompted
+            | Origin::Reminder
+            | Origin::Schedule
+            | Origin::Message) => Ok(Head::Prompt(self.prompt_head(db, id, origin).await?)),
+        }
+    }
+
+    fn configuration(&self) -> Result<Configuration, Error> {
+        let configuration = self
+            .configuration
+            .as_deref()
+            .ok_or_else(|| Error::corrupt("a configuration run has no configuration"))?;
+        Configuration::decode(configuration)
+    }
+
+    async fn prompt_head(
+        self,
+        db: &mut SqliteConnection,
+        id: RunId,
+        origin: Origin,
+    ) -> Result<PromptHead, Error> {
+        let prompt = prompts::run_prompt(db, id, self.prompt_text).await?;
+        let entry = self
+            .prompt_entry
+            .as_deref()
+            .map(EntryId::from_stored)
+            .transpose()?;
+        let sources = Sources {
+            reminder: self.reminder,
+            schedule: self.schedule,
+            scheduled: self.scheduled,
+            message: self.message,
+        };
+        let start = match (entry, origin) {
+            (Some(entry), _) => QueuedStart::Existing(entry),
+            (None, Origin::Resume) => QueuedStart::NeedsStaging(Box::new(NewEntry::Resumed)),
+            (None, origin) => QueuedStart::NeedsStaging(Box::new(NewEntry::Prompt {
+                prompt: prompt.clone(),
+                cause: sources.cause(origin)?,
+            })),
+        };
+        Ok(PromptHead {
+            id,
+            prompt,
+            start,
+            retry: retried(db, self.retries).await?,
+        })
+    }
+}
+
+/// What an idle worker should do: the next queued run at the head of the
+/// thread's FIFO, or an orphaned running run to settle.
 pub(super) async fn next(
     db: &mut SqliteConnection,
     thread: ThreadId,
 ) -> Result<(Claim, Option<Head>), Error> {
     let active = active_run(db, thread).await?;
     let thread_key = thread.stored();
-    let head = sqlx::query!(
-        "SELECT r.id, r.kind, r.prompt_text, r.prompt_entry, r.retries,
+    let head = sqlx::query_as!(
+        QueuedHead,
+        "SELECT r.id, r.kind, r.configuration, r.prompt_text, r.prompt_entry, r.retries,
                 rem.id AS reminder, f.name AS \"schedule?\", f.scheduled AS \"scheduled?\",
                 d.message AS \"message?\"
          FROM runs r
@@ -641,10 +997,7 @@ pub(super) async fn next(
          LEFT JOIN schedule_firings f ON f.run = r.id
          LEFT JOIN discord_destinations d ON d.run = r.id
          WHERE r.thread = ?1 AND r.status = 'queued'
-           AND NOT EXISTS (SELECT 1 FROM thread_configurations c
-                           WHERE c.thread = r.thread
-                             AND (c.after_run IS NULL OR c.after_run < r.id))
-         ORDER BY r.kind IN ('resume', 'unprompted'), r.id LIMIT 1",
+         ORDER BY r.priority DESC, r.seq ASC LIMIT 1",
         thread_key,
     )
     .fetch_optional(&mut *db)
@@ -656,50 +1009,22 @@ pub(super) async fn next(
     let claim = claim(active, head_id);
     let head = match head {
         None => None,
-        Some(row) => {
-            let prompt =
-                prompts::run_prompt(db, RunId::from_stored(&row.id)?, row.prompt_text).await?;
-            let entry = row
-                .prompt_entry
-                .as_deref()
-                .map(EntryId::from_stored)
-                .transpose()?;
-            let sources = Sources {
-                reminder: row.reminder,
-                schedule: row.schedule,
-                scheduled: row.scheduled,
-                message: row.message,
-            };
-            let start = match (entry, Origin::parse(&row.kind)?) {
-                (Some(entry), _) => QueuedStart::Existing(entry),
-                (None, Origin::Resume) => QueuedStart::NeedsStaging(Box::new(NewEntry::Resumed)),
-                (None, origin) => QueuedStart::NeedsStaging(Box::new(NewEntry::Prompt {
-                    prompt: prompt.clone(),
-                    cause: sources.cause(origin)?,
-                })),
-            };
-            Some(Head {
-                id: RunId::from_stored(&row.id)?,
-                prompt,
-                start,
-                retry: retried(db, row.retries).await?,
-            })
-        }
+        Some(row) => Some(row.into_head(db, thread).await?),
     };
     Ok((claim, head))
 }
 
-impl Head {
+impl PromptHead {
     /// Stages the start entry, spilling a large one to a blob before the
     /// claiming transaction.
-    pub(super) async fn stage(self, blobs: &BlobStore) -> Result<Head<StagedStart>, Error> {
+    pub(super) async fn stage(self, blobs: &BlobStore) -> Result<PromptHead<StagedStart>, Error> {
         let start = match self.start {
             QueuedStart::Existing(entry) => StagedStart::Existing(entry),
             QueuedStart::NeedsStaging(data) => {
                 StagedStart::Prepared(PreparedEntry::stage(blobs, &data).await?)
             }
         };
-        Ok(Head {
+        Ok(PromptHead {
             id: self.id,
             prompt: self.prompt,
             start,
@@ -708,7 +1033,7 @@ impl Head {
     }
 }
 
-impl Head<StagedStart> {
+impl PromptHead<StagedStart> {
     /// Starts this run, if it still heads an idle thread's pending work with
     /// the same prompt that was staged. If another send appended to the prompt
     /// while staging ran, returns `None` so the worker re-stages and claims
@@ -719,7 +1044,7 @@ impl Head<StagedStart> {
         thread: ThreadId,
     ) -> Result<Option<Claimed>, Error> {
         let (claim, head) = next(db, thread).await?;
-        let Some(current) = head else {
+        let Some(Head::Prompt(current)) = head else {
             return Ok(None);
         };
         if claim != Claim::Start(self.id) || current.prompt != self.prompt {
@@ -771,25 +1096,6 @@ pub(super) async fn begin_unprompted(
     bind(db, thread, run).await?;
     threads::touch(db, thread, threads::on_agent_activity).await?;
     Ok((run, entry))
-}
-
-/// The newest run of `thread` queued or running: what a configuration
-/// accepted now waits for.
-pub(super) async fn newest_pending(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Option<RunId>, Error> {
-    let thread_key = thread.stored();
-    sqlx::query_scalar!(
-        "SELECT max(id) AS \"id: Vec<u8>\" FROM runs
-         WHERE thread = ?1 AND status IN ('queued', 'running')",
-        thread_key
-    )
-    .fetch_one(db)
-    .await?
-    .as_deref()
-    .map(RunId::from_stored)
-    .transpose()
 }
 
 /// Binds a run to the thread's current segment and the model its session
@@ -1245,6 +1551,7 @@ pub(super) async fn recover(
                 NewRun {
                     origin: Origin::Resume,
                     retries,
+                    priority: Priority::Recovery,
                     ..NewRun::new(&resume)
                 },
             )
@@ -1276,7 +1583,10 @@ fn retry_target(
         | Origin::Unprompted
         | Origin::Reminder
         | Origin::Schedule
-        | Origin::Message => Ok(None),
+        | Origin::Message
+        | Origin::Configure
+        | Origin::Switch
+        | Origin::Open => Ok(None),
     }
 }
 
@@ -1358,7 +1668,7 @@ async fn cancel_queued(
         "SELECT id, prompt_text FROM runs
          WHERE thread = ?1 AND status = 'queued' AND kind = 'prompt'
            AND (?2 IS NULL OR id = ?2)
-         ORDER BY id",
+         ORDER BY seq",
         thread_key,
         run_key,
     )
@@ -1383,20 +1693,15 @@ async fn cancel_queued(
     }
     sqlx::query!(
         "UPDATE runs SET status = 'cancelled', error = 'cancelled before dispatch'
-         WHERE thread = ?1 AND status = 'queued' AND (?2 IS NULL OR id = ?2)",
+         WHERE thread = ?1 AND status = 'queued'
+           AND kind NOT IN ('configure', 'switch', 'open')
+           AND (?2 IS NULL OR id = ?2)",
         thread_key,
         run_key,
     )
     .execute(&mut *db)
     .await?;
     Ok(returned)
-}
-
-pub(super) async fn require_idle(db: &mut SqliteConnection, thread: ThreadId) -> Result<(), Error> {
-    if is_working(db, thread).await? {
-        return Err(Busy.into());
-    }
-    Ok(())
 }
 
 /// What an idle worker does with its thread's runs.
@@ -1431,7 +1736,7 @@ pub(super) struct Cancellation {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("the thread is working; stop it first")]
+#[error("the thread has queued or running work; wait for it or stop it first")]
 pub(crate) struct Busy;
 
 /// A terminal status is required wherever the shell persists a run end.
@@ -1643,17 +1948,17 @@ pub(in crate::workspace) async fn clone_settled_runs(
     dest: ThreadId,
     entry_map: &std::collections::HashMap<EntryId, EntryId>,
 ) -> Result<(), Error> {
-    let source_key = source.stored();
-    let dest_key = dest.stored();
+    let (source_key, dest_key) = (source.stored(), dest.stored());
     let rows = sqlx::query!(
-        "SELECT id, kind, status, prompt_text, prompt_entry, end_entry, answer, error,
+        "SELECT id, kind, priority, status, prompt_text, prompt_entry, end_entry, answer, error,
                 usage_context_used, usage_context_size, usage_cost_currency, usage_cost_amount,
                 usage_total_tokens, usage_input_tokens, usage_output_tokens, usage_thought_tokens,
                 usage_cached_read_tokens, usage_cached_write_tokens, failure_reason,
                 failure_certainty, retry_at, stop_requested_at
          FROM runs
          WHERE thread = ?1 AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-         ORDER BY id ASC",
+           AND kind NOT IN ('configure', 'switch', 'open')
+         ORDER BY seq ASC",
         source_key,
     )
     .fetch_all(&mut *db)
@@ -1663,16 +1968,18 @@ pub(in crate::workspace) async fn clone_settled_runs(
         let prompt_entry = remap_entry(row.prompt_entry.as_deref(), entry_map)?;
         let end_entry = remap_entry(row.end_entry.as_deref(), entry_map)?;
         sqlx::query!(
-            "INSERT INTO runs (id, thread, kind, status, prompt_text, prompt_entry, end_entry,
-                answer, error, usage_context_used, usage_context_size, usage_cost_currency,
-                usage_cost_amount, usage_total_tokens, usage_input_tokens, usage_output_tokens,
-                usage_thought_tokens, usage_cached_read_tokens, usage_cached_write_tokens,
-                failure_reason, failure_certainty, retry_at, stop_requested_at)
+            "INSERT INTO runs (id, thread, kind, priority, status, prompt_text, prompt_entry,
+                end_entry, answer, error, usage_context_used, usage_context_size,
+                usage_cost_currency, usage_cost_amount, usage_total_tokens, usage_input_tokens,
+                usage_output_tokens, usage_thought_tokens, usage_cached_read_tokens,
+                usage_cached_write_tokens, failure_reason, failure_certainty, retry_at,
+                stop_requested_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23)",
+                ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             new_run_key,
             dest_key,
             row.kind,
+            row.priority,
             row.status,
             row.prompt_text,
             prompt_entry,

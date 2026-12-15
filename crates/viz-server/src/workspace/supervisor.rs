@@ -12,7 +12,6 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use viz_acp::{ClientRequest, TerminalAccess};
 use viz_protocol::{
     HarnessRequestId, OptionChange, RunId, RunStatus, SessionNotice, ThreadId, WorkItem,
@@ -21,10 +20,9 @@ use viz_protocol::{
 use super::{
     Change, Work, Workspace,
     requests::Replies,
-    runs,
+    runs::{self, Configuration, ConfigurationRun, ControlRun, Pending, SwitchRun},
     sessions::{self, SessionSlot},
     threads,
-    threads::Configuration,
 };
 use crate::{
     acp::Housekeeping,
@@ -48,21 +46,21 @@ pub(super) enum ThreadMsg {
     Close(oneshot::Sender<()>),
 }
 
-type ConfigurationReply = oneshot::Sender<Result<(), Error>>;
+type RunReply = oneshot::Sender<Result<(), Error>>;
 
 /// A cancelled caller or failed write must release its reply channel even
-/// when there will be no configuration outcome.
-struct ConfigurationWaiter<'a> {
+/// when there will be no run outcome.
+struct RunWaiter<'a> {
     workspace: &'a Workspace,
-    id: Uuid,
+    run: RunId,
 }
 
-impl Drop for ConfigurationWaiter<'_> {
+impl Drop for RunWaiter<'_> {
     fn drop(&mut self) {
         drop(
             self.workspace
                 .supervisor
-                .send(SupervisorMsg::ForgetConfiguration(self.id)),
+                .send(SupervisorMsg::ForgetRun(self.run)),
         );
     }
 }
@@ -70,18 +68,48 @@ impl Drop for ConfigurationWaiter<'_> {
 type Inbox = mpsc::UnboundedReceiver<ThreadMsg>;
 type Sender = mpsc::UnboundedSender<ThreadMsg>;
 
+/// A thread held quiescent: its task and session are closed, and no task
+/// starts for it until every hold on it drops. Dropping the hold rescans, so
+/// work still queued for the thread (as when a deletion is refused) resumes.
+pub(super) struct ThreadHold {
+    supervisor: mpsc::UnboundedSender<SupervisorMsg>,
+    thread: ThreadId,
+}
+
+impl Drop for ThreadHold {
+    fn drop(&mut self) {
+        drop(self.supervisor.send(SupervisorMsg::Release(self.thread)));
+    }
+}
+
 pub(super) enum SupervisorMsg {
-    AwaitConfiguration(ThreadId, Uuid, ConfigurationReply),
-    ForgetConfiguration(Uuid),
-    Configured(Uuid, Result<(), Error>),
+    AwaitRun(RunId, RunReply),
+    ForgetRun(RunId),
+    Settled(RunId, Result<(), Error>),
     Forward(ThreadId, ThreadMsg),
+    /// Closes the thread's task and holds it quiescent; replies once closed.
+    Quiesce(ThreadId, oneshot::Sender<()>),
+    /// Drops one [`ThreadHold`] on the thread.
+    Release(ThreadId),
     Exited(ThreadId, Inbox, Option<oneshot::Sender<()>>),
     Shutdown,
 }
 
-/// The supervisor task's state: each live thread task's mailbox.
+/// The supervisor task's state: each live thread task's mailbox, the
+/// threads held quiescent with how many holds each has, and the callers
+/// waiting for a control run's outcome.
 struct Supervisor {
     tasks: HashMap<ThreadId, Sender>,
+    held: HashMap<ThreadId, usize>,
+    callers: HashMap<RunId, RunReply>,
+}
+
+/// What the supervisor loop does after one message.
+enum Next {
+    Continue,
+    /// Rescan every thread with durable work.
+    Rescan,
+    Stop,
 }
 
 impl Supervisor {
@@ -89,6 +117,10 @@ impl Supervisor {
     /// Nothing starts once the workspace is closing.
     fn forward(&mut self, ws: &Arc<Workspace>, thread: ThreadId, message: ThreadMsg) {
         if ws.closing.is_cancelled() {
+            return;
+        }
+        if self.held.contains_key(&thread) && !matches!(message, ThreadMsg::Close(_)) {
+            Self::refuse_held(message);
             return;
         }
         let message = match self.tasks.get(&thread) {
@@ -138,10 +170,15 @@ impl Supervisor {
         &mut self,
         ws: &Arc<Workspace>,
         thread: ThreadId,
-        inbox: Inbox,
+        mut inbox: Inbox,
         closed: Option<oneshot::Sender<()>>,
     ) {
-        if inbox.is_empty() || ws.closing.is_cancelled() {
+        if self.held.contains_key(&thread) {
+            self.tasks.remove(&thread);
+            while let Ok(message) = inbox.try_recv() {
+                Self::refuse_held(message);
+            }
+        } else if inbox.is_empty() || ws.closing.is_cancelled() {
             self.tasks.remove(&thread);
         } else {
             ws.spawn_thread(thread, inbox);
@@ -151,6 +188,71 @@ impl Supervisor {
         {
             tracing::debug!("thread exit caller stopped waiting");
         }
+    }
+}
+
+impl Supervisor {
+    fn handle(&mut self, ws: &Arc<Workspace>, message: SupervisorMsg) -> Next {
+        match message {
+            SupervisorMsg::Shutdown => return Next::Stop,
+            SupervisorMsg::AwaitRun(run, reply) => {
+                self.callers.insert(run, reply);
+            }
+            SupervisorMsg::ForgetRun(run) => {
+                self.callers.remove(&run);
+            }
+            SupervisorMsg::Settled(run, result) => {
+                if let Some(reply) = self.callers.remove(&run) {
+                    drop(reply.send(result));
+                } else if let Err(error) = result {
+                    tracing::warn!(%run, error = %viz_rpc::Report(&error), "applying a configuration");
+                }
+            }
+            SupervisorMsg::Forward(thread, message) => self.forward(ws, thread, message),
+            SupervisorMsg::Quiesce(thread, closed) => self.quiesce(ws, thread, closed),
+            // A close may have cut short work the thread still has queued;
+            // the scan restarts its task.
+            SupervisorMsg::Release(thread) if self.release(thread) => return Next::Rescan,
+            SupervisorMsg::Release(_) => {}
+            SupervisorMsg::Exited(thread, inbox, closed) => self.exited(ws, thread, inbox, closed),
+        }
+        Next::Continue
+    }
+
+    /// Answers a message for a held thread without starting its task: a
+    /// close is already done, and anything else finds no session.
+    fn refuse_held(message: ThreadMsg) {
+        match message {
+            ThreadMsg::Close(reply) => drop(reply.send(())),
+            ThreadMsg::CancelWork { reply, .. } => {
+                drop(reply.send(Err(Error::unavailable("thread has no active session"))));
+            }
+            ThreadMsg::Rebind { reply, .. } => {
+                drop(reply.send(Err(Error::unavailable("the thread is being deleted"))));
+            }
+            ThreadMsg::Wake | ThreadMsg::Housekeep(..) => {}
+        }
+    }
+
+    /// Holds `thread` quiescent and closes its task, replying on `closed`
+    /// once it has stopped.
+    fn quiesce(&mut self, ws: &Arc<Workspace>, thread: ThreadId, closed: oneshot::Sender<()>) {
+        *self.held.entry(thread).or_default() += 1;
+        self.forward(ws, thread, ThreadMsg::Close(closed));
+    }
+
+    /// Drops one hold on `thread`. Returns whether it is no longer held, so
+    /// work it still has must be rescanned.
+    fn release(&mut self, thread: ThreadId) -> bool {
+        let Some(holds) = self.held.get_mut(&thread) else {
+            return false;
+        };
+        *holds -= 1;
+        if *holds > 0 {
+            return false;
+        }
+        self.held.remove(&thread);
+        true
     }
 }
 
@@ -339,6 +441,27 @@ async fn cancel_work_with_control(
 }
 
 impl Workspace {
+    /// Closes `thread`'s task and session and keeps them closed until the
+    /// returned hold drops, so nothing restarts its harness meanwhile.
+    pub(super) async fn quiesce(&self, thread: ThreadId) -> Result<ThreadHold, Error> {
+        let (reply, closed) = oneshot::channel();
+        self.supervisor
+            .send(SupervisorMsg::Quiesce(thread, reply))
+            .map_err(|error| {
+                tracing::debug!(%error, "the thread supervisor stopped before closing a thread");
+                supervisor_closed()
+            })?;
+        let hold = ThreadHold {
+            supervisor: self.supervisor.clone(),
+            thread,
+        };
+        closed.await.map_err(|error| {
+            tracing::debug!(%error, "the thread supervisor stopped before closing a thread");
+            supervisor_closed()
+        })?;
+        Ok(hold)
+    }
+
     pub(super) fn post(&self, thread: ThreadId, message: ThreadMsg) {
         drop(
             self.supervisor
@@ -356,38 +479,19 @@ impl Workspace {
     ) {
         let mut supervisor = Supervisor {
             tasks: HashMap::new(),
+            held: HashMap::new(),
+            callers: HashMap::new(),
         };
-        let mut callers = HashMap::new();
         let mut scan = Some(Instant::now());
         loop {
             tokio::select! {
                 biased;
                 message = inbox.recv() => {
                     let (Some(message), Some(ws)) = (message, workspace.upgrade()) else { break };
-                    match message {
-                        SupervisorMsg::Shutdown => break,
-                        SupervisorMsg::AwaitConfiguration(thread, id, reply) => {
-                            callers.insert(id, (thread, reply));
-                        }
-                        SupervisorMsg::ForgetConfiguration(id) => {
-                            callers.remove(&id);
-                        }
-                        SupervisorMsg::Configured(id, result) => {
-                            if let Some((_, reply)) = callers.remove(&id) {
-                                drop(reply.send(result));
-                            } else if let Err(error) = result {
-                                tracing::warn!(%id, error = %viz_rpc::Report(&error), "applying a configuration");
-                            }
-                        }
-                        SupervisorMsg::Forward(thread, message) => {
-                            if matches!(message, ThreadMsg::Close(_)) {
-                                callers.retain(|_, (owner, _)| *owner != thread);
-                            }
-                            supervisor.forward(&ws, thread, message);
-                        }
-                        SupervisorMsg::Exited(thread, inbox, closed) => {
-                            supervisor.exited(&ws, thread, inbox, closed);
-                        }
+                    match supervisor.handle(&ws, message) {
+                        Next::Continue => {}
+                        Next::Rescan => scan = Some(Instant::now()),
+                        Next::Stop => break,
                     }
                 }
                 change = changes.recv() => {
@@ -450,9 +554,9 @@ impl Workspace {
         self.db.shutdown().await;
     }
 
-    /// Accepts a configuration batch in one commit. During a turn the
-    /// receipt acknowledges that commit; an idle caller waits for it to
-    /// apply.
+    /// Accepts a configuration change as an ordered run in the thread's FIFO.
+    /// An idle caller waits for it to apply; a busy caller acknowledges at
+    /// commit.
     pub(crate) async fn configure(
         self: &Arc<Self>,
         thread: ThreadId,
@@ -468,42 +572,64 @@ impl Workspace {
             }
             None => {}
         }
-        let id = Uuid::new_v4();
+        let configuration = Configuration { harness, changes };
+        let id = RunId::new();
         let (reply, result) = oneshot::channel();
         // Register before staging so even an already awake actor can reply.
         self.supervisor
-            .send(SupervisorMsg::AwaitConfiguration(thread, id, reply))
+            .send(SupervisorMsg::AwaitRun(id, reply))
             .map_err(|error| {
                 tracing::debug!(%error, "the thread supervisor stopped before configuration");
                 supervisor_closed()
             })?;
-        let _waiter = ConfigurationWaiter {
+        let _waiter = RunWaiter {
             workspace: self,
-            id,
+            run: id,
         };
-        let after = self
+        // Subscribe before the commit so no deletion of the thread is missed.
+        let changes = self.subscribe();
+        let (run, turns) = self
             .db
             .write(async move |tx| {
-                // Earlier input runs first: a batch accepted behind it is
-                // acknowledged now and applied once that input ends.
-                let after = runs::newest_pending(tx, thread).await?;
-                let batch = Configuration {
-                    id,
-                    harness,
-                    changes,
-                    after,
-                };
-                sessions::stage_configuration(tx, thread, batch).await?;
-                Ok(after)
+                let record = threads::StoredThread::require(tx, thread).await?;
+                configuration.validate(tx, &record).await?;
+                let turns = Pending::Turns.exists(tx, thread).await?;
+                let run = configuration.enqueue(tx, thread, id).await?;
+                record.saved_session().relabel(tx, thread).await?;
+                Ok((run, turns))
             })
             .await?;
-        if after.is_some() {
+        if turns {
             return Ok(());
         }
-        result.await.map_err(|error| {
-            tracing::debug!(%error, "the thread supervisor stopped before acknowledging configuration");
-            supervisor_closed()
-        })?
+        self.await_control(run, result, changes).await
+    }
+
+    /// Waits for the thread's task to report `run`'s committed outcome.
+    /// Deleting the thread deletes the run with it, and no outcome will come:
+    /// the caller then learns the thread is gone rather than waiting forever.
+    async fn await_control(
+        &self,
+        run: ControlRun,
+        mut result: oneshot::Receiver<Result<(), Error>>,
+        mut changes: broadcast::Receiver<Change>,
+    ) -> Result<(), Error> {
+        let watched = [Work::Thread(run.thread())];
+        loop {
+            tokio::select! {
+                outcome = &mut result => {
+                    return outcome.map_err(|error| {
+                        tracing::debug!(%error, "the thread supervisor stopped before acknowledging configuration");
+                        supervisor_closed()
+                    })?;
+                }
+                () = Change::next_touching(&mut changes, &watched) => {
+                    if !self.db.read(async move |db| run.exists(db).await).await? {
+                        return Err(Error::NoThread(run.thread()));
+                    }
+                }
+            }
+        }
     }
 
     /// Cancels one cancellable piece of `thread`'s live work on its ACP
@@ -534,9 +660,6 @@ impl Workspace {
         mut mailbox: ThreadInbox,
     ) -> ThreadInbox {
         let mut ready = false;
-        // A rebind closes the session; the next step opens it in the new
-        // checkout.
-        let mut reopen = false;
         let mut retry = Retry::default();
         loop {
             let message = tokio::select! {
@@ -558,9 +681,8 @@ impl Workspace {
                     continue;
                 }
                 () = std::future::ready(()), if ready => {
-                    let stepped = self.step(thread, &mut mailbox, &mut slot, reopen).await;
+                    let stepped = self.step(thread, &mut mailbox, &mut slot).await;
                     ready = matches!(retry.after_step(thread, stepped), Progress::MoreWork);
-                    reopen = false;
                     continue;
                 }
                 () = retry.due() => {
@@ -570,14 +692,15 @@ impl Workspace {
                 () = std::future::ready(()), if slot.current.is_none() && retry.at.is_none() => break,
             };
             match message {
-                Some(ThreadMsg::Wake) => ready = true,
+                Some(ThreadMsg::Wake) => {
+                    ready = true;
+                }
                 Some(ThreadMsg::Close(reply)) => mailbox.close(reply),
                 Some(message) => {
                     self.close_dead_session(thread, &mut mailbox, &mut slot)
                         .await;
                     if !mailbox.lifetime.is_cancelled() {
-                        reopen |= self
-                            .handle_thread_message(thread, &mut mailbox, &mut slot, message)
+                        self.handle_thread_message(thread, &mut mailbox, &mut slot, message)
                             .await;
                         ready = true;
                     }
@@ -624,7 +747,7 @@ impl Workspace {
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
         message: ThreadMsg,
-    ) -> bool {
+    ) {
         match message {
             ThreadMsg::Rebind {
                 before,
@@ -633,12 +756,10 @@ impl Workspace {
             } => {
                 if !reply.is_closed() {
                     let result = self.apply_checkout(thread, &before, &after).await;
-                    let changed = result.is_ok();
-                    if changed {
+                    if result.is_ok() {
                         slot.close().await;
                     }
                     drop(reply.send(result));
-                    return changed;
                 }
             }
             ThreadMsg::CancelWork { item, reply } => {
@@ -659,60 +780,100 @@ impl Workspace {
                 tracing::warn!(%thread, "the session handler received a loop-owned message");
             }
         }
-        false
     }
 
-    async fn apply_configuration(
+    /// Applies a configure run at the head of the queue and settles it with
+    /// the session it leaves, then answers a waiting caller. A failed write
+    /// leaves the run queued for the scheduler to retry with backoff.
+    async fn apply_configure(
         self: &Arc<Self>,
         thread: ThreadId,
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
-        id: Uuid,
-    ) -> Result<(), Error> {
-        let Some(batch) = self
-            .db
-            .read(async move |db| sessions::configuration(db, thread, id).await)
-            .await?
-        else {
-            return Err(Error::unavailable("thread configuration was removed"));
-        };
-        if let Some(harness) = batch.harness.clone() {
-            return self.switch_harness(thread, slot, batch, harness).await;
-        }
+        head: ConfigurationRun,
+    ) -> Result<bool, Error> {
+        let ConfigurationRun { run, configuration } = head;
         let lifetime = mailbox.lifetime.clone();
-        let (result, _) = mailbox
+        let configured = mailbox
             .drive(
                 self,
                 thread,
                 None,
-                Box::pin(self.configure_session(thread, slot, &lifetime, batch)),
+                Box::pin(self.configure_session(thread, slot, &lifetime, configuration)),
             )
-            .await;
-        result
+            .await
+            .0?;
+        if mailbox.lifetime.is_cancelled() {
+            return Ok(false);
+        }
+        let sessions::Configured { outcome, session } = configured;
+        let error = outcome.as_ref().err().map(|error| viz_rpc::report(error));
+        let ws = Arc::clone(self);
+        let settled = self
+            .db
+            .write(async move |tx| session.settle(tx, run, error.as_deref(), &ws.catalog).await)
+            .await?;
+        if settled {
+            drop(
+                self.supervisor
+                    .send(SupervisorMsg::Settled(run.id(), outcome)),
+            );
+        }
+        Ok(true)
     }
 
-    /// Applies committed batches in acceptance order once earlier input
-    /// settles.
-    async fn apply_configurations(
+    /// Applies a switch at the head of the queue. Its outcome reaches a
+    /// waiting caller only once it commits; a failed write leaves the switch
+    /// queued for the scheduler to retry with backoff.
+    async fn apply_switch(
+        self: &Arc<Self>,
+        thread: ThreadId,
+        slot: &mut SessionSlot,
+        head: SwitchRun,
+    ) -> Result<bool, Error> {
+        let run = head.run;
+        if self.switch_harness(thread, slot, head).await? {
+            drop(
+                self.supervisor
+                    .send(SupervisorMsg::Settled(run.id(), Ok(()))),
+            );
+        }
+        Ok(true)
+    }
+
+    /// Opens the session with no prompt to run and settles the `open` run
+    /// with how that went.
+    async fn apply_open(
         self: &Arc<Self>,
         thread: ThreadId,
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
+        run: ControlRun,
     ) -> Result<bool, Error> {
-        let mut applied = false;
-        while !mailbox.lifetime.is_cancelled() {
-            let Some(id) = self
-                .db
-                .read(async move |db| sessions::ready_configuration(db, thread).await)
-                .await?
-            else {
-                break;
-            };
-            let result = self.apply_configuration(thread, mailbox, slot, id).await;
-            applied = true;
-            drop(self.supervisor.send(SupervisorMsg::Configured(id, result)));
+        let lifetime = mailbox.lifetime.clone();
+        let opened = mailbox
+            .drive(
+                self,
+                thread,
+                None,
+                Box::pin(self.session(thread, slot, &lifetime)),
+            )
+            .await
+            .0;
+        if mailbox.lifetime.is_cancelled() {
+            return Ok(false);
         }
-        Ok(applied)
+        let error = opened.err().map(|error| viz_rpc::report(&error));
+        self.db
+            .write(async move |tx| {
+                match error {
+                    None => run.complete(tx).await?,
+                    Some(error) => run.fail(tx, &error).await?,
+                };
+                Ok(())
+            })
+            .await?;
+        Ok(true)
     }
 
     async fn step(
@@ -720,7 +881,6 @@ impl Workspace {
         thread: ThreadId,
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
-        reopen: bool,
     ) -> Result<bool, Error> {
         if let Some(session) = &slot.current {
             if !session.is_alive() {
@@ -738,9 +898,6 @@ impl Workspace {
             .drive(self, thread, None, self.title_session(thread, slot))
             .await
             .0?;
-        if self.apply_configurations(thread, mailbox, slot).await? {
-            return Ok(true);
-        }
         let (claim, head) = self
             .db
             .read(async move |db| runs::next(db, thread).await)
@@ -756,52 +913,15 @@ impl Workspace {
                 .await?;
             return Ok(true);
         }
-        if let Some(head) = head {
-            return self.run_head(thread, mailbox, slot, head).await;
-        }
-        self.prepare(thread, mailbox, slot, reopen).await
-    }
-
-    /// Opens the session with no prompt to run, when the thread asked for it
-    /// or a rebind closed it. Returns whether it opened one.
-    async fn prepare(
-        self: &Arc<Self>,
-        thread: ThreadId,
-        mailbox: &mut ThreadInbox,
-        slot: &mut SessionSlot,
-        reopen: bool,
-    ) -> Result<bool, Error> {
-        let (exists, requested) = self
-            .db
-            .read(async move |db| {
-                Ok((
-                    threads::thread_exists(db, thread).await?,
-                    threads::preparation_requested(db, thread).await?,
-                ))
-            })
-            .await?;
-        if !exists || !(reopen || requested.is_some()) {
+        let Some(head) = head else {
             return Ok(false);
+        };
+        match head {
+            runs::Head::Prompt(head) => self.run_head(thread, mailbox, slot, head).await,
+            runs::Head::Configure(run) => self.apply_configure(thread, mailbox, slot, run).await,
+            runs::Head::Switch(run) => self.apply_switch(thread, slot, run).await,
+            runs::Head::Open(run) => self.apply_open(thread, mailbox, slot, run).await,
         }
-        let lifetime = mailbox.lifetime.clone();
-        drop(
-            mailbox
-                .drive(
-                    self,
-                    thread,
-                    None,
-                    Box::pin(self.session(thread, slot, &lifetime)),
-                )
-                .await,
-        );
-        // The open succeeded or recorded its failure, unless shutdown cut it
-        // short; a crash or shutdown before this commit opens it again.
-        if let Some(request) = requested.filter(|_| !lifetime.is_cancelled()) {
-            self.db
-                .write(async move |tx| threads::clear_preparation(tx, thread, request).await)
-                .await?;
-        }
-        Ok(true)
     }
 
     /// Claims the queued head and drives its turn until it settles. Returns
@@ -811,7 +931,7 @@ impl Workspace {
         thread: ThreadId,
         mailbox: &mut ThreadInbox,
         slot: &mut SessionSlot,
-        head: runs::Head,
+        head: runs::PromptHead,
     ) -> Result<bool, Error> {
         let Some(claim) = self.claim_head(thread, head, &mailbox.lifetime).await? else {
             return Ok(true);
@@ -836,7 +956,7 @@ impl Workspace {
     async fn claim_head(
         self: &Arc<Self>,
         thread: ThreadId,
-        head: runs::Head,
+        head: runs::PromptHead,
         lifetime: &CancellationToken,
     ) -> Result<Option<runs::Claimed>, Error> {
         let head = head.stage(&self.blobs).await?;

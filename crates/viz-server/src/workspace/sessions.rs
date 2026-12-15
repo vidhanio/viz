@@ -8,7 +8,6 @@ use std::{
 use sqlx::SqliteConnection;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use viz_protocol::{
     ConfigOption, DependentOption, OptionChange, OptionRole, OptionValue, SetupFailure,
     SetupFailureReason, ThreadId,
@@ -17,8 +16,9 @@ use viz_protocol::{
 use super::{
     Workspace,
     harnesses::Catalogs,
+    runs::{Configuration, ControlRun, SwitchRun},
     segments,
-    threads::{self, Binding, Configuration, SavedSession, StoredThread},
+    threads::{self, Binding, SavedSession, StoredThread},
 };
 use crate::{
     acp::{Desired, Housekeeping, OpenSession, Session, SessionSnapshot, housekeep},
@@ -241,20 +241,27 @@ impl Workspace {
             .await
     }
 
-    /// Moves `thread` to `harness`, as `batch` asks. Its session ends, and
-    /// the next one starts there as a launch would start it, with the
-    /// batch's changes, and is seeded with the thread's history.
+    /// Moves `thread` to the switch's harness: its session ends, and the next
+    /// one starts there with the switch's changes, as a launch would start it.
+    /// Returns whether the switch applied: `false` when it was no longer
+    /// queued, as when its thread was deleted.
     pub(super) async fn switch_harness(
         self: &Arc<Self>,
         thread: ThreadId,
         slot: &mut SessionSlot,
-        batch: Configuration,
-        harness: String,
-    ) -> Result<(), Error> {
+        switch: SwitchRun,
+    ) -> Result<bool, Error> {
         slot.close().await;
         self.db
             .write(async move |tx| {
-                let record = StoredThread::require(tx, thread).await?;
+                let SwitchRun {
+                    run,
+                    harness,
+                    changes,
+                } = switch;
+                if !run.complete(tx).await? {
+                    return Ok(false);
+                }
                 let thread_key = thread.stored();
                 sqlx::query!(
                     "UPDATE threads SET harness = ?2, setup_failure_reason = NULL,
@@ -266,30 +273,29 @@ impl Workspace {
                 .execute(&mut **tx)
                 .await?;
                 segments::end(tx, thread).await?;
-                let mut configurations = record.saved_session().configurations;
-                configurations.retain(|pending| pending.id != batch.id);
                 let session = SavedSession {
-                    desired: batch
-                        .changes
+                    desired: changes
                         .into_iter()
                         .map(|change| (change.option, change.value))
                         .collect(),
-                    configurations,
                     ..SavedSession::default()
                 };
-                save_configuration_queue(tx, &record, &session).await?;
-                threads::request_preparation(tx, thread).await
+                session.relabel(tx, thread).await?;
+                threads::save_session(tx, thread, &session).await?;
+                Ok(true)
             })
             .await
     }
 
+    /// Applies a configure run's changes to the thread's session, returning
+    /// what to persist with the run's outcome.
     pub(super) async fn configure_session(
         self: &Arc<Self>,
         thread: ThreadId,
         slot: &mut SessionSlot,
         cancel: &CancellationToken,
         configuration: Configuration,
-    ) -> Result<(), Error> {
+    ) -> Result<Configured, Error> {
         let bound = self.session(thread, slot, cancel).await;
         let (snapshot, outcome) = match bound {
             Ok(Bound {
@@ -309,36 +315,14 @@ impl Workspace {
             }
             Err(error) => (None, Err(error)),
         };
-        if cancel.is_cancelled() {
-            return Err(Error::unavailable("ACP configuration cancelled"));
-        }
         if let Some((harness, snapshot)) = &snapshot {
             self.catalog.learn(harness, snapshot).await?;
         }
-        let (desired, result) = match outcome {
-            Ok(desired) => (Some(desired), Ok(())),
-            Err(error) => (None, Err(error)),
-        };
-        let ws = Arc::clone(self);
-        self.db
-            .write(async move |tx| {
-                let record = StoredThread::require(tx, thread).await?;
-                let mut saved = record.saved_session();
-                saved
-                    .configurations
-                    .retain(|batch| batch.id != configuration.id);
-                let catalog = &ws.catalog;
-                if let Some((_, snapshot)) = snapshot {
-                    if let Some(desired) = &desired {
-                        saved.adopt(desired);
-                    }
-                    save_snapshot(tx, &record, saved, snapshot, catalog).await
-                } else {
-                    save_configuration_queue(tx, &record, &saved).await
-                }
-            })
-            .await?;
-        result
+        let desired = outcome.as_ref().ok().cloned();
+        Ok(Configured {
+            outcome: outcome.map(|_| ()),
+            session: ConfiguredSession { snapshot, desired },
+        })
     }
 
     async fn persist_configured_session(
@@ -471,39 +455,82 @@ pub(super) struct Bound<'slot> {
     desired: Desired,
 }
 
-/// Validates all changes against the options available at their position in
-/// the batch, then records the intent before the owner can apply it.
-pub(super) async fn stage_configuration(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    batch: Configuration,
-) -> Result<(), Error> {
-    let record = StoredThread::require(db, thread).await?;
-    let mut session = record.saved_session();
-    if batch.harness.is_none() {
-        // Options belong to a session; behind a switch, that session has
-        // not opened, so nothing says what it offers.
-        if session
-            .configurations
-            .iter()
-            .any(|pending| pending.harness.is_some())
-        {
-            return Err(Error::invalid(
-                "the thread is switching harness; configure it once the switch applies",
-            ));
+/// The result of applying a configure run's changes, before their outcome
+/// and snapshot commit together with the run's settlement.
+pub(super) struct Configured {
+    pub(super) outcome: Result<(), Error>,
+    pub(super) session: ConfiguredSession,
+}
+
+/// What a configure run left its session holding.
+pub(super) struct ConfiguredSession {
+    snapshot: Option<(String, SessionSnapshot)>,
+    /// What the session now holds, when the changes applied.
+    desired: Option<Desired>,
+}
+
+impl ConfiguredSession {
+    /// Settles `run`, failed with `error` if it has one, and saves the
+    /// session it left in the same commit. Returns whether `run` was still
+    /// queued; a run already settled or deleted saves nothing.
+    pub(super) async fn settle(
+        self,
+        db: &mut SqliteConnection,
+        run: ControlRun,
+        error: Option<&str>,
+        catalogs: &Catalogs,
+    ) -> Result<bool, Error> {
+        let settled = match error {
+            None => run.complete(db).await?,
+            Some(error) => run.fail(db, error).await?,
+        };
+        let Some(record) = StoredThread::find(db, run.thread())
+            .await?
+            .filter(|_| settled)
+        else {
+            return Ok(settled);
+        };
+        let mut saved = record.saved_session();
+        if let Some(desired) = &self.desired {
+            saved.adopt(desired);
         }
-        let mut options = session.shown_options();
-        for change in &batch.changes {
-            if !project_option(&mut options, change) {
-                return Err(Error::invalid(format!(
-                    "invalid value for option {}",
-                    change.option
-                )));
+        match self.snapshot {
+            Some((_, snapshot)) => saved.save_snapshot(db, &record, snapshot, catalogs).await?,
+            None => saved.relabel(db, run.thread()).await?,
+        }
+        Ok(true)
+    }
+}
+
+impl Configuration {
+    /// Validates this configuration against the options at its position in
+    /// the queue. A configure request behind a pending harness switch is
+    /// refused: the new harness's session has not reported its options yet.
+    pub(super) async fn validate(
+        &self,
+        db: &mut SqliteConnection,
+        record: &StoredThread,
+    ) -> Result<(), Error> {
+        if self.harness.is_none() {
+            let pending = Self::pending(db, record.id).await?;
+            if pending.iter().any(|batch| batch.harness.is_some()) {
+                return Err(Error::invalid(
+                    "the thread is switching harness; configure it once the switch applies",
+                ));
+            }
+            let session = record.saved_session();
+            let mut options = session.shown_options(&pending);
+            for change in &self.changes {
+                if !project_option(&mut options, change) {
+                    return Err(Error::invalid(format!(
+                        "invalid value for option {}",
+                        change.option
+                    )));
+                }
             }
         }
+        Ok(())
     }
-    session.configurations.push(batch);
-    save_configuration_queue(db, &record, &session).await
 }
 
 /// Applies `change` to `options`. A new model brings the thinking levels its
@@ -530,90 +557,100 @@ fn project_option(options: &mut Vec<ConfigOption>, change: &OptionChange) -> boo
 }
 
 impl SavedSession {
-    /// The options clients see: those the session holds with every batch
-    /// still waiting applied. `threads.model` and `threads.thinking` label
-    /// these.
-    pub(super) fn shown_options(&self) -> Vec<ConfigOption> {
+    /// The options clients see: those the session holds with every pending
+    /// configure run before a harness switch applied. `threads.model` and
+    /// `threads.thinking` label these.
+    pub(super) fn shown_options(&self, pending: &[Configuration]) -> Vec<ConfigOption> {
         let mut options = self.options.clone();
-        let applying = self
-            .configurations
-            .iter()
-            .take_while(|batch| batch.harness.is_none());
-        for change in applying.flat_map(|batch| &batch.changes) {
-            project_option(&mut options, change);
+        for batch in pending {
+            if batch.harness.is_some() {
+                break;
+            }
+            for change in &batch.changes {
+                let _ = project_option(&mut options, change);
+            }
         }
         options
     }
 
-    /// The label of the model the session holds now, before any batch still
+    /// The label of the model the session holds now, before any run still
     /// waiting: what a run starting now runs with.
     pub(super) fn held_model(&self) -> Option<&str> {
         Labels::from_options(&self.options).model
     }
-}
 
-async fn save_configuration_queue(
-    db: &mut SqliteConnection,
-    record: &StoredThread,
-    session: &SavedSession,
-) -> Result<(), Error> {
-    let shown = session.shown_options();
-    write_configuration_queue(db, record, session, Labels::from_options(&shown)).await
-}
+    /// Writes the labels of [`Self::shown_options`] to `threads.model` and
+    /// `threads.thinking`, which summaries read. Every commit that changes
+    /// the session's options or the thread's pending configure runs calls
+    /// this, so a summary and the detailed state always agree.
+    pub(super) async fn relabel(
+        &self,
+        db: &mut SqliteConnection,
+        thread: ThreadId,
+    ) -> Result<(), Error> {
+        let pending = Configuration::pending(db, thread).await?;
+        let shown = self.shown_options(&pending);
+        let Labels { model, thinking } = Labels::from_options(&shown);
+        let thread_key = thread.stored();
+        sqlx::query!(
+            "UPDATE threads SET model = ?2, thinking = ?3 WHERE id = ?1",
+            thread_key,
+            model,
+            thinking,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
 
-async fn write_configuration_queue(
-    db: &mut SqliteConnection,
-    record: &StoredThread,
-    session: &SavedSession,
-    Labels { model, thinking }: Labels<'_>,
-) -> Result<(), Error> {
-    let record_key = record.id.stored();
-    let model_value = model;
-    let thinking_value = thinking;
-    sqlx::query!(
-        "UPDATE threads SET model = ?2, thinking = ?3 WHERE id = ?1",
-        record_key,
-        model_value,
-        thinking_value,
-    )
-    .execute(&mut *db)
-    .await?;
-    threads::save_session(db, record.id, session).await
-}
-
-/// The oldest batch is ready once all input preceding it has settled.
-pub(super) async fn ready_configuration(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-) -> Result<Option<Uuid>, Error> {
-    let thread_key = thread.stored();
-    sqlx::query_scalar!(
-        "SELECT id FROM thread_configurations c
-         WHERE thread = ?1
-           AND seq = (SELECT min(seq) FROM thread_configurations WHERE thread = ?1)
-           AND NOT EXISTS (SELECT 1 FROM runs r
-                           WHERE r.thread = c.thread AND r.id <= c.after_run
-                             AND r.status IN ('queued', 'running'))",
-        thread_key
-    )
-    .fetch_optional(db)
-    .await?
-    .map(|id| Uuid::from_slice(&id).map_err(Error::corrupt))
-    .transpose()
-}
-
-pub(super) async fn configuration(
-    db: &mut SqliteConnection,
-    thread: ThreadId,
-    id: Uuid,
-) -> Result<Option<Configuration>, Error> {
-    Ok(StoredThread::find(db, thread).await?.and_then(|record| {
-        record
-            .saved_session()
-            .configurations
-            .into_iter()
-            .find(|batch| id == batch.id)
-    }))
+    /// Saves what the harness last reported about this session of `record`.
+    pub(super) async fn save_snapshot(
+        mut self,
+        db: &mut SqliteConnection,
+        record: &StoredThread,
+        snapshot: SessionSnapshot,
+        catalogs: &Catalogs,
+    ) -> Result<(), Error> {
+        let title = observed(
+            record.title.clone(),
+            record.user_title,
+            snapshot
+                .title
+                .as_deref()
+                .filter(|_| snapshot.title != self.title),
+        );
+        self.options = match catalogs.catalog(&record.harness) {
+            Some(catalog) => catalog.annotate(snapshot.options),
+            None => snapshot.options,
+        };
+        self.commands = snapshot.commands;
+        self.subagents = snapshot.subagents;
+        self.work = snapshot.work;
+        self.attachments = viz_protocol::AttachmentCapabilities {
+            images: snapshot.images,
+            audio: snapshot.audio,
+        };
+        self.can_fork = snapshot.can_fork;
+        self.usage = snapshot.usage.map(|usage| viz_protocol::ContextUsage {
+            used: usage.used,
+            size: usage.size,
+        });
+        if snapshot.title.is_some() {
+            self.title = snapshot.title;
+        }
+        let record_key = record.id.stored();
+        sqlx::query!(
+            "UPDATE threads SET title = ?2, setup_failure_reason = NULL,
+                setup_failure_detail = NULL
+             WHERE id = ?1",
+            record_key,
+            title,
+        )
+        .execute(&mut *db)
+        .await?;
+        self.relabel(db, record.id).await?;
+        threads::save_session(db, record.id, &self).await
+    }
 }
 
 /// Saves what the harness last reported about the session.
@@ -631,61 +668,7 @@ pub(super) async fn persist_snapshot(
     if let Some(desired) = desired {
         session.adopt(desired);
     }
-    save_snapshot(db, &record, session, snapshot, catalogs).await
-}
-
-async fn save_snapshot(
-    db: &mut SqliteConnection,
-    record: &StoredThread,
-    mut session: SavedSession,
-    snapshot: SessionSnapshot,
-    catalogs: &Catalogs,
-) -> Result<(), Error> {
-    let title = observed(
-        record.title.clone(),
-        record.user_title,
-        snapshot
-            .title
-            .as_deref()
-            .filter(|_| snapshot.title != session.title),
-    );
-    session.options = match catalogs.catalog(&record.harness) {
-        Some(catalog) => catalog.annotate(snapshot.options),
-        None => snapshot.options,
-    };
-    session.commands = snapshot.commands;
-    session.subagents = snapshot.subagents;
-    session.work = snapshot.work;
-    session.attachments = viz_protocol::AttachmentCapabilities {
-        images: snapshot.images,
-        audio: snapshot.audio,
-    };
-    session.can_fork = snapshot.can_fork;
-    session.usage = snapshot.usage.map(|usage| viz_protocol::ContextUsage {
-        used: usage.used,
-        size: usage.size,
-    });
-    if snapshot.title.is_some() {
-        session.title = snapshot.title;
-    }
-    let shown = session.shown_options();
-    let Labels { model, thinking } = Labels::from_options(&shown);
-    let record_key = record.id.stored();
-    let title_value = title;
-    let model_value = model;
-    let thinking_value = thinking;
-    sqlx::query!(
-        "UPDATE threads SET title = ?2, model = ?3, thinking = ?4,
-            setup_failure_reason = NULL, setup_failure_detail = NULL
-         WHERE id = ?1",
-        record_key,
-        title_value,
-        model_value,
-        thinking_value,
-    )
-    .execute(&mut *db)
-    .await?;
-    threads::save_session(db, record.id, &session).await
+    session.save_snapshot(db, &record, snapshot, catalogs).await
 }
 
 /// A thread's saved harness session, as housekeeping addresses it.

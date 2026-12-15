@@ -299,6 +299,10 @@ impl Delegations {
             target: Target::Spawn {
                 environment,
                 placement: input.placement,
+                worktree: input.worktree,
+                harness: input.harness,
+                model: input.model,
+                thinking: input.thinking,
             },
         };
         self.delegate(parent, delegation, input.title, input.request_id)
@@ -636,51 +640,79 @@ impl Delegations {
         task: &DelegatedRun,
         input: &Delegation,
     ) -> Result<Option<Launched>, Error> {
-        let local = task.environment == self.peers.local;
         let prompt = Prompt::new(input.text.clone());
         let key = task.delivery_key()?;
-        let prepare = || self.workspace.begin_delivery(task.id);
-        let placement = match &input.target {
-            Target::Spawn { placement, .. } => placement.clone(),
-            Target::FollowUp(child) => {
-                let send = SendInput {
-                    thread: *child,
+        match &input.target {
+            Target::FollowUp(child) => self.follow_up(task, *child, prompt, key).await,
+            Target::Spawn {
+                placement,
+                worktree,
+                harness,
+                model,
+                thinking,
+                ..
+            } => {
+                let launch = LaunchThread {
+                    identity: LaunchIdentity::Preallocated {
+                        child: task.child,
+                        parent: task.parent,
+                        request_id: key,
+                    },
+                    title: Some(task.title.clone()),
                     prompt: Some(prompt),
-                    request_id: Some(key),
+                    placement: placement.clone(),
+                    worktree: worktree.clone(),
+                    harness: harness.clone(),
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                    ..LaunchThread::default()
                 };
-                let delivery = if local {
-                    if !prepare().await? {
-                        return Ok(None);
-                    }
-                    self.workspace.require_child(task.parent, *child).await?;
-                    Some(
-                        self.workspace
-                            .send(&CallCtx::operator(Principal::Local), send)
-                            .await?,
-                    )
-                } else {
-                    self.peers
-                        .call_prepared(&task.environment, &send, Duration::ZERO, prepare())
-                        .await?
-                };
-                return Ok(delivery.map(|delivery| Launched {
-                    thread: *child,
-                    run: Some(delivery.run),
-                }));
+                self.launch_spawn(task, launch).await
             }
-        };
-        let launch = LaunchThread {
-            identity: LaunchIdentity::Preallocated {
-                child: task.child,
-                parent: task.parent,
-                request_id: key,
-            },
-            title: Some(task.title.clone()),
+        }
+    }
+
+    async fn follow_up(
+        &self,
+        task: &DelegatedRun,
+        child: ThreadId,
+        prompt: Prompt,
+        key: IdempotencyKey,
+    ) -> Result<Option<Launched>, Error> {
+        let send = SendInput {
+            thread: child,
             prompt: Some(prompt),
-            placement,
-            ..LaunchThread::default()
+            request_id: Some(key),
         };
-        if local {
+        let prepare = || self.workspace.begin_delivery(task.id);
+        let delivery = if task.environment == self.peers.local {
+            if !prepare().await? {
+                return Ok(None);
+            }
+            self.workspace.require_child(task.parent, child).await?;
+            Some(
+                self.workspace
+                    .send(&CallCtx::operator(Principal::Local), send)
+                    .await?,
+            )
+        } else {
+            self.peers
+                .call_prepared(&task.environment, &send, Duration::ZERO, prepare())
+                .await?
+        };
+        Ok(delivery.map(|delivery| Launched {
+            thread: child,
+            run: Some(delivery.run),
+        }))
+    }
+
+    async fn launch_spawn(
+        &self,
+        task: &DelegatedRun,
+        launch: LaunchThread,
+    ) -> Result<Option<Launched>, Error> {
+        let prepare = || self.workspace.begin_delivery(task.id);
+        if task.environment == self.peers.local {
             if !prepare().await? {
                 return Ok(None);
             }

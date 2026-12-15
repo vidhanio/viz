@@ -2,8 +2,8 @@
 //! carries it.
 
 use viz_protocol::{
-    CreateProject, IdempotencyKey, LaunchIdentity, LaunchThread, Launched, SendInput, Sent,
-    ThreadId, rpc::ErrorCode,
+    IdempotencyKey, LaunchIdentity, LaunchThread, Launched, SendInput, Sent, ThreadId,
+    rpc::ErrorCode,
 };
 
 use crate::{
@@ -23,12 +23,9 @@ pub enum AttachmentTarget {
 /// A prompt on its way to the server.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Submission {
-    /// Launches a thread; `register` first registers its
-    /// `placement.project`, for a directory not yet a project.
-    Launch {
-        launch: Box<LaunchThread>,
-        register: bool,
-    },
+    /// Launches a thread. Its `Placement::Register` directory is registered
+    /// in the same transaction.
+    Launch(Box<LaunchThread>),
     Send(SendInput),
 }
 
@@ -55,15 +52,8 @@ impl Submission {
         attachments: &[DraftAttachment],
     ) -> SubmissionOutcome {
         let result = match self {
-            Self::Launch {
-                mut launch,
-                register,
-            } => {
+            Self::Launch(mut launch) => {
                 async {
-                    if register && let Some(path) = launch.placement.project.take() {
-                        let project = client.request(&CreateProject { path, name: None }).await?;
-                        launch.placement.project = Some(project.project.path);
-                    }
                     launch.identity = LaunchIdentity::keyed(id);
                     if let Some(prompt) = &launch.prompt {
                         upload_prompt_attachments(client, attachments, prompt).await?;

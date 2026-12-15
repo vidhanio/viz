@@ -80,8 +80,6 @@ enum Names {
     Child,
     /// A run request ID, whose thread's state the row shows in.
     Request,
-    /// A configuration batch ID, whose thread's state the row shows in.
-    Configuration,
     /// A thread ID. A task's child record shows only while the thread that
     /// delegated it exists.
     Delegator,
@@ -113,7 +111,6 @@ impl Names {
             | Self::Draft
             | Self::Child
             | Self::Request
-            | Self::Configuration
             | Self::Delegator
             | Self::Work
             | Self::Delegation
@@ -161,7 +158,6 @@ const TABLES: &[(&str, Disposition)] = &[
     ),
     ("thread_subagents", Projected(&[("thread", Names::State)])),
     ("thread_work", Projected(&[("thread", Names::State)])),
-    ("thread_preparations", Projected(&[("thread", Names::Work)])),
     ("thread_options", Projected(&[("thread", Names::State)])),
     (
         "thread_option_choices",
@@ -178,14 +174,6 @@ const TABLES: &[(&str, Disposition)] = &[
     ("thread_commands", Projected(&[("thread", Names::State)])),
     // The thread's task reads them when its session opens.
     ("thread_desired_options", Unobserved),
-    (
-        "thread_configurations",
-        Projected(&[("thread", Names::State), ("thread", Names::Work)]),
-    ),
-    (
-        "thread_configuration_changes",
-        Projected(&[("configuration", Names::Configuration)]),
-    ),
     (
         "runs",
         Projected(&[
@@ -266,7 +254,6 @@ const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 pub(super) enum Touched {
     Key(Key),
     Request(Vec<u8>),
-    Configuration(Vec<u8>),
     Delegator(Vec<u8>),
     Work(Work),
 }
@@ -391,7 +378,6 @@ impl Capture {
                 | Names::Draft
                 | Names::Child
                 | Names::Request
-                | Names::Configuration
                 | Names::Delegator
                 | Names::Work
                 | Names::Delegation
@@ -429,7 +415,6 @@ impl Names {
             Self::Draft => Touched::Key(Key::Draft(DraftId::from_stored(&value)?)),
             Self::Child => Touched::Key(Key::Child(ThreadId::from_stored(&value)?)),
             Self::Request => Touched::Request(value),
-            Self::Configuration => Touched::Configuration(value),
             Self::Delegator => Touched::Delegator(value),
             Self::Work => Touched::Work(Work::Thread(ThreadId::from_stored(&value)?)),
             Self::Delegation => Touched::Work(Work::Delegation(RunId::from_stored(&value)?)),
@@ -465,14 +450,6 @@ impl Touched {
                     sqlx::query_scalar!("SELECT thread FROM run_requests WHERE id = ?1", request)
                         .fetch_optional(&mut *db)
                         .await?
-                }
-                Self::Configuration(configuration) => {
-                    sqlx::query_scalar!(
-                        "SELECT thread FROM thread_configurations WHERE id = ?1",
-                        configuration
-                    )
-                    .fetch_optional(&mut *db)
-                    .await?
                 }
                 Self::Delegator(parent) => {
                     let children = sqlx::query_scalar!(

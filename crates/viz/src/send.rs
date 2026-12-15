@@ -47,7 +47,7 @@ impl SendArgs {
                     .request(&ListThreads::default())
                     .await?
                     .threads;
-                let latest = placement::latest(&threads, project.0.as_deref());
+                let latest = placement::latest(&threads, project.as_deref());
                 Some(latest.ok_or(Error::NoEarlierThread)?)
             }
             (None, false) => None,

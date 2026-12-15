@@ -71,7 +71,7 @@ impl Owed {
              JOIN run_bot_context c ON c.run = taken.id
              WHERE taken.segment = (SELECT segment FROM runs WHERE id = ?1)
                AND taken.id <> ?1
-             ORDER BY taken.id DESC LIMIT 1",
+             ORDER BY taken.seq DESC LIMIT 1",
             run_key
         )
         .fetch_optional(&mut *db)
@@ -295,7 +295,9 @@ async fn introduce_message(
         Origin::Message => "from your owner on Discord",
         Origin::Reminder => "a reminder you set",
         Origin::Schedule => "from one of your schedules",
-        Origin::Resume | Origin::Unprompted => return Ok(None),
+        Origin::Resume | Origin::Unprompted | Origin::Configure | Origin::Switch | Origin::Open => {
+            return Ok(None);
+        }
     };
     let prompt_key = prompt.stored();
     let seq = sqlx::query_scalar!("SELECT seq FROM entries WHERE id = ?1", prompt_key)

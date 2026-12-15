@@ -76,6 +76,10 @@ struct LaunchDomain<'a> {
     title: Option<&'a str>,
     prompt: Option<&'a Prompt>,
     placement: &'a Placement,
+    worktree: Option<&'a viz_protocol::WorktreeTarget>,
+    harness: Option<&'a str>,
+    model: Option<&'a str>,
+    thinking: Option<&'a str>,
     options: &'a BTreeMap<String, OptionValue>,
     additional_directories: &'a [String],
 }
@@ -226,6 +230,10 @@ impl KeyedRequest<Launch> {
             title: args.title.as_deref(),
             prompt: args.prompt.as_ref(),
             placement: &args.placement,
+            worktree: args.worktree.as_ref(),
+            harness: args.harness.as_deref(),
+            model: args.model.as_deref(),
+            thinking: args.thinking.as_deref(),
             options: &args.options,
             additional_directories: &args.additional_directories,
         };

@@ -130,7 +130,7 @@ pub(super) async fn owed_seed(
          LEFT JOIN segments earlier ON earlier.id = (
             SELECT before.segment FROM runs before
              WHERE before.thread = r.thread AND before.segment <> s.id
-             ORDER BY before.id DESC LIMIT 1)
+             ORDER BY before.seq DESC LIMIT 1)
          WHERE r.id = ?1",
         run_key
     )

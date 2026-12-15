@@ -55,11 +55,8 @@ enum Write {
     AddOption(u8),
     ClearOptions(u8),
     AddCommand(u8),
-    /// Stages a configuration batch: its changes name the thread only
-    /// through the batch.
+    /// Queues a configure run with one option change.
     Configure(u8),
-    /// Deletes a thread's configuration changes but keeps their batches.
-    ClearConfigurationChanges(u8),
     Queue(u8),
     CancelQueued(u8),
     /// Opens a question with one field on the thread's latest run.
@@ -85,7 +82,6 @@ fn step() -> impl Strategy<Value = Step> {
         any::<u8>().prop_map(Write::ClearOptions),
         any::<u8>().prop_map(Write::AddCommand),
         any::<u8>().prop_map(Write::Configure),
-        any::<u8>().prop_map(Write::ClearConfigurationChanges),
         any::<u8>().prop_map(Write::Queue),
         any::<u8>().prop_map(Write::CancelQueued),
         any::<u8>().prop_map(Write::Ask),
@@ -341,26 +337,14 @@ impl Write {
                 .await?;
             }
             Self::Configure(index) => {
-                let configuration = ThreadId::new().stored();
-                sqlx::query("INSERT INTO thread_configurations (id, thread) VALUES (?1, ?2)")
-                    .bind(&configuration)
-                    .bind(thread(*index))
-                    .execute(&mut **tx)
-                    .await?;
                 sqlx::query(
-                    "INSERT INTO thread_configuration_changes
-                     (configuration, position, option, value_select)
-                 VALUES (?1, 0, 'o0', 'b')",
+                    "INSERT INTO runs
+                     (id, thread, kind, status, priority, configuration, prompt_text)
+                     VALUES (?1, ?2, 'configure', 'queued', 0,
+                             '{\"harness\":null,\"changes\":[{\"option\":\"o0\",\"value\":{\"select\":\"b\"}}]}',
+                             '')",
                 )
-                .bind(&configuration)
-                .execute(&mut **tx)
-                .await?;
-            }
-            Self::ClearConfigurationChanges(index) => {
-                sqlx::query(
-                    "DELETE FROM thread_configuration_changes WHERE configuration IN
-                     (SELECT id FROM thread_configurations WHERE thread = ?1)",
-                )
+                .bind(ThreadId::new().stored())
                 .bind(thread(*index))
                 .execute(&mut **tx)
                 .await?;
@@ -389,7 +373,7 @@ impl Write {
                     "INSERT INTO run_requests
                      (id, thread, run, created_at, body_kind, body_message, state_kind)
                  SELECT ?1, thread, id, 0, 'question', 'sim', 'pending'
-                 FROM runs WHERE thread = ?2 ORDER BY id DESC LIMIT 1",
+                 FROM runs WHERE thread = ?2 ORDER BY seq DESC LIMIT 1",
                 )
                 .bind(&request)
                 .bind(thread(*index))
